@@ -8,6 +8,7 @@ import {
   realpath,
   rm,
   symlink,
+  writeFile,
 } from "node:fs/promises";
 import { createServer } from "node:http";
 import { createConnection } from "node:net";
@@ -278,18 +279,71 @@ test("scenario sandbox contains hostile cell keys and rejects writable path esca
   );
 });
 
+test("scenario sandbox rejects a broken outward symlink before a write can escape", async (t) => {
+  const parent = await mkdtemp(join(tmpdir(), "pi-sandbox-broken-link-"));
+  t.after(() => rm(parent, { force: true, recursive: true }));
+  const sandbox = await createScenarioSandbox({ root: parent, cellKey: "broken-link" });
+  t.after(() => sandbox.dispose());
+
+  const outsideTarget =
+    process.platform === "win32"
+      ? join(parent, "missing-outside-directory")
+      : join(parent, "missing-outside-file.txt");
+  const link = join(sandbox.cwd, "broken-outward");
+  await symlink(outsideTarget, link, process.platform === "win32" ? "junction" : "file");
+  const relativeTarget = process.platform === "win32" ? "broken-outward/result.txt" : "broken-outward";
+
+  await assert.rejects(
+    async () => {
+      const writablePath = await sandbox.resolveWritablePath(relativeTarget);
+      await writeFile(writablePath, "escaped");
+    },
+    (error) => error instanceof SandboxPathError && error.code === "ERR_SANDBOX_PATH_ESCAPE",
+  );
+  assert.equal(await exists(outsideTarget), false);
+});
+
+test("scenario sandbox makes portable writable-path edge cases explicit", async (t) => {
+  const parent = await mkdtemp(join(tmpdir(), "pi-sandbox-portable-paths-"));
+  t.after(() => rm(parent, { force: true, recursive: true }));
+  const sandbox = await createScenarioSandbox({ root: parent, cellKey: "portable-paths" });
+  t.after(() => sandbox.dispose());
+
+  const rejected = [
+    { path: "nul\0file.txt", code: "ERR_SANDBOX_PATH_INVALID" },
+    { path: "../cwd-sibling/result.txt", code: "ERR_SANDBOX_PATH_ESCAPE" },
+    { path: "C:drive-relative\\result.txt", code: "ERR_SANDBOX_PATH_ESCAPE" },
+    { path: "\\windows-rooted\\result.txt", code: "ERR_SANDBOX_PATH_ESCAPE" },
+    { path: "\\\\server\\share\\result.txt", code: "ERR_SANDBOX_PATH_ESCAPE" },
+  ];
+  for (const fixture of rejected) {
+    await assert.rejects(
+      sandbox.resolveWritablePath(fixture.path),
+      (error) => error instanceof SandboxPathError && error.code === fixture.code,
+      fixture.path,
+    );
+  }
+
+  assert.equal(
+    await sandbox.resolveWritablePath("nested//double///result.json"),
+    resolve(sandbox.cwd, "nested/double/result.json"),
+  );
+});
+
 test("runBounded returns nonzero exits with bounded output and monotonic timing", async (t) => {
   const parent = await mkdtemp(join(tmpdir(), "pi-process-result-"));
   t.after(() => rm(parent, { force: true, recursive: true }));
   const sandbox = await createScenarioSandbox({ root: parent, cellKey: "bounded-output" });
   t.after(() => sandbox.dispose());
 
+  const stdoutBytes = 512 * 1024 + 17;
+  const stderrBytes = 512 * 1024 + 11;
   const result = await runBounded({
     command: process.execPath,
     args: [
       "--input-type=module",
       "--eval",
-      'process.stdout.write("abcdefghijklmnop"); process.stderr.write("qrstuvwxyz"); process.exitCode = 7;',
+      `process.stdout.write(Buffer.alloc(${stdoutBytes}, 0x61)); process.stderr.write(Buffer.alloc(${stderrBytes}, 0x71)); process.exitCode = 7;`,
     ],
     cwd: sandbox.cwd,
     env: sandbox.env,
@@ -298,10 +352,10 @@ test("runBounded returns nonzero exits with bounded output and monotonic timing"
 
   assert.equal(result.exitCode, 7);
   assert.equal(result.signal, null);
-  assert.equal(result.stdout, "abcdefgh");
-  assert.equal(result.stderr, "qrstuvwx");
-  assert.equal(result.stdoutBytes, 16);
-  assert.equal(result.stderrBytes, 10);
+  assert.equal(result.stdout, "aaaaaaaa");
+  assert.equal(result.stderr, "qqqqqqqq");
+  assert.equal(result.stdoutBytes, stdoutBytes);
+  assert.equal(result.stderrBytes, stderrBytes);
   assert.equal(result.stdoutTruncated, true);
   assert.equal(result.stderrTruncated, true);
   assert.ok(Number.isFinite(result.timing.startedAtMs));
@@ -331,6 +385,56 @@ test("runBounded defaults to an empty child environment instead of inheriting pr
   assert.equal(result.stdout, "missing");
 });
 
+test("runBounded reports pre-aborted cancellation without spawning or side effects", async (t) => {
+  const parent = await mkdtemp(join(tmpdir(), "pi-process-pre-aborted-"));
+  t.after(() => rm(parent, { force: true, recursive: true }));
+  const marker = join(parent, "spawned.txt");
+  const registry = new ProcessRegistry();
+  const originalSpawn = registry.spawn.bind(registry);
+  let spawnCalls = 0;
+  registry.spawn = (spec) => {
+    spawnCalls += 1;
+    return originalSpawn(spec);
+  };
+  let closeCalls = 0;
+  registry.registerCloseable(() => {
+    closeCalls += 1;
+  });
+  const controller = new AbortController();
+  const reason = new Error("cancelled before spawn");
+  controller.abort(reason);
+
+  await assert.rejects(
+    runBounded({
+      registry,
+      command: process.execPath,
+      args: [
+        "--input-type=module",
+        "--eval",
+        `await import("node:fs/promises").then(({ writeFile }) => writeFile(${JSON.stringify(marker)}, "spawned"));`,
+      ],
+      cwd: parent,
+      env: {},
+      signal: controller.signal,
+    }),
+    (error) =>
+      error instanceof ProcessCancelledError &&
+      error.reason === reason &&
+      error.result.exitCode === null &&
+      error.result.signal === null &&
+      error.result.stdout === "" &&
+      error.result.stderr === "" &&
+      error.result.stdoutBytes === 0 &&
+      error.result.stderrBytes === 0 &&
+      error.result.timing.spawnedAtMs >= error.result.timing.startedAtMs &&
+      error.result.timing.endedAtMs >= error.result.timing.spawnedAtMs,
+  );
+  assert.equal(spawnCalls, 0);
+  assert.equal(closeCalls, 1);
+  assert.equal(await exists(marker), false);
+  assert.deepEqual(registry.snapshot(), { children: 0, closeables: 0 });
+});
+
 test("runBounded reports spawn errors after removing the failed child", async (t) => {
   const parent = await mkdtemp(join(tmpdir(), "pi-process-spawn-error-"));
   t.after(() => rm(parent, { force: true, recursive: true }));
@@ -346,10 +450,47 @@ test("runBounded reports spawn errors after removing the failed child", async (t
     (error) =>
       error instanceof ProcessSpawnError &&
       error.code === "ERR_PROCESS_SPAWN" &&
-      error.cause?.code === "ENOENT",
+      error.cause?.code === "ENOENT" &&
+      error.result.exitCode === null &&
+      error.result.signal === null &&
+      error.result.stdout === "" &&
+      error.result.stderr === "" &&
+      error.result.stdoutBytes === 0 &&
+      error.result.stderrBytes === 0 &&
+      error.result.timing.spawnedAtMs >= error.result.timing.startedAtMs &&
+      error.result.timing.endedAtMs >= error.result.timing.spawnedAtMs,
   );
   assert.deepEqual(registry.snapshot(), { children: 0, closeables: 0 });
 });
+
+test(
+  "runBounded closes its private registry when the process-group leader exits first",
+  { skip: process.platform === "win32", timeout: 10_000 },
+  async (t) => {
+    const parent = await mkdtemp(join(tmpdir(), "pi-process-leader-exits-first-"));
+    t.after(() => rm(parent, { force: true, recursive: true }));
+    const observedPids = new Set();
+    t.after(() => {
+      for (const pid of observedPids) forceKill(pid);
+    });
+
+    const result = await runBounded({
+      command: process.execPath,
+      args: [processTreeFixture, "leader-exits-first"],
+      cwd: parent,
+      env: {},
+      timeoutMs: 5_000,
+    });
+    const ready = parseJsonLines(result.stdout).find((record) => record.type === "tree-ready");
+    assert.ok(ready, `fixture never crossed its ready barrier: ${result.stderr}`);
+    observedPids.add(ready.childPid);
+    observedPids.add(ready.grandchildPid);
+
+    assert.equal(result.exitCode, 0);
+    assert.equal(processIsAlive(ready.childPid), false, "child survived normal-return cleanup");
+    assert.equal(processIsAlive(ready.grandchildPid), false, "grandchild survived normal-return cleanup");
+  },
+);
 
 test("runBounded reports a typed timeout only after the child exits", async (t) => {
   const parent = await mkdtemp(join(tmpdir(), "pi-process-timeout-"));
@@ -513,7 +654,122 @@ test("ProcessRegistry closes a loopback listener exactly once across concurrent 
   await assertPortClosed(port);
 });
 
-test("ProcessRegistry reports cleanup errors after attempting every closeable once", async () => {
+test("ProcessRegistry publishes one shared close promise before reentrant cleanup", async () => {
+  const registry = new ProcessRegistry();
+  let closeCalls = 0;
+  let reentrantClose;
+  registry.registerCloseable({
+    close() {
+      closeCalls += 1;
+      reentrantClose = registry.closeAll("reentrant close");
+    },
+  });
+
+  const outerClose = registry.closeAll("outer close");
+  assert.equal(reentrantClose, outerClose);
+  await outerClose;
+  assert.equal(closeCalls, 1);
+  assert.deepEqual(registry.snapshot(), { children: 0, closeables: 0 });
+});
+
+test("ProcessRegistry drains a listener registered while close is in progress", async (t) => {
+  const registry = new ProcessRegistry();
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  registry.registerCloseable(async () => {
+    entered.resolve();
+    await release.promise;
+  });
+
+  const closePromise = registry.closeAll("barrier close");
+  await entered.promise;
+  const server = createServer((_request, response) => response.end("fixture"));
+  const port = await listenLoopback(server);
+  t.after(async () => {
+    server.closeAllConnections();
+    if (server.listening) await new Promise((resolvePromise) => server.close(resolvePromise));
+  });
+  let closeCalls = 0;
+  const originalClose = server.close.bind(server);
+  server.close = (callback) => {
+    closeCalls += 1;
+    return originalClose(callback);
+  };
+  registry.registerCloseable(server);
+  release.resolve();
+
+  await closePromise;
+  assert.equal(closeCalls, 1);
+  assert.deepEqual(registry.snapshot(), { children: 0, closeables: 0 });
+  await assertPortClosed(port);
+});
+
+test("ProcessRegistry rejects spawn during close before the command can run", async (t) => {
+  const parent = await mkdtemp(join(tmpdir(), "pi-process-spawn-during-close-"));
+  t.after(() => rm(parent, { force: true, recursive: true }));
+  const marker = join(parent, "spawned.txt");
+  const registry = new ProcessRegistry();
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  registry.registerCloseable(async () => {
+    entered.resolve();
+    await release.promise;
+  });
+
+  const closePromise = registry.closeAll("barrier close");
+  await entered.promise;
+  assert.throws(
+    () =>
+      registry.spawn({
+        command: process.execPath,
+        args: [
+          "--input-type=module",
+          "--eval",
+          `await import("node:fs/promises").then(({ writeFile }) => writeFile(${JSON.stringify(marker)}, "spawned"));`,
+        ],
+        cwd: parent,
+        env: {},
+      }),
+    /already closing/u,
+  );
+  release.resolve();
+  await closePromise;
+  assert.equal(await exists(marker), false);
+  assert.deepEqual(registry.snapshot(), { children: 0, closeables: 0 });
+});
+
+test("ProcessRegistry retries a failed listener close, closes it, and reports the first error", async (t) => {
+  const registry = new ProcessRegistry();
+  const server = createServer((_request, response) => response.end("fixture"));
+  const port = await listenLoopback(server);
+  t.after(async () => {
+    server.closeAllConnections();
+    if (server.listening) await new Promise((resolvePromise) => server.close(resolvePromise));
+  });
+  const firstError = new Error("first listener close failed");
+  const originalClose = server.close.bind(server);
+  let closeCalls = 0;
+  const closeable = {
+    close(callback) {
+      closeCalls += 1;
+      if (closeCalls === 1) callback(firstError);
+      else originalClose(callback);
+    },
+  };
+  registry.registerCloseable(closeable);
+
+  const error = await registry.closeAll("listener cleanup").then(
+    () => undefined,
+    (caught) => caught,
+  );
+  assert.ok(error instanceof AggregateError);
+  assert.equal(error.errors.includes(firstError), true);
+  assert.equal(closeCalls, 2);
+  assert.deepEqual(registry.snapshot(), { children: 0, closeables: 0 });
+  await assertPortClosed(port);
+});
+
+test("ProcessRegistry keeps a persistently failing closeable owned after bounded fallback", async () => {
   const registry = new ProcessRegistry();
   let failedCloseCalls = 0;
   let successfulCloseCalls = 0;
@@ -537,12 +793,12 @@ test("ProcessRegistry reports cleanup errors after attempting every closeable on
   assert.equal(results[1].status, "rejected");
   assert.ok(results[0].reason instanceof AggregateError);
   assert.equal(results[0].reason, results[1].reason);
-  assert.equal(results[0].reason.errors.length, 1);
-  assert.match(results[0].reason.errors[0].message, /fixture close failed/u);
+  assert.equal(results[0].reason.errors.length, 2);
+  assert.ok(results[0].reason.errors.every((error) => /fixture close failed/u.test(error.message)));
   await assert.rejects(registry.closeAll("repeated close"), (error) => error === results[0].reason);
-  assert.equal(failedCloseCalls, 1);
+  assert.equal(failedCloseCalls, 2);
   assert.equal(successfulCloseCalls, 1);
-  assert.deepEqual(registry.snapshot(), { children: 0, closeables: 0 });
+  assert.deepEqual(registry.snapshot(), { children: 0, closeables: 1 });
 });
 
 test("runBounded preserves typed timeout reporting when another resource cleanup fails", async (t) => {
@@ -570,10 +826,10 @@ test("runBounded preserves typed timeout reporting when another resource cleanup
     }),
     (error) =>
       error instanceof ProcessTimeoutError &&
-      error.cleanupErrors.length === 1 &&
-      /fixture cleanup failure/u.test(error.cleanupErrors[0].message),
+      error.cleanupErrors.length === 2 &&
+      error.cleanupErrors.every((cleanupError) => /fixture cleanup failure/u.test(cleanupError.message)),
   );
-  assert.equal(failedCloseCalls, 1);
+  assert.equal(failedCloseCalls, 2);
   assert.equal(successfulCloseCalls, 1);
-  assert.deepEqual(registry.snapshot(), { children: 0, closeables: 0 });
+  assert.deepEqual(registry.snapshot(), { children: 0, closeables: 1 });
 });

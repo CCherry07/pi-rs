@@ -2,15 +2,17 @@ import { spawn as spawnChild } from "node:child_process";
 import { performance } from "node:perf_hooks";
 
 const DEFAULT_MAX_OUTPUT_BYTES = 1024 * 1024;
+const CLEANUP_ATTEMPTS = 2;
 const TERMINATION_GRACE_MS = 250;
 const TERMINATION_DEADLINE_MS = 2_000;
 const USE_PROCESS_GROUPS = process.platform !== "win32";
 
 export class ProcessSpawnError extends Error {
-  constructor(message, { cause, cleanupErrors = [] } = {}) {
+  constructor(message, { cause, result, cleanupErrors = [] } = {}) {
     super(message, { cause });
     this.name = "ProcessSpawnError";
     this.code = "ERR_PROCESS_SPAWN";
+    this.result = result;
     this.cleanupErrors = Object.freeze([...cleanupErrors]);
   }
 }
@@ -69,6 +71,13 @@ function processGroupIsAlive(pid) {
     if (error?.code === "EPERM") return true;
     throw error;
   }
+}
+
+function processTreeIsAlive(entry) {
+  if (USE_PROCESS_GROUPS && entry.child.pid !== undefined) {
+    return processGroupIsAlive(entry.child.pid);
+  }
+  return entry.child.exitCode === null && entry.child.signalCode === null;
 }
 
 function signalUnixProcessTree(child, signal) {
@@ -286,7 +295,7 @@ export class ProcessRegistry {
       throw new TypeError("Registered closeable must be a function or an object with close()");
     }
     if (!this.#closeables.has(value)) {
-      this.#closeables.set(value, { value, closePromise: undefined });
+      this.#closeables.set(value, { value, attempts: 0 });
     }
     return value;
   }
@@ -300,46 +309,51 @@ export class ProcessRegistry {
 
   closeAll(_reason) {
     if (!this.#closePromise) {
+      const deferred = Promise.withResolvers();
       this.#closing = true;
-      this.#closePromise = this.#drain();
+      this.#closePromise = deferred.promise;
+      this.#drain().then(deferred.resolve, deferred.reject);
     }
     return this.#closePromise;
   }
 
   async #drain() {
     const errors = [];
-    while (this.#children.size > 0 || this.#closeables.size > 0) {
-      const operations = [];
-      for (const entry of this.#children.values()) {
-        operations.push(
-          (async () => {
-            try {
-              await terminateProcessTree(entry);
-            } finally {
-              this.#children.delete(entry.child);
-            }
-          })(),
-        );
-      }
-      for (const entry of this.#closeables.values()) {
-        if (!entry.closePromise) {
-          entry.closePromise = (async () => {
-            try {
-              await closeValue(entry.value);
-            } finally {
-              this.#closeables.delete(entry.value);
-            }
-          })();
+    try {
+      while (true) {
+        const operations = [];
+        for (const entry of this.#children.values()) {
+          if ((entry.cleanupAttempts ?? 0) >= CLEANUP_ATTEMPTS) continue;
+          entry.cleanupAttempts = (entry.cleanupAttempts ?? 0) + 1;
+          operations.push({ kind: "child", entry, promise: terminateProcessTree(entry) });
         }
-        operations.push(entry.closePromise);
+        for (const entry of this.#closeables.values()) {
+          if (entry.attempts >= CLEANUP_ATTEMPTS) continue;
+          entry.attempts += 1;
+          operations.push({ kind: "closeable", entry, promise: closeValue(entry.value) });
+        }
+        if (operations.length === 0) break;
+
+        const results = await Promise.allSettled(operations.map(({ promise }) => promise));
+        for (let index = 0; index < results.length; index += 1) {
+          const result = results[index];
+          const operation = operations[index];
+          if (result.status === "fulfilled") {
+            if (operation.kind === "child") this.#children.delete(operation.entry.child);
+            else this.#closeables.delete(operation.entry.value);
+            continue;
+          }
+
+          errors.push(result.reason);
+          if (operation.kind === "child" && !processTreeIsAlive(operation.entry)) {
+            this.#children.delete(operation.entry.child);
+          }
+        }
       }
-      const results = await Promise.allSettled(operations);
-      for (const result of results) {
-        if (result.status === "rejected") errors.push(result.reason);
-      }
+    } finally {
+      this.#closing = false;
+      this.#closed = true;
     }
-    this.#closing = false;
-    this.#closed = true;
     if (errors.length > 0) {
       throw new AggregateError(errors, "One or more registered resources failed to close");
     }
@@ -359,21 +373,71 @@ export async function runBounded(spec) {
     throw new TypeError("timeoutMs must be a non-negative safe integer");
   }
 
+  const ownsRegistry = spec.registry === undefined;
   const registry = spec.registry ?? new ProcessRegistry();
   const startedAtMs = performance.now();
-  const child = registry.spawn({
-    command: spec.command,
-    args: spec.args,
-    cwd: spec.cwd,
-    env: spec.env,
-    stdio: ["pipe", "pipe", "pipe"],
-  });
   const stdout = createOutputCapture(maxOutputBytes, spec.onStdout);
   const stderr = createOutputCapture(maxOutputBytes, spec.onStderr);
+  let spawnedAtMs = startedAtMs;
+  const buildResult = (exitCode = null, signal = null) => {
+    const endedAtMs = performance.now();
+    const capturedStdout = stdout.finish();
+    const capturedStderr = stderr.finish();
+    return Object.freeze({
+      exitCode,
+      signal,
+      stdout: capturedStdout.text,
+      stderr: capturedStderr.text,
+      stdoutBytes: capturedStdout.totalBytes,
+      stderrBytes: capturedStderr.totalBytes,
+      stdoutTruncated: capturedStdout.truncated,
+      stderrTruncated: capturedStderr.truncated,
+      timing: Object.freeze({
+        startedAtMs,
+        spawnedAtMs,
+        endedAtMs,
+        durationMs: endedAtMs - startedAtMs,
+      }),
+    });
+  };
+  const collectRegistryCleanupErrors = async (reason) => {
+    try {
+      await registry.closeAll(reason);
+      return [];
+    } catch (error) {
+      return collectCleanupErrors(error);
+    }
+  };
+
+  if (spec.signal?.aborted) {
+    const cleanupErrors = await collectRegistryCleanupErrors(spec.signal.reason);
+    const result = buildResult();
+    throw new ProcessCancelledError(spec.signal.reason, result, {
+      cause: spec.signal.reason instanceof Error ? spec.signal.reason : undefined,
+      cleanupErrors,
+    });
+  }
+
+  let child;
+  try {
+    child = registry.spawn({
+      command: spec.command,
+      args: spec.args,
+      cwd: spec.cwd,
+      env: spec.env,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+  } catch (spawnError) {
+    const cleanupErrors = await collectRegistryCleanupErrors(spawnError);
+    throw new ProcessSpawnError("Process could not be spawned", {
+      cause: spawnError,
+      result: buildResult(),
+      cleanupErrors,
+    });
+  }
   child.stdout.on("data", (chunk) => stdout.append(chunk));
   child.stderr.on("data", (chunk) => stderr.append(chunk));
 
-  let spawnedAtMs = startedAtMs;
   let didSpawn = false;
   let spawnError;
   child.once("spawn", () => {
@@ -421,47 +485,27 @@ export async function runBounded(spec) {
     const reason = firstOutcome.timeout
       ? `timeout after ${spec.timeoutMs} ms`
       : firstOutcome.reason;
-    try {
-      await registry.closeAll(reason);
-    } catch (error) {
-      cleanupErrors = collectCleanupErrors(error);
+    cleanupErrors = await collectRegistryCleanupErrors(reason);
+  }
+  if (spawnError) {
+    if (!firstOutcome.timeout && !firstOutcome.cancelled) {
+      cleanupErrors = await collectRegistryCleanupErrors(spawnError);
     }
+    throw new ProcessSpawnError("Process could not be spawned", {
+      cause: spawnError,
+      result: buildResult(),
+      cleanupErrors,
+    });
+  }
+
+  if (!firstOutcome.timeout && !firstOutcome.cancelled && ownsRegistry) {
+    await registry.closeAll("bounded process completed");
   }
   const { exitCode, signal } =
     firstOutcome.timeout || firstOutcome.cancelled
       ? completedOutcome ?? { exitCode: child.exitCode, signal: child.signalCode }
       : firstOutcome;
-  if (spawnError) {
-    try {
-      await registry.closeAll(spawnError);
-    } catch (error) {
-      cleanupErrors.push(...collectCleanupErrors(error));
-    }
-    throw new ProcessSpawnError("Process could not be spawned", {
-      cause: spawnError,
-      cleanupErrors,
-    });
-  }
-
-  const endedAtMs = performance.now();
-  const capturedStdout = stdout.finish();
-  const capturedStderr = stderr.finish();
-  const result = Object.freeze({
-    exitCode,
-    signal,
-    stdout: capturedStdout.text,
-    stderr: capturedStderr.text,
-    stdoutBytes: capturedStdout.totalBytes,
-    stderrBytes: capturedStderr.totalBytes,
-    stdoutTruncated: capturedStdout.truncated,
-    stderrTruncated: capturedStderr.truncated,
-    timing: Object.freeze({
-      startedAtMs,
-      spawnedAtMs,
-      endedAtMs,
-      durationMs: endedAtMs - startedAtMs,
-    }),
-  });
+  const result = buildResult(exitCode, signal);
   if (firstOutcome.timeout) {
     throw new ProcessTimeoutError(spec.timeoutMs, result, { cleanupErrors });
   }

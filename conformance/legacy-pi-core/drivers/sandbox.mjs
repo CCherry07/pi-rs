@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import {
   chmod,
+  lstat,
   mkdir,
   mkdtemp,
   realpath,
@@ -116,7 +117,12 @@ function validateRelativeWritablePath(path) {
       "ERR_SANDBOX_PATH_INVALID",
     );
   }
-  if (isAbsolute(path) || posix.isAbsolute(path) || win32.isAbsolute(path)) {
+  if (
+    isAbsolute(path) ||
+    posix.isAbsolute(path) ||
+    win32.isAbsolute(path) ||
+    /^[A-Za-z]:/u.test(path)
+  ) {
     throw new SandboxPathError("Writable fixture paths must remain beneath the scenario cwd");
   }
   if (path.split(/[\\/]+/u).includes("..")) {
@@ -148,13 +154,27 @@ async function resolveContainedWritablePath(canonicalCwd, path) {
           { cause: error },
         );
       }
-      const unresolved = resolve(current, ...components.slice(index));
-      assertContained(
-        canonicalCwd,
-        unresolved,
-        "Writable fixture paths must remain beneath the scenario cwd",
+      try {
+        await lstat(candidate);
+      } catch (lstatError) {
+        if (lstatError?.code !== "ENOENT") {
+          throw new SandboxPathError(
+            "Writable fixture path containment could not be verified",
+            "ERR_SANDBOX_PATH_INVALID",
+            { cause: lstatError },
+          );
+        }
+        const unresolved = resolve(current, ...components.slice(index));
+        assertContained(
+          canonicalCwd,
+          unresolved,
+          "Writable fixture paths must remain beneath the scenario cwd",
+        );
+        return unresolved;
+      }
+      throw new SandboxPathError(
+        "Writable fixture paths cannot follow an unresolved symlink or junction",
       );
-      return unresolved;
     }
   }
 

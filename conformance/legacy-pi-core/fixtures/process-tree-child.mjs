@@ -56,7 +56,7 @@ if (role === "grandchild") {
     }
   });
   exitAfter(grandchild);
-} else if (role === "root") {
+} else if (role === "root" || role === "leader-exits-first") {
   const child = spawn(process.execPath, [scriptPath, "child"], {
     shell: false,
     stdio: ["ignore", "pipe", "ignore"],
@@ -64,12 +64,20 @@ if (role === "grandchild") {
   });
   readRecords(child.stdout, (record) => {
     if (record.type === "child-ready") {
-      writeRecord({
+      const ready = {
         type: "tree-ready",
         rootPid: process.pid,
         childPid: record.childPid,
         grandchildPid: record.grandchildPid,
-      });
+      };
+      if (role === "leader-exits-first") {
+        process.stdout.write(`${JSON.stringify(ready)}\n`, () => {
+          clearInterval(keepAlive);
+          process.exit(0);
+        });
+      } else {
+        writeRecord(ready);
+      }
     }
   });
   exitAfter(child);
