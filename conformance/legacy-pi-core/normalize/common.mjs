@@ -1,8 +1,84 @@
+import { types } from "node:util";
+
 const BUILTIN_NORMALIZER_NAMES = new Set([
   "temp-paths",
   "generated-uuids",
   "timestamps",
   "loopback-ports",
+]);
+
+const STRING_PLACEHOLDER_PATTERNS = Object.freeze({
+  "temp-paths": /^<temp:[1-9][0-9]*>$/u,
+  "generated-uuids": /^<uuid:[1-9][0-9]*>$/u,
+  timestamps: /^<timestamp:[1-9][0-9]*>$/u,
+  "loopback-ports": /^<port:[1-9][0-9]*>$/u,
+});
+
+const RESERVED_PLACEHOLDER_PATTERN = /<(?:temp|uuid|timestamp|port):[1-9][0-9]*>/u;
+const UUID_SOURCE_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
+const TIMESTAMP_SOURCE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:Z|[+-](\d{2}):(\d{2}))$/u;
+const STRING_PORT_SOURCE_PATTERN = /^[1-9][0-9]{0,4}$/u;
+const IDENTIFIER_TOKEN_PATTERN = /[\p{L}\p{M}\p{N}_-]/u;
+const LOOPBACK_HOSTS = Object.freeze(["localhost", "127.0.0.1", "[::1]"]);
+
+// Numeric timestamps accept 10-digit epoch seconds or 13-digit epoch
+// milliseconds. Their sentinels occupy Number.MIN_SAFE_INTEGER..-1000000,
+// disjoint from numeric loopback-port sentinels -65535..-1.
+const EPOCH_SECONDS_MIN = 1_000_000_000;
+const EPOCH_SECONDS_MAX = 9_999_999_999;
+const EPOCH_MILLISECONDS_MIN = 1_000_000_000_000;
+const EPOCH_MILLISECONDS_MAX = 9_999_999_999_999;
+const NUMERIC_TIMESTAMP_PLACEHOLDER_MAX = -1_000_000;
+const PATH_LEFT_DELIMITERS = new Set([
+  "\"",
+  "'",
+  "(",
+  "[",
+  "{",
+  "=",
+  ",",
+  ":",
+  ";",
+  "?",
+  "&",
+]);
+const PATH_RIGHT_DELIMITERS = new Set([
+  "\\",
+  "/",
+  "?",
+  "#",
+  "&",
+  "=",
+  ",",
+  ";",
+  ":",
+  "\"",
+  "'",
+  ")",
+  "]",
+  "}",
+]);
+const LOOPBACK_HOST_LEFT_DELIMITERS = new Set([
+  "@",
+  "=",
+  "(",
+  "[",
+  "{",
+  "\"",
+  "'",
+]);
+const ENDPOINT_RIGHT_DELIMITERS = new Set([
+  "/",
+  "?",
+  "#",
+  "&",
+  ",",
+  ";",
+  "\"",
+  "'",
+  ")",
+  "]",
+  "}",
 ]);
 
 const DISCRIMINATOR_KEYS = new Set([
@@ -74,6 +150,9 @@ export function copyJsonValue(value, label = "value") {
     if (typeof current !== "object") {
       throw invalidJson(label, path, `${typeof current} values are unsupported`);
     }
+    if (types.isProxy(current)) {
+      throw invalidJson(label, path, "Proxy values are unsupported");
+    }
 
     const firstPath = seen.get(current);
     if (firstPath !== undefined) {
@@ -107,6 +186,9 @@ export function copyJsonValue(value, label = "value") {
         }
         if (!("value" in descriptor)) {
           throw invalidJson(label, [...path, key], "accessor properties are unsupported");
+        }
+        if (!descriptor.enumerable) {
+          throw invalidJson(label, [...path, key], "non-enumerable array elements are unsupported");
         }
         result[index] = copy(descriptor.value, [...path, key]);
       }
@@ -180,6 +262,9 @@ function jsonEqual(left, right) {
 }
 
 function validateRuleArray(rules) {
+  if (types.isProxy(rules)) {
+    throw new TypeError("normalizer rules must not be a Proxy");
+  }
   if (!Array.isArray(rules) || Object.getPrototypeOf(rules) !== Array.prototype) {
     throw new TypeError("normalizer rules must be an array");
   }
@@ -189,7 +274,13 @@ function validateRuleArray(rules) {
     const descriptor = Object.getOwnPropertyDescriptor(rules, String(index));
     if (descriptor === undefined) throw new TypeError("normalizer rules must not be sparse");
     if (!("value" in descriptor)) throw new TypeError("normalizer rule accessors are unsupported");
+    if (!descriptor.enumerable) {
+      throw new TypeError("normalizer rule array elements must be enumerable");
+    }
     const metadata = descriptor.value;
+    if (metadata !== null && typeof metadata === "object" && types.isProxy(metadata)) {
+      throw new TypeError(`normalizer rule ${index} must not be a Proxy`);
+    }
     if (
       metadata === null ||
       typeof metadata !== "object" ||
@@ -222,6 +313,9 @@ function validateRuleArray(rules) {
     if (typeof metadata.normalize !== "function") {
       throw new TypeError(`normalizer '${metadata.name}' must provide normalize(value, context)`);
     }
+    if (types.isProxy(metadata.normalize)) {
+      throw new TypeError(`normalizer '${metadata.name}' normalize function must not be a Proxy`);
+    }
     validated.push({
       name: metadata.name,
       normalize: metadata.normalize,
@@ -252,6 +346,9 @@ function decodePatternToken(rawToken, pattern) {
 }
 
 function validatePathPatterns(name, paths) {
+  if (types.isProxy(paths)) {
+    throw new TypeError(`normalizer '${name}' paths must not be a Proxy`);
+  }
   if (!Array.isArray(paths) || Object.getPrototypeOf(paths) !== Array.prototype || paths.length === 0) {
     throw new TypeError(`normalizer '${name}' paths must be a non-empty array`);
   }
@@ -262,6 +359,9 @@ function validatePathPatterns(name, paths) {
     if (descriptor === undefined) throw new TypeError(`normalizer '${name}' paths must not be sparse`);
     if (!("value" in descriptor) || typeof descriptor.value !== "string") {
       throw new TypeError(`normalizer '${name}' path ${index} must be a string data property`);
+    }
+    if (!descriptor.enumerable) {
+      throw new TypeError(`normalizer '${name}' path ${index} must be enumerable`);
     }
     const pattern = descriptor.value;
     if (seen.has(pattern)) throw new TypeError(`duplicate normalizer path '${pattern}'`);
@@ -311,7 +411,141 @@ function primitiveIdentity(value) {
   return `${typeof value}:${String(value)}`;
 }
 
+function isWhitespace(character) {
+  return /\s/u.test(character);
+}
+
+function isLeapYear(year) {
+  return year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+}
+
+function isTimestampSource(value) {
+  const match = TIMESTAMP_SOURCE_PATTERN.exec(value);
+  if (match === null) return false;
+  const [, yearText, monthText, dayText, hourText, minuteText, secondText, offsetHourText, offsetMinuteText] = match;
+  const year = Number(yearText);
+  const month = Number(monthText);
+  const day = Number(dayText);
+  const hour = Number(hourText);
+  const minute = Number(minuteText);
+  const second = Number(secondText);
+  const days = [31, isLeapYear(year) ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  if (month < 1 || month > 12 || day < 1 || day > days[month - 1]) return false;
+  if (hour > 23 || minute > 59 || second > 59) return false;
+  if (offsetHourText === undefined) return true;
+  return Number(offsetHourText) <= 23 && Number(offsetMinuteText) <= 59;
+}
+
+function isNumericTimestampSource(value) {
+  if (!Number.isSafeInteger(value)) return false;
+  return (
+    (value >= EPOCH_SECONDS_MIN && value <= EPOCH_SECONDS_MAX) ||
+    (value >= EPOCH_MILLISECONDS_MIN && value <= EPOCH_MILLISECONDS_MAX)
+  );
+}
+
+function hasNonSeparator(value, start) {
+  return /[^/\\]/u.test(value.slice(start));
+}
+
+function isFileUriPathSource(value) {
+  const path = value.slice("file:///".length);
+  if (!/[^/\\]/u.test(path)) return false;
+  return !/^[A-Za-z]:[/\\]*$/u.test(path);
+}
+
+function isTemporaryPathSource(value) {
+  if (
+    value.length === 0 ||
+    /[\u0000-\u001f\u007f]/u.test(value) ||
+    RESERVED_PLACEHOLDER_PATTERN.test(value)
+  ) {
+    return false;
+  }
+  if (value.startsWith("file:///")) return isFileUriPathSource(value);
+  if (value.startsWith("/") && !value.startsWith("//")) return hasNonSeparator(value, 1);
+  if (/^[A-Za-z]:[\\/]/u.test(value)) return hasNonSeparator(value, 3);
+  return /^\\\\[^\\/]+\\[^\\/]+(?:\\.*)?$/u.test(value);
+}
+
+function validateStringPlaceholder(name, placeholder, index) {
+  if (!STRING_PLACEHOLDER_PATTERNS[name].test(placeholder)) {
+    throw new TypeError(
+      `normalizer '${name}' mapping ${index} has an invalid reserved placeholder`,
+    );
+  }
+}
+
+function validateBuiltinMapping(name, source, placeholder, index) {
+  if (name === "temp-paths") {
+    if (typeof source !== "string" || !isTemporaryPathSource(source)) {
+      throw new TypeError(
+        `normalizer '${name}' mapping ${index} source must be a non-root absolute path or file URI`,
+      );
+    }
+    validateStringPlaceholder(name, placeholder, index);
+    return;
+  }
+  if (name === "generated-uuids") {
+    if (typeof source !== "string" || !UUID_SOURCE_PATTERN.test(source)) {
+      throw new TypeError(
+        `normalizer '${name}' mapping ${index} source must be a canonical UUID`,
+      );
+    }
+    validateStringPlaceholder(name, placeholder, index);
+    return;
+  }
+  if (name === "timestamps") {
+    if (typeof source === "string") {
+      if (!isTimestampSource(source)) {
+        throw new TypeError(
+          `normalizer '${name}' mapping ${index} source must be an RFC3339 timestamp`,
+        );
+      }
+      validateStringPlaceholder(name, placeholder, index);
+      return;
+    }
+    if (
+      typeof source !== "number" ||
+      !isNumericTimestampSource(source) ||
+      !Number.isSafeInteger(placeholder) ||
+      placeholder < Number.MIN_SAFE_INTEGER ||
+      placeholder > NUMERIC_TIMESTAMP_PLACEHOLDER_MAX
+    ) {
+      throw new TypeError(
+        `normalizer '${name}' mapping ${index} numeric source or placeholder is outside the timestamp range`,
+      );
+    }
+    return;
+  }
+  if (typeof source === "string") {
+    if (!STRING_PORT_SOURCE_PATTERN.test(source) || Number(source) > 65535) {
+      throw new TypeError(
+        `normalizer '${name}' mapping ${index} source must be a canonical port from 1 through 65535`,
+      );
+    }
+    validateStringPlaceholder(name, placeholder, index);
+    return;
+  }
+  if (
+    typeof source !== "number" ||
+    !Number.isInteger(source) ||
+    source < 1 ||
+    source > 65535 ||
+    !Number.isInteger(placeholder) ||
+    placeholder < -65535 ||
+    placeholder > -1
+  ) {
+    throw new TypeError(
+      "loopback-port numeric mappings must use source ports from 1 through 65535 and placeholders from -65535 through -1",
+    );
+  }
+}
+
 function validateMappingEntries(name, entries) {
+  if (types.isProxy(entries)) {
+    throw new TypeError(`normalizer '${name}' mapping must not be a Proxy`);
+  }
   if (!Array.isArray(entries) || Object.getPrototypeOf(entries) !== Array.prototype) {
     throw new TypeError(`normalizer '${name}' mapping must be an array`);
   }
@@ -321,7 +555,16 @@ function validateMappingEntries(name, entries) {
   for (let index = 0; index < entries.length; index += 1) {
     const descriptor = Object.getOwnPropertyDescriptor(entries, String(index));
     if (descriptor === undefined) throw new TypeError(`normalizer '${name}' mapping must not be sparse`);
+    if (!("value" in descriptor)) {
+      throw new TypeError(`normalizer '${name}' mapping ${index} must be a data property`);
+    }
+    if (!descriptor.enumerable) {
+      throw new TypeError(`normalizer '${name}' mapping ${index} must be enumerable`);
+    }
     const entry = descriptor.value;
+    if (entry !== null && typeof entry === "object" && types.isProxy(entry)) {
+      throw new TypeError(`normalizer '${name}' mapping ${index} must not be a Proxy`);
+    }
     if (entry === null || typeof entry !== "object" || Array.isArray(entry)) {
       throw new TypeError(`normalizer '${name}' mapping ${index} must be an object`);
     }
@@ -340,26 +583,8 @@ function validateMappingEntries(name, entries) {
     if (sourceKind === "array" || sourceKind === "object" || sourceKind === "null") {
       throw new TypeError(`normalizer '${name}' mapping ${index} must use primitive values`);
     }
-    if (
-      BUILTIN_NORMALIZER_NAMES.has(name) &&
-      name !== "loopback-ports" &&
-      (sourceKind !== "string" || source.length === 0 || placeholder.length === 0)
-    ) {
-      throw new TypeError(`normalizer '${name}' mapping ${index} must use non-empty strings`);
-    }
-    if (name === "loopback-ports") {
-      if (sourceKind !== "string" && sourceKind !== "number") {
-        throw new TypeError("loopback-port mappings must use strings or numbers");
-      }
-      if (
-        sourceKind === "number" &&
-        (!Number.isInteger(source) || !Number.isInteger(placeholder) || source < 1 || source > 65535 || placeholder < 1 || placeholder > 65535)
-      ) {
-        throw new TypeError("loopback-port numeric mappings must use integer ports from 1 through 65535");
-      }
-      if (sourceKind === "string" && (source.length === 0 || placeholder.length === 0)) {
-        throw new TypeError("loopback-port string mappings must be non-empty");
-      }
+    if (BUILTIN_NORMALIZER_NAMES.has(name)) {
+      validateBuiltinMapping(name, source, placeholder, index);
     }
     const sourceIdentity = primitiveIdentity(source);
     const placeholderIdentity = primitiveIdentity(placeholder);
@@ -403,21 +628,64 @@ function prepareContext(context, knownRuleNames) {
   };
 }
 
-function leftBoundaryMatches(name, text, start) {
-  if (start === 0 || name === "temp-paths") return true;
+function pathLeftBoundaryMatches(text, source, start) {
+  if (start === 0) return true;
+  if (source.startsWith("/") && text.slice(0, start).endsWith("file://")) return true;
   const character = text[start - 1];
-  if (name === "loopback-ports") return !/[0-9]/u.test(character);
-  if (name === "generated-uuids") return !/[0-9A-Za-z-]/u.test(character);
-  return !/[0-9A-Za-z]/u.test(character);
+  return isWhitespace(character) || PATH_LEFT_DELIMITERS.has(character);
 }
 
-function rightBoundaryMatches(name, text, end) {
-  if (end === text.length) return true;
+function pathRightBoundaryMatches(text, source, end) {
+  if (end === text.length || source.endsWith("/") || source.endsWith("\\")) return true;
   const character = text[end];
-  if (name === "temp-paths") return /[\\/?#&=,;:'"\s\])}]/u.test(character);
-  if (name === "loopback-ports") return !/[0-9]/u.test(character);
-  if (name === "generated-uuids") return !/[0-9A-Za-z-]/u.test(character);
-  return !/[0-9A-Za-z]/u.test(character);
+  return isWhitespace(character) || PATH_RIGHT_DELIMITERS.has(character);
+}
+
+function tokenBoundaryMatches(text, start, end) {
+  const leftMatches = start === 0 || !IDENTIFIER_TOKEN_PATTERN.test(text[start - 1]);
+  const rightMatches = end === text.length || !IDENTIFIER_TOKEN_PATTERN.test(text[end]);
+  return leftMatches && rightMatches;
+}
+
+function loopbackHostBoundaryMatches(text, hostStart) {
+  if (hostStart === 0) return true;
+  const character = text[hostStart - 1];
+  if (character === "/") {
+    return hostStart >= 2 && text[hostStart - 2] === "/";
+  }
+  return isWhitespace(character) || LOOPBACK_HOST_LEFT_DELIMITERS.has(character);
+}
+
+function loopbackPortMatches(text, source, start, end) {
+  if (start === 0 && end === text.length) return true;
+  if (start === 0 || text[start - 1] !== ":") return false;
+  if (end < text.length) {
+    const character = text[end];
+    if (!isWhitespace(character) && !ENDPOINT_RIGHT_DELIMITERS.has(character)) return false;
+  }
+  const hostEnd = start - 1;
+  const prefix = text.slice(0, hostEnd).toLowerCase();
+  return LOOPBACK_HOSTS.some((host) => {
+    if (!prefix.endsWith(host)) return false;
+    return loopbackHostBoundaryMatches(text, hostEnd - host.length);
+  });
+}
+
+function stringMappingMatchesAt(name, text, mapping, start) {
+  const { source } = mapping;
+  if (!text.startsWith(source, start)) return false;
+  const end = start + source.length;
+  if (!BUILTIN_NORMALIZER_NAMES.has(name)) {
+    return start === 0 && end === text.length;
+  }
+  if (name === "temp-paths") {
+    return (
+      pathLeftBoundaryMatches(text, source, start) &&
+      pathRightBoundaryMatches(text, source, end)
+    );
+  }
+  if (name === "loopback-ports") return loopbackPortMatches(text, source, start, end);
+  return tokenBoundaryMatches(text, start, end);
 }
 
 function replaceDeclaredSubstrings(name, value, mappings) {
@@ -433,11 +701,9 @@ function replaceDeclaredSubstrings(name, value, mappings) {
   let result = "";
   let index = 0;
   while (index < value.length) {
-    const mapping = stringMappings.find(({ source }) => {
-      if (!value.startsWith(source, index)) return false;
-      const end = index + source.length;
-      return leftBoundaryMatches(name, value, index) && rightBoundaryMatches(name, value, end);
-    });
+    const mapping = stringMappings.find((candidate) => (
+      stringMappingMatchesAt(name, value, candidate, index)
+    ));
     if (mapping === undefined) {
       result += value[index];
       index += 1;
@@ -455,6 +721,103 @@ function normalizePrimitive(name, value, mappings) {
   return exact === undefined ? value : exact.placeholder;
 }
 
+function primitiveContainsMappingSource(name, value, mapping) {
+  if (typeof mapping.source !== typeof value) return false;
+  if (typeof value !== "string" || !BUILTIN_NORMALIZER_NAMES.has(name)) {
+    return Object.is(mapping.source, value);
+  }
+  for (let index = 0; index <= value.length - mapping.source.length; index += 1) {
+    if (stringMappingMatchesAt(name, value, mapping, index)) return true;
+  }
+  return false;
+}
+
+function primitiveContainsPlaceholder(value, placeholder) {
+  if (typeof value !== typeof placeholder) return false;
+  if (typeof value !== "string") return Object.is(value, placeholder);
+  return placeholder.length === 0 ? value.length === 0 : value.includes(placeholder);
+}
+
+function semanticTreeContains(value, predicate) {
+  if (Array.isArray(value)) return value.some((entry) => semanticTreeContains(entry, predicate));
+  if (value !== null && typeof value === "object") {
+    return Object.keys(value).some((key) => semanticTreeContains(value[key], predicate));
+  }
+  return predicate(value);
+}
+
+function assertMappingOccurrencesAreSafe(value, pipeline) {
+  for (const { rule, mappings } of pipeline) {
+    for (const mapping of mappings) {
+      const sourceOccurs = semanticTreeContains(value, (entry) => (
+        primitiveContainsMappingSource(rule.name, entry, mapping)
+      ));
+      if (!sourceOccurs) continue;
+      const placeholderOccurs = semanticTreeContains(value, (entry) => (
+        primitiveContainsPlaceholder(entry, mapping.placeholder)
+      ));
+      if (placeholderOccurs) {
+        throw new TypeError(
+          `normalizer '${rule.name}' source and placeholder coexist in scenario data`,
+        );
+      }
+    }
+  }
+}
+
+function preparePipelineMappings(rules, replacements) {
+  const pipeline = rules.map((rule) => ({
+    rule,
+    mappings: validateMappingEntries(rule.name, replacements[rule.name] ?? []),
+  }));
+  const sourceOwners = new Map();
+  const placeholderOwners = new Map();
+
+  for (const { rule, mappings } of pipeline) {
+    for (const mapping of mappings) {
+      const sourceIdentity = primitiveIdentity(mapping.source);
+      const placeholderIdentity = primitiveIdentity(mapping.placeholder);
+      if (sourceOwners.has(sourceIdentity)) {
+        throw new TypeError(
+          `normalizer pipeline has duplicate source mappings in '${sourceOwners.get(sourceIdentity)}' and '${rule.name}'`,
+        );
+      }
+      if (placeholderOwners.has(placeholderIdentity)) {
+        throw new TypeError(
+          `normalizer pipeline has duplicate placeholders in '${placeholderOwners.get(placeholderIdentity)}' and '${rule.name}'`,
+        );
+      }
+      if (placeholderOwners.has(sourceIdentity) || sourceOwners.has(placeholderIdentity)) {
+        throw new TypeError("normalizer pipeline source and placeholder identities collide");
+      }
+      sourceOwners.set(sourceIdentity, rule.name);
+      placeholderOwners.set(placeholderIdentity, rule.name);
+    }
+  }
+
+  for (const producer of pipeline) {
+    for (const produced of producer.mappings) {
+      for (const consumer of pipeline) {
+        for (const consumed of consumer.mappings) {
+          if (
+            primitiveContainsMappingSource(
+              consumer.rule.name,
+              produced.placeholder,
+              consumed,
+            )
+          ) {
+            throw new TypeError(
+              `normalizer '${producer.rule.name}' placeholder can be consumed by '${consumer.rule.name}'`,
+            );
+          }
+        }
+      }
+    }
+  }
+
+  return pipeline;
+}
+
 function mapJsonPrimitives(value, transform) {
   if (Array.isArray(value)) return value.map((entry) => mapJsonPrimitives(entry, transform));
   if (value !== null && typeof value === "object") {
@@ -470,9 +833,14 @@ function mapJsonPrimitives(value, transform) {
 export function createMappedNormalizerRule(name) {
   const paths = Object.freeze(["/**"]);
   const normalize = Object.freeze((value, context) => {
-    const entries = context.replacements?.[name] ?? [];
+    const isolatedValue = copyJsonValue(value, `normalizer '${name}' value`);
+    const isolatedContext = copyJsonValue(context, `normalizer '${name}' context`);
+    const entries = isolatedContext.replacements?.[name] ?? [];
     const mappings = validateMappingEntries(name, entries);
-    return mapJsonPrimitives(value, (entry) => normalizePrimitive(name, entry, mappings));
+    return mapJsonPrimitives(
+      isolatedValue,
+      (entry) => normalizePrimitive(name, entry, mappings),
+    );
   });
   return Object.freeze({ name, paths, normalize });
 }
@@ -513,17 +881,6 @@ function assertSameStructure(before, after, path = []) {
   }
 }
 
-function collectPrimitiveValues(value, output = new Set()) {
-  if (Array.isArray(value)) {
-    for (const entry of value) collectPrimitiveValues(entry, output);
-  } else if (value !== null && typeof value === "object") {
-    for (const key of Object.keys(value)) collectPrimitiveValues(value[key], output);
-  } else {
-    output.add(primitiveIdentity(value));
-  }
-  return output;
-}
-
 function collectChangedLeaves(before, after, path = [], output = []) {
   const kind = jsonKind(before);
   if (kind === "array") {
@@ -541,15 +898,6 @@ function collectChangedLeaves(before, after, path = [], output = []) {
 }
 
 function assertRuleChangesAreReviewed(rule, before, after, mappings) {
-  const originalValues = collectPrimitiveValues(before);
-  for (const { placeholder } of mappings) {
-    if (originalValues.has(primitiveIdentity(placeholder))) {
-      throw new TypeError(
-        `normalizer '${rule.name}' placeholder already exists in scenario data and could copy future data`,
-      );
-    }
-  }
-
   for (const change of collectChangedLeaves(before, after)) {
     if (!rule.paths.some((pattern) => patternMatches(pattern, change.path))) {
       throw new TypeError(
@@ -570,10 +918,10 @@ export function applyNormalizerRules(records, rules, context = {}, knownRuleName
   const validatedRules = validateRuleArray(rules);
   const allKnownNames = knownRuleNames ?? validatedRules.map(({ name }) => name);
   const preparedContext = prepareContext(context, allKnownNames);
+  const pipeline = preparePipelineMappings(validatedRules, preparedContext.replacements);
+  assertMappingOccurrencesAreSafe(current, pipeline);
 
-  for (const reviewedRule of validatedRules) {
-    const entries = preparedContext.replacements[reviewedRule.name] ?? [];
-    const mappings = validateMappingEntries(reviewedRule.name, entries);
+  for (const { rule: reviewedRule, mappings } of pipeline) {
     const before = copyJsonValue(current, `normalizer '${reviewedRule.name}' input`);
     const isolatedInput = copyJsonValue(current, `normalizer '${reviewedRule.name}' input`);
     let returned;

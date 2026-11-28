@@ -33,7 +33,8 @@ function selectDeclaredRules(names) {
 }
 
 export function applyDeclaredNormalizers(records, names, context = {}) {
-  return applyNormalizerRules(records, selectDeclaredRules(names), context, NORMALIZER_NAMES);
+  const selectedRules = selectDeclaredRules(names);
+  return applyNormalizerRules(records, selectedRules, context, NORMALIZER_NAMES);
 }
 
 export function compareScenarioCell(oracle, candidate, contract) {
