@@ -31,7 +31,7 @@ fn compact_message_releases_unselected_replay_bytes_and_preserves_wire_fields() 
     let source = Arc::new(bytes);
     let weak_source = Arc::downgrade(&source);
     let original = AgentMessage::from_shared_raw_json(source.clone(), range).unwrap();
-    let compact = original.compact_replay_source();
+    let compact = original.compact_replay_source_with_max_depth(8).unwrap();
 
     assert_eq!(compact.as_standard(), original.as_standard());
     assert_eq!(compact.display_text(), Some("original input"));

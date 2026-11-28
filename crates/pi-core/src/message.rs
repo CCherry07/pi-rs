@@ -35,25 +35,28 @@ impl Message {
     /// Projects an agent-level extension message into the provider message
     /// vocabulary. Custom messages intentionally remain distinct in agent
     /// state, lifecycle events, and session storage until this seam.
-    pub fn into_provider_message(self) -> Self {
+    pub fn into_provider_message_with_max_depth(
+        self,
+        max_depth: usize,
+    ) -> Result<Self, serde_json::Error> {
         match self {
             Self::Custom(message) => {
                 let (content, timestamp_ms) = match Arc::try_unwrap(message) {
-                    Ok(message) => (message.content.into_blocks(), message.timestamp_ms),
+                    Ok(message) => {
+                        crate::json::to_vec_with_max_depth(&message.content, max_depth)?;
+                        (message.content.into_blocks(), message.timestamp_ms)
+                    }
                     Err(message) => (
-                        message
-                            .content
-                            .to_blocks_with_max_depth(usize::MAX)
-                            .expect("pi-core custom message content always serializes to JSON"),
+                        message.content.to_blocks_with_max_depth(max_depth)?,
                         message.timestamp_ms,
                     ),
                 };
-                Self::User(UserMessage {
+                Ok(Self::User(UserMessage {
                     content,
                     timestamp_ms,
-                })
+                }))
             }
-            message => message,
+            message => Ok(message),
         }
     }
 }

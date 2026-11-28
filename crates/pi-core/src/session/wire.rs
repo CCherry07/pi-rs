@@ -96,6 +96,24 @@ fn display_text_from_value(value: &Value) -> Option<String> {
 }
 
 impl AgentMessage {
+    pub fn from_message_with_max_depth(
+        message: Message,
+        max_depth: usize,
+    ) -> Result<Self, SessionWireError> {
+        match message {
+            message @ Message::Custom(_) => {
+                let value = crate::json::to_value_with_max_depth(&message, max_depth)
+                    .map_err(invalid_json_payload)?;
+                Self::custom(value)
+            }
+            message => Ok(Self(Arc::new(AgentMessageKind::Standard {
+                message,
+                original: None,
+                display_text_cache: OnceLock::new(),
+            }))),
+        }
+    }
+
     pub fn custom(value: Value) -> Result<Self, SessionWireError> {
         let role = value
             .as_object()
@@ -266,13 +284,6 @@ impl AgentMessage {
         Self::from_shared_raw_json_with_max_depth(bytes, range, max_depth)
     }
 
-    /// Compatibility wrapper for messages already admitted by a finite-depth wire owner.
-    #[doc(hidden)]
-    pub fn compact_replay_source(&self) -> Self {
-        self.compact_replay_source_with_max_depth(usize::MAX)
-            .expect("an admitted replay message remains valid when detached")
-    }
-
     pub fn with_display_text_with_max_depth(
         message: Message,
         display_text: impl Into<String>,
@@ -297,14 +308,6 @@ impl AgentMessage {
         );
         let range = 0..bytes.len();
         Self::from_shared_raw_json_with_max_depth(bytes, range, max_depth)
-    }
-
-    /// Compatibility wrapper for callers whose typed message has already passed admission.
-    pub fn with_display_text(
-        message: Message,
-        display_text: impl Into<String>,
-    ) -> Result<Self, SessionWireError> {
-        Self::with_display_text_with_max_depth(message, display_text, usize::MAX)
     }
 
     pub fn display_text(&self) -> Option<&str> {
@@ -333,23 +336,6 @@ impl PartialEq for AgentMessage {
                 AgentMessageKind::Custom { value: right, .. },
             ) => left == right,
             _ => false,
-        }
-    }
-}
-
-impl From<Message> for AgentMessage {
-    fn from(message: Message) -> Self {
-        match message {
-            Message::Custom(_) => {
-                let value = crate::json::to_value_with_max_depth(&message, usize::MAX)
-                    .expect("pi-core custom messages always serialize to JSON");
-                Self::custom(value).expect("pi-core custom messages always contain a role")
-            }
-            message => Self(Arc::new(AgentMessageKind::Standard {
-                message,
-                original: None,
-                display_text_cache: OnceLock::new(),
-            })),
         }
     }
 }
@@ -456,10 +442,6 @@ impl SystemMessageSnapshot {
         Self::new(AgentMessage::from_shared_raw_json_with_max_depth(
             bytes, range, max_depth,
         )?)
-    }
-
-    pub fn with_timestamp(&self, timestamp_ms: i64) -> Result<Self, SessionWireError> {
-        self.with_timestamp_with_max_depth(timestamp_ms, usize::MAX)
     }
 }
 

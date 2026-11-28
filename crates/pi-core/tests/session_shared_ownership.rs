@@ -23,6 +23,20 @@ fn nested_value(depth: usize) -> Value {
     .unwrap()
 }
 
+fn custom_tool_message(argument_depth: usize) -> Message {
+    Message::custom(CustomMessage {
+        custom_type: "depth-boundary".into(),
+        content: CustomMessageContent::Blocks(vec![ContentBlock::ToolCall(ToolCall::new(
+            "call-depth",
+            "depth_tool",
+            nested_value(argument_depth),
+        ))]),
+        display: false,
+        details: None,
+        timestamp_ms: 1,
+    })
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct OwnedProvisionedEntry<'a> {
@@ -143,7 +157,10 @@ fn deep_custom_message_round_trips_without_recursive_content_or_details_clone() 
                 .unwrap()
             );
 
-            let Message::User(projected) = rebuilt.into_provider_message() else {
+            let Message::User(projected) = rebuilt
+                .into_provider_message_with_max_depth(DEEP_MESSAGE_MAX_DEPTH)
+                .unwrap()
+            else {
                 panic!("custom messages must project to provider user messages");
             };
             let ContentBlock::ToolCall(projected_call) = &projected.content[0] else {
@@ -163,6 +180,58 @@ fn deep_custom_message_round_trips_without_recursive_content_or_details_clone() 
                 )
                 .unwrap()
             );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn shared_custom_provider_projection_accepts_512_and_rejects_513() {
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            // The projected blocks array and tool-call object contribute two containers.
+            let accepted = custom_tool_message(510);
+            let accepted_owner = accepted.clone();
+            let Message::Custom(shared) = &accepted else {
+                panic!("the fixture must be custom");
+            };
+            assert_eq!(Arc::strong_count(shared), 2);
+            assert!(accepted.into_provider_message_with_max_depth(512).is_ok());
+            drop(accepted_owner);
+
+            let rejected = custom_tool_message(511);
+            let rejected_owner = rejected.clone();
+            let Message::Custom(shared) = &rejected else {
+                panic!("the fixture must be custom");
+            };
+            assert_eq!(Arc::strong_count(shared), 2);
+            let error = rejected
+                .into_provider_message_with_max_depth(512)
+                .unwrap_err();
+            assert!(error.to_string().contains("limit of 512"));
+            drop(rejected_owner);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn custom_message_to_agent_conversion_accepts_512_and_rejects_513() {
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            // The custom-message object, blocks array, and tool-call object contribute three
+            // containers around the argument value.
+            let accepted =
+                AgentMessage::from_message_with_max_depth(custom_tool_message(509), 512).unwrap();
+            assert_eq!(accepted.role(), "custom");
+
+            let error = AgentMessage::from_message_with_max_depth(custom_tool_message(510), 512)
+                .unwrap_err();
+            assert!(error.to_string().contains("limit of 512"));
         })
         .unwrap()
         .join()
