@@ -3,7 +3,7 @@
 //! Most product JSON continues to use serde_json's default recursion guard. Callers that
 //! intentionally accept deeper values must opt into these helpers with a finite structural depth.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// Decodes JSON after rejecting documents whose object/array nesting exceeds `max_depth`.
 ///
@@ -73,6 +73,61 @@ where
     from_slice_with_max_depth(&encoded, max_depth)
 }
 
+/// Copies a serializable value through the bounded, stack-safe JSON seam.
+pub fn clone_with_max_depth<T>(value: &T, max_depth: usize) -> Result<T, serde_json::Error>
+where
+    T: Serialize + DeserializeOwned,
+{
+    let encoded = to_vec_with_max_depth(value, max_depth)?;
+    from_slice_with_max_depth(&encoded, max_depth)
+}
+
+/// Compares serializable values by their bounded JSON projections.
+pub fn semantically_equal_with_max_depth<L, R>(
+    left: &L,
+    right: &R,
+    max_depth: usize,
+) -> Result<bool, serde_json::Error>
+where
+    L: ?Sized + Serialize,
+    R: ?Sized + Serialize,
+{
+    let left = to_value_with_max_depth(left, max_depth)?;
+    let right = to_value_with_max_depth(right, max_depth)?;
+    let mut pairs = vec![(&left, &right)];
+
+    while let Some((left, right)) = pairs.pop() {
+        match (left, right) {
+            (serde_json::Value::Null, serde_json::Value::Null) => {}
+            (serde_json::Value::Bool(left), serde_json::Value::Bool(right)) if left == right => {}
+            (serde_json::Value::Number(left), serde_json::Value::Number(right))
+                if left == right => {}
+            (serde_json::Value::String(left), serde_json::Value::String(right))
+                if left == right => {}
+            (serde_json::Value::Array(left), serde_json::Value::Array(right)) => {
+                if left.len() != right.len() {
+                    return Ok(false);
+                }
+                pairs.extend(left.iter().zip(right));
+            }
+            (serde_json::Value::Object(left), serde_json::Value::Object(right)) => {
+                if left.len() != right.len() {
+                    return Ok(false);
+                }
+                for (key, left) in left {
+                    let Some(right) = right.get(key) else {
+                        return Ok(false);
+                    };
+                    pairs.push((left, right));
+                }
+            }
+            _ => return Ok(false),
+        }
+    }
+
+    Ok(true)
+}
+
 fn check_depth(input: &[u8], max_depth: usize) -> Result<(), serde_json::Error> {
     let mut depth = 0usize;
     let mut in_string = false;
@@ -137,5 +192,41 @@ mod tests {
         // still rejected even when followed by an otherwise deeply nested value.
         let malformed = format!("]{}", nested_json(600));
         assert!(from_str_with_max_depth::<Value>(&malformed, 512).is_err());
+    }
+
+    #[test]
+    fn bounded_clone_copies_the_exact_depth_without_recursive_clone() {
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let value: Value = from_str_with_max_depth(&nested_json(512), 512).unwrap();
+                let copied = clone_with_max_depth(&value, 512).unwrap();
+                assert_eq!(copied, value);
+
+                let over_limit: Value = from_str_with_max_depth(&nested_json(513), 513).unwrap();
+                assert!(clone_with_max_depth(&over_limit, 512).is_err());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn semantic_equality_ignores_nested_object_insertion_order() {
+        let left: Value =
+            serde_json::from_str(r#"{"outer":{"first":1,"second":{"left":2,"right":3}},"tail":4}"#)
+                .unwrap();
+        let right: Value =
+            serde_json::from_str(r#"{"tail":4,"outer":{"second":{"right":3,"left":2},"first":1}}"#)
+                .unwrap();
+        assert!(semantically_equal_with_max_depth(&left, &right, 8).unwrap());
+
+        assert!(!semantically_equal_with_max_depth(&json!([1, 2]), &json!([2, 1]), 1).unwrap());
+    }
+
+    #[test]
+    fn semantic_equality_propagates_projection_errors() {
+        let over_limit: Value = from_str_with_max_depth(&nested_json(513), 513).unwrap();
+        assert!(semantically_equal_with_max_depth(&over_limit, &Value::Null, 512).is_err());
     }
 }
