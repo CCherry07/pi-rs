@@ -1,0 +1,2201 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pi-rs.dev/schemas/legacy-pi-core-manifest-v1.json",
+  "title": "Legacy Pi core conformance manifest v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "legacy",
+    "normalizers",
+    "scenarios"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "legacy": {
+      "$ref": "#/$defs/legacy"
+    },
+    "normalizers": {
+      "const": [
+        "temp-paths",
+        "generated-uuids",
+        "timestamps",
+        "loopback-ports"
+      ]
+    },
+    "scenarios": {
+      "type": "array",
+      "minItems": 48,
+      "maxItems": 48,
+      "items": {
+        "$ref": "#/$defs/scenarioDefinition"
+      }
+    }
+  },
+  "$defs": {
+    "legacy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "repository",
+        "commit"
+      ],
+      "properties": {
+        "repository": {
+          "const": "https://github.com/earendil-works/pi.git"
+        },
+        "commit": {
+          "const": "2126569de40d5595dd3f41f7af126001f04c1de0"
+        }
+      }
+    },
+    "variantDefinition": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "contract"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "contract": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "cellDeclaration": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "variants",
+        "endpoints",
+        "platforms",
+        "acceptanceKind",
+        "evidenceState"
+      ],
+      "properties": {
+        "variants": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "endpoints": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "legacy-node",
+              "rust-standalone",
+              "rust-node",
+              "rust-acp"
+            ]
+          }
+        },
+        "platforms": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "linux",
+              "macos",
+              "windows"
+            ]
+          }
+        },
+        "acceptanceKind": {
+          "enum": [
+            "dual",
+            "product-divergence"
+          ]
+        },
+        "evidenceState": {
+          "enum": [
+            "S",
+            "O",
+            "R",
+            "D",
+            "P",
+            "Blocked",
+            "Failed"
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "acceptanceKind": {
+                "const": "dual"
+              }
+            },
+            "required": [
+              "acceptanceKind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "evidenceState": {
+                "const": "D"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "acceptanceKind": {
+                "const": "product-divergence"
+              }
+            },
+            "required": [
+              "acceptanceKind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "evidenceState": {
+                "const": "P"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "endpoints": {
+                "contains": {
+                  "const": "rust-acp"
+                }
+              }
+            },
+            "required": [
+              "endpoints"
+            ]
+          },
+          "then": {
+            "properties": {
+              "acceptanceKind": {
+                "const": "product-divergence"
+              },
+              "evidenceState": {
+                "const": "P"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "scenarioDefinition": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "group",
+        "contract",
+        "variants",
+        "cells",
+        "fixtures",
+        "driver",
+        "normalizers",
+        "owningTests"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^C(?:0[1-9]|1[0-2])-[0-9]{2}$"
+        },
+        "group": {
+          "type": "string",
+          "pattern": "^C(?:0[1-9]|1[0-2])$"
+        },
+        "contract": {
+          "type": "string",
+          "minLength": 1
+        },
+        "variants": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/variantDefinition"
+          }
+        },
+        "cells": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/cellDeclaration"
+          }
+        },
+        "fixtures": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "driver": {
+          "type": "string",
+          "minLength": 1
+        },
+        "normalizers": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "temp-paths",
+              "generated-uuids",
+              "timestamps",
+              "loopback-ports"
+            ]
+          }
+        },
+        "owningTests": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "divergence": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "cells": {
+                "contains": {
+                  "properties": {
+                    "acceptanceKind": {
+                      "const": "product-divergence"
+                    }
+                  },
+                  "required": [
+                    "acceptanceKind"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "cells"
+            ]
+          },
+          "then": {
+            "required": [
+              "divergence"
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "x-requiredScenarioMatrix": [
+    {
+      "id": "C01-01",
+      "group": "C01",
+      "contract": "Clean start with isolated HOME, agent directory, working directory, and deterministic settings.",
+      "variants": [
+        "clean-isolated-launch"
+      ],
+      "cells": [
+        {
+          "variants": [
+            "clean-isolated-launch"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux",
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ]
+    },
+    {
+      "id": "C01-02",
+      "group": "C01",
+      "contract": "Trusted-project precedence and remembered nearest-ancestor trust.",
+      "variants": [
+        "trusted-project-precedence",
+        "remembered-trust"
+      ],
+      "cells": [
+        {
+          "variants": [
+            "trusted-project-precedence",
+            "remembered-trust"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux",
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ]
+    },
+    {
+      "id": "C01-03",
+      "group": "C01",
+      "contract": "Rejected and untrusted projects remain isolated from project resources.",
+      "variants": [
+        "rejected-project-isolation",
+        "untrusted-project-isolation"
+      ],
+      "cells": [
+        {
+          "variants": [
+            "rejected-project-isolation",
+            "untrusted-project-isolation"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux",
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ]
+    },
+    {
+      "id": "C01-04",
+      "group": "C01",
+      "contract": "Disable flags, offline behavior, and malformed optional configuration diagnostics.",
+      "variants": [
+        "no-extensions",
+        "no-mcp",
+        "no-tools",
+        "offline",
+        "malformed-optional-config"
+      ],
+      "cells": [
+        {
+          "variants": [
+            "no-extensions",
+            "no-mcp",
+            "no-tools",
+            "offline",
+            "malformed-optional-config"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux",
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ]
+    },
+    {
+      "id": "C02-01",
+      "group": "C02",
+      "contract": "Text streaming and terminal response metadata.",
+      "variants": [
+        "text-stream",
+        "terminal-metadata"
+      ],
+      "cells": [
+        {
+          "variants": [
+            "text-stream",
+            "terminal-metadata"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ]
+    },
+    {
+      "id": "C02-02",
+      "group": "C02",
+      "contract": "Serial and parallel-safe tool continuation.",
+      "variants": [
+        "serial-tool-continuation",
+        "parallel-tool-continuation"
+      ],
+      "cells": [
+        {
+          "variants": [
+            "serial-tool-continuation",
+            "parallel-tool-continuation"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ]
+    },
+    {
+      "id": "C02-03",
+      "group": "C02",
+      "contract": "Transient and permanent provider failure with bounded retry.",
+      "variants": [
+        "transient-provider-failure",
+        "permanent-provider-failure",
+        "bounded-retry"
+      ],
+      "cells": [
+        {
+          "variants": [
+            "transient-provider-failure",
+            "permanent-provider-failure",
+            "bounded-retry"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ]
+    },
+    {
+      "id": "C02-04",
+      "group": "C02",
+      "contract": "Pre-header and mid-stream cancellation plus context overflow.",
+      "variants": [
+        "pre-header-cancellation",
+        "mid-stream-cancellation",
+        "context-overflow"
+      ],
+      "cells": [
+        {
+          "variants": [
+            "pre-header-cancellation",
+            "mid-stream-cancellation",
+            "context-overflow"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ]
+    },
+    {
+      "id": "C03-01",
+      "group": "C03",
+      "contract": "Filesystem mutation across every supported path form.",
+      "variants": [
+        "filesystem-mutation",
+        "relative-path",
+        "parent-relative-path",
+        "home-relative-path",
+        "absolute-path"
+      ],
+      "cells": [
+        {
+          "variants": [
+            "filesystem-mutation",
+            "relative-path",
+            "parent-relative-path",
+            "home-relative-path",
+            "absolute-path"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux",
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        },
+        {
+          "variants": [
+            "filesystem-mutation",
+            "relative-path",
+            "parent-relative-path",
+            "home-relative-path",
+            "absolute-path"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "windows"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ]
+    },
+    {
+      "id": "C03-02",
+      "group": "C03",
+      "contract": "Search ordering, context, and truncation.",
+      "variants": [
+        "search-ordering",
+        "search-context",
+        "search-truncation"
+      ],
+      "cells": [
+        {
+          "variants": [
+            "search-ordering",
+            "search-context",
+            "search-truncation"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux",
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ]
+    },
+    {
+      "id": "C03-03",
+      "group": "C03",
+      "contract": "Shell streaming, exit, timeout, cancellation, and descendant cleanup.",
+      "variants": [
+        "shell-stream",
+        "shell-exit",
+        "shell-timeout",
+        "shell-cancel",
+        "descendant-cleanup",
+        "powershell"
+      ],
+      "cells": [
+        {
+          "variants": [
+            "shell-stream",
+            "shell-exit",
+            "shell-timeout",
+            "shell-cancel",
+            "descendant-cleanup",
+            "powershell"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux",
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        },
+        {
+          "variants": [
+            "powershell"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "windows"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ]
+    },
+    {
+      "id": "C03-04",
+      "group": "C03",
+      "contract": "Image input and tool-result image normalization.",
+      "variants": [
+        "image-input",
+        "tool-result-image-normalization"
+      ],
+      "cells": [
+        {
+          "variants": [
+            "image-input",
+            "tool-result-image-normalization"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux",
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ]
+    },
+    {
+      "id": "C04-01",
+      "group": "C04",
+      "contract": "Lazy session materialization.",
+      "variants": [
+        "lazy-materialization"
+      ],
+      "cells": [
+        {
+          "variants": [
+            "lazy-materialization"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux",
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ]
+    },
+    {
+      "id": "C04-02",
+      "group": "C04",
+      "contract": "Interrupted assistant and tool-pair repair.",
+      "variants": [
+        "interrupted-assistant-repair",
+        "interrupted-tool-pair-repair"
+      ],
+      "cells": [
+        {
+          "variants": [
+            "interrupted-assistant-repair",
+            "interrupted-tool-pair-repair"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux",
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ]
+    },
+    {
+      "id": "C04-03",
+      "group": "C04",
+      "contract": "Native v4 session reopen.",
+      "variants": [
+        "native-v4-reopen"
+      ],
+      "cells": [
+        {
+          "variants": [
+            "native-v4-reopen"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux",
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ]
+    },
+    {
+      "id": "C04-04",
+      "group": "C04",
+      "contract": "Reviewed Legacy v1, v2, and v3 migration fixtures.",
+      "variants": [
+        "legacy-v1-migration",
+        "legacy-v2-migration",
+        "legacy-v3-migration"
+      ],
+      "cells": [
+        {
+          "variants": [
+            "legacy-v1-migration",
+            "legacy-v2-migration",
+            "legacy-v3-migration"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux",
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ]
+    },
+    {
+      "id": "C04-05",
+      "group": "C04",
+      "contract": "New, resume, fork, tree, label, and naming transitions.",
+      "variants": [
+        "new-session",
+        "resume-session",
+        "fork-before-entry",
+        "fork-at-entry",
+        "tree-navigation",
+        "labels",
+        "session-naming"
+      ],
+      "cells": [
+        {
+          "variants": [
+            "new-session",
+            "resume-session",
+            "fork-before-entry",
+            "fork-at-entry",
+            "tree-navigation",
+            "labels",
+            "session-naming"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux",
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ]
+    },
+    {
+      "id": "C04-06",
+      "group": "C04",
+      "contract": "Compaction, branch summary, queue, abort, retry, and recovery.",
+      "variants": [
+        "manual-compaction",
+        "automatic-compaction",
+        "branch-summary",
+        "queue-ordering",
+        "abort-retains-queued-work",
+        "retry-recovery"
+      ],
+      "cells": [
+        {
+          "variants": [
+            "manual-compaction",
+            "automatic-compaction",
+            "branch-summary",
+            "queue-ordering",
+            "abort-retains-queued-work",
+            "retry-recovery"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux",
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ]
+    },
+    {
+      "id": "C05-01",
+      "group": "C05",
+      "contract": "Initial model selection priority.",
+      "variants": [
+        "explicit-request",
+        "restorable-session",
+        "catalog-default",
+        "runtime-fallback"
+      ],
+      "cells": [
+        {
+          "variants": [
+            "explicit-request",
+            "restorable-session",
+            "catalog-default",
+            "runtime-fallback"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ]
+    },
+    {
+      "id": "C05-02",
+      "group": "C05",
+      "contract": "models.json custom routing and fake credentials.",
+      "variants": [
+        "models-json-custom-routing",
+        "environment-fake-credentials",
+        "stored-fake-credentials"
+      ],
+      "cells": [
+        {
+          "variants": [
+            "models-json-custom-routing",
+            "environment-fake-credentials",
+            "stored-fake-credentials"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        },
+        {
+          "variants": [
+            "models-json-custom-routing",
+            "environment-fake-credentials",
+            "stored-fake-credentials"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "macos",
+            "windows"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ]
+    },
+    {
+      "id": "C05-03",
+      "group": "C05",
+      "contract": "Model, thinking, and tool selection persistence.",
+      "variants": [
+        "model-selection-persistence",
+        "thinking-selection-persistence",
+        "tool-selection-persistence"
+      ],
+      "cells": [
+        {
+          "variants": [
+            "model-selection-persistence",
+            "thinking-selection-persistence",
+            "tool-selection-persistence"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ]
+    },
+    {
+      "id": "C05-04",
+      "group": "C05",
+      "contract": "Fake OAuth and request, header, and SSE projection for each supported protocol family.",
+      "variants": [
+        "fake-oauth",
+        "anthropic-messages",
+        "openai-chat-completions",
+        "openai-responses",
+        "google-generate-content",
+        "aws-bedrock-eventstream"
+      ],
+      "cells": [
+        {
+          "variants": [
+            "fake-oauth",
+            "anthropic-messages",
+            "openai-chat-completions",
+            "openai-responses",
+            "google-generate-content",
+            "aws-bedrock-eventstream"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        },
+        {
+          "variants": [
+            "fake-oauth"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ]
+    },
+    {
+      "id": "C06-01",
+      "group": "C06",
+      "contract": "Default, restricted-tool, custom, appended, and forced prompts.",
+      "variants": [
+        "default-prompt",
+        "restricted-tool-prompt",
+        "custom-prompt",
+        "appended-prompt",
+        "forced-prompt"
+      ],
+      "cells": [
+        {
+          "variants": [
+            "default-prompt",
+            "restricted-tool-prompt",
+            "custom-prompt",
+            "appended-prompt",
+            "forced-prompt"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ]
+    },
+    {
+      "id": "C06-02",
+      "group": "C06",
+      "contract": "Project context precedence and trust interaction.",
+      "variants": [
+        "context-precedence",
+        "multi-directory-context",
+        "project-trust-context"
+      ],
+      "cells": [
+        {
+          "variants": [
+            "context-precedence",
+            "multi-directory-context",
+            "project-trust-context"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        },
+        {
+          "variants": [
+            "context-precedence",
+            "multi-directory-context",
+            "project-trust-context"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ]
+    },
+    {
+      "id": "C06-03",
+      "group": "C06",
+      "contract": "Skill and template discovery, collision, invocation, and reload rerendering.",
+      "variants": [
+        "skill-discovery",
+        "template-discovery",
+        "collision-diagnostics",
+        "invocation",
+        "reload-rerendering"
+      ],
+      "cells": [
+        {
+          "variants": [
+            "skill-discovery",
+            "template-discovery",
+            "collision-diagnostics",
+            "invocation",
+            "reload-rerendering"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        },
+        {
+          "variants": [
+            "skill-discovery",
+            "template-discovery",
+            "collision-diagnostics",
+            "invocation",
+            "reload-rerendering"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ]
+    },
+    {
+      "id": "C07-01",
+      "group": "C07",
+      "contract": "Extension loading plus tool, command, agent, and session hooks.",
+      "variants": [
+        "extension-load",
+        "tool-hook",
+        "command-hook",
+        "agent-hook",
+        "session-hook",
+        "standalone-native-operation",
+        "standalone-js-rejection"
+      ],
+      "cells": [
+        {
+          "variants": [
+            "extension-load",
+            "tool-hook",
+            "command-hook",
+            "agent-hook",
+            "session-hook"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux",
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        },
+        {
+          "variants": [
+            "standalone-native-operation"
+          ],
+          "endpoints": [
+            "rust-standalone"
+          ],
+          "platforms": [
+            "linux",
+            "macos"
+          ],
+          "acceptanceKind": "product-divergence",
+          "evidenceState": "P"
+        },
+        {
+          "variants": [
+            "standalone-js-rejection"
+          ],
+          "endpoints": [
+            "rust-standalone"
+          ],
+          "platforms": [
+            "linux",
+            "macos",
+            "windows"
+          ],
+          "acceptanceKind": "product-divergence",
+          "evidenceState": "P"
+        },
+        {
+          "variants": [
+            "extension-load"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-node"
+          ],
+          "platforms": [
+            "windows"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ]
+    },
+    {
+      "id": "C07-02",
+      "group": "C07",
+      "contract": "Patches, custom entries and messages, and provider registration.",
+      "variants": [
+        "input-patch",
+        "tool-result-patch",
+        "custom-entry",
+        "custom-message",
+        "provider-registration"
+      ],
+      "cells": [
+        {
+          "variants": [
+            "input-patch",
+            "tool-result-patch",
+            "custom-entry",
+            "custom-message",
+            "provider-registration"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux",
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ]
+    },
+    {
+      "id": "C07-03",
+      "group": "C07",
+      "contract": "Node-hosted UI dialog and widget behavior.",
+      "variants": [
+        "node-hosted-ui-dialog",
+        "node-hosted-ui-widget"
+      ],
+      "cells": [
+        {
+          "variants": [
+            "node-hosted-ui-dialog",
+            "node-hosted-ui-widget"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux",
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ]
+    },
+    {
+      "id": "C07-04",
+      "group": "C07",
+      "contract": "Reload success, rollback, and stale-context retirement.",
+      "variants": [
+        "reload-success",
+        "reload-rollback",
+        "stale-context-retirement"
+      ],
+      "cells": [
+        {
+          "variants": [
+            "reload-success",
+            "reload-rollback",
+            "stale-context-retirement"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux",
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ]
+    },
+    {
+      "id": "C07-05",
+      "group": "C07",
+      "contract": "RPC EOF and process-exit callback cleanup with secret-safe diagnostics.",
+      "variants": [
+        "rpc-eof-callback-cleanup",
+        "process-exit-callback-cleanup",
+        "secret-safe-diagnostics"
+      ],
+      "cells": [
+        {
+          "variants": [
+            "rpc-eof-callback-cleanup",
+            "process-exit-callback-cleanup",
+            "secret-safe-diagnostics"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux",
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        },
+        {
+          "variants": [
+            "process-exit-callback-cleanup"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-node"
+          ],
+          "platforms": [
+            "windows"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ]
+    },
+    {
+      "id": "C08-01",
+      "group": "C08",
+      "contract": "Configured stdio and HTTP JSON/SSE transports.",
+      "variants": [
+        "configured-stdio",
+        "configured-http-json",
+        "configured-http-sse",
+        "path-semantics",
+        "caller-headers"
+      ],
+      "cells": [
+        {
+          "variants": [
+            "configured-stdio",
+            "configured-http-json",
+            "configured-http-sse",
+            "path-semantics",
+            "caller-headers"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        },
+        {
+          "variants": [
+            "configured-stdio"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        },
+        {
+          "variants": [
+            "configured-stdio",
+            "path-semantics",
+            "caller-headers"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "windows"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ]
+    },
+    {
+      "id": "C08-02",
+      "group": "C08",
+      "contract": "Partial startup, exposure policy, and schema projection.",
+      "variants": [
+        "partial-startup",
+        "exposure-policy",
+        "schema-projection"
+      ],
+      "cells": [
+        {
+          "variants": [
+            "partial-startup",
+            "exposure-policy",
+            "schema-projection"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        },
+        {
+          "variants": [
+            "partial-startup"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ]
+    },
+    {
+      "id": "C08-03",
+      "group": "C08",
+      "contract": "Protocol, session, resume, and cancellation authority.",
+      "variants": [
+        "protocol-authority",
+        "session-authority",
+        "resume-authority",
+        "cancellation-authority"
+      ],
+      "cells": [
+        {
+          "variants": [
+            "protocol-authority",
+            "session-authority",
+            "resume-authority",
+            "cancellation-authority"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ]
+    },
+    {
+      "id": "C08-04",
+      "group": "C08",
+      "contract": "Safe resource retry without tool replay.",
+      "variants": [
+        "safe-resource-retry",
+        "no-tool-replay"
+      ],
+      "cells": [
+        {
+          "variants": [
+            "safe-resource-retry",
+            "no-tool-replay"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ]
+    },
+    {
+      "id": "C08-05",
+      "group": "C08",
+      "contract": "Expiry, lazy reconnect, explicit reconnect, and shutdown cleanup.",
+      "variants": [
+        "expired-session-replacement",
+        "lazy-reconnect",
+        "explicit-reconnect",
+        "shutdown-cleanup"
+      ],
+      "cells": [
+        {
+          "variants": [
+            "expired-session-replacement",
+            "lazy-reconnect",
+            "explicit-reconnect",
+            "shutdown-cleanup"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        },
+        {
+          "variants": [
+            "shutdown-cleanup"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ]
+    },
+    {
+      "id": "C08-06",
+      "group": "C08",
+      "contract": "OAuth storage, login, logout, refresh, and crash interoperability.",
+      "variants": [
+        "oauth-storage",
+        "oauth-login",
+        "oauth-logout",
+        "oauth-refresh",
+        "oauth-crash-interoperability"
+      ],
+      "cells": [
+        {
+          "variants": [
+            "oauth-storage",
+            "oauth-login",
+            "oauth-logout",
+            "oauth-refresh",
+            "oauth-crash-interoperability"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ]
+    },
+    {
+      "id": "C08-07",
+      "group": "C08",
+      "contract": "Dynamic registration, precedence, scope, and observer retirement.",
+      "variants": [
+        "dynamic-registration",
+        "configured-precedence",
+        "scope-isolation",
+        "observer-retirement"
+      ],
+      "cells": [
+        {
+          "variants": [
+            "dynamic-registration",
+            "configured-precedence",
+            "scope-isolation",
+            "observer-retirement"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ]
+    },
+    {
+      "id": "C09-01",
+      "group": "C09",
+      "contract": "Print final and error output.",
+      "variants": [
+        "print-final-output",
+        "print-error-output"
+      ],
+      "cells": [
+        {
+          "variants": [
+            "print-final-output",
+            "print-error-output"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ]
+    },
+    {
+      "id": "C09-02",
+      "group": "C09",
+      "contract": "NDJSON ordering and terminal fields.",
+      "variants": [
+        "ndjson-ordering",
+        "ndjson-terminal-fields"
+      ],
+      "cells": [
+        {
+          "variants": [
+            "ndjson-ordering",
+            "ndjson-terminal-fields"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ]
+    },
+    {
+      "id": "C09-03",
+      "group": "C09",
+      "contract": "RPC lifecycle variants and the additive ACP product gate.",
+      "variants": [
+        "rpc-command",
+        "rpc-correlation",
+        "rpc-queue",
+        "rpc-dialog",
+        "rpc-cancel",
+        "rpc-eof",
+        "rpc-signal",
+        "rpc-backpressure",
+        "acp-stable-v1-setup",
+        "acp-transient-mcp",
+        "acp-permission-prompt",
+        "acp-cancellation",
+        "acp-cleanup"
+      ],
+      "cells": [
+        {
+          "variants": [
+            "rpc-command",
+            "rpc-correlation",
+            "rpc-queue",
+            "rpc-dialog",
+            "rpc-cancel",
+            "rpc-eof",
+            "rpc-signal",
+            "rpc-backpressure"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        },
+        {
+          "variants": [
+            "acp-stable-v1-setup",
+            "acp-transient-mcp",
+            "acp-permission-prompt",
+            "acp-cancellation",
+            "acp-cleanup"
+          ],
+          "endpoints": [
+            "rust-acp"
+          ],
+          "platforms": [
+            "linux"
+          ],
+          "acceptanceKind": "product-divergence",
+          "evidenceState": "P"
+        },
+        {
+          "variants": [
+            "rpc-signal",
+            "rpc-backpressure"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        },
+        {
+          "variants": [
+            "rpc-cancel",
+            "rpc-eof"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "windows"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ]
+    },
+    {
+      "id": "C10-01",
+      "group": "C10",
+      "contract": "Fullscreen and main-screen semantic transcript layout.",
+      "variants": [
+        "fullscreen",
+        "main-screen",
+        "semantic-transcript-layout"
+      ],
+      "cells": [
+        {
+          "variants": [
+            "fullscreen",
+            "main-screen",
+            "semantic-transcript-layout"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux",
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ]
+    },
+    {
+      "id": "C10-02",
+      "group": "C10",
+      "contract": "Composer input, history, completion, selectors, queueing, scrolling, selection, and copy.",
+      "variants": [
+        "unicode-input",
+        "ime-input",
+        "history",
+        "completion",
+        "selectors",
+        "queue-preview",
+        "scroll",
+        "selection",
+        "copy"
+      ],
+      "cells": [
+        {
+          "variants": [
+            "unicode-input",
+            "ime-input",
+            "history",
+            "completion",
+            "selectors",
+            "queue-preview",
+            "scroll",
+            "selection",
+            "copy"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux",
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ]
+    },
+    {
+      "id": "C10-03",
+      "group": "C10",
+      "contract": "Extension and native UI plus resize, suspend, signals, and terminal restoration.",
+      "variants": [
+        "node-hosted-extension-ui",
+        "standalone-native-ui",
+        "standalone-js-rejection",
+        "resize",
+        "suspend",
+        "signal",
+        "terminal-restoration",
+        "windows-non-pty-input-exit-restore"
+      ],
+      "cells": [
+        {
+          "variants": [
+            "node-hosted-extension-ui"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux",
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        },
+        {
+          "variants": [
+            "standalone-native-ui"
+          ],
+          "endpoints": [
+            "rust-standalone"
+          ],
+          "platforms": [
+            "linux",
+            "macos"
+          ],
+          "acceptanceKind": "product-divergence",
+          "evidenceState": "P"
+        },
+        {
+          "variants": [
+            "standalone-js-rejection"
+          ],
+          "endpoints": [
+            "rust-standalone"
+          ],
+          "platforms": [
+            "linux",
+            "macos",
+            "windows"
+          ],
+          "acceptanceKind": "product-divergence",
+          "evidenceState": "P"
+        },
+        {
+          "variants": [
+            "resize",
+            "suspend",
+            "signal",
+            "terminal-restoration"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux",
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        },
+        {
+          "variants": [
+            "windows-non-pty-input-exit-restore"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "windows"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ]
+    },
+    {
+      "id": "C11-01",
+      "group": "C11",
+      "contract": "Failed preparation and concurrent transition rollback.",
+      "variants": [
+        "failed-preparation-rollback",
+        "concurrent-transition-rollback"
+      ],
+      "cells": [
+        {
+          "variants": [
+            "failed-preparation-rollback",
+            "concurrent-transition-rollback"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ]
+    },
+    {
+      "id": "C11-02",
+      "group": "C11",
+      "contract": "Manager, slot, and tree close including in-flight and activated-unpublished candidates.",
+      "variants": [
+        "manager-close",
+        "slot-close",
+        "tree-close",
+        "in-flight-close",
+        "activated-unpublished-candidate"
+      ],
+      "cells": [
+        {
+          "variants": [
+            "manager-close"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux",
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        },
+        {
+          "variants": [
+            "slot-close",
+            "tree-close",
+            "in-flight-close",
+            "activated-unpublished-candidate"
+          ],
+          "endpoints": [
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux",
+            "macos"
+          ],
+          "acceptanceKind": "product-divergence",
+          "evidenceState": "P"
+        }
+      ]
+    },
+    {
+      "id": "C11-03",
+      "group": "C11",
+      "contract": "Dynamic mutation interleaving and complete resource cleanup.",
+      "variants": [
+        "dynamic-mutation-interleaving",
+        "complete-resource-cleanup"
+      ],
+      "cells": [
+        {
+          "variants": [
+            "dynamic-mutation-interleaving",
+            "complete-resource-cleanup"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        },
+        {
+          "variants": [
+            "complete-resource-cleanup"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ]
+    },
+    {
+      "id": "C12-01",
+      "group": "C12",
+      "contract": "Standalone and Node host selection including stale binding and explicit extension behavior.",
+      "variants": [
+        "standalone-host-selection",
+        "node-host-selection",
+        "stale-binding",
+        "explicit-extension-behavior"
+      ],
+      "cells": [
+        {
+          "variants": [
+            "standalone-host-selection"
+          ],
+          "endpoints": [
+            "rust-standalone"
+          ],
+          "platforms": [
+            "linux",
+            "macos",
+            "windows"
+          ],
+          "acceptanceKind": "product-divergence",
+          "evidenceState": "P"
+        },
+        {
+          "variants": [
+            "node-host-selection",
+            "stale-binding"
+          ],
+          "endpoints": [
+            "rust-node"
+          ],
+          "platforms": [
+            "linux",
+            "macos",
+            "windows"
+          ],
+          "acceptanceKind": "product-divergence",
+          "evidenceState": "P"
+        },
+        {
+          "variants": [
+            "explicit-extension-behavior"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux",
+            "macos",
+            "windows"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ]
+    },
+    {
+      "id": "C12-02",
+      "group": "C12",
+      "contract": "Release version, artifact, libc, and manifest consistency plus offline environment restoration.",
+      "variants": [
+        "release-version-consistency",
+        "release-artifact-consistency",
+        "libc-consistency",
+        "release-manifest-consistency",
+        "offline-environment-restoration"
+      ],
+      "cells": [
+        {
+          "variants": [
+            "release-version-consistency",
+            "release-artifact-consistency",
+            "libc-consistency",
+            "release-manifest-consistency"
+          ],
+          "endpoints": [
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux",
+            "macos",
+            "windows"
+          ],
+          "acceptanceKind": "product-divergence",
+          "evidenceState": "P"
+        },
+        {
+          "variants": [
+            "offline-environment-restoration"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux",
+            "macos",
+            "windows"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ]
+    }
+  ]
+}

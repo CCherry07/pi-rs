@@ -1,0 +1,3035 @@
+{
+  "schemaVersion": 1,
+  "legacy": {
+    "repository": "https://github.com/earendil-works/pi.git",
+    "commit": "2126569de40d5595dd3f41f7af126001f04c1de0"
+  },
+  "normalizers": [
+    "temp-paths",
+    "generated-uuids",
+    "timestamps",
+    "loopback-ports"
+  ],
+  "scenarios": [
+    {
+      "id": "C01-01",
+      "group": "C01",
+      "contract": "Clean start with isolated HOME, agent directory, working directory, and deterministic settings.",
+      "variants": [
+        {
+          "id": "clean-isolated-launch",
+          "contract": "Clean Isolated Launch"
+        }
+      ],
+      "cells": [
+        {
+          "variants": [
+            "clean-isolated-launch"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux",
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ],
+      "fixtures": [
+        "project-tree"
+      ],
+      "driver": "product",
+      "normalizers": [
+        "temp-paths",
+        "timestamps"
+      ],
+      "owningTests": [
+        "conformance/legacy-pi-core/test/C01-launch-trust.test.mjs"
+      ]
+    },
+    {
+      "id": "C01-02",
+      "group": "C01",
+      "contract": "Trusted-project precedence and remembered nearest-ancestor trust.",
+      "variants": [
+        {
+          "id": "trusted-project-precedence",
+          "contract": "Trusted Project Precedence"
+        },
+        {
+          "id": "remembered-trust",
+          "contract": "Remembered Trust"
+        }
+      ],
+      "cells": [
+        {
+          "variants": [
+            "trusted-project-precedence",
+            "remembered-trust"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux",
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ],
+      "fixtures": [
+        "project-tree"
+      ],
+      "driver": "product",
+      "normalizers": [
+        "temp-paths",
+        "timestamps"
+      ],
+      "owningTests": [
+        "conformance/legacy-pi-core/test/C01-launch-trust.test.mjs"
+      ]
+    },
+    {
+      "id": "C01-03",
+      "group": "C01",
+      "contract": "Rejected and untrusted projects remain isolated from project resources.",
+      "variants": [
+        {
+          "id": "rejected-project-isolation",
+          "contract": "Rejected Project Isolation"
+        },
+        {
+          "id": "untrusted-project-isolation",
+          "contract": "Untrusted Project Isolation"
+        }
+      ],
+      "cells": [
+        {
+          "variants": [
+            "rejected-project-isolation",
+            "untrusted-project-isolation"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux",
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ],
+      "fixtures": [
+        "project-tree"
+      ],
+      "driver": "product",
+      "normalizers": [
+        "temp-paths",
+        "timestamps"
+      ],
+      "owningTests": [
+        "conformance/legacy-pi-core/test/C01-launch-trust.test.mjs"
+      ]
+    },
+    {
+      "id": "C01-04",
+      "group": "C01",
+      "contract": "Disable flags, offline behavior, and malformed optional configuration diagnostics.",
+      "variants": [
+        {
+          "id": "no-extensions",
+          "contract": "No Extensions"
+        },
+        {
+          "id": "no-mcp",
+          "contract": "No MCP"
+        },
+        {
+          "id": "no-tools",
+          "contract": "No Tools"
+        },
+        {
+          "id": "offline",
+          "contract": "Offline"
+        },
+        {
+          "id": "malformed-optional-config",
+          "contract": "Malformed Optional Config"
+        }
+      ],
+      "cells": [
+        {
+          "variants": [
+            "no-extensions",
+            "no-mcp",
+            "no-tools",
+            "offline",
+            "malformed-optional-config"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux",
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ],
+      "fixtures": [
+        "project-tree"
+      ],
+      "driver": "product",
+      "normalizers": [
+        "temp-paths",
+        "timestamps"
+      ],
+      "owningTests": [
+        "conformance/legacy-pi-core/test/C01-launch-trust.test.mjs"
+      ]
+    },
+    {
+      "id": "C02-01",
+      "group": "C02",
+      "contract": "Text streaming and terminal response metadata.",
+      "variants": [
+        {
+          "id": "text-stream",
+          "contract": "Text Stream"
+        },
+        {
+          "id": "terminal-metadata",
+          "contract": "Terminal Metadata"
+        }
+      ],
+      "cells": [
+        {
+          "variants": [
+            "text-stream",
+            "terminal-metadata"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ],
+      "fixtures": [
+        "scripted-provider"
+      ],
+      "driver": "product",
+      "normalizers": [
+        "generated-uuids",
+        "timestamps",
+        "loopback-ports"
+      ],
+      "owningTests": [
+        "conformance/legacy-pi-core/test/C02-01.test.mjs"
+      ]
+    },
+    {
+      "id": "C02-02",
+      "group": "C02",
+      "contract": "Serial and parallel-safe tool continuation.",
+      "variants": [
+        {
+          "id": "serial-tool-continuation",
+          "contract": "Serial Tool Continuation"
+        },
+        {
+          "id": "parallel-tool-continuation",
+          "contract": "Parallel Tool Continuation"
+        }
+      ],
+      "cells": [
+        {
+          "variants": [
+            "serial-tool-continuation",
+            "parallel-tool-continuation"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ],
+      "fixtures": [
+        "scripted-provider"
+      ],
+      "driver": "product",
+      "normalizers": [
+        "generated-uuids",
+        "timestamps",
+        "loopback-ports"
+      ],
+      "owningTests": [
+        "conformance/legacy-pi-core/test/C02-agent-turn.test.mjs"
+      ]
+    },
+    {
+      "id": "C02-03",
+      "group": "C02",
+      "contract": "Transient and permanent provider failure with bounded retry.",
+      "variants": [
+        {
+          "id": "transient-provider-failure",
+          "contract": "Transient Provider Failure"
+        },
+        {
+          "id": "permanent-provider-failure",
+          "contract": "Permanent Provider Failure"
+        },
+        {
+          "id": "bounded-retry",
+          "contract": "Bounded Retry"
+        }
+      ],
+      "cells": [
+        {
+          "variants": [
+            "transient-provider-failure",
+            "permanent-provider-failure",
+            "bounded-retry"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ],
+      "fixtures": [
+        "scripted-provider"
+      ],
+      "driver": "product",
+      "normalizers": [
+        "generated-uuids",
+        "timestamps",
+        "loopback-ports"
+      ],
+      "owningTests": [
+        "conformance/legacy-pi-core/test/C02-agent-turn.test.mjs"
+      ]
+    },
+    {
+      "id": "C02-04",
+      "group": "C02",
+      "contract": "Pre-header and mid-stream cancellation plus context overflow.",
+      "variants": [
+        {
+          "id": "pre-header-cancellation",
+          "contract": "Pre Header Cancellation"
+        },
+        {
+          "id": "mid-stream-cancellation",
+          "contract": "Mid Stream Cancellation"
+        },
+        {
+          "id": "context-overflow",
+          "contract": "Context Overflow"
+        }
+      ],
+      "cells": [
+        {
+          "variants": [
+            "pre-header-cancellation",
+            "mid-stream-cancellation",
+            "context-overflow"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ],
+      "fixtures": [
+        "scripted-provider"
+      ],
+      "driver": "product",
+      "normalizers": [
+        "generated-uuids",
+        "timestamps",
+        "loopback-ports"
+      ],
+      "owningTests": [
+        "conformance/legacy-pi-core/test/C02-agent-turn.test.mjs"
+      ]
+    },
+    {
+      "id": "C03-01",
+      "group": "C03",
+      "contract": "Filesystem mutation across every supported path form.",
+      "variants": [
+        {
+          "id": "filesystem-mutation",
+          "contract": "Filesystem Mutation"
+        },
+        {
+          "id": "relative-path",
+          "contract": "Relative Path"
+        },
+        {
+          "id": "parent-relative-path",
+          "contract": "Parent Relative Path"
+        },
+        {
+          "id": "home-relative-path",
+          "contract": "Home Relative Path"
+        },
+        {
+          "id": "absolute-path",
+          "contract": "Absolute Path"
+        }
+      ],
+      "cells": [
+        {
+          "variants": [
+            "filesystem-mutation",
+            "relative-path",
+            "parent-relative-path",
+            "home-relative-path",
+            "absolute-path"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux",
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        },
+        {
+          "variants": [
+            "filesystem-mutation",
+            "relative-path",
+            "parent-relative-path",
+            "home-relative-path",
+            "absolute-path"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "windows"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ],
+      "fixtures": [
+        "coding-tools"
+      ],
+      "driver": "product",
+      "normalizers": [
+        "temp-paths",
+        "timestamps"
+      ],
+      "owningTests": [
+        "conformance/legacy-pi-core/test/C03-tools.test.mjs"
+      ]
+    },
+    {
+      "id": "C03-02",
+      "group": "C03",
+      "contract": "Search ordering, context, and truncation.",
+      "variants": [
+        {
+          "id": "search-ordering",
+          "contract": "Search Ordering"
+        },
+        {
+          "id": "search-context",
+          "contract": "Search Context"
+        },
+        {
+          "id": "search-truncation",
+          "contract": "Search Truncation"
+        }
+      ],
+      "cells": [
+        {
+          "variants": [
+            "search-ordering",
+            "search-context",
+            "search-truncation"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux",
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ],
+      "fixtures": [
+        "coding-tools"
+      ],
+      "driver": "product",
+      "normalizers": [
+        "temp-paths",
+        "timestamps"
+      ],
+      "owningTests": [
+        "conformance/legacy-pi-core/test/C03-tools.test.mjs"
+      ]
+    },
+    {
+      "id": "C03-03",
+      "group": "C03",
+      "contract": "Shell streaming, exit, timeout, cancellation, and descendant cleanup.",
+      "variants": [
+        {
+          "id": "shell-stream",
+          "contract": "Shell Stream"
+        },
+        {
+          "id": "shell-exit",
+          "contract": "Shell Exit"
+        },
+        {
+          "id": "shell-timeout",
+          "contract": "Shell Timeout"
+        },
+        {
+          "id": "shell-cancel",
+          "contract": "Shell Cancel"
+        },
+        {
+          "id": "descendant-cleanup",
+          "contract": "Descendant Cleanup"
+        },
+        {
+          "id": "powershell",
+          "contract": "Powershell"
+        }
+      ],
+      "cells": [
+        {
+          "variants": [
+            "shell-stream",
+            "shell-exit",
+            "shell-timeout",
+            "shell-cancel",
+            "descendant-cleanup",
+            "powershell"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux",
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        },
+        {
+          "variants": [
+            "powershell"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "windows"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ],
+      "fixtures": [
+        "coding-tools"
+      ],
+      "driver": "product",
+      "normalizers": [
+        "temp-paths",
+        "timestamps"
+      ],
+      "owningTests": [
+        "conformance/legacy-pi-core/test/C03-tools.test.mjs"
+      ]
+    },
+    {
+      "id": "C03-04",
+      "group": "C03",
+      "contract": "Image input and tool-result image normalization.",
+      "variants": [
+        {
+          "id": "image-input",
+          "contract": "Image Input"
+        },
+        {
+          "id": "tool-result-image-normalization",
+          "contract": "Tool Result Image Normalization"
+        }
+      ],
+      "cells": [
+        {
+          "variants": [
+            "image-input",
+            "tool-result-image-normalization"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux",
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ],
+      "fixtures": [
+        "coding-tools"
+      ],
+      "driver": "product",
+      "normalizers": [
+        "temp-paths",
+        "timestamps"
+      ],
+      "owningTests": [
+        "conformance/legacy-pi-core/test/C03-tools.test.mjs"
+      ]
+    },
+    {
+      "id": "C04-01",
+      "group": "C04",
+      "contract": "Lazy session materialization.",
+      "variants": [
+        {
+          "id": "lazy-materialization",
+          "contract": "Lazy Materialization"
+        }
+      ],
+      "cells": [
+        {
+          "variants": [
+            "lazy-materialization"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux",
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ],
+      "fixtures": [
+        "session-history"
+      ],
+      "driver": "product",
+      "normalizers": [
+        "temp-paths",
+        "generated-uuids",
+        "timestamps"
+      ],
+      "owningTests": [
+        "conformance/legacy-pi-core/test/C04-persistence.test.mjs"
+      ]
+    },
+    {
+      "id": "C04-02",
+      "group": "C04",
+      "contract": "Interrupted assistant and tool-pair repair.",
+      "variants": [
+        {
+          "id": "interrupted-assistant-repair",
+          "contract": "Interrupted Assistant Repair"
+        },
+        {
+          "id": "interrupted-tool-pair-repair",
+          "contract": "Interrupted Tool Pair Repair"
+        }
+      ],
+      "cells": [
+        {
+          "variants": [
+            "interrupted-assistant-repair",
+            "interrupted-tool-pair-repair"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux",
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ],
+      "fixtures": [
+        "session-history"
+      ],
+      "driver": "product",
+      "normalizers": [
+        "temp-paths",
+        "generated-uuids",
+        "timestamps"
+      ],
+      "owningTests": [
+        "conformance/legacy-pi-core/test/C04-persistence.test.mjs"
+      ]
+    },
+    {
+      "id": "C04-03",
+      "group": "C04",
+      "contract": "Native v4 session reopen.",
+      "variants": [
+        {
+          "id": "native-v4-reopen",
+          "contract": "Native V4 Reopen"
+        }
+      ],
+      "cells": [
+        {
+          "variants": [
+            "native-v4-reopen"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux",
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ],
+      "fixtures": [
+        "session-history"
+      ],
+      "driver": "product",
+      "normalizers": [
+        "temp-paths",
+        "generated-uuids",
+        "timestamps"
+      ],
+      "owningTests": [
+        "conformance/legacy-pi-core/test/C04-persistence.test.mjs"
+      ]
+    },
+    {
+      "id": "C04-04",
+      "group": "C04",
+      "contract": "Reviewed Legacy v1, v2, and v3 migration fixtures.",
+      "variants": [
+        {
+          "id": "legacy-v1-migration",
+          "contract": "Legacy V1 Migration"
+        },
+        {
+          "id": "legacy-v2-migration",
+          "contract": "Legacy V2 Migration"
+        },
+        {
+          "id": "legacy-v3-migration",
+          "contract": "Legacy V3 Migration"
+        }
+      ],
+      "cells": [
+        {
+          "variants": [
+            "legacy-v1-migration",
+            "legacy-v2-migration",
+            "legacy-v3-migration"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux",
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ],
+      "fixtures": [
+        "session-history"
+      ],
+      "driver": "product",
+      "normalizers": [
+        "temp-paths",
+        "generated-uuids",
+        "timestamps"
+      ],
+      "owningTests": [
+        "conformance/legacy-pi-core/test/C04-legacy-resume.test.mjs"
+      ]
+    },
+    {
+      "id": "C04-05",
+      "group": "C04",
+      "contract": "New, resume, fork, tree, label, and naming transitions.",
+      "variants": [
+        {
+          "id": "new-session",
+          "contract": "New Session"
+        },
+        {
+          "id": "resume-session",
+          "contract": "Resume Session"
+        },
+        {
+          "id": "fork-before-entry",
+          "contract": "Fork Before Entry"
+        },
+        {
+          "id": "fork-at-entry",
+          "contract": "Fork At Entry"
+        },
+        {
+          "id": "tree-navigation",
+          "contract": "Tree Navigation"
+        },
+        {
+          "id": "labels",
+          "contract": "Labels"
+        },
+        {
+          "id": "session-naming",
+          "contract": "Session Naming"
+        }
+      ],
+      "cells": [
+        {
+          "variants": [
+            "new-session",
+            "resume-session",
+            "fork-before-entry",
+            "fork-at-entry",
+            "tree-navigation",
+            "labels",
+            "session-naming"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux",
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ],
+      "fixtures": [
+        "session-history"
+      ],
+      "driver": "product",
+      "normalizers": [
+        "temp-paths",
+        "generated-uuids",
+        "timestamps"
+      ],
+      "owningTests": [
+        "conformance/legacy-pi-core/test/C04-navigation-recovery.test.mjs"
+      ]
+    },
+    {
+      "id": "C04-06",
+      "group": "C04",
+      "contract": "Compaction, branch summary, queue, abort, retry, and recovery.",
+      "variants": [
+        {
+          "id": "manual-compaction",
+          "contract": "Manual Compaction"
+        },
+        {
+          "id": "automatic-compaction",
+          "contract": "Automatic Compaction"
+        },
+        {
+          "id": "branch-summary",
+          "contract": "Branch Summary"
+        },
+        {
+          "id": "queue-ordering",
+          "contract": "Queue Ordering"
+        },
+        {
+          "id": "abort-retains-queued-work",
+          "contract": "Abort Retains Queued Work"
+        },
+        {
+          "id": "retry-recovery",
+          "contract": "Retry Recovery"
+        }
+      ],
+      "cells": [
+        {
+          "variants": [
+            "manual-compaction",
+            "automatic-compaction",
+            "branch-summary",
+            "queue-ordering",
+            "abort-retains-queued-work",
+            "retry-recovery"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux",
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ],
+      "fixtures": [
+        "session-history"
+      ],
+      "driver": "product",
+      "normalizers": [
+        "temp-paths",
+        "generated-uuids",
+        "timestamps"
+      ],
+      "owningTests": [
+        "conformance/legacy-pi-core/test/C04-navigation-recovery.test.mjs"
+      ]
+    },
+    {
+      "id": "C05-01",
+      "group": "C05",
+      "contract": "Initial model selection priority.",
+      "variants": [
+        {
+          "id": "explicit-request",
+          "contract": "Explicit Request"
+        },
+        {
+          "id": "restorable-session",
+          "contract": "Restorable Session"
+        },
+        {
+          "id": "catalog-default",
+          "contract": "Catalog Default"
+        },
+        {
+          "id": "runtime-fallback",
+          "contract": "Runtime Fallback"
+        }
+      ],
+      "cells": [
+        {
+          "variants": [
+            "explicit-request",
+            "restorable-session",
+            "catalog-default",
+            "runtime-fallback"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ],
+      "fixtures": [
+        "provider-protocols"
+      ],
+      "driver": "product",
+      "normalizers": [
+        "generated-uuids",
+        "timestamps",
+        "loopback-ports"
+      ],
+      "owningTests": [
+        "conformance/legacy-pi-core/test/C05-model-routing.test.mjs"
+      ]
+    },
+    {
+      "id": "C05-02",
+      "group": "C05",
+      "contract": "models.json custom routing and fake credentials.",
+      "variants": [
+        {
+          "id": "models-json-custom-routing",
+          "contract": "Models Json Custom Routing"
+        },
+        {
+          "id": "environment-fake-credentials",
+          "contract": "Environment Fake Credentials"
+        },
+        {
+          "id": "stored-fake-credentials",
+          "contract": "Stored Fake Credentials"
+        }
+      ],
+      "cells": [
+        {
+          "variants": [
+            "models-json-custom-routing",
+            "environment-fake-credentials",
+            "stored-fake-credentials"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        },
+        {
+          "variants": [
+            "models-json-custom-routing",
+            "environment-fake-credentials",
+            "stored-fake-credentials"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "macos",
+            "windows"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ],
+      "fixtures": [
+        "provider-protocols"
+      ],
+      "driver": "product",
+      "normalizers": [
+        "generated-uuids",
+        "timestamps",
+        "loopback-ports"
+      ],
+      "owningTests": [
+        "conformance/legacy-pi-core/test/C05-model-routing.test.mjs"
+      ]
+    },
+    {
+      "id": "C05-03",
+      "group": "C05",
+      "contract": "Model, thinking, and tool selection persistence.",
+      "variants": [
+        {
+          "id": "model-selection-persistence",
+          "contract": "Model Selection Persistence"
+        },
+        {
+          "id": "thinking-selection-persistence",
+          "contract": "Thinking Selection Persistence"
+        },
+        {
+          "id": "tool-selection-persistence",
+          "contract": "Tool Selection Persistence"
+        }
+      ],
+      "cells": [
+        {
+          "variants": [
+            "model-selection-persistence",
+            "thinking-selection-persistence",
+            "tool-selection-persistence"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ],
+      "fixtures": [
+        "provider-protocols"
+      ],
+      "driver": "product",
+      "normalizers": [
+        "generated-uuids",
+        "timestamps",
+        "loopback-ports"
+      ],
+      "owningTests": [
+        "conformance/legacy-pi-core/test/C05-provider-auth.test.mjs"
+      ]
+    },
+    {
+      "id": "C05-04",
+      "group": "C05",
+      "contract": "Fake OAuth and request, header, and SSE projection for each supported protocol family.",
+      "variants": [
+        {
+          "id": "fake-oauth",
+          "contract": "Fake OAUTH"
+        },
+        {
+          "id": "anthropic-messages",
+          "contract": "Anthropic Messages"
+        },
+        {
+          "id": "openai-chat-completions",
+          "contract": "Openai Chat Completions"
+        },
+        {
+          "id": "openai-responses",
+          "contract": "Openai Responses"
+        },
+        {
+          "id": "google-generate-content",
+          "contract": "Google Generate Content"
+        },
+        {
+          "id": "aws-bedrock-eventstream",
+          "contract": "Aws Bedrock Eventstream"
+        }
+      ],
+      "cells": [
+        {
+          "variants": [
+            "fake-oauth",
+            "anthropic-messages",
+            "openai-chat-completions",
+            "openai-responses",
+            "google-generate-content",
+            "aws-bedrock-eventstream"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        },
+        {
+          "variants": [
+            "fake-oauth"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ],
+      "fixtures": [
+        "provider-protocols"
+      ],
+      "driver": "product",
+      "normalizers": [
+        "generated-uuids",
+        "timestamps",
+        "loopback-ports"
+      ],
+      "owningTests": [
+        "conformance/legacy-pi-core/test/C05-provider-families.test.mjs"
+      ]
+    },
+    {
+      "id": "C06-01",
+      "group": "C06",
+      "contract": "Default, restricted-tool, custom, appended, and forced prompts.",
+      "variants": [
+        {
+          "id": "default-prompt",
+          "contract": "Default Prompt"
+        },
+        {
+          "id": "restricted-tool-prompt",
+          "contract": "Restricted Tool Prompt"
+        },
+        {
+          "id": "custom-prompt",
+          "contract": "Custom Prompt"
+        },
+        {
+          "id": "appended-prompt",
+          "contract": "Appended Prompt"
+        },
+        {
+          "id": "forced-prompt",
+          "contract": "Forced Prompt"
+        }
+      ],
+      "cells": [
+        {
+          "variants": [
+            "default-prompt",
+            "restricted-tool-prompt",
+            "custom-prompt",
+            "appended-prompt",
+            "forced-prompt"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ],
+      "fixtures": [
+        "project-resources"
+      ],
+      "driver": "product",
+      "normalizers": [
+        "temp-paths",
+        "timestamps"
+      ],
+      "owningTests": [
+        "conformance/legacy-pi-core/test/C06-prompts.test.mjs"
+      ]
+    },
+    {
+      "id": "C06-02",
+      "group": "C06",
+      "contract": "Project context precedence and trust interaction.",
+      "variants": [
+        {
+          "id": "context-precedence",
+          "contract": "Context Precedence"
+        },
+        {
+          "id": "multi-directory-context",
+          "contract": "Multi Directory Context"
+        },
+        {
+          "id": "project-trust-context",
+          "contract": "Project Trust Context"
+        }
+      ],
+      "cells": [
+        {
+          "variants": [
+            "context-precedence",
+            "multi-directory-context",
+            "project-trust-context"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        },
+        {
+          "variants": [
+            "context-precedence",
+            "multi-directory-context",
+            "project-trust-context"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ],
+      "fixtures": [
+        "project-resources"
+      ],
+      "driver": "product",
+      "normalizers": [
+        "temp-paths",
+        "timestamps"
+      ],
+      "owningTests": [
+        "conformance/legacy-pi-core/test/C06-resources.test.mjs"
+      ]
+    },
+    {
+      "id": "C06-03",
+      "group": "C06",
+      "contract": "Skill and template discovery, collision, invocation, and reload rerendering.",
+      "variants": [
+        {
+          "id": "skill-discovery",
+          "contract": "Skill Discovery"
+        },
+        {
+          "id": "template-discovery",
+          "contract": "Template Discovery"
+        },
+        {
+          "id": "collision-diagnostics",
+          "contract": "Collision Diagnostics"
+        },
+        {
+          "id": "invocation",
+          "contract": "Invocation"
+        },
+        {
+          "id": "reload-rerendering",
+          "contract": "Reload Rerendering"
+        }
+      ],
+      "cells": [
+        {
+          "variants": [
+            "skill-discovery",
+            "template-discovery",
+            "collision-diagnostics",
+            "invocation",
+            "reload-rerendering"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        },
+        {
+          "variants": [
+            "skill-discovery",
+            "template-discovery",
+            "collision-diagnostics",
+            "invocation",
+            "reload-rerendering"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ],
+      "fixtures": [
+        "project-resources"
+      ],
+      "driver": "product",
+      "normalizers": [
+        "temp-paths",
+        "timestamps"
+      ],
+      "owningTests": [
+        "conformance/legacy-pi-core/test/C06-resources.test.mjs"
+      ]
+    },
+    {
+      "id": "C07-01",
+      "group": "C07",
+      "contract": "Extension loading plus tool, command, agent, and session hooks.",
+      "variants": [
+        {
+          "id": "extension-load",
+          "contract": "Extension Load"
+        },
+        {
+          "id": "tool-hook",
+          "contract": "Tool Hook"
+        },
+        {
+          "id": "command-hook",
+          "contract": "Command Hook"
+        },
+        {
+          "id": "agent-hook",
+          "contract": "Agent Hook"
+        },
+        {
+          "id": "session-hook",
+          "contract": "Session Hook"
+        },
+        {
+          "id": "standalone-native-operation",
+          "contract": "Standalone Native Operation"
+        },
+        {
+          "id": "standalone-js-rejection",
+          "contract": "Standalone JS Rejection"
+        }
+      ],
+      "cells": [
+        {
+          "variants": [
+            "extension-load",
+            "tool-hook",
+            "command-hook",
+            "agent-hook",
+            "session-hook"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux",
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        },
+        {
+          "variants": [
+            "standalone-native-operation"
+          ],
+          "endpoints": [
+            "rust-standalone"
+          ],
+          "platforms": [
+            "linux",
+            "macos"
+          ],
+          "acceptanceKind": "product-divergence",
+          "evidenceState": "P"
+        },
+        {
+          "variants": [
+            "standalone-js-rejection"
+          ],
+          "endpoints": [
+            "rust-standalone"
+          ],
+          "platforms": [
+            "linux",
+            "macos",
+            "windows"
+          ],
+          "acceptanceKind": "product-divergence",
+          "evidenceState": "P"
+        },
+        {
+          "variants": [
+            "extension-load"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-node"
+          ],
+          "platforms": [
+            "windows"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ],
+      "fixtures": [
+        "javascript-extensions"
+      ],
+      "driver": "node-extension",
+      "normalizers": [
+        "generated-uuids",
+        "timestamps"
+      ],
+      "owningTests": [
+        "conformance/legacy-pi-core/test/C07-load-hooks.test.mjs"
+      ],
+      "divergence": "design:C07-standalone-js-host-boundary"
+    },
+    {
+      "id": "C07-02",
+      "group": "C07",
+      "contract": "Patches, custom entries and messages, and provider registration.",
+      "variants": [
+        {
+          "id": "input-patch",
+          "contract": "Input Patch"
+        },
+        {
+          "id": "tool-result-patch",
+          "contract": "Tool Result Patch"
+        },
+        {
+          "id": "custom-entry",
+          "contract": "Custom Entry"
+        },
+        {
+          "id": "custom-message",
+          "contract": "Custom Message"
+        },
+        {
+          "id": "provider-registration",
+          "contract": "Provider Registration"
+        }
+      ],
+      "cells": [
+        {
+          "variants": [
+            "input-patch",
+            "tool-result-patch",
+            "custom-entry",
+            "custom-message",
+            "provider-registration"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux",
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ],
+      "fixtures": [
+        "javascript-extensions"
+      ],
+      "driver": "node-extension",
+      "normalizers": [
+        "generated-uuids",
+        "timestamps"
+      ],
+      "owningTests": [
+        "conformance/legacy-pi-core/test/C07-patches-provider.test.mjs"
+      ]
+    },
+    {
+      "id": "C07-03",
+      "group": "C07",
+      "contract": "Node-hosted UI dialog and widget behavior.",
+      "variants": [
+        {
+          "id": "node-hosted-ui-dialog",
+          "contract": "Node Hosted UI Dialog"
+        },
+        {
+          "id": "node-hosted-ui-widget",
+          "contract": "Node Hosted UI Widget"
+        }
+      ],
+      "cells": [
+        {
+          "variants": [
+            "node-hosted-ui-dialog",
+            "node-hosted-ui-widget"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux",
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ],
+      "fixtures": [
+        "javascript-extensions"
+      ],
+      "driver": "node-extension",
+      "normalizers": [
+        "generated-uuids",
+        "timestamps"
+      ],
+      "owningTests": [
+        "conformance/legacy-pi-core/test/C07-extension-ui.test.mjs"
+      ]
+    },
+    {
+      "id": "C07-04",
+      "group": "C07",
+      "contract": "Reload success, rollback, and stale-context retirement.",
+      "variants": [
+        {
+          "id": "reload-success",
+          "contract": "Reload Success"
+        },
+        {
+          "id": "reload-rollback",
+          "contract": "Reload Rollback"
+        },
+        {
+          "id": "stale-context-retirement",
+          "contract": "Stale Context Retirement"
+        }
+      ],
+      "cells": [
+        {
+          "variants": [
+            "reload-success",
+            "reload-rollback",
+            "stale-context-retirement"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux",
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ],
+      "fixtures": [
+        "javascript-extensions"
+      ],
+      "driver": "node-extension",
+      "normalizers": [
+        "generated-uuids",
+        "timestamps"
+      ],
+      "owningTests": [
+        "conformance/legacy-pi-core/test/C07-reload-retirement.test.mjs"
+      ]
+    },
+    {
+      "id": "C07-05",
+      "group": "C07",
+      "contract": "RPC EOF and process-exit callback cleanup with secret-safe diagnostics.",
+      "variants": [
+        {
+          "id": "rpc-eof-callback-cleanup",
+          "contract": "RPC Eof Callback Cleanup"
+        },
+        {
+          "id": "process-exit-callback-cleanup",
+          "contract": "Process Exit Callback Cleanup"
+        },
+        {
+          "id": "secret-safe-diagnostics",
+          "contract": "Secret Safe Diagnostics"
+        }
+      ],
+      "cells": [
+        {
+          "variants": [
+            "rpc-eof-callback-cleanup",
+            "process-exit-callback-cleanup",
+            "secret-safe-diagnostics"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux",
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        },
+        {
+          "variants": [
+            "process-exit-callback-cleanup"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-node"
+          ],
+          "platforms": [
+            "windows"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ],
+      "fixtures": [
+        "javascript-extensions"
+      ],
+      "driver": "node-extension",
+      "normalizers": [
+        "generated-uuids",
+        "timestamps"
+      ],
+      "owningTests": [
+        "conformance/legacy-pi-core/test/C07-exit-cleanup.test.mjs"
+      ]
+    },
+    {
+      "id": "C08-01",
+      "group": "C08",
+      "contract": "Configured stdio and HTTP JSON/SSE transports.",
+      "variants": [
+        {
+          "id": "configured-stdio",
+          "contract": "Configured Stdio"
+        },
+        {
+          "id": "configured-http-json",
+          "contract": "Configured Http Json"
+        },
+        {
+          "id": "configured-http-sse",
+          "contract": "Configured Http SSE"
+        },
+        {
+          "id": "path-semantics",
+          "contract": "Path Semantics"
+        },
+        {
+          "id": "caller-headers",
+          "contract": "Caller Headers"
+        }
+      ],
+      "cells": [
+        {
+          "variants": [
+            "configured-stdio",
+            "configured-http-json",
+            "configured-http-sse",
+            "path-semantics",
+            "caller-headers"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        },
+        {
+          "variants": [
+            "configured-stdio"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        },
+        {
+          "variants": [
+            "configured-stdio",
+            "path-semantics",
+            "caller-headers"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "windows"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ],
+      "fixtures": [
+        "mcp-servers"
+      ],
+      "driver": "mcp",
+      "normalizers": [
+        "temp-paths",
+        "generated-uuids",
+        "timestamps",
+        "loopback-ports"
+      ],
+      "owningTests": [
+        "conformance/legacy-pi-core/test/C08-configured.test.mjs"
+      ]
+    },
+    {
+      "id": "C08-02",
+      "group": "C08",
+      "contract": "Partial startup, exposure policy, and schema projection.",
+      "variants": [
+        {
+          "id": "partial-startup",
+          "contract": "Partial Startup"
+        },
+        {
+          "id": "exposure-policy",
+          "contract": "Exposure Policy"
+        },
+        {
+          "id": "schema-projection",
+          "contract": "Schema Projection"
+        }
+      ],
+      "cells": [
+        {
+          "variants": [
+            "partial-startup",
+            "exposure-policy",
+            "schema-projection"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        },
+        {
+          "variants": [
+            "partial-startup"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ],
+      "fixtures": [
+        "mcp-servers"
+      ],
+      "driver": "mcp",
+      "normalizers": [
+        "temp-paths",
+        "generated-uuids",
+        "timestamps",
+        "loopback-ports"
+      ],
+      "owningTests": [
+        "conformance/legacy-pi-core/test/C08-configured.test.mjs"
+      ]
+    },
+    {
+      "id": "C08-03",
+      "group": "C08",
+      "contract": "Protocol, session, resume, and cancellation authority.",
+      "variants": [
+        {
+          "id": "protocol-authority",
+          "contract": "Protocol Authority"
+        },
+        {
+          "id": "session-authority",
+          "contract": "Session Authority"
+        },
+        {
+          "id": "resume-authority",
+          "contract": "Resume Authority"
+        },
+        {
+          "id": "cancellation-authority",
+          "contract": "Cancellation Authority"
+        }
+      ],
+      "cells": [
+        {
+          "variants": [
+            "protocol-authority",
+            "session-authority",
+            "resume-authority",
+            "cancellation-authority"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ],
+      "fixtures": [
+        "mcp-servers"
+      ],
+      "driver": "mcp",
+      "normalizers": [
+        "temp-paths",
+        "generated-uuids",
+        "timestamps",
+        "loopback-ports"
+      ],
+      "owningTests": [
+        "conformance/legacy-pi-core/test/C08-http-recovery.test.mjs"
+      ]
+    },
+    {
+      "id": "C08-04",
+      "group": "C08",
+      "contract": "Safe resource retry without tool replay.",
+      "variants": [
+        {
+          "id": "safe-resource-retry",
+          "contract": "Safe Resource Retry"
+        },
+        {
+          "id": "no-tool-replay",
+          "contract": "No Tool Replay"
+        }
+      ],
+      "cells": [
+        {
+          "variants": [
+            "safe-resource-retry",
+            "no-tool-replay"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ],
+      "fixtures": [
+        "mcp-servers"
+      ],
+      "driver": "mcp",
+      "normalizers": [
+        "temp-paths",
+        "generated-uuids",
+        "timestamps",
+        "loopback-ports"
+      ],
+      "owningTests": [
+        "conformance/legacy-pi-core/test/C08-http-recovery.test.mjs"
+      ]
+    },
+    {
+      "id": "C08-05",
+      "group": "C08",
+      "contract": "Expiry, lazy reconnect, explicit reconnect, and shutdown cleanup.",
+      "variants": [
+        {
+          "id": "expired-session-replacement",
+          "contract": "Expired Session Replacement"
+        },
+        {
+          "id": "lazy-reconnect",
+          "contract": "Lazy Reconnect"
+        },
+        {
+          "id": "explicit-reconnect",
+          "contract": "Explicit Reconnect"
+        },
+        {
+          "id": "shutdown-cleanup",
+          "contract": "Shutdown Cleanup"
+        }
+      ],
+      "cells": [
+        {
+          "variants": [
+            "expired-session-replacement",
+            "lazy-reconnect",
+            "explicit-reconnect",
+            "shutdown-cleanup"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        },
+        {
+          "variants": [
+            "shutdown-cleanup"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ],
+      "fixtures": [
+        "mcp-servers"
+      ],
+      "driver": "mcp",
+      "normalizers": [
+        "temp-paths",
+        "generated-uuids",
+        "timestamps",
+        "loopback-ports"
+      ],
+      "owningTests": [
+        "conformance/legacy-pi-core/test/C08-http-recovery.test.mjs"
+      ]
+    },
+    {
+      "id": "C08-06",
+      "group": "C08",
+      "contract": "OAuth storage, login, logout, refresh, and crash interoperability.",
+      "variants": [
+        {
+          "id": "oauth-storage",
+          "contract": "OAUTH Storage"
+        },
+        {
+          "id": "oauth-login",
+          "contract": "OAUTH Login"
+        },
+        {
+          "id": "oauth-logout",
+          "contract": "OAUTH Logout"
+        },
+        {
+          "id": "oauth-refresh",
+          "contract": "OAUTH Refresh"
+        },
+        {
+          "id": "oauth-crash-interoperability",
+          "contract": "OAUTH Crash Interoperability"
+        }
+      ],
+      "cells": [
+        {
+          "variants": [
+            "oauth-storage",
+            "oauth-login",
+            "oauth-logout",
+            "oauth-refresh",
+            "oauth-crash-interoperability"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ],
+      "fixtures": [
+        "mcp-servers"
+      ],
+      "driver": "mcp",
+      "normalizers": [
+        "temp-paths",
+        "generated-uuids",
+        "timestamps",
+        "loopback-ports"
+      ],
+      "owningTests": [
+        "conformance/legacy-pi-core/test/C08-oauth.test.mjs"
+      ]
+    },
+    {
+      "id": "C08-07",
+      "group": "C08",
+      "contract": "Dynamic registration, precedence, scope, and observer retirement.",
+      "variants": [
+        {
+          "id": "dynamic-registration",
+          "contract": "Dynamic Registration"
+        },
+        {
+          "id": "configured-precedence",
+          "contract": "Configured Precedence"
+        },
+        {
+          "id": "scope-isolation",
+          "contract": "Scope Isolation"
+        },
+        {
+          "id": "observer-retirement",
+          "contract": "Observer Retirement"
+        }
+      ],
+      "cells": [
+        {
+          "variants": [
+            "dynamic-registration",
+            "configured-precedence",
+            "scope-isolation",
+            "observer-retirement"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ],
+      "fixtures": [
+        "mcp-servers"
+      ],
+      "driver": "mcp",
+      "normalizers": [
+        "temp-paths",
+        "generated-uuids",
+        "timestamps",
+        "loopback-ports"
+      ],
+      "owningTests": [
+        "conformance/legacy-pi-core/test/C08-dynamic.test.mjs"
+      ]
+    },
+    {
+      "id": "C09-01",
+      "group": "C09",
+      "contract": "Print final and error output.",
+      "variants": [
+        {
+          "id": "print-final-output",
+          "contract": "Print Final Output"
+        },
+        {
+          "id": "print-error-output",
+          "contract": "Print Error Output"
+        }
+      ],
+      "cells": [
+        {
+          "variants": [
+            "print-final-output",
+            "print-error-output"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ],
+      "fixtures": [
+        "frontend-protocols"
+      ],
+      "driver": "frontend",
+      "normalizers": [
+        "generated-uuids",
+        "timestamps",
+        "loopback-ports"
+      ],
+      "owningTests": [
+        "conformance/legacy-pi-core/test/C09-print-ndjson.test.mjs"
+      ]
+    },
+    {
+      "id": "C09-02",
+      "group": "C09",
+      "contract": "NDJSON ordering and terminal fields.",
+      "variants": [
+        {
+          "id": "ndjson-ordering",
+          "contract": "NDJSON Ordering"
+        },
+        {
+          "id": "ndjson-terminal-fields",
+          "contract": "NDJSON Terminal Fields"
+        }
+      ],
+      "cells": [
+        {
+          "variants": [
+            "ndjson-ordering",
+            "ndjson-terminal-fields"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ],
+      "fixtures": [
+        "frontend-protocols"
+      ],
+      "driver": "frontend",
+      "normalizers": [
+        "generated-uuids",
+        "timestamps",
+        "loopback-ports"
+      ],
+      "owningTests": [
+        "conformance/legacy-pi-core/test/C09-print-ndjson.test.mjs"
+      ]
+    },
+    {
+      "id": "C09-03",
+      "group": "C09",
+      "contract": "RPC lifecycle variants and the additive ACP product gate.",
+      "variants": [
+        {
+          "id": "rpc-command",
+          "contract": "RPC Command"
+        },
+        {
+          "id": "rpc-correlation",
+          "contract": "RPC Correlation"
+        },
+        {
+          "id": "rpc-queue",
+          "contract": "RPC Queue"
+        },
+        {
+          "id": "rpc-dialog",
+          "contract": "RPC Dialog"
+        },
+        {
+          "id": "rpc-cancel",
+          "contract": "RPC Cancel"
+        },
+        {
+          "id": "rpc-eof",
+          "contract": "RPC Eof"
+        },
+        {
+          "id": "rpc-signal",
+          "contract": "RPC Signal"
+        },
+        {
+          "id": "rpc-backpressure",
+          "contract": "RPC Backpressure"
+        },
+        {
+          "id": "acp-stable-v1-setup",
+          "contract": "ACP Stable V1 Setup"
+        },
+        {
+          "id": "acp-transient-mcp",
+          "contract": "ACP Transient MCP"
+        },
+        {
+          "id": "acp-permission-prompt",
+          "contract": "ACP Permission Prompt"
+        },
+        {
+          "id": "acp-cancellation",
+          "contract": "ACP Cancellation"
+        },
+        {
+          "id": "acp-cleanup",
+          "contract": "ACP Cleanup"
+        }
+      ],
+      "cells": [
+        {
+          "variants": [
+            "rpc-command",
+            "rpc-correlation",
+            "rpc-queue",
+            "rpc-dialog",
+            "rpc-cancel",
+            "rpc-eof",
+            "rpc-signal",
+            "rpc-backpressure"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        },
+        {
+          "variants": [
+            "acp-stable-v1-setup",
+            "acp-transient-mcp",
+            "acp-permission-prompt",
+            "acp-cancellation",
+            "acp-cleanup"
+          ],
+          "endpoints": [
+            "rust-acp"
+          ],
+          "platforms": [
+            "linux"
+          ],
+          "acceptanceKind": "product-divergence",
+          "evidenceState": "P"
+        },
+        {
+          "variants": [
+            "rpc-signal",
+            "rpc-backpressure"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        },
+        {
+          "variants": [
+            "rpc-cancel",
+            "rpc-eof"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "windows"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ],
+      "fixtures": [
+        "frontend-protocols"
+      ],
+      "driver": "frontend",
+      "normalizers": [
+        "generated-uuids",
+        "timestamps",
+        "loopback-ports"
+      ],
+      "owningTests": [
+        "conformance/legacy-pi-core/test/C09-rpc.test.mjs"
+      ],
+      "divergence": "design:C09-acp-additive-gate"
+    },
+    {
+      "id": "C10-01",
+      "group": "C10",
+      "contract": "Fullscreen and main-screen semantic transcript layout.",
+      "variants": [
+        {
+          "id": "fullscreen",
+          "contract": "Fullscreen"
+        },
+        {
+          "id": "main-screen",
+          "contract": "Main Screen"
+        },
+        {
+          "id": "semantic-transcript-layout",
+          "contract": "Semantic Transcript Layout"
+        }
+      ],
+      "cells": [
+        {
+          "variants": [
+            "fullscreen",
+            "main-screen",
+            "semantic-transcript-layout"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux",
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ],
+      "fixtures": [
+        "terminal-pty"
+      ],
+      "driver": "pty",
+      "normalizers": [
+        "temp-paths",
+        "timestamps"
+      ],
+      "owningTests": [
+        "conformance/legacy-pi-core/test/C10_tui_test.py"
+      ]
+    },
+    {
+      "id": "C10-02",
+      "group": "C10",
+      "contract": "Composer input, history, completion, selectors, queueing, scrolling, selection, and copy.",
+      "variants": [
+        {
+          "id": "unicode-input",
+          "contract": "Unicode Input"
+        },
+        {
+          "id": "ime-input",
+          "contract": "Ime Input"
+        },
+        {
+          "id": "history",
+          "contract": "History"
+        },
+        {
+          "id": "completion",
+          "contract": "Completion"
+        },
+        {
+          "id": "selectors",
+          "contract": "Selectors"
+        },
+        {
+          "id": "queue-preview",
+          "contract": "Queue Preview"
+        },
+        {
+          "id": "scroll",
+          "contract": "Scroll"
+        },
+        {
+          "id": "selection",
+          "contract": "Selection"
+        },
+        {
+          "id": "copy",
+          "contract": "Copy"
+        }
+      ],
+      "cells": [
+        {
+          "variants": [
+            "unicode-input",
+            "ime-input",
+            "history",
+            "completion",
+            "selectors",
+            "queue-preview",
+            "scroll",
+            "selection",
+            "copy"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux",
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ],
+      "fixtures": [
+        "terminal-pty"
+      ],
+      "driver": "pty",
+      "normalizers": [
+        "temp-paths",
+        "timestamps"
+      ],
+      "owningTests": [
+        "conformance/legacy-pi-core/test/C10_tui_test.py"
+      ]
+    },
+    {
+      "id": "C10-03",
+      "group": "C10",
+      "contract": "Extension and native UI plus resize, suspend, signals, and terminal restoration.",
+      "variants": [
+        {
+          "id": "node-hosted-extension-ui",
+          "contract": "Node Hosted Extension UI"
+        },
+        {
+          "id": "standalone-native-ui",
+          "contract": "Standalone Native UI"
+        },
+        {
+          "id": "standalone-js-rejection",
+          "contract": "Standalone JS Rejection"
+        },
+        {
+          "id": "resize",
+          "contract": "Resize"
+        },
+        {
+          "id": "suspend",
+          "contract": "Suspend"
+        },
+        {
+          "id": "signal",
+          "contract": "Signal"
+        },
+        {
+          "id": "terminal-restoration",
+          "contract": "Terminal Restoration"
+        },
+        {
+          "id": "windows-non-pty-input-exit-restore",
+          "contract": "Windows Non Pty Input Exit Restore"
+        }
+      ],
+      "cells": [
+        {
+          "variants": [
+            "node-hosted-extension-ui"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux",
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        },
+        {
+          "variants": [
+            "standalone-native-ui"
+          ],
+          "endpoints": [
+            "rust-standalone"
+          ],
+          "platforms": [
+            "linux",
+            "macos"
+          ],
+          "acceptanceKind": "product-divergence",
+          "evidenceState": "P"
+        },
+        {
+          "variants": [
+            "standalone-js-rejection"
+          ],
+          "endpoints": [
+            "rust-standalone"
+          ],
+          "platforms": [
+            "linux",
+            "macos",
+            "windows"
+          ],
+          "acceptanceKind": "product-divergence",
+          "evidenceState": "P"
+        },
+        {
+          "variants": [
+            "resize",
+            "suspend",
+            "signal",
+            "terminal-restoration"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux",
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        },
+        {
+          "variants": [
+            "windows-non-pty-input-exit-restore"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "windows"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ],
+      "fixtures": [
+        "terminal-pty"
+      ],
+      "driver": "pty",
+      "normalizers": [
+        "temp-paths",
+        "timestamps"
+      ],
+      "owningTests": [
+        "conformance/legacy-pi-core/test/C10_tui_test.py"
+      ],
+      "divergence": "design:C10-product-ui-boundaries"
+    },
+    {
+      "id": "C11-01",
+      "group": "C11",
+      "contract": "Failed preparation and concurrent transition rollback.",
+      "variants": [
+        {
+          "id": "failed-preparation-rollback",
+          "contract": "Failed Preparation Rollback"
+        },
+        {
+          "id": "concurrent-transition-rollback",
+          "contract": "Concurrent Transition Rollback"
+        }
+      ],
+      "cells": [
+        {
+          "variants": [
+            "failed-preparation-rollback",
+            "concurrent-transition-rollback"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ],
+      "fixtures": [
+        "lifecycle-barriers"
+      ],
+      "driver": "lifecycle",
+      "normalizers": [
+        "temp-paths",
+        "generated-uuids",
+        "timestamps",
+        "loopback-ports"
+      ],
+      "owningTests": [
+        "conformance/legacy-pi-core/test/C11-lifecycle.test.mjs"
+      ]
+    },
+    {
+      "id": "C11-02",
+      "group": "C11",
+      "contract": "Manager, slot, and tree close including in-flight and activated-unpublished candidates.",
+      "variants": [
+        {
+          "id": "manager-close",
+          "contract": "Manager Close"
+        },
+        {
+          "id": "slot-close",
+          "contract": "Slot Close"
+        },
+        {
+          "id": "tree-close",
+          "contract": "Tree Close"
+        },
+        {
+          "id": "in-flight-close",
+          "contract": "In Flight Close"
+        },
+        {
+          "id": "activated-unpublished-candidate",
+          "contract": "Activated Unpublished Candidate"
+        }
+      ],
+      "cells": [
+        {
+          "variants": [
+            "manager-close"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux",
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        },
+        {
+          "variants": [
+            "slot-close",
+            "tree-close",
+            "in-flight-close",
+            "activated-unpublished-candidate"
+          ],
+          "endpoints": [
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux",
+            "macos"
+          ],
+          "acceptanceKind": "product-divergence",
+          "evidenceState": "P"
+        }
+      ],
+      "fixtures": [
+        "lifecycle-barriers"
+      ],
+      "driver": "lifecycle",
+      "normalizers": [
+        "temp-paths",
+        "generated-uuids",
+        "timestamps",
+        "loopback-ports"
+      ],
+      "owningTests": [
+        "conformance/legacy-pi-core/test/C11-lifecycle.test.mjs"
+      ],
+      "divergence": "design:C11-rust-isolated-tree-lifecycle"
+    },
+    {
+      "id": "C11-03",
+      "group": "C11",
+      "contract": "Dynamic mutation interleaving and complete resource cleanup.",
+      "variants": [
+        {
+          "id": "dynamic-mutation-interleaving",
+          "contract": "Dynamic Mutation Interleaving"
+        },
+        {
+          "id": "complete-resource-cleanup",
+          "contract": "Complete Resource Cleanup"
+        }
+      ],
+      "cells": [
+        {
+          "variants": [
+            "dynamic-mutation-interleaving",
+            "complete-resource-cleanup"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        },
+        {
+          "variants": [
+            "complete-resource-cleanup"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "macos"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ],
+      "fixtures": [
+        "lifecycle-barriers"
+      ],
+      "driver": "lifecycle",
+      "normalizers": [
+        "temp-paths",
+        "generated-uuids",
+        "timestamps",
+        "loopback-ports"
+      ],
+      "owningTests": [
+        "conformance/legacy-pi-core/test/C11-lifecycle.test.mjs"
+      ]
+    },
+    {
+      "id": "C12-01",
+      "group": "C12",
+      "contract": "Standalone and Node host selection including stale binding and explicit extension behavior.",
+      "variants": [
+        {
+          "id": "standalone-host-selection",
+          "contract": "Standalone Host Selection"
+        },
+        {
+          "id": "node-host-selection",
+          "contract": "Node Host Selection"
+        },
+        {
+          "id": "stale-binding",
+          "contract": "Stale Binding"
+        },
+        {
+          "id": "explicit-extension-behavior",
+          "contract": "Explicit Extension Behavior"
+        }
+      ],
+      "cells": [
+        {
+          "variants": [
+            "standalone-host-selection"
+          ],
+          "endpoints": [
+            "rust-standalone"
+          ],
+          "platforms": [
+            "linux",
+            "macos",
+            "windows"
+          ],
+          "acceptanceKind": "product-divergence",
+          "evidenceState": "P"
+        },
+        {
+          "variants": [
+            "node-host-selection",
+            "stale-binding"
+          ],
+          "endpoints": [
+            "rust-node"
+          ],
+          "platforms": [
+            "linux",
+            "macos",
+            "windows"
+          ],
+          "acceptanceKind": "product-divergence",
+          "evidenceState": "P"
+        },
+        {
+          "variants": [
+            "explicit-extension-behavior"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux",
+            "macos",
+            "windows"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ],
+      "fixtures": [
+        "release-artifacts"
+      ],
+      "driver": "release",
+      "normalizers": [
+        "temp-paths",
+        "timestamps"
+      ],
+      "owningTests": [
+        "conformance/legacy-pi-core/test/C12-host-selection.test.mjs"
+      ],
+      "divergence": "design:C12-rust-host-selection"
+    },
+    {
+      "id": "C12-02",
+      "group": "C12",
+      "contract": "Release version, artifact, libc, and manifest consistency plus offline environment restoration.",
+      "variants": [
+        {
+          "id": "release-version-consistency",
+          "contract": "Release Version Consistency"
+        },
+        {
+          "id": "release-artifact-consistency",
+          "contract": "Release Artifact Consistency"
+        },
+        {
+          "id": "libc-consistency",
+          "contract": "Libc Consistency"
+        },
+        {
+          "id": "release-manifest-consistency",
+          "contract": "Release Manifest Consistency"
+        },
+        {
+          "id": "offline-environment-restoration",
+          "contract": "Offline Environment Restoration"
+        }
+      ],
+      "cells": [
+        {
+          "variants": [
+            "release-version-consistency",
+            "release-artifact-consistency",
+            "libc-consistency",
+            "release-manifest-consistency"
+          ],
+          "endpoints": [
+            "rust-standalone",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux",
+            "macos",
+            "windows"
+          ],
+          "acceptanceKind": "product-divergence",
+          "evidenceState": "P"
+        },
+        {
+          "variants": [
+            "offline-environment-restoration"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux",
+            "macos",
+            "windows"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        }
+      ],
+      "fixtures": [
+        "release-artifacts"
+      ],
+      "driver": "release",
+      "normalizers": [
+        "temp-paths",
+        "timestamps"
+      ],
+      "owningTests": [
+        "conformance/legacy-pi-core/test/C12-release.test.mjs"
+      ],
+      "divergence": "design:C12-rust-release-products"
+    }
+  ]
+}
