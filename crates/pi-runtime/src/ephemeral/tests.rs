@@ -833,7 +833,7 @@ async fn inherited_history_uses_the_parents_message_converter() {
             convert_to_llm: Some(pi_agent::ConvertToLlm::new(|messages| async move {
                 messages
                     .into_iter()
-                    .map(Message::into_provider_message)
+                    .map(|message| message.into_provider_message_with_max_depth(1024).unwrap())
                     .collect()
             })),
             ..pi_agent::AgentConfigurationPatch::default()

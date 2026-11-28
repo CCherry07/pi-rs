@@ -66,7 +66,7 @@ fn estimate_input(request: &RuntimeCompletionRequest) -> u64 {
             Message::User(m) => m.timestamp_ms,
             Message::Assistant(m) => m.timestamp_ms,
             Message::ToolResult(m) => m.timestamp_ms,
-            Message::Custom(_) => unreachable!("custom messages are projected"),
+            Message::Custom(m) => m.timestamp_ms,
         };
         let usage = if let Message::Assistant(m) = message {
             let usage = &m.usage;
@@ -126,8 +126,17 @@ fn message_tokens(message: &Message) -> u64 {
         Message::User(m) => (&m.content, false),
         Message::ToolResult(m) => (&m.content, false),
         Message::Assistant(m) => (&m.content, true),
-        Message::Custom(_) => unreachable!("custom messages are projected"),
+        Message::Custom(m) => {
+            return match &m.content {
+                pi_core::CustomMessageContent::Text(text) => text_tokens(text),
+                pi_core::CustomMessageContent::Blocks(blocks) => block_tokens(blocks, false),
+            };
+        }
     };
+    block_tokens(blocks, assistant)
+}
+
+fn block_tokens(blocks: &[ContentBlock], assistant: bool) -> u64 {
     chars_tokens(
         blocks
             .iter()
@@ -327,6 +336,35 @@ mod tests {
             runtime.prepare_summarization_request(req).max_output_tokens,
             Some(35_896)
         );
+    }
+
+    #[test]
+    fn summarization_policy_estimates_custom_message_content_without_panicking() {
+        let runtime = PiRuntime::builder()
+            .provider_plugin(ScriptedProviderPlugin::scripted([]))
+            .provider_plugin(Catalog(model()))
+            .build()
+            .unwrap();
+        let content = "😀custom context".repeat(5_000);
+        let mut custom = request();
+        custom.system_prompt.clear();
+        custom.messages = vec![Message::custom(pi_core::CustomMessage {
+            custom_type: "summary-note".into(),
+            content: pi_core::CustomMessageContent::Blocks(vec![ContentBlock::Text(
+                pi_core::TextContent::new(content.clone()),
+            )]),
+            display: false,
+            details: Some(serde_json::json!({"displayOnly": true})),
+            timestamp_ms: 7,
+        })];
+        let mut projected = request();
+        projected.system_prompt.clear();
+        projected.messages = vec![Message::User(UserMessage::text(content, 7))];
+
+        let custom = runtime.prepare_summarization_request(custom);
+        let projected = runtime.prepare_summarization_request(projected);
+
+        assert_eq!(custom.max_output_tokens, projected.max_output_tokens);
     }
 
     #[test]

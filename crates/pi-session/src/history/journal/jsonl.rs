@@ -504,31 +504,49 @@ impl SessionStore {
         &self,
         entries: impl IntoIterator<Item = SharedSessionEntry>,
     ) -> Result<Vec<SharedSessionRecord>, HistoryError> {
+        self.append_shared_batch_records_with(entries, now_ms, || {})
+    }
+
+    fn append_shared_batch_records_with(
+        &self,
+        entries: impl IntoIterator<Item = SharedSessionEntry>,
+        timestamp_ms: impl FnMut() -> i64,
+        before_state_lock: impl FnOnce(),
+    ) -> Result<Vec<SharedSessionRecord>, HistoryError> {
         let entries = entries
             .into_iter()
-            .map(|entry| (entry, now_ms()))
+            .map(|entry| (entry, None))
             .collect::<Vec<_>>();
-        self.append_prepared_batch_records(entries, false)
+        before_state_lock();
+        self.append_prepared_batch_records(entries, false, timestamp_ms)
     }
 
     pub(crate) fn append_normalized_batch_records(
         &self,
         entries: impl IntoIterator<Item = (SharedSessionEntry, i64)>,
     ) -> Result<Vec<SharedSessionRecord>, HistoryError> {
-        self.append_prepared_batch_records(entries, true)
+        self.append_prepared_batch_records(
+            entries
+                .into_iter()
+                .map(|(entry, timestamp_ms)| (entry, Some(timestamp_ms))),
+            true,
+            now_ms,
+        )
     }
 
     fn append_prepared_batch_records(
         &self,
-        entries: impl IntoIterator<Item = (SharedSessionEntry, i64)>,
+        entries: impl IntoIterator<Item = (SharedSessionEntry, Option<i64>)>,
         already_normalized: bool,
+        mut timestamp_ms: impl FnMut() -> i64,
     ) -> Result<Vec<SharedSessionRecord>, HistoryError> {
         let mut state = self.state();
         let mut mutations = Vec::new();
         let mut records = Vec::new();
         let mut parent_id = state.require_lane(MAIN_LANE)?;
         let mut next_sequence = state.next_sequence();
-        for (entry, timestamp_ms) in entries {
+        for (entry, prepared_timestamp_ms) in entries {
+            let timestamp_ms = prepared_timestamp_ms.unwrap_or_else(&mut timestamp_ms);
             let id = next_unique_id("entry");
             validate_provisioned_entry(&ProvisionedEntry {
                 id: id.clone(),
@@ -1634,6 +1652,66 @@ mod tests {
             vec![records[2].clone()]
         );
         assert_eq!(SessionStore::read(&path).unwrap().records, records);
+    }
+
+    #[test]
+    fn concurrent_ordinary_batches_timestamp_in_parent_sequence_order() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicI64, Ordering};
+
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::create_deferred(directory.path().join("session.jsonl"), header())
+            .unwrap();
+        let clock = Arc::new(AtomicI64::new(0));
+        let entered_hook = Arc::new(Barrier::new(2));
+        let release_hook = Arc::new(Barrier::new(2));
+        let delayed = std::thread::spawn({
+            let store = store.clone();
+            let clock = Arc::clone(&clock);
+            let entered_hook = Arc::clone(&entered_hook);
+            let release_hook = Arc::clone(&release_hook);
+            move || {
+                store
+                    .append_shared_batch_records_with(
+                        [Arc::new(message_entry(Message::User(UserMessage::text(
+                            "delayed child",
+                            1,
+                        ))))],
+                        || clock.fetch_add(1, Ordering::SeqCst) + 1,
+                        || {
+                            entered_hook.wait();
+                            release_hook.wait();
+                        },
+                    )
+                    .unwrap()
+                    .pop()
+                    .unwrap()
+            }
+        });
+
+        entered_hook.wait();
+        let parent = store
+            .append_shared_batch_records_with(
+                [Arc::new(message_entry(Message::User(UserMessage::text(
+                    "parent", 2,
+                ))))],
+                || clock.fetch_add(1, Ordering::SeqCst) + 1,
+                || {},
+            )
+            .unwrap()
+            .pop()
+            .unwrap();
+        release_hook.wait();
+        let child = delayed.join().unwrap();
+
+        assert!(parent.seq < child.seq);
+        assert_eq!(child.parent_id.as_deref(), Some(parent.id.as_str()));
+        assert!(
+            parent.timestamp_ms <= child.timestamp_ms,
+            "child timestamp {} preceded parent timestamp {}",
+            child.timestamp_ms,
+            parent.timestamp_ms
+        );
     }
 
     #[test]
