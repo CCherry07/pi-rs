@@ -30,6 +30,11 @@ const modes = new Set(["baseline", "capture", "formal"]);
 const platforms = new Set(["linux", "macos", "windows"]);
 const endpoints = new Set(["legacy-node", "rust-standalone", "rust-node", "rust-acp"]);
 const acceptanceKinds = new Set(["dual", "product-divergence"]);
+const evidenceDirectories = new Set(["raw", "semantic"]);
+const scenarioGroups = new Set([
+  "C01", "C02", "C03", "C04", "C05", "C06",
+  "C07", "C08", "C09", "C10", "C11", "C12",
+]);
 
 /**
  * @typedef {"S" | "O" | "R" | "D" | "P" | "Blocked" | "Failed"} EvidenceState
@@ -68,6 +73,7 @@ const acceptanceKinds = new Set(["dual", "product-divergence"]);
  *
  * @typedef {object} EvidenceInput
  * @property {Endpoint} endpoint
+ * @property {string} kind Portable artifact-kind token unique per endpoint.
  * @property {string} path
  * @property {string} [sha256] Ignored and freshly computed.
  * @property {number} [bytes] Ignored and freshly computed.
@@ -96,7 +102,7 @@ const acceptanceKinds = new Set(["dual", "product-divergence"]);
  * @property {CellReceiptDraft} receipt
  *
  * @typedef {{runDirectory: string, path: string}} CellReceiptReadOptions
- * @typedef {{runDirectory: string, requiredCells: RequiredCell[]}} RunIndexFinalizeOptions
+ * @typedef {{runDirectory: string, requiredCells: RequiredCell[], artifacts: ArtifactSet}} RunIndexFinalizeOptions
  * @typedef {{runDirectory: string, markers: string[], chunkSize?: number}} SecretScanOptions
  */
 
@@ -180,17 +186,48 @@ function requireNonNegativeInteger(value, location) {
   return value;
 }
 
+function requireEvidenceKind(value, location) {
+  if (typeof value !== "string" || !/^[a-z][a-z0-9]*(?:[._-][a-z0-9]+)*$/.test(value)) {
+    throw validationError(`${location} must be a portable evidence-kind token`);
+  }
+  return value;
+}
+
+function compareCodeUnits(left, right) {
+  if (left < right) return -1;
+  if (left > right) return 1;
+  return 0;
+}
+
 function isContained(root, candidate) {
   const child = relative(root, candidate);
   return child === "" || (!isAbsolute(child) && child !== ".." && !child.startsWith(`..${sep}`));
 }
 
+function validatePortablePathSegment(segment) {
+  if (
+    /[\u0000-\u001f\u007f<>:"|?*]/u.test(segment) ||
+    /[. ]$/u.test(segment)
+  ) {
+    throw receiptError("ERR_RECEIPT_PATH", "Stored paths must use Windows-portable segments");
+  }
+  const deviceBase = segment.split(".", 1)[0].toUpperCase();
+  if (
+    /^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|CLOCK\$|COM[1-9¹²³]|LPT[1-9¹²³])$/u.test(
+      deviceBase,
+    )
+  ) {
+    throw receiptError("ERR_RECEIPT_PATH", "Stored paths must not use Windows device aliases");
+  }
+}
+
 function validateRunRelativePath(value, expectedDirectory) {
-  if (typeof value !== "string" || value.length === 0 || value.includes("\0")) {
+  if (typeof value !== "string" || value.length === 0 || /[\u0000-\u001f\u007f]/u.test(value)) {
     throw receiptError("ERR_RECEIPT_PATH", "Evidence path must be a non-empty run-relative path");
   }
   if (
     value.includes("\\") ||
+    /^[A-Za-z]:/u.test(value) ||
     posix.isAbsolute(value) ||
     win32.isAbsolute(value) ||
     posix.normalize(value) !== value
@@ -201,13 +238,37 @@ function validateRunRelativePath(value, expectedDirectory) {
   if (segments.some((segment) => segment.length === 0 || segment === "." || segment === "..")) {
     throw receiptError("ERR_RECEIPT_PATH", "Evidence path must stay within the current run");
   }
-  if (expectedDirectory !== undefined && segments[0] !== expectedDirectory) {
+  for (const segment of segments) validatePortablePathSegment(segment);
+  if (
+    expectedDirectory !== undefined &&
+    (segments[0] !== expectedDirectory || segments.length < 2)
+  ) {
     throw receiptError(
       "ERR_RECEIPT_PATH",
       `Evidence path must be stored under ${expectedDirectory}/`,
     );
   }
   return segments;
+}
+
+function requireRepositoryReference(value, location) {
+  requireNonEmptyString(value, location);
+  const parts = value.split("#");
+  if (parts.length > 2) {
+    throw receiptError("ERR_RECEIPT_PATH", `${location} must contain at most one safe fragment`);
+  }
+  validateRunRelativePath(parts[0]);
+  if (parts.length === 2) {
+    const fragmentSegments = parts[1].split("/");
+    if (
+      fragmentSegments.some(
+        (segment) => !/^[A-Za-z0-9][A-Za-z0-9._~-]*$/u.test(segment),
+      )
+    ) {
+      throw receiptError("ERR_RECEIPT_PATH", `${location} contains an unsafe fragment`);
+    }
+  }
+  return value;
 }
 
 async function ensureRunRoot(runDirectory) {
@@ -252,14 +313,37 @@ async function ensureRealDirectory(parent, segment, root) {
   return canonical;
 }
 
-async function resolveCreateTarget(runDirectory, relativePath, expectedDirectory) {
+async function resolveCreateTarget(runDirectory, relativePath, expectedDirectory, expectedRoot) {
   const segments = validateRunRelativePath(relativePath, expectedDirectory);
   const root = await ensureRunRoot(runDirectory);
+  let rootIdentity;
+  if (expectedRoot === undefined) {
+    rootIdentity = await captureDirectoryIdentity(
+      root,
+      "runDirectory must remain a real directory",
+    );
+  } else {
+    await requireExistingRoot(expectedRoot);
+    if (root !== expectedRoot.path) {
+      throw receiptError("ERR_RECEIPT_PATH", "Run directory changed during publication");
+    }
+    rootIdentity = expectedRoot.identity;
+  }
   let parent = root;
   for (const segment of segments.slice(0, -1)) {
     parent = await ensureRealDirectory(parent, segment, root);
   }
-  return { root, parent, target: join(parent, segments.at(-1)) };
+  const parentIdentity = await captureDirectoryIdentity(
+    parent,
+    "Evidence parent must remain a real directory",
+  );
+  return {
+    root,
+    rootIdentity,
+    parent,
+    parentIdentity,
+    target: join(parent, segments.at(-1)),
+  };
 }
 
 function sameIdentity(left, right) {
@@ -297,24 +381,65 @@ async function syncDirectory(path) {
   }
 }
 
-async function removeOwnedLock(lockPath, identity) {
+async function captureDirectoryIdentity(path, message) {
+  let status;
+  let canonical;
   try {
-    const current = await lstat(lockPath, { bigint: true });
-    if (sameIdentity(current, identity)) await unlink(lockPath);
+    status = await lstat(path, { bigint: true });
+    canonical = await realpath(path);
+  } catch {
+    throw receiptError("ERR_RECEIPT_PATH", message);
+  }
+  if (status.isSymbolicLink() || !status.isDirectory() || canonical !== path) {
+    throw receiptError("ERR_RECEIPT_PATH", message);
+  }
+  const canonicalStatus = await lstat(canonical, { bigint: true });
+  if (!sameIdentity(status, canonicalStatus)) {
+    throw receiptError("ERR_RECEIPT_PATH", message);
+  }
+  return canonicalStatus;
+}
+
+async function requireDirectoryIdentity(path, identity, message) {
+  const current = await captureDirectoryIdentity(path, message);
+  if (!sameIdentity(current, identity)) {
+    throw receiptError("ERR_RECEIPT_PATH", message);
+  }
+}
+
+async function removeOwnedPath(path, identity) {
+  try {
+    const current = await lstat(path, { bigint: true });
+    if (sameIdentity(current, identity)) await unlink(path);
   } catch (error) {
     if (error?.code !== "ENOENT") throw error;
   }
 }
 
-async function createOnlyAtomic({ parent, target, writeTemporary }) {
+async function createOnlyAtomic({
+  root,
+  rootIdentity,
+  parent,
+  parentIdentity,
+  target,
+  writeTemporary,
+}) {
   const lockPath = `${target}.lock`;
   let lockHandle;
   let lockIdentity;
   let temporaryPath;
   let temporaryHandle;
+  let temporaryIdentity;
+  let temporarySnapshot;
   let published = false;
 
   try {
+    await requireDirectoryIdentity(root, rootIdentity, "Run directory changed during publication");
+    await requireDirectoryIdentity(
+      parent,
+      parentIdentity,
+      "Evidence parent changed during publication",
+    );
     try {
       lockHandle = await open(lockPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
     } catch (error) {
@@ -326,6 +451,12 @@ async function createOnlyAtomic({ parent, target, writeTemporary }) {
     lockIdentity = await lockHandle.stat({ bigint: true });
     await lockHandle.writeFile(randomUUID(), "utf8");
     await lockHandle.sync();
+    await requireDirectoryIdentity(root, rootIdentity, "Run directory changed during publication");
+    await requireDirectoryIdentity(
+      parent,
+      parentIdentity,
+      "Evidence parent changed during publication",
+    );
 
     if (await pathExists(target)) {
       throw receiptError("ERR_RECEIPT_EXISTS", "The requested immutable artifact already exists");
@@ -340,31 +471,56 @@ async function createOnlyAtomic({ parent, target, writeTemporary }) {
       constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | noFollow,
       0o600,
     );
+    temporaryIdentity = await temporaryHandle.stat({ bigint: true });
     const result = await writeTemporary(temporaryHandle);
     await temporaryHandle.sync();
+    temporarySnapshot = await temporaryHandle.stat({ bigint: true });
     await temporaryHandle.close();
     temporaryHandle = undefined;
 
+    await requireDirectoryIdentity(root, rootIdentity, "Run directory changed during publication");
+    await requireDirectoryIdentity(
+      parent,
+      parentIdentity,
+      "Evidence parent changed during publication",
+    );
     if (await pathExists(target)) {
       throw receiptError("ERR_RECEIPT_EXISTS", "The requested immutable artifact already exists");
     }
-    const currentParent = await realpath(parent);
-    if (currentParent !== parent) {
-      throw receiptError("ERR_RECEIPT_PATH", "Evidence parent changed during publication");
+    const currentTemporary = await lstat(temporaryPath, { bigint: true });
+    if (!sameFileSnapshot(currentTemporary, temporarySnapshot)) {
+      throw receiptError("ERR_RECEIPT_INTEGRITY", "Temporary artifact changed during publication");
     }
     await rename(temporaryPath, target);
     published = true;
+    await requireDirectoryIdentity(root, rootIdentity, "Run directory changed during publication");
+    await requireDirectoryIdentity(
+      parent,
+      parentIdentity,
+      "Evidence parent changed during publication",
+    );
     await syncDirectory(parent);
     return result;
   } finally {
     await temporaryHandle?.close().catch(() => {});
-    if (!published && temporaryPath !== undefined) {
-      await unlink(temporaryPath).catch((error) => {
-        if (error?.code !== "ENOENT") throw error;
-      });
+    let stableDirectories = false;
+    try {
+      await requireDirectoryIdentity(root, rootIdentity, "Run directory changed during cleanup");
+      await requireDirectoryIdentity(parent, parentIdentity, "Evidence parent changed during cleanup");
+      stableDirectories = true;
+    } catch {}
+    if (
+      stableDirectories &&
+      !published &&
+      temporaryPath !== undefined &&
+      temporaryIdentity !== undefined
+    ) {
+      await removeOwnedPath(temporaryPath, temporaryIdentity);
     }
     await lockHandle?.close().catch(() => {});
-    if (lockIdentity !== undefined) await removeOwnedLock(lockPath, lockIdentity);
+    if (stableDirectories && lockIdentity !== undefined) {
+      await removeOwnedPath(lockPath, lockIdentity);
+    }
   }
 }
 
@@ -465,7 +621,23 @@ function normalizeNamedHashes(value, location) {
     seen.add(name);
     return { name, sha256: requireSha256(entry.sha256, `${entryLocation}.sha256`) };
   });
-  return hashes.sort((left, right) => left.name.localeCompare(right.name));
+  return hashes.sort((left, right) => compareCodeUnits(left.name, right.name));
+}
+
+async function verifyNamedHashes(value, location, repositoryRoot) {
+  const normalized = normalizeNamedHashes(value, location);
+  return Promise.all(
+    normalized.map(async (entry) => {
+      const verified = await stableFileFromRoot(repositoryRoot, entry.name, false);
+      if (verified.sha256 !== entry.sha256) {
+        throw receiptError(
+          "ERR_RECEIPT_INTEGRITY",
+          "A named source file does not match its supplied SHA-256 digest",
+        );
+      }
+      return { name: entry.name, sha256: verified.sha256 };
+    }),
+  );
 }
 
 function normalizeSourceIdentity(value, location) {
@@ -506,71 +678,149 @@ function relativeProductPath(root, candidate, location) {
   return relativePath;
 }
 
-function normalizeArtifact(value, repositoryRoot, location) {
+async function normalizeArtifact(value, sourceRoot, sourceRootPath, location) {
   requireObject(value, location);
   requireExactProperties(value, ["path", "sha256"], location);
-  return {
-    path: relativeProductPath(repositoryRoot, value.path, location),
-    sha256: requireSha256(value.sha256, `${location}.sha256`),
-  };
+  const path = relativeProductPath(sourceRootPath, value.path, location);
+  const expectedSha256 = requireSha256(value.sha256, `${location}.sha256`);
+  const verified = await stableFileFromRoot(sourceRoot, path, false);
+  if (verified.sha256 !== expectedSha256) {
+    throw receiptError(
+      "ERR_RECEIPT_INTEGRITY",
+      "A product artifact does not match its supplied SHA-256 digest",
+    );
+  }
+  return { path, sha256: verified.sha256 };
 }
 
-function normalizeArtifactSet(value) {
+async function normalizeArtifactSet(value) {
   requireObject(value, "artifacts");
+  requireExactProperties(
+    value,
+    ["repositoryRoot", "legacyDir", "rustCli", "nodeCli", "nativeBinding", "rust", "legacy"],
+    "artifacts",
+  );
   const repositoryRoot = requireNonEmptyString(value.repositoryRoot, "artifacts.repositoryRoot");
-  requireNonEmptyString(value.legacyDir, "artifacts.legacyDir");
+  const legacyDir = requireNonEmptyString(value.legacyDir, "artifacts.legacyDir");
+  const repository = await captureExistingRoot(repositoryRoot, "artifacts.repositoryRoot");
+  await captureExistingRoot(legacyDir, "artifacts.legacyDir");
+  const nodeSourceRootPath = join(repositoryRoot, "packages", "pi");
+  const nodeSourceRoot = await captureExistingRoot(
+    nodeSourceRootPath,
+    "artifacts.nodeCli.sourceRoot",
+  );
+  const [rustCli, nodeCli, nativeBinding] = await Promise.all([
+    normalizeArtifact(value.rustCli, repository, repositoryRoot, "artifacts.rustCli"),
+    normalizeArtifact(value.nodeCli, nodeSourceRoot, nodeSourceRootPath, "artifacts.nodeCli"),
+    normalizeArtifact(
+      value.nativeBinding,
+      repository,
+      repositoryRoot,
+      "artifacts.nativeBinding",
+    ),
+  ]);
   return {
-    sources: {
-      rust: normalizeSourceIdentity(value.rust, "artifacts.rust"),
-      legacy: normalizeLegacySourceIdentity(value.legacy, "artifacts.legacy"),
+    persisted: {
+      sources: {
+        rust: normalizeSourceIdentity(value.rust, "artifacts.rust"),
+        legacy: normalizeLegacySourceIdentity(value.legacy, "artifacts.legacy"),
+      },
+      artifacts: { rustCli, nodeCli, nativeBinding },
     },
-    artifacts: {
-      rustCli: normalizeArtifact(value.rustCli, repositoryRoot, "artifacts.rustCli"),
-      nodeCli: normalizeArtifact(value.nodeCli, repositoryRoot, "artifacts.nodeCli"),
-      nativeBinding: normalizeArtifact(
-        value.nativeBinding,
-        repositoryRoot,
-        "artifacts.nativeBinding",
-      ),
-    },
+    repositoryRoot: repository,
   };
 }
 
-async function resolveExistingEvidence(runDirectory, relativePath, expectedDirectory) {
-  const segments = validateRunRelativePath(relativePath, expectedDirectory);
-  const root = await ensureRunRoot(runDirectory);
-  let current = root;
+async function captureExistingRoot(path, location) {
+  if (!isAbsolute(path)) throw validationError(`${location} must be an absolute directory path`);
   let status;
-  for (const [index, segment] of segments.entries()) {
-    const candidate = join(current, segment);
+  let canonical;
+  try {
+    status = await lstat(path, { bigint: true });
+    canonical = await realpath(path);
+  } catch {
+    throw receiptError("ERR_RECEIPT_INTEGRITY", "A verified source root is missing or unreadable");
+  }
+  if (status.isSymbolicLink() || !status.isDirectory()) {
+    throw receiptError("ERR_RECEIPT_PATH", "Verified source roots must be real directories");
+  }
+  const canonicalStatus = await lstat(canonical, { bigint: true });
+  if (!sameIdentity(status, canonicalStatus)) {
+    throw receiptError("ERR_RECEIPT_INTEGRITY", "A verified source root changed during verification");
+  }
+  return { requestedPath: path, path: canonical, identity: canonicalStatus };
+}
+
+async function requireExistingRoot(root) {
+  let status;
+  let canonical;
+  try {
+    status = await lstat(root.requestedPath, { bigint: true });
+    canonical = await realpath(root.requestedPath);
+  } catch {
+    throw receiptError("ERR_RECEIPT_INTEGRITY", "A verified source root changed during verification");
+  }
+  if (
+    status.isSymbolicLink() ||
+    !status.isDirectory() ||
+    canonical !== root.path ||
+    !sameIdentity(status, root.identity)
+  ) {
+    throw receiptError("ERR_RECEIPT_INTEGRITY", "A verified source root changed during verification");
+  }
+}
+
+async function stableFileFromRoot(root, relativePath, collectBytes) {
+  const segments = validateRunRelativePath(relativePath);
+  await requireExistingRoot(root);
+  let parent = root.path;
+  const parents = [];
+  for (const segment of segments.slice(0, -1)) {
+    const candidate = join(parent, segment);
+    let status;
+    let canonical;
     try {
       status = await lstat(candidate, { bigint: true });
+      canonical = await realpath(candidate);
     } catch {
-      throw receiptError("ERR_RECEIPT_EVIDENCE", "Referenced evidence is missing or unreadable");
+      throw receiptError("ERR_RECEIPT_INTEGRITY", "A referenced source file is missing or unreadable");
     }
     if (status.isSymbolicLink()) {
-      throw receiptError("ERR_RECEIPT_PATH", "Evidence references may not traverse symbolic links");
+      throw receiptError("ERR_RECEIPT_PATH", "Referenced files may not traverse symbolic links");
     }
-    const final = index === segments.length - 1;
-    if ((!final && !status.isDirectory()) || (final && !status.isFile())) {
-      throw receiptError("ERR_RECEIPT_EVIDENCE", "Referenced evidence must be a regular file");
+    if (!status.isDirectory() || !isContained(root.path, canonical)) {
+      throw receiptError("ERR_RECEIPT_INTEGRITY", "A referenced source path is not a real directory");
     }
-    current = await realpath(candidate);
-    if (!isContained(root, current)) {
-      throw receiptError("ERR_RECEIPT_PATH", "Evidence path must stay within the current run");
+    const canonicalStatus = await lstat(canonical, { bigint: true });
+    if (!sameIdentity(status, canonicalStatus)) {
+      throw receiptError("ERR_RECEIPT_INTEGRITY", "A referenced source path changed during verification");
     }
+    parents.push({ path: canonical, identity: canonicalStatus });
+    parent = canonical;
   }
-  return { path: current, status };
-}
 
-async function stableFileEvidence(runDirectory, relativePath, expectedDirectory, collectBytes) {
-  const resolved = await resolveExistingEvidence(runDirectory, relativePath, expectedDirectory);
+  const path = join(parent, segments.at(-1));
+  let pathStatus;
+  let canonicalPath;
+  try {
+    pathStatus = await lstat(path, { bigint: true });
+    canonicalPath = await realpath(path);
+  } catch {
+    throw receiptError("ERR_RECEIPT_INTEGRITY", "A referenced source file is missing or unreadable");
+  }
+  if (pathStatus.isSymbolicLink()) {
+    throw receiptError("ERR_RECEIPT_PATH", "Referenced files must not be symbolic links");
+  }
+  if (!pathStatus.isFile() || !isContained(root.path, canonicalPath)) {
+    throw receiptError("ERR_RECEIPT_INTEGRITY", "A referenced source file must be a regular file");
+  }
+
   let handle;
   try {
-    handle = await open(resolved.path, constants.O_RDONLY | noFollow);
+    handle = await open(canonicalPath, constants.O_RDONLY | noFollow);
     const before = await handle.stat({ bigint: true });
-    if (!before.isFile() || !sameFileSnapshot(before, resolved.status)) {
-      throw receiptError("ERR_RECEIPT_EVIDENCE", "Referenced evidence changed during verification");
+    if (!before.isFile() || !sameFileSnapshot(before, pathStatus)) {
+      throw receiptError("ERR_RECEIPT_INTEGRITY", "A referenced source file changed during verification");
     }
     const hash = createHash("sha256");
     let contents;
@@ -582,37 +832,74 @@ async function stableFileEvidence(runDirectory, relativePath, expectedDirectory,
       for await (const chunk of stream) hash.update(chunk);
     }
     const after = await handle.stat({ bigint: true });
-    const pathStatus = await lstat(resolved.path, { bigint: true });
-    if (!sameFileSnapshot(before, after) || !sameFileSnapshot(after, pathStatus)) {
-      throw receiptError("ERR_RECEIPT_EVIDENCE", "Referenced evidence changed during verification");
+    const current = await lstat(path, { bigint: true });
+    await requireExistingRoot(root);
+    for (const directory of parents) {
+      await requireDirectoryIdentity(
+        directory.path,
+        directory.identity,
+        "A referenced source directory changed during verification",
+      );
+    }
+    if (!sameFileSnapshot(before, after) || !sameFileSnapshot(after, current)) {
+      throw receiptError("ERR_RECEIPT_INTEGRITY", "A referenced source file changed during verification");
     }
     const bytes = Number(after.size);
     if (!Number.isSafeInteger(bytes)) {
-      throw receiptError("ERR_RECEIPT_EVIDENCE", "Referenced evidence is too large to index safely");
+      throw receiptError("ERR_RECEIPT_INTEGRITY", "A referenced source file is too large to index safely");
     }
-    return { sha256: hash.digest("hex"), bytes, contents };
+    return {
+      sha256: hash.digest("hex"),
+      bytes,
+      contents,
+      identity: `${after.dev}:${after.ino}`,
+    };
   } finally {
     await handle?.close();
   }
 }
 
+async function captureRunRoot(runDirectory) {
+  const root = await ensureRunRoot(runDirectory);
+  return captureExistingRoot(root, "runDirectory");
+}
+
+async function stableFileEvidence(
+  runDirectory,
+  relativePath,
+  expectedDirectory,
+  collectBytes,
+  runRoot,
+) {
+  validateRunRelativePath(relativePath, expectedDirectory);
+  const root = runRoot ?? await captureRunRoot(runDirectory);
+  return stableFileFromRoot(root, relativePath, collectBytes);
+}
+
 function validateEvidenceInput(value, location) {
   requireObject(value, location);
-  const allowed = ["endpoint", "path", "sha256", "bytes"];
+  const allowed = ["endpoint", "kind", "path", "sha256", "bytes"];
   const extra = Object.keys(value).find((property) => !allowed.includes(property));
   if (extra !== undefined) throw validationError(`${location} has unknown property ${extra}`);
-  for (const property of ["endpoint", "path"]) {
+  for (const property of ["endpoint", "kind", "path"]) {
     if (!Object.hasOwn(value, property)) throw validationError(`${location} is missing property ${property}`);
   }
   return {
     endpoint: requireEnum(value.endpoint, endpoints, `${location}.endpoint`),
+    kind: requireEvidenceKind(value.kind, `${location}.kind`),
     path: requireNonEmptyString(value.path, `${location}.path`),
   };
 }
 
-async function normalizeEvidenceList({ value, location, directory, runDirectory, cohortEndpoints }) {
+async function normalizeEvidenceList({
+  value,
+  location,
+  directory,
+  runDirectory,
+  runRoot,
+  cohortEndpoints,
+}) {
   if (!Array.isArray(value)) throw validationError(`${location} must be an array`);
-  const seenPaths = new Set();
   return Promise.all(
     value.map(async (entry, index) => {
       const normalized = validateEvidenceInput(entry, `${location}[${index}]`);
@@ -620,14 +907,49 @@ async function normalizeEvidenceList({ value, location, directory, runDirectory,
         throw validationError(`${location}[${index}].endpoint is not required for this scenario cell`);
       }
       validateRunRelativePath(normalized.path, directory);
-      if (seenPaths.has(normalized.path)) {
-        throw validationError(`${location} contains duplicate path ${normalized.path}`);
-      }
-      seenPaths.add(normalized.path);
-      const verified = await stableFileEvidence(runDirectory, normalized.path, directory, false);
-      return { ...normalized, sha256: verified.sha256, bytes: verified.bytes };
+      const verified = await stableFileEvidence(
+        runDirectory,
+        normalized.path,
+        directory,
+        false,
+        runRoot,
+      );
+      return {
+        reference: { ...normalized, sha256: verified.sha256, bytes: verified.bytes },
+        identity: verified.identity,
+        layer: directory,
+      };
     }),
   );
+}
+
+function validateEvidenceClaims(entries, location = "receipt.evidence") {
+  const paths = new Set();
+  const endpointKinds = new Set();
+  const identities = new Set();
+  for (const entry of entries) {
+    const reference = entry.reference ?? entry;
+    if (paths.has(reference.path)) {
+      throw validationError(`${location} contains duplicate path ${reference.path}`);
+    }
+    paths.add(reference.path);
+    const endpointKind = `${reference.endpoint}\0${reference.kind}`;
+    if (endpointKinds.has(endpointKind)) {
+      throw validationError(
+        `${location} contains duplicate endpoint and kind ${reference.endpoint}/${reference.kind}`,
+      );
+    }
+    endpointKinds.add(endpointKind);
+    if (entry.identity !== undefined) {
+      if (identities.has(entry.identity)) {
+        throw receiptError(
+          "ERR_RECEIPT_INTEGRITY",
+          "One evidence file identity cannot represent multiple receipt claims",
+        );
+      }
+      identities.add(entry.identity);
+    }
+  }
 }
 
 function validateDisposition(state, value) {
@@ -648,12 +970,39 @@ function validateDisposition(state, value) {
   }
   const disposition = { kind };
   for (const field of fields) {
-    disposition[field] = requireNonEmptyString(value[field], `receipt.disposition.${field}`);
+    const location = `receipt.disposition.${field}`;
+    disposition[field] = field.endsWith("Reference")
+      ? requireRepositoryReference(value[field], location)
+      : requireNonEmptyString(value[field], location);
   }
   return disposition;
 }
 
 function validateStateRules({ mode, cell, state, provenance, evidence }, requiredCells) {
+  const legacy = provenance.sources.legacy;
+  const hasExactLegacyProvenance =
+    !legacy.dirty &&
+    legacy.matchesExpectedCommit &&
+    legacy.commit === LEGACY_ORACLE_COMMIT &&
+    legacy.expectedCommit === LEGACY_ORACLE_COMMIT;
+  const rawEndpoints = new Set(evidence.raw.map(({ endpoint }) => endpoint));
+
+  if (state === "O") {
+    if (mode !== "capture" || cell.endpoint !== "legacy-node") {
+      throw receiptError("ERR_RECEIPT_STATE", "O evidence is capture evidence for Legacy only");
+    }
+    if (!hasExactLegacyProvenance) {
+      throw receiptError("ERR_RECEIPT_STATE", "O evidence requires exact clean pinned Legacy provenance");
+    }
+    if (!rawEndpoints.has("legacy-node")) {
+      throw receiptError("ERR_RECEIPT_STATE", "O evidence requires current-run Legacy raw evidence");
+    }
+  }
+
+  if (state === "R" && cell.endpoint === "legacy-node") {
+    throw receiptError("ERR_RECEIPT_STATE", "R evidence must target an owning Rust regression");
+  }
+
   if (state === "D") {
     if (mode !== "formal") {
       throw receiptError("ERR_RECEIPT_STATE", "D evidence requires formal same-run execution");
@@ -661,17 +1010,20 @@ function validateStateRules({ mode, cell, state, provenance, evidence }, require
     if (cell.acceptanceKind !== "dual" || cell.endpoint === "rust-acp") {
       throw receiptError("ERR_RECEIPT_STATE", "D evidence is invalid for product-divergence or ACP cells");
     }
-    const legacy = provenance.sources.legacy;
-    if (
-      legacy.dirty ||
-      !legacy.matchesExpectedCommit ||
-      legacy.commit !== LEGACY_ORACLE_COMMIT ||
-      legacy.expectedCommit !== LEGACY_ORACLE_COMMIT
-    ) {
+    if (!hasExactLegacyProvenance) {
       throw receiptError("ERR_RECEIPT_STATE", "D evidence requires exact clean pinned Legacy provenance");
     }
     if (provenance.sources.rust.dirty) {
       throw receiptError("ERR_RECEIPT_STATE", "D evidence requires clean Rust provenance");
+    }
+    if (
+      !rawEndpoints.has("legacy-node") ||
+      !["rust-standalone", "rust-node"].some((endpoint) => rawEndpoints.has(endpoint))
+    ) {
+      throw receiptError(
+        "ERR_RECEIPT_STATE",
+        "D evidence requires run-local Legacy and non-ACP Rust raw evidence",
+      );
     }
     if (requiredCells !== undefined) {
       const applicableEndpoints = new Set(
@@ -686,7 +1038,6 @@ function validateStateRules({ mode, cell, state, provenance, evidence }, require
           )
           .map(({ endpoint }) => endpoint),
       );
-      const evidencedEndpoints = new Set(evidence.raw.map(({ endpoint }) => endpoint));
       if (!applicableEndpoints.has("legacy-node")) {
         throw receiptError("ERR_RECEIPT_STATE", "D evidence requires a Legacy cell in the same run shard");
       }
@@ -697,7 +1048,7 @@ function validateStateRules({ mode, cell, state, provenance, evidence }, require
         );
       }
       for (const endpoint of applicableEndpoints) {
-        if (!evidencedEndpoints.has(endpoint)) {
+        if (!rawEndpoints.has(endpoint)) {
           throw receiptError(
             "ERR_RECEIPT_STATE",
             "D evidence requires run-local raw evidence for every applicable product endpoint",
@@ -708,6 +1059,53 @@ function validateStateRules({ mode, cell, state, provenance, evidence }, require
   }
   if (state === "P" && cell.acceptanceKind !== "product-divergence") {
     throw receiptError("ERR_RECEIPT_STATE", "P evidence requires a product-divergence cell");
+  }
+
+  if (state === "Failed") {
+    if (cell.acceptanceKind === "product-divergence") {
+      if (!rawEndpoints.has(cell.endpoint)) {
+        throw receiptError(
+          "ERR_RECEIPT_STATE",
+          "Failed product-divergence evidence requires current-run raw evidence for that product",
+        );
+      }
+      return;
+    }
+    if (!rawEndpoints.has("legacy-node")) {
+      throw receiptError(
+        "ERR_RECEIPT_STATE",
+        "Failed dual evidence requires current-run Legacy raw evidence",
+      );
+    }
+    if (cell.endpoint !== "legacy-node") {
+      if (!rawEndpoints.has(cell.endpoint)) {
+        throw receiptError(
+          "ERR_RECEIPT_STATE",
+          "Failed dual evidence requires raw evidence for the compared Rust endpoint",
+        );
+      }
+      return;
+    }
+    const applicableRustEndpoints = requiredCells === undefined
+      ? new Set(["rust-standalone", "rust-node"])
+      : new Set(
+          requiredCells
+            .filter(
+              (required) =>
+                required.scenarioId === cell.scenarioId &&
+                required.variantId === cell.variantId &&
+                required.platform === cell.platform &&
+                required.endpoint.startsWith("rust-") &&
+                required.endpoint !== "rust-acp",
+            )
+            .map(({ endpoint }) => endpoint),
+        );
+    if (![...applicableRustEndpoints].some((endpoint) => rawEndpoints.has(endpoint))) {
+      throw receiptError(
+        "ERR_RECEIPT_STATE",
+        "Failed Legacy evidence requires raw evidence for an applicable Rust endpoint",
+      );
+    }
   }
 }
 
@@ -742,8 +1140,10 @@ function runIdentity(receipt) {
   };
 }
 
-async function listReceiptPaths(runDirectory) {
-  const root = await ensureRunRoot(runDirectory);
+async function listReceiptPaths(runDirectory, runRoot) {
+  const rootContext = runRoot ?? await captureRunRoot(runDirectory);
+  await requireExistingRoot(rootContext);
+  const root = rootContext.path;
   const receiptsDirectory = join(root, "receipts");
   let status;
   try {
@@ -759,6 +1159,10 @@ async function listReceiptPaths(runDirectory) {
   if (!isContained(root, canonical)) {
     throw receiptError("ERR_RECEIPT_PATH", "Receipt directory must stay within the current run");
   }
+  const directoryIdentity = await captureDirectoryIdentity(
+    canonical,
+    "Receipt directory changed during finalization",
+  );
   const entries = await readdir(canonical, { withFileTypes: true });
   const paths = [];
   for (const entry of entries) {
@@ -767,10 +1171,17 @@ async function listReceiptPaths(runDirectory) {
     }
     paths.push(`receipts/${entry.name}`);
   }
-  return paths.sort();
+  await requireExistingRoot(rootContext);
+  await requireDirectoryIdentity(
+    canonical,
+    directoryIdentity,
+    "Receipt directory changed during finalization",
+  );
+  return paths.sort(compareCodeUnits);
 }
 
-async function verifyReceiptEvidence(runDirectory, receipt) {
+async function verifyReceiptEvidence(runDirectory, receipt, runRoot) {
+  const verifiedEntries = [];
   for (const [directory, references] of Object.entries(receipt.evidence)) {
     for (const reference of references) {
       const verified = await stableFileEvidence(
@@ -778,6 +1189,7 @@ async function verifyReceiptEvidence(runDirectory, receipt) {
         reference.path,
         directory,
         false,
+        runRoot,
       );
       if (verified.sha256 !== reference.sha256 || verified.bytes !== reference.bytes) {
         throw receiptError(
@@ -785,8 +1197,10 @@ async function verifyReceiptEvidence(runDirectory, receipt) {
           "Referenced evidence no longer matches its immutable receipt",
         );
       }
+      verifiedEntries.push({ reference, identity: verified.identity, layer: directory });
     }
   }
+  validateEvidenceClaims(verifiedEntries);
 }
 
 function countReceipts(receipts) {
@@ -804,7 +1218,9 @@ function countReceipts(receipts) {
   }
   return {
     byState,
-    byScenarioGroup: Object.fromEntries([...groups.entries()].sort(([left], [right]) => left.localeCompare(right))),
+    byScenarioGroup: Object.fromEntries(
+      [...groups.entries()].sort(([left], [right]) => compareCodeUnits(left, right)),
+    ),
   };
 }
 
@@ -850,14 +1266,18 @@ async function scanRegularFile(path, markerBuffers, chunkSize, counters) {
   }
 }
 
-async function walkEvidenceDirectory({ root, path, markerBuffers, chunkSize, counters }) {
+async function walkEvidenceDirectory({ runRoot, root, path, markerBuffers, chunkSize, counters }) {
+  const directoryIdentity = await captureDirectoryIdentity(
+    path,
+    "Receipt evidence directory changed during secret scanning",
+  );
   let entries;
   try {
     entries = await readdir(path, { withFileTypes: true });
   } catch {
     throw receiptError("ERR_RECEIPT_EVIDENCE_TYPE", "Receipt evidence could not be scanned safely");
   }
-  entries.sort((left, right) => left.name.localeCompare(right.name));
+  entries.sort((left, right) => compareCodeUnits(left.name, right.name));
   for (const entry of entries) {
     const candidate = join(path, entry.name);
     let status;
@@ -879,6 +1299,7 @@ async function walkEvidenceDirectory({ root, path, markerBuffers, chunkSize, cou
       }
       if (!isContained(root, canonical)) throw evidenceTypeError();
       await walkEvidenceDirectory({
+        runRoot,
         root,
         path: canonical,
         markerBuffers,
@@ -890,6 +1311,12 @@ async function walkEvidenceDirectory({ root, path, markerBuffers, chunkSize, cou
     if (!status.isFile()) throw evidenceTypeError();
     await scanRegularFile(candidate, markerBuffers, chunkSize, counters);
   }
+  await requireExistingRoot(runRoot);
+  await requireDirectoryIdentity(
+    path,
+    directoryIdentity,
+    "Receipt evidence directory changed during secret scanning",
+  );
 }
 
 function validatePersistedEvidence(value, location, directory) {
@@ -897,11 +1324,12 @@ function validatePersistedEvidence(value, location, directory) {
   return value.map((entry, index) => {
     const entryLocation = `${location}[${index}]`;
     requireObject(entry, entryLocation);
-    requireExactProperties(entry, ["endpoint", "path", "sha256", "bytes"], entryLocation);
+    requireExactProperties(entry, ["endpoint", "kind", "path", "sha256", "bytes"], entryLocation);
     const path = requireNonEmptyString(entry.path, `${entryLocation}.path`);
     validateRunRelativePath(path, directory);
     return {
       endpoint: requireEnum(entry.endpoint, endpoints, `${entryLocation}.endpoint`),
+      kind: requireEvidenceKind(entry.kind, `${entryLocation}.kind`),
       path,
       sha256: requireSha256(entry.sha256, `${entryLocation}.sha256`),
       bytes: requireNonNegativeInteger(entry.bytes, `${entryLocation}.bytes`),
@@ -979,8 +1407,8 @@ function validateCellReceiptValue(value) {
   const cell = validateRequiredCell(value.cell, "receipt.cell");
   const platform = requireEnum(value.platform, platforms, "receipt.platform");
   if (platform !== cell.platform) throw validationError("receipt.platform must match receipt.cell.platform");
-  const scenarioGroup = requireNonEmptyString(value.scenarioGroup, "receipt.scenarioGroup");
-  if (!/^C[0-9]{2}$/.test(scenarioGroup) || !cell.scenarioId.startsWith(`${scenarioGroup}-`)) {
+  const scenarioGroup = requireEnum(value.scenarioGroup, scenarioGroups, "receipt.scenarioGroup");
+  if (!cell.scenarioId.startsWith(`${scenarioGroup}-`)) {
     throw validationError("receipt.scenarioGroup must match receipt.cell.scenarioId");
   }
   const state = requireEnum(value.state, evidenceStateSet, "receipt.state");
@@ -1012,12 +1440,14 @@ function validateCellReceiptValue(value) {
       "semantic",
     ),
   };
+  validateEvidenceClaims([...receipt.evidence.raw, ...receipt.evidence.semantic]);
   validateStateRules(receipt);
   return receipt;
 }
 
 /**
- * Publish immutable raw evidence below a run directory.
+ * Publish immutable raw or semantic evidence below a run directory. A crash-left sibling lock
+ * fails closed. Continue with a fresh run ID and directory instead of deleting the abandoned lock.
  *
  * @param {RawArtifactWriteOptions} options
  * @returns {Promise<{path: string, sha256: string, bytes: number}>}
@@ -1027,10 +1457,16 @@ export async function writeRawArtifact(options) {
     throw receiptError("ERR_RECEIPT_INPUT", "writeRawArtifact options must be an object");
   }
   const { runDirectory, path, data } = options;
-  const { parent, target } = await resolveCreateTarget(runDirectory, path, "raw");
+  const evidenceDirectory = typeof path === "string" ? path.split("/", 1)[0] : undefined;
+  if (!evidenceDirectories.has(evidenceDirectory)) {
+    throw receiptError(
+      "ERR_RECEIPT_PATH",
+      "Evidence path must be stored under raw/ or semantic/",
+    );
+  }
+  const targetContext = await resolveCreateTarget(runDirectory, path, evidenceDirectory);
   return createOnlyAtomic({
-    parent,
-    target,
+    ...targetContext,
     async writeTemporary(handle) {
       const hash = createHash("sha256");
       let bytes = 0;
@@ -1049,8 +1485,9 @@ export async function writeRawArtifact(options) {
 
 /**
  * Create one immutable cell receipt from a canonical required cell and verified ArtifactSet.
- * Evidence inputs use `{endpoint, path}` and may carry stale hash fields, which are ignored and
- * recomputed from run-local files before publication.
+ * Evidence inputs use `{endpoint, kind, path}` and may carry stale hash fields, which are ignored
+ * and recomputed from run-local files before publication. Product, fixture, and driver hashes are
+ * also freshly verified from the runtime-only source roots.
  *
  * @param {CellReceiptWriteOptions} options
  * @returns {Promise<{path: string, sha256: string, bytes: number}>}
@@ -1087,13 +1524,19 @@ export async function writeCellReceipt(options) {
   if (canonicalCell === undefined || canonicalCell.acceptanceKind !== cell.acceptanceKind) {
     throw validationError("receipt.cell is not one of the canonical requiredCells");
   }
-  const scenarioGroup = requireNonEmptyString(options.receipt.scenarioGroup, "receipt.scenarioGroup");
-  if (!/^C[0-9]{2}$/.test(scenarioGroup) || !cell.scenarioId.startsWith(`${scenarioGroup}-`)) {
+  const scenarioGroup = requireEnum(
+    options.receipt.scenarioGroup,
+    scenarioGroups,
+    "receipt.scenarioGroup",
+  );
+  if (!cell.scenarioId.startsWith(`${scenarioGroup}-`)) {
     throw validationError("receipt.scenarioGroup must match receipt.cell.scenarioId");
   }
   const mode = requireEnum(options.receipt.mode, modes, "receipt.mode");
   const state = requireEnum(options.receipt.state, evidenceStateSet, "receipt.state");
-  const provenance = normalizeArtifactSet(options.artifacts);
+  const runRoot = await captureRunRoot(options.runDirectory);
+  const verifiedArtifacts = await normalizeArtifactSet(options.artifacts);
+  const provenance = verifiedArtifacts.persisted;
   const cohortEndpoints = new Set(
     requiredCells
       .filter(
@@ -1106,12 +1549,13 @@ export async function writeCellReceipt(options) {
   );
   requireObject(options.receipt.evidence, "receipt.evidence");
   requireExactProperties(options.receipt.evidence, ["raw", "semantic"], "receipt.evidence");
-  const [rawEvidence, semanticEvidence] = await Promise.all([
+  const [rawEvidenceEntries, semanticEvidenceEntries, fixtureHashes, driverHashes] = await Promise.all([
     normalizeEvidenceList({
       value: options.receipt.evidence.raw,
       location: "receipt.evidence.raw",
       directory: "raw",
       runDirectory: options.runDirectory,
+      runRoot,
       cohortEndpoints,
     }),
     normalizeEvidenceList({
@@ -1119,9 +1563,23 @@ export async function writeCellReceipt(options) {
       location: "receipt.evidence.semantic",
       directory: "semantic",
       runDirectory: options.runDirectory,
+      runRoot,
       cohortEndpoints,
     }),
+    verifyNamedHashes(
+      options.receipt.fixtureHashes,
+      "receipt.fixtureHashes",
+      verifiedArtifacts.repositoryRoot,
+    ),
+    verifyNamedHashes(
+      options.receipt.driverHashes,
+      "receipt.driverHashes",
+      verifiedArtifacts.repositoryRoot,
+    ),
   ]);
+  validateEvidenceClaims([...rawEvidenceEntries, ...semanticEvidenceEntries]);
+  const rawEvidence = rawEvidenceEntries.map(({ reference }) => reference);
+  const semanticEvidence = semanticEvidenceEntries.map(({ reference }) => reference);
   const persisted = {
     schemaVersion: 1,
     kind: "cell",
@@ -1134,8 +1592,8 @@ export async function writeCellReceipt(options) {
       options.receipt.manifestSha256,
       "receipt.manifestSha256",
     ),
-    fixtureHashes: normalizeNamedHashes(options.receipt.fixtureHashes, "receipt.fixtureHashes"),
-    driverHashes: normalizeNamedHashes(options.receipt.driverHashes, "receipt.driverHashes"),
+    fixtureHashes,
+    driverHashes,
     provenance,
     evidence: { raw: rawEvidence, semantic: semanticEvidence },
     state,
@@ -1144,10 +1602,14 @@ export async function writeCellReceipt(options) {
   validateStateRules(persisted, requiredCells);
   const path = receiptPathForCell(cell);
   const bytes = serializeJson(persisted);
-  const { parent, target } = await resolveCreateTarget(options.runDirectory, path, "receipts");
+  const targetContext = await resolveCreateTarget(
+    options.runDirectory,
+    path,
+    "receipts",
+    runRoot,
+  );
   return createOnlyAtomic({
-    parent,
-    target,
+    ...targetContext,
     async writeTemporary(handle) {
       await writeAll(handle, bytes);
       return { path, sha256: createHash("sha256").update(bytes).digest("hex"), bytes: bytes.length };
@@ -1164,40 +1626,72 @@ export async function writeCellReceipt(options) {
 export async function readCellReceipt(options) {
   if (!isPlainObject(options)) throw validationError("readCellReceipt options must be an object");
   requireExactProperties(options, ["runDirectory", "path"], "readCellReceipt options");
+  const runRoot = await captureRunRoot(options.runDirectory);
+  return (await readCellReceiptSnapshot(options, runRoot)).receipt;
+}
+
+async function readCellReceiptSnapshot(options, runRoot) {
   const path = requireNonEmptyString(options.path, "readCellReceipt options.path");
   validateRunRelativePath(path, "receipts");
-  const { contents } = await stableFileEvidence(options.runDirectory, path, "receipts", true);
+  const file = await stableFileEvidence(
+    options.runDirectory,
+    path,
+    "receipts",
+    true,
+    runRoot,
+  );
   let value;
   try {
-    value = JSON.parse(contents.toString("utf8"));
+    value = JSON.parse(file.contents.toString("utf8"));
   } catch {
     throw validationError("receipt file must contain valid JSON");
   }
-  return validateCellReceiptValue(value);
+  return { receipt: validateCellReceiptValue(value), file };
 }
 
 /**
- * Finalize one exact same-platform RequiredCell shard. Every receipt and referenced evidence file
- * is freshly hashed before the create-only run index is published.
+ * Finalize one exact same-platform RequiredCell shard against the current ArtifactSet. Every
+ * product, named source file, receipt, and referenced evidence file is freshly hashed before the
+ * create-only run index is published.
  *
  * @param {RunIndexFinalizeOptions} options
  * @returns {Promise<object>}
  */
 export async function finalizeRunIndex(options) {
   if (!isPlainObject(options)) throw validationError("finalizeRunIndex options must be an object");
-  requireExactProperties(options, ["runDirectory", "requiredCells"], "finalizeRunIndex options");
+  requireExactProperties(
+    options,
+    ["runDirectory", "requiredCells", "artifacts"],
+    "finalizeRunIndex options",
+  );
   const requiredCells = validateRequiredCells(options.requiredCells);
+  const runRoot = await captureRunRoot(options.runDirectory);
+  const currentArtifacts = await normalizeArtifactSet(options.artifacts);
   const requiredPlatform = requiredCells[0].platform;
-  const receiptPaths = await listReceiptPaths(options.runDirectory);
+  const requiredByCell = new Map(requiredCells.map((cell) => [cellKey(cell), cell]));
+  const receiptPaths = await listReceiptPaths(options.runDirectory, runRoot);
   const records = [];
   const receiptByCell = new Map();
 
   for (const path of receiptPaths) {
-    const receipt = await readCellReceipt({ runDirectory: options.runDirectory, path });
+    const { receipt, file: verifiedReceipt } = await readCellReceiptSnapshot(
+      { runDirectory: options.runDirectory, path },
+      runRoot,
+    );
     if (receipt.platform !== requiredPlatform || receipt.cell.platform !== requiredPlatform) {
       throw receiptError("ERR_RECEIPT_SHARD", "Receipt platforms must match the required platform shard");
     }
     const key = cellKey(receipt.cell);
+    const requiredCell = requiredByCell.get(key);
+    if (
+      requiredCell === undefined ||
+      requiredCell.acceptanceKind !== receipt.cell.acceptanceKind
+    ) {
+      throw receiptError(
+        "ERR_RECEIPT_COVERAGE",
+        "A receipt cell does not match the canonical required cell",
+      );
+    }
     if (receiptByCell.has(key)) {
       throw receiptError("ERR_RECEIPT_COVERAGE", "The run contains duplicate cell receipts");
     }
@@ -1205,13 +1699,7 @@ export async function finalizeRunIndex(options) {
       throw receiptError("ERR_RECEIPT_COVERAGE", "A receipt filename does not match its canonical cell");
     }
     validateStateRules(receipt, requiredCells);
-    await verifyReceiptEvidence(options.runDirectory, receipt);
-    const verifiedReceipt = await stableFileEvidence(
-      options.runDirectory,
-      path,
-      "receipts",
-      false,
-    );
+    await verifyReceiptEvidence(options.runDirectory, receipt, runRoot);
     const record = {
       cell: receipt.cell,
       path,
@@ -1224,7 +1712,7 @@ export async function finalizeRunIndex(options) {
     records.push({ receipt, record });
   }
 
-  const requiredKeys = new Set(requiredCells.map(cellKey));
+  const requiredKeys = new Set(requiredByCell.keys());
   if (receiptByCell.size !== requiredKeys.size) {
     throw receiptError("ERR_RECEIPT_COVERAGE", "Run receipts do not exactly cover the required cells");
   }
@@ -1256,6 +1744,33 @@ export async function finalizeRunIndex(options) {
   const ordered = requiredCells.map((cell) => receiptByCell.get(cellKey(cell)));
   const orderedReceipts = ordered.map(({ receipt }) => receipt);
   const identity = runIdentity(firstReceipt);
+  if (identityJson(identity.provenance) !== identityJson(currentArtifacts.persisted)) {
+    throw receiptError(
+      "ERR_RECEIPT_INTEGRITY",
+      "Current product artifacts no longer match the receipt provenance",
+    );
+  }
+  const [fixtureHashes, driverHashes] = await Promise.all([
+    verifyNamedHashes(
+      identity.fixtureHashes,
+      "receipt.fixtureHashes",
+      currentArtifacts.repositoryRoot,
+    ),
+    verifyNamedHashes(
+      identity.driverHashes,
+      "receipt.driverHashes",
+      currentArtifacts.repositoryRoot,
+    ),
+  ]);
+  if (
+    identityJson(fixtureHashes) !== identityJson(identity.fixtureHashes) ||
+    identityJson(driverHashes) !== identityJson(identity.driverHashes)
+  ) {
+    throw receiptError(
+      "ERR_RECEIPT_INTEGRITY",
+      "Current fixture or driver hashes no longer match the receipt identity",
+    );
+  }
   const index = {
     schemaVersion: 1,
     kind: "run-index",
@@ -1264,10 +1779,14 @@ export async function finalizeRunIndex(options) {
     counts: countReceipts(orderedReceipts),
   };
   const bytes = serializeJson(index);
-  const { parent, target } = await resolveCreateTarget(options.runDirectory, "index.json");
+  const targetContext = await resolveCreateTarget(
+    options.runDirectory,
+    "index.json",
+    undefined,
+    runRoot,
+  );
   return createOnlyAtomic({
-    parent,
-    target,
+    ...targetContext,
     async writeTemporary(handle) {
       await writeAll(handle, bytes);
       return index;
@@ -1312,7 +1831,8 @@ export async function scanReceiptSecrets(options) {
   if (!Number.isSafeInteger(chunkSize) || chunkSize < 1 || chunkSize > 1024 * 1024) {
     throw validationError("scanReceiptSecrets options.chunkSize must be between 1 and 1048576");
   }
-  const root = await ensureRunRoot(options.runDirectory);
+  const runRoot = await captureRunRoot(options.runDirectory);
+  const root = runRoot.path;
   const counters = {
     filesScanned: 0,
     bytesScanned: 0,
@@ -1339,6 +1859,7 @@ export async function scanReceiptSecrets(options) {
     }
     if (!isContained(root, canonical)) throw evidenceTypeError();
     await walkEvidenceDirectory({
+      runRoot,
       root,
       path: canonical,
       markerBuffers,

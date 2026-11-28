@@ -11,6 +11,28 @@
       "type": "string",
       "minLength": 1
     },
+    "portablePath": {
+      "type": "string",
+      "pattern": "^(?![A-Za-z]:)(?!/)(?!.*\\\\)(?!.*[\\u0000-\\u001f\\u007f<>:\"|?*])(?!.*(?:^|/)\\.{1,2}(?:/|$))(?!.*(?:^|/)(?:[Cc][Oo][Nn]|[Pp][Rr][Nn]|[Aa][Uu][Xx]|[Nn][Uu][Ll]|[Cc][Oo][Nn][Ii][Nn]\\$|[Cc][Oo][Nn][Oo][Uu][Tt]\\$|[Cc][Ll][Oo][Cc][Kk]\\$|[Cc][Oo][Mm][1-9¹²³]|[Ll][Pp][Tt][1-9¹²³])(?:\\.[^/]*)?(?:/|$))(?!.*(?:^|/)[^/]*[. ](?:/|$))[^/]+(?:/[^/]+)*$"
+    },
+    "repositoryReference": {
+      "oneOf": [
+        {
+          "allOf": [
+            { "$ref": "#/$defs/portablePath" },
+            { "pattern": "^[^#]+$" }
+          ]
+        },
+        {
+          "type": "string",
+          "pattern": "^(?![A-Za-z]:)(?!/)(?![^#]*\\\\)(?![^#]*[\\u0000-\\u001f\\u007f<>:\"|?*])(?![^#]*(?:^|/)\\.{1,2}(?:/|#))(?![^#]*(?:^|/)(?:[Cc][Oo][Nn]|[Pp][Rr][Nn]|[Aa][Uu][Xx]|[Nn][Uu][Ll]|[Cc][Oo][Nn][Ii][Nn]\\$|[Cc][Oo][Nn][Oo][Uu][Tt]\\$|[Cc][Ll][Oo][Cc][Kk]\\$|[Cc][Oo][Mm][1-9¹²³]|[Ll][Pp][Tt][1-9¹²³])(?:\\.[^/#]*)?(?:/|#))(?![^#]*(?:^|/)[^/#]*[. ](?:/|#))[^/#]+(?:/[^/#]+)*#[A-Za-z0-9][A-Za-z0-9._~-]*(?:/[A-Za-z0-9][A-Za-z0-9._~-]*)*$"
+        }
+      ]
+    },
+    "evidenceKind": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9]*(?:[._-][a-z0-9]+)*$"
+    },
     "sha256": {
       "type": "string",
       "pattern": "^[0-9a-f]{64}$"
@@ -18,6 +40,11 @@
     "gitCommit": {
       "type": "string",
       "pattern": "^[0-9a-f]{40}$"
+    },
+    "safeNonNegativeInteger": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
     },
     "mode": {
       "enum": ["baseline", "capture", "formal"]
@@ -34,6 +61,9 @@
     "evidenceState": {
       "enum": ["S", "O", "R", "D", "P", "Blocked", "Failed"]
     },
+    "scenarioGroup": {
+      "enum": ["C01", "C02", "C03", "C04", "C05", "C06", "C07", "C08", "C09", "C10", "C11", "C12"]
+    },
     "requiredCell": {
       "type": "object",
       "additionalProperties": false,
@@ -44,14 +74,25 @@
         "endpoint": { "$ref": "#/$defs/endpoint" },
         "platform": { "$ref": "#/$defs/platform" },
         "acceptanceKind": { "$ref": "#/$defs/acceptanceKind" }
-      }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "endpoint": { "const": "rust-acp" } },
+            "required": ["endpoint"]
+          },
+          "then": {
+            "properties": { "acceptanceKind": { "const": "product-divergence" } }
+          }
+        }
+      ]
     },
     "namedHash": {
       "type": "object",
       "additionalProperties": false,
       "required": ["name", "sha256"],
       "properties": {
-        "name": { "$ref": "#/$defs/nonEmptyString" },
+        "name": { "$ref": "#/$defs/portablePath" },
         "sha256": { "$ref": "#/$defs/sha256" }
       }
     },
@@ -80,7 +121,7 @@
       "additionalProperties": false,
       "required": ["path", "sha256"],
       "properties": {
-        "path": { "$ref": "#/$defs/nonEmptyString" },
+        "path": { "$ref": "#/$defs/portablePath" },
         "sha256": { "$ref": "#/$defs/sha256" }
       }
     },
@@ -113,12 +154,13 @@
     "evidenceReference": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["endpoint", "path", "sha256", "bytes"],
+      "required": ["endpoint", "kind", "path", "sha256", "bytes"],
       "properties": {
         "endpoint": { "$ref": "#/$defs/endpoint" },
-        "path": { "$ref": "#/$defs/nonEmptyString" },
+        "kind": { "$ref": "#/$defs/evidenceKind" },
+        "path": { "$ref": "#/$defs/portablePath" },
         "sha256": { "$ref": "#/$defs/sha256" },
-        "bytes": { "type": "integer", "minimum": 0 }
+        "bytes": { "$ref": "#/$defs/safeNonNegativeInteger" }
       }
     },
     "evidence": {
@@ -128,11 +170,100 @@
       "properties": {
         "raw": {
           "type": "array",
-          "items": { "$ref": "#/$defs/evidenceReference" }
+          "uniqueItems": true,
+          "items": {
+            "allOf": [
+              { "$ref": "#/$defs/evidenceReference" },
+              { "properties": { "path": { "pattern": "^raw/" } } }
+            ]
+          }
         },
         "semantic": {
           "type": "array",
-          "items": { "$ref": "#/$defs/evidenceReference" }
+          "uniqueItems": true,
+          "items": {
+            "allOf": [
+              { "$ref": "#/$defs/evidenceReference" },
+              { "properties": { "path": { "pattern": "^semantic/" } } }
+            ]
+          }
+        }
+      }
+    },
+    "rawHasLegacy": {
+      "properties": {
+        "evidence": {
+          "properties": {
+            "raw": {
+              "contains": {
+                "properties": { "endpoint": { "const": "legacy-node" } },
+                "required": ["endpoint"]
+              },
+              "minContains": 1
+            }
+          }
+        }
+      }
+    },
+    "rawHasRustStandalone": {
+      "properties": {
+        "evidence": {
+          "properties": {
+            "raw": {
+              "contains": {
+                "properties": { "endpoint": { "const": "rust-standalone" } },
+                "required": ["endpoint"]
+              },
+              "minContains": 1
+            }
+          }
+        }
+      }
+    },
+    "rawHasRustNode": {
+      "properties": {
+        "evidence": {
+          "properties": {
+            "raw": {
+              "contains": {
+                "properties": { "endpoint": { "const": "rust-node" } },
+                "required": ["endpoint"]
+              },
+              "minContains": 1
+            }
+          }
+        }
+      }
+    },
+    "rawHasRustAcp": {
+      "properties": {
+        "evidence": {
+          "properties": {
+            "raw": {
+              "contains": {
+                "properties": { "endpoint": { "const": "rust-acp" } },
+                "required": ["endpoint"]
+              },
+              "minContains": 1
+            }
+          }
+        }
+      }
+    },
+    "rawHasNonAcpRust": {
+      "properties": {
+        "evidence": {
+          "properties": {
+            "raw": {
+              "contains": {
+                "properties": {
+                  "endpoint": { "enum": ["rust-standalone", "rust-node"] }
+                },
+                "required": ["endpoint"]
+              },
+              "minContains": 1
+            }
+          }
         }
       }
     },
@@ -142,7 +273,7 @@
       "required": ["kind", "sourceReference"],
       "properties": {
         "kind": { "const": "source-reviewed" },
-        "sourceReference": { "$ref": "#/$defs/nonEmptyString" }
+        "sourceReference": { "$ref": "#/$defs/repositoryReference" }
       }
     },
     "oracleExecutedDisposition": {
@@ -159,7 +290,7 @@
       "required": ["kind", "regressionReference"],
       "properties": {
         "kind": { "const": "rust-regression" },
-        "regressionReference": { "$ref": "#/$defs/nonEmptyString" }
+        "regressionReference": { "$ref": "#/$defs/repositoryReference" }
       }
     },
     "dualProductDisposition": {
@@ -176,7 +307,7 @@
       "required": ["kind", "divergenceReference"],
       "properties": {
         "kind": { "const": "product-divergence" },
-        "divergenceReference": { "$ref": "#/$defs/nonEmptyString" }
+        "divergenceReference": { "$ref": "#/$defs/repositoryReference" }
       }
     },
     "blockedDisposition": {
@@ -224,16 +355,18 @@
         "mode": { "$ref": "#/$defs/mode" },
         "platform": { "$ref": "#/$defs/platform" },
         "cell": { "$ref": "#/$defs/requiredCell" },
-        "scenarioGroup": { "type": "string", "pattern": "^C[0-9]{2}$" },
+        "scenarioGroup": { "$ref": "#/$defs/scenarioGroup" },
         "manifestSha256": { "$ref": "#/$defs/sha256" },
         "fixtureHashes": {
           "type": "array",
           "minItems": 1,
+          "uniqueItems": true,
           "items": { "$ref": "#/$defs/namedHash" }
         },
         "driverHashes": {
           "type": "array",
           "minItems": 1,
+          "uniqueItems": true,
           "items": { "$ref": "#/$defs/namedHash" }
         },
         "provenance": { "$ref": "#/$defs/provenance" },
@@ -241,18 +374,99 @@
         "state": { "$ref": "#/$defs/evidenceState" },
         "disposition": { "type": "object" }
       },
+      "$comment": "Runtime additionally enforces named-hash names are unique by property, evidence paths and endpoint/kind pairs are unique by property, evidence file identities are unique across layers, and formal D covers the exact external RequiredCell endpoint set.",
       "allOf": [
+        {
+          "oneOf": [
+            {
+              "properties": {
+                "platform": { "const": "linux" },
+                "cell": { "properties": { "platform": { "const": "linux" } } }
+              }
+            },
+            {
+              "properties": {
+                "platform": { "const": "macos" },
+                "cell": { "properties": { "platform": { "const": "macos" } } }
+              }
+            },
+            {
+              "properties": {
+                "platform": { "const": "windows" },
+                "cell": { "properties": { "platform": { "const": "windows" } } }
+              }
+            }
+          ]
+        },
+        {
+          "oneOf": [
+            { "properties": { "scenarioGroup": { "const": "C01" }, "cell": { "properties": { "scenarioId": { "pattern": "^C01-" } } } } },
+            { "properties": { "scenarioGroup": { "const": "C02" }, "cell": { "properties": { "scenarioId": { "pattern": "^C02-" } } } } },
+            { "properties": { "scenarioGroup": { "const": "C03" }, "cell": { "properties": { "scenarioId": { "pattern": "^C03-" } } } } },
+            { "properties": { "scenarioGroup": { "const": "C04" }, "cell": { "properties": { "scenarioId": { "pattern": "^C04-" } } } } },
+            { "properties": { "scenarioGroup": { "const": "C05" }, "cell": { "properties": { "scenarioId": { "pattern": "^C05-" } } } } },
+            { "properties": { "scenarioGroup": { "const": "C06" }, "cell": { "properties": { "scenarioId": { "pattern": "^C06-" } } } } },
+            { "properties": { "scenarioGroup": { "const": "C07" }, "cell": { "properties": { "scenarioId": { "pattern": "^C07-" } } } } },
+            { "properties": { "scenarioGroup": { "const": "C08" }, "cell": { "properties": { "scenarioId": { "pattern": "^C08-" } } } } },
+            { "properties": { "scenarioGroup": { "const": "C09" }, "cell": { "properties": { "scenarioId": { "pattern": "^C09-" } } } } },
+            { "properties": { "scenarioGroup": { "const": "C10" }, "cell": { "properties": { "scenarioId": { "pattern": "^C10-" } } } } },
+            { "properties": { "scenarioGroup": { "const": "C11" }, "cell": { "properties": { "scenarioId": { "pattern": "^C11-" } } } } },
+            { "properties": { "scenarioGroup": { "const": "C12" }, "cell": { "properties": { "scenarioId": { "pattern": "^C12-" } } } } }
+          ]
+        },
         {
           "if": { "properties": { "state": { "const": "S" } }, "required": ["state"] },
           "then": { "properties": { "disposition": { "$ref": "#/$defs/sourceReviewedDisposition" } } }
         },
         {
           "if": { "properties": { "state": { "const": "O" } }, "required": ["state"] },
-          "then": { "properties": { "disposition": { "$ref": "#/$defs/oracleExecutedDisposition" } } }
+          "then": {
+            "properties": {
+              "mode": { "const": "capture" },
+              "cell": { "properties": { "endpoint": { "const": "legacy-node" } } },
+              "provenance": {
+                "properties": {
+                  "sources": {
+                    "properties": {
+                      "legacy": {
+                        "properties": {
+                          "commit": { "const": "2126569de40d5595dd3f41f7af126001f04c1de0" },
+                          "dirty": { "const": false },
+                          "expectedCommit": { "const": "2126569de40d5595dd3f41f7af126001f04c1de0" },
+                          "matchesExpectedCommit": { "const": true }
+                        }
+                      }
+                    }
+                  }
+                }
+              },
+              "evidence": {
+                "properties": {
+                  "raw": {
+                    "contains": {
+                      "properties": { "endpoint": { "const": "legacy-node" } },
+                      "required": ["endpoint"]
+                    },
+                    "minContains": 1
+                  }
+                }
+              },
+              "disposition": { "$ref": "#/$defs/oracleExecutedDisposition" }
+            }
+          }
         },
         {
           "if": { "properties": { "state": { "const": "R" } }, "required": ["state"] },
-          "then": { "properties": { "disposition": { "$ref": "#/$defs/rustRegressionDisposition" } } }
+          "then": {
+            "properties": {
+              "cell": {
+                "properties": {
+                  "endpoint": { "enum": ["rust-standalone", "rust-node", "rust-acp"] }
+                }
+              },
+              "disposition": { "$ref": "#/$defs/rustRegressionDisposition" }
+            }
+          }
         },
         {
           "if": { "properties": { "state": { "const": "D" } }, "required": ["state"] },
@@ -286,6 +500,30 @@
                   }
                 }
               },
+              "evidence": {
+                "properties": {
+                  "raw": {
+                    "allOf": [
+                      {
+                        "contains": {
+                          "properties": { "endpoint": { "const": "legacy-node" } },
+                          "required": ["endpoint"]
+                        },
+                        "minContains": 1
+                      },
+                      {
+                        "contains": {
+                          "properties": {
+                            "endpoint": { "enum": ["rust-standalone", "rust-node"] }
+                          },
+                          "required": ["endpoint"]
+                        },
+                        "minContains": 1
+                      }
+                    ]
+                  }
+                }
+              },
               "disposition": { "$ref": "#/$defs/dualProductDisposition" }
             }
           }
@@ -310,6 +548,126 @@
         {
           "if": { "properties": { "state": { "const": "Failed" } }, "required": ["state"] },
           "then": { "properties": { "disposition": { "$ref": "#/$defs/failedDisposition" } } }
+        },
+        {
+          "if": {
+            "properties": {
+              "state": { "const": "Failed" },
+              "cell": {
+                "properties": {
+                  "acceptanceKind": { "const": "dual" },
+                  "endpoint": { "const": "legacy-node" }
+                }
+              }
+            },
+            "required": ["state", "cell"]
+          },
+          "then": {
+            "allOf": [
+              { "$ref": "#/$defs/rawHasLegacy" },
+              { "$ref": "#/$defs/rawHasNonAcpRust" }
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "state": { "const": "Failed" },
+              "cell": {
+                "properties": {
+                  "acceptanceKind": { "const": "dual" },
+                  "endpoint": { "const": "rust-standalone" }
+                }
+              }
+            },
+            "required": ["state", "cell"]
+          },
+          "then": {
+            "allOf": [
+              { "$ref": "#/$defs/rawHasLegacy" },
+              { "$ref": "#/$defs/rawHasRustStandalone" }
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "state": { "const": "Failed" },
+              "cell": {
+                "properties": {
+                  "acceptanceKind": { "const": "dual" },
+                  "endpoint": { "const": "rust-node" }
+                }
+              }
+            },
+            "required": ["state", "cell"]
+          },
+          "then": {
+            "allOf": [
+              { "$ref": "#/$defs/rawHasLegacy" },
+              { "$ref": "#/$defs/rawHasRustNode" }
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "state": { "const": "Failed" },
+              "cell": {
+                "properties": {
+                  "acceptanceKind": { "const": "product-divergence" },
+                  "endpoint": { "const": "legacy-node" }
+                }
+              }
+            },
+            "required": ["state", "cell"]
+          },
+          "then": { "$ref": "#/$defs/rawHasLegacy" }
+        },
+        {
+          "if": {
+            "properties": {
+              "state": { "const": "Failed" },
+              "cell": {
+                "properties": {
+                  "acceptanceKind": { "const": "product-divergence" },
+                  "endpoint": { "const": "rust-standalone" }
+                }
+              }
+            },
+            "required": ["state", "cell"]
+          },
+          "then": { "$ref": "#/$defs/rawHasRustStandalone" }
+        },
+        {
+          "if": {
+            "properties": {
+              "state": { "const": "Failed" },
+              "cell": {
+                "properties": {
+                  "acceptanceKind": { "const": "product-divergence" },
+                  "endpoint": { "const": "rust-node" }
+                }
+              }
+            },
+            "required": ["state", "cell"]
+          },
+          "then": { "$ref": "#/$defs/rawHasRustNode" }
+        },
+        {
+          "if": {
+            "properties": {
+              "state": { "const": "Failed" },
+              "cell": {
+                "properties": {
+                  "acceptanceKind": { "const": "product-divergence" },
+                  "endpoint": { "const": "rust-acp" }
+                }
+              }
+            },
+            "required": ["state", "cell"]
+          },
+          "then": { "$ref": "#/$defs/rawHasRustAcp" }
         }
       ]
     },
@@ -318,13 +676,13 @@
       "additionalProperties": false,
       "required": ["S", "O", "R", "D", "P", "Blocked", "Failed"],
       "properties": {
-        "S": { "type": "integer", "minimum": 0 },
-        "O": { "type": "integer", "minimum": 0 },
-        "R": { "type": "integer", "minimum": 0 },
-        "D": { "type": "integer", "minimum": 0 },
-        "P": { "type": "integer", "minimum": 0 },
-        "Blocked": { "type": "integer", "minimum": 0 },
-        "Failed": { "type": "integer", "minimum": 0 }
+        "S": { "$ref": "#/$defs/safeNonNegativeInteger" },
+        "O": { "$ref": "#/$defs/safeNonNegativeInteger" },
+        "R": { "$ref": "#/$defs/safeNonNegativeInteger" },
+        "D": { "$ref": "#/$defs/safeNonNegativeInteger" },
+        "P": { "$ref": "#/$defs/safeNonNegativeInteger" },
+        "Blocked": { "$ref": "#/$defs/safeNonNegativeInteger" },
+        "Failed": { "$ref": "#/$defs/safeNonNegativeInteger" }
       }
     },
     "indexedReceipt": {
@@ -333,19 +691,42 @@
       "required": ["cell", "path", "sha256", "bytes", "state", "scenarioGroup"],
       "properties": {
         "cell": { "$ref": "#/$defs/requiredCell" },
-        "path": { "$ref": "#/$defs/nonEmptyString" },
+        "path": {
+          "allOf": [
+            { "$ref": "#/$defs/portablePath" },
+            { "pattern": "^receipts/[^/]+\\.json$" }
+          ]
+        },
         "sha256": { "$ref": "#/$defs/sha256" },
-        "bytes": { "type": "integer", "minimum": 0 },
+        "bytes": { "$ref": "#/$defs/safeNonNegativeInteger" },
         "state": { "$ref": "#/$defs/evidenceState" },
-        "scenarioGroup": { "type": "string", "pattern": "^C[0-9]{2}$" }
-      }
+        "scenarioGroup": { "$ref": "#/$defs/scenarioGroup" }
+      },
+      "allOf": [
+        {
+          "oneOf": [
+            { "properties": { "scenarioGroup": { "const": "C01" }, "cell": { "properties": { "scenarioId": { "pattern": "^C01-" } } } } },
+            { "properties": { "scenarioGroup": { "const": "C02" }, "cell": { "properties": { "scenarioId": { "pattern": "^C02-" } } } } },
+            { "properties": { "scenarioGroup": { "const": "C03" }, "cell": { "properties": { "scenarioId": { "pattern": "^C03-" } } } } },
+            { "properties": { "scenarioGroup": { "const": "C04" }, "cell": { "properties": { "scenarioId": { "pattern": "^C04-" } } } } },
+            { "properties": { "scenarioGroup": { "const": "C05" }, "cell": { "properties": { "scenarioId": { "pattern": "^C05-" } } } } },
+            { "properties": { "scenarioGroup": { "const": "C06" }, "cell": { "properties": { "scenarioId": { "pattern": "^C06-" } } } } },
+            { "properties": { "scenarioGroup": { "const": "C07" }, "cell": { "properties": { "scenarioId": { "pattern": "^C07-" } } } } },
+            { "properties": { "scenarioGroup": { "const": "C08" }, "cell": { "properties": { "scenarioId": { "pattern": "^C08-" } } } } },
+            { "properties": { "scenarioGroup": { "const": "C09" }, "cell": { "properties": { "scenarioId": { "pattern": "^C09-" } } } } },
+            { "properties": { "scenarioGroup": { "const": "C10" }, "cell": { "properties": { "scenarioId": { "pattern": "^C10-" } } } } },
+            { "properties": { "scenarioGroup": { "const": "C11" }, "cell": { "properties": { "scenarioId": { "pattern": "^C11-" } } } } },
+            { "properties": { "scenarioGroup": { "const": "C12" }, "cell": { "properties": { "scenarioId": { "pattern": "^C12-" } } } } }
+          ]
+        }
+      ]
     },
     "scenarioGroupCounts": {
       "type": "object",
       "additionalProperties": false,
       "required": ["total", "byState"],
       "properties": {
-        "total": { "type": "integer", "minimum": 0 },
+        "total": { "$ref": "#/$defs/safeNonNegativeInteger" },
         "byState": { "$ref": "#/$defs/stateCounts" }
       }
     },
@@ -375,17 +756,20 @@
         "fixtureHashes": {
           "type": "array",
           "minItems": 1,
+          "uniqueItems": true,
           "items": { "$ref": "#/$defs/namedHash" }
         },
         "driverHashes": {
           "type": "array",
           "minItems": 1,
+          "uniqueItems": true,
           "items": { "$ref": "#/$defs/namedHash" }
         },
         "provenance": { "$ref": "#/$defs/provenance" },
         "receipts": {
           "type": "array",
           "minItems": 1,
+          "uniqueItems": true,
           "items": { "$ref": "#/$defs/indexedReceipt" }
         },
         "counts": {
@@ -396,12 +780,44 @@
             "byState": { "$ref": "#/$defs/stateCounts" },
             "byScenarioGroup": {
               "type": "object",
-              "propertyNames": { "pattern": "^C[0-9]{2}$" },
+              "minProperties": 1,
+              "propertyNames": { "$ref": "#/$defs/scenarioGroup" },
               "additionalProperties": { "$ref": "#/$defs/scenarioGroupCounts" }
             }
           }
         }
-      }
+      },
+      "$comment": "Runtime derives receipt coverage and ordering from the external RequiredCell array, checks named-hash uniqueness by name, verifies all current files, and derives count totals and group membership. Standard JSON Schema cannot express external-set equality or arithmetic summation.",
+      "allOf": [
+        {
+          "oneOf": [
+            {
+              "properties": {
+                "platform": { "const": "linux" },
+                "receipts": {
+                  "items": { "properties": { "cell": { "properties": { "platform": { "const": "linux" } } } } }
+                }
+              }
+            },
+            {
+              "properties": {
+                "platform": { "const": "macos" },
+                "receipts": {
+                  "items": { "properties": { "cell": { "properties": { "platform": { "const": "macos" } } } } }
+                }
+              }
+            },
+            {
+              "properties": {
+                "platform": { "const": "windows" },
+                "receipts": {
+                  "items": { "properties": { "cell": { "properties": { "platform": { "const": "windows" } } } } }
+                }
+              }
+            }
+          ]
+        }
+      ]
     }
   }
 }
