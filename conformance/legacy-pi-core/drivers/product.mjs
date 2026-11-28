@@ -1,8 +1,8 @@
+import { createHash } from "node:crypto";
 import { constants } from "node:fs";
-import { access, lstat, realpath } from "node:fs/promises";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { access, lstat, open, realpath } from "node:fs/promises";
+import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 
-import { sha256File } from "./artifacts.mjs";
 import {
   ProcessCancelledError,
   ProcessRegistry,
@@ -18,7 +18,7 @@ const HOST_PLATFORM = process.platform === "darwin"
   : process.platform === "win32"
     ? "windows"
     : "linux";
-const MODE_DESCRIPTORS = Object.freeze({
+export const PRODUCT_MODE_DESCRIPTORS = Object.freeze({
   print: Object.freeze({ flags: Object.freeze(["--print"]), protocol: "text", presentation: "print" }),
   json: Object.freeze({ flags: Object.freeze(["--mode", "json"]), protocol: "ndjson", presentation: "json" }),
   rpc: Object.freeze({ flags: Object.freeze(["--mode", "rpc"]), protocol: "jsonl-rpc", presentation: "rpc" }),
@@ -45,7 +45,10 @@ const SECRET_ENVIRONMENT_KEY = /(?:API[_-]?KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL)
 const MODE_ARGUMENT = /^(?:-p|--print|--json|--acp|--mode(?:=.*)?)$/u;
 const SECRET_ARGUMENT = /^(?:--api-key|--token|--secret|--password)(?:=.*)?$/iu;
 const SHA256_PATTERN = /^[0-9a-f]{64}$/u;
+const noFollow = constants.O_NOFOLLOW ?? 0;
 const driverDetails = new WeakMap();
+const scenarioSnapshots = new WeakMap();
+const productResultEvidence = new WeakMap();
 
 export class ProductDriverError extends Error {
   constructor(code, message, options) {
@@ -138,6 +141,86 @@ async function assertNoSymlinkComponents(root, path, label) {
   }
 }
 
+function sameFileIdentity(left, right) {
+  return (
+    left.dev === right.dev &&
+    left.ino === right.ino &&
+    left.size === right.size &&
+    left.mode === right.mode &&
+    left.mtimeNs === right.mtimeNs &&
+    left.ctimeNs === right.ctimeNs
+  );
+}
+
+function publicFileIdentity(status) {
+  return Object.freeze({
+    dev: status.dev.toString(),
+    ino: status.ino.toString(),
+    size: status.size.toString(),
+    mode: status.mode.toString(),
+    mtimeNs: status.mtimeNs.toString(),
+    ctimeNs: status.ctimeNs.toString(),
+  });
+}
+
+async function hashStableLaunchPath(root, path, label, executable) {
+  await assertNoSymlinkComponents(root, path, label);
+  let handle;
+  let after;
+  let digest;
+  try {
+    handle = await open(path, constants.O_RDONLY | noFollow);
+    const before = await handle.stat({ bigint: true });
+    if (!before.isFile()) fail("ERR_PRODUCT_PATH", `${label} must be a regular non-symlink file`);
+    if (executable && process.platform !== "win32") {
+      await access(path, constants.X_OK);
+    }
+    const hash = createHash("sha256");
+    const stream = handle.createReadStream({ autoClose: false });
+    for await (const chunk of stream) hash.update(chunk);
+    after = await handle.stat({ bigint: true });
+    if (!sameFileIdentity(before, after)) {
+      fail("ERR_PRODUCT_INTEGRITY", `${label} changed while being hashed`);
+    }
+    digest = hash.digest("hex");
+  } catch (error) {
+    if (error instanceof ProductDriverError) throw error;
+    fail("ERR_PRODUCT_INTEGRITY", `${label} could not be verified stably`, error);
+  } finally {
+    try {
+      await handle?.close();
+    } catch (error) {
+      fail("ERR_PRODUCT_INTEGRITY", `${label} changed at the launch boundary`, error);
+    }
+  }
+
+  let canonical;
+  let current;
+  try {
+    canonical = await realpath(path);
+    current = await lstat(path, { bigint: true });
+  } catch (error) {
+    fail("ERR_PRODUCT_INTEGRITY", `${label} changed at the launch boundary`, error);
+  }
+  if (
+    canonical !== path ||
+    current.isSymbolicLink() ||
+    !current.isFile() ||
+    !sameFileIdentity(after, current)
+  ) {
+    fail("ERR_PRODUCT_INTEGRITY", `${label} changed at the launch boundary`);
+  }
+  await assertNoSymlinkComponents(root, path, label);
+  if (executable && process.platform !== "win32") {
+    try {
+      await access(path, constants.X_OK);
+    } catch (error) {
+      fail("ERR_PRODUCT_PATH", `${label} must be executable`, error);
+    }
+  }
+  return Object.freeze({ path, sha256: digest, identity: publicFileIdentity(current) });
+}
+
 async function verifyArtifact(root, artifact, label, executable, computeHash = false) {
   if (!isPlainObject(artifact) || typeof artifact.path !== "string" || !isAbsolute(artifact.path)) {
     fail("ERR_PRODUCT_PATH", `${label} must be an explicit absolute artifact`);
@@ -156,41 +239,34 @@ async function verifyArtifact(root, artifact, label, executable, computeHash = f
     fail("ERR_PRODUCT_PATH", `${label} must be canonical and component-contained`);
   }
   await assertNoSymlinkComponents(root, canonical, label);
-  let status;
-  try {
-    status = await lstat(canonical);
-  } catch (error) {
-    fail("ERR_PRODUCT_PATH", `${label} is unavailable`, error);
+  const verified = await hashStableLaunchPath(root, canonical, label, executable);
+  const expected = computeHash ? verified.sha256 : artifact.sha256;
+  if (verified.sha256 !== expected) {
+    fail("ERR_PRODUCT_INTEGRITY", `${label} does not match its verified digest`);
   }
-  if (!status.isFile() || status.isSymbolicLink()) {
-    fail("ERR_PRODUCT_PATH", `${label} must be a regular non-symlink file`);
-  }
-  if (executable && process.platform !== "win32") {
-    try {
-      await access(canonical, constants.X_OK);
-    } catch (error) {
-      fail("ERR_PRODUCT_PATH", `${label} must be executable`, error);
-    }
-  }
-  const digest = await sha256File(canonical);
-  const expected = computeHash ? digest : artifact.sha256;
-  if (digest !== expected) fail("ERR_PRODUCT_INTEGRITY", `${label} does not match its verified digest`);
-  await assertNoSymlinkComponents(root, canonical, label);
-  return Object.freeze({ path: canonical, sha256: expected });
+  return Object.freeze({ ...verified, sha256: expected });
 }
 
-async function verifyNodeRuntime() {
-  if (!isAbsolute(process.execPath)) fail("ERR_PRODUCT_PATH", "Node runtime must be absolute");
+async function verifyNodeRuntime(runtime) {
+  const candidate = runtime?.path ?? process.execPath;
+  if (!isAbsolute(candidate)) fail("ERR_PRODUCT_PATH", "Node runtime must be absolute");
   let canonical;
-  let status;
   try {
-    canonical = await realpath(process.execPath);
-    status = await lstat(canonical);
+    canonical = await realpath(candidate);
   } catch (error) {
     fail("ERR_PRODUCT_PATH", "Node runtime is unavailable", error);
   }
-  if (!status.isFile()) fail("ERR_PRODUCT_PATH", "Node runtime must be a regular file");
-  return canonical;
+  const root = await canonicalDirectory(dirname(canonical), "Node runtime root");
+  const verified = await hashStableLaunchPath(root, canonical, "Node runtime", true);
+  if (runtime !== undefined) {
+    if (!isPlainObject(runtime) || typeof runtime.sha256 !== "string" || !SHA256_PATTERN.test(runtime.sha256)) {
+      fail("ERR_PRODUCT_INTEGRITY", "Explicit Node runtime must include a lowercase SHA-256 digest");
+    }
+    if (verified.sha256 !== runtime.sha256) {
+      fail("ERR_PRODUCT_INTEGRITY", "Node runtime does not match its verified digest");
+    }
+  }
+  return verified;
 }
 
 /**
@@ -199,14 +275,17 @@ async function verifyNodeRuntime() {
  */
 export async function createProductDriver(configuration) {
   if (!isPlainObject(configuration)) fail("ERR_PRODUCT_INPUT", "Product driver configuration must be an object");
-  const { endpoint, sourceRoot, launch, artifact, script, binding, publicArgvPrefix } = configuration;
+  const { endpoint, sourceRoot, launch, nodeRuntime, artifact, script, binding, publicArgvPrefix } = configuration;
   if (!PRODUCT_ENDPOINTS.has(endpoint)) fail("ERR_PRODUCT_ENDPOINT", "Product driver endpoint is unsupported");
   if (launch !== "direct" && launch !== "node") fail("ERR_PRODUCT_INPUT", "Product driver launch kind is unsupported");
   if (!Array.isArray(publicArgvPrefix) || publicArgvPrefix.some((value) => typeof value !== "string")) {
     fail("ERR_PRODUCT_INPUT", "Product driver argv identity must be a string array");
   }
   const root = await canonicalDirectory(sourceRoot, "Product source root");
-  const nodeRuntime = launch === "node" ? await verifyNodeRuntime() : undefined;
+  if (launch !== "node" && nodeRuntime !== undefined) {
+    fail("ERR_PRODUCT_INPUT", "Only Node-launched product drivers may select a runtime");
+  }
+  const verifiedNodeRuntime = launch === "node" ? await verifyNodeRuntime(nodeRuntime) : undefined;
   const verifiedArtifact = artifact === undefined
     ? undefined
     : await verifyArtifact(root, artifact, "Product executable", launch === "direct", false);
@@ -238,7 +317,7 @@ export async function createProductDriver(configuration) {
     endpoint,
     launch,
     root,
-    nodeRuntime,
+    nodeRuntime: verifiedNodeRuntime,
     artifact: verifiedArtifact,
     script: verifiedScript,
     binding: verifiedBinding,
@@ -255,11 +334,43 @@ async function reverifyDriver(details) {
       ? resolve(details.root, "packages", "pi")
       : details.root;
     await verifyArtifact(scriptRoot, details.script, "Product script", false, false);
-    await verifyNodeRuntime();
+    await verifyNodeRuntime(details.nodeRuntime);
   }
   if (details.binding !== undefined) {
     await verifyArtifact(details.root, details.binding, "Native binding", false, false);
   }
+}
+
+function driverIdentity(details) {
+  const copyArtifact = (artifact) => artifact === undefined
+    ? undefined
+    : {
+        path: artifact.path,
+        sha256: artifact.sha256,
+        identity: { ...artifact.identity },
+      };
+  return deepFreeze({
+    endpoint: details.endpoint,
+    launch: details.launch,
+    sourceRoot: details.root,
+    nodeRuntime: copyArtifact(details.nodeRuntime),
+    artifact: copyArtifact(details.artifact),
+    script: copyArtifact(details.script),
+    binding: copyArtifact(details.binding),
+  });
+}
+
+export function getProductDriverIdentity(driver) {
+  const details = driverDetails.get(driver);
+  if (details === undefined) fail("ERR_PRODUCT_INPUT", "Product driver was not constructed by this harness");
+  return driverIdentity(details);
+}
+
+export async function verifyProductDriverIdentity(driver) {
+  const details = driverDetails.get(driver);
+  if (details === undefined) fail("ERR_PRODUCT_INPUT", "Product driver was not constructed by this harness");
+  await reverifyDriver(details);
+  return driverIdentity(details);
 }
 
 function copyCell(value) {
@@ -328,54 +439,134 @@ function copyLimit(value, label, defaultValue) {
   return selected;
 }
 
+function copySignal(value, label = "Scenario signal") {
+  if (value === undefined) return undefined;
+  if (!(value instanceof AbortSignal)) {
+    fail("ERR_PRODUCT_INPUT", `${label} must be an AbortSignal`);
+  }
+  return value;
+}
+
 function scenarioSnapshot(scenario, sandboxEnvironment) {
   if (!isPlainObject(scenario)) fail("ERR_PRODUCT_INPUT", "Product scenario must be an object");
   const cell = copyCell(scenario.cell);
   if (!PRODUCT_MODES.has(scenario.mode)) fail("ERR_PRODUCT_MODE", "Product scenario mode is unsupported");
-  return {
+  return Object.freeze({
     cell,
     mode: scenario.mode,
-    arguments: copyArguments(scenario.arguments),
-    environment: copyEnvironment(scenario.environment, sandboxEnvironment),
+    arguments: Object.freeze(copyArguments(scenario.arguments)),
+    environment: Object.freeze(copyEnvironment(scenario.environment, sandboxEnvironment)),
     stdin: copyInput(scenario.stdin),
     timeoutMs: copyLimit(scenario.timeoutMs, "Scenario timeoutMs", 30_000),
     maxOutputBytes: copyLimit(scenario.maxOutputBytes, "Scenario maxOutputBytes", 1024 * 1024),
-    signal: scenario.signal,
+    signal: copySignal(scenario.signal),
     prepare: scenario.prepare,
-  };
+  });
 }
 
 function mergePrepared(snapshot, prepared, sandboxEnvironment) {
-  if (prepared === undefined) return snapshot;
+  const base = {
+    ...snapshot,
+    arguments: Object.freeze(copyArguments(snapshot.arguments)),
+    environment: Object.freeze(copyEnvironment(snapshot.environment, sandboxEnvironment)),
+    stdin: copyInput(snapshot.stdin),
+    signal: copySignal(snapshot.signal),
+    prepare: undefined,
+  };
+  if (prepared === undefined) return Object.freeze(base);
   if (!isPlainObject(prepared)) fail("ERR_PRODUCT_INPUT", "Scenario prepare() must return an object");
   const allowed = new Set(["arguments", "environment", "stdin", "timeoutMs", "maxOutputBytes", "signal"]);
   const extra = Object.keys(prepared).find((key) => !allowed.has(key));
   if (extra !== undefined) fail("ERR_PRODUCT_INPUT", "Scenario prepare() returned an unsupported field");
-  return {
-    ...snapshot,
+  return Object.freeze({
+    ...base,
     arguments: prepared.arguments === undefined
-      ? snapshot.arguments
-      : [...snapshot.arguments, ...copyArguments(prepared.arguments)],
+      ? base.arguments
+      : Object.freeze([...base.arguments, ...copyArguments(prepared.arguments)]),
     environment: prepared.environment === undefined
-      ? snapshot.environment
-      : Object.assign(
+      ? base.environment
+      : Object.freeze(Object.assign(
           Object.create(null),
-          snapshot.environment,
+          base.environment,
           copyEnvironment(prepared.environment, sandboxEnvironment),
-        ),
-    stdin: prepared.stdin === undefined ? snapshot.stdin : copyInput(prepared.stdin),
+        )),
+    stdin: prepared.stdin === undefined ? base.stdin : copyInput(prepared.stdin),
     timeoutMs: prepared.timeoutMs === undefined
-      ? snapshot.timeoutMs
-      : copyLimit(prepared.timeoutMs, "Prepared timeoutMs", snapshot.timeoutMs),
+      ? base.timeoutMs
+      : copyLimit(prepared.timeoutMs, "Prepared timeoutMs", base.timeoutMs),
     maxOutputBytes: prepared.maxOutputBytes === undefined
-      ? snapshot.maxOutputBytes
-      : copyLimit(prepared.maxOutputBytes, "Prepared maxOutputBytes", snapshot.maxOutputBytes),
-    signal: prepared.signal ?? snapshot.signal,
+      ? base.maxOutputBytes
+      : copyLimit(prepared.maxOutputBytes, "Prepared maxOutputBytes", base.maxOutputBytes),
+    signal: prepared.signal === undefined
+      ? base.signal
+      : copySignal(prepared.signal, "Prepared signal"),
+  });
+}
+
+function opaqueScenarioSnapshot(snapshot) {
+  const handle = Object.freeze({});
+  scenarioSnapshots.set(handle, snapshot);
+  return handle;
+}
+
+function snapshotDetails(handle) {
+  const snapshot = scenarioSnapshots.get(handle);
+  if (snapshot === undefined) {
+    fail("ERR_PRODUCT_INPUT", "Product scenario snapshot was not constructed by this harness");
+  }
+  return snapshot;
+}
+
+export function createProductScenarioSnapshot(scenario, sandboxEnvironment = Object.create(null)) {
+  if (!isPlainObject(sandboxEnvironment)) {
+    fail("ERR_PRODUCT_INPUT", "Scenario sandbox environment must be an object");
+  }
+  return opaqueScenarioSnapshot(scenarioSnapshot(scenario, sandboxEnvironment));
+}
+
+function validateSandboxAndRegistry(sandbox, registry) {
+  if (!isPlainObject(sandbox) || typeof sandbox.cwd !== "string" || !isAbsolute(sandbox.cwd)) {
+    fail("ERR_PRODUCT_INPUT", "Scenario sandbox must provide an absolute cwd");
+  }
+  if (!isPlainObject(sandbox.env)) fail("ERR_PRODUCT_INPUT", "Scenario sandbox must provide an environment object");
+  if (!(registry instanceof ProcessRegistry)) {
+    fail("ERR_PRODUCT_INPUT", "Product execution requires the supplied ProcessRegistry");
+  }
+}
+
+export async function prepareProductScenarioSnapshot(handle, sandbox, registry) {
+  validateSandboxAndRegistry(sandbox, registry);
+  const snapshot = snapshotDetails(handle);
+  if (snapshot.prepare !== undefined && typeof snapshot.prepare !== "function") {
+    fail("ERR_PRODUCT_INPUT", "Scenario prepare must be a function");
+  }
+  const prepared = snapshot.prepare === undefined
+    ? undefined
+    : await snapshot.prepare(Object.freeze({ sandbox, registry }));
+  return opaqueScenarioSnapshot(mergePrepared(snapshot, prepared, sandbox.env));
+}
+
+function boundedBytes(limit) {
+  const chunks = [];
+  let bytes = 0;
+  return {
+    append(value) {
+      if (bytes >= limit) return;
+      const chunk = Buffer.isBuffer(value) ? value : Buffer.from(value);
+      const kept = chunk.subarray(0, limit - bytes);
+      if (kept.length > 0) {
+        chunks.push(Buffer.from(kept));
+        bytes += kept.length;
+      }
+    },
+    finish() {
+      return Buffer.concat(chunks, bytes);
+    },
   };
 }
 
-function resultFromBounded(details, snapshot, bounded, status) {
-  const descriptor = MODE_DESCRIPTORS[snapshot.mode];
+function resultFromBounded(details, snapshot, bounded, status, spawn) {
+  const descriptor = PRODUCT_MODE_DESCRIPTORS[snapshot.mode];
   const outcome = status === "exited"
     ? { status, exitCode: bounded.exitCode, signal: bounded.signal }
     : { status, exitCode: bounded.exitCode, signal: bounded.signal };
@@ -397,8 +588,18 @@ function resultFromBounded(details, snapshot, bounded, status) {
     stdoutTruncated: bounded.stdoutTruncated,
     stderrTruncated: bounded.stderrTruncated,
     timing: { ...bounded.timing },
+    ...(spawn === undefined ? {} : { spawn }),
   };
   return deepFreeze(result);
+}
+
+export function getProductResultEvidence(result) {
+  const evidence = productResultEvidence.get(result);
+  if (evidence === undefined) fail("ERR_PRODUCT_INPUT", "Product result was not constructed by this harness");
+  return Object.freeze({
+    stdout: Buffer.from(evidence.stdout),
+    stderr: Buffer.from(evidence.stderr),
+  });
 }
 
 function assertNoSecretOutput(snapshot, result) {
@@ -413,18 +614,11 @@ function assertNoSecretOutput(snapshot, result) {
 /**
  * Execute one real product endpoint through its verified concrete driver.
  */
-export async function runProductScenario(driver, scenario, sandbox, registry) {
+export async function runPreparedProductScenario(driver, handle, sandbox, registry) {
   const details = driverDetails.get(driver);
   if (details === undefined) fail("ERR_PRODUCT_INPUT", "Product driver was not constructed by this harness");
-  if (!isPlainObject(sandbox) || typeof sandbox.cwd !== "string" || !isAbsolute(sandbox.cwd)) {
-    fail("ERR_PRODUCT_INPUT", "Scenario sandbox must provide an absolute cwd");
-  }
-  if (!isPlainObject(sandbox.env)) fail("ERR_PRODUCT_INPUT", "Scenario sandbox must provide an environment object");
-  if (!(registry instanceof ProcessRegistry)) {
-    fail("ERR_PRODUCT_INPUT", "Product execution requires the supplied ProcessRegistry");
-  }
-
-  let snapshot = scenarioSnapshot(scenario, sandbox.env);
+  validateSandboxAndRegistry(sandbox, registry);
+  const snapshot = mergePrepared(snapshotDetails(handle), undefined, sandbox.env);
   if (snapshot.cell.endpoint !== details.endpoint) {
     fail("ERR_PRODUCT_ENDPOINT", "Scenario cell endpoint does not match the concrete product driver");
   }
@@ -434,17 +628,7 @@ export async function runProductScenario(driver, scenario, sandbox, registry) {
   if (snapshot.mode === "tui") {
     fail("ERR_PRODUCT_TRANSPORT", "TUI mode requires a reviewed PTY or ConPTY transport");
   }
-  if (snapshot.prepare !== undefined) {
-    if (typeof snapshot.prepare !== "function") fail("ERR_PRODUCT_INPUT", "Scenario prepare must be a function");
-    snapshot = mergePrepared(
-      snapshot,
-      await snapshot.prepare(Object.freeze({ sandbox, registry })),
-      sandbox.env,
-    );
-  }
-
-  await reverifyDriver(details);
-  const descriptor = MODE_DESCRIPTORS[snapshot.mode];
+  const descriptor = PRODUCT_MODE_DESCRIPTORS[snapshot.mode];
   const childEnvironment = Object.assign(Object.create(null), sandbox.env);
   delete childEnvironment.PI_RS_NATIVE_BINDING;
   delete childEnvironment.NODE_OPTIONS;
@@ -452,13 +636,18 @@ export async function runProductScenario(driver, scenario, sandbox, registry) {
   Object.assign(childEnvironment, snapshot.environment);
   if (details.binding !== undefined) childEnvironment.PI_RS_NATIVE_BINDING = details.binding.path;
 
-  const command = details.launch === "direct" ? details.artifact.path : details.nodeRuntime;
+  const command = details.launch === "direct" ? details.artifact.path : details.nodeRuntime.path;
   const processArguments = details.launch === "direct"
     ? [...descriptor.flags, ...snapshot.arguments]
     : [details.script.path, ...descriptor.flags, ...snapshot.arguments];
   let bounded;
   let outcome = "exited";
+  let spawn;
+  const stdout = boundedBytes(snapshot.maxOutputBytes);
+  const stderr = boundedBytes(snapshot.maxOutputBytes);
   try {
+    // Portable pathname launch retains one inherent interval from this final identity check to spawn.
+    await reverifyDriver(details);
     bounded = await runBounded({
       command,
       args: processArguments,
@@ -469,6 +658,8 @@ export async function runProductScenario(driver, scenario, sandbox, registry) {
       maxOutputBytes: snapshot.maxOutputBytes,
       signal: snapshot.signal,
       registry,
+      onStdout: (chunk) => stdout.append(chunk),
+      onStderr: (chunk) => stderr.append(chunk),
     });
   } catch (error) {
     if (error instanceof ProcessTimeoutError) {
@@ -478,12 +669,28 @@ export async function runProductScenario(driver, scenario, sandbox, registry) {
       bounded = error.result;
       outcome = "cancelled";
     } else if (error instanceof ProcessSpawnError) {
-      fail("ERR_PRODUCT_SPAWN", "Verified product process could not be spawned", error);
+      bounded = error.result;
+      outcome = "spawn-error";
+      spawn = Object.freeze({ cleanupErrorCount: error.cleanupErrors.length });
     } else {
       throw error;
     }
   }
-  const result = resultFromBounded(details, snapshot, bounded, outcome);
+  const result = resultFromBounded(details, snapshot, bounded, outcome, spawn);
+  productResultEvidence.set(result, Object.freeze({
+    stdout: stdout.finish(),
+    stderr: stderr.finish(),
+  }));
   assertNoSecretOutput(snapshot, result);
   return result;
+}
+
+
+/**
+ * Execute one real product endpoint through its verified concrete driver.
+ */
+export async function runProductScenario(driver, scenario, sandbox, registry) {
+  const snapshot = createProductScenarioSnapshot(scenario, sandbox?.env);
+  const prepared = await prepareProductScenarioSnapshot(snapshot, sandbox, registry);
+  return runPreparedProductScenario(driver, prepared, sandbox, registry);
 }

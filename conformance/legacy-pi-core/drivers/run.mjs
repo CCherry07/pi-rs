@@ -4,28 +4,43 @@ import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import {
   lstat,
-  mkdir,
+  mkdtemp,
   open,
-  readFile,
   realpath,
+  rename,
   rm,
+  unlink,
 } from "node:fs/promises";
 import {
   basename,
   dirname,
   isAbsolute,
   join,
+  posix,
   relative,
   resolve,
   sep,
 } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
+import { applyDeclaredNormalizers, compareScenarioCell } from "../normalize/index.mjs";
 import { resolveArtifacts, sha256File } from "./artifacts.mjs";
 import { createLegacyDriver } from "./legacy.mjs";
-import { expandRequiredCells, loadManifest, LEGACY_ORACLE_COMMIT } from "./manifest.mjs";
-import { applyDeclaredNormalizers, compareScenarioCell } from "../normalize/index.mjs";
-import { runProductScenario } from "./product.mjs";
+import {
+  expandRequiredCells,
+  LEGACY_ORACLE_COMMIT,
+  loadManifest,
+  validateManifest,
+} from "./manifest.mjs";
+import {
+  createProductScenarioSnapshot,
+  getProductDriverIdentity,
+  getProductResultEvidence,
+  prepareProductScenarioSnapshot,
+  PRODUCT_MODE_DESCRIPTORS,
+  runPreparedProductScenario,
+  verifyProductDriverIdentity,
+} from "./product.mjs";
 import { ProcessRegistry } from "./process-registry.mjs";
 import {
   finalizeRunIndex,
@@ -37,7 +52,7 @@ import { createRustStandaloneDriver } from "./rust-standalone.mjs";
 import { createScenarioSandbox } from "./sandbox.mjs";
 
 const MODE_NAMES = new Set(["baseline", "capture", "formal"]);
-const PRODUCT_MODES = new Set(["print", "json", "rpc"]);
+const PRODUCT_MODES = new Set(Object.keys(PRODUCT_MODE_DESCRIPTORS));
 const PRODUCT_ENDPOINTS = new Set(["legacy-node", "rust-standalone", "rust-node"]);
 const PLATFORM = process.platform === "darwin"
   ? "macos"
@@ -45,6 +60,7 @@ const PLATFORM = process.platform === "darwin"
     ? "windows"
     : "linux";
 const SHA256_PATTERN = /^[0-9a-f]{64}$/u;
+const GIT_COMMIT_PATTERN = /^[0-9a-f]{40}$/u;
 const PORTABLE_TOKEN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/u;
 const noFollow = constants.O_NOFOLLOW ?? 0;
 const COMMON_OPTION_KEYS = Object.freeze([
@@ -55,10 +71,16 @@ const COMMON_OPTION_KEYS = Object.freeze([
   "drivers",
   "requiredCells",
   "artifacts",
+  "manifestPath",
   "manifestSha256",
   "fixtureHashes",
   "driverHashes",
 ]);
+const WRAPPER_PATHS = Object.freeze({
+  "legacy-node": "conformance/legacy-pi-core/drivers/legacy.mjs",
+  "rust-standalone": "conformance/legacy-pi-core/drivers/rust-standalone.mjs",
+  "rust-node": "conformance/legacy-pi-core/drivers/rust-node.mjs",
+});
 
 export class RunModeError extends Error {
   constructor(code, message, options) {
@@ -85,7 +107,7 @@ function codeUnitCompare(left, right) {
 }
 
 function deepFreeze(value) {
-  if (value !== null && typeof value === "object" && !Object.isFrozen(value)) {
+  if (value !== null && typeof value === "object" && !ArrayBuffer.isView(value) && !Object.isFrozen(value)) {
     for (const child of Object.values(value)) deepFreeze(child);
     Object.freeze(value);
   }
@@ -160,7 +182,7 @@ function validateCell(value, label) {
   if (!PRODUCT_ENDPOINTS.has(cell.endpoint) && cell.endpoint !== "rust-acp") {
     fail("ERR_RUN_CELL", `${label}.endpoint is unsupported`);
   }
-  if (!new Set(["linux", "macos", "windows"]).has(cell.platform)) {
+  if (!["linux", "macos", "windows"].includes(cell.platform)) {
     fail("ERR_RUN_PLATFORM", `${label}.platform is unsupported`);
   }
   if (cell.acceptanceKind !== "dual" && cell.acceptanceKind !== "product-divergence") {
@@ -183,7 +205,21 @@ function validateRequiredCells(value) {
   if (cells.some(({ platform }) => platform !== cells[0].platform)) {
     fail("ERR_RUN_PLATFORM", "One run must use exactly one platform shard");
   }
-  return cells;
+  return Object.freeze(cells);
+}
+
+function validateRepositoryName(value, label) {
+  if (
+    typeof value !== "string" ||
+    value.length === 0 ||
+    value.includes("\\") ||
+    value.startsWith("/") ||
+    posix.normalize(value) !== value ||
+    value.split("/").some((part) => part === "" || part === "." || part === "..")
+  ) {
+    fail("ERR_RUN_INPUT", `${label} must be a canonical repository-relative path`);
+  }
+  return value;
 }
 
 function validateNamedHashes(value, label) {
@@ -191,39 +227,70 @@ function validateNamedHashes(value, label) {
     fail("ERR_RUN_INPUT", `${label} must be a non-empty array`);
   }
   const seen = new Set();
-  return value.map((entry, index) => {
+  const hashes = value.map((entry, index) => {
     validateExactProperties(entry, ["name", "sha256"], `${label}[${index}]`);
-    if (typeof entry.name !== "string" || entry.name.length === 0 || entry.name.startsWith("/")) {
-      fail("ERR_RUN_INPUT", `${label}[${index}].name must be repository-relative`);
-    }
+    const name = validateRepositoryName(entry.name, `${label}[${index}].name`);
     if (!SHA256_PATTERN.test(entry.sha256)) {
       fail("ERR_RUN_INPUT", `${label}[${index}].sha256 is invalid`);
     }
-    if (seen.has(entry.name)) fail("ERR_RUN_INPUT", `${label} contains duplicate name ${entry.name}`);
-    seen.add(entry.name);
-    return Object.freeze({ name: entry.name, sha256: entry.sha256 });
-  }).sort((left, right) => codeUnitCompare(left.name, right.name));
+    if (seen.has(name)) fail("ERR_RUN_INPUT", `${label} contains duplicate name ${name}`);
+    seen.add(name);
+    return Object.freeze({ name, sha256: entry.sha256 });
+  });
+  return Object.freeze(hashes.sort((left, right) => codeUnitCompare(left.name, right.name)));
 }
 
-function validateArtifacts(artifacts, mode) {
-  if (!isPlainObject(artifacts)) fail("ERR_RUN_ARTIFACTS", "A complete verified ArtifactSet is required");
-  if (!isPlainObject(artifacts.legacy) || !isPlainObject(artifacts.rust)) {
-    fail("ERR_RUN_ARTIFACTS", "ArtifactSet source identities are missing");
+function validateArtifact(value, label) {
+  validateExactProperties(value, ["path", "sha256"], label);
+  if (typeof value.path !== "string" || !isAbsolute(value.path)) {
+    fail("ERR_RUN_ARTIFACTS", `${label}.path must be absolute`);
   }
-  if (mode === "capture" || mode === "formal") {
-    const legacy = artifacts.legacy;
-    if (
-      legacy.commit !== LEGACY_ORACLE_COMMIT ||
-      legacy.expectedCommit !== LEGACY_ORACLE_COMMIT ||
-      legacy.matchesExpectedCommit !== true ||
-      legacy.dirty !== false
-    ) {
-      fail("ERR_RUN_PROVENANCE", "Live oracle execution requires the exact clean pinned Legacy source");
-    }
+  if (!SHA256_PATTERN.test(value.sha256)) {
+    fail("ERR_RUN_ARTIFACTS", `${label}.sha256 is invalid`);
   }
-  if (mode === "formal" && artifacts.rust.dirty !== false) {
-    fail("ERR_RUN_PROVENANCE", "Formal execution requires clean Rust source provenance");
+  return Object.freeze({ path: resolve(value.path), sha256: value.sha256 });
+}
+
+function snapshotArtifacts(value) {
+  validateExactProperties(
+    value,
+    ["repositoryRoot", "legacyDir", "rustCli", "nodeCli", "nativeBinding", "rust", "legacy"],
+    "artifacts",
+  );
+  if (!isAbsolute(value.repositoryRoot) || !isAbsolute(value.legacyDir)) {
+    fail("ERR_RUN_ARTIFACTS", "ArtifactSet roots must be absolute");
   }
+  validateExactProperties(value.rust, ["commit", "dirty"], "artifacts.rust");
+  validateExactProperties(
+    value.legacy,
+    ["commit", "dirty", "expectedCommit", "matchesExpectedCommit"],
+    "artifacts.legacy",
+  );
+  if (!GIT_COMMIT_PATTERN.test(value.rust.commit) || typeof value.rust.dirty !== "boolean") {
+    fail("ERR_RUN_ARTIFACTS", "ArtifactSet Rust source identity is invalid");
+  }
+  if (
+    !GIT_COMMIT_PATTERN.test(value.legacy.commit) ||
+    !GIT_COMMIT_PATTERN.test(value.legacy.expectedCommit) ||
+    typeof value.legacy.dirty !== "boolean" ||
+    typeof value.legacy.matchesExpectedCommit !== "boolean"
+  ) {
+    fail("ERR_RUN_ARTIFACTS", "ArtifactSet Legacy source identity is invalid");
+  }
+  return deepFreeze({
+    repositoryRoot: resolve(value.repositoryRoot),
+    legacyDir: resolve(value.legacyDir),
+    rustCli: validateArtifact(value.rustCli, "artifacts.rustCli"),
+    nodeCli: validateArtifact(value.nodeCli, "artifacts.nodeCli"),
+    nativeBinding: validateArtifact(value.nativeBinding, "artifacts.nativeBinding"),
+    rust: { commit: value.rust.commit, dirty: value.rust.dirty },
+    legacy: {
+      commit: value.legacy.commit,
+      dirty: value.legacy.dirty,
+      expectedCommit: value.legacy.expectedCommit,
+      matchesExpectedCommit: value.legacy.matchesExpectedCommit,
+    },
+  });
 }
 
 function validateScenario(value, label) {
@@ -243,6 +310,7 @@ function validateScenario(value, label) {
     "comparisonContract",
     "regressionReference",
     "project",
+    "projectorReference",
   ]);
   const extra = Object.keys(value).find((key) => !allowed.has(key));
   if (extra !== undefined) fail("ERR_RUN_INPUT", `${label} has unknown property ${extra}`);
@@ -250,32 +318,52 @@ function validateScenario(value, label) {
   if (!PRODUCT_MODES.has(value.mode)) {
     fail("ERR_RUN_MODE", `${label}.mode requires print, json, or rpc transport`);
   }
-  if (!Array.isArray(value.normalizers)) fail("ERR_RUN_INPUT", `${label}.normalizers must be an array`);
-  const normalizers = [...value.normalizers];
-  if (normalizers.some((name) => typeof name !== "string")) {
-    fail("ERR_RUN_INPUT", `${label}.normalizers must contain strings`);
+  if (value.prepare !== undefined && typeof value.prepare !== "function") {
+    fail("ERR_RUN_INPUT", `${label}.prepare must be a function`);
   }
-  const normalizerContext = copyJson(value.normalizerContext ?? {}, `${label}.normalizerContext`);
+  if (!Array.isArray(value.normalizers) || value.normalizers.some((name) => typeof name !== "string")) {
+    fail("ERR_RUN_INPUT", `${label}.normalizers must be a string array`);
+  }
+  const normalizers = Object.freeze([...value.normalizers]);
+  const normalizerContext = deepFreeze(copyJson(value.normalizerContext ?? {}, `${label}.normalizerContext`));
+  const comparisonContract = deepFreeze(copyJson(value.comparisonContract ?? {}, `${label}.comparisonContract`));
   try {
     applyDeclaredNormalizers([], normalizers, normalizerContext);
   } catch (error) {
-    fail("ERR_RUN_NORMALIZER", error instanceof Error ? error.message : "Invalid normalizer declaration", error);
+    const detail = error instanceof Error ? error.message : "invalid normalizer declaration";
+    fail("ERR_RUN_NORMALIZER", `Scenario normalizer declaration is invalid: ${detail}`, error);
   }
   if (typeof value.project !== "function") fail("ERR_RUN_INPUT", `${label}.project must be a function`);
+  const projectorReference = validateRepositoryName(value.projectorReference, `${label}.projectorReference`);
+  if (
+    value.regressionReference !== undefined &&
+    (typeof value.regressionReference !== "string" || value.regressionReference.length === 0)
+  ) {
+    fail("ERR_RUN_INPUT", `${label}.regressionReference must be a non-empty string`);
+  }
+  let productSnapshot;
+  try {
+    productSnapshot = createProductScenarioSnapshot(value, Object.create(null));
+  } catch (error) {
+    fail("ERR_RUN_INPUT", `${label} has invalid product execution fields`, error);
+  }
   return Object.freeze({
-    source: value,
     cell,
     mode: value.mode,
-    normalizers: Object.freeze(normalizers),
-    normalizerContext: deepFreeze(normalizerContext),
-    comparisonContract: deepFreeze(copyJson(value.comparisonContract ?? {}, `${label}.comparisonContract`)),
+    normalizers,
+    normalizerContext,
+    comparisonContract,
     regressionReference: value.regressionReference,
+    project: value.project,
+    projectorReference,
+    productSnapshot,
   });
 }
 
-function validateCases(value, mode) {
+function validateCases(value) {
   if (!Array.isArray(value) || value.length === 0) fail("ERR_RUN_COVERAGE", "cases must be a non-empty array");
-  const scenariosByCell = new Map();
+  const cohortKeys = new Set();
+  const cellKeys = new Set();
   const cases = value.map((entry, caseIndex) => {
     validateExactProperties(entry, ["scenarios"], `cases[${caseIndex}]`);
     if (!Array.isArray(entry.scenarios) || entry.scenarios.length === 0) {
@@ -283,52 +371,37 @@ function validateCases(value, mode) {
     }
     const scenarios = entry.scenarios.map((scenario, scenarioIndex) =>
       validateScenario(scenario, `cases[${caseIndex}].scenarios[${scenarioIndex}]`));
-    const first = scenarios[0].cell;
-    if (scenarios.some(({ cell }) => cohortKey(cell) !== cohortKey(first))) {
+    const first = scenarios[0];
+    const key = cohortKey(first.cell);
+    if (cohortKeys.has(key)) fail("ERR_RUN_COVERAGE", `Cases contain duplicate cohort ${key}`);
+    cohortKeys.add(key);
+    if (scenarios.some(({ cell }) => cohortKey(cell) !== key)) {
       fail("ERR_RUN_COVERAGE", "Every case must describe one exact scenario, variant, and platform");
     }
-    const endpointSet = new Set();
+    const endpoints = new Set();
     for (const scenario of scenarios) {
-      if (endpointSet.has(scenario.cell.endpoint)) {
+      if (endpoints.has(scenario.cell.endpoint)) {
         fail("ERR_RUN_COVERAGE", `Case contains duplicate endpoint ${scenario.cell.endpoint}`);
       }
-      endpointSet.add(scenario.cell.endpoint);
-      const key = cellKey(scenario.cell);
-      if (scenariosByCell.has(key)) fail("ERR_RUN_COVERAGE", `Cases contain duplicate cell ${key}`);
-      scenariosByCell.set(key, scenario);
+      endpoints.add(scenario.cell.endpoint);
+      const scenarioCellKey = cellKey(scenario.cell);
+      if (cellKeys.has(scenarioCellKey)) fail("ERR_RUN_COVERAGE", `Cases contain duplicate cell ${scenarioCellKey}`);
+      cellKeys.add(scenarioCellKey);
     }
-    if (scenarios.some(({ cell }) => cell.acceptanceKind !== "dual" || cell.endpoint === "rust-acp")) {
-      fail("ERR_RUN_CELL", "Task 6 run modes do not reroute ACP or product-divergence cells");
-    }
-    const legacyCount = scenarios.filter(({ cell }) => cell.endpoint === "legacy-node").length;
-    const rustCount = scenarios.filter(({ cell }) => cell.endpoint.startsWith("rust-")).length;
-    if (mode === "baseline" && (legacyCount !== 0 || rustCount < 1)) {
-      fail("ERR_RUN_COVERAGE", "Baseline cases require only applicable non-ACP Rust endpoints");
-    }
-    if (mode === "capture" && (legacyCount !== 1 || rustCount !== 0)) {
-      fail("ERR_RUN_COVERAGE", "Capture cases require exactly the Legacy endpoint");
-    }
-    if (mode === "formal" && (legacyCount !== 1 || rustCount < 1)) {
-      fail("ERR_RUN_COVERAGE", "Formal cases require Legacy and every selected non-ACP Rust endpoint");
-    }
-    const canonicalNormalizers = scenarios[0].normalizers;
-    if (scenarios.some(({ normalizers }) => !sameJson(normalizers, canonicalNormalizers))) {
-      fail("ERR_RUN_NORMALIZER", "All endpoints in a case must declare the same normalizer names");
+    for (const scenario of scenarios.slice(1)) {
+      if (
+        scenario.mode !== first.mode ||
+        !sameJson(scenario.normalizers, first.normalizers) ||
+        !sameJson(scenario.normalizerContext, first.normalizerContext) ||
+        !sameJson(scenario.comparisonContract, first.comparisonContract) ||
+        scenario.projectorReference !== first.projectorReference
+      ) {
+        fail("ERR_RUN_COVERAGE", "Every endpoint in a cohort must share its semantic execution contract");
+      }
     }
     return Object.freeze({ scenarios: Object.freeze(scenarios) });
   });
-  return { cases: Object.freeze(cases), scenariosByCell };
-}
-
-function validateDrivers(value, scenariosByCell) {
-  if (!isPlainObject(value)) fail("ERR_RUN_DRIVER", "drivers must be an endpoint-keyed object");
-  for (const scenario of scenariosByCell.values()) {
-    const driver = value[scenario.cell.endpoint];
-    if (driver === undefined || driver.endpoint !== scenario.cell.endpoint) {
-      fail("ERR_RUN_DRIVER", `Missing concrete driver for ${scenario.cell.endpoint}`);
-    }
-  }
-  return value;
+  return Object.freeze(cases);
 }
 
 function validateFreshPath(value, label) {
@@ -336,6 +409,380 @@ function validateFreshPath(value, label) {
     fail("ERR_RUN_PATH", `${label} must be an explicit absolute path`);
   }
   return resolve(value);
+}
+
+function normalizeOptions(mode, options) {
+  if (!MODE_NAMES.has(mode)) fail("ERR_RUN_MODE", "Unknown run mode");
+  const allowed = mode === "baseline" ? [...COMMON_OPTION_KEYS, "oracle"] : COMMON_OPTION_KEYS;
+  validateExactProperties(options, allowed, `${mode} options`);
+  if (typeof options.runId !== "string" || !PORTABLE_TOKEN.test(options.runId)) {
+    fail("ERR_RUN_INPUT", "runId must be a portable non-empty token");
+  }
+  if (typeof options.manifestPath !== "string" || !isAbsolute(options.manifestPath)) {
+    fail("ERR_RUN_INPUT", "manifestPath must be an explicit absolute path");
+  }
+  if (!SHA256_PATTERN.test(options.manifestSha256)) fail("ERR_RUN_INPUT", "manifestSha256 is invalid");
+  if (!isPlainObject(options.drivers)) fail("ERR_RUN_DRIVER", "drivers must be an endpoint-keyed object");
+  const drivers = Object.freeze(Object.fromEntries(Object.keys(options.drivers).map((key) => [key, options.drivers[key]])));
+  const oracle = mode === "baseline" && isPlainObject(options.oracle)
+    ? Object.freeze({ ...options.oracle })
+    : options.oracle;
+  return {
+    mode,
+    runId: options.runId,
+    finalRunDirectory: validateFreshPath(options.runDirectory, "runDirectory"),
+    sandboxRoot: validateFreshPath(options.sandboxRoot, "sandboxRoot"),
+    cases: validateCases(options.cases),
+    drivers,
+    callerRequiredCells: validateRequiredCells(options.requiredCells),
+    artifacts: snapshotArtifacts(options.artifacts),
+    manifestPath: resolve(options.manifestPath),
+    manifestSha256: options.manifestSha256,
+    fixtureHashes: validateNamedHashes(options.fixtureHashes, "fixtureHashes"),
+    driverHashes: validateNamedHashes(options.driverHashes, "driverHashes"),
+    oracle,
+  };
+}
+
+function isContained(root, candidate) {
+  const child = relative(root, candidate);
+  return child === "" || (!isAbsolute(child) && child !== ".." && !child.startsWith(`..${sep}`));
+}
+
+function sameFileIdentity(left, right) {
+  return (
+    left.dev === right.dev &&
+    left.ino === right.ino &&
+    left.size === right.size &&
+    left.mode === right.mode &&
+    left.mtimeNs === right.mtimeNs &&
+    left.ctimeNs === right.ctimeNs
+  );
+}
+
+async function stableFile(path, root, label) {
+  const candidate = resolve(path);
+  let canonical;
+  try {
+    canonical = await realpath(candidate);
+  } catch (error) {
+    fail("ERR_RUN_PROVENANCE", `${label} is unavailable`, error);
+  }
+  if (canonical !== candidate || !isContained(root, canonical)) {
+    fail("ERR_RUN_PROVENANCE", `${label} must be canonical and stay within the repository root`);
+  }
+  const handle = await open(canonical, constants.O_RDONLY | noFollow).catch((error) =>
+    fail("ERR_RUN_PROVENANCE", `${label} could not be opened safely`, error));
+  let contents;
+  let identity;
+  try {
+    const before = await handle.stat({ bigint: true });
+    if (!before.isFile()) fail("ERR_RUN_PROVENANCE", `${label} must be a regular file`);
+    contents = await handle.readFile();
+    const after = await handle.stat({ bigint: true });
+    if (!sameFileIdentity(before, after)) fail("ERR_RUN_PROVENANCE", `${label} changed while being read`);
+    identity = after;
+  } finally {
+    await handle.close();
+  }
+  const current = await lstat(canonical, { bigint: true }).catch((error) =>
+    fail("ERR_RUN_PROVENANCE", `${label} changed after being read`, error));
+  if (current.isSymbolicLink() || !current.isFile() || !sameFileIdentity(identity, current)) {
+    fail("ERR_RUN_PROVENANCE", `${label} changed after being read`);
+  }
+  return {
+    contents,
+    sha256: createHash("sha256").update(contents).digest("hex"),
+  };
+}
+
+async function stableRepositoryFile(repositoryRoot, name, label = name) {
+  validateRepositoryName(name, label);
+  const path = resolve(repositoryRoot, ...name.split("/"));
+  return stableFile(path, repositoryRoot, label);
+}
+
+async function readStableManifest(options) {
+  const file = await stableFile(options.manifestPath, options.artifacts.repositoryRoot, "Manifest");
+  if (file.sha256 !== options.manifestSha256) {
+    fail("ERR_RUN_MANIFEST", "Manifest does not match its asserted SHA-256 digest");
+  }
+  let value;
+  try {
+    value = JSON.parse(file.contents.toString("utf8"));
+    validateManifest(value);
+  } catch (error) {
+    fail("ERR_RUN_MANIFEST", "Manifest is not a valid legacy Pi core manifest", error);
+  }
+  return deepFreeze(value);
+}
+
+function selectModeCells(mode, cells) {
+  const applicable = cells.filter(
+    (cell) => cell.acceptanceKind === "dual" && cell.endpoint !== "rust-acp",
+  );
+  if (mode === "baseline") return applicable.filter(({ endpoint }) => endpoint !== "legacy-node");
+  if (mode === "capture") return applicable.filter(({ endpoint }) => endpoint === "legacy-node");
+  return applicable;
+}
+
+function sameCell(left, right) {
+  return cellKey(left) === cellKey(right) && left.acceptanceKind === right.acceptanceKind;
+}
+
+function deriveManifestCoverage(options) {
+  const manifestCells = expandRequiredCells(options.manifest);
+  const definitions = new Map(options.manifest.scenarios.map((definition) => [definition.id, definition]));
+  const cases = [];
+  const requiredCells = [];
+  for (const case_ of options.cases) {
+    const first = case_.scenarios[0];
+    const definition = definitions.get(first.cell.scenarioId);
+    if (definition === undefined) fail("ERR_RUN_COVERAGE", "A selected scenario is not declared by the manifest");
+    const expectedProjector = `conformance/legacy-pi-core/scenarios/${definition.id}.mjs`;
+    if (case_.scenarios.some(({ projectorReference }) => projectorReference !== expectedProjector)) {
+      fail("ERR_RUN_PROVENANCE", "Scenario projector reference does not match its declared module");
+    }
+    const cohortCells = manifestCells.filter((cell) => cohortKey(cell) === cohortKey(first.cell));
+    const expectedCells = selectModeCells(options.mode, cohortCells);
+    if (expectedCells.length === 0) {
+      fail("ERR_RUN_COVERAGE", `Manifest cohort ${cohortKey(first.cell)} has no applicable ${options.mode} cells`);
+    }
+    if (expectedCells.some(({ platform }) => platform !== PLATFORM)) {
+      fail("ERR_RUN_PLATFORM", "Selected cells are not applicable to the current host platform");
+    }
+    const byEndpoint = new Map(case_.scenarios.map((scenario) => [scenario.cell.endpoint, scenario]));
+    if (byEndpoint.size !== expectedCells.length || case_.scenarios.length !== expectedCells.length) {
+      fail("ERR_RUN_COVERAGE", `Case ${cohortKey(first.cell)} does not exactly cover its manifest endpoints`);
+    }
+    const ordered = expectedCells.map((cell) => {
+      const scenario = byEndpoint.get(cell.endpoint);
+      if (scenario === undefined || !sameCell(scenario.cell, cell)) {
+        fail("ERR_RUN_COVERAGE", `Case ${cohortKey(first.cell)} does not exactly match the manifest shard`);
+      }
+      if (
+        options.mode === "baseline" &&
+        (typeof scenario.regressionReference !== "string" || scenario.regressionReference.length === 0)
+      ) {
+        fail("ERR_RUN_INPUT", "Baseline Rust scenarios require an owning regression reference");
+      }
+      return scenario;
+    });
+    cases.push(Object.freeze({ scenarios: Object.freeze(ordered), definition }));
+    requiredCells.push(...expectedCells.map((cell) => Object.freeze({ ...cell })));
+  }
+  if (options.callerRequiredCells.length !== requiredCells.length) {
+    fail("ERR_RUN_COVERAGE", "requiredCells does not exactly match the manifest-derived shard");
+  }
+  const assertedByKey = new Map(options.callerRequiredCells.map((cell) => [cellKey(cell), cell]));
+  for (const cell of requiredCells) {
+    const asserted = assertedByKey.get(cellKey(cell));
+    if (asserted === undefined || asserted.acceptanceKind !== cell.acceptanceKind) {
+      fail("ERR_RUN_COVERAGE", "requiredCells does not exactly match the manifest-derived shard");
+    }
+  }
+  options.cases = Object.freeze(cases);
+  options.requiredCells = Object.freeze(requiredCells);
+}
+
+function expectedProvenanceNames(options) {
+  const fixtureNames = new Set();
+  const driverNames = new Set([
+    "conformance/legacy-pi-core/drivers/run.mjs",
+    "conformance/legacy-pi-core/drivers/product.mjs",
+  ]);
+  const manifestCells = expandRequiredCells(options.manifest);
+  for (const case_ of options.cases) {
+    for (const fixture of case_.definition.fixtures) {
+      if (!PORTABLE_TOKEN.test(fixture)) fail("ERR_RUN_PROVENANCE", "Manifest fixture name is not portable");
+      fixtureNames.add(`conformance/legacy-pi-core/fixtures/${fixture}.mjs`);
+    }
+    if (!PORTABLE_TOKEN.test(case_.definition.driver)) {
+      fail("ERR_RUN_PROVENANCE", "Manifest driver name is not portable");
+    }
+    driverNames.add(`conformance/legacy-pi-core/drivers/${case_.definition.driver}.mjs`);
+    for (const scenario of case_.scenarios) driverNames.add(scenario.projectorReference);
+    const cohortEndpoints = manifestCells
+      .filter(
+        (cell) =>
+          cohortKey(cell) === cohortKey(case_.scenarios[0].cell) &&
+          cell.acceptanceKind === "dual" &&
+          cell.endpoint !== "rust-acp",
+      )
+      .map(({ endpoint }) => endpoint);
+    for (const endpoint of cohortEndpoints) driverNames.add(WRAPPER_PATHS[endpoint]);
+  }
+  return {
+    fixtures: [...fixtureNames].sort(codeUnitCompare),
+    drivers: [...driverNames].sort(codeUnitCompare),
+  };
+}
+
+async function verifyNamedHashAssertion(repositoryRoot, asserted, expectedNames, label) {
+  if (!sameJson(asserted.map(({ name }) => name), expectedNames)) {
+    fail("ERR_RUN_PROVENANCE", `${label} does not name the closed manifest-derived provenance set`);
+  }
+  const verified = [];
+  for (const entry of asserted) {
+    const current = await stableRepositoryFile(repositoryRoot, entry.name, `${label} ${entry.name}`);
+    if (current.sha256 !== entry.sha256) {
+      fail("ERR_RUN_PROVENANCE", `${label} source ${entry.name} does not match its asserted digest`);
+    }
+    verified.push(Object.freeze({ name: entry.name, sha256: current.sha256 }));
+  }
+  return Object.freeze(verified);
+}
+
+async function verifyProvenance(options) {
+  const expected = options.provenanceNames ?? expectedProvenanceNames(options);
+  options.provenanceNames = expected;
+  const [fixtureHashes, driverHashes] = await Promise.all([
+    verifyNamedHashAssertion(
+      options.artifacts.repositoryRoot,
+      options.fixtureHashes,
+      expected.fixtures,
+      "fixtureHashes",
+    ),
+    verifyNamedHashAssertion(
+      options.artifacts.repositoryRoot,
+      options.driverHashes,
+      expected.drivers,
+      "driverHashes",
+    ),
+  ]);
+  if (!sameJson(fixtureHashes, options.fixtureHashes) || !sameJson(driverHashes, options.driverHashes)) {
+    fail("ERR_RUN_PROVENANCE", "Harness provenance changed during verification");
+  }
+}
+
+function validateSourcePolicy(artifacts, mode) {
+  if (mode === "capture" || mode === "formal") {
+    if (
+      artifacts.legacy.commit !== LEGACY_ORACLE_COMMIT ||
+      artifacts.legacy.expectedCommit !== LEGACY_ORACLE_COMMIT ||
+      artifacts.legacy.matchesExpectedCommit !== true ||
+      artifacts.legacy.dirty !== false
+    ) {
+      fail("ERR_RUN_PROVENANCE", "Live oracle execution requires the exact clean pinned Legacy source");
+    }
+  }
+  if (mode === "formal" && artifacts.rust.dirty !== false) {
+    fail("ERR_RUN_PROVENANCE", "Formal execution requires clean Rust source provenance");
+  }
+}
+
+async function refreshArtifacts(options) {
+  let current;
+  try {
+    current = await resolveArtifacts({
+      repositoryRoot: options.artifacts.repositoryRoot,
+      legacyDir: options.artifacts.legacyDir,
+      rustCli: options.artifacts.rustCli.path,
+      nodeCli: options.artifacts.nodeCli.path,
+      nativeBinding: options.artifacts.nativeBinding.path,
+      formal: options.mode === "formal",
+    });
+  } catch (error) {
+    fail("ERR_RUN_PROVENANCE", "ArtifactSet could not be freshly resolved", error);
+  }
+  const snapshot = snapshotArtifacts(current);
+  validateSourcePolicy(snapshot, options.mode);
+  if (!sameJson(snapshot, options.artifacts)) {
+    fail("ERR_RUN_PROVENANCE", "Fresh source or artifact identity does not match the run snapshot");
+  }
+}
+
+function copyDriverIdentity(identity) {
+  return deepFreeze(JSON.parse(JSON.stringify(identity)));
+}
+
+function validateDriverAgainstArtifacts(identity, artifacts) {
+  if (identity.endpoint === "rust-standalone") {
+    if (
+      identity.sourceRoot !== artifacts.repositoryRoot ||
+      identity.artifact?.path !== artifacts.rustCli.path ||
+      identity.artifact?.sha256 !== artifacts.rustCli.sha256
+    ) {
+      fail("ERR_RUN_DRIVER", "Standalone driver does not match the verified ArtifactSet");
+    }
+    return;
+  }
+  if (identity.endpoint === "rust-node") {
+    if (
+      identity.sourceRoot !== artifacts.repositoryRoot ||
+      identity.script?.path !== artifacts.nodeCli.path ||
+      identity.script?.sha256 !== artifacts.nodeCli.sha256 ||
+      identity.binding?.path !== artifacts.nativeBinding.path ||
+      identity.binding?.sha256 !== artifacts.nativeBinding.sha256
+    ) {
+      fail("ERR_RUN_DRIVER", "Node-hosted Rust driver does not match the verified ArtifactSet");
+    }
+    return;
+  }
+  const expectedScript = resolve(
+    artifacts.legacyDir,
+    "packages",
+    "coding-agent",
+    "dist",
+    "bundle",
+    "cli.js",
+  );
+  if (identity.sourceRoot !== artifacts.legacyDir || identity.script?.path !== expectedScript) {
+    fail("ERR_RUN_DRIVER", "Legacy driver does not match the verified pinned source checkout");
+  }
+}
+
+function validateDrivers(options) {
+  const selectedEndpoints = [...new Set(options.requiredCells.map(({ endpoint }) => endpoint))].sort(codeUnitCompare);
+  const actualEndpoints = Object.keys(options.drivers).sort(codeUnitCompare);
+  if (!sameJson(actualEndpoints, selectedEndpoints)) {
+    fail("ERR_RUN_DRIVER", "drivers must contain exactly the manifest-selected endpoint identities");
+  }
+  const identities = Object.create(null);
+  for (const endpoint of selectedEndpoints) {
+    const driver = options.drivers[endpoint];
+    if (driver === undefined || driver.endpoint !== endpoint) {
+      fail("ERR_RUN_DRIVER", `Missing concrete driver for ${endpoint}`);
+    }
+    let identity;
+    try {
+      identity = getProductDriverIdentity(driver);
+    } catch (error) {
+      fail("ERR_RUN_DRIVER", `Driver ${endpoint} was not constructed by the product harness`, error);
+    }
+    validateDriverAgainstArtifacts(identity, options.artifacts);
+    identities[endpoint] = copyDriverIdentity(identity);
+  }
+  options.driverIdentities = Object.freeze(identities);
+}
+
+async function verifyDrivers(options) {
+  for (const [endpoint, driver] of Object.entries(options.drivers)) {
+    let identity;
+    try {
+      identity = await verifyProductDriverIdentity(driver);
+    } catch (error) {
+      fail("ERR_RUN_DRIVER", `Driver ${endpoint} failed launch-boundary verification`, error);
+    }
+    validateDriverAgainstArtifacts(identity, options.artifacts);
+    if (!sameJson(identity, options.driverIdentities[endpoint])) {
+      fail("ERR_RUN_DRIVER", `Driver ${endpoint} identity changed during the run`);
+    }
+  }
+}
+
+async function refreshManifest(options) {
+  const current = await readStableManifest(options);
+  if (!sameJson(current, options.manifest)) {
+    fail("ERR_RUN_MANIFEST", "Manifest contents changed during the run");
+  }
+}
+
+async function refreshRunIdentity(options) {
+  await refreshManifest(options);
+  await refreshArtifacts(options);
+  await verifyProvenance(options);
+  await verifyDrivers(options);
 }
 
 async function prospectiveCanonicalPath(path) {
@@ -356,11 +803,6 @@ async function prospectiveCanonicalPath(path) {
       current = parent;
     }
   }
-}
-
-function isContained(root, candidate) {
-  const child = relative(root, candidate);
-  return child === "" || (!isAbsolute(child) && child !== ".." && !child.startsWith(`..${sep}`));
 }
 
 async function assertFreshAndDistinct(runDirectory, sandboxRoot, protectedRoot) {
@@ -391,54 +833,119 @@ async function assertFreshAndDistinct(runDirectory, sandboxRoot, protectedRoot) 
   }
 }
 
-function normalizeOptions(mode, options) {
-  if (!MODE_NAMES.has(mode)) fail("ERR_RUN_MODE", "Unknown run mode");
-  const allowed = mode === "baseline" ? [...COMMON_OPTION_KEYS, "oracle"] : COMMON_OPTION_KEYS;
-  validateExactProperties(options, allowed, `${mode} options`);
-  if (typeof options.runId !== "string" || !PORTABLE_TOKEN.test(options.runId)) {
-    fail("ERR_RUN_INPUT", "runId must be a portable non-empty token");
+function sameDirectoryIdentity(left, right) {
+  return left.dev === right.dev && left.ino === right.ino && left.mode === right.mode;
+}
+
+async function createPublication(finalRunDirectory, runId) {
+  const parentPath = dirname(finalRunDirectory);
+  const parent = await realpath(parentPath).catch((error) =>
+    fail("ERR_RUN_PATH", "Run directory parent is unavailable", error));
+  if (parent !== parentPath) fail("ERR_RUN_PATH", "Run directory parent must be canonical");
+  const parentIdentity = await lstat(parent, { bigint: true }).catch((error) =>
+    fail("ERR_RUN_PATH", "Run directory parent is unavailable", error));
+  if (parentIdentity.isSymbolicLink() || !parentIdentity.isDirectory()) {
+    fail("ERR_RUN_PATH", "Run directory parent must be a non-symlink directory");
   }
-  const runDirectory = validateFreshPath(options.runDirectory, "runDirectory");
-  const sandboxRoot = validateFreshPath(options.sandboxRoot, "sandboxRoot");
-  const requiredCells = validateRequiredCells(options.requiredCells);
-  const { cases, scenariosByCell } = validateCases(options.cases, mode);
-  if (requiredCells[0].platform !== PLATFORM) {
-    fail("ERR_RUN_PLATFORM", "Selected cells are not applicable to the current host platform");
+  const lockPath = join(parent, `.${basename(finalRunDirectory)}.publish.lock`);
+  let lockHandle;
+  try {
+    lockHandle = await open(
+      lockPath,
+      constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | noFollow,
+      0o600,
+    );
+  } catch (error) {
+    fail("ERR_RUN_FRESHNESS", "Run publication is already reserved", error);
   }
-  const requiredKeys = new Set(requiredCells.map(cellKey));
-  if (requiredKeys.size !== scenariosByCell.size) {
-    fail("ERR_RUN_COVERAGE", "requiredCells must exactly match the selected scenarios");
+  let stage;
+  try {
+    await lockHandle.writeFile(`${runId}\n`, "utf8");
+    await lockHandle.sync();
+    const lockIdentity = await lockHandle.stat({ bigint: true });
+    stage = await mkdtemp(join(parent, `.${basename(finalRunDirectory)}.stage-`));
+    const stageIdentity = await lstat(stage, { bigint: true });
+    return {
+      finalRunDirectory,
+      parent,
+      parentIdentity,
+      lockPath,
+      lockHandle,
+      lockIdentity,
+      stage,
+      stageIdentity,
+      published: false,
+    };
+  } catch (error) {
+    await lockHandle.close().catch(() => {});
+    await unlink(lockPath).catch(() => {});
+    if (stage !== undefined) await rm(stage, { recursive: true, force: true });
+    throw error;
   }
-  for (const key of requiredKeys) {
-    if (!scenariosByCell.has(key)) fail("ERR_RUN_COVERAGE", "requiredCells contains an extra or missing cell");
+}
+
+async function removeOwnedPath(path, identity, directory) {
+  let current;
+  try {
+    current = await lstat(path, { bigint: true });
+  } catch (error) {
+    if (error?.code === "ENOENT") return;
+    throw error;
   }
-  validateArtifacts(options.artifacts, mode);
-  if (!SHA256_PATTERN.test(options.manifestSha256)) fail("ERR_RUN_INPUT", "manifestSha256 is invalid");
-  const fixtureHashes = validateNamedHashes(options.fixtureHashes, "fixtureHashes");
-  const driverHashes = validateNamedHashes(options.driverHashes, "driverHashes");
-  const drivers = validateDrivers(options.drivers, scenariosByCell);
-  if (mode === "baseline") {
-    for (const scenario of scenariosByCell.values()) {
-      if (typeof scenario.regressionReference !== "string" || scenario.regressionReference.length === 0) {
-        fail("ERR_RUN_INPUT", "Baseline Rust scenarios require an owning regression reference");
-      }
-    }
+  if (current.dev !== identity.dev || current.ino !== identity.ino) return;
+  if (directory) await rm(path, { recursive: true, force: true });
+  else await unlink(path);
+}
+
+async function closePublicationLock(publication) {
+  await publication.lockHandle?.close().catch(() => {});
+  publication.lockHandle = undefined;
+  await removeOwnedPath(publication.lockPath, publication.lockIdentity, false).catch(() => {});
+}
+
+async function abortPublication(publication) {
+  if (publication === undefined) return;
+  if (!publication.published) {
+    await removeOwnedPath(publication.stage, publication.stageIdentity, true).catch(() => {});
   }
-  return {
-    mode,
-    runId: options.runId,
-    runDirectory,
-    sandboxRoot,
-    cases,
-    scenariosByCell,
-    drivers,
-    requiredCells,
-    artifacts: options.artifacts,
-    manifestSha256: options.manifestSha256,
-    fixtureHashes,
-    driverHashes,
-    oracle: options.oracle,
-  };
+  await closePublicationLock(publication);
+}
+
+async function publishRunDirectory(publication) {
+  const currentParent = await lstat(publication.parent, { bigint: true }).catch((error) =>
+    fail("ERR_RUN_PUBLICATION", "Run directory parent changed before publication", error));
+  if (!sameDirectoryIdentity(currentParent, publication.parentIdentity)) {
+    fail("ERR_RUN_PUBLICATION", "Run directory parent changed before publication");
+  }
+  try {
+    await lstat(publication.finalRunDirectory);
+    fail("ERR_RUN_FRESHNESS", "Final run directory was claimed before atomic publication");
+  } catch (error) {
+    if (error instanceof RunModeError) throw error;
+    if (error?.code !== "ENOENT") fail("ERR_RUN_PUBLICATION", "Final run path could not be verified", error);
+  }
+  const stageHandle = await open(publication.stage, constants.O_RDONLY).catch((error) =>
+    fail("ERR_RUN_PUBLICATION", "Staged run directory is unavailable", error));
+  try {
+    await stageHandle.sync();
+  } finally {
+    await stageHandle.close();
+  }
+  try {
+    // Portable directory publication retains one inherent check-to-rename interval for external actors.
+    await rename(publication.stage, publication.finalRunDirectory);
+  } catch (error) {
+    fail("ERR_RUN_PUBLICATION", "Final run directory could not be published atomically", error);
+  }
+  publication.published = true;
+  const parentHandle = await open(publication.parent, constants.O_RDONLY).catch((error) =>
+    fail("ERR_RUN_PUBLICATION", "Published run parent could not be opened for synchronization", error));
+  try {
+    await parentHandle.sync();
+  } finally {
+    await parentHandle.close();
+  }
+  await closePublicationLock(publication);
 }
 
 function validateRelativeOraclePath(value) {
@@ -468,46 +975,16 @@ async function readStableOracle(oracle) {
     fail("ERR_RUN_ORACLE", "Oracle root must be canonical and non-symlinked");
   }
   const path = validateRelativeOraclePath(oracle.path);
-  let current = canonicalRoot;
-  const parts = path.split("/");
-  for (const part of parts) {
-    current = join(current, part);
-    const status = await lstat(current).catch((error) =>
-      fail("ERR_RUN_ORACLE", "Oracle capture is unavailable", error));
-    if (status.isSymbolicLink()) fail("ERR_RUN_ORACLE", "Oracle capture cannot traverse symlinks");
-  }
-  const canonicalPath = await realpath(current).catch((error) =>
-    fail("ERR_RUN_ORACLE", "Oracle capture is unavailable", error));
-  if (!isContained(canonicalRoot, canonicalPath)) fail("ERR_RUN_ORACLE", "Oracle capture escaped its root");
-  const handle = await open(canonicalPath, constants.O_RDONLY | noFollow).catch((error) =>
-    fail("ERR_RUN_ORACLE", "Oracle capture could not be opened safely", error));
-  let contents;
-  try {
-    const before = await handle.stat({ bigint: true });
-    if (!before.isFile()) fail("ERR_RUN_ORACLE", "Oracle capture must be a regular file");
-    contents = await handle.readFile();
-    const after = await handle.stat({ bigint: true });
-    if (
-      before.dev !== after.dev ||
-      before.ino !== after.ino ||
-      before.size !== after.size ||
-      before.mtimeNs !== after.mtimeNs ||
-      before.ctimeNs !== after.ctimeNs
-    ) {
-      fail("ERR_RUN_ORACLE", "Oracle capture changed while being read");
-    }
-  } finally {
-    await handle.close();
-  }
-  const digest = createHash("sha256").update(contents).digest("hex");
-  if (digest !== oracle.sha256) fail("ERR_RUN_ORACLE", "Oracle capture does not match its reviewed SHA-256");
+  const canonicalPath = resolve(canonicalRoot, ...path.split("/"));
+  const file = await stableFile(canonicalPath, canonicalRoot, "Oracle capture");
+  if (file.sha256 !== oracle.sha256) fail("ERR_RUN_ORACLE", "Oracle capture digest does not match review metadata");
   let value;
   try {
-    value = JSON.parse(contents.toString("utf8"));
+    value = JSON.parse(file.contents.toString("utf8"));
   } catch (error) {
     fail("ERR_RUN_ORACLE", "Oracle capture must contain valid JSON", error);
   }
-  return { root: canonicalRoot, path, sha256: digest, value };
+  return { root: canonicalRoot, path, sha256: file.sha256, value };
 }
 
 function validateCaptureBundle(value, options) {
@@ -550,16 +1027,26 @@ function validateCaptureBundle(value, options) {
   for (const [index, entry] of value.captures.entries()) {
     validateExactProperties(
       entry,
-      ["cell", "mode", "protocol", "presentation", "normalizers", "normalizerContext", "semantic"],
+      [
+        "cell",
+        "mode",
+        "protocol",
+        "presentation",
+        "normalizers",
+        "normalizerContext",
+        "comparisonContract",
+        "semantic",
+      ],
       `oracle captures[${index}]`,
     );
     const cell = validateCell(entry.cell, `oracle captures[${index}].cell`);
     if (cell.endpoint !== "legacy-node" || cell.acceptanceKind !== "dual") {
       fail("ERR_RUN_ORACLE", "Oracle captures must identify Legacy dual cells");
     }
-    if (!PRODUCT_MODES.has(entry.mode)) fail("ERR_RUN_ORACLE", "Oracle capture mode is unsupported");
-    if (typeof entry.protocol !== "string" || typeof entry.presentation !== "string") {
-      fail("ERR_RUN_ORACLE", "Oracle protocol and presentation descriptors are required");
+    const descriptor = PRODUCT_MODE_DESCRIPTORS[entry.mode];
+    if (descriptor === undefined) fail("ERR_RUN_ORACLE", "Oracle capture mode is unsupported");
+    if (entry.protocol !== descriptor.protocol || entry.presentation !== descriptor.presentation) {
+      fail("ERR_RUN_ORACLE", "Oracle protocol and presentation do not match the canonical mode descriptor");
     }
     if (!Array.isArray(entry.normalizers) || entry.normalizers.some((name) => typeof name !== "string")) {
       fail("ERR_RUN_ORACLE", "Oracle normalizers must be a string array");
@@ -569,13 +1056,32 @@ function validateCaptureBundle(value, options) {
       mode: entry.mode,
       protocol: entry.protocol,
       presentation: entry.presentation,
-      normalizers: Object.freeze([...entry.normalizers]),
-      normalizerContext: deepFreeze(copyJson(entry.normalizerContext, "oracle normalizerContext")),
-      semantic: deepFreeze(copyJson(entry.semantic, "oracle semantic")),
+      normalizers: [...entry.normalizers],
+      normalizerContext: copyJson(entry.normalizerContext, "oracle normalizerContext"),
+      comparisonContract: copyJson(entry.comparisonContract, "oracle comparisonContract"),
+      semantic: copyJson(entry.semantic, "oracle semantic"),
     });
     const key = cohortKey(cell);
     if (captures.has(key)) fail("ERR_RUN_ORACLE", `Oracle capture contains duplicate cohort ${key}`);
     captures.set(key, capture);
+  }
+  const selectedKeys = options.cases.map((case_) => cohortKey(case_.scenarios[0].cell)).sort(codeUnitCompare);
+  const captureKeys = [...captures.keys()].sort(codeUnitCompare);
+  if (!sameJson(selectedKeys, captureKeys)) {
+    fail("ERR_RUN_ORACLE", "Oracle capture cohorts do not exactly match the selected manifest cohorts");
+  }
+  for (const case_ of options.cases) {
+    const scenario = case_.scenarios[0];
+    const capture = captures.get(cohortKey(scenario.cell));
+    if (
+      capture === undefined ||
+      capture.mode !== scenario.mode ||
+      !sameJson(capture.normalizers, scenario.normalizers) ||
+      !sameJson(capture.normalizerContext, scenario.normalizerContext) ||
+      !sameJson(capture.comparisonContract, scenario.comparisonContract)
+    ) {
+      fail("ERR_RUN_ORACLE", "Oracle capture semantic contract does not match the selected scenario");
+    }
   }
   return captures;
 }
@@ -594,96 +1100,129 @@ function blockedResult(result) {
   return (
     result.outcome.status === "timeout" ||
     result.outcome.status === "cancelled" ||
+    result.outcome.status === "spawn-error" ||
     result.stdoutTruncated ||
     result.stderrTruncated
   );
 }
 
-async function publishExecution(options, scenario, result, normalized) {
+function evidenceReference(endpoint, kind, published) {
+  return Object.freeze({ endpoint, kind, ...published });
+}
+
+function sanitizedDriverIdentity(identity) {
+  const artifact = (value) => value === undefined
+    ? undefined
+    : { sha256: value.sha256, identity: { ...value.identity } };
+  return {
+    kind: "driver-identity",
+    endpoint: identity.endpoint,
+    launch: identity.launch,
+    nodeRuntime: artifact(identity.nodeRuntime),
+    artifact: artifact(identity.artifact),
+    script: artifact(identity.script),
+    binding: artifact(identity.binding),
+  };
+}
+
+async function publishProcessEvidence(options, scenario, result) {
+  const bytes = getProductResultEvidence(result);
   const stem = evidenceStem(scenario.cell);
   const stdout = await writeRawArtifact({
     runDirectory: options.runDirectory,
     path: `raw/${stem}.stdout.bin`,
-    data: Buffer.from(result.stdout),
+    data: bytes.stdout,
   });
   const stderr = await writeRawArtifact({
     runDirectory: options.runDirectory,
     path: `raw/${stem}.stderr.bin`,
-    data: Buffer.from(result.stderr),
+    data: bytes.stderr,
   });
   const processResult = await writeRawArtifact({
     runDirectory: options.runDirectory,
     path: `raw/${stem}.process.json`,
     data: `${JSON.stringify(result, null, 2)}\n`,
   });
-  const raw = [
-    { endpoint: scenario.cell.endpoint, kind: "stdout", path: stdout.path },
-    { endpoint: scenario.cell.endpoint, kind: "stderr", path: stderr.path },
-    { endpoint: scenario.cell.endpoint, kind: "process-result", path: processResult.path },
-  ];
-  const semantic = [];
-  if (normalized !== undefined) {
-    const published = await writeRawArtifact({
-      runDirectory: options.runDirectory,
-      path: `semantic/${stem}.normalized.json`,
-      data: `${JSON.stringify(normalized, null, 2)}\n`,
-    });
-    semantic.push({
-      endpoint: scenario.cell.endpoint,
-      kind: "normalized",
-      path: published.path,
-    });
-  }
-  return { raw, semantic };
-}
-
-async function publishComparison(options, scenario, comparison) {
-  const stem = evidenceStem(scenario.cell);
-  const published = await writeRawArtifact({
+  const driverIdentity = await writeRawArtifact({
     runDirectory: options.runDirectory,
-    path: `semantic/${stem}.comparison.json`,
-    data: `${JSON.stringify(comparison, null, 2)}\n`,
+    path: `raw/${stem}.driver.json`,
+    data: `${JSON.stringify(sanitizedDriverIdentity(options.driverIdentities[scenario.cell.endpoint]), null, 2)}\n`,
   });
   return {
-    endpoint: scenario.cell.endpoint,
-    kind: "comparison",
-    path: published.path,
+    raw: [
+      evidenceReference(scenario.cell.endpoint, "stdout", stdout),
+      evidenceReference(scenario.cell.endpoint, "stderr", stderr),
+      evidenceReference(scenario.cell.endpoint, "process-result", processResult),
+      evidenceReference(scenario.cell.endpoint, "driver-identity", driverIdentity),
+    ],
+    semantic: [],
   };
 }
 
-async function executeScenario(options, scenario) {
-  const registry = new ProcessRegistry();
-  const sandbox = await createScenarioSandbox({
-    root: options.sandboxRoot,
-    cellKey: cellKey(scenario.cell),
+async function publishObservationFailure(options, scenario, code) {
+  const published = await writeRawArtifact({
+    runDirectory: options.runDirectory,
+    path: `semantic/${evidenceStem(scenario.cell)}.observation-failure.json`,
+    data: `${JSON.stringify({ kind: "observation-failure", code }, null, 2)}\n`,
   });
+  return evidenceReference(scenario.cell.endpoint, "observation-failure", published);
+}
+
+async function publishNormalized(options, scenario, normalized) {
+  const published = await writeRawArtifact({
+    runDirectory: options.runDirectory,
+    path: `semantic/${evidenceStem(scenario.cell)}.normalized.json`,
+    data: `${JSON.stringify(normalized, null, 2)}\n`,
+  });
+  return evidenceReference(scenario.cell.endpoint, "normalized", published);
+}
+
+async function publishComparison(options, scenario, comparison) {
+  const published = await writeRawArtifact({
+    runDirectory: options.runDirectory,
+    path: `semantic/${evidenceStem(scenario.cell)}.comparison.json`,
+    data: `${JSON.stringify(comparison, null, 2)}\n`,
+  });
+  return evidenceReference(scenario.cell.endpoint, "comparison", published);
+}
+
+async function executeScenario(options, prepared) {
+  const { scenario, sandbox, registry, productSnapshot } = prepared;
   try {
-    const result = await runProductScenario(
+    const result = await runPreparedProductScenario(
       options.drivers[scenario.cell.endpoint],
-      scenario.source,
+      productSnapshot,
       sandbox,
       registry,
     );
+    const evidence = await publishProcessEvidence(options, scenario, result);
     let normalized;
+    let observationFailure;
     if (healthyResult(result)) {
       let projected;
       try {
-        projected = await scenario.source.project(result);
-      } catch (error) {
-        fail("ERR_RUN_PROJECTOR", "Scenario semantic projector failed", error);
+        projected = await scenario.project(result);
+      } catch {
+        observationFailure = "projector-failed";
       }
-      try {
-        normalized = applyDeclaredNormalizers(
-          projected,
-          scenario.normalizers,
-          scenario.normalizerContext,
-        );
-      } catch (error) {
-        fail("ERR_RUN_NORMALIZER", "Scenario normalization failed", error);
+      if (observationFailure === undefined) {
+        try {
+          normalized = applyDeclaredNormalizers(
+            projected,
+            scenario.normalizers,
+            scenario.normalizerContext,
+          );
+        } catch {
+          observationFailure = "normalizer-failed";
+        }
+      }
+      if (observationFailure === undefined) {
+        evidence.semantic.push(await publishNormalized(options, scenario, normalized));
+      } else {
+        evidence.semantic.push(await publishObservationFailure(options, scenario, observationFailure));
       }
     }
-    const evidence = await publishExecution(options, scenario, result, normalized);
-    return { scenario, result, normalized, evidence };
+    return { scenario, result, normalized, observationFailure, evidence };
   } finally {
     try {
       await registry.closeAll("scenario execution complete");
@@ -691,6 +1230,54 @@ async function executeScenario(options, scenario) {
       await sandbox.dispose();
     }
   }
+}
+
+async function prepareScenarios(options) {
+  const preparedCases = [];
+  const preparedItems = [];
+  try {
+    for (const case_ of options.cases) {
+      const items = [];
+      for (const scenario of case_.scenarios) {
+        const registry = new ProcessRegistry();
+        const sandbox = await createScenarioSandbox({
+          root: options.sandboxRoot,
+          cellKey: cellKey(scenario.cell),
+        });
+        const item = { scenario, registry, sandbox };
+        preparedItems.push(item);
+        item.productSnapshot = await prepareProductScenarioSnapshot(
+          scenario.productSnapshot,
+          sandbox,
+          registry,
+        );
+        items.push(item);
+      }
+      preparedCases.push(Object.freeze({ definition: case_.definition, scenarios: Object.freeze(items) }));
+    }
+    options.preparedItems = preparedItems;
+    options.preparedCases = Object.freeze(preparedCases);
+  } catch (error) {
+    await cleanupPrepared(preparedItems);
+    throw error;
+  }
+}
+
+async function cleanupPrepared(items) {
+  const failures = [];
+  for (const item of items ?? []) {
+    try {
+      await item.registry.closeAll("run cleanup");
+    } catch (error) {
+      failures.push(error);
+    }
+    try {
+      await item.sandbox.dispose();
+    } catch (error) {
+      failures.push(error);
+    }
+  }
+  if (failures.length > 0) throw new AggregateError(failures, "Scenario cleanup failed");
 }
 
 function disposition(state, scenario, reason) {
@@ -739,36 +1326,80 @@ function resultCell(entry) {
     cell: { ...entry.cell },
     state: entry.state,
     disposition: copyJson(entry.disposition),
+    evidence: copyJson(entry.evidence),
   };
   if (entry.comparison !== undefined) result.comparison = copyJson(entry.comparison);
+  if (entry.failureManifest !== undefined) result.failureManifest = copyJson(entry.failureManifest);
   return result;
+}
+
+async function publishBaselineFailure(options, entry, oracle) {
+  const body = {
+    schemaVersion: 1,
+    kind: "baseline-failure-manifest",
+    coverageKind: "non-receipt",
+    runId: options.runId,
+    mode: "baseline",
+    cell: entry.cell,
+    state: entry.state,
+    disposition: entry.disposition,
+    oracle: {
+      path: options.oraclePath,
+      sha256: options.oracleSha256,
+      cell: oracle.cell,
+    },
+    evidence: entry.evidence,
+  };
+  const published = await writeRawArtifact({
+    runDirectory: options.runDirectory,
+    path: `semantic/${evidenceStem(entry.cell)}.baseline-failure.json`,
+    data: `${JSON.stringify(body, null, 2)}\n`,
+  });
+  return Object.freeze({ kind: "baseline-failure-manifest", ...published });
 }
 
 async function prepareRun(mode, rawOptions) {
   const options = normalizeOptions(mode, rawOptions);
-  let oracle;
-  if (mode === "baseline") {
-    oracle = await readStableOracle(options.oracle);
-    options.oracleRoot = oracle.root;
-    options.oraclePath = oracle.path;
-    options.oracleSha256 = oracle.sha256;
-    options.oracleCaptures = validateCaptureBundle(oracle.value, options);
-    for (const case_ of options.cases) {
-      const first = case_.scenarios[0];
-      const capture = options.oracleCaptures.get(cohortKey(first.cell));
-      if (capture === undefined) fail("ERR_RUN_ORACLE", `Oracle capture is missing ${cohortKey(first.cell)}`);
-      if (!sameJson(capture.normalizers, first.normalizers)) {
-        fail("ERR_RUN_ORACLE", "Oracle capture normalizers do not match the selected scenario");
-      }
-      if (capture.mode !== first.mode) fail("ERR_RUN_ORACLE", "Oracle capture mode does not match the selected scenario");
+  try {
+    options.manifest = await readStableManifest(options);
+    deriveManifestCoverage(options);
+    validateDrivers(options);
+    await refreshRunIdentity(options);
+    let oracle;
+    if (mode === "baseline") {
+      oracle = await readStableOracle(options.oracle);
+      options.oracleRoot = oracle.root;
+      options.oraclePath = oracle.path;
+      options.oracleSha256 = oracle.sha256;
+      options.oracleCaptures = validateCaptureBundle(oracle.value, options);
     }
+    await assertFreshAndDistinct(
+      options.finalRunDirectory,
+      options.sandboxRoot,
+      mode === "baseline" ? oracle.root : undefined,
+    );
+    options.publication = await createPublication(options.finalRunDirectory, options.runId);
+    options.runDirectory = options.publication.stage;
+    await prepareScenarios(options);
+    return options;
+  } catch (error) {
+    await cleanupPrepared(options.preparedItems).catch(() => {});
+    await abortPublication(options.publication);
+    await rm(options.sandboxRoot, { recursive: true, force: true });
+    throw error;
   }
-  await assertFreshAndDistinct(
-    options.runDirectory,
-    options.sandboxRoot,
-    mode === "baseline" ? oracle.root : undefined,
-  );
-  return options;
+}
+
+async function finishRun(options, result) {
+  await publishRunDirectory(options.publication);
+  return deepFreeze(result);
+}
+
+async function failRun(options, error) {
+  await cleanupPrepared(options.preparedItems).catch(() => {});
+  await abortPublication(options.publication);
+  await rm(options.sandboxRoot, { recursive: true, force: true });
+  throw error;
 }
 
 /**
@@ -778,13 +1409,14 @@ export async function runBaseline(rawOptions) {
   const options = await prepareRun("baseline", rawOptions);
   const cells = [];
   try {
-    for (const case_ of options.cases) {
-      const oracle = options.oracleCaptures.get(cohortKey(case_.scenarios[0].cell));
-      for (const scenario of case_.scenarios) {
-        const execution = await executeScenario(options, scenario);
+    await refreshRunIdentity(options);
+    for (const case_ of options.preparedCases) {
+      const oracle = options.oracleCaptures.get(cohortKey(case_.scenarios[0].scenario.cell));
+      for (const prepared of case_.scenarios) {
+        const execution = await executeScenario(options, prepared);
         const baselineReference = await writeRawArtifact({
           runDirectory: options.runDirectory,
-          path: `semantic/${evidenceStem(scenario.cell)}.baseline-reference.json`,
+          path: `semantic/${evidenceStem(execution.scenario.cell)}.baseline-reference.json`,
           data: `${JSON.stringify({
             kind: "baseline-reference",
             captureKind: "legacy-pi-core-oracle-capture",
@@ -793,53 +1425,73 @@ export async function runBaseline(rawOptions) {
             legacyCell: oracle.cell,
           }, null, 2)}\n`,
         });
-        execution.evidence.semantic.push({
-          endpoint: scenario.cell.endpoint,
-          kind: "baseline-reference",
-          path: baselineReference.path,
-        });
+        execution.evidence.semantic.push(
+          evidenceReference(execution.scenario.cell.endpoint, "baseline-reference", baselineReference),
+        );
         let state;
         let comparison;
         let reason;
-        if (blockedResult(execution.result)) {
+        if (execution.observationFailure !== undefined) {
+          state = "Blocked";
+          reason = "Rust semantic output could not be observed safely";
+        } else if (blockedResult(execution.result)) {
           state = "Blocked";
           reason = "Rust product output was incomplete or unavailable";
         } else if (!healthyResult(execution.result)) {
           state = "Failed";
           reason = "Rust product exited without a complete successful result";
         } else {
-          comparison = compareScenarioCell(
-            oracle.semantic,
-            execution.normalized,
-            scenario.comparisonContract,
-          );
-          execution.evidence.semantic.push(await publishComparison(options, scenario, comparison));
-          state = comparison.equal ? "R" : "Failed";
-          reason = comparison.equal ? undefined : "Rust semantic output differs from the reviewed oracle";
+          try {
+            comparison = compareScenarioCell(
+              oracle.semantic,
+              execution.normalized,
+              execution.scenario.comparisonContract,
+            );
+            execution.evidence.semantic.push(
+              await publishComparison(options, execution.scenario, comparison),
+            );
+            state = comparison.equal ? "R" : "Failed";
+            reason = comparison.equal ? undefined : "Rust semantic output differs from the reviewed oracle";
+          } catch {
+            execution.evidence.semantic.push(
+              await publishObservationFailure(options, execution.scenario, "comparison-failed"),
+            );
+            state = "Blocked";
+            reason = "Rust semantic output could not be compared safely";
+          }
         }
-        const cell = {
-          cell: scenario.cell,
-          scenario,
+        cells.push({
+          cell: execution.scenario.cell,
+          scenario: execution.scenario,
           state,
-          disposition: disposition(state, scenario, reason),
+          disposition: disposition(state, execution.scenario, reason),
           evidence: execution.evidence,
           comparison,
-        };
-        cells.push(cell);
+          oracle,
+        });
       }
     }
+    await refreshRunIdentity(options);
     let index;
     if (cells.every(({ state }) => state !== "Failed")) {
       index = await publishReceipts(options, cells);
+    } else {
+      for (const entry of cells.filter(({ state }) => state === "Failed")) {
+        entry.failureManifest = await publishBaselineFailure(options, entry, entry.oracle);
+      }
     }
-    return deepFreeze({
+    const result = {
       mode: "baseline",
       runId: options.runId,
       cells: cells.map(resultCell),
       ...(index === undefined ? {} : { index }),
-    });
-  } finally {
+    };
+    await refreshRunIdentity(options);
+    await cleanupPrepared(options.preparedItems);
     await rm(options.sandboxRoot, { recursive: true, force: true });
+    return await finishRun(options, result);
+  } catch (error) {
+    return failRun(options, error);
   }
 }
 
@@ -851,6 +1503,7 @@ function captureEntry(execution) {
     presentation: execution.result.presentation,
     normalizers: execution.scenario.normalizers,
     normalizerContext: execution.scenario.normalizerContext,
+    comparisonContract: execution.scenario.comparisonContract,
     semantic: execution.normalized,
   };
 }
@@ -862,10 +1515,13 @@ export async function captureOracle(rawOptions) {
   const options = await prepareRun("capture", rawOptions);
   const executions = [];
   try {
-    for (const case_ of options.cases) {
+    await refreshRunIdentity(options);
+    for (const case_ of options.preparedCases) {
       executions.push(await executeScenario(options, case_.scenarios[0]));
     }
-    const allHealthy = executions.every(({ result }) => healthyResult(result));
+    const allHealthy = executions.every(
+      ({ result, observationFailure }) => healthyResult(result) && observationFailure === undefined,
+    );
     let oracleCapture;
     if (allHealthy) {
       const bundle = {
@@ -887,17 +1543,16 @@ export async function captureOracle(rawOptions) {
         data: `${JSON.stringify(bundle, null, 2)}\n`,
       });
     }
-    const cells = [];
-    for (const execution of executions) {
-      const state = healthyResult(execution.result) ? "O" : "Blocked";
+    const cells = executions.map((execution) => {
+      const state = healthyResult(execution.result) && execution.observationFailure === undefined
+        ? "O"
+        : "Blocked";
       if (oracleCapture !== undefined) {
-        execution.evidence.semantic.push({
-          endpoint: "legacy-node",
-          kind: "oracle-capture",
-          path: oracleCapture.path,
-        });
+        execution.evidence.semantic.push(
+          evidenceReference("legacy-node", "oracle-capture", oracleCapture),
+        );
       }
-      cells.push({
+      return {
         cell: execution.scenario.cell,
         scenario: execution.scenario,
         state,
@@ -907,18 +1562,23 @@ export async function captureOracle(rawOptions) {
           state === "Blocked" ? "Legacy oracle output was incomplete or unavailable" : undefined,
         ),
         evidence: execution.evidence,
-      });
-    }
+      };
+    });
+    await refreshRunIdentity(options);
     const index = await publishReceipts(options, cells);
-    return deepFreeze({
+    const result = {
       mode: "capture",
       runId: options.runId,
       cells: cells.map(resultCell),
       index,
       ...(oracleCapture === undefined ? {} : { oracleCapture }),
-    });
-  } finally {
+    };
+    await refreshRunIdentity(options);
+    await cleanupPrepared(options.preparedItems);
     await rm(options.sandboxRoot, { recursive: true, force: true });
+    return await finishRun(options, result);
+  } catch (error) {
+    return failRun(options, error);
   }
 }
 
@@ -929,34 +1589,48 @@ export async function runFormal(rawOptions) {
   const options = await prepareRun("formal", rawOptions);
   const cells = [];
   try {
-    for (const case_ of options.cases) {
+    await refreshRunIdentity(options);
+    for (const case_ of options.preparedCases) {
       const executions = [];
-      for (const scenario of case_.scenarios) executions.push(await executeScenario(options, scenario));
+      for (const prepared of case_.scenarios) executions.push(await executeScenario(options, prepared));
       const legacy = executions.find(({ scenario }) => scenario.cell.endpoint === "legacy-node");
       const rust = executions.filter(({ scenario }) => scenario.cell.endpoint !== "legacy-node");
       const evidence = {
         raw: executions.flatMap((execution) => execution.evidence.raw),
         semantic: executions.flatMap((execution) => execution.evidence.semantic),
       };
+      const hasObservationFailure = executions.some(({ observationFailure }) => observationFailure !== undefined);
       const hasBlocked = executions.some(({ result }) => blockedResult(result));
       const hasFailedProcess = executions.some(({ result }) => !healthyResult(result) && !blockedResult(result));
       const comparisons = new Map();
-      let allEqual = !hasBlocked && !hasFailedProcess;
+      let comparisonFailed = false;
+      let allEqual = !hasObservationFailure && !hasBlocked && !hasFailedProcess;
       if (allEqual) {
         for (const execution of rust) {
-          const comparison = compareScenarioCell(
-            legacy.normalized,
-            execution.normalized,
-            execution.scenario.comparisonContract,
-          );
-          comparisons.set(execution.scenario.cell.endpoint, comparison);
-          evidence.semantic.push(await publishComparison(options, execution.scenario, comparison));
-          allEqual &&= comparison.equal;
+          try {
+            const comparison = compareScenarioCell(
+              legacy.normalized,
+              execution.normalized,
+              execution.scenario.comparisonContract,
+            );
+            comparisons.set(execution.scenario.cell.endpoint, comparison);
+            evidence.semantic.push(await publishComparison(options, execution.scenario, comparison));
+            allEqual &&= comparison.equal;
+          } catch {
+            comparisonFailed = true;
+            evidence.semantic.push(
+              await publishObservationFailure(options, execution.scenario, "comparison-failed"),
+            );
+          }
         }
       }
-      const state = hasBlocked ? "Blocked" : allEqual ? "D" : "Failed";
-      const reason = hasBlocked
-        ? "A required formal product output was incomplete or unavailable"
+      const state = hasObservationFailure || hasBlocked || comparisonFailed
+        ? "Blocked"
+        : allEqual
+          ? "D"
+          : "Failed";
+      const reason = state === "Blocked"
+        ? "A required formal product output could not be observed completely"
         : hasFailedProcess
           ? "A required formal product exited without a complete successful result"
           : allEqual
@@ -973,15 +1647,20 @@ export async function runFormal(rawOptions) {
         });
       }
     }
+    await refreshRunIdentity(options);
     const index = await publishReceipts(options, cells);
-    return deepFreeze({
+    const result = {
       mode: "formal",
       runId: options.runId,
       cells: cells.map(resultCell),
       index,
-    });
-  } finally {
+    };
+    await refreshRunIdentity(options);
+    await cleanupPrepared(options.preparedItems);
     await rm(options.sandboxRoot, { recursive: true, force: true });
+    return await finishRun(options, result);
+  } catch (error) {
+    return failRun(options, error);
   }
 }
 
@@ -1021,14 +1700,19 @@ function blockedCli(mode, reason, unblockAction) {
   return 2;
 }
 
+async function hashesForNames(repositoryRoot, names) {
+  return Promise.all(names.map(async (name) => ({
+    name,
+    sha256: await sha256File(join(repositoryRoot, ...name.split("/"))),
+  })));
+}
+
 async function cliMain(arguments_) {
   const { mode, values } = parseCli(arguments_);
   const commonRequired = ["--manifest", "--scenario", "--receipt-dir"];
   const artifactRequired = ["--legacy-dir", "--rust-cli", "--node-cli", "--native-binding"];
   const missingCommon = commonRequired.filter((name) => !Object.hasOwn(values, name));
-  if (missingCommon.length > 0) {
-    fail("ERR_RUN_CLI", `missing required argument ${missingCommon[0]}`);
-  }
+  if (missingCommon.length > 0) fail("ERR_RUN_CLI", `missing required argument ${missingCommon[0]}`);
   const missingArtifacts = artifactRequired.filter((name) => !Object.hasOwn(values, name));
   if (missingArtifacts.length > 0) {
     return blockedCli(
@@ -1038,36 +1722,27 @@ async function cliMain(arguments_) {
     );
   }
 
-  const repositoryRoot = resolve(fileURLToPath(new URL("../../../..", import.meta.url)));
+  const repositoryRoot = resolve(fileURLToPath(new URL("../../..", import.meta.url)));
   const manifestPath = resolve(values["--manifest"]);
   const manifest = await loadManifest(manifestPath);
   const scenarioDefinition = manifest.scenarios.find(({ id }) => id === values["--scenario"]);
   if (scenarioDefinition === undefined) fail("ERR_RUN_CLI", "requested scenario is not declared by the manifest");
-  const artifacts = await resolveArtifacts({
-    repositoryRoot,
-    legacyDir: values["--legacy-dir"],
-    rustCli: values["--rust-cli"],
-    nodeCli: values["--node-cli"],
-    nativeBinding: values["--native-binding"],
-    formal: mode === "formal",
-  });
-  const drivers = {
-    "legacy-node": await createLegacyDriver({ legacyDir: artifacts.legacyDir }),
-    "rust-standalone": await createRustStandaloneDriver({
-      repositoryRoot: artifacts.repositoryRoot,
-      rustCli: artifacts.rustCli,
-    }),
-    "rust-node": await createRustNodeDriver({
-      repositoryRoot: artifacts.repositoryRoot,
-      nodeCli: artifacts.nodeCli,
-      nativeBinding: artifacts.nativeBinding,
-    }),
-  };
+  const allCells = expandRequiredCells(manifest).filter(
+    (cell) => cell.scenarioId === scenarioDefinition.id && cell.platform === PLATFORM,
+  );
+  const selectedCells = selectModeCells(mode, allCells);
+  if (selectedCells.length === 0) {
+    return blockedCli(
+      mode,
+      "the requested scenario has no applicable cells on this platform",
+      "run the declared platform shard",
+    );
+  }
   const moduleUrl = new URL(`../scenarios/${scenarioDefinition.id}.mjs`, import.meta.url);
   let scenarioModule;
   try {
     scenarioModule = await import(moduleUrl);
-  } catch (error) {
+  } catch {
     return blockedCli(
       mode,
       "the declared scenario implementation is unavailable",
@@ -1083,25 +1758,12 @@ async function cliMain(arguments_) {
       "implement the Task 6 scenario construction contract",
     );
   }
-  const allCells = expandRequiredCells(manifest).filter(
-    (cell) => cell.scenarioId === scenarioDefinition.id && cell.platform === PLATFORM,
-  );
-  const selectedCells = allCells.filter((cell) => {
-    if (cell.endpoint === "rust-acp") return false;
-    if (mode === "baseline") return cell.endpoint !== "legacy-node";
-    if (mode === "capture") return cell.endpoint === "legacy-node";
-    return true;
-  });
-  if (selectedCells.length === 0) {
-    return blockedCli(
-      mode,
-      "the requested scenario has no applicable cells on this platform",
-      "run the declared platform shard",
-    );
-  }
-  const scenarioValues = await Promise.all(
-    selectedCells.map((cell) => definition.createScenario({ cell: { ...cell }, mode })),
-  );
+  const projectorReference = `conformance/legacy-pi-core/scenarios/${scenarioDefinition.id}.mjs`;
+  const scenarioValues = await Promise.all(selectedCells.map(async (cell) => ({
+    ...await definition.createScenario({ cell: { ...cell }, mode }),
+    cell: { ...cell },
+    projectorReference,
+  })));
   const byCohort = new Map();
   for (const scenario of scenarioValues) {
     const key = cohortKey(scenario.cell);
@@ -1109,26 +1771,55 @@ async function cliMain(arguments_) {
     values_.push(scenario);
     byCohort.set(key, values_);
   }
-  const fixtureHashes = await Promise.all(
-    scenarioDefinition.fixtures.map(async (name) => {
-      const path = `conformance/legacy-pi-core/fixtures/${name}.mjs`;
-      return { name: path, sha256: await sha256File(join(repositoryRoot, ...path.split("/"))) };
-    }),
-  );
-  const driverPath = `conformance/legacy-pi-core/drivers/${scenarioDefinition.driver}.mjs`;
-  const driverHashes = [{
-    name: driverPath,
-    sha256: await sha256File(join(repositoryRoot, ...driverPath.split("/"))),
-  }];
+  const cases = [...byCohort.values()].map((scenarios) => ({ scenarios }));
+  const artifacts = await resolveArtifacts({
+    repositoryRoot,
+    legacyDir: values["--legacy-dir"],
+    rustCli: values["--rust-cli"],
+    nodeCli: values["--node-cli"],
+    nativeBinding: values["--native-binding"],
+    formal: mode === "formal",
+  });
+  const selectedEndpoints = [...new Set(selectedCells.map(({ endpoint }) => endpoint))];
+  const drivers = Object.create(null);
+  for (const endpoint of selectedEndpoints) {
+    if (endpoint === "legacy-node") {
+      drivers[endpoint] = await createLegacyDriver({ legacyDir: artifacts.legacyDir });
+    } else if (endpoint === "rust-standalone") {
+      drivers[endpoint] = await createRustStandaloneDriver({
+        repositoryRoot: artifacts.repositoryRoot,
+        rustCli: artifacts.rustCli,
+      });
+    } else if (endpoint === "rust-node") {
+      drivers[endpoint] = await createRustNodeDriver({
+        repositoryRoot: artifacts.repositoryRoot,
+        nodeCli: artifacts.nodeCli,
+        nativeBinding: artifacts.nativeBinding,
+      });
+    }
+  }
+  const nameOptions = {
+    manifest,
+    cases: cases.map((case_) => ({
+      definition: scenarioDefinition,
+      scenarios: case_.scenarios,
+    })),
+  };
+  const names = expectedProvenanceNames(nameOptions);
+  const [fixtureHashes, driverHashes] = await Promise.all([
+    hashesForNames(repositoryRoot, names.fixtures),
+    hashesForNames(repositoryRoot, names.drivers),
+  ]);
   const runDirectory = resolve(values["--receipt-dir"]);
   const options = {
     runId: basename(runDirectory),
     runDirectory,
     sandboxRoot: `${runDirectory}.sandboxes`,
-    cases: [...byCohort.values()].map((scenarios) => ({ scenarios })),
+    cases,
     drivers,
     requiredCells: selectedCells,
     artifacts,
+    manifestPath,
     manifestSha256: await sha256File(manifestPath),
     fixtureHashes,
     driverHashes,
