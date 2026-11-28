@@ -37,10 +37,22 @@ impl Message {
     /// state, lifecycle events, and session storage until this seam.
     pub fn into_provider_message(self) -> Self {
         match self {
-            Self::Custom(message) => Self::User(UserMessage {
-                content: message.content.to_blocks(),
-                timestamp_ms: message.timestamp_ms,
-            }),
+            Self::Custom(message) => {
+                let (content, timestamp_ms) = match Arc::try_unwrap(message) {
+                    Ok(message) => (message.content.into_blocks(), message.timestamp_ms),
+                    Err(message) => (
+                        message
+                            .content
+                            .to_blocks_with_max_depth(usize::MAX)
+                            .expect("pi-core custom message content always serializes to JSON"),
+                        message.timestamp_ms,
+                    ),
+                };
+                Self::User(UserMessage {
+                    content,
+                    timestamp_ms,
+                })
+            }
             message => message,
         }
     }
@@ -244,10 +256,20 @@ impl Default for CustomMessageContent {
 }
 
 impl CustomMessageContent {
-    pub fn to_blocks(&self) -> Vec<ContentBlock> {
+    pub fn into_blocks(self) -> Vec<ContentBlock> {
         match self {
-            Self::Text(text) => vec![ContentBlock::Text(TextContent::new(text.clone()))],
-            Self::Blocks(blocks) => blocks.clone(),
+            Self::Text(text) => vec![ContentBlock::Text(TextContent::new(text))],
+            Self::Blocks(blocks) => blocks,
+        }
+    }
+
+    pub fn to_blocks_with_max_depth(
+        &self,
+        max_depth: usize,
+    ) -> Result<Vec<ContentBlock>, serde_json::Error> {
+        match self {
+            Self::Text(text) => Ok(vec![ContentBlock::Text(TextContent::new(text.clone()))]),
+            Self::Blocks(blocks) => crate::json::clone_with_max_depth(blocks, max_depth),
         }
     }
 }

@@ -15,6 +15,10 @@ pub enum SessionWireError {
     InvalidPayload(String),
 }
 
+fn invalid_json_payload(error: serde_json::Error) -> SessionWireError {
+    SessionWireError::InvalidPayload(error.to_string())
+}
+
 /// Position of a fork relative to its selected history entry.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -243,41 +247,44 @@ impl AgentMessage {
         }
     }
 
-    /// Detaches this message from a larger replay buffer without decoding its
-    /// wire data again. Forked histories can then release unselected source data.
+    /// Detaches this message from a larger replay buffer without retaining or recursively
+    /// cloning the original source-backed message tree.
     #[doc(hidden)]
-    pub fn compact_replay_source(&self) -> Self {
+    pub fn compact_replay_source_with_max_depth(
+        &self,
+        max_depth: usize,
+    ) -> Result<Self, SessionWireError> {
         let AgentMessageKind::Standard {
-            message,
             original: Some(OriginalMessage::SharedRaw { source, range }),
             ..
         } = self.0.as_ref()
         else {
-            return self.clone();
+            return Ok(self.clone());
         };
-        let bytes = source[range.clone()].to_vec();
+        let bytes = Arc::new(source[range.clone()].to_vec());
         let range = 0..bytes.len();
-        Self(Arc::new(AgentMessageKind::Standard {
-            message: message.clone(),
-            original: Some(OriginalMessage::SharedRaw {
-                source: Arc::new(bytes),
-                range,
-            }),
-            display_text_cache: OnceLock::new(),
-        }))
+        Self::from_shared_raw_json_with_max_depth(bytes, range, max_depth)
     }
 
-    pub fn with_display_text(
+    /// Compatibility wrapper for messages already admitted by a finite-depth wire owner.
+    #[doc(hidden)]
+    pub fn compact_replay_source(&self) -> Self {
+        self.compact_replay_source_with_max_depth(usize::MAX)
+            .expect("an admitted replay message remains valid when detached")
+    }
+
+    pub fn with_display_text_with_max_depth(
         message: Message,
         display_text: impl Into<String>,
+        max_depth: usize,
     ) -> Result<Self, SessionWireError> {
         if !matches!(message, Message::User(_)) {
             return Err(SessionWireError::InvalidPayload(
                 "display text can only annotate a user message".to_string(),
             ));
         }
-        let mut value = serde_json::to_value(message)
-            .map_err(|error| SessionWireError::InvalidPayload(error.to_string()))?;
+        let mut value = crate::json::to_value_with_max_depth(&message, max_depth)
+            .map_err(invalid_json_payload)?;
         let object = value.as_object_mut().ok_or_else(|| {
             SessionWireError::InvalidPayload("standard user message must be an object".to_string())
         })?;
@@ -285,7 +292,19 @@ impl AgentMessage {
             "piRs".to_string(),
             serde_json::json!({"displayText": display_text.into()}),
         );
-        Self::custom(value)
+        let bytes = Arc::new(
+            crate::json::to_vec_with_max_depth(&value, max_depth).map_err(invalid_json_payload)?,
+        );
+        let range = 0..bytes.len();
+        Self::from_shared_raw_json_with_max_depth(bytes, range, max_depth)
+    }
+
+    /// Compatibility wrapper for callers whose typed message has already passed admission.
+    pub fn with_display_text(
+        message: Message,
+        display_text: impl Into<String>,
+    ) -> Result<Self, SessionWireError> {
+        Self::with_display_text_with_max_depth(message, display_text, usize::MAX)
     }
 
     pub fn display_text(&self) -> Option<&str> {
@@ -322,7 +341,7 @@ impl From<Message> for AgentMessage {
     fn from(message: Message) -> Self {
         match message {
             Message::Custom(_) => {
-                let value = serde_json::to_value(message)
+                let value = crate::json::to_value_with_max_depth(&message, usize::MAX)
                     .expect("pi-core custom messages always serialize to JSON");
                 Self::custom(value).expect("pi-core custom messages always contain a role")
             }
@@ -422,11 +441,25 @@ impl SystemMessageSnapshot {
 
     /// Bind a newly appended checkpoint snapshot to its authoritative entry time.
     /// Existing replayed records are not rewritten.
-    pub fn with_timestamp(&self, timestamp_ms: i64) -> Result<Self, SessionWireError> {
-        let mut value = serde_json::to_value(&self.0)
-            .map_err(|error| SessionWireError::InvalidPayload(error.to_string()))?;
+    pub fn with_timestamp_with_max_depth(
+        &self,
+        timestamp_ms: i64,
+        max_depth: usize,
+    ) -> Result<Self, SessionWireError> {
+        let mut value = crate::json::to_value_with_max_depth(&self.0, max_depth)
+            .map_err(invalid_json_payload)?;
         value["timestamp"] = serde_json::json!(timestamp_ms);
-        Self::new(AgentMessage::custom(value)?)
+        let bytes = Arc::new(
+            crate::json::to_vec_with_max_depth(&value, max_depth).map_err(invalid_json_payload)?,
+        );
+        let range = 0..bytes.len();
+        Self::new(AgentMessage::from_shared_raw_json_with_max_depth(
+            bytes, range, max_depth,
+        )?)
+    }
+
+    pub fn with_timestamp(&self, timestamp_ms: i64) -> Result<Self, SessionWireError> {
+        self.with_timestamp_with_max_depth(timestamp_ms, usize::MAX)
     }
 }
 
@@ -494,14 +527,20 @@ pub struct CustomMessageEntry {
 }
 
 impl CustomMessageEntry {
-    pub fn to_message(&self, timestamp_ms: i64) -> Message {
-        Message::custom(CustomMessage {
-            custom_type: self.custom_type.clone(),
-            content: self.content.clone(),
-            display: self.display,
-            details: self.details.clone(),
+    pub fn to_message_with_max_depth(
+        &self,
+        timestamp_ms: i64,
+        max_depth: usize,
+    ) -> Result<Message, SessionWireError> {
+        let entry: Self =
+            crate::json::clone_with_max_depth(self, max_depth).map_err(invalid_json_payload)?;
+        Ok(Message::custom(CustomMessage {
+            custom_type: entry.custom_type,
+            content: entry.content,
+            display: entry.display,
+            details: entry.details,
             timestamp_ms,
-        })
+        }))
     }
 }
 
@@ -521,20 +560,32 @@ pub struct ContextEditReplacement {
 
 impl ContextEditEntry {
     /// Apply content only, retaining role, usage, signatures and unknown wire fields.
-    pub fn apply(&self, message: &AgentMessage) -> Option<AgentMessage> {
-        let replacement = self.replacement.as_ref()?;
-        let mut value = serde_json::to_value(message).expect("message is serializable");
+    pub fn apply_with_max_depth(
+        &self,
+        message: &AgentMessage,
+        max_depth: usize,
+    ) -> Result<Option<AgentMessage>, SessionWireError> {
+        let Some(replacement) = self.replacement.as_ref() else {
+            return Ok(None);
+        };
+        let mut value = crate::json::to_value_with_max_depth(message, max_depth)
+            .map_err(invalid_json_payload)?;
         let content = match &replacement.content {
             CustomMessageContent::Text(text)
                 if matches!(message.role(), "assistant" | "toolResult") =>
             {
                 serde_json::json!([{ "type": "text", "text": text }])
             }
-            content => serde_json::to_value(content).expect("content is serializable"),
+            content => crate::json::to_value_with_max_depth(content, max_depth)
+                .map_err(invalid_json_payload)?,
         };
         value["content"] = content;
+        let bytes = Arc::new(
+            crate::json::to_vec_with_max_depth(&value, max_depth).map_err(invalid_json_payload)?,
+        );
+        let range = 0..bytes.len();
         // Journal admission validates content against the target role.
-        AgentMessage::custom(value).ok()
+        AgentMessage::from_shared_raw_json_with_max_depth(bytes, range, max_depth).map(Some)
     }
 }
 
@@ -560,13 +611,22 @@ impl SessionEntry {
         })
     }
 
-    pub fn custom_message(message: &CustomMessage) -> Self {
+    pub fn custom_message(message: CustomMessage) -> Self {
         Self::CustomMessage(CustomMessageEntry {
-            custom_type: message.custom_type.clone(),
-            content: message.content.clone(),
+            custom_type: message.custom_type,
+            content: message.content,
             display: message.display,
-            details: message.details.clone(),
+            details: message.details,
         })
+    }
+
+    pub fn clone_custom_message(
+        message: &CustomMessage,
+        max_depth: usize,
+    ) -> Result<Self, SessionWireError> {
+        crate::json::clone_with_max_depth(message, max_depth)
+            .map(Self::custom_message)
+            .map_err(invalid_json_payload)
     }
 
     pub fn entry_type(&self) -> SessionEntryType {
@@ -598,15 +658,18 @@ pub enum SessionEntryType {
     ContextEdit,
 }
 
+pub type SharedSessionEntry = Arc<SessionEntry>;
+pub type SharedSessionRecord = Arc<SessionRecord>;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProvisionedEntry {
     pub id: String,
     #[serde(flatten)]
-    pub entry: SessionEntry,
+    pub entry: SharedSessionEntry,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionRecord {
     pub id: String,
@@ -616,14 +679,14 @@ pub struct SessionRecord {
     #[serde(rename = "timestamp", with = "super::iso_timestamp_ms")]
     pub timestamp_ms: i64,
     #[serde(flatten)]
-    pub entry: SessionEntry,
+    pub entry: SharedSessionEntry,
 }
 
 /// Model-visible messages paired with their original journal entry.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectedSessionEntry {
-    pub source_entry: SessionRecord,
+    pub source_entry: SharedSessionRecord,
     pub messages: Vec<AgentMessage>,
 }
 
@@ -631,7 +694,7 @@ impl SessionRecord {
     pub fn provisioned(&self) -> ProvisionedEntry {
         ProvisionedEntry {
             id: self.id.clone(),
-            entry: self.entry.clone(),
+            entry: Arc::clone(&self.entry),
         }
     }
 }
