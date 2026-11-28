@@ -2,7 +2,15 @@ import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { access, lstat, open, readFile, realpath } from "node:fs/promises";
-import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
+import {
+  basename,
+  dirname,
+  extname,
+  isAbsolute,
+  relative,
+  resolve,
+  sep,
+} from "node:path";
 import { promisify } from "node:util";
 
 import { LEGACY_ORACLE_COMMIT } from "./manifest.mjs";
@@ -77,7 +85,7 @@ async function canonicalArtifact(repositoryRoot, allowedRoot, value, label, exec
   }
   if (!status.isFile()) fail(`${label} must be a regular file`);
 
-  if (executable) {
+  if (executable && process.platform !== "win32") {
     try {
       await access(canonical, constants.X_OK);
     } catch {
@@ -86,6 +94,24 @@ async function canonicalArtifact(repositoryRoot, allowedRoot, value, label, exec
   }
 
   return canonical;
+}
+
+async function hasWindowsPeSignature(handle, status) {
+  if (status.size < 64n) return false;
+  const dosHeader = Buffer.alloc(64);
+  const dosRead = await handle.read(dosHeader, 0, dosHeader.length, 0);
+  if (dosRead.bytesRead !== dosHeader.length || dosHeader.toString("ascii", 0, 2) !== "MZ") {
+    return false;
+  }
+
+  const peOffset = dosHeader.readUInt32LE(0x3c);
+  if (BigInt(peOffset) + 4n > status.size) return false;
+  const peSignature = Buffer.alloc(4);
+  const peRead = await handle.read(peSignature, 0, peSignature.length, peOffset);
+  return (
+    peRead.bytesRead === peSignature.length &&
+    peSignature.equals(Buffer.from("PE\0\0", "binary"))
+  );
 }
 
 function sameFileIdentity(left, right) {
@@ -103,6 +129,7 @@ async function hashOpenFile(path) {
   try {
     const before = await handle.stat({ bigint: true });
     if (!before.isFile()) throw new Error("Artifact is not a regular file");
+    const windowsPe = await hasWindowsPeSignature(handle, before);
 
     const hash = createHash("sha256");
     const stream = handle.createReadStream({ autoClose: false });
@@ -110,7 +137,7 @@ async function hashOpenFile(path) {
 
     const after = await handle.stat({ bigint: true });
     if (!sameFileIdentity(before, after)) throw new Error("Artifact changed while hashing");
-    return { sha256: hash.digest("hex"), status: after };
+    return { sha256: hash.digest("hex"), status: after, windowsPe };
   } finally {
     await handle.close();
   }
@@ -186,24 +213,45 @@ async function verifyArtifactHash(path, allowedRoot, label) {
   }
   await verifyPathStillNamesFile(path, hashed.status, label);
 
+  if (process.platform === "win32" && label === "rustCli") {
+    if (extname(path).toLowerCase() !== ".exe" || !hashed.windowsPe) {
+      fail("rustCli must be a Windows PE executable");
+    }
+  }
+  if (process.platform === "win32" && label === "nodeCli") {
+    const extension = extname(path).toLowerCase();
+    if (![".cjs", ".js", ".mjs"].includes(extension)) {
+      fail("nodeCli must be a readable Node script (.js, .mjs, or .cjs)");
+    }
+  }
+
   const expected = await readOptionalChecksum(path, allowedRoot, label);
   if (expected !== undefined && expected !== hashed.sha256) {
     fail(`${label} checksum metadata does not match the artifact`);
   }
-  return hashed.sha256;
+  return hashed;
 }
 
 function gitEnvironment() {
   const environment = { ...process.env };
-  for (const name of [
+  const repositoryOverrides = new Set([
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_INDEX_FILE",
     "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-  ]) {
-    delete environment[name];
+  ]);
+  for (const name of Object.keys(environment)) {
+    if (
+      repositoryOverrides.has(name) ||
+      name === "GIT_CONFIG" ||
+      name === "GIT_CONFIG_PARAMETERS" ||
+      name.startsWith("GIT_CONFIG_")
+    ) {
+      delete environment[name];
+    }
   }
+  environment.GIT_OPTIONAL_LOCKS = "0";
   return environment;
 }
 
@@ -229,13 +277,37 @@ async function sourceIdentity(root, label) {
   }
   if (canonicalTopLevel !== root) fail(`${label} must be the Git worktree root`);
 
-  const [commitResult, statusResult] = await Promise.all([
-    runGit(root, ["rev-parse", "HEAD"], label),
-    runGit(root, ["status", "--porcelain"], label),
-  ]);
-  const commit = commitResult.stdout.trim();
-  if (!/^[0-9a-f]{40}$/.test(commit)) fail(`${label} returned an invalid Git commit`);
-  return { commit, dirty: statusResult.stdout.length > 0 };
+  const statusArguments = [
+    "status",
+    "--porcelain=v1",
+    "--untracked-files=all",
+    "--ignore-submodules=none",
+  ];
+  const commitBefore = (await runGit(root, ["rev-parse", "HEAD"], label)).stdout.trim();
+  const statusBefore = (await runGit(root, statusArguments, label)).stdout;
+  const commitMiddle = (await runGit(root, ["rev-parse", "HEAD"], label)).stdout.trim();
+  const statusAfter = (await runGit(root, statusArguments, label)).stdout;
+  const commitAfter = (await runGit(root, ["rev-parse", "HEAD"], label)).stdout.trim();
+
+  for (const commit of [commitBefore, commitMiddle, commitAfter]) {
+    if (!/^[0-9a-f]{40}$/.test(commit)) fail(`${label} returned an invalid Git commit`);
+  }
+  if (
+    commitBefore !== commitMiddle ||
+    commitMiddle !== commitAfter ||
+    statusBefore !== statusAfter
+  ) {
+    fail(`${label} changed during verification`);
+  }
+  return { commit: commitAfter, dirty: statusAfter.length > 0, status: statusAfter };
+}
+
+function sameSourceIdentity(left, right) {
+  return left.commit === right.commit && left.status === right.status;
+}
+
+function publicSourceIdentity(source) {
+  return { commit: source.commit, dirty: source.dirty };
 }
 
 /**
@@ -283,7 +355,7 @@ export async function resolveArtifacts(options) {
     false,
   );
 
-  const [rustCliSha256, nodeCliSha256, nativeBindingSha256, rust, legacy] = await Promise.all([
+  const [rustCliEvidence, nodeCliEvidence, nativeBindingEvidence, rust, legacy] = await Promise.all([
     verifyArtifactHash(canonicalRustCli, canonicalRepositoryRoot, "rustCli"),
     verifyArtifactHash(canonicalNodeCli, nodePackageRoot, "nodeCli"),
     verifyArtifactHash(canonicalNativeBinding, canonicalRepositoryRoot, "nativeBinding"),
@@ -291,24 +363,43 @@ export async function resolveArtifacts(options) {
     sourceIdentity(canonicalLegacyDir, "legacyDir"),
   ]);
 
-  const matchesExpectedCommit = legacy.commit === LEGACY_ORACLE_COMMIT;
+  const [finalRust, finalLegacy] = await Promise.all([
+    sourceIdentity(canonicalRepositoryRoot, "repositoryRoot"),
+    sourceIdentity(canonicalLegacyDir, "legacyDir"),
+  ]);
+  if (!sameSourceIdentity(rust, finalRust)) fail("repositoryRoot changed during verification");
+  if (!sameSourceIdentity(legacy, finalLegacy)) fail("legacyDir changed during verification");
+
+  await Promise.all([
+    verifyPathStillNamesFile(canonicalRustCli, rustCliEvidence.status, "rustCli"),
+    verifyPathStillNamesFile(canonicalNodeCli, nodeCliEvidence.status, "nodeCli"),
+    verifyPathStillNamesFile(
+      canonicalNativeBinding,
+      nativeBindingEvidence.status,
+      "nativeBinding",
+    ),
+  ]);
+
+  const rustIdentity = publicSourceIdentity(finalRust);
+  const legacyIdentity = publicSourceIdentity(finalLegacy);
+  const matchesExpectedCommit = legacyIdentity.commit === LEGACY_ORACLE_COMMIT;
   if (formal) {
     if (!matchesExpectedCommit) {
       fail("Legacy source commit does not match the required oracle");
     }
-    if (legacy.dirty) fail("Legacy source worktree must be clean for formal runs");
-    if (rust.dirty) fail("Rust source worktree must be clean for formal runs");
+    if (legacyIdentity.dirty) fail("Legacy source worktree must be clean for formal runs");
+    if (rustIdentity.dirty) fail("Rust source worktree must be clean for formal runs");
   }
 
   return {
     repositoryRoot: canonicalRepositoryRoot,
     legacyDir: canonicalLegacyDir,
-    rustCli: { path: canonicalRustCli, sha256: rustCliSha256 },
-    nodeCli: { path: canonicalNodeCli, sha256: nodeCliSha256 },
-    nativeBinding: { path: canonicalNativeBinding, sha256: nativeBindingSha256 },
-    rust,
+    rustCli: { path: canonicalRustCli, sha256: rustCliEvidence.sha256 },
+    nodeCli: { path: canonicalNodeCli, sha256: nodeCliEvidence.sha256 },
+    nativeBinding: { path: canonicalNativeBinding, sha256: nativeBindingEvidence.sha256 },
+    rust: rustIdentity,
     legacy: {
-      ...legacy,
+      ...legacyIdentity,
       expectedCommit: LEGACY_ORACLE_COMMIT,
       matchesExpectedCommit,
     },

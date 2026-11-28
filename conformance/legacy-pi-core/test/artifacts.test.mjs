@@ -17,7 +17,7 @@ import { devNull, tmpdir } from "node:os";
 import { basename, delimiter, dirname, join, relative, resolve } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { resolveArtifacts, sha256File } from "../drivers/artifacts.mjs";
 import { LEGACY_ORACLE_COMMIT } from "../drivers/manifest.mjs";
@@ -26,6 +26,9 @@ const execFileAsync = promisify(execFile);
 const testDirectory = dirname(fileURLToPath(import.meta.url));
 const workspaceRoot = resolve(testDirectory, "../../..");
 const legacyOracleRepository = join(workspaceRoot, "legacy/pi");
+const artifactsDriverUrl = pathToFileURL(
+  join(testDirectory, "../drivers/artifacts.mjs"),
+).href;
 const gitEnvironment = {
   ...process.env,
   GIT_AUTHOR_DATE: "2026-11-28T00:00:00Z",
@@ -156,6 +159,49 @@ async function directoryLink(target, path) {
   await symlink(target, path, process.platform === "win32" ? "junction" : "dir");
 }
 
+async function runInstrumentedResolver(script, value) {
+  const { stdout } = await execFileAsync(
+    process.execPath,
+    ["--input-type=module", "--eval", script],
+    {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        ARTIFACT_OPTIONS: JSON.stringify(options(value)),
+        ARTIFACTS_DRIVER_URL: artifactsDriverUrl,
+        CANONICAL_REPOSITORY_ROOT: await realpath(value.repositoryRoot),
+        MUTATION_TARGET: await realpath(value.nativeBinding),
+      },
+      maxBuffer: 1024 * 1024,
+    },
+  );
+  return JSON.parse(stdout);
+}
+
+async function runPlatformResolver(value, platform) {
+  return runInstrumentedResolver(
+    `
+      Object.defineProperty(process, "platform", { value: ${JSON.stringify(platform)} });
+      const { resolveArtifacts } = await import(process.env.ARTIFACTS_DRIVER_URL);
+      try {
+        const result = await resolveArtifacts(JSON.parse(process.env.ARTIFACT_OPTIONS));
+        process.stdout.write(JSON.stringify({ ok: true, result }));
+      } catch (error) {
+        process.stdout.write(JSON.stringify({ ok: false, error: error.message }));
+      }
+    `,
+    value,
+  );
+}
+
+function minimalWindowsExecutable() {
+  const bytes = Buffer.alloc(128);
+  bytes.write("MZ", 0, "ascii");
+  bytes.writeUInt32LE(64, 0x3c);
+  bytes.write("PE\0\0", 64, "binary");
+  return bytes;
+}
+
 test("sha256File hashes complete file bytes", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "pi-sha256-"));
   t.after(() => rm(root, { force: true, recursive: true }));
@@ -250,6 +296,189 @@ test("rejects stale adjacent SHA-256 metadata", async (t) => {
   );
 });
 
+test("rejects malformed or escaping adjacent checksum metadata", async (t) => {
+  const cases = [
+    {
+      name: "malformed hash",
+      prepare: async (value, checksumPath) => {
+        await writeFile(checksumPath, `not-a-sha256  ${basename(value.nativeBinding)}\n`);
+      },
+      pattern: /nativeBinding checksum metadata is invalid/,
+    },
+    {
+      name: "wrong filename",
+      prepare: async (value, checksumPath) => {
+        await writeFile(checksumPath, `${await digest(value.nativeBinding)}  other.node\n`);
+      },
+      pattern: /nativeBinding checksum metadata is invalid/,
+    },
+    {
+      name: "extra lines",
+      prepare: async (value, checksumPath) => {
+        const hash = await digest(value.nativeBinding);
+        await writeFile(
+          checksumPath,
+          `${hash}  ${basename(value.nativeBinding)}\n${hash}  ${basename(value.nativeBinding)}\n`,
+        );
+      },
+      pattern: /nativeBinding checksum metadata is invalid/,
+    },
+    {
+      name: "non-file metadata",
+      prepare: async (_value, checksumPath) => {
+        await mkdir(checksumPath);
+      },
+      pattern: /nativeBinding checksum metadata must be a regular file/,
+    },
+    {
+      name: "escaping symlink",
+      prepare: async (value, checksumPath) => {
+        const outsideDirectory = join(value.root, "outside-checksum-metadata");
+        await mkdir(outsideDirectory);
+        await directoryLink(outsideDirectory, checksumPath);
+      },
+      pattern: /nativeBinding checksum metadata must stay within its artifact root/,
+    },
+  ];
+
+  for (const value_ of cases) {
+    await t.test(value_.name, async (t) => {
+      const value = await fixture(t);
+      const checksumPath = `${value.nativeBinding}.sha256`;
+      await value_.prepare(value, checksumPath);
+
+      await rejection(resolveArtifacts(options(value)), value_.pattern, [checksumPath]);
+    });
+  }
+});
+
+test("rejects an artifact replaced after its initial verification", async (t) => {
+  const value = await fixture(t);
+  const payload = await runInstrumentedResolver(
+    `
+      import fs from "node:fs";
+      import { syncBuiltinESMExports } from "node:module";
+
+      const target = process.env.MUTATION_TARGET;
+      const originalLstat = fs.promises.lstat.bind(fs.promises);
+      let triggered = false;
+      fs.promises.lstat = async (path, options) => {
+        const status = await originalLstat(path, options);
+        if (!triggered && path === target && options?.bigint === true) {
+          triggered = true;
+          queueMicrotask(() => fs.writeFileSync(target, "replaced-after-initial-check\\n"));
+        }
+        return status;
+      };
+      syncBuiltinESMExports();
+
+      const { resolveArtifacts } = await import(process.env.ARTIFACTS_DRIVER_URL);
+      let result;
+      try {
+        await resolveArtifacts(JSON.parse(process.env.ARTIFACT_OPTIONS));
+        result = { ok: true };
+      } catch (error) {
+        result = { ok: false, error: error.message };
+      }
+      process.stdout.write(JSON.stringify({ ...result, triggered }));
+    `,
+    value,
+  );
+
+  assert.equal(payload.triggered, true);
+  assert.equal(payload.ok, false);
+  assert.match(payload.error, /nativeBinding changed or became unreadable during verification/);
+});
+
+test("rejects a source checkout that advances after its initial snapshot", async (t) => {
+  const value = await fixture(t);
+  const payload = await runInstrumentedResolver(
+    `
+      import childProcess from "node:child_process";
+      import fs from "node:fs";
+      import { syncBuiltinESMExports } from "node:module";
+      import { devNull } from "node:os";
+      import { join } from "node:path";
+      import { promisify } from "node:util";
+
+      const resolverOptions = JSON.parse(process.env.ARTIFACT_OPTIONS);
+      const root = process.env.CANONICAL_REPOSITORY_ROOT;
+      const originalExecFile = childProcess.execFile.bind(childProcess);
+      const originalExecFileSync = childProcess.execFileSync.bind(childProcess);
+      let triggered = false;
+
+      function isTargetStatus(command, arguments_) {
+        if (triggered || command !== "git" || arguments_[0] !== "-C" || arguments_[1] !== root) {
+          return false;
+        }
+        const operation = arguments_.slice(2);
+        return operation[0] === "status";
+      }
+
+      function advanceRepository() {
+        triggered = true;
+        fs.writeFileSync(join(root, "snapshot-advanced"), "new commit\\n");
+        const environment = {
+          ...process.env,
+          GIT_CONFIG_GLOBAL: devNull,
+          GIT_CONFIG_NOSYSTEM: "1",
+        };
+        originalExecFileSync("git", ["-C", root, "add", "--all"], { env: environment });
+        originalExecFileSync(
+          "git",
+          [
+            "-C",
+            root,
+            "-c",
+            "user.name=Pi Conformance",
+            "-c",
+            "user.email=pi-conformance@example.invalid",
+            "commit",
+            "--quiet",
+            "-m",
+            "advance snapshot",
+          ],
+          { env: environment },
+        );
+      }
+
+      const instrumentedExecFile = (command, arguments_, options, callback) => {
+        if (!isTargetStatus(command, arguments_)) {
+          return originalExecFile(command, arguments_, options, callback);
+        }
+        return originalExecFile(command, arguments_, options, (error, stdout, stderr) => {
+          if (!error) advanceRepository();
+          callback(error, stdout, stderr);
+        });
+      };
+      instrumentedExecFile[promisify.custom] = (command, arguments_, options) =>
+        new Promise((resolve, reject) => {
+          instrumentedExecFile(command, arguments_, options, (error, stdout, stderr) => {
+            if (error) reject(error);
+            else resolve({ stdout, stderr });
+          });
+        });
+      childProcess.execFile = instrumentedExecFile;
+      syncBuiltinESMExports();
+
+      const { resolveArtifacts } = await import(process.env.ARTIFACTS_DRIVER_URL);
+      let result;
+      try {
+        await resolveArtifacts(resolverOptions);
+        result = { ok: true };
+      } catch (error) {
+        result = { ok: false, error: error.message };
+      }
+      process.stdout.write(JSON.stringify({ ...result, triggered }));
+    `,
+    value,
+  );
+
+  assert.equal(payload.triggered, true);
+  assert.equal(payload.ok, false);
+  assert.match(payload.error, /repositoryRoot changed during verification/);
+});
+
 test("formal resolution rejects a mismatched Legacy commit before a product can run", async (t) => {
   const value = await fixture(t);
 
@@ -280,6 +509,46 @@ test("formal resolution rejects a dirty Rust worktree", async (t) => {
     /Rust source worktree must be clean for formal runs/,
   );
   await assertMissing(value.markerPath);
+});
+
+test("formal resolution includes untracked files despite local status configuration", async (t) => {
+  const value = await fixture(t, { pinnedLegacy: true });
+  await git(["-C", value.repositoryRoot, "config", "status.showUntrackedFiles", "no"]);
+  await writeFile(join(value.repositoryRoot, "untracked-hidden-by-local-config"), "dirty\n");
+
+  await rejection(
+    resolveArtifacts(options(value, { formal: true })),
+    /Rust source worktree must be clean for formal runs/,
+  );
+});
+
+test("formal resolution ignores injected Git configuration that hides untracked files", async (t) => {
+  const value = await fixture(t, { pinnedLegacy: true });
+  const untrackedName = "untracked-hidden-by-injected-config";
+  const excludesPath = join(value.root, "injected-global-excludes");
+  await writeFile(join(value.repositoryRoot, untrackedName), "dirty\n");
+  await writeFile(excludesPath, `${untrackedName}\n`);
+
+  const injected = {
+    GIT_CONFIG_COUNT: "1",
+    GIT_CONFIG_KEY_0: "core.excludesFile",
+    GIT_CONFIG_VALUE_0: excludesPath,
+  };
+  const original = Object.fromEntries(
+    Object.keys(injected).map((name) => [name, process.env[name]]),
+  );
+  Object.assign(process.env, injected);
+  t.after(() => {
+    for (const [name, value_] of Object.entries(original)) {
+      if (value_ === undefined) delete process.env[name];
+      else process.env[name] = value_;
+    }
+  });
+
+  await rejection(
+    resolveArtifacts(options(value, { formal: true })),
+    /Rust source worktree must be clean for formal runs/,
+  );
 });
 
 test("routine resolution records dirty and mismatched source provenance", async (t) => {
@@ -323,6 +592,49 @@ test(
     await assertMissing(value.markerPath);
   },
 );
+
+test("Windows rejects a text file as the standalone Rust product", async (t) => {
+  const value = await fixture(t);
+
+  const payload = await runPlatformResolver(value, "win32");
+
+  assert.equal(payload.ok, false);
+  assert.match(payload.error, /rustCli must be a Windows PE executable/);
+});
+
+test("Windows accepts a PE standalone product and a readable Node script", async (t) => {
+  const value = await fixture(t);
+  const windowsRustCli = join(value.repositoryRoot, "target/debug/pi.exe");
+  await writeFile(windowsRustCli, minimalWindowsExecutable());
+  await chmod(windowsRustCli, 0o755);
+  await chmod(value.nodeCli, 0o644);
+
+  const payload = await runPlatformResolver(
+    { ...value, rustCli: windowsRustCli },
+    "win32",
+  );
+
+  assert.equal(payload.ok, true, payload.error);
+  assert.equal(payload.result.rustCli.path, await realpath(windowsRustCli));
+  assert.equal(payload.result.nodeCli.path, await realpath(value.nodeCli));
+});
+
+test("Windows rejects a Node CLI without a JavaScript module suffix", async (t) => {
+  const value = await fixture(t);
+  const windowsRustCli = join(value.repositoryRoot, "target/debug/pi.exe");
+  const invalidNodeCli = join(value.repositoryRoot, "packages/pi/dist/bin/pi.txt");
+  await writeFile(windowsRustCli, minimalWindowsExecutable());
+  await chmod(windowsRustCli, 0o755);
+  await writeExecutable(invalidNodeCli, value.markerPath);
+
+  const payload = await runPlatformResolver(
+    { ...value, rustCli: windowsRustCli, nodeCli: invalidNodeCli },
+    "win32",
+  );
+
+  assert.equal(payload.ok, false);
+  assert.match(payload.error, /nodeCli must be a readable Node script/);
+});
 
 test("rejects a relative artifact path that escapes the repository", async (t) => {
   const value = await fixture(t);
