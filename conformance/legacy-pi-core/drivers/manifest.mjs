@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import { isDeepStrictEqual } from "node:util";
 
 export const LEGACY_ORACLE_COMMIT = "2126569de40d5595dd3f41f7af126001f04c1de0";
 
@@ -271,6 +272,15 @@ function validateCompleteCellMatrix(manifest) {
   }
 }
 
+function validateCanonicalCellDeclarations(manifest) {
+  for (const [index, requiredScenario] of requiredScenarioMatrix.entries()) {
+    const scenario = manifest.scenarios[index];
+    if (!isDeepStrictEqual(scenario.cells, requiredScenario.cells)) {
+      fail(`${scenario.id}.cells must use the canonical binding declarations`);
+    }
+  }
+}
+
 /**
  * Validate and return a manifest value.
  *
@@ -326,6 +336,7 @@ export function validateManifest(value) {
   }
 
   validateCompleteCellMatrix(value);
+  validateCanonicalCellDeclarations(value);
   return value;
 }
 

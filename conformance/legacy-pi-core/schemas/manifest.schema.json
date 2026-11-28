@@ -29,9 +29,4918 @@
       "type": "array",
       "minItems": 48,
       "maxItems": 48,
-      "items": {
-        "$ref": "#/$defs/scenarioDefinition"
-      }
+      "prefixItems": [
+        {
+          "$ref": "#/$defs/scenarioDefinition",
+          "properties": {
+            "id": {
+              "const": "C01-01"
+            },
+            "group": {
+              "const": "C01"
+            },
+            "contract": {
+              "const": "Clean start with isolated HOME, agent directory, working directory, and deterministic settings."
+            },
+            "variants": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 1,
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "clean-isolated-launch"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                }
+              ],
+              "items": false
+            },
+            "cells": {
+              "const": [
+                {
+                  "variants": [
+                    "clean-isolated-launch"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-standalone",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "linux",
+                    "macos"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "group",
+            "contract",
+            "variants",
+            "cells"
+          ]
+        },
+        {
+          "$ref": "#/$defs/scenarioDefinition",
+          "properties": {
+            "id": {
+              "const": "C01-02"
+            },
+            "group": {
+              "const": "C01"
+            },
+            "contract": {
+              "const": "Trusted-project precedence and remembered nearest-ancestor trust."
+            },
+            "variants": {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "trusted-project-precedence"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "remembered-trust"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                }
+              ],
+              "items": false
+            },
+            "cells": {
+              "const": [
+                {
+                  "variants": [
+                    "trusted-project-precedence",
+                    "remembered-trust"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-standalone",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "linux",
+                    "macos"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "group",
+            "contract",
+            "variants",
+            "cells"
+          ]
+        },
+        {
+          "$ref": "#/$defs/scenarioDefinition",
+          "properties": {
+            "id": {
+              "const": "C01-03"
+            },
+            "group": {
+              "const": "C01"
+            },
+            "contract": {
+              "const": "Rejected and untrusted projects remain isolated from project resources."
+            },
+            "variants": {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "rejected-project-isolation"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "untrusted-project-isolation"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                }
+              ],
+              "items": false
+            },
+            "cells": {
+              "const": [
+                {
+                  "variants": [
+                    "rejected-project-isolation",
+                    "untrusted-project-isolation"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-standalone",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "linux",
+                    "macos"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "group",
+            "contract",
+            "variants",
+            "cells"
+          ]
+        },
+        {
+          "$ref": "#/$defs/scenarioDefinition",
+          "properties": {
+            "id": {
+              "const": "C01-04"
+            },
+            "group": {
+              "const": "C01"
+            },
+            "contract": {
+              "const": "Disable flags, offline behavior, and malformed optional configuration diagnostics."
+            },
+            "variants": {
+              "type": "array",
+              "minItems": 5,
+              "maxItems": 5,
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "no-extensions"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "no-mcp"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "no-tools"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "offline"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "malformed-optional-config"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                }
+              ],
+              "items": false
+            },
+            "cells": {
+              "const": [
+                {
+                  "variants": [
+                    "no-extensions",
+                    "no-mcp",
+                    "no-tools",
+                    "offline",
+                    "malformed-optional-config"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-standalone",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "linux",
+                    "macos"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "group",
+            "contract",
+            "variants",
+            "cells"
+          ]
+        },
+        {
+          "$ref": "#/$defs/scenarioDefinition",
+          "properties": {
+            "id": {
+              "const": "C02-01"
+            },
+            "group": {
+              "const": "C02"
+            },
+            "contract": {
+              "const": "Text streaming and terminal response metadata."
+            },
+            "variants": {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "text-stream"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "terminal-metadata"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                }
+              ],
+              "items": false
+            },
+            "cells": {
+              "const": [
+                {
+                  "variants": [
+                    "text-stream",
+                    "terminal-metadata"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-standalone",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "linux"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "group",
+            "contract",
+            "variants",
+            "cells"
+          ]
+        },
+        {
+          "$ref": "#/$defs/scenarioDefinition",
+          "properties": {
+            "id": {
+              "const": "C02-02"
+            },
+            "group": {
+              "const": "C02"
+            },
+            "contract": {
+              "const": "Serial and parallel-safe tool continuation."
+            },
+            "variants": {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "serial-tool-continuation"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "parallel-tool-continuation"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                }
+              ],
+              "items": false
+            },
+            "cells": {
+              "const": [
+                {
+                  "variants": [
+                    "serial-tool-continuation",
+                    "parallel-tool-continuation"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-standalone",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "linux"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "group",
+            "contract",
+            "variants",
+            "cells"
+          ]
+        },
+        {
+          "$ref": "#/$defs/scenarioDefinition",
+          "properties": {
+            "id": {
+              "const": "C02-03"
+            },
+            "group": {
+              "const": "C02"
+            },
+            "contract": {
+              "const": "Transient and permanent provider failure with bounded retry."
+            },
+            "variants": {
+              "type": "array",
+              "minItems": 3,
+              "maxItems": 3,
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "transient-provider-failure"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "permanent-provider-failure"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "bounded-retry"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                }
+              ],
+              "items": false
+            },
+            "cells": {
+              "const": [
+                {
+                  "variants": [
+                    "transient-provider-failure",
+                    "permanent-provider-failure",
+                    "bounded-retry"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-standalone",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "linux"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "group",
+            "contract",
+            "variants",
+            "cells"
+          ]
+        },
+        {
+          "$ref": "#/$defs/scenarioDefinition",
+          "properties": {
+            "id": {
+              "const": "C02-04"
+            },
+            "group": {
+              "const": "C02"
+            },
+            "contract": {
+              "const": "Pre-header and mid-stream cancellation plus context overflow."
+            },
+            "variants": {
+              "type": "array",
+              "minItems": 3,
+              "maxItems": 3,
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "pre-header-cancellation"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "mid-stream-cancellation"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "context-overflow"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                }
+              ],
+              "items": false
+            },
+            "cells": {
+              "const": [
+                {
+                  "variants": [
+                    "pre-header-cancellation",
+                    "mid-stream-cancellation",
+                    "context-overflow"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-standalone",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "linux"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "group",
+            "contract",
+            "variants",
+            "cells"
+          ]
+        },
+        {
+          "$ref": "#/$defs/scenarioDefinition",
+          "properties": {
+            "id": {
+              "const": "C03-01"
+            },
+            "group": {
+              "const": "C03"
+            },
+            "contract": {
+              "const": "Filesystem mutation across every supported path form."
+            },
+            "variants": {
+              "type": "array",
+              "minItems": 5,
+              "maxItems": 5,
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "filesystem-mutation"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "relative-path"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "parent-relative-path"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "home-relative-path"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "absolute-path"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                }
+              ],
+              "items": false
+            },
+            "cells": {
+              "const": [
+                {
+                  "variants": [
+                    "filesystem-mutation",
+                    "relative-path",
+                    "parent-relative-path",
+                    "home-relative-path",
+                    "absolute-path"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-standalone",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "linux",
+                    "macos"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                },
+                {
+                  "variants": [
+                    "filesystem-mutation",
+                    "relative-path",
+                    "parent-relative-path",
+                    "home-relative-path",
+                    "absolute-path"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-standalone",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "windows"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "group",
+            "contract",
+            "variants",
+            "cells"
+          ]
+        },
+        {
+          "$ref": "#/$defs/scenarioDefinition",
+          "properties": {
+            "id": {
+              "const": "C03-02"
+            },
+            "group": {
+              "const": "C03"
+            },
+            "contract": {
+              "const": "Search ordering, context, and truncation."
+            },
+            "variants": {
+              "type": "array",
+              "minItems": 3,
+              "maxItems": 3,
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "search-ordering"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "search-context"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "search-truncation"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                }
+              ],
+              "items": false
+            },
+            "cells": {
+              "const": [
+                {
+                  "variants": [
+                    "search-ordering",
+                    "search-context",
+                    "search-truncation"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-standalone",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "linux",
+                    "macos"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "group",
+            "contract",
+            "variants",
+            "cells"
+          ]
+        },
+        {
+          "$ref": "#/$defs/scenarioDefinition",
+          "properties": {
+            "id": {
+              "const": "C03-03"
+            },
+            "group": {
+              "const": "C03"
+            },
+            "contract": {
+              "const": "Shell streaming, exit, timeout, cancellation, and descendant cleanup."
+            },
+            "variants": {
+              "type": "array",
+              "minItems": 6,
+              "maxItems": 6,
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "shell-stream"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "shell-exit"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "shell-timeout"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "shell-cancel"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "descendant-cleanup"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "powershell"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                }
+              ],
+              "items": false
+            },
+            "cells": {
+              "const": [
+                {
+                  "variants": [
+                    "shell-stream",
+                    "shell-exit",
+                    "shell-timeout",
+                    "shell-cancel",
+                    "descendant-cleanup"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-standalone",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "linux",
+                    "macos"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                },
+                {
+                  "variants": [
+                    "powershell"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-standalone",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "windows"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "group",
+            "contract",
+            "variants",
+            "cells"
+          ]
+        },
+        {
+          "$ref": "#/$defs/scenarioDefinition",
+          "properties": {
+            "id": {
+              "const": "C03-04"
+            },
+            "group": {
+              "const": "C03"
+            },
+            "contract": {
+              "const": "Image input and tool-result image normalization."
+            },
+            "variants": {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "image-input"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "tool-result-image-normalization"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                }
+              ],
+              "items": false
+            },
+            "cells": {
+              "const": [
+                {
+                  "variants": [
+                    "image-input",
+                    "tool-result-image-normalization"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-standalone",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "linux",
+                    "macos"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "group",
+            "contract",
+            "variants",
+            "cells"
+          ]
+        },
+        {
+          "$ref": "#/$defs/scenarioDefinition",
+          "properties": {
+            "id": {
+              "const": "C04-01"
+            },
+            "group": {
+              "const": "C04"
+            },
+            "contract": {
+              "const": "Lazy session materialization."
+            },
+            "variants": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 1,
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "lazy-materialization"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                }
+              ],
+              "items": false
+            },
+            "cells": {
+              "const": [
+                {
+                  "variants": [
+                    "lazy-materialization"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-standalone",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "linux",
+                    "macos"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "group",
+            "contract",
+            "variants",
+            "cells"
+          ]
+        },
+        {
+          "$ref": "#/$defs/scenarioDefinition",
+          "properties": {
+            "id": {
+              "const": "C04-02"
+            },
+            "group": {
+              "const": "C04"
+            },
+            "contract": {
+              "const": "Interrupted assistant and tool-pair repair."
+            },
+            "variants": {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "interrupted-assistant-repair"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "interrupted-tool-pair-repair"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                }
+              ],
+              "items": false
+            },
+            "cells": {
+              "const": [
+                {
+                  "variants": [
+                    "interrupted-assistant-repair",
+                    "interrupted-tool-pair-repair"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-standalone",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "linux",
+                    "macos"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "group",
+            "contract",
+            "variants",
+            "cells"
+          ]
+        },
+        {
+          "$ref": "#/$defs/scenarioDefinition",
+          "properties": {
+            "id": {
+              "const": "C04-03"
+            },
+            "group": {
+              "const": "C04"
+            },
+            "contract": {
+              "const": "Native v4 session reopen."
+            },
+            "variants": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 1,
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "native-v4-reopen"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                }
+              ],
+              "items": false
+            },
+            "cells": {
+              "const": [
+                {
+                  "variants": [
+                    "native-v4-reopen"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-standalone",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "linux",
+                    "macos"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "group",
+            "contract",
+            "variants",
+            "cells"
+          ]
+        },
+        {
+          "$ref": "#/$defs/scenarioDefinition",
+          "properties": {
+            "id": {
+              "const": "C04-04"
+            },
+            "group": {
+              "const": "C04"
+            },
+            "contract": {
+              "const": "Reviewed Legacy v1, v2, and v3 migration fixtures."
+            },
+            "variants": {
+              "type": "array",
+              "minItems": 3,
+              "maxItems": 3,
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "legacy-v1-migration"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "legacy-v2-migration"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "legacy-v3-migration"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                }
+              ],
+              "items": false
+            },
+            "cells": {
+              "const": [
+                {
+                  "variants": [
+                    "legacy-v1-migration",
+                    "legacy-v2-migration",
+                    "legacy-v3-migration"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-standalone",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "linux",
+                    "macos"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "group",
+            "contract",
+            "variants",
+            "cells"
+          ]
+        },
+        {
+          "$ref": "#/$defs/scenarioDefinition",
+          "properties": {
+            "id": {
+              "const": "C04-05"
+            },
+            "group": {
+              "const": "C04"
+            },
+            "contract": {
+              "const": "New, resume, fork, tree, label, and naming transitions."
+            },
+            "variants": {
+              "type": "array",
+              "minItems": 7,
+              "maxItems": 7,
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "new-session"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "resume-session"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "fork-before-entry"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "fork-at-entry"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "tree-navigation"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "labels"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "session-naming"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                }
+              ],
+              "items": false
+            },
+            "cells": {
+              "const": [
+                {
+                  "variants": [
+                    "new-session",
+                    "resume-session",
+                    "fork-before-entry",
+                    "fork-at-entry",
+                    "tree-navigation",
+                    "labels",
+                    "session-naming"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-standalone",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "linux",
+                    "macos"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "group",
+            "contract",
+            "variants",
+            "cells"
+          ]
+        },
+        {
+          "$ref": "#/$defs/scenarioDefinition",
+          "properties": {
+            "id": {
+              "const": "C04-06"
+            },
+            "group": {
+              "const": "C04"
+            },
+            "contract": {
+              "const": "Compaction, branch summary, queue, abort, retry, and recovery."
+            },
+            "variants": {
+              "type": "array",
+              "minItems": 6,
+              "maxItems": 6,
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "manual-compaction"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "automatic-compaction"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "branch-summary"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "queue-ordering"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "abort-retains-queued-work"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "retry-recovery"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                }
+              ],
+              "items": false
+            },
+            "cells": {
+              "const": [
+                {
+                  "variants": [
+                    "manual-compaction",
+                    "automatic-compaction",
+                    "branch-summary",
+                    "queue-ordering",
+                    "abort-retains-queued-work",
+                    "retry-recovery"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-standalone",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "linux",
+                    "macos"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "group",
+            "contract",
+            "variants",
+            "cells"
+          ]
+        },
+        {
+          "$ref": "#/$defs/scenarioDefinition",
+          "properties": {
+            "id": {
+              "const": "C05-01"
+            },
+            "group": {
+              "const": "C05"
+            },
+            "contract": {
+              "const": "Initial model selection priority."
+            },
+            "variants": {
+              "type": "array",
+              "minItems": 4,
+              "maxItems": 4,
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "explicit-request"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "restorable-session"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "catalog-default"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "runtime-fallback"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                }
+              ],
+              "items": false
+            },
+            "cells": {
+              "const": [
+                {
+                  "variants": [
+                    "explicit-request",
+                    "restorable-session",
+                    "catalog-default",
+                    "runtime-fallback"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-standalone",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "linux"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "group",
+            "contract",
+            "variants",
+            "cells"
+          ]
+        },
+        {
+          "$ref": "#/$defs/scenarioDefinition",
+          "properties": {
+            "id": {
+              "const": "C05-02"
+            },
+            "group": {
+              "const": "C05"
+            },
+            "contract": {
+              "const": "models.json custom routing and fake credentials."
+            },
+            "variants": {
+              "type": "array",
+              "minItems": 3,
+              "maxItems": 3,
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "models-json-custom-routing"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "environment-fake-credentials"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "stored-fake-credentials"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                }
+              ],
+              "items": false
+            },
+            "cells": {
+              "const": [
+                {
+                  "variants": [
+                    "models-json-custom-routing",
+                    "environment-fake-credentials",
+                    "stored-fake-credentials"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-standalone",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "linux"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                },
+                {
+                  "variants": [
+                    "models-json-custom-routing",
+                    "environment-fake-credentials",
+                    "stored-fake-credentials"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-standalone",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "macos",
+                    "windows"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "group",
+            "contract",
+            "variants",
+            "cells"
+          ]
+        },
+        {
+          "$ref": "#/$defs/scenarioDefinition",
+          "properties": {
+            "id": {
+              "const": "C05-03"
+            },
+            "group": {
+              "const": "C05"
+            },
+            "contract": {
+              "const": "Model, thinking, and tool selection persistence."
+            },
+            "variants": {
+              "type": "array",
+              "minItems": 3,
+              "maxItems": 3,
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "model-selection-persistence"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "thinking-selection-persistence"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "tool-selection-persistence"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                }
+              ],
+              "items": false
+            },
+            "cells": {
+              "const": [
+                {
+                  "variants": [
+                    "model-selection-persistence",
+                    "thinking-selection-persistence",
+                    "tool-selection-persistence"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-standalone",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "linux"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "group",
+            "contract",
+            "variants",
+            "cells"
+          ]
+        },
+        {
+          "$ref": "#/$defs/scenarioDefinition",
+          "properties": {
+            "id": {
+              "const": "C05-04"
+            },
+            "group": {
+              "const": "C05"
+            },
+            "contract": {
+              "const": "Fake OAuth and request, header, and SSE projection for each supported protocol family."
+            },
+            "variants": {
+              "type": "array",
+              "minItems": 6,
+              "maxItems": 6,
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "fake-oauth"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "anthropic-messages"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "openai-chat-completions"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "openai-responses"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "google-generate-content"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "aws-bedrock-eventstream"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                }
+              ],
+              "items": false
+            },
+            "cells": {
+              "const": [
+                {
+                  "variants": [
+                    "fake-oauth",
+                    "anthropic-messages",
+                    "openai-chat-completions",
+                    "openai-responses",
+                    "google-generate-content",
+                    "aws-bedrock-eventstream"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-standalone",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "linux"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                },
+                {
+                  "variants": [
+                    "fake-oauth"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-standalone",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "macos"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "group",
+            "contract",
+            "variants",
+            "cells"
+          ]
+        },
+        {
+          "$ref": "#/$defs/scenarioDefinition",
+          "properties": {
+            "id": {
+              "const": "C06-01"
+            },
+            "group": {
+              "const": "C06"
+            },
+            "contract": {
+              "const": "Default, restricted-tool, custom, appended, and forced prompts."
+            },
+            "variants": {
+              "type": "array",
+              "minItems": 5,
+              "maxItems": 5,
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "default-prompt"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "restricted-tool-prompt"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "custom-prompt"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "appended-prompt"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "forced-prompt"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                }
+              ],
+              "items": false
+            },
+            "cells": {
+              "const": [
+                {
+                  "variants": [
+                    "default-prompt",
+                    "restricted-tool-prompt",
+                    "custom-prompt",
+                    "appended-prompt",
+                    "forced-prompt"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-standalone",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "linux"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "group",
+            "contract",
+            "variants",
+            "cells"
+          ]
+        },
+        {
+          "$ref": "#/$defs/scenarioDefinition",
+          "properties": {
+            "id": {
+              "const": "C06-02"
+            },
+            "group": {
+              "const": "C06"
+            },
+            "contract": {
+              "const": "Project context precedence and trust interaction."
+            },
+            "variants": {
+              "type": "array",
+              "minItems": 3,
+              "maxItems": 3,
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "context-precedence"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "multi-directory-context"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "project-trust-context"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                }
+              ],
+              "items": false
+            },
+            "cells": {
+              "const": [
+                {
+                  "variants": [
+                    "context-precedence",
+                    "multi-directory-context",
+                    "project-trust-context"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-standalone",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "linux"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                },
+                {
+                  "variants": [
+                    "context-precedence",
+                    "multi-directory-context",
+                    "project-trust-context"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-standalone",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "macos"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "group",
+            "contract",
+            "variants",
+            "cells"
+          ]
+        },
+        {
+          "$ref": "#/$defs/scenarioDefinition",
+          "properties": {
+            "id": {
+              "const": "C06-03"
+            },
+            "group": {
+              "const": "C06"
+            },
+            "contract": {
+              "const": "Skill and template discovery, collision, invocation, and reload rerendering."
+            },
+            "variants": {
+              "type": "array",
+              "minItems": 5,
+              "maxItems": 5,
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "skill-discovery"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "template-discovery"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "collision-diagnostics"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "invocation"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "reload-rerendering"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                }
+              ],
+              "items": false
+            },
+            "cells": {
+              "const": [
+                {
+                  "variants": [
+                    "skill-discovery",
+                    "template-discovery",
+                    "collision-diagnostics",
+                    "invocation",
+                    "reload-rerendering"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-standalone",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "linux"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                },
+                {
+                  "variants": [
+                    "skill-discovery",
+                    "template-discovery",
+                    "collision-diagnostics",
+                    "invocation",
+                    "reload-rerendering"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-standalone",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "macos"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "group",
+            "contract",
+            "variants",
+            "cells"
+          ]
+        },
+        {
+          "$ref": "#/$defs/scenarioDefinition",
+          "properties": {
+            "id": {
+              "const": "C07-01"
+            },
+            "group": {
+              "const": "C07"
+            },
+            "contract": {
+              "const": "Extension loading plus tool, command, agent, and session hooks."
+            },
+            "variants": {
+              "type": "array",
+              "minItems": 7,
+              "maxItems": 7,
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "extension-load"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "tool-hook"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "command-hook"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "agent-hook"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "session-hook"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "standalone-native-operation"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "standalone-js-rejection"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                }
+              ],
+              "items": false
+            },
+            "cells": {
+              "const": [
+                {
+                  "variants": [
+                    "extension-load",
+                    "tool-hook",
+                    "command-hook",
+                    "agent-hook",
+                    "session-hook"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "linux",
+                    "macos"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                },
+                {
+                  "variants": [
+                    "standalone-native-operation"
+                  ],
+                  "endpoints": [
+                    "rust-standalone"
+                  ],
+                  "platforms": [
+                    "linux",
+                    "macos"
+                  ],
+                  "acceptanceKind": "product-divergence",
+                  "evidenceState": "P"
+                },
+                {
+                  "variants": [
+                    "standalone-js-rejection"
+                  ],
+                  "endpoints": [
+                    "rust-standalone"
+                  ],
+                  "platforms": [
+                    "linux",
+                    "macos",
+                    "windows"
+                  ],
+                  "acceptanceKind": "product-divergence",
+                  "evidenceState": "P"
+                },
+                {
+                  "variants": [
+                    "extension-load"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "windows"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "group",
+            "contract",
+            "variants",
+            "cells"
+          ]
+        },
+        {
+          "$ref": "#/$defs/scenarioDefinition",
+          "properties": {
+            "id": {
+              "const": "C07-02"
+            },
+            "group": {
+              "const": "C07"
+            },
+            "contract": {
+              "const": "Patches, custom entries and messages, and provider registration."
+            },
+            "variants": {
+              "type": "array",
+              "minItems": 5,
+              "maxItems": 5,
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "input-patch"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "tool-result-patch"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "custom-entry"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "custom-message"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "provider-registration"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                }
+              ],
+              "items": false
+            },
+            "cells": {
+              "const": [
+                {
+                  "variants": [
+                    "input-patch",
+                    "tool-result-patch",
+                    "custom-entry",
+                    "custom-message",
+                    "provider-registration"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "linux",
+                    "macos"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "group",
+            "contract",
+            "variants",
+            "cells"
+          ]
+        },
+        {
+          "$ref": "#/$defs/scenarioDefinition",
+          "properties": {
+            "id": {
+              "const": "C07-03"
+            },
+            "group": {
+              "const": "C07"
+            },
+            "contract": {
+              "const": "Node-hosted UI dialog and widget behavior."
+            },
+            "variants": {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "node-hosted-ui-dialog"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "node-hosted-ui-widget"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                }
+              ],
+              "items": false
+            },
+            "cells": {
+              "const": [
+                {
+                  "variants": [
+                    "node-hosted-ui-dialog",
+                    "node-hosted-ui-widget"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "linux",
+                    "macos"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "group",
+            "contract",
+            "variants",
+            "cells"
+          ]
+        },
+        {
+          "$ref": "#/$defs/scenarioDefinition",
+          "properties": {
+            "id": {
+              "const": "C07-04"
+            },
+            "group": {
+              "const": "C07"
+            },
+            "contract": {
+              "const": "Reload success, rollback, and stale-context retirement."
+            },
+            "variants": {
+              "type": "array",
+              "minItems": 3,
+              "maxItems": 3,
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "reload-success"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "reload-rollback"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "stale-context-retirement"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                }
+              ],
+              "items": false
+            },
+            "cells": {
+              "const": [
+                {
+                  "variants": [
+                    "reload-success",
+                    "reload-rollback",
+                    "stale-context-retirement"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "linux",
+                    "macos"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "group",
+            "contract",
+            "variants",
+            "cells"
+          ]
+        },
+        {
+          "$ref": "#/$defs/scenarioDefinition",
+          "properties": {
+            "id": {
+              "const": "C07-05"
+            },
+            "group": {
+              "const": "C07"
+            },
+            "contract": {
+              "const": "RPC EOF and process-exit callback cleanup with secret-safe diagnostics."
+            },
+            "variants": {
+              "type": "array",
+              "minItems": 3,
+              "maxItems": 3,
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "rpc-eof-callback-cleanup"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "process-exit-callback-cleanup"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "secret-safe-diagnostics"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                }
+              ],
+              "items": false
+            },
+            "cells": {
+              "const": [
+                {
+                  "variants": [
+                    "rpc-eof-callback-cleanup",
+                    "process-exit-callback-cleanup",
+                    "secret-safe-diagnostics"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "linux",
+                    "macos"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                },
+                {
+                  "variants": [
+                    "process-exit-callback-cleanup"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "windows"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "group",
+            "contract",
+            "variants",
+            "cells"
+          ]
+        },
+        {
+          "$ref": "#/$defs/scenarioDefinition",
+          "properties": {
+            "id": {
+              "const": "C08-01"
+            },
+            "group": {
+              "const": "C08"
+            },
+            "contract": {
+              "const": "Configured stdio and HTTP JSON/SSE transports."
+            },
+            "variants": {
+              "type": "array",
+              "minItems": 5,
+              "maxItems": 5,
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "configured-stdio"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "configured-http-json"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "configured-http-sse"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "path-semantics"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "caller-headers"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                }
+              ],
+              "items": false
+            },
+            "cells": {
+              "const": [
+                {
+                  "variants": [
+                    "configured-stdio",
+                    "configured-http-json",
+                    "configured-http-sse",
+                    "path-semantics",
+                    "caller-headers"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-standalone",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "linux"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                },
+                {
+                  "variants": [
+                    "configured-stdio"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-standalone",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "macos"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                },
+                {
+                  "variants": [
+                    "configured-stdio",
+                    "path-semantics",
+                    "caller-headers"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-standalone",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "windows"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "group",
+            "contract",
+            "variants",
+            "cells"
+          ]
+        },
+        {
+          "$ref": "#/$defs/scenarioDefinition",
+          "properties": {
+            "id": {
+              "const": "C08-02"
+            },
+            "group": {
+              "const": "C08"
+            },
+            "contract": {
+              "const": "Partial startup, exposure policy, and schema projection."
+            },
+            "variants": {
+              "type": "array",
+              "minItems": 3,
+              "maxItems": 3,
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "partial-startup"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "exposure-policy"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "schema-projection"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                }
+              ],
+              "items": false
+            },
+            "cells": {
+              "const": [
+                {
+                  "variants": [
+                    "partial-startup",
+                    "exposure-policy",
+                    "schema-projection"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-standalone",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "linux"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                },
+                {
+                  "variants": [
+                    "partial-startup"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-standalone",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "macos"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "group",
+            "contract",
+            "variants",
+            "cells"
+          ]
+        },
+        {
+          "$ref": "#/$defs/scenarioDefinition",
+          "properties": {
+            "id": {
+              "const": "C08-03"
+            },
+            "group": {
+              "const": "C08"
+            },
+            "contract": {
+              "const": "Protocol, session, resume, and cancellation authority."
+            },
+            "variants": {
+              "type": "array",
+              "minItems": 4,
+              "maxItems": 4,
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "protocol-authority"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "session-authority"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "resume-authority"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "cancellation-authority"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                }
+              ],
+              "items": false
+            },
+            "cells": {
+              "const": [
+                {
+                  "variants": [
+                    "protocol-authority",
+                    "session-authority",
+                    "resume-authority",
+                    "cancellation-authority"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-standalone",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "linux"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "group",
+            "contract",
+            "variants",
+            "cells"
+          ]
+        },
+        {
+          "$ref": "#/$defs/scenarioDefinition",
+          "properties": {
+            "id": {
+              "const": "C08-04"
+            },
+            "group": {
+              "const": "C08"
+            },
+            "contract": {
+              "const": "Safe resource retry without tool replay."
+            },
+            "variants": {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "safe-resource-retry"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "no-tool-replay"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                }
+              ],
+              "items": false
+            },
+            "cells": {
+              "const": [
+                {
+                  "variants": [
+                    "safe-resource-retry",
+                    "no-tool-replay"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-standalone",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "linux"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "group",
+            "contract",
+            "variants",
+            "cells"
+          ]
+        },
+        {
+          "$ref": "#/$defs/scenarioDefinition",
+          "properties": {
+            "id": {
+              "const": "C08-05"
+            },
+            "group": {
+              "const": "C08"
+            },
+            "contract": {
+              "const": "Expiry, lazy reconnect, explicit reconnect, and shutdown cleanup."
+            },
+            "variants": {
+              "type": "array",
+              "minItems": 4,
+              "maxItems": 4,
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "expired-session-replacement"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "lazy-reconnect"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "explicit-reconnect"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "shutdown-cleanup"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                }
+              ],
+              "items": false
+            },
+            "cells": {
+              "const": [
+                {
+                  "variants": [
+                    "expired-session-replacement",
+                    "lazy-reconnect",
+                    "explicit-reconnect",
+                    "shutdown-cleanup"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-standalone",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "linux"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                },
+                {
+                  "variants": [
+                    "shutdown-cleanup"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-standalone",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "macos"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "group",
+            "contract",
+            "variants",
+            "cells"
+          ]
+        },
+        {
+          "$ref": "#/$defs/scenarioDefinition",
+          "properties": {
+            "id": {
+              "const": "C08-06"
+            },
+            "group": {
+              "const": "C08"
+            },
+            "contract": {
+              "const": "OAuth storage, login, logout, refresh, and crash interoperability."
+            },
+            "variants": {
+              "type": "array",
+              "minItems": 5,
+              "maxItems": 5,
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "oauth-storage"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "oauth-login"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "oauth-logout"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "oauth-refresh"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "oauth-crash-interoperability"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                }
+              ],
+              "items": false
+            },
+            "cells": {
+              "const": [
+                {
+                  "variants": [
+                    "oauth-storage",
+                    "oauth-login",
+                    "oauth-logout",
+                    "oauth-refresh",
+                    "oauth-crash-interoperability"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-standalone",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "linux"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "group",
+            "contract",
+            "variants",
+            "cells"
+          ]
+        },
+        {
+          "$ref": "#/$defs/scenarioDefinition",
+          "properties": {
+            "id": {
+              "const": "C08-07"
+            },
+            "group": {
+              "const": "C08"
+            },
+            "contract": {
+              "const": "Dynamic registration, precedence, scope, and observer retirement."
+            },
+            "variants": {
+              "type": "array",
+              "minItems": 4,
+              "maxItems": 4,
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "dynamic-registration"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "configured-precedence"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "scope-isolation"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "observer-retirement"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                }
+              ],
+              "items": false
+            },
+            "cells": {
+              "const": [
+                {
+                  "variants": [
+                    "dynamic-registration",
+                    "configured-precedence",
+                    "scope-isolation",
+                    "observer-retirement"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "linux"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "group",
+            "contract",
+            "variants",
+            "cells"
+          ]
+        },
+        {
+          "$ref": "#/$defs/scenarioDefinition",
+          "properties": {
+            "id": {
+              "const": "C09-01"
+            },
+            "group": {
+              "const": "C09"
+            },
+            "contract": {
+              "const": "Print final and error output."
+            },
+            "variants": {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "print-final-output"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "print-error-output"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                }
+              ],
+              "items": false
+            },
+            "cells": {
+              "const": [
+                {
+                  "variants": [
+                    "print-final-output",
+                    "print-error-output"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-standalone",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "linux"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "group",
+            "contract",
+            "variants",
+            "cells"
+          ]
+        },
+        {
+          "$ref": "#/$defs/scenarioDefinition",
+          "properties": {
+            "id": {
+              "const": "C09-02"
+            },
+            "group": {
+              "const": "C09"
+            },
+            "contract": {
+              "const": "NDJSON ordering and terminal fields."
+            },
+            "variants": {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "ndjson-ordering"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "ndjson-terminal-fields"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                }
+              ],
+              "items": false
+            },
+            "cells": {
+              "const": [
+                {
+                  "variants": [
+                    "ndjson-ordering",
+                    "ndjson-terminal-fields"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-standalone",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "linux"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "group",
+            "contract",
+            "variants",
+            "cells"
+          ]
+        },
+        {
+          "$ref": "#/$defs/scenarioDefinition",
+          "properties": {
+            "id": {
+              "const": "C09-03"
+            },
+            "group": {
+              "const": "C09"
+            },
+            "contract": {
+              "const": "RPC lifecycle variants and the additive ACP product gate."
+            },
+            "variants": {
+              "type": "array",
+              "minItems": 13,
+              "maxItems": 13,
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "rpc-command"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "rpc-correlation"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "rpc-queue"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "rpc-dialog"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "rpc-cancel"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "rpc-eof"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "rpc-signal"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "rpc-backpressure"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "acp-stable-v1-setup"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "acp-transient-mcp"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "acp-permission-prompt"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "acp-cancellation"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "acp-cleanup"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                }
+              ],
+              "items": false
+            },
+            "cells": {
+              "const": [
+                {
+                  "variants": [
+                    "rpc-command",
+                    "rpc-correlation",
+                    "rpc-queue",
+                    "rpc-dialog",
+                    "rpc-cancel",
+                    "rpc-eof",
+                    "rpc-signal",
+                    "rpc-backpressure"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-standalone",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "linux"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                },
+                {
+                  "variants": [
+                    "acp-stable-v1-setup",
+                    "acp-transient-mcp",
+                    "acp-permission-prompt",
+                    "acp-cancellation",
+                    "acp-cleanup"
+                  ],
+                  "endpoints": [
+                    "rust-acp"
+                  ],
+                  "platforms": [
+                    "linux"
+                  ],
+                  "acceptanceKind": "product-divergence",
+                  "evidenceState": "P"
+                },
+                {
+                  "variants": [
+                    "rpc-signal",
+                    "rpc-backpressure"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-standalone",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "macos"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                },
+                {
+                  "variants": [
+                    "rpc-cancel",
+                    "rpc-eof"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-standalone",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "windows"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "group",
+            "contract",
+            "variants",
+            "cells"
+          ]
+        },
+        {
+          "$ref": "#/$defs/scenarioDefinition",
+          "properties": {
+            "id": {
+              "const": "C10-01"
+            },
+            "group": {
+              "const": "C10"
+            },
+            "contract": {
+              "const": "Fullscreen and main-screen semantic transcript layout."
+            },
+            "variants": {
+              "type": "array",
+              "minItems": 3,
+              "maxItems": 3,
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "fullscreen"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "main-screen"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "semantic-transcript-layout"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                }
+              ],
+              "items": false
+            },
+            "cells": {
+              "const": [
+                {
+                  "variants": [
+                    "fullscreen",
+                    "main-screen",
+                    "semantic-transcript-layout"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-standalone",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "linux",
+                    "macos"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "group",
+            "contract",
+            "variants",
+            "cells"
+          ]
+        },
+        {
+          "$ref": "#/$defs/scenarioDefinition",
+          "properties": {
+            "id": {
+              "const": "C10-02"
+            },
+            "group": {
+              "const": "C10"
+            },
+            "contract": {
+              "const": "Composer input, history, completion, selectors, queueing, scrolling, selection, and copy."
+            },
+            "variants": {
+              "type": "array",
+              "minItems": 9,
+              "maxItems": 9,
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "unicode-input"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "ime-input"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "history"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "completion"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "selectors"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "queue-preview"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "scroll"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "selection"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "copy"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                }
+              ],
+              "items": false
+            },
+            "cells": {
+              "const": [
+                {
+                  "variants": [
+                    "unicode-input",
+                    "ime-input",
+                    "history",
+                    "completion",
+                    "selectors",
+                    "queue-preview",
+                    "scroll",
+                    "selection",
+                    "copy"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-standalone",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "linux",
+                    "macos"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "group",
+            "contract",
+            "variants",
+            "cells"
+          ]
+        },
+        {
+          "$ref": "#/$defs/scenarioDefinition",
+          "properties": {
+            "id": {
+              "const": "C10-03"
+            },
+            "group": {
+              "const": "C10"
+            },
+            "contract": {
+              "const": "Extension and native UI plus resize, suspend, signals, and terminal restoration."
+            },
+            "variants": {
+              "type": "array",
+              "minItems": 8,
+              "maxItems": 8,
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "node-hosted-extension-ui"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "standalone-native-ui"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "standalone-js-rejection"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "resize"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "suspend"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "signal"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "terminal-restoration"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "windows-non-pty-input-exit-restore"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                }
+              ],
+              "items": false
+            },
+            "cells": {
+              "const": [
+                {
+                  "variants": [
+                    "node-hosted-extension-ui"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "linux",
+                    "macos"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                },
+                {
+                  "variants": [
+                    "standalone-native-ui"
+                  ],
+                  "endpoints": [
+                    "rust-standalone"
+                  ],
+                  "platforms": [
+                    "linux",
+                    "macos"
+                  ],
+                  "acceptanceKind": "product-divergence",
+                  "evidenceState": "P"
+                },
+                {
+                  "variants": [
+                    "standalone-js-rejection"
+                  ],
+                  "endpoints": [
+                    "rust-standalone"
+                  ],
+                  "platforms": [
+                    "linux",
+                    "macos",
+                    "windows"
+                  ],
+                  "acceptanceKind": "product-divergence",
+                  "evidenceState": "P"
+                },
+                {
+                  "variants": [
+                    "resize",
+                    "suspend",
+                    "signal",
+                    "terminal-restoration"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-standalone",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "linux",
+                    "macos"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                },
+                {
+                  "variants": [
+                    "windows-non-pty-input-exit-restore"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-standalone",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "windows"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "group",
+            "contract",
+            "variants",
+            "cells"
+          ]
+        },
+        {
+          "$ref": "#/$defs/scenarioDefinition",
+          "properties": {
+            "id": {
+              "const": "C11-01"
+            },
+            "group": {
+              "const": "C11"
+            },
+            "contract": {
+              "const": "Failed preparation and concurrent transition rollback."
+            },
+            "variants": {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "failed-preparation-rollback"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "concurrent-transition-rollback"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                }
+              ],
+              "items": false
+            },
+            "cells": {
+              "const": [
+                {
+                  "variants": [
+                    "failed-preparation-rollback",
+                    "concurrent-transition-rollback"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-standalone",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "linux"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "group",
+            "contract",
+            "variants",
+            "cells"
+          ]
+        },
+        {
+          "$ref": "#/$defs/scenarioDefinition",
+          "properties": {
+            "id": {
+              "const": "C11-02"
+            },
+            "group": {
+              "const": "C11"
+            },
+            "contract": {
+              "const": "Manager, slot, and tree close including in-flight and activated-unpublished candidates."
+            },
+            "variants": {
+              "type": "array",
+              "minItems": 5,
+              "maxItems": 5,
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "manager-close"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "slot-close"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "tree-close"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "in-flight-close"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "activated-unpublished-candidate"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                }
+              ],
+              "items": false
+            },
+            "cells": {
+              "const": [
+                {
+                  "variants": [
+                    "manager-close"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-standalone",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "linux",
+                    "macos"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                },
+                {
+                  "variants": [
+                    "slot-close",
+                    "tree-close",
+                    "in-flight-close",
+                    "activated-unpublished-candidate"
+                  ],
+                  "endpoints": [
+                    "rust-standalone",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "linux",
+                    "macos"
+                  ],
+                  "acceptanceKind": "product-divergence",
+                  "evidenceState": "P"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "group",
+            "contract",
+            "variants",
+            "cells"
+          ]
+        },
+        {
+          "$ref": "#/$defs/scenarioDefinition",
+          "properties": {
+            "id": {
+              "const": "C11-03"
+            },
+            "group": {
+              "const": "C11"
+            },
+            "contract": {
+              "const": "Dynamic mutation interleaving and complete resource cleanup."
+            },
+            "variants": {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "dynamic-mutation-interleaving"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "complete-resource-cleanup"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                }
+              ],
+              "items": false
+            },
+            "cells": {
+              "const": [
+                {
+                  "variants": [
+                    "dynamic-mutation-interleaving",
+                    "complete-resource-cleanup"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-standalone",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "linux"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                },
+                {
+                  "variants": [
+                    "complete-resource-cleanup"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-standalone",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "macos"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "group",
+            "contract",
+            "variants",
+            "cells"
+          ]
+        },
+        {
+          "$ref": "#/$defs/scenarioDefinition",
+          "properties": {
+            "id": {
+              "const": "C12-01"
+            },
+            "group": {
+              "const": "C12"
+            },
+            "contract": {
+              "const": "Standalone and Node host selection including stale binding and explicit extension behavior."
+            },
+            "variants": {
+              "type": "array",
+              "minItems": 4,
+              "maxItems": 4,
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "standalone-host-selection"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "node-host-selection"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "stale-binding"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "explicit-extension-behavior"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                }
+              ],
+              "items": false
+            },
+            "cells": {
+              "const": [
+                {
+                  "variants": [
+                    "standalone-host-selection"
+                  ],
+                  "endpoints": [
+                    "rust-standalone"
+                  ],
+                  "platforms": [
+                    "linux",
+                    "macos",
+                    "windows"
+                  ],
+                  "acceptanceKind": "product-divergence",
+                  "evidenceState": "P"
+                },
+                {
+                  "variants": [
+                    "node-host-selection",
+                    "stale-binding"
+                  ],
+                  "endpoints": [
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "linux",
+                    "macos",
+                    "windows"
+                  ],
+                  "acceptanceKind": "product-divergence",
+                  "evidenceState": "P"
+                },
+                {
+                  "variants": [
+                    "explicit-extension-behavior"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "linux",
+                    "macos",
+                    "windows"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "group",
+            "contract",
+            "variants",
+            "cells"
+          ]
+        },
+        {
+          "$ref": "#/$defs/scenarioDefinition",
+          "properties": {
+            "id": {
+              "const": "C12-02"
+            },
+            "group": {
+              "const": "C12"
+            },
+            "contract": {
+              "const": "Release version, artifact, libc, and manifest consistency plus offline environment restoration."
+            },
+            "variants": {
+              "type": "array",
+              "minItems": 5,
+              "maxItems": 5,
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "release-version-consistency"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "release-artifact-consistency"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "libc-consistency"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "release-manifest-consistency"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/variantDefinition",
+                  "properties": {
+                    "id": {
+                      "const": "offline-environment-restoration"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                }
+              ],
+              "items": false
+            },
+            "cells": {
+              "const": [
+                {
+                  "variants": [
+                    "release-version-consistency",
+                    "release-artifact-consistency",
+                    "libc-consistency",
+                    "release-manifest-consistency"
+                  ],
+                  "endpoints": [
+                    "rust-standalone",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "linux",
+                    "macos",
+                    "windows"
+                  ],
+                  "acceptanceKind": "product-divergence",
+                  "evidenceState": "P"
+                },
+                {
+                  "variants": [
+                    "offline-environment-restoration"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "linux",
+                    "macos",
+                    "windows"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "group",
+            "contract",
+            "variants",
+            "cells"
+          ]
+        }
+      ],
+      "items": false
     }
   },
   "$defs": {
@@ -639,8 +5548,7 @@
             "shell-exit",
             "shell-timeout",
             "shell-cancel",
-            "descendant-cleanup",
-            "powershell"
+            "descendant-cleanup"
           ],
           "endpoints": [
             "legacy-node",

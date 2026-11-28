@@ -557,8 +557,7 @@
             "shell-exit",
             "shell-timeout",
             "shell-cancel",
-            "descendant-cleanup",
-            "powershell"
+            "descendant-cleanup"
           ],
           "endpoints": [
             "legacy-node",

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import test from "node:test";
+import { isDeepStrictEqual } from "node:util";
 import { fileURLToPath } from "node:url";
 
 import {
@@ -241,7 +242,14 @@ for (const scenarioId of ["C01-01", "C01-02", "C01-03", "C01-04", "C03-01", "C03
 }
 
 expectedCoverage["C03-01"].push(declaration(allVariants("C03-01"), DUAL_ENDPOINTS, ["windows"]));
-expectedCoverage["C03-03"].push(declaration(["powershell"], DUAL_ENDPOINTS, ["windows"]));
+expectedCoverage["C03-03"] = [
+  declaration(
+    allVariants("C03-03").filter((variantId) => variantId !== "powershell"),
+    DUAL_ENDPOINTS,
+    ["linux", "macos"],
+  ),
+  declaration(["powershell"], DUAL_ENDPOINTS, ["windows"]),
+];
 expectedCoverage["C05-02"].push(declaration(allVariants("C05-02"), DUAL_ENDPOINTS, ["macos", "windows"]));
 expectedCoverage["C05-04"].push(declaration(["fake-oauth"], DUAL_ENDPOINTS, ["macos"]));
 expectedCoverage["C06-02"].push(declaration(allVariants("C06-02"), DUAL_ENDPOINTS, ["macos"]));
@@ -351,6 +359,36 @@ function clone(value) {
   return structuredClone(value);
 }
 
+function standardSchemaAssertsMatrix(schema, manifest) {
+  const scenarioArraySchema = schema.properties.scenarios;
+  if (scenarioArraySchema.items !== false) return false;
+  if (!Array.isArray(scenarioArraySchema.prefixItems)) return false;
+  if (scenarioArraySchema.prefixItems.length !== manifest.scenarios.length) return false;
+  if (scenarioArraySchema.minItems !== manifest.scenarios.length) return false;
+  if (scenarioArraySchema.maxItems !== manifest.scenarios.length) return false;
+
+  return scenarioArraySchema.prefixItems.every((scenarioSchema, scenarioIndex) => {
+    const scenario = manifest.scenarios[scenarioIndex];
+    const properties = scenarioSchema.properties;
+    const variantSchema = properties?.variants;
+
+    if (properties?.id?.const !== scenario.id) return false;
+    if (properties?.group?.const !== scenario.group) return false;
+    if (properties?.contract?.const !== scenario.contract) return false;
+    if (!isDeepStrictEqual(properties?.cells?.const, scenario.cells)) return false;
+    if (variantSchema?.items !== false) return false;
+    if (!Array.isArray(variantSchema?.prefixItems)) return false;
+    if (variantSchema.prefixItems.length !== scenario.variants.length) return false;
+    if (variantSchema.minItems !== scenario.variants.length) return false;
+    if (variantSchema.maxItems !== scenario.variants.length) return false;
+
+    return variantSchema.prefixItems.every(
+      (itemSchema, variantIndex) =>
+        itemSchema.properties?.id?.const === scenario.variants[variantIndex].id,
+    );
+  });
+}
+
 async function loadedManifest() {
   return loadManifest(manifestPath);
 }
@@ -398,14 +436,20 @@ test("every named variant expands to all declared endpoint and platform cells", 
   assert.deepEqual(cells, expectedCells);
 });
 
-test("required-cell expansion keeps canonical order across equivalent declarations", async () => {
+test("PowerShell cells are required only on Windows", async () => {
+  const powershellCells = expandRequiredCells(await loadedManifest()).filter(
+    ({ scenarioId, variantId }) => scenarioId === "C03-03" && variantId === "powershell",
+  );
+
+  assert.equal(powershellCells.length, 3);
+  assert.deepEqual([...new Set(powershellCells.map(({ platform }) => platform))], ["windows"]);
+});
+
+test("runtime validation rejects noncanonical cell declarations", async () => {
   const manifest = clone(await loadedManifest());
   manifest.scenarios.find(({ id }) => id === "C08-01").cells.reverse();
 
-  assert.deepEqual(
-    expandRequiredCells(manifest),
-    expandRequiredCells(await loadedManifest()),
-  );
+  assert.throws(() => validateManifest(manifest), /cells must use the canonical binding declarations/);
 });
 
 test("committed JSON Schema describes the same public manifest contract", async () => {
@@ -436,7 +480,42 @@ test("committed JSON Schema describes the same public manifest contract", async 
     "timestamps",
     "loopback-ports",
   ]);
+  assert.equal(schema.properties.scenarios.items, false);
+  assert.equal(schema.properties.scenarios.prefixItems.length, 48);
+  assert.equal(standardSchemaAssertsMatrix(schema, await loadedManifest()), true);
   assert.equal(schema["x-requiredScenarioMatrix"].length, 48);
+});
+
+test("standard schema assertions and runtime reject the same matrix mutations", async () => {
+  const schema = JSON.parse(await readFile(schemaPath, "utf8"));
+  const mutations = [
+    {
+      name: "duplicate scenario ID",
+      mutate(manifest) {
+        manifest.scenarios[1].id = manifest.scenarios[0].id;
+      },
+    },
+    {
+      name: "missing mandatory variant",
+      mutate(manifest) {
+        manifest.scenarios.find(({ id }) => id === "C02-01").variants.pop();
+      },
+    },
+    {
+      name: "missing canonical cell declaration",
+      mutate(manifest) {
+        manifest.scenarios.find(({ id }) => id === "C08-01").cells.pop();
+      },
+    },
+  ];
+
+  for (const mutation of mutations) {
+    const manifest = clone(await loadedManifest());
+    mutation.mutate(manifest);
+
+    assert.equal(standardSchemaAssertsMatrix(schema, manifest), false, mutation.name);
+    assert.throws(() => validateManifest(manifest), TypeError, mutation.name);
+  }
 });
 
 test("validation rejects a missing definition", async () => {
