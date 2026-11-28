@@ -19,7 +19,7 @@ impl JsonBuffer {
         &self.0
     }
 
-    fn shares_storage_with(&self, other: &Self) -> bool {
+    pub(crate) fn shares_storage_with(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
 }
@@ -137,9 +137,76 @@ impl JsonDocument {
         self.source.shares_storage_with(&other.source)
     }
 
+    /// Copies this physical document into an independent flat allocation.
+    ///
+    /// Callers own the retention-ratio decision; this operation only enforces the selected
+    /// operation budget and preserves the exact document and root-value ranges.
+    pub fn detached_copy(&self, budget: &mut JsonBudget) -> Result<Self, JsonError> {
+        let length = u64::try_from(self.document_range.len())
+            .expect("JSON document length must fit u64 on supported targets");
+        budget.admit_output(length)?;
+        budget.charge_work(1)?;
+        budget.checkpoint()?;
+        let mut detached = Vec::with_capacity(self.document_range.len());
+        for chunk in self.as_document_bytes().chunks(4 * 1024) {
+            budget
+                .charge_work(u64::try_from(chunk.len()).expect("JSON copy chunk must fit u64"))?;
+            budget.checkpoint()?;
+            detached.extend_from_slice(chunk);
+        }
+
+        let value_start = self
+            .value_range
+            .start
+            .checked_sub(self.document_range.start)
+            .ok_or_else(|| JsonError::new(JsonErrorKind::InvalidRange, None))?;
+        let value_end = self
+            .value_range
+            .end
+            .checked_sub(self.document_range.start)
+            .ok_or_else(|| JsonError::new(JsonErrorKind::InvalidRange, None))?;
+        let source = JsonBuffer::from_vec(detached);
+        Ok(Self::from_validated_parts(
+            source,
+            0..self.document_range.len(),
+            value_start..value_end,
+            self.root_kind,
+        ))
+    }
+
     /// Compares the exact root value bytes.
     pub fn wire_eq(&self, other: &Self) -> bool {
         self.as_value_bytes() == other.as_value_bytes()
+    }
+
+    pub(crate) fn source(&self) -> &JsonBuffer {
+        &self.source
+    }
+
+    pub(crate) fn source_bytes(&self) -> &[u8] {
+        self.source.as_bytes()
+    }
+
+    pub(crate) fn document_range(&self) -> Range<usize> {
+        self.document_range.clone()
+    }
+
+    pub(crate) fn value_range(&self) -> Range<usize> {
+        self.value_range.clone()
+    }
+
+    pub(crate) fn from_validated_parts(
+        source: JsonBuffer,
+        document_range: Range<usize>,
+        value_range: Range<usize>,
+        root_kind: JsonKind,
+    ) -> Self {
+        Self {
+            source,
+            document_range,
+            value_range,
+            root_kind,
+        }
     }
 }
 
