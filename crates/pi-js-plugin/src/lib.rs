@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use pi_core::session::CompactionEntry;
+use pi_core::session::{AgentMessage, CompactionEntry, CompactionSettings, SharedSessionRecord};
 use pi_core::{
     AbortSignal, AssistantMessage, AssistantStreamId, ContentBlock, CustomMessage,
     CustomMessageContent, ImageContent, Message, PluginId, RunId, StreamEvent, ToolCallId,
@@ -41,6 +41,93 @@ use serde_json::{Value, json};
 
 static NEXT_JS_INVOCATION_ID: AtomicU64 = AtomicU64::new(1);
 const SESSION_PLUGIN_JSON_MAX_DEPTH: usize = 1024;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BoundaryBeforeSettleEventRef<'a> {
+    #[serde(flatten)]
+    state: &'a pi_plugin::BoundaryState,
+    #[serde(rename = "type")]
+    event_type: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BoundaryTurnEventRef<'a> {
+    #[serde(flatten)]
+    state: &'a pi_plugin::BoundaryState,
+    #[serde(rename = "type")]
+    event_type: &'static str,
+    turn_index: u64,
+    message: &'a Arc<AssistantMessage>,
+    tool_results: &'a [pi_core::ToolResultMessage],
+    message_entry_id: &'a Option<String>,
+    tool_result_entry_ids: &'a [String],
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct JsFileOperationsRef<'a> {
+    read: Vec<&'a str>,
+    written: Vec<&'a str>,
+    edited: Vec<&'a str>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct JsCompactionPreparationRef<'a> {
+    first_kept_entry_id: Option<&'a str>,
+    messages_to_summarize: &'a [AgentMessage],
+    turn_prefix_messages: &'a [AgentMessage],
+    retained_tail: &'a [AgentMessage],
+    is_split_turn: bool,
+    tokens_before: u64,
+    previous_summary: Option<&'a str>,
+    #[serde(rename = "fileOps")]
+    file_operations: JsFileOperationsRef<'a>,
+    settings: &'a CompactionSettings,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct JsSessionBeforeCompactEventRef<'a> {
+    #[serde(rename = "type")]
+    event_type: &'static str,
+    preparation: JsCompactionPreparationRef<'a>,
+    branch_entries: &'a [SharedSessionRecord],
+    custom_instructions: Option<&'a str>,
+    reason: pi_core::session::CompactionReason,
+    will_retry: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct JsTreePreparationRef<'a> {
+    target_id: Option<&'a str>,
+    old_leaf_id: Option<&'a str>,
+    common_ancestor_id: Option<&'a str>,
+    entries_to_summarize: &'a [SharedSessionRecord],
+    user_wants_summary: bool,
+    custom_instructions: Option<&'a str>,
+    replace_instructions: bool,
+    label: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct JsSessionBeforeTreeEventRef<'a> {
+    #[serde(rename = "type")]
+    event_type: &'static str,
+    preparation: JsTreePreparationRef<'a>,
+}
+
+fn hook_invocation_payload(name: &str, context: Value, event: Value) -> Value {
+    let mut payload = serde_json::Map::new();
+    payload.insert("hook".to_string(), Value::String(name.to_string()));
+    payload.insert("context".to_string(), context);
+    payload.insert("event".to_string(), event);
+    Value::Object(payload)
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1869,7 +1956,7 @@ impl JsPlugin {
             .invoke(
                 &hook.callback_id,
                 JsInvocationKind::AgentHook,
-                json!({ "hook": name, "context": context, "event": event }),
+                hook_invocation_payload(name, context, event),
                 native_context,
                 Some(signal),
             )
@@ -2565,11 +2652,32 @@ impl Plugin for JsPlugin {
         let Some(hook) = hook else {
             return Ok(pi_plugin::BoundaryResult::default());
         };
-        let mut payload =
-            pi_core::json::to_value_with_max_depth(event.state(), SESSION_PLUGIN_JSON_MAX_DEPTH)
-                .map_err(|error| {
-                    hook.failure(name, format!("invalid {name} event payload: {error}"))
-                })?;
+        let mut payload = match &event {
+            pi_plugin::SessionBoundaryEvent::TurnEnd(turn) => {
+                pi_core::json::to_value_with_max_depth(
+                    &BoundaryTurnEventRef {
+                        state: event.state(),
+                        event_type: "turn_end",
+                        turn_index: turn.turn_index,
+                        message: &turn.message,
+                        tool_results: &turn.tool_results,
+                        message_entry_id: &turn.message_entry_id,
+                        tool_result_entry_ids: &turn.tool_result_entry_ids,
+                    },
+                    SESSION_PLUGIN_JSON_MAX_DEPTH,
+                )
+            }
+            pi_plugin::SessionBoundaryEvent::BeforeSettle(_) => {
+                pi_core::json::to_value_with_max_depth(
+                    &BoundaryBeforeSettleEventRef {
+                        state: event.state(),
+                        event_type: "agent_before_settle",
+                    },
+                    SESSION_PLUGIN_JSON_MAX_DEPTH,
+                )
+            }
+        }
+        .map_err(|error| hook.failure(name, format!("invalid {name} event payload: {error}")))?;
         // Native contracts retain typed v4 records; only the JS adapter projects Pi's wire view.
         if let Some(entries) = payload["context"]["contextEntries"].as_array_mut() {
             for entry in entries {
@@ -2591,14 +2699,6 @@ impl Plugin for JsPlugin {
                 }
             }
         }
-        payload["type"] = json!(name);
-        if let pi_plugin::SessionBoundaryEvent::TurnEnd(turn) = event {
-            payload["turnIndex"] = json!(turn.turn_index);
-            payload["message"] = json!(turn.message);
-            payload["toolResults"] = json!(turn.tool_results);
-            payload["messageEntryId"] = json!(turn.message_entry_id);
-            payload["toolResultEntryIds"] = json!(turn.tool_result_entry_ids);
-        }
         let context = context
             .for_adapter_plugin(hook.plugin_id.clone())
             .with_diagnostic_source(hook.source_path.clone());
@@ -2618,6 +2718,9 @@ impl Plugin for JsPlugin {
         if result.is_null() {
             return Ok(pi_plugin::BoundaryResult::default());
         }
+        let encoded_result =
+            pi_core::json::to_vec_with_max_depth(&result, SESSION_PLUGIN_JSON_MAX_DEPTH)
+                .map_err(|error| hook.failure(name, format!("invalid {name} result: {error}")))?;
         if result
             .get("entries")
             .is_some_and(|entries| !entries.is_array())
@@ -2633,11 +2736,8 @@ impl Plugin for JsPlugin {
                 continue_run,
             });
         }
-        let result = pi_core::json::to_vec_with_max_depth(&result, SESSION_PLUGIN_JSON_MAX_DEPTH)
-            .and_then(|result| {
-                pi_core::json::from_slice_with_max_depth(&result, SESSION_PLUGIN_JSON_MAX_DEPTH)
-            });
-        result.map_err(|error| hook.failure(name, format!("invalid {name} result: {error}")))
+        pi_core::json::from_slice_with_max_depth(&encoded_result, SESSION_PLUGIN_JSON_MAX_DEPTH)
+            .map_err(|error| hook.failure(name, format!("invalid {name} result: {error}")))
     }
 
     fn boundary_hook_finished(&self, dispatch_id: u64) {
@@ -3077,8 +3177,29 @@ impl Plugin for JsPlugin {
         event: &SessionBeforeCompactEvent,
     ) -> Result<Option<SessionBeforeCompactResult>, PluginError> {
         let preparation = &event.preparation;
-        let branch_entries = pi_core::json::to_value_with_max_depth(
-            &event.branch_entries,
+        let event_value = pi_core::json::to_value_with_max_depth(
+            &JsSessionBeforeCompactEventRef {
+                event_type: "session_before_compact",
+                preparation: JsCompactionPreparationRef {
+                    first_kept_entry_id: preparation.first_kept_entry_id.as_deref(),
+                    messages_to_summarize: &preparation.messages_to_summarize,
+                    turn_prefix_messages: &preparation.turn_prefix_messages,
+                    retained_tail: &preparation.retained_tail,
+                    is_split_turn: preparation.is_split_turn,
+                    tokens_before: preparation.tokens_before,
+                    previous_summary: preparation.previous_summary.as_deref(),
+                    file_operations: JsFileOperationsRef {
+                        read: sorted_strings(&preparation.file_ops.read),
+                        written: sorted_strings(&preparation.file_ops.written),
+                        edited: sorted_strings(&preparation.file_ops.edited),
+                    },
+                    settings: &preparation.settings,
+                },
+                branch_entries: &event.branch_entries,
+                custom_instructions: event.custom_instructions.as_deref(),
+                reason: event.reason,
+                will_retry: event.will_retry,
+            },
             SESSION_PLUGIN_JSON_MAX_DEPTH,
         )
         .map_err(invalid_session_result)?;
@@ -3086,28 +3207,7 @@ impl Plugin for JsPlugin {
             .session_invoke(
                 "session_before_compact",
                 context,
-                json!({
-                    "type": "session_before_compact",
-                    "preparation": {
-                        "firstKeptEntryId": preparation.first_kept_entry_id,
-                        "messagesToSummarize": preparation.messages_to_summarize,
-                        "turnPrefixMessages": preparation.turn_prefix_messages,
-                        "retainedTail": preparation.retained_tail,
-                        "isSplitTurn": preparation.is_split_turn,
-                        "tokensBefore": preparation.tokens_before,
-                        "previousSummary": preparation.previous_summary,
-                        "fileOps": {
-                            "read": sorted_strings(&preparation.file_ops.read),
-                            "written": sorted_strings(&preparation.file_ops.written),
-                            "edited": sorted_strings(&preparation.file_ops.edited),
-                        },
-                        "settings": preparation.settings,
-                    },
-                    "branchEntries": branch_entries,
-                    "customInstructions": event.custom_instructions,
-                    "reason": event.reason,
-                    "willRetry": event.will_retry,
-                }),
+                event_value,
                 Some(&event.signal),
                 true,
             )
@@ -3194,8 +3294,21 @@ impl Plugin for JsPlugin {
         context: &SessionPluginContext,
         event: &SessionBeforeTreeEvent,
     ) -> Result<Option<SessionBeforeTreeResult>, PluginError> {
-        let entries_to_summarize = pi_core::json::to_value_with_max_depth(
-            &event.preparation.entries_to_summarize,
+        let preparation = &event.preparation;
+        let event_value = pi_core::json::to_value_with_max_depth(
+            &JsSessionBeforeTreeEventRef {
+                event_type: "session_before_tree",
+                preparation: JsTreePreparationRef {
+                    target_id: preparation.target_id.as_deref(),
+                    old_leaf_id: preparation.old_leaf_id.as_deref(),
+                    common_ancestor_id: preparation.common_ancestor_id.as_deref(),
+                    entries_to_summarize: &preparation.entries_to_summarize,
+                    user_wants_summary: preparation.user_wants_summary,
+                    custom_instructions: preparation.custom_instructions.as_deref(),
+                    replace_instructions: preparation.replace_instructions,
+                    label: preparation.label.as_deref(),
+                },
+            },
             SESSION_PLUGIN_JSON_MAX_DEPTH,
         )
         .map_err(invalid_session_result)?;
@@ -3203,19 +3316,7 @@ impl Plugin for JsPlugin {
             .session_invoke(
                 "session_before_tree",
                 context,
-                json!({
-                    "type": "session_before_tree",
-                    "preparation": {
-                        "targetId": event.preparation.target_id,
-                        "oldLeafId": event.preparation.old_leaf_id,
-                        "commonAncestorId": event.preparation.common_ancestor_id,
-                        "entriesToSummarize": entries_to_summarize,
-                        "userWantsSummary": event.preparation.user_wants_summary,
-                        "customInstructions": event.preparation.custom_instructions,
-                        "replaceInstructions": event.preparation.replace_instructions,
-                        "label": event.preparation.label,
-                    },
-                }),
+                event_value,
                 Some(&event.signal),
                 true,
             )
@@ -3670,20 +3771,30 @@ impl JsPlugin {
     ) -> Result<Value, PluginError> {
         let mut last = Value::Null;
         let hooks = self.session_hook_snapshot(name).await?;
-        for hook in &hooks {
+        let mut event = Some(event);
+        for (index, hook) in hooks.iter().enumerate() {
             let callback_context = context
                 .for_adapter_plugin(hook.plugin_id.clone())
                 .with_diagnostic_source(hook.source_path.clone());
+            let callback_event = if index + 1 == hooks.len() {
+                event.take().expect("last JavaScript session hook event")
+            } else {
+                pi_core::json::clone_with_max_depth(
+                    event.as_ref().expect("JavaScript session hook event"),
+                    SESSION_PLUGIN_JSON_MAX_DEPTH,
+                )
+                .map_err(invalid_session_result)?
+            };
             let result = match self
                 .lease
                 .invoke(
                     &hook.callback_id,
                     JsInvocationKind::SessionHook,
-                    json!({
-                        "hook": name,
-                        "context": session_context_value(&callback_context),
-                        "event": event,
-                    }),
+                    hook_invocation_payload(
+                        name,
+                        session_context_value(&callback_context),
+                        callback_event,
+                    ),
                     callback_context.plugin_context_handle(),
                     signal,
                 )

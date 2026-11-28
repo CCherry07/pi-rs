@@ -144,7 +144,8 @@ fn entry_views_and_tree_nodes_clone_without_copying_raw_values() {
                 Arc::clone(&record),
                 SessionEntryKind::Custom,
                 Arc::clone(&raw),
-            );
+            )
+            .expect("validated shared entry view");
             let view_clone = view.clone();
 
             assert!(Arc::ptr_eq(
@@ -192,6 +193,68 @@ fn entry_views_and_tree_nodes_clone_without_copying_raw_values() {
                     .shared_record()
                     .expect("cloned snapshot canonical record"),
             ));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn entry_view_admission_rejects_over_limit_values_before_ownership_can_diverge() {
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            let error = SessionEntryView::new(
+                "entry-over-limit".to_string(),
+                None,
+                42,
+                SessionEntryKind::Custom,
+                nested_value(PLUGIN_DOCUMENT_MAX_DEPTH + 1),
+            )
+            .expect_err("owned raw values beyond the plugin bound must be rejected");
+            assert!(error.to_string().contains("limit of 1024"));
+
+            let record = custom_record(json!({"accepted": true}));
+            let error = SessionEntryView::from_shared_record(
+                Arc::clone(&record),
+                SessionEntryKind::Custom,
+                Arc::new(nested_value(PLUGIN_DOCUMENT_MAX_DEPTH + 1)),
+            )
+            .expect_err("shared raw values beyond the plugin bound must be rejected");
+            assert!(error.to_string().contains("limit of 1024"));
+
+            let accepted = nested_value(DEEP_VALUE_DEPTH);
+            let expected = to_vec_with_max_depth(&accepted, PLUGIN_DOCUMENT_MAX_DEPTH).unwrap();
+            let unique = SessionEntryView::new(
+                "entry-unique".to_string(),
+                None,
+                42,
+                SessionEntryKind::Custom,
+                accepted,
+            )
+            .expect("accepted unique raw value");
+            assert_eq!(
+                to_vec_with_max_depth(&unique.into_raw(), PLUGIN_DOCUMENT_MAX_DEPTH).unwrap(),
+                expected,
+            );
+
+            let shared = SessionEntryView::new(
+                "entry-shared".to_string(),
+                None,
+                42,
+                SessionEntryKind::Custom,
+                nested_value(DEEP_VALUE_DEPTH),
+            )
+            .expect("accepted shared raw value");
+            let shared_clone = shared.clone();
+            assert_eq!(
+                to_vec_with_max_depth(&shared_clone.into_raw(), PLUGIN_DOCUMENT_MAX_DEPTH).unwrap(),
+                expected,
+            );
+            assert_eq!(
+                to_vec_with_max_depth(&shared.into_raw(), PLUGIN_DOCUMENT_MAX_DEPTH).unwrap(),
+                expected,
+            );
         })
         .unwrap()
         .join()

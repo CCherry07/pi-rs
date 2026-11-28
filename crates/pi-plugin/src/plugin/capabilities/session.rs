@@ -496,8 +496,9 @@ impl SessionEntryView {
         timestamp_ms: i64,
         kind: SessionEntryKind,
         raw: Value,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, serde_json::Error> {
+        pi_core::json::to_vec_with_max_depth(&raw, SESSION_PLUGIN_JSON_MAX_DEPTH)?;
+        Ok(Self {
             inner: Arc::new(SessionEntryViewInner {
                 shared_record: None,
                 id,
@@ -506,7 +507,7 @@ impl SessionEntryView {
                 kind,
                 raw: Arc::new(raw),
             }),
-        }
+        })
     }
 
     #[doc(hidden)]
@@ -514,8 +515,9 @@ impl SessionEntryView {
         record: SharedSessionRecord,
         kind: SessionEntryKind,
         raw: Arc<Value>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, serde_json::Error> {
+        pi_core::json::to_vec_with_max_depth(raw.as_ref(), SESSION_PLUGIN_JSON_MAX_DEPTH)?;
+        Ok(Self {
             inner: Arc::new(SessionEntryViewInner {
                 id: record.id.clone(),
                 parent_id: record.parent_id.clone(),
@@ -524,7 +526,7 @@ impl SessionEntryView {
                 kind,
                 raw,
             }),
-        }
+        })
     }
 
     pub fn id(&self) -> &str {

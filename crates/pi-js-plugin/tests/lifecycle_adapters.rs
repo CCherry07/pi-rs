@@ -4,8 +4,12 @@ use async_trait::async_trait;
 use pi_core::{
     AbortHandle, AssistantMessage, AssistantStream, AssistantStreamId, AssistantStreamView,
     ContentBlock, CustomMessageContent, ImageContent, Message, ModelId, PluginId, ProviderId,
-    RunId, StopReason, StreamEvent, TextContent, ToolResultMessage, Usage, UserMessage,
-    session::{ContextEditEntry, CustomEntry, CustomMessageEntry},
+    RunId, StopReason, StreamEvent, TextContent, ToolCall, ToolCallId, ToolResultMessage, Usage,
+    UserMessage,
+    session::{
+        CompactionPreparation, CompactionSettings, ContextEditEntry, CustomEntry,
+        CustomMessageEntry, FileOperations, SessionEntry, SessionRecord,
+    },
 };
 use pi_js_plugin::{
     ExtensionContextQuery, JsAgentPluginManifest, JsCallbackDispatcher, JsCallbackError,
@@ -15,15 +19,17 @@ use pi_js_plugin::{
     PluginContextScope, execute_context_query,
 };
 use pi_plugin::{
-    AgentSettledEvent, BeforeAgentStartEvent, BeforeProviderRequestEvent, CommandContext,
-    CommandOutcome, InputEvent, InputPatch, InputSource, InputStreamingBehavior, MessageEndEvent,
-    MessageUpdateEvent, ModelsContextAccess, PluginContext, PluginContextEpoch, PluginContextError,
+    AgentHook, AgentPluginContext, AgentSettledEvent, BeforeAgentStartEvent,
+    BeforeProviderRequestEvent, BoundaryState, CommandContext, CommandOutcome, InputEvent,
+    InputPatch, InputSource, InputStreamingBehavior, MessageEndEvent, MessageUpdateEvent,
+    ModelsContextAccess, PluginContext, PluginContextEpoch, PluginContextError,
     PluginContextHandle, PresentationMode, ProviderPluginContext, RegistriesBuilder,
-    SessionContextAccess, TurnEndEvent, TurnStartEvent, UiContextAccess,
+    SessionBoundaryEvent, SessionContextAccess, TurnEndEvent, TurnStartEvent, UiContextAccess,
 };
 use pi_plugin::{
-    SessionBeforeSwitchEvent, SessionDispatchContext, SessionIdentity, SessionPluginContext,
-    SessionStartEvent, SessionStartReason, SessionSwitchReason,
+    SessionBeforeCompactEvent, SessionBeforeSwitchEvent, SessionBeforeTreeEvent,
+    SessionDispatchContext, SessionIdentity, SessionPluginContext, SessionStartEvent,
+    SessionStartReason, SessionSwitchReason, TreePreparation,
 };
 use serde_json::{Value, json};
 
@@ -1043,6 +1049,35 @@ async fn observer_hooks_share_one_generation_batch_and_one_compact_stream_encodi
     }));
 }
 
+const PLUGIN_DOCUMENT_MAX_DEPTH: usize = 1024;
+
+fn nested_value(depth: usize) -> Value {
+    (0..depth).fold(json!("leaf"), |value, _| Value::Array(vec![value]))
+}
+
+fn deep_custom_record(id: &str, depth: usize) -> Arc<SessionRecord> {
+    Arc::new(SessionRecord {
+        id: id.to_string(),
+        seq: 1,
+        parent_id: None,
+        timestamp_ms: 42,
+        entry: Arc::new(SessionEntry::Custom(CustomEntry {
+            custom_type: "deep".to_string(),
+            data: Some(nested_value(depth)),
+        })),
+    })
+}
+
+fn assert_nested_leaf(mut value: &Value, depth: usize) {
+    for _ in 0..depth {
+        value = value
+            .as_array()
+            .and_then(|values| values.first())
+            .expect("one nested array level");
+    }
+    assert_eq!(value.as_str(), Some("leaf"));
+}
+
 struct BoundaryDispatcher;
 #[async_trait]
 impl JsCallbackDispatcher for BoundaryDispatcher {
@@ -1142,6 +1177,432 @@ fn boundary_draft_constructors_keep_javascript_wire_objects() {
                 "usage": null
             }
         ])
+    );
+}
+
+struct OverLimitBoundaryDispatcher;
+
+#[async_trait]
+impl JsCallbackDispatcher for OverLimitBoundaryDispatcher {
+    async fn invoke(
+        &self,
+        invocation: JsInvocation,
+        _: PluginContextHandle,
+    ) -> Result<Value, JsCallbackError> {
+        assert_eq!(invocation.callback_id, "boundary:over-limit");
+        let mut malformed_entries = serde_json::Map::new();
+        malformed_entries.insert(
+            "deep".to_string(),
+            nested_value(PLUGIN_DOCUMENT_MAX_DEPTH + 1),
+        );
+        let mut result = serde_json::Map::new();
+        result.insert("entries".to_string(), Value::Object(malformed_entries));
+        Ok(Value::Object(result))
+    }
+}
+
+#[tokio::test]
+async fn malformed_non_array_boundary_entries_are_depth_checked_before_becoming_invalid_drafts() {
+    let generation = JsPluginGeneration::prepare(
+        JsGenerationManifest {
+            generation_id: "over-limit-boundary".into(),
+            dynamic_hooks: false,
+            agent_plugins: vec![JsAgentPluginManifest {
+                id: "extension".into(),
+                tools: vec![],
+                commands: vec![],
+                hooks: vec![JsHookManifest {
+                    name: "agent_before_settle".into(),
+                    callback_id: "boundary:over-limit".into(),
+                }],
+            }],
+            provider_plugins: vec![],
+            provider_registrations: vec![],
+            mcp_server_registrations: vec![],
+            session_plugins: vec![],
+            diagnostics: vec![],
+        },
+        Arc::new(OverLimitBoundaryDispatcher),
+    )
+    .unwrap();
+    let (driver, _) = RegistriesBuilder::new()
+        .register_plugins(generation.plugins())
+        .unwrap();
+    let (_, signal) = AbortHandle::new();
+
+    let result = driver
+        .dispatch_boundary(
+            &RunId::new("run"),
+            std::path::Path::new("."),
+            &signal,
+            None,
+            pi_plugin::AgentActivityOutcome::Completed,
+            |_| Ok(pi_plugin::BoundaryContextPreview::default()),
+        )
+        .await;
+
+    assert!(result.entries.expect("final boundary entries").is_empty());
+    assert!(driver.diagnostics().iter().any(|diagnostic| {
+        diagnostic.hook.as_str() == "agent_before_settle"
+            && diagnostic.message.contains("limit of 1024")
+    }));
+}
+
+struct DeepLifecycleDispatcher;
+
+#[async_trait]
+impl JsCallbackDispatcher for DeepLifecycleDispatcher {
+    async fn invoke(
+        &self,
+        invocation: JsInvocation,
+        _: PluginContextHandle,
+    ) -> Result<Value, JsCallbackError> {
+        const DEPTH: usize = 1000;
+        let event = &invocation.payload["event"];
+        match invocation.callback_id.as_str() {
+            "deep:turn" => {
+                assert_eq!(event["type"], "turn_end");
+                assert_eq!(event["turnIndex"], 1);
+                assert_eq!(event["messageEntryId"], "message-entry");
+                assert_eq!(event["toolResultEntryIds"], json!(["tool-entry"]));
+                assert_nested_leaf(&event["message"]["content"][1]["arguments"], DEPTH);
+                assert_nested_leaf(&event["toolResults"][0]["details"], DEPTH);
+            }
+            "deep:compact" => {
+                assert_eq!(event["type"], "session_before_compact");
+                assert_eq!(event["reason"], "manual");
+                assert_eq!(event["willRetry"], false);
+                assert!(event["customInstructions"].is_null());
+                assert!(event["preparation"].get("fileOps").is_some());
+                assert!(event["preparation"].get("fileOperations").is_none());
+                assert_eq!(event["branchEntries"][0]["type"], "custom");
+                assert_nested_leaf(&event["branchEntries"][0]["data"], DEPTH);
+            }
+            "deep:tree" => {
+                assert_eq!(event["type"], "session_before_tree");
+                assert_eq!(event["preparation"]["userWantsSummary"], false);
+                assert_eq!(event["preparation"]["replaceInstructions"], false);
+                assert!(event["preparation"]["label"].is_null());
+                assert_eq!(
+                    event["preparation"]["entriesToSummarize"][0]["type"],
+                    "custom"
+                );
+                assert_nested_leaf(
+                    &event["preparation"]["entriesToSummarize"][0]["data"],
+                    DEPTH,
+                );
+            }
+            callback => panic!("unexpected deep lifecycle callback: {callback}"),
+        }
+        Ok(Value::Null)
+    }
+}
+
+#[tokio::test]
+async fn deep_lifecycle_values_cross_the_javascript_adapter_through_bounded_event_projection() {
+    const DEPTH: usize = 1000;
+    let generation = JsPluginGeneration::prepare(
+        JsGenerationManifest {
+            generation_id: "deep-lifecycle".into(),
+            dynamic_hooks: false,
+            agent_plugins: vec![JsAgentPluginManifest {
+                id: "extension".into(),
+                tools: vec![],
+                commands: vec![],
+                hooks: vec![JsHookManifest {
+                    name: "turn_end".into(),
+                    callback_id: "deep:turn".into(),
+                }],
+            }],
+            provider_plugins: vec![],
+            provider_registrations: vec![],
+            mcp_server_registrations: vec![],
+            session_plugins: vec![JsSessionPluginManifest {
+                id: "extension".into(),
+                hooks: vec![
+                    JsHookManifest {
+                        name: "session_before_compact".into(),
+                        callback_id: "deep:compact".into(),
+                    },
+                    JsHookManifest {
+                        name: "session_before_tree".into(),
+                        callback_id: "deep:tree".into(),
+                    },
+                ],
+            }],
+            diagnostics: vec![],
+        },
+        Arc::new(DeepLifecycleDispatcher),
+    )
+    .unwrap();
+    let (_, signal) = AbortHandle::new();
+
+    let mut message = assistant("deep turn");
+    message.content.push(ContentBlock::ToolCall(ToolCall {
+        id: ToolCallId::new("tool-call"),
+        name: "deep".to_string(),
+        arguments: nested_value(DEPTH),
+        thought_signature: None,
+        namespace: None,
+    }));
+    let turn = TurnEndEvent {
+        boundary: Some(BoundaryState {
+            entries: Vec::new(),
+            continue_run: false,
+            context: pi_plugin::BoundaryContextPreview::default(),
+            outcome: pi_plugin::AgentActivityOutcome::Completed,
+        }),
+        message_entry_id: Some("message-entry".to_string()),
+        tool_result_entry_ids: vec!["tool-entry".to_string()],
+        turn_index: 1,
+        message: Arc::new(message),
+        tool_results: vec![ToolResultMessage {
+            duration_ms: None,
+            tool_call_id: ToolCallId::new("tool-call"),
+            tool_name: "deep".to_string(),
+            content: vec![ContentBlock::Text(TextContent::new("result"))],
+            details: Some(nested_value(DEPTH)),
+            usage: None,
+            added_tool_names: None,
+            is_error: false,
+            timestamp_ms: 42,
+        }],
+    };
+    let plugin = &generation.plugins()[0];
+    let agent_context = AgentPluginContext::unavailable_for_testing(
+        PluginId::new("extension"),
+        RunId::new("run"),
+        "/workspace".into(),
+        signal.clone(),
+    );
+    assert_eq!(
+        plugin
+            .boundary_hook_count(agent_context.clone(), AgentHook::TurnEnd, 1)
+            .await
+            .unwrap(),
+        1
+    );
+    plugin
+        .boundary_hook(agent_context, SessionBoundaryEvent::TurnEnd(turn), 1, 0)
+        .await
+        .unwrap();
+    plugin.boundary_hook_finished(1);
+
+    let (driver, _) = RegistriesBuilder::new()
+        .register_plugins(generation.plugins())
+        .unwrap();
+    let dispatch_context = SessionDispatchContext {
+        generation: 1,
+        identity: SessionIdentity {
+            id: "session".to_string(),
+            path: "/sessions/session.jsonl".into(),
+            cwd: "/workspace".into(),
+            parent_session_id: None,
+        },
+    };
+    let preparation = CompactionPreparation {
+        first_kept_entry_id: None,
+        messages_to_summarize: Vec::new(),
+        turn_prefix_messages: Vec::new(),
+        retained_tail: Vec::new(),
+        is_split_turn: false,
+        tokens_before: 0,
+        previous_summary: None,
+        file_ops: FileOperations::default(),
+        settings: CompactionSettings::default(),
+    };
+    driver
+        .session_before_compact(
+            &dispatch_context,
+            &SessionBeforeCompactEvent {
+                preparation,
+                branch_entries: vec![deep_custom_record("compact-entry", DEPTH)],
+                custom_instructions: None,
+                reason: pi_core::session::CompactionReason::Manual,
+                will_retry: false,
+                signal: signal.clone(),
+            },
+        )
+        .await;
+    driver
+        .session_before_tree(
+            &dispatch_context,
+            &SessionBeforeTreeEvent {
+                preparation: TreePreparation {
+                    target_id: None,
+                    old_leaf_id: None,
+                    common_ancestor_id: None,
+                    entries_to_summarize: vec![deep_custom_record("tree-entry", DEPTH)],
+                    user_wants_summary: false,
+                    custom_instructions: None,
+                    replace_instructions: false,
+                    label: None,
+                },
+                signal,
+            },
+        )
+        .await;
+    assert!(driver.diagnostics().is_empty());
+}
+
+struct UnexpectedDeepLifecycleDispatcher;
+
+#[async_trait]
+impl JsCallbackDispatcher for UnexpectedDeepLifecycleDispatcher {
+    async fn invoke(
+        &self,
+        invocation: JsInvocation,
+        _: PluginContextHandle,
+    ) -> Result<Value, JsCallbackError> {
+        panic!(
+            "over-limit complete event reached JavaScript callback {}",
+            invocation.callback_id
+        );
+    }
+}
+
+#[tokio::test]
+async fn complete_lifecycle_event_depth_is_checked_after_adding_the_wire_envelope() {
+    const DEPTH: usize = 1022;
+    let generation = JsPluginGeneration::prepare(
+        JsGenerationManifest {
+            generation_id: "over-limit-lifecycle".into(),
+            dynamic_hooks: false,
+            agent_plugins: vec![JsAgentPluginManifest {
+                id: "extension".into(),
+                tools: vec![],
+                commands: vec![],
+                hooks: vec![JsHookManifest {
+                    name: "turn_end".into(),
+                    callback_id: "over-limit:turn".into(),
+                }],
+            }],
+            provider_plugins: vec![],
+            provider_registrations: vec![],
+            mcp_server_registrations: vec![],
+            session_plugins: vec![JsSessionPluginManifest {
+                id: "extension".into(),
+                hooks: vec![
+                    JsHookManifest {
+                        name: "session_before_compact".into(),
+                        callback_id: "over-limit:compact".into(),
+                    },
+                    JsHookManifest {
+                        name: "session_before_tree".into(),
+                        callback_id: "over-limit:tree".into(),
+                    },
+                ],
+            }],
+            diagnostics: vec![],
+        },
+        Arc::new(UnexpectedDeepLifecycleDispatcher),
+    )
+    .unwrap();
+    let (_, signal) = AbortHandle::new();
+
+    let mut message = assistant("over-limit turn");
+    message.content.push(ContentBlock::ToolCall(ToolCall {
+        id: ToolCallId::new("tool-call"),
+        name: "deep".to_string(),
+        arguments: nested_value(DEPTH),
+        thought_signature: None,
+        namespace: None,
+    }));
+    let plugin = &generation.plugins()[0];
+    let agent_context = AgentPluginContext::unavailable_for_testing(
+        PluginId::new("extension"),
+        RunId::new("run"),
+        "/workspace".into(),
+        signal.clone(),
+    );
+    plugin
+        .boundary_hook_count(agent_context.clone(), AgentHook::TurnEnd, 2)
+        .await
+        .unwrap();
+    let error = plugin
+        .boundary_hook(
+            agent_context,
+            SessionBoundaryEvent::TurnEnd(TurnEndEvent {
+                boundary: Some(BoundaryState {
+                    entries: Vec::new(),
+                    continue_run: false,
+                    context: pi_plugin::BoundaryContextPreview::default(),
+                    outcome: pi_plugin::AgentActivityOutcome::Completed,
+                }),
+                message_entry_id: None,
+                tool_result_entry_ids: Vec::new(),
+                turn_index: 1,
+                message: Arc::new(message),
+                tool_results: Vec::new(),
+            }),
+            2,
+            0,
+        )
+        .await
+        .expect_err("complete turn event beyond the plugin bound must be rejected");
+    assert!(error.to_string().contains("limit of 1024"));
+    plugin.boundary_hook_finished(2);
+
+    let (driver, _) = RegistriesBuilder::new()
+        .register_plugins(generation.plugins())
+        .unwrap();
+    let dispatch_context = SessionDispatchContext {
+        generation: 1,
+        identity: SessionIdentity {
+            id: "session".to_string(),
+            path: "/sessions/session.jsonl".into(),
+            cwd: "/workspace".into(),
+            parent_session_id: None,
+        },
+    };
+    driver
+        .session_before_compact(
+            &dispatch_context,
+            &SessionBeforeCompactEvent {
+                preparation: CompactionPreparation {
+                    first_kept_entry_id: None,
+                    messages_to_summarize: Vec::new(),
+                    turn_prefix_messages: Vec::new(),
+                    retained_tail: Vec::new(),
+                    is_split_turn: false,
+                    tokens_before: 0,
+                    previous_summary: None,
+                    file_ops: FileOperations::default(),
+                    settings: CompactionSettings::default(),
+                },
+                branch_entries: vec![deep_custom_record("compact-entry", DEPTH)],
+                custom_instructions: None,
+                reason: pi_core::session::CompactionReason::Manual,
+                will_retry: false,
+                signal: signal.clone(),
+            },
+        )
+        .await;
+    driver
+        .session_before_tree(
+            &dispatch_context,
+            &SessionBeforeTreeEvent {
+                preparation: TreePreparation {
+                    target_id: None,
+                    old_leaf_id: None,
+                    common_ancestor_id: None,
+                    entries_to_summarize: vec![deep_custom_record("tree-entry", DEPTH)],
+                    user_wants_summary: false,
+                    custom_instructions: None,
+                    replace_instructions: false,
+                    label: None,
+                },
+                signal,
+            },
+        )
+        .await;
+    assert_eq!(
+        driver
+            .diagnostics()
+            .iter()
+            .filter(|diagnostic| diagnostic.message.contains("limit of 1024"))
+            .count(),
+        2
     );
 }
 

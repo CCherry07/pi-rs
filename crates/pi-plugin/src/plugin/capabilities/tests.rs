@@ -73,7 +73,8 @@ impl SessionContextAccess for StaticAccess {
             42,
             SessionEntryKind::Custom,
             serde_json::json!({"id": "entry-1", "type": "custom", "future": true}),
-        );
+        )
+        .expect("fixture entry raw value is within the plugin depth bound");
         Ok(SessionSnapshot::new(
             "session-1".to_string(),
             PathBuf::from("/workspace"),
