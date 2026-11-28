@@ -1,0 +1,407 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pi-rs.local/schemas/legacy-pi-core-receipt-v1.json",
+  "title": "Legacy Pi core immutable receipt contract",
+  "oneOf": [
+    { "$ref": "#/$defs/cellReceipt" },
+    { "$ref": "#/$defs/runIndex" }
+  ],
+  "$defs": {
+    "nonEmptyString": {
+      "type": "string",
+      "minLength": 1
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "gitCommit": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "mode": {
+      "enum": ["baseline", "capture", "formal"]
+    },
+    "platform": {
+      "enum": ["linux", "macos", "windows"]
+    },
+    "endpoint": {
+      "enum": ["legacy-node", "rust-standalone", "rust-node", "rust-acp"]
+    },
+    "acceptanceKind": {
+      "enum": ["dual", "product-divergence"]
+    },
+    "evidenceState": {
+      "enum": ["S", "O", "R", "D", "P", "Blocked", "Failed"]
+    },
+    "requiredCell": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["scenarioId", "variantId", "endpoint", "platform", "acceptanceKind"],
+      "properties": {
+        "scenarioId": { "$ref": "#/$defs/nonEmptyString" },
+        "variantId": { "$ref": "#/$defs/nonEmptyString" },
+        "endpoint": { "$ref": "#/$defs/endpoint" },
+        "platform": { "$ref": "#/$defs/platform" },
+        "acceptanceKind": { "$ref": "#/$defs/acceptanceKind" }
+      }
+    },
+    "namedHash": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "sha256"],
+      "properties": {
+        "name": { "$ref": "#/$defs/nonEmptyString" },
+        "sha256": { "$ref": "#/$defs/sha256" }
+      }
+    },
+    "sourceIdentity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["commit", "dirty"],
+      "properties": {
+        "commit": { "$ref": "#/$defs/gitCommit" },
+        "dirty": { "type": "boolean" }
+      }
+    },
+    "legacySourceIdentity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["commit", "dirty", "expectedCommit", "matchesExpectedCommit"],
+      "properties": {
+        "commit": { "$ref": "#/$defs/gitCommit" },
+        "dirty": { "type": "boolean" },
+        "expectedCommit": { "$ref": "#/$defs/gitCommit" },
+        "matchesExpectedCommit": { "type": "boolean" }
+      }
+    },
+    "artifactIdentity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "sha256"],
+      "properties": {
+        "path": { "$ref": "#/$defs/nonEmptyString" },
+        "sha256": { "$ref": "#/$defs/sha256" }
+      }
+    },
+    "provenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sources", "artifacts"],
+      "properties": {
+        "sources": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["rust", "legacy"],
+          "properties": {
+            "rust": { "$ref": "#/$defs/sourceIdentity" },
+            "legacy": { "$ref": "#/$defs/legacySourceIdentity" }
+          }
+        },
+        "artifacts": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["rustCli", "nodeCli", "nativeBinding"],
+          "properties": {
+            "rustCli": { "$ref": "#/$defs/artifactIdentity" },
+            "nodeCli": { "$ref": "#/$defs/artifactIdentity" },
+            "nativeBinding": { "$ref": "#/$defs/artifactIdentity" }
+          }
+        }
+      }
+    },
+    "evidenceReference": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["endpoint", "path", "sha256", "bytes"],
+      "properties": {
+        "endpoint": { "$ref": "#/$defs/endpoint" },
+        "path": { "$ref": "#/$defs/nonEmptyString" },
+        "sha256": { "$ref": "#/$defs/sha256" },
+        "bytes": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["raw", "semantic"],
+      "properties": {
+        "raw": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/evidenceReference" }
+        },
+        "semantic": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/evidenceReference" }
+        }
+      }
+    },
+    "sourceReviewedDisposition": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "sourceReference"],
+      "properties": {
+        "kind": { "const": "source-reviewed" },
+        "sourceReference": { "$ref": "#/$defs/nonEmptyString" }
+      }
+    },
+    "oracleExecutedDisposition": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind"],
+      "properties": {
+        "kind": { "const": "oracle-executed" }
+      }
+    },
+    "rustRegressionDisposition": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "regressionReference"],
+      "properties": {
+        "kind": { "const": "rust-regression" },
+        "regressionReference": { "$ref": "#/$defs/nonEmptyString" }
+      }
+    },
+    "dualProductDisposition": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind"],
+      "properties": {
+        "kind": { "const": "dual-product" }
+      }
+    },
+    "productDivergenceDisposition": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "divergenceReference"],
+      "properties": {
+        "kind": { "const": "product-divergence" },
+        "divergenceReference": { "$ref": "#/$defs/nonEmptyString" }
+      }
+    },
+    "blockedDisposition": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "reason", "unblockAction"],
+      "properties": {
+        "kind": { "const": "blocked" },
+        "reason": { "$ref": "#/$defs/nonEmptyString" },
+        "unblockAction": { "$ref": "#/$defs/nonEmptyString" }
+      }
+    },
+    "failedDisposition": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "reason"],
+      "properties": {
+        "kind": { "const": "failed" },
+        "reason": { "$ref": "#/$defs/nonEmptyString" }
+      }
+    },
+    "cellReceipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "kind",
+        "runId",
+        "mode",
+        "platform",
+        "cell",
+        "scenarioGroup",
+        "manifestSha256",
+        "fixtureHashes",
+        "driverHashes",
+        "provenance",
+        "evidence",
+        "state",
+        "disposition"
+      ],
+      "properties": {
+        "schemaVersion": { "const": 1 },
+        "kind": { "const": "cell" },
+        "runId": { "$ref": "#/$defs/nonEmptyString" },
+        "mode": { "$ref": "#/$defs/mode" },
+        "platform": { "$ref": "#/$defs/platform" },
+        "cell": { "$ref": "#/$defs/requiredCell" },
+        "scenarioGroup": { "type": "string", "pattern": "^C[0-9]{2}$" },
+        "manifestSha256": { "$ref": "#/$defs/sha256" },
+        "fixtureHashes": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/namedHash" }
+        },
+        "driverHashes": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/namedHash" }
+        },
+        "provenance": { "$ref": "#/$defs/provenance" },
+        "evidence": { "$ref": "#/$defs/evidence" },
+        "state": { "$ref": "#/$defs/evidenceState" },
+        "disposition": { "type": "object" }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "state": { "const": "S" } }, "required": ["state"] },
+          "then": { "properties": { "disposition": { "$ref": "#/$defs/sourceReviewedDisposition" } } }
+        },
+        {
+          "if": { "properties": { "state": { "const": "O" } }, "required": ["state"] },
+          "then": { "properties": { "disposition": { "$ref": "#/$defs/oracleExecutedDisposition" } } }
+        },
+        {
+          "if": { "properties": { "state": { "const": "R" } }, "required": ["state"] },
+          "then": { "properties": { "disposition": { "$ref": "#/$defs/rustRegressionDisposition" } } }
+        },
+        {
+          "if": { "properties": { "state": { "const": "D" } }, "required": ["state"] },
+          "then": {
+            "properties": {
+              "mode": { "const": "formal" },
+              "cell": {
+                "properties": {
+                  "endpoint": { "enum": ["legacy-node", "rust-standalone", "rust-node"] },
+                  "acceptanceKind": { "const": "dual" }
+                }
+              },
+              "provenance": {
+                "properties": {
+                  "sources": {
+                    "properties": {
+                      "rust": {
+                        "properties": {
+                          "dirty": { "const": false }
+                        }
+                      },
+                      "legacy": {
+                        "properties": {
+                          "commit": { "const": "2126569de40d5595dd3f41f7af126001f04c1de0" },
+                          "dirty": { "const": false },
+                          "expectedCommit": { "const": "2126569de40d5595dd3f41f7af126001f04c1de0" },
+                          "matchesExpectedCommit": { "const": true }
+                        }
+                      }
+                    }
+                  }
+                }
+              },
+              "disposition": { "$ref": "#/$defs/dualProductDisposition" }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "state": { "const": "P" } }, "required": ["state"] },
+          "then": {
+            "properties": {
+              "cell": {
+                "properties": {
+                  "acceptanceKind": { "const": "product-divergence" }
+                }
+              },
+              "disposition": { "$ref": "#/$defs/productDivergenceDisposition" }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "state": { "const": "Blocked" } }, "required": ["state"] },
+          "then": { "properties": { "disposition": { "$ref": "#/$defs/blockedDisposition" } } }
+        },
+        {
+          "if": { "properties": { "state": { "const": "Failed" } }, "required": ["state"] },
+          "then": { "properties": { "disposition": { "$ref": "#/$defs/failedDisposition" } } }
+        }
+      ]
+    },
+    "stateCounts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["S", "O", "R", "D", "P", "Blocked", "Failed"],
+      "properties": {
+        "S": { "type": "integer", "minimum": 0 },
+        "O": { "type": "integer", "minimum": 0 },
+        "R": { "type": "integer", "minimum": 0 },
+        "D": { "type": "integer", "minimum": 0 },
+        "P": { "type": "integer", "minimum": 0 },
+        "Blocked": { "type": "integer", "minimum": 0 },
+        "Failed": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "indexedReceipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["cell", "path", "sha256", "bytes", "state", "scenarioGroup"],
+      "properties": {
+        "cell": { "$ref": "#/$defs/requiredCell" },
+        "path": { "$ref": "#/$defs/nonEmptyString" },
+        "sha256": { "$ref": "#/$defs/sha256" },
+        "bytes": { "type": "integer", "minimum": 0 },
+        "state": { "$ref": "#/$defs/evidenceState" },
+        "scenarioGroup": { "type": "string", "pattern": "^C[0-9]{2}$" }
+      }
+    },
+    "scenarioGroupCounts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["total", "byState"],
+      "properties": {
+        "total": { "type": "integer", "minimum": 0 },
+        "byState": { "$ref": "#/$defs/stateCounts" }
+      }
+    },
+    "runIndex": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "kind",
+        "runId",
+        "mode",
+        "platform",
+        "manifestSha256",
+        "fixtureHashes",
+        "driverHashes",
+        "provenance",
+        "receipts",
+        "counts"
+      ],
+      "properties": {
+        "schemaVersion": { "const": 1 },
+        "kind": { "const": "run-index" },
+        "runId": { "$ref": "#/$defs/nonEmptyString" },
+        "mode": { "$ref": "#/$defs/mode" },
+        "platform": { "$ref": "#/$defs/platform" },
+        "manifestSha256": { "$ref": "#/$defs/sha256" },
+        "fixtureHashes": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/namedHash" }
+        },
+        "driverHashes": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/namedHash" }
+        },
+        "provenance": { "$ref": "#/$defs/provenance" },
+        "receipts": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/indexedReceipt" }
+        },
+        "counts": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["byState", "byScenarioGroup"],
+          "properties": {
+            "byState": { "$ref": "#/$defs/stateCounts" },
+            "byScenarioGroup": {
+              "type": "object",
+              "propertyNames": { "pattern": "^C[0-9]{2}$" },
+              "additionalProperties": { "$ref": "#/$defs/scenarioGroupCounts" }
+            }
+          }
+        }
+      }
+    }
+  }
+}
