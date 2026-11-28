@@ -5,6 +5,14 @@
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
+/// Parses one validated number lexeme using the exact legacy `serde_json::Number` domain.
+///
+/// Semantic raw-JSON equality uses this compatibility seam to retain serde's private
+/// positive-integer, negative-integer, and finite-float classes without exposing them publicly.
+pub(crate) fn parse_legacy_number(lexeme: &str) -> Result<serde_json::Number, serde_json::Error> {
+    serde_json::from_str(lexeme)
+}
+
 /// Decodes JSON after rejecting documents whose object/array nesting exceeds `max_depth`.
 ///
 /// The explicit structural bound is checked before serde's recursion guard is disabled. The

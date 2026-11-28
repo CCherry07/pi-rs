@@ -12,6 +12,7 @@ mod editor;
 mod error;
 mod fragment;
 mod jsonl;
+mod semantic;
 mod writer;
 
 pub use budget::{JsonBudget, JsonPolicy};
@@ -26,4 +27,5 @@ pub use editor::{JsonAddress, JsonAddressSegment, JsonEditor, MemberOccurrence};
 pub use error::{JsonError, JsonErrorKind, JsonSyntaxCode};
 pub use fragment::{JsonFragment, JsonMember, JsonStringRef};
 pub use jsonl::{JsonLine, read_json_line};
+pub use semantic::{JsonSemanticPolicy, semantic_eq};
 pub use writer::JsonWriter;
