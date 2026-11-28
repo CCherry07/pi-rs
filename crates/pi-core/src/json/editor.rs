@@ -63,6 +63,7 @@ pub struct JsonEditor<'doc> {
     patches: Vec<Patch>,
     next_order: usize,
     root_kind: JsonKind,
+    poisoned: Option<JsonError>,
 }
 
 impl<'doc> JsonEditor<'doc> {
@@ -74,6 +75,7 @@ impl<'doc> JsonEditor<'doc> {
             patches: Vec::new(),
             next_order: 0,
             root_kind: source.root_kind(),
+            poisoned: None,
         }
     }
 
@@ -83,15 +85,18 @@ impl<'doc> JsonEditor<'doc> {
         address: &JsonAddress,
         value: JsonFragment<'_>,
     ) -> Result<(), JsonError> {
+        self.ensure_active()?;
         let target = self.resolve(address)?;
+        self.add_patch(target.value_range, Replacement::Raw(value.share()))?;
         if address.0.is_empty() {
             self.root_kind = value.kind();
         }
-        self.add_patch(target.value_range, Replacement::Raw(value.share()))
+        Ok(())
     }
 
     /// Removes the array element or object-member occurrence selected by `address`.
     pub fn remove(&mut self, address: &JsonAddress) -> Result<(), JsonError> {
+        self.ensure_active()?;
         if address.0.is_empty() {
             return Err(JsonError::new(JsonErrorKind::InvalidEdit, None));
         }
@@ -106,6 +111,7 @@ impl<'doc> JsonEditor<'doc> {
         name: &str,
         value: JsonFragment<'_>,
     ) -> Result<(), JsonError> {
+        self.ensure_active()?;
         let object_target = self.resolve(object)?;
         if object_target.value_kind != JsonKind::Object {
             return Err(type_mismatch(JsonKind::Object, object_target.value_kind));
@@ -133,16 +139,13 @@ impl<'doc> JsonEditor<'doc> {
                     .end
                     .checked_sub(1)
                     .ok_or_else(|| JsonError::new(JsonErrorKind::InvalidEdit, None))?;
-                let already_inserting = self
-                    .patches
-                    .iter()
-                    .any(|patch| patch.range.start == insertion && patch.range.is_empty());
-                let mut prefix = Vec::new();
-                if !members.is_empty() || already_inserting {
-                    prefix.push(b',');
-                }
-                encode_json_string(name, &mut prefix);
-                prefix.push(b':');
+                let already_inserting = self.has_empty_patch_at(insertion)?;
+                let leading = if !members.is_empty() || already_inserting {
+                    b",".as_slice()
+                } else {
+                    b""
+                };
+                let prefix = encode_json_string(name, leading, b":", &mut self.budget)?;
                 self.add_patch(
                     insertion..insertion,
                     Replacement::InsertedMember {
@@ -162,6 +165,17 @@ impl<'doc> JsonEditor<'doc> {
 
     /// Overlays every unique member from an object fragment onto the top-level object.
     pub fn overlay_top_level_object(&mut self, overlay: JsonFragment<'_>) -> Result<(), JsonError> {
+        self.ensure_active()?;
+        match self.overlay_top_level_object_inner(overlay) {
+            Ok(()) => Ok(()),
+            Err(error) => self.fail(error),
+        }
+    }
+
+    fn overlay_top_level_object_inner(
+        &mut self,
+        overlay: JsonFragment<'_>,
+    ) -> Result<(), JsonError> {
         if self.source.root_kind() != JsonKind::Object || overlay.kind() != JsonKind::Object {
             return Err(JsonError::new(JsonErrorKind::UnsupportedTransform, None));
         }
@@ -172,13 +186,17 @@ impl<'doc> JsonEditor<'doc> {
             &mut self.budget,
         )?;
         let mut seen = HashSet::new();
+        let mut staged = Vec::with_capacity(members.len());
         for member in members {
             let name_ref = JsonStringRef::new(&overlay_document, member.name_range);
             let name = name_ref.copy_decoded(&mut self.budget)?;
             if !seen.insert(name.clone()) {
                 return Err(JsonError::new(JsonErrorKind::DuplicateField { name }, None));
             }
-            let value = JsonFragment::new(&overlay_document, member.value_range, member.value_kind);
+            staged.push((name, member.value_range, member.value_kind));
+        }
+        for (name, value_range, value_kind) in staged {
+            let value = JsonFragment::new(&overlay_document, value_range, value_kind);
             self.upsert_object_member(&JsonAddress::root(), &name, value)?;
         }
         Ok(())
@@ -188,11 +206,14 @@ impl<'doc> JsonEditor<'doc> {
     ///
     /// A no-op returns a shallow source-sharing clone without reparsing.
     pub fn finish(mut self) -> Result<JsonDocument, JsonError> {
+        if let Some(error) = self.poisoned.take() {
+            return Err(error);
+        }
         if self.patches.is_empty() {
+            self.budget.checkpoint()?;
             return Ok(self.source.clone());
         }
-        self.patches
-            .sort_by_key(|patch| (patch.range.start, patch.order));
+        self.sort_patches()?;
         let document_range = self.source.document_range();
         let leading = self
             .source
@@ -206,7 +227,10 @@ impl<'doc> JsonEditor<'doc> {
             .ok_or_else(|| JsonError::new(JsonErrorKind::InvalidEdit, None))?;
 
         let mut final_length = document_range.len();
-        for patch in &self.patches {
+        let mut pre_admitted_output = 0_usize;
+        for index in 0..self.patches.len() {
+            self.charge_bookkeeping_unit()?;
+            let patch = &self.patches[index];
             if patch.range.start < document_range.start || patch.range.end > document_range.end {
                 return Err(JsonError::new(JsonErrorKind::InvalidEdit, None));
             }
@@ -214,10 +238,16 @@ impl<'doc> JsonEditor<'doc> {
                 .checked_sub(patch.range.len())
                 .and_then(|length| length.checked_add(patch.replacement.len()))
                 .ok_or_else(|| JsonError::new(JsonErrorKind::InvalidEdit, None))?;
+            pre_admitted_output = pre_admitted_output
+                .checked_add(patch.replacement.pre_admitted_output())
+                .ok_or_else(|| JsonError::new(JsonErrorKind::InvalidEdit, None))?;
         }
-        let final_length_u64 =
-            u64::try_from(final_length).expect("JSON output length must fit u64");
-        self.budget.admit_output(final_length_u64)?;
+        let remaining_output = final_length
+            .checked_sub(pre_admitted_output)
+            .ok_or_else(|| JsonError::new(JsonErrorKind::InvalidEdit, None))?;
+        self.budget.admit_output(
+            u64::try_from(remaining_output).expect("JSON output length must fit u64"),
+        )?;
         self.budget.checkpoint()?;
 
         let mut output = Vec::with_capacity(final_length);
@@ -241,6 +271,7 @@ impl<'doc> JsonEditor<'doc> {
         let value_end = final_length
             .checked_sub(trailing)
             .ok_or_else(|| JsonError::new(JsonErrorKind::InvalidEdit, None))?;
+        self.budget.checkpoint()?;
         Ok(JsonDocument::from_validated_parts(
             super::JsonBuffer::from_vec(output),
             0..final_length,
@@ -324,15 +355,13 @@ impl<'doc> JsonEditor<'doc> {
         range: Range<usize>,
         replacement: Replacement,
     ) -> Result<(), JsonError> {
-        if self
-            .patches
-            .iter()
-            .any(|patch| ranges_overlap(&range, &patch.range))
-        {
-            return Err(JsonError::new(JsonErrorKind::InvalidEdit, None));
+        for index in 0..self.patches.len() {
+            self.charge_bookkeeping_unit()?;
+            if ranges_overlap(&range, &self.patches[index].range) {
+                return Err(JsonError::new(JsonErrorKind::InvalidEdit, None));
+            }
         }
-        self.budget.charge_work(1)?;
-        self.budget.checkpoint()?;
+        self.charge_bookkeeping_unit()?;
         let order = self.next_order;
         self.next_order = self
             .next_order
@@ -344,6 +373,60 @@ impl<'doc> JsonEditor<'doc> {
             order,
         });
         Ok(())
+    }
+
+    fn ensure_active(&self) -> Result<(), JsonError> {
+        match &self.poisoned {
+            Some(error) => Err(error.clone()),
+            None => Ok(()),
+        }
+    }
+
+    fn fail<T>(&mut self, error: JsonError) -> Result<T, JsonError> {
+        if self.poisoned.is_none() {
+            self.poisoned = Some(error);
+        }
+        Err(self.poisoned.as_ref().expect("poison was set").clone())
+    }
+
+    fn has_empty_patch_at(&mut self, position: usize) -> Result<bool, JsonError> {
+        for index in 0..self.patches.len() {
+            self.charge_bookkeeping_unit()?;
+            let patch = &self.patches[index];
+            if patch.range.start == position && patch.range.is_empty() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn sort_patches(&mut self) -> Result<(), JsonError> {
+        for index in 1..self.patches.len() {
+            let mut current = index;
+            while current > 0 {
+                self.charge_bookkeeping_unit()?;
+                let previous_key = (
+                    self.patches[current - 1].range.start,
+                    self.patches[current - 1].order,
+                );
+                let current_key = (
+                    self.patches[current].range.start,
+                    self.patches[current].order,
+                );
+                if previous_key <= current_key {
+                    break;
+                }
+                self.charge_bookkeeping_unit()?;
+                self.patches.swap(current - 1, current);
+                current -= 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn charge_bookkeeping_unit(&mut self) -> Result<(), JsonError> {
+        self.budget.charge_work(1)?;
+        self.budget.checkpoint()
     }
 
     fn copy_bytes(&mut self, output: &mut Vec<u8>, bytes: &[u8]) -> Result<(), JsonError> {
@@ -378,6 +461,13 @@ impl Replacement {
             Self::Empty => 0,
             Self::Raw(value) => value.as_value_bytes().len(),
             Self::InsertedMember { prefix, value } => prefix.len() + value.as_value_bytes().len(),
+        }
+    }
+
+    fn pre_admitted_output(&self) -> usize {
+        match self {
+            Self::InsertedMember { prefix, .. } => prefix.len(),
+            Self::Empty | Self::Raw(_) => 0,
         }
     }
 

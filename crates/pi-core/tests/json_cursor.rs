@@ -23,6 +23,12 @@ static ZERO_EDIT_WORK_POLICY: JsonPolicy =
 static DEADLINE_POLICY: JsonPolicy =
     JsonPolicy::new("test.cursor-deadline", 1024, 1024, Duration::from_secs(10));
 
+static TINY_DECODE_OUTPUT_POLICY: JsonPolicy =
+    JsonPolicy::new("test.decode-output", 1024, 4, Duration::from_secs(5));
+
+static DECODE_WORK_POLICY: JsonPolicy =
+    JsonPolicy::new("test.decode-work", 1024, 1024, Duration::from_secs(5)).with_max_work_units(8);
+
 fn parse(bytes: Vec<u8>) -> JsonDocument {
     let mut budget = JsonBudget::start(&CURSOR_POLICY, None).unwrap();
     JsonDocument::parse_owned(bytes, &mut budget).unwrap()
@@ -115,6 +121,55 @@ fn scalar_access_and_array_iteration_are_explicit_and_checked() {
         JsonErrorKind::TypeMismatch {
             expected: JsonKind::Object,
             actual: JsonKind::Array,
+        }
+    );
+}
+
+#[test]
+fn escaped_string_decode_admits_output_and_checks_during_the_actual_loop() {
+    let document = parse(br#""\u0061\u0062\u0063\u0064\u0065""#.to_vec());
+    let mut output_budget = JsonBudget::start(&TINY_DECODE_OUTPUT_POLICY, None).unwrap();
+    assert_eq!(
+        document.root().as_str(&mut output_budget).unwrap_err().kind,
+        JsonErrorKind::OutputLimitExceeded {
+            policy: "test.decode-output",
+            limit: 4,
+        }
+    );
+
+    let now = Instant::now();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&calls);
+    let mut deadline_budget = JsonBudget::start_with_clock(&DEADLINE_POLICY, None, move || {
+        if observed.fetch_add(1, Ordering::SeqCst) < 3 {
+            now
+        } else {
+            now + Duration::from_secs(11)
+        }
+    })
+    .unwrap();
+    let deadline_document = parse(br#""\u0061""#.to_vec());
+    assert_eq!(
+        deadline_document
+            .root()
+            .as_str(&mut deadline_budget)
+            .unwrap_err()
+            .kind,
+        JsonErrorKind::DeadlineExceeded {
+            policy: "test.cursor-deadline",
+        }
+    );
+}
+
+#[test]
+fn escaped_string_decode_charges_actual_work_before_publication() {
+    let document = parse(br#""\u0061""#.to_vec());
+    let mut budget = JsonBudget::start(&DECODE_WORK_POLICY, None).unwrap();
+    assert_eq!(
+        document.root().as_str(&mut budget).unwrap_err().kind,
+        JsonErrorKind::WorkLimitExceeded {
+            policy: "test.decode-work",
+            limit: 8,
         }
     );
 }

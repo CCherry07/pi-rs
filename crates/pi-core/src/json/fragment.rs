@@ -221,7 +221,6 @@ fn decode_json_string<'a>(
     raw: &'a [u8],
     budget: &mut JsonBudget,
 ) -> Result<Cow<'a, str>, JsonError> {
-    charge_scan(budget, raw.len())?;
     if raw.len() < 2 || raw.first() != Some(&b'"') || raw.last() != Some(&b'"') {
         return Err(JsonError::new(
             JsonErrorKind::Syntax(JsonSyntaxCode::InvalidString),
@@ -229,61 +228,190 @@ fn decode_json_string<'a>(
         ));
     }
     let inner = &raw[1..raw.len() - 1];
-    if !inner.contains(&b'\\') {
-        return std::str::from_utf8(inner)
-            .map(Cow::Borrowed)
-            .map_err(|_| JsonError::new(JsonErrorKind::InvalidUtf8, None));
+    let (decoded_length, escaped) = analyze_json_string(inner, budget)?;
+    budget.admit_output(
+        u64::try_from(decoded_length).expect("decoded JSON string length must fit u64"),
+    )?;
+    budget.checkpoint()?;
+    let mut decoded = String::with_capacity(decoded_length);
+    if escaped {
+        decode_escaped_string(inner, &mut decoded, budget)?;
+    } else {
+        copy_plain_string(inner, &mut decoded, budget)?;
+    }
+    if decoded.len() != decoded_length {
+        return Err(invalid_string());
+    }
+    budget.checkpoint()?;
+    Ok(Cow::Owned(decoded))
+}
+
+struct DecodeWorkProgress<'a> {
+    budget: &'a mut JsonBudget,
+    since_checkpoint: usize,
+}
+
+impl<'a> DecodeWorkProgress<'a> {
+    fn new(budget: &'a mut JsonBudget) -> Self {
+        Self {
+            budget,
+            since_checkpoint: 0,
+        }
     }
 
-    let mut decoded = String::with_capacity(inner.len());
-    let mut index = 0;
+    fn advance(&mut self, mut amount: usize) -> Result<(), JsonError> {
+        while amount > 0 {
+            let available = DEADLINE_CHECK_INTERVAL as usize - self.since_checkpoint;
+            let step = amount.min(available);
+            self.budget
+                .charge_work(u64::try_from(step).expect("decode work length must fit u64"))?;
+            self.since_checkpoint += step;
+            amount -= step;
+            if self.since_checkpoint == DEADLINE_CHECK_INTERVAL as usize {
+                self.budget.checkpoint()?;
+                self.since_checkpoint = 0;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<(), JsonError> {
+        self.budget.checkpoint()
+    }
+}
+
+fn analyze_json_string(inner: &[u8], budget: &mut JsonBudget) -> Result<(usize, bool), JsonError> {
+    let mut decoded_length = 0_usize;
+    let mut escaped = false;
+    let mut index = 0_usize;
+    let mut progress = DecodeWorkProgress::new(budget);
+    progress.advance(1)?;
     while index < inner.len() {
         if inner[index] != b'\\' {
             let start = index;
             while index < inner.len() && inner[index] != b'\\' {
                 index += 1;
             }
-            let plain = std::str::from_utf8(&inner[start..index])
-                .map_err(|_| JsonError::new(JsonErrorKind::InvalidUtf8, None))?;
-            decoded.push_str(plain);
+            for_utf8_chunks(&inner[start..index], |text| {
+                progress.advance(text.len())?;
+                decoded_length = decoded_length
+                    .checked_add(text.len())
+                    .ok_or_else(invalid_string)?;
+                Ok(())
+            })?;
             continue;
         }
 
+        escaped = true;
+        let start = index;
         index += 1;
-        let escaped = *inner.get(index).ok_or_else(invalid_string)?;
-        index += 1;
-        match escaped {
-            b'"' => decoded.push('"'),
-            b'\\' => decoded.push('\\'),
-            b'/' => decoded.push('/'),
-            b'b' => decoded.push('\u{0008}'),
-            b'f' => decoded.push('\u{000c}'),
-            b'n' => decoded.push('\n'),
-            b'r' => decoded.push('\r'),
-            b't' => decoded.push('\t'),
-            b'u' => {
-                let first = decode_hex_quad(inner, &mut index)?;
-                let scalar = if (0xd800..=0xdbff).contains(&first) {
-                    if inner.get(index..index + 2) != Some(b"\\u") {
-                        return Err(invalid_string());
-                    }
-                    index += 2;
-                    let second = decode_hex_quad(inner, &mut index)?;
-                    if !(0xdc00..=0xdfff).contains(&second) {
-                        return Err(invalid_string());
-                    }
-                    0x1_0000 + ((u32::from(first) - 0xd800) << 10) + (u32::from(second) - 0xdc00)
-                } else if (0xdc00..=0xdfff).contains(&first) {
-                    return Err(invalid_string());
-                } else {
-                    u32::from(first)
-                };
-                decoded.push(char::from_u32(scalar).ok_or_else(invalid_string)?);
-            }
-            _ => return Err(invalid_string()),
-        }
+        let character = decode_escape(inner, &mut index)?;
+        progress.advance(index - start)?;
+        decoded_length = decoded_length
+            .checked_add(character.len_utf8())
+            .ok_or_else(invalid_string)?;
     }
-    Ok(Cow::Owned(decoded))
+    progress.advance(1)?;
+    progress.finish()?;
+    Ok((decoded_length, escaped))
+}
+
+fn copy_plain_string(
+    inner: &[u8],
+    decoded: &mut String,
+    budget: &mut JsonBudget,
+) -> Result<(), JsonError> {
+    let mut progress = DecodeWorkProgress::new(budget);
+    for_utf8_chunks(inner, |text| {
+        decoded.push_str(text);
+        progress.advance(text.len().saturating_mul(2))
+    })?;
+    progress.finish()
+}
+
+fn decode_escaped_string(
+    inner: &[u8],
+    decoded: &mut String,
+    budget: &mut JsonBudget,
+) -> Result<(), JsonError> {
+    let mut index = 0_usize;
+    let mut progress = DecodeWorkProgress::new(budget);
+    while index < inner.len() {
+        if inner[index] != b'\\' {
+            let start = index;
+            while index < inner.len() && inner[index] != b'\\' {
+                index += 1;
+            }
+            for_utf8_chunks(&inner[start..index], |text| {
+                decoded.push_str(text);
+                progress.advance(text.len().saturating_mul(2))
+            })?;
+            continue;
+        }
+
+        let start = index;
+        index += 1;
+        let character = decode_escape(inner, &mut index)?;
+        decoded.push(character);
+        progress.advance((index - start).saturating_add(character.len_utf8()))?;
+    }
+    progress.finish()
+}
+
+fn for_utf8_chunks<F>(bytes: &[u8], mut visit: F) -> Result<(), JsonError>
+where
+    F: FnMut(&str) -> Result<(), JsonError>,
+{
+    let mut start = 0_usize;
+    while start < bytes.len() {
+        let mut end = (start + DEADLINE_CHECK_INTERVAL as usize).min(bytes.len());
+        while end < bytes.len() && bytes[end] & 0b1100_0000 == 0b1000_0000 {
+            end -= 1;
+        }
+        if end == start {
+            return Err(JsonError::new(JsonErrorKind::InvalidUtf8, None));
+        }
+        let text = std::str::from_utf8(&bytes[start..end])
+            .map_err(|_| JsonError::new(JsonErrorKind::InvalidUtf8, None))?;
+        visit(text)?;
+        start = end;
+    }
+    Ok(())
+}
+
+fn decode_escape(bytes: &[u8], index: &mut usize) -> Result<char, JsonError> {
+    let escaped = *bytes.get(*index).ok_or_else(invalid_string)?;
+    *index += 1;
+    match escaped {
+        b'"' => Ok('"'),
+        b'\\' => Ok('\\'),
+        b'/' => Ok('/'),
+        b'b' => Ok('\u{0008}'),
+        b'f' => Ok('\u{000c}'),
+        b'n' => Ok('\n'),
+        b'r' => Ok('\r'),
+        b't' => Ok('\t'),
+        b'u' => {
+            let first = decode_hex_quad(bytes, index)?;
+            let scalar = if (0xd800..=0xdbff).contains(&first) {
+                if bytes.get(*index..*index + 2) != Some(b"\\u") {
+                    return Err(invalid_string());
+                }
+                *index += 2;
+                let second = decode_hex_quad(bytes, index)?;
+                if !(0xdc00..=0xdfff).contains(&second) {
+                    return Err(invalid_string());
+                }
+                0x1_0000 + ((u32::from(first) - 0xd800) << 10) + (u32::from(second) - 0xdc00)
+            } else if (0xdc00..=0xdfff).contains(&first) {
+                return Err(invalid_string());
+            } else {
+                u32::from(first)
+            };
+            char::from_u32(scalar).ok_or_else(invalid_string)
+        }
+        _ => Err(invalid_string()),
+    }
 }
 
 fn decode_hex_quad(bytes: &[u8], index: &mut usize) -> Result<u16, JsonError> {

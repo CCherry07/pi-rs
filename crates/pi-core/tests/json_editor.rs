@@ -1,10 +1,10 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use pi_core::json::{
     JsonAddress, JsonAddressSegment, JsonBudget, JsonBuffer, JsonDocument, JsonEditor,
-    JsonErrorKind, JsonPolicy, MemberOccurrence,
+    JsonErrorKind, JsonKind, JsonPolicy, MemberOccurrence,
 };
 
 static EDITOR_POLICY: JsonPolicy = JsonPolicy::new(
@@ -26,6 +26,17 @@ static DETACH_DEADLINE_POLICY: JsonPolicy = JsonPolicy::new(
     32 * 1024,
     Duration::from_secs(10),
 );
+
+static TINY_ENCODE_OUTPUT_POLICY: JsonPolicy =
+    JsonPolicy::new("test.editor-encode-output", 1024, 4, Duration::from_secs(5));
+
+static BOOKKEEPING_WORK_POLICY: JsonPolicy = JsonPolicy::new(
+    "test.editor-bookkeeping",
+    1024,
+    1024 * 1024,
+    Duration::from_secs(5),
+)
+.with_max_work_units(7_000);
 
 fn parse(bytes: Vec<u8>) -> JsonDocument {
     let mut budget = JsonBudget::start(&EDITOR_POLICY, None).unwrap();
@@ -122,6 +133,27 @@ fn editor_addresses_duplicate_member_occurrences_explicitly() {
 }
 
 #[test]
+fn editor_admits_encoded_member_names_before_retaining_them() {
+    let source = parse(b"{}".to_vec());
+    let value = parse(b"null".to_vec());
+    let mut editor = JsonEditor::new(
+        &source,
+        JsonBudget::start(&TINY_ENCODE_OUTPUT_POLICY, None).unwrap(),
+    );
+
+    assert_eq!(
+        editor
+            .upsert_object_member(&JsonAddress::root(), "long", value.root())
+            .unwrap_err()
+            .kind,
+        JsonErrorKind::OutputLimitExceeded {
+            policy: "test.editor-encode-output",
+            limit: 4,
+        }
+    );
+}
+
+#[test]
 fn editor_removes_upserts_overlays_and_rejects_overlaps() {
     let source = parse(br#"{"array":[1,2,3],"same":1}"#.to_vec());
     let replacement = parse(b"9".to_vec());
@@ -169,6 +201,103 @@ fn editor_removes_upserts_overlays_and_rejects_overlaps() {
     assert_eq!(
         overlapping.remove(&JsonAddress::root()).unwrap_err().kind,
         JsonErrorKind::InvalidEdit
+    );
+}
+
+#[test]
+fn rejected_root_replacement_preserves_accepted_kind() {
+    let source = parse(b"null".to_vec());
+    let array = parse(b"[]".to_vec());
+    let object = parse(b"{}".to_vec());
+    let mut editor = JsonEditor::new(&source, JsonBudget::start(&EDITOR_POLICY, None).unwrap());
+
+    editor.replace(&JsonAddress::root(), array.root()).unwrap();
+    assert_eq!(
+        editor
+            .replace(&JsonAddress::root(), object.root())
+            .unwrap_err()
+            .kind,
+        JsonErrorKind::InvalidEdit
+    );
+
+    let edited = editor.finish().unwrap();
+    assert_eq!(edited.as_value_bytes(), b"[]");
+    assert_eq!(edited.root_kind(), JsonKind::Array);
+    let mut budget = JsonBudget::start(&EDITOR_POLICY, None).unwrap();
+    assert!(edited.array(&mut budget).is_ok());
+}
+
+#[test]
+fn many_zero_length_insertions_exhaust_bookkeeping_work_deterministically() {
+    let source = parse(b"{}".to_vec());
+    let value = parse(b"null".to_vec());
+    let mut editor = JsonEditor::new(
+        &source,
+        JsonBudget::start(&BOOKKEEPING_WORK_POLICY, None).unwrap(),
+    );
+
+    let mut failure = None;
+    for index in 0..128 {
+        if let Err(error) = editor.upsert_object_member(
+            &JsonAddress::root(),
+            &format!("field_{index}"),
+            value.root(),
+        ) {
+            failure = Some(error);
+            break;
+        }
+    }
+    let error = match failure {
+        Some(error) => error,
+        None => editor.finish().unwrap_err(),
+    };
+    assert_eq!(
+        error.kind,
+        JsonErrorKind::WorkLimitExceeded {
+            policy: "test.editor-bookkeeping",
+            limit: 7_000,
+        }
+    );
+}
+
+#[test]
+fn failed_duplicate_overlay_cannot_publish_a_successful_prefix() {
+    let source = parse(br#"{"base":0}"#.to_vec());
+    let overlay = parse(br#"{"a":1,"a":2}"#.to_vec());
+    let mut editor = JsonEditor::new(&source, JsonBudget::start(&EDITOR_POLICY, None).unwrap());
+
+    let error = editor.overlay_top_level_object(overlay.root()).unwrap_err();
+    assert_eq!(
+        error.kind,
+        JsonErrorKind::DuplicateField {
+            name: "a".to_string(),
+        }
+    );
+    assert_eq!(editor.finish().unwrap_err(), error);
+}
+
+#[test]
+fn no_op_finish_checks_deadline_immediately_before_publication() {
+    let source = parse(b"null".to_vec());
+    let now = Instant::now();
+    let expired = Arc::new(AtomicBool::new(false));
+    let observed = Arc::clone(&expired);
+    let budget = JsonBudget::start_with_clock(&DEADLINE_POLICY, None, move || {
+        if observed.load(Ordering::SeqCst) {
+            now + Duration::from_secs(11)
+        } else {
+            now
+        }
+    })
+    .unwrap();
+    let editor = JsonEditor::new(&source, budget);
+
+    expired.store(true, Ordering::SeqCst);
+    assert_eq!(
+        editor.finish().unwrap_err().kind,
+        JsonErrorKind::DeadlineExceeded {
+            policy: "test.editor-deadline",
+        }
     );
 }
 

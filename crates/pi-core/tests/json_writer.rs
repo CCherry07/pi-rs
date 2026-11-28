@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use pi_core::json::{JsonBudget, JsonDocument, JsonErrorKind, JsonPolicy, JsonWriter};
@@ -20,6 +20,14 @@ static WRITER_DEADLINE_POLICY: JsonPolicy = JsonPolicy::new(
     32 * 1024,
     Duration::from_secs(10),
 );
+
+static ENCODE_WORK_POLICY: JsonPolicy = JsonPolicy::new(
+    "test.writer-encode-work",
+    1024,
+    1024,
+    Duration::from_secs(5),
+)
+.with_max_work_units(12);
 
 fn parse(bytes: Vec<u8>) -> JsonDocument {
     let mut budget = JsonBudget::start(&WRITER_POLICY, None).unwrap();
@@ -99,6 +107,45 @@ fn writer_builds_typed_nested_values_and_rejects_invalid_grammar() {
     assert_eq!(
         invalid_number.number_lexeme("01").unwrap_err().kind,
         JsonErrorKind::Syntax(pi_core::json::JsonSyntaxCode::InvalidNumber)
+    );
+}
+
+#[test]
+fn writer_charges_actual_encoding_work_before_retaining_output() {
+    let mut writer = JsonWriter::new(JsonBudget::start(&ENCODE_WORK_POLICY, None).unwrap());
+    let error = writer.string("abcd").unwrap_err();
+    assert_eq!(
+        error.kind,
+        JsonErrorKind::WorkLimitExceeded {
+            policy: "test.writer-encode-work",
+            limit: 12,
+        }
+    );
+    assert_eq!(writer.finish().unwrap_err(), error);
+}
+
+#[test]
+fn writer_finish_checks_deadline_immediately_before_publication() {
+    let now = Instant::now();
+    let expired = Arc::new(AtomicBool::new(false));
+    let observed = Arc::clone(&expired);
+    let budget = JsonBudget::start_with_clock(&WRITER_DEADLINE_POLICY, None, move || {
+        if observed.load(Ordering::SeqCst) {
+            now + Duration::from_secs(11)
+        } else {
+            now
+        }
+    })
+    .unwrap();
+    let mut writer = JsonWriter::new(budget);
+    writer.null().unwrap();
+
+    expired.store(true, Ordering::SeqCst);
+    assert_eq!(
+        writer.finish().unwrap_err().kind,
+        JsonErrorKind::DeadlineExceeded {
+            policy: "test.writer-deadline",
+        }
     );
 }
 
