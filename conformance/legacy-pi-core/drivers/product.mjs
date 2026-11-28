@@ -327,18 +327,23 @@ export async function createProductDriver(configuration) {
 }
 
 async function reverifyDriver(details) {
+  let artifact;
+  let script;
+  let nodeRuntime;
   if (details.launch === "direct") {
-    await verifyArtifact(details.root, details.artifact, "Product executable", true, false);
+    artifact = await verifyArtifact(details.root, details.artifact, "Product executable", true, false);
   } else {
     const scriptRoot = details.endpoint === "rust-node"
       ? resolve(details.root, "packages", "pi")
       : details.root;
-    await verifyArtifact(scriptRoot, details.script, "Product script", false, false);
-    await verifyNodeRuntime(details.nodeRuntime);
+    script = await verifyArtifact(scriptRoot, details.script, "Product script", false, false);
+    nodeRuntime = await verifyNodeRuntime(details.nodeRuntime);
   }
+  let binding;
   if (details.binding !== undefined) {
-    await verifyArtifact(details.root, details.binding, "Native binding", false, false);
+    binding = await verifyArtifact(details.root, details.binding, "Native binding", false, false);
   }
+  return driverIdentity({ ...details, nodeRuntime, artifact, script, binding });
 }
 
 function driverIdentity(details) {
@@ -360,6 +365,39 @@ function driverIdentity(details) {
   });
 }
 
+function sameDriverIdentity(left, right) {
+  const sameArtifact = (leftArtifact, rightArtifact) => {
+    if (leftArtifact === undefined || rightArtifact === undefined) {
+      return leftArtifact === rightArtifact;
+    }
+    return (
+      leftArtifact.path === rightArtifact.path &&
+      leftArtifact.sha256 === rightArtifact.sha256 &&
+      Object.keys(leftArtifact.identity).every(
+        (key) => leftArtifact.identity[key] === rightArtifact.identity[key],
+      ) &&
+      Object.keys(rightArtifact.identity).every(
+        (key) => leftArtifact.identity[key] === rightArtifact.identity[key],
+      )
+    );
+  };
+  return (
+    left.endpoint === right.endpoint &&
+    left.launch === right.launch &&
+    left.sourceRoot === right.sourceRoot &&
+    sameArtifact(left.nodeRuntime, right.nodeRuntime) &&
+    sameArtifact(left.artifact, right.artifact) &&
+    sameArtifact(left.script, right.script) &&
+    sameArtifact(left.binding, right.binding)
+  );
+}
+
+function assertConstructionDriverIdentity(details, fresh) {
+  if (!sameDriverIdentity(driverIdentity(details), fresh)) {
+    fail("ERR_PRODUCT_INTEGRITY", "Product driver identity changed after construction");
+  }
+}
+
 export function getProductDriverIdentity(driver) {
   const details = driverDetails.get(driver);
   if (details === undefined) fail("ERR_PRODUCT_INPUT", "Product driver was not constructed by this harness");
@@ -369,8 +407,9 @@ export function getProductDriverIdentity(driver) {
 export async function verifyProductDriverIdentity(driver) {
   const details = driverDetails.get(driver);
   if (details === undefined) fail("ERR_PRODUCT_INPUT", "Product driver was not constructed by this harness");
-  await reverifyDriver(details);
-  return driverIdentity(details);
+  const fresh = await reverifyDriver(details);
+  assertConstructionDriverIdentity(details, fresh);
+  return fresh;
 }
 
 function copyCell(value) {
@@ -647,7 +686,8 @@ export async function runPreparedProductScenario(driver, handle, sandbox, regist
   const stderr = boundedBytes(snapshot.maxOutputBytes);
   try {
     // Portable pathname launch retains one inherent interval from this final identity check to spawn.
-    await reverifyDriver(details);
+    const fresh = await reverifyDriver(details);
+    assertConstructionDriverIdentity(details, fresh);
     bounded = await runBounded({
       command,
       args: processArguments,

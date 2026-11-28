@@ -10,6 +10,7 @@ import {
   readFile,
   readdir,
   realpath,
+  rename,
   rm,
   symlink,
   writeFile,
@@ -27,6 +28,7 @@ import {
   ProductDriverError,
   PRODUCT_MODE_DESCRIPTORS,
   runProductScenario,
+  verifyProductDriverIdentity,
 } from "../drivers/product.mjs";
 import { ProcessRegistry } from "../drivers/process-registry.mjs";
 import { readCellReceipt } from "../drivers/receipt.mjs";
@@ -38,6 +40,7 @@ import {
 } from "../drivers/run.mjs";
 import { createRustNodeDriver } from "../drivers/rust-node.mjs";
 import { createRustStandaloneDriver } from "../drivers/rust-standalone.mjs";
+import { createScenarioSandbox } from "../drivers/sandbox.mjs";
 
 const execFileAsync = promisify(execFile);
 const ORACLE_COMMIT = "2126569de40d5595dd3f41f7af126001f04c1de0";
@@ -59,6 +62,11 @@ const TEST_SCENARIO_ID = "C05-02";
 const TEST_VARIANTS = Object.freeze([
   "models-json-custom-routing",
   "environment-fake-credentials",
+]);
+const TEST_NORMALIZERS = Object.freeze([
+  "generated-uuids",
+  "timestamps",
+  "loopback-ports",
 ]);
 const TEST_FIXTURE_PATH = "conformance/legacy-pi-core/fixtures/provider-protocols.mjs";
 const TEST_PROJECTOR_PATH = `conformance/legacy-pi-core/scenarios/${TEST_SCENARIO_ID}.mjs`;
@@ -85,10 +93,44 @@ async function pathExists(path) {
   }
 }
 
+async function withEnvironment(values, callback) {
+  const previous = Object.fromEntries(Object.keys(values).map((key) => [key, process.env[key]]));
+  try {
+    for (const [key, value] of Object.entries(values)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    return await callback();
+  } finally {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+
 async function writeExecutable(path, contents) {
   await mkdir(dirname(path), { recursive: true });
   await writeFile(path, contents);
   if (process.platform !== "win32") await chmod(path, 0o755);
+}
+
+async function replaceWithSameBytes(target, replacement, backup) {
+  const [contents, status] = await Promise.all([readFile(target), lstat(target)]);
+  await writeFile(replacement, contents);
+  if (process.platform !== "win32") await chmod(replacement, status.mode & 0o777);
+  await rename(target, backup);
+  await rename(replacement, target);
+  return async () => {
+    await rm(target, { force: true });
+    await rename(backup, target);
+  };
+}
+
+async function writeSameByteReplacement(target, replacement) {
+  const [contents, status] = await Promise.all([readFile(target), lstat(target)]);
+  await writeFile(replacement, contents);
+  if (process.platform !== "win32") await chmod(replacement, status.mode & 0o777);
 }
 
 async function runGit(root, arguments_) {
@@ -167,7 +209,96 @@ async function prepareProductTree(root) {
   await writeFile(
     join(repositoryRoot, ...TEST_PROJECTOR_PATH.split("/")),
     `
+import { mkdir, readFile, readdir, rename, writeFile } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
+
 const platform = process.platform === "darwin" ? "macos" : process.platform === "win32" ? "windows" : "linux";
+
+async function replaceConfiguredScenarioPath() {
+  const target = process.env.TEST_SCENARIO_REPLACE_TARGET;
+  const replacement = process.env.TEST_SCENARIO_REPLACEMENT;
+  const backup = process.env.TEST_SCENARIO_REPLACE_BACKUP;
+  if (target === undefined || replacement === undefined || backup === undefined) {
+    throw new Error("scenario replacement paths are unavailable");
+  }
+  await rename(target, backup);
+  await rename(replacement, target);
+}
+
+if (process.env.TEST_SCENARIO_REPLACE_DURING_IMPORT === "1") {
+  delete process.env.TEST_SCENARIO_REPLACE_DURING_IMPORT;
+  await replaceConfiguredScenarioPath();
+}
+
+export function semanticProjector(result) {
+  const parsed = JSON.parse(result.stdout.trim());
+  return { value: parsed.env.semanticValue, volatile: parsed.env.volatileValue };
+}
+
+export function constantProjector() {
+  return { value: "caller-constant" };
+}
+
+export function throwingProjector() {
+  throw new Error("verified scenario projector executed");
+}
+
+export function invalidValueProjector() {
+  return { invalid: Symbol("verified-normalizer-failure") };
+}
+
+export async function replacingProjector(result) {
+  if (result.endpoint === process.env.TEST_SCENARIO_REPLACE_ENDPOINT) {
+    await replaceConfiguredScenarioPath();
+  }
+  return semanticProjector(result);
+}
+
+export const nonFunctionProjector = "not-a-function";
+
+export async function invalidPrepare() {
+  return { arguments: [42] };
+}
+
+export async function mutatingPrepare() {
+  const target = process.env.TEST_PREPARE_MUTATION_TARGET;
+  const source = process.env.TEST_PREPARE_MUTATION_SOURCE;
+  if (target === undefined || source === undefined) throw new Error("prepare mutation paths are unavailable");
+  await writeFile(target, await readFile(source));
+}
+
+export async function mutatingProjector(result) {
+  if (result.endpoint === process.env.TEST_PROJECTOR_MUTATION_ENDPOINT) {
+    const target = process.env.TEST_PROJECTOR_MUTATION_TARGET;
+    if (target === undefined) throw new Error("projector mutation target is unavailable");
+    await writeFile(target, (await readFile(target, "utf8")) + "\\n// verified projector mutation\\n");
+  }
+  return semanticProjector(result);
+}
+
+export async function publicationProjector(result) {
+  if (result.endpoint === "rust-node") {
+    const finalPath = process.env.TEST_PUBLICATION_FINAL;
+    const action = process.env.TEST_PUBLICATION_ACTION;
+    if (finalPath === undefined || action === undefined) throw new Error("publication injection is unavailable");
+    const parent = dirname(finalPath);
+    const prefix = "." + basename(finalPath) + ".stage-";
+    const stagingName = (await readdir(parent)).find((entry) => entry.startsWith(prefix));
+    if (stagingName !== undefined) {
+      const staging = join(parent, stagingName);
+      if (action === "receipt") {
+        await mkdir(join(staging, "receipts"), { recursive: true });
+        await writeFile(join(staging, "receipts", process.env.TEST_PUBLICATION_RECEIPT), "collision\\n");
+      } else if (action === "index") {
+        await writeFile(join(staging, "index.json"), "collision\\n");
+      } else if (action === "final") {
+        await mkdir(finalPath, { recursive: true });
+        await writeFile(join(finalPath, "external-owner"), "external\\n");
+      }
+    }
+  }
+  return semanticProjector(result);
+}
 
 export const C05_02 = {
   oracle: {
@@ -187,14 +318,11 @@ export const C05_02 = {
       },
       timeoutMs: 1_000,
       maxOutputBytes: 64 * 1024,
-      normalizers: [],
+      normalizers: ["generated-uuids", "timestamps", "loopback-ports"],
       normalizerContext: {},
       comparisonContract: { contract: "shared semantic value" },
       regressionReference: "conformance/legacy-pi-core/test/product-driver.test.mjs",
-      project(result) {
-        const parsed = JSON.parse(result.stdout.trim());
-        return { value: parsed.env.semanticValue, volatile: parsed.env.volatileValue };
-      },
+      projectorExport: "semanticProjector",
     };
   },
 };
@@ -317,21 +445,23 @@ function scenarioFor(cell, overrides = {}) {
     stdin: Buffer.from("fixture stdin\n"),
     timeoutMs: 1_000,
     maxOutputBytes: 64 * 1024,
-    normalizers: [],
+    normalizers: [...TEST_NORMALIZERS],
     normalizerContext: {},
     comparisonContract: { contract: "shared semantic value" },
     regressionReference: "conformance/legacy-pi-core/test/product-driver.test.mjs",
     projectorReference: TEST_PROJECTOR_PATH,
-    project(result) {
-      const parsed = JSON.parse(result.stdout.trim());
-      return {
-        value: parsed.env.semanticValue,
-        volatile: parsed.env.volatileValue,
-      };
-    },
+    projectorExport: "semanticProjector",
     ...overrides,
     environment,
   };
+}
+
+function declarativeScenarioFor(cell, overrides = {}) {
+  const scenario = scenarioFor(cell, overrides);
+  delete scenario.project;
+  scenario.projectorExport = overrides.projectorExport ?? "semanticProjector";
+  if (overrides.prepareExport !== undefined) scenario.prepareExport = overrides.prepareExport;
+  return scenario;
 }
 
 function completeBaselineScenarios(primary, companionOverrides = {}) {
@@ -351,6 +481,8 @@ function completeBaselineScenarios(primary, companionOverrides = {}) {
       normalizerContext: structuredClone(primary.normalizerContext),
       comparisonContract: structuredClone(primary.comparisonContract),
       projectorReference: primary.projectorReference,
+      projectorExport: primary.projectorExport,
+      ...(primary.prepareExport === undefined ? {} : { prepareExport: primary.prepareExport }),
       ...companionOverrides,
     },
   );
@@ -379,7 +511,7 @@ async function createReviewedOracle({
   tree,
   value = "shared-value",
   semantic,
-  normalizers = [],
+  normalizers = TEST_NORMALIZERS,
   normalizerContext = {},
   mode = "json",
   path = `${TEST_SCENARIO_ID}/current/legacy.json`,
@@ -497,6 +629,167 @@ syncBuiltinESMExports();
     },
   ).catch((error) => error);
   return { child, markerPath };
+}
+
+async function runPublicationFaultProbe({ root, tree, fault }) {
+  const runDirectory = join(root, `publication-fault-${fault}`);
+  const hookPath = join(root, `publication-fault-${fault}.hook.mjs`);
+  const sentinel = join(root, `publication-fault-${fault}.ran`);
+  await writeFile(hookPath, `
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { basename, dirname, join, resolve } from "node:path";
+
+const fault = ${JSON.stringify(fault)};
+const finalPath = resolve(${JSON.stringify(runDirectory)});
+const parent = dirname(finalPath);
+const stagePrefix = "." + basename(finalPath) + ".stage-";
+const originalOpen = fs.promises.open.bind(fs.promises);
+const originalRename = fs.promises.rename.bind(fs.promises);
+const originalRm = fs.promises.rm.bind(fs.promises);
+const originalUnlink = fs.promises.unlink.bind(fs.promises);
+const originalMkdir = fs.promises.mkdir.bind(fs.promises);
+const originalSymlink = fs.promises.symlink.bind(fs.promises);
+const originalWriteFile = fs.promises.writeFile.bind(fs.promises);
+let injected = false;
+let renamed = false;
+
+function isStage(path) {
+  return dirname(path) === parent && basename(path).startsWith(stagePrefix);
+}
+
+fs.promises.open = async (path, ...arguments_) => {
+  const resolved = resolve(String(path));
+  if (!injected && isStage(resolved) && (fault === "stage-symlink" || fault === "stage-directory")) {
+    injected = true;
+    await originalRename(resolved, resolved + ".owned-away");
+    if (fault === "stage-symlink") {
+      const replacement = join(parent, "stage-symlink-replacement-" + process.pid);
+      await originalMkdir(replacement, { recursive: true });
+      await originalWriteFile(join(replacement, "external-owner"), "external\\n");
+      await originalSymlink(replacement, resolved, process.platform === "win32" ? "junction" : "dir");
+    } else {
+      await originalMkdir(resolved);
+      await originalWriteFile(join(resolved, "external-owner"), "external\\n");
+    }
+  }
+  if (!injected && fault === "directory-open" && isStage(resolved)) {
+    injected = true;
+    const error = new Error("injected directory open failure");
+    error.code = "EIO";
+    throw error;
+  }
+  const handle = await originalOpen(path, ...arguments_);
+  if (!injected && fault === "lock-close" && resolved.endsWith(".publish.lock")) {
+    injected = true;
+    const close = handle.close.bind(handle);
+    handle.close = async () => {
+      await close();
+      const error = new Error("injected lock close failure");
+      error.code = "EIO";
+      throw error;
+    };
+  }
+  if (!injected && fault === "stage-sync" && isStage(resolved)) {
+    injected = true;
+    const sync = handle.sync.bind(handle);
+    handle.sync = async () => {
+      await sync();
+      const error = new Error("injected stage sync failure");
+      error.code = "EIO";
+      throw error;
+    };
+  }
+  if (!injected && fault === "parent-sync" && renamed && resolved === parent) {
+    injected = true;
+    const sync = handle.sync.bind(handle);
+    handle.sync = async () => {
+      await sync();
+      const error = new Error("injected parent sync failure");
+      error.code = "EIO";
+      throw error;
+    };
+  }
+  return handle;
+};
+
+fs.promises.rename = async (source, destination) => {
+  const resolvedSource = resolve(String(source));
+  const resolvedDestination = resolve(String(destination));
+  if (!injected && fault === "final-rename" && isStage(resolvedSource) && resolvedDestination === finalPath) {
+    injected = true;
+    const error = new Error("injected final rename failure");
+    error.code = "EIO";
+    throw error;
+  }
+  if (!injected && fault === "stage-remove" && isStage(resolvedSource) && resolvedDestination === finalPath) {
+    const error = new Error("injected final rename failure");
+    error.code = "EIO";
+    throw error;
+  }
+  const result = await originalRename(source, destination);
+  if (isStage(resolvedSource) && resolvedDestination === finalPath) renamed = true;
+  return result;
+};
+
+fs.promises.unlink = async (path, ...arguments_) => {
+  const result = await originalUnlink(path, ...arguments_);
+  if (!injected && fault === "lock-unlink" && resolve(String(path)).endsWith(".publish.lock")) {
+    injected = true;
+    const error = new Error("injected lock unlink failure");
+    error.code = "EIO";
+    throw error;
+  }
+  return result;
+};
+
+fs.promises.rm = async (path, ...arguments_) => {
+  const resolved = resolve(String(path));
+  const result = await originalRm(path, ...arguments_);
+  if (!injected && fault === "stage-remove" && isStage(resolved)) {
+    injected = true;
+    const error = new Error("injected stage removal failure");
+    error.code = "EIO";
+    throw error;
+  }
+  return result;
+};
+
+syncBuiltinESMExports();
+`);
+  const child = await execFileAsync(
+    process.execPath,
+    [
+      "--import",
+      hookPath,
+      tree.cliRunPath,
+      "formal",
+      "--manifest",
+      tree.manifestPath,
+      "--legacy-dir",
+      tree.legacyDir,
+      "--rust-cli",
+      tree.rustCliPath,
+      "--node-cli",
+      tree.nodeCliPath,
+      "--native-binding",
+      tree.nativeBindingPath,
+      "--scenario",
+      TEST_SCENARIO_ID,
+      "--receipt-dir",
+      runDirectory,
+    ],
+    {
+      cwd: tree.repositoryRoot,
+      env: {
+        ...process.env,
+        PI_RS_NATIVE_BINDING: undefined,
+        TEST_RUST_SENTINEL: sentinel,
+      },
+      encoding: "utf8",
+    },
+  ).catch((error) => error);
+  return { child, runDirectory, sentinel };
 }
 
 test("launch verification rejects pathname replacement after hashing", async (t) => {
@@ -635,6 +928,139 @@ try {
       assert.equal(await pathExists(markerPath), true);
       assert.doesNotMatch(child.stdout, /UNEXPECTED_SUCCESS/u);
       assert.match(child.stdout, /ERR_PRODUCT_(?:INTEGRITY|PATH)/u);
+    });
+  });
+});
+
+test("launch identity rejects byte-identical pathname replacement after driver construction", async (t) => {
+  await withTemporaryProducts(async ({
+    root,
+    repositoryRoot,
+    legacyDir,
+    rustCliPath,
+    nodeCliPath,
+    nativeBindingPath,
+    legacyCliPath,
+    artifacts,
+  }) => {
+    const cases = [
+      {
+        name: "standalone executable",
+        target: rustCliPath,
+        endpoint: "rust-standalone",
+        createDriver: () => createRustStandaloneDriver({
+          repositoryRoot,
+          rustCli: artifacts.rustCli,
+        }),
+      },
+      {
+        name: "Node product script",
+        target: nodeCliPath,
+        endpoint: "rust-node",
+        createDriver: () => createRustNodeDriver({
+          repositoryRoot,
+          nodeCli: artifacts.nodeCli,
+          nativeBinding: artifacts.nativeBinding,
+        }),
+      },
+      {
+        name: "native binding",
+        target: nativeBindingPath,
+        endpoint: "rust-node",
+        createDriver: () => createRustNodeDriver({
+          repositoryRoot,
+          nodeCli: artifacts.nodeCli,
+          nativeBinding: artifacts.nativeBinding,
+        }),
+      },
+    ];
+
+    for (const entry of cases) {
+      await t.test(entry.name, async () => {
+        const driver = await entry.createDriver();
+        const replacement = join(root, `${entry.name.replaceAll(" ", "-")}.replacement`);
+        const backup = join(root, `${entry.name.replaceAll(" ", "-")}.construction-inode`);
+        const sentinel = join(root, `${entry.name.replaceAll(" ", "-")}.must-not-run`);
+        const restore = await replaceWithSameBytes(entry.target, replacement, backup);
+        try {
+          await assert.rejects(
+            verifyProductDriverIdentity(driver),
+            (error) => error instanceof ProductDriverError && error.code === "ERR_PRODUCT_INTEGRITY",
+          );
+          const sandbox = await createScenarioSandbox({
+            root: join(root, `${entry.name.replaceAll(" ", "-")}-same-byte-sandbox`),
+            cellKey: "same-byte-identity",
+          });
+          const registry = new ProcessRegistry();
+          try {
+            await assert.rejects(
+              runProductScenario(driver, {
+                cell: dualCell(entry.endpoint),
+                mode: "json",
+                arguments: [],
+                environment: { SPAWN_SENTINEL: sentinel },
+                timeoutMs: 1_000,
+                maxOutputBytes: 8_192,
+              }, sandbox, registry),
+              (error) => error instanceof ProductDriverError && error.code === "ERR_PRODUCT_INTEGRITY",
+            );
+          } finally {
+            await registry.closeAll("same-byte launch identity probe complete").catch(() => {});
+            await sandbox.dispose();
+          }
+          assert.equal(await pathExists(sentinel), false);
+        } finally {
+          await restore();
+        }
+      });
+    }
+
+    await t.test("explicit Node runtime", async () => {
+      const runtimePath = join(repositoryRoot, "tools", "node-runtime-same-byte");
+      await mkdir(dirname(runtimePath), { recursive: true });
+      await writeExecutable(runtimePath, await readFile(process.execPath));
+      const driver = await createProductDriver({
+        endpoint: "legacy-node",
+        sourceRoot: legacyDir,
+        launch: "node",
+        nodeRuntime: { path: runtimePath, sha256: await sha256File(runtimePath) },
+        script: { path: legacyCliPath, root: legacyDir },
+        publicArgvPrefix: ["<node>", "packages/coding-agent/dist/bundle/cli.js"],
+      });
+      const replacement = join(root, "node-runtime-same-byte.replacement");
+      const backup = join(root, "node-runtime-same-byte.construction-inode");
+      const sentinel = join(root, "node-runtime-same-byte.must-not-run");
+      const restore = await replaceWithSameBytes(runtimePath, replacement, backup);
+      try {
+        await assert.rejects(
+          verifyProductDriverIdentity(driver),
+          (error) => error instanceof ProductDriverError && error.code === "ERR_PRODUCT_INTEGRITY",
+        );
+        const sandbox = await createScenarioSandbox({
+          root: join(root, "node-runtime-same-byte-sandbox"),
+          cellKey: "same-byte-runtime",
+        });
+        const registry = new ProcessRegistry();
+        try {
+          await assert.rejects(
+            runProductScenario(driver, {
+              cell: dualCell("legacy-node"),
+              mode: "json",
+              arguments: [],
+              environment: { SPAWN_SENTINEL: sentinel },
+              timeoutMs: 1_000,
+              maxOutputBytes: 8_192,
+            }, sandbox, registry),
+            (error) => error instanceof ProductDriverError && error.code === "ERR_PRODUCT_INTEGRITY",
+          );
+        } finally {
+          await registry.closeAll("same-byte runtime identity probe complete").catch(() => {});
+          await sandbox.dispose();
+        }
+        assert.equal(await pathExists(sentinel), false);
+      } finally {
+        await restore();
+      }
     });
   });
 });
@@ -1133,14 +1559,10 @@ test("raw publication preserves bytes and survives projector, normalizer, and sp
       });
       const candidate = scenarioFor(dualCell("rust-standalone"), {
         environment: { FIXTURE_BEHAVIOR: "invalid-utf8" },
-        project() {
-          return { value: "constant" };
-        },
+        projectorExport: "constantProjector",
       });
       const scenarios = completeBaselineScenarios(candidate, {
-        project() {
-          return { value: "constant" };
-        },
+        projectorExport: "constantProjector",
       });
       const options = {
         ...runOptions({
@@ -1162,14 +1584,14 @@ test("raw publication preserves bytes and survives projector, normalizer, and sp
         name: "projector failure",
         code: "projector-failed",
         configure(scenario) {
-          scenario.project = () => { throw new Error("secret-marker-projector-detail"); };
+          scenario.projectorExport = "throwingProjector";
         },
       },
       {
         name: "normalizer failure",
         code: "normalizer-failed",
         configure(scenario) {
-          scenario.project = () => ({ invalid: Symbol("secret-marker-normalizer-detail") });
+          scenario.projectorExport = "invalidValueProjector";
         },
       },
     ];
@@ -1250,12 +1672,12 @@ test("baseline applies only declared normalizers before semantic comparison", as
       root,
       tree,
       semantic: { value: "shared-value", volatile: "<timestamp:1>" },
-      normalizers: ["timestamps"],
+      normalizers: [...TEST_NORMALIZERS],
       normalizerContext: normalizationContext,
     });
     const candidate = scenarioFor(dualCell("rust-standalone"), {
       environment: { VOLATILE_VALUE: oracleTimestamp },
-      normalizers: ["timestamps"],
+      normalizers: [...TEST_NORMALIZERS],
       normalizerContext: normalizationContext,
     });
     const scenarios = completeBaselineScenarios(candidate, {
@@ -1317,6 +1739,69 @@ test("baseline applies only declared normalizers before semantic comparison", as
       (error) => error instanceof RunModeError,
     );
     assert.equal(await pathExists(regressionSentinel), false);
+  });
+});
+
+test("scenario normalizer lists exactly match the manifest declaration", async (t) => {
+  await withTemporaryProducts(async ({ root, ...tree }) => {
+    const exactScenarios = ["legacy-node", "rust-standalone", "rust-node"].map((endpoint) =>
+      scenarioFor(dualCell(endpoint), { normalizers: [...TEST_NORMALIZERS] }));
+    const exactResult = await runFormal(runOptions({
+      root,
+      tree,
+      runName: "normalizers-exact-order",
+      cases: [{ scenarios: exactScenarios }],
+      requiredCells: exactScenarios.map(({ cell }) => cell),
+    }));
+    assert.deepEqual(exactResult.cells.map(({ state }) => state), ["D", "D", "D"]);
+
+    const invalidLists = [
+      ["missing", TEST_NORMALIZERS.slice(0, -1)],
+      ["extra known", [...TEST_NORMALIZERS, "temp-paths"]],
+      ["reordered", [...TEST_NORMALIZERS].reverse()],
+      ["duplicate", [...TEST_NORMALIZERS, TEST_NORMALIZERS[0]]],
+    ];
+    for (const [name, normalizers] of invalidLists) {
+      await t.test(name, async () => {
+        const sentinel = join(root, `normalizers-${name.replaceAll(" ", "-")}.must-not-run`);
+        const scenarios = ["legacy-node", "rust-standalone", "rust-node"].map((endpoint) =>
+          scenarioFor(dualCell(endpoint), {
+            normalizers: [...normalizers],
+            environment: { SPAWN_SENTINEL: sentinel },
+          }));
+        const options = runOptions({
+          root,
+          tree,
+          runName: `normalizers-${name.replaceAll(" ", "-")}`,
+          cases: [{ scenarios }],
+          requiredCells: scenarios.map(({ cell }) => cell),
+        });
+        await assert.rejects(
+          runFormal(options),
+          (error) => error instanceof RunModeError && error.code === "ERR_RUN_NORMALIZER",
+        );
+        assert.equal(await pathExists(sentinel), false);
+      });
+    }
+
+    await t.test("endpoint inconsistent", async () => {
+      const sentinel = join(root, "normalizers-endpoint-inconsistent.must-not-run");
+      const scenarios = ["legacy-node", "rust-standalone", "rust-node"].map((endpoint) =>
+        scenarioFor(dualCell(endpoint), {
+          normalizers: [...TEST_NORMALIZERS],
+          environment: { SPAWN_SENTINEL: sentinel },
+        }));
+      scenarios.at(-1).normalizers = TEST_NORMALIZERS.slice(0, -1);
+      const options = runOptions({
+        root,
+        tree,
+        runName: "normalizers-endpoint-inconsistent",
+        cases: [{ scenarios }],
+        requiredCells: scenarios.map(({ cell }) => cell),
+      });
+      await assert.rejects(runFormal(options), (error) => error instanceof RunModeError);
+      assert.equal(await pathExists(sentinel), false);
+    });
   });
 });
 
@@ -1402,6 +1887,221 @@ test("formal mode executes fresh Legacy and all selected Rust endpoints before i
   });
 });
 
+test("formal execution never trusts a caller projector paired with another module hash", async () => {
+  await withTemporaryProducts(async ({ root, ...tree }) => {
+    const sentinel = join(root, "unbound-projector-must-not-run");
+    const values = {
+      "legacy-node": "legacy-value",
+      "rust-standalone": "standalone-value",
+      "rust-node": "node-value",
+    };
+    const scenarios = Object.entries(values).map(([endpoint, value]) =>
+      scenarioFor(dualCell(endpoint), {
+        environment: {
+          SEMANTIC_VALUE: value,
+          SPAWN_SENTINEL: sentinel,
+        },
+        project: () => ({ value: "caller-constant" }),
+      }));
+    const options = runOptions({
+      root,
+      tree,
+      runName: "unbound-caller-projector",
+      cases: [{ scenarios }],
+      requiredCells: scenarios.map(({ cell }) => cell),
+    });
+    await assert.rejects(runFormal(options), (error) => error instanceof RunModeError);
+    assert.equal(await pathExists(sentinel), false);
+    assert.equal(await pathExists(options.runDirectory), false);
+  });
+});
+
+test("formal execution resolves callbacks only from the verified scenario module", async (t) => {
+  await t.test("verified throwing projector controls the outcome", async () => {
+    await withTemporaryProducts(async ({ root, ...tree }) => {
+      const sentinels = Object.fromEntries(
+        ["legacy-node", "rust-standalone", "rust-node"].map((endpoint) => [
+          endpoint,
+          join(root, `verified-projector-${endpoint}`),
+        ]),
+      );
+      const scenarios = ["legacy-node", "rust-standalone", "rust-node"].map((endpoint) =>
+        declarativeScenarioFor(dualCell(endpoint), {
+          projectorExport: "throwingProjector",
+          environment: {
+            SEMANTIC_VALUE: `${endpoint}-value`,
+            SPAWN_SENTINEL: sentinels[endpoint],
+          },
+        }));
+      const options = runOptions({
+        root,
+        tree,
+        runName: "verified-throwing-projector",
+        cases: [{ scenarios }],
+        requiredCells: scenarios.map(({ cell }) => cell),
+      });
+      const result = await runFormal(options);
+      assert.deepEqual(result.cells.map(({ state }) => state), ["Blocked", "Blocked", "Blocked"]);
+      for (const sentinel of Object.values(sentinels)) assert.equal(await pathExists(sentinel), true);
+      assert.equal(result.cells.some(({ state }) => state === "D"), false);
+    });
+  });
+
+  for (const entry of [
+    { name: "missing projector export", projectorExport: "missingProjector" },
+    { name: "non-function projector export", projectorExport: "nonFunctionProjector" },
+  ]) {
+    await t.test(entry.name, async () => {
+      await withTemporaryProducts(async ({ root, ...tree }) => {
+        const sentinel = join(root, `${entry.name.replaceAll(" ", "-")}.must-not-run`);
+        const scenarios = ["legacy-node", "rust-standalone", "rust-node"].map((endpoint) =>
+          declarativeScenarioFor(dualCell(endpoint), {
+            projectorExport: entry.projectorExport,
+            environment: { SPAWN_SENTINEL: sentinel },
+          }));
+        const options = runOptions({
+          root,
+          tree,
+          runName: entry.name.replaceAll(" ", "-"),
+          cases: [{ scenarios }],
+          requiredCells: scenarios.map(({ cell }) => cell),
+        });
+        await assert.rejects(
+          runFormal(options),
+          (error) => error instanceof RunModeError && error.code === "ERR_RUN_PROVENANCE",
+        );
+        assert.equal(await pathExists(sentinel), false);
+        assert.equal(await pathExists(options.runDirectory), false);
+      });
+    });
+  }
+
+  await t.test("raw prepare callback is rejected before sandbox creation", async () => {
+    await withTemporaryProducts(async ({ root, ...tree }) => {
+      const sentinel = join(root, "raw-prepare.must-not-run");
+      const scenarios = ["legacy-node", "rust-standalone", "rust-node"].map((endpoint) =>
+        declarativeScenarioFor(dualCell(endpoint), { environment: { SPAWN_SENTINEL: sentinel } }));
+      scenarios.at(-1).prepare = async () => ({ arguments: [] });
+      const options = runOptions({
+        root,
+        tree,
+        runName: "raw-prepare-callback",
+        cases: [{ scenarios }],
+        requiredCells: scenarios.map(({ cell }) => cell),
+      });
+      await assert.rejects(
+        runFormal(options),
+        (error) => error instanceof RunModeError && error.code === "ERR_RUN_INPUT",
+      );
+      assert.equal(await pathExists(sentinel), false);
+      assert.equal(await pathExists(options.sandboxRoot), false);
+    });
+  });
+
+  await t.test("projector export cannot be borrowed from another module", async () => {
+    await withTemporaryProducts(async ({ root, ...tree }) => {
+      const sentinel = join(root, "foreign-projector.must-not-run");
+      const scenarios = ["legacy-node", "rust-standalone", "rust-node"].map((endpoint) =>
+        declarativeScenarioFor(dualCell(endpoint), { environment: { SPAWN_SENTINEL: sentinel } }));
+      for (const scenario of scenarios) {
+        scenario.projectorReference = "conformance/legacy-pi-core/drivers/run.mjs";
+      }
+      const options = runOptions({
+        root,
+        tree,
+        runName: "foreign-projector-module",
+        cases: [{ scenarios }],
+        requiredCells: scenarios.map(({ cell }) => cell),
+      });
+      await assert.rejects(
+        runFormal(options),
+        (error) => error instanceof RunModeError && error.code === "ERR_RUN_PROVENANCE",
+      );
+      assert.equal(await pathExists(sentinel), false);
+    });
+  });
+});
+
+test("scenario module identity is stable across import, execution, and publication", async (t) => {
+  await t.test("same-byte replacement during import fails before products", async () => {
+    await withTemporaryProducts(async ({ root, ...tree }) => {
+      const modulePath = join(tree.repositoryRoot, ...TEST_PROJECTOR_PATH.split("/"));
+      const replacement = join(root, "scenario-import.replacement.mjs");
+      const backup = join(root, "scenario-import.original.mjs");
+      const sentinel = join(root, "scenario-import.must-not-run");
+      await writeSameByteReplacement(modulePath, replacement);
+      const scenarios = ["legacy-node", "rust-standalone", "rust-node"].map((endpoint) =>
+        declarativeScenarioFor(dualCell(endpoint), { environment: { SPAWN_SENTINEL: sentinel } }));
+      const options = runOptions({
+        root,
+        tree,
+        runName: "scenario-replaced-during-import",
+        cases: [{ scenarios }],
+        requiredCells: scenarios.map(({ cell }) => cell),
+      });
+      try {
+        await withEnvironment({
+          TEST_SCENARIO_REPLACE_DURING_IMPORT: "1",
+          TEST_SCENARIO_REPLACE_TARGET: modulePath,
+          TEST_SCENARIO_REPLACEMENT: replacement,
+          TEST_SCENARIO_REPLACE_BACKUP: backup,
+        }, () => assert.rejects(
+          runFormal(options),
+          (error) => error instanceof RunModeError && error.code === "ERR_RUN_PROVENANCE",
+        ));
+        assert.equal(await pathExists(sentinel), false);
+        assert.equal(await pathExists(options.runDirectory), false);
+      } finally {
+        if (await pathExists(backup)) {
+          await rm(modulePath, { force: true });
+          await rename(backup, modulePath);
+        }
+      }
+    });
+  });
+
+  await t.test("same-byte replacement after execution prevents final publication", async () => {
+    await withTemporaryProducts(async ({ root, ...tree }) => {
+      const modulePath = join(tree.repositoryRoot, ...TEST_PROJECTOR_PATH.split("/"));
+      const replacement = join(root, "scenario-final.replacement.mjs");
+      const backup = join(root, "scenario-final.original.mjs");
+      const sentinel = join(root, "scenario-final.did-run");
+      await writeSameByteReplacement(modulePath, replacement);
+      const scenarios = ["legacy-node", "rust-standalone", "rust-node"].map((endpoint) =>
+        declarativeScenarioFor(dualCell(endpoint), {
+          projectorExport: "replacingProjector",
+          environment: { SPAWN_SENTINEL: sentinel },
+        }));
+      const options = runOptions({
+        root,
+        tree,
+        runName: "scenario-replaced-before-publication",
+        cases: [{ scenarios }],
+        requiredCells: scenarios.map(({ cell }) => cell),
+      });
+      try {
+        await withEnvironment({
+          TEST_SCENARIO_REPLACE_DURING_IMPORT: undefined,
+          TEST_SCENARIO_REPLACE_TARGET: modulePath,
+          TEST_SCENARIO_REPLACEMENT: replacement,
+          TEST_SCENARIO_REPLACE_BACKUP: backup,
+          TEST_SCENARIO_REPLACE_ENDPOINT: "rust-node",
+        }, () => assert.rejects(
+          runFormal(options),
+          (error) => error instanceof RunModeError && error.code === "ERR_RUN_PROVENANCE",
+        ));
+        assert.equal(await pathExists(sentinel), true);
+        assert.equal(await pathExists(options.runDirectory), false);
+      } finally {
+        if (await pathExists(backup)) {
+          await rm(modulePath, { force: true });
+          await rename(backup, modulePath);
+        }
+      }
+    });
+  });
+});
+
 test("formal coverage is derived from the validated manifest for every selected cohort", async (t) => {
   await withTemporaryProducts(async ({ root, ...tree }) => {
     async function rejectsBeforeSpawn(name, scenarios, requiredCells = scenarios.map(({ cell }) => cell)) {
@@ -1473,6 +2173,29 @@ test("run provenance binds selected drivers, artifacts, source files, and the cl
       };
     }
 
+    async function refreshSharedDrivers() {
+      tree.artifacts = await resolveArtifacts({
+        repositoryRoot: tree.repositoryRoot,
+        legacyDir: tree.legacyDir,
+        rustCli: tree.rustCliPath,
+        nodeCli: tree.nodeCliPath,
+        nativeBinding: tree.nativeBindingPath,
+        formal: true,
+      });
+      tree.drivers = {
+        "legacy-node": await createLegacyDriver({ legacyDir: tree.legacyDir }),
+        "rust-standalone": await createRustStandaloneDriver({
+          repositoryRoot: tree.repositoryRoot,
+          rustCli: tree.artifacts.rustCli,
+        }),
+        "rust-node": await createRustNodeDriver({
+          repositoryRoot: tree.repositoryRoot,
+          nodeCli: tree.artifacts.nodeCli,
+          nativeBinding: tree.artifacts.nativeBinding,
+        }),
+      };
+    }
+
     await t.test("driver B cannot execute under ArtifactSet A", async () => {
       const replacementPath = join(tree.repositoryRoot, "target", "debug", "pi-other");
       await writeExecutable(replacementPath, fakeProductSource("rust-standalone", true));
@@ -1502,21 +2225,26 @@ test("run provenance binds selected drivers, artifacts, source files, and the cl
         assert.equal(await pathExists(sentinel), false);
       } finally {
         await writeExecutable(tree.rustCliPath, originalArtifact);
+        await refreshSharedDrivers();
       }
     });
 
     await t.test("artifact mutation during preparation is rejected before every product", async () => {
       const originalArtifact = await readFile(tree.rustCliPath);
+      const mutationSource = join(root, "mutated-during-prepare");
+      await writeExecutable(mutationSource, fakeProductSource("mutated-during-prepare", true));
       const { options, scenarios, sentinel } = formalOptions("artifact-mutated-during-prepare");
-      scenarios.at(-1).prepare = async () => {
-        await writeExecutable(tree.rustCliPath, fakeProductSource("mutated-during-prepare", true));
-      };
+      for (const scenario of scenarios) scenario.prepareExport = "mutatingPrepare";
       try {
-        await assert.rejects(runFormal(options), (error) => error instanceof RunModeError);
+        await withEnvironment({
+          TEST_PREPARE_MUTATION_TARGET: tree.rustCliPath,
+          TEST_PREPARE_MUTATION_SOURCE: mutationSource,
+        }, () => assert.rejects(runFormal(options), (error) => error instanceof RunModeError));
         assert.equal(await pathExists(sentinel), false);
         assert.equal(await pathExists(options.runDirectory), false);
       } finally {
         await writeExecutable(tree.rustCliPath, originalArtifact);
+        await refreshSharedDrivers();
       }
     });
 
@@ -1569,13 +2297,12 @@ test("run provenance binds selected drivers, artifacts, source files, and the cl
         "product.mjs",
       );
       const originalSource = await readFile(sourcePath);
-      const project = scenarios.at(-1).project;
-      scenarios.at(-1).project = async (result) => {
-        await writeFile(sourcePath, `${originalSource.toString("utf8")}\n// mutation barrier\n`);
-        return project(result);
-      };
+      for (const scenario of scenarios) scenario.projectorExport = "mutatingProjector";
       try {
-        await assert.rejects(runFormal(options), (error) => error instanceof RunModeError);
+        await withEnvironment({
+          TEST_PROJECTOR_MUTATION_ENDPOINT: "rust-node",
+          TEST_PROJECTOR_MUTATION_TARGET: sourcePath,
+        }, () => assert.rejects(runFormal(options), (error) => error instanceof RunModeError));
         assert.equal(await pathExists(sentinel), true);
         assert.equal(await pathExists(options.runDirectory), false);
       } finally {
@@ -1623,7 +2350,7 @@ test("all static cases and all prepare results are validated before the first pr
         scenarioFor(dualCell(endpoint), { environment: { SPAWN_SENTINEL: sentinel } }));
       const second = ["legacy-node", "rust-standalone", "rust-node"].map((endpoint) =>
         scenarioFor(dualCell(endpoint, { variantId: TEST_VARIANTS[1] })));
-      mutate(second[2]);
+      mutate(second[2], second);
       return {
         sentinel,
         options: runOptions({
@@ -1646,7 +2373,7 @@ test("all static cases and all prepare results are validated before the first pr
       ["invalid limit", (scenario) => { scenario.timeoutMs = -1; }],
       ["invalid signal", (scenario) => { scenario.signal = {}; }],
       ["contradictory mode flag", (scenario) => { scenario.arguments = ["--mode", "rpc"]; }],
-      ["invalid projector", (scenario) => { scenario.project = "not-a-function"; }],
+      ["invalid projector", (scenario) => { scenario.projectorExport = 42; }],
       ["invalid projector reference", (scenario) => { scenario.projectorReference = "../projector.mjs"; }],
     ];
     for (const [name, mutate] of staticCases) {
@@ -1658,8 +2385,8 @@ test("all static cases and all prepare results are validated before the first pr
     }
 
     await t.test("invalid later prepare result", async () => {
-      const { options, sentinel } = invalidLaterOptions("preflight-invalid-prepare", (scenario) => {
-        scenario.prepare = async () => ({ arguments: [42] });
+      const { options, sentinel } = invalidLaterOptions("preflight-invalid-prepare", (_scenario, cohort) => {
+        for (const scenario of cohort) scenario.prepareExport = "invalidPrepare";
       });
       await assert.rejects(runFormal(options));
       assert.equal(await pathExists(sentinel), false);
@@ -1688,6 +2415,52 @@ test("all static cases and all prepare results are validated before the first pr
       assert.deepEqual(result.cells.map(({ state }) => state), ["D", "D", "D"]);
       assert.equal(await pathExists(sentinel), true);
     });
+  });
+});
+
+test("baseline regression references use the exact Task 4 grammar before execution", async (t) => {
+  await withTemporaryProducts(async ({ root, ...tree }) => {
+    const invalidReferences = [
+      "../outside",
+      "/absolute/path",
+      "C:\\outside\\path",
+      "conformance//test.mjs",
+      "conformance/./test.mjs",
+      "conformance/../test.mjs",
+      "conformance/test.mjs#unsafe fragment",
+      "conformance/test.mjs#safe#extra",
+      "conformance/test.mjs#fragment//part",
+    ];
+    for (const [index, regressionReference] of invalidReferences.entries()) {
+      await t.test(`invalid reference ${index + 1}`, async () => {
+        const sentinel = join(root, `invalid-regression-${index + 1}.must-not-run`);
+        const primary = scenarioFor(dualCell("rust-standalone"), {
+          regressionReference,
+          environment: { SPAWN_SENTINEL: sentinel },
+        });
+        const scenarios = completeBaselineScenarios(primary, {
+          regressionReference,
+          environment: { SPAWN_SENTINEL: sentinel },
+        });
+        const reviewed = await createReviewedOracle({ root, tree });
+        const options = {
+          ...runOptions({
+            root,
+            tree,
+            runName: `invalid-regression-${index + 1}`,
+            cases: [{ scenarios }],
+            requiredCells: scenarios.map(({ cell }) => cell),
+          }),
+          oracle: reviewed.oracle,
+        };
+        await assert.rejects(
+          runBaseline(options),
+          (error) => error instanceof RunModeError && error.code === "ERR_RUN_REGRESSION",
+        );
+        assert.equal(await pathExists(sentinel), false);
+        assert.equal(await pathExists(options.runDirectory), false);
+      });
+    }
   });
 });
 
@@ -1725,16 +2498,10 @@ test("formal mismatch writes only Failed receipts and preserves current-run diff
 
 test("final run publication is atomic across receipt, index, and destination races", async (t) => {
   await withTemporaryProducts(async ({ root, ...tree }) => {
-    async function injectedRun(name, inject) {
+    async function injectedRun(name, action) {
       const runDirectory = join(root, name);
-      const stagingPrefix = `.${basename(runDirectory)}.stage-`;
       const scenarios = ["legacy-node", "rust-standalone", "rust-node"].map((endpoint) =>
-        scenarioFor(dualCell(endpoint)));
-      scenarios.at(-1).project = async (result) => {
-        const stagingName = (await readdir(dirname(runDirectory))).find((entry) => entry.startsWith(stagingPrefix));
-        if (stagingName !== undefined) await inject(join(dirname(runDirectory), stagingName), runDirectory, scenarios);
-        return scenarioFor(dualCell("rust-node")).project(result);
-      };
+        scenarioFor(dualCell(endpoint), { projectorExport: "publicationProjector" }));
       const options = {
         ...runOptions({
           root,
@@ -1745,39 +2512,68 @@ test("final run publication is atomic across receipt, index, and destination rac
         }),
         runDirectory,
       };
-      await assert.rejects(runFormal(options));
+      const receiptCell = scenarios[1].cell;
+      const receiptName = `${[receiptCell.scenarioId, receiptCell.variantId, receiptCell.endpoint, receiptCell.platform]
+        .map((value) => encodeURIComponent(value))
+        .join("--")}.json`;
+      await withEnvironment({
+        TEST_PUBLICATION_FINAL: runDirectory,
+        TEST_PUBLICATION_ACTION: action,
+        TEST_PUBLICATION_RECEIPT: receiptName,
+      }, () => assert.rejects(runFormal(options)));
       return { options, runDirectory };
     }
 
     await t.test("later receipt failure", async () => {
-      const { options, runDirectory } = await injectedRun("atomic-receipt-failure", async (staging, _final, scenarios) => {
-        const cell = scenarios[1].cell;
-        const name = [cell.scenarioId, cell.variantId, cell.endpoint, cell.platform]
-          .map((value) => encodeURIComponent(value))
-          .join("--");
-        await mkdir(join(staging, "receipts"), { recursive: true });
-        await writeFile(join(staging, "receipts", `${name}.json`), "collision\n");
-      });
+      const { options, runDirectory } = await injectedRun("atomic-receipt-failure", "receipt");
       assert.equal(await pathExists(runDirectory), false);
       assert.equal(await pathExists(options.sandboxRoot), false);
     });
 
     await t.test("index finalization failure", async () => {
-      const { runDirectory } = await injectedRun("atomic-index-failure", async (staging) => {
-        await writeFile(join(staging, "index.json"), "collision\n");
-      });
+      const { runDirectory } = await injectedRun("atomic-index-failure", "index");
       assert.equal(await pathExists(runDirectory), false);
     });
 
     await t.test("final destination race", async () => {
-      const { runDirectory } = await injectedRun("atomic-final-race", async (_staging, finalPath) => {
-        await mkdir(finalPath, { recursive: true });
-        await writeFile(join(finalPath, "external-owner"), "external\n");
-      });
+      const { runDirectory } = await injectedRun("atomic-final-race", "final");
       assert.equal(await readFile(join(runDirectory, "external-owner"), "utf8"), "external\n");
       assert.deepEqual(await listFiles(runDirectory), ["external-owner"]);
     });
   });
+});
+
+test("publication faults reject substituted stages and surface sanitized cleanup failures", async (t) => {
+  for (const fault of [
+    "stage-symlink",
+    "stage-directory",
+    "lock-close",
+    "lock-unlink",
+    "stage-remove",
+    "directory-open",
+    "stage-sync",
+    "final-rename",
+    "parent-sync",
+  ]) {
+    await t.test(fault, async () => {
+      await withTemporaryProducts(async ({ root, ...tree }) => {
+        const { child, runDirectory } = await runPublicationFaultProbe({ root, tree, fault });
+        assert.notEqual(child.code ?? 0, 0, `${child.stderr ?? ""}${child.stdout ?? ""}`);
+        assert.equal(await pathExists(runDirectory), false);
+        const diagnostic = `${child.stderr ?? ""}${child.stdout ?? ""}`;
+        assert.doesNotMatch(diagnostic, new RegExp(root.replaceAll("\\", "\\\\"), "u"));
+        assert.doesNotMatch(diagnostic, /fake-credential-must-stay-in-child-env/u);
+        if (["lock-close", "lock-unlink", "stage-remove"].includes(fault)) {
+          assert.match(diagnostic, /cleanup/i);
+        } else {
+          assert.match(
+            diagnostic,
+            /publication|published|staged run directory|synchronization|atomically|failed closed/i,
+          );
+        }
+      });
+    });
+  }
 });
 
 test("reviewed captures bind canonical mode descriptors, comparison contracts, and exact cohorts", async (t) => {
@@ -2112,6 +2908,69 @@ test("run.mjs parses approved modes and fails missing prerequisites or unknown a
     assert.notEqual(unknown.code, 0);
     assert.match(`${unknown.stdout ?? ""}${unknown.stderr ?? ""}`, /unknown argument/i);
   });
+});
+
+test("CLI scenario factory rejects module replacement during verified import", async (t) => {
+  for (const kind of ["same-byte", "different-content"]) {
+    await t.test(kind, async () => {
+      await withTemporaryProducts(async ({ root, ...tree }) => {
+        const modulePath = join(tree.repositoryRoot, ...TEST_PROJECTOR_PATH.split("/"));
+        const replacement = join(root, `cli-scenario-${kind}.replacement.mjs`);
+        const backup = join(root, `cli-scenario-${kind}.original.mjs`);
+        const sentinel = join(root, `cli-scenario-${kind}.must-not-run`);
+        const runDirectory = join(root, `cli-scenario-${kind}-run`);
+        if (kind === "same-byte") {
+          await writeSameByteReplacement(modulePath, replacement);
+        } else {
+          await writeFile(replacement, `${await readFile(modulePath, "utf8")}\n// different replacement\n`);
+        }
+        try {
+          const execution = await execFileAsync(
+            process.execPath,
+            [
+              tree.cliRunPath,
+              "formal",
+              "--manifest",
+              tree.manifestPath,
+              "--legacy-dir",
+              tree.legacyDir,
+              "--rust-cli",
+              tree.rustCliPath,
+              "--node-cli",
+              tree.nodeCliPath,
+              "--native-binding",
+              tree.nativeBindingPath,
+              "--scenario",
+              TEST_SCENARIO_ID,
+              "--receipt-dir",
+              runDirectory,
+            ],
+            {
+              cwd: tree.repositoryRoot,
+              env: {
+                ...process.env,
+                PI_RS_NATIVE_BINDING: undefined,
+                TEST_RUST_SENTINEL: sentinel,
+                TEST_SCENARIO_REPLACE_DURING_IMPORT: "1",
+                TEST_SCENARIO_REPLACE_TARGET: modulePath,
+                TEST_SCENARIO_REPLACEMENT: replacement,
+                TEST_SCENARIO_REPLACE_BACKUP: backup,
+              },
+              encoding: "utf8",
+            },
+          ).catch((error) => error);
+          assert.notEqual(execution.code ?? 0, 0);
+          assert.equal(await pathExists(sentinel), false);
+          assert.equal(await pathExists(runDirectory), false);
+        } finally {
+          if (await pathExists(backup)) {
+            await rm(modulePath, { force: true });
+            await rename(backup, modulePath);
+          }
+        }
+      });
+    });
+  }
 });
 
 test("baseline CLI reaches Rust execution without constructing the Legacy bundle", async () => {

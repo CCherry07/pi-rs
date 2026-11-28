@@ -20,6 +20,7 @@ import {
   relative,
   resolve,
   sep,
+  win32,
 } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -62,7 +63,10 @@ const PLATFORM = process.platform === "darwin"
 const SHA256_PATTERN = /^[0-9a-f]{64}$/u;
 const GIT_COMMIT_PATTERN = /^[0-9a-f]{40}$/u;
 const PORTABLE_TOKEN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/u;
+const EXPORT_NAME = /^[A-Za-z_$][A-Za-z0-9_$]*$/u;
 const noFollow = constants.O_NOFOLLOW ?? 0;
+const directoryOnly = constants.O_DIRECTORY ?? 0;
+const scenarioRuntime = new WeakMap();
 const COMMON_OPTION_KEYS = Object.freeze([
   "runId",
   "runDirectory",
@@ -222,6 +226,82 @@ function validateRepositoryName(value, label) {
   return value;
 }
 
+function validatePortablePathSegment(segment) {
+  if (
+    /[\u0000-\u001f\u007f<>:"|?*]/u.test(segment) ||
+    /[. ]$/u.test(segment)
+  ) {
+    fail("ERR_RUN_REGRESSION", "Regression references must use Windows-portable path segments");
+  }
+  const deviceBase = segment.split(".", 1)[0].toUpperCase();
+  if (
+    /^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|CLOCK\$|COM[1-9¹²³]|LPT[1-9¹²³])$/u.test(
+      deviceBase,
+    )
+  ) {
+    fail("ERR_RUN_REGRESSION", "Regression references cannot use Windows device aliases");
+  }
+}
+
+function validateRegressionReference(value, label) {
+  if (typeof value !== "string" || value.length === 0 || /[\u0000-\u001f\u007f]/u.test(value)) {
+    fail("ERR_RUN_REGRESSION", `${label} must be a non-empty repository reference`);
+  }
+  const parts = value.split("#");
+  if (parts.length > 2) fail("ERR_RUN_REGRESSION", `${label} must contain at most one safe fragment`);
+  const path = parts[0];
+  if (
+    path.includes("\\") ||
+    /^[A-Za-z]:/u.test(path) ||
+    posix.isAbsolute(path) ||
+    win32.isAbsolute(path) ||
+    posix.normalize(path) !== path
+  ) {
+    fail("ERR_RUN_REGRESSION", `${label} must use canonical repository-relative POSIX syntax`);
+  }
+  const segments = path.split("/");
+  if (segments.some((segment) => segment.length === 0 || segment === "." || segment === "..")) {
+    fail("ERR_RUN_REGRESSION", `${label} must stay within the repository`);
+  }
+  for (const segment of segments) validatePortablePathSegment(segment);
+  if (
+    parts.length === 2 &&
+    parts[1].split("/").some((segment) => !/^[A-Za-z0-9][A-Za-z0-9._~-]*$/u.test(segment))
+  ) {
+    fail("ERR_RUN_REGRESSION", `${label} contains an unsafe fragment`);
+  }
+  return value;
+}
+
+function validateExportName(value, label, optional = false) {
+  if (optional && value === undefined) return undefined;
+  if (typeof value !== "string" || !EXPORT_NAME.test(value)) {
+    fail("ERR_RUN_INPUT", `${label} must be a declared JavaScript export name`);
+  }
+  return value;
+}
+
+function copyProductInput(value, cell) {
+  const input = {
+    cell,
+    mode: value.mode,
+    arguments: Array.isArray(value.arguments) ? Object.freeze([...value.arguments]) : value.arguments,
+    environment: isPlainObject(value.environment)
+      ? Object.freeze(Object.assign(Object.create(null), value.environment))
+      : value.environment,
+    stdin: value.stdin instanceof Uint8Array ? Buffer.from(value.stdin) : value.stdin,
+    timeoutMs: value.timeoutMs,
+    maxOutputBytes: value.maxOutputBytes,
+    signal: value.signal,
+  };
+  try {
+    createProductScenarioSnapshot(input, Object.create(null));
+  } catch (error) {
+    fail("ERR_RUN_INPUT", "Scenario has invalid product execution fields", error);
+  }
+  return Object.freeze(input);
+}
+
 function validateNamedHashes(value, label) {
   if (!Array.isArray(value) || value.length === 0) {
     fail("ERR_RUN_INPUT", `${label} must be a non-empty array`);
@@ -304,12 +384,12 @@ function validateScenario(value, label) {
     "timeoutMs",
     "maxOutputBytes",
     "signal",
-    "prepare",
+    "prepareExport",
     "normalizers",
     "normalizerContext",
     "comparisonContract",
     "regressionReference",
-    "project",
+    "projectorExport",
     "projectorReference",
   ]);
   const extra = Object.keys(value).find((key) => !allowed.has(key));
@@ -317,9 +397,6 @@ function validateScenario(value, label) {
   const cell = validateCell(value.cell, `${label}.cell`);
   if (!PRODUCT_MODES.has(value.mode)) {
     fail("ERR_RUN_MODE", `${label}.mode requires print, json, or rpc transport`);
-  }
-  if (value.prepare !== undefined && typeof value.prepare !== "function") {
-    fail("ERR_RUN_INPUT", `${label}.prepare must be a function`);
   }
   if (!Array.isArray(value.normalizers) || value.normalizers.some((name) => typeof name !== "string")) {
     fail("ERR_RUN_INPUT", `${label}.normalizers must be a string array`);
@@ -333,30 +410,24 @@ function validateScenario(value, label) {
     const detail = error instanceof Error ? error.message : "invalid normalizer declaration";
     fail("ERR_RUN_NORMALIZER", `Scenario normalizer declaration is invalid: ${detail}`, error);
   }
-  if (typeof value.project !== "function") fail("ERR_RUN_INPUT", `${label}.project must be a function`);
+  const projectorExport = validateExportName(value.projectorExport, `${label}.projectorExport`);
+  const prepareExport = validateExportName(value.prepareExport, `${label}.prepareExport`, true);
   const projectorReference = validateRepositoryName(value.projectorReference, `${label}.projectorReference`);
-  if (
-    value.regressionReference !== undefined &&
-    (typeof value.regressionReference !== "string" || value.regressionReference.length === 0)
-  ) {
-    fail("ERR_RUN_INPUT", `${label}.regressionReference must be a non-empty string`);
-  }
-  let productSnapshot;
-  try {
-    productSnapshot = createProductScenarioSnapshot(value, Object.create(null));
-  } catch (error) {
-    fail("ERR_RUN_INPUT", `${label} has invalid product execution fields`, error);
-  }
+  const regressionReference = value.regressionReference === undefined
+    ? undefined
+    : validateRegressionReference(value.regressionReference, `${label}.regressionReference`);
+  const productInput = copyProductInput(value, cell);
   return Object.freeze({
     cell,
     mode: value.mode,
     normalizers,
     normalizerContext,
     comparisonContract,
-    regressionReference: value.regressionReference,
-    project: value.project,
+    regressionReference,
+    projectorExport,
+    prepareExport,
     projectorReference,
-    productSnapshot,
+    productInput,
   });
 }
 
@@ -394,7 +465,9 @@ function validateCases(value) {
         !sameJson(scenario.normalizers, first.normalizers) ||
         !sameJson(scenario.normalizerContext, first.normalizerContext) ||
         !sameJson(scenario.comparisonContract, first.comparisonContract) ||
-        scenario.projectorReference !== first.projectorReference
+        scenario.projectorReference !== first.projectorReference ||
+        scenario.projectorExport !== first.projectorExport ||
+        scenario.prepareExport !== first.prepareExport
       ) {
         fail("ERR_RUN_COVERAGE", "Every endpoint in a cohort must share its semantic execution contract");
       }
@@ -460,6 +533,17 @@ function sameFileIdentity(left, right) {
   );
 }
 
+function publicFileIdentity(status) {
+  return Object.freeze({
+    dev: status.dev.toString(),
+    ino: status.ino.toString(),
+    size: status.size.toString(),
+    mode: status.mode.toString(),
+    mtimeNs: status.mtimeNs.toString(),
+    ctimeNs: status.ctimeNs.toString(),
+  });
+}
+
 async function stableFile(path, root, label) {
   const candidate = resolve(path);
   let canonical;
@@ -490,16 +574,127 @@ async function stableFile(path, root, label) {
   if (current.isSymbolicLink() || !current.isFile() || !sameFileIdentity(identity, current)) {
     fail("ERR_RUN_PROVENANCE", `${label} changed after being read`);
   }
-  return {
+  return Object.freeze({
+    path: canonical,
     contents,
     sha256: createHash("sha256").update(contents).digest("hex"),
-  };
+    identity: publicFileIdentity(current),
+  });
 }
 
 async function stableRepositoryFile(repositoryRoot, name, label = name) {
   validateRepositoryName(name, label);
   const path = resolve(repositoryRoot, ...name.split("/"));
   return stableFile(path, repositoryRoot, label);
+}
+
+function sameStableFile(left, right) {
+  return (
+    left.path === right.path &&
+    left.sha256 === right.sha256 &&
+    sameJson(left.identity, right.identity)
+  );
+}
+
+function scenarioModuleUrl(file, reference) {
+  const fragment = new URLSearchParams({
+    reference,
+    sha256: file.sha256,
+    dev: file.identity.dev,
+    ino: file.identity.ino,
+  });
+  return `data:text/javascript;base64,${file.contents.toString("base64")}#${fragment}`;
+}
+
+async function refreshVerifiedScenarioModule(repositoryRoot, record) {
+  const current = await stableRepositoryFile(
+    repositoryRoot,
+    record.reference,
+    `Scenario module ${record.reference}`,
+  );
+  if (!sameStableFile(record.file, current)) {
+    fail("ERR_RUN_PROVENANCE", "Scenario module identity changed during the run");
+  }
+  return current;
+}
+
+async function loadVerifiedScenarioModule(repositoryRoot, reference, expectedSha256) {
+  const file = await stableRepositoryFile(repositoryRoot, reference, `Scenario module ${reference}`);
+  if (expectedSha256 !== undefined && file.sha256 !== expectedSha256) {
+    fail("ERR_RUN_PROVENANCE", "Scenario module does not match its asserted driver hash");
+  }
+  let namespace;
+  try {
+    namespace = await import(scenarioModuleUrl(file, reference));
+  } catch (error) {
+    fail("ERR_RUN_PROVENANCE", "Scenario module could not be imported from its verified bytes", error);
+  }
+  const record = Object.freeze({ reference, file, namespace });
+  await refreshVerifiedScenarioModule(repositoryRoot, record);
+  return record;
+}
+
+function selectedModuleExport(record, name, label) {
+  let value;
+  try {
+    if (!Object.hasOwn(record.namespace, name)) {
+      fail("ERR_RUN_PROVENANCE", `${label} is not declared by the verified scenario module`);
+    }
+    value = record.namespace[name];
+  } catch (error) {
+    if (error instanceof RunModeError) throw error;
+    fail("ERR_RUN_PROVENANCE", `${label} could not be resolved from the verified scenario module`, error);
+  }
+  if (typeof value !== "function") {
+    fail("ERR_RUN_PROVENANCE", `${label} must be a function exported by the verified scenario module`);
+  }
+  return value;
+}
+
+async function resolveScenarioCallbacks(options) {
+  const expectedHashes = new Map(options.driverHashes.map(({ name, sha256 }) => [name, sha256]));
+  const modules = new Map();
+  for (const case_ of options.cases) {
+    const reference = case_.scenarios[0].projectorReference;
+    if (!modules.has(reference)) {
+      modules.set(reference, await loadVerifiedScenarioModule(
+        options.artifacts.repositoryRoot,
+        reference,
+        expectedHashes.get(reference),
+      ));
+    }
+  }
+  for (const case_ of options.cases) {
+    for (const scenario of case_.scenarios) {
+      const module = modules.get(scenario.projectorReference);
+      const projector = selectedModuleExport(module, scenario.projectorExport, "Scenario projector export");
+      const prepare = scenario.prepareExport === undefined
+        ? undefined
+        : selectedModuleExport(module, scenario.prepareExport, "Scenario prepare export");
+      const productSnapshot = createProductScenarioSnapshot({
+        ...scenario.productInput,
+        ...(prepare === undefined ? {} : { prepare }),
+      }, Object.create(null));
+      scenarioRuntime.set(scenario, Object.freeze({
+        projector,
+        productSnapshot,
+        module: Object.freeze({
+          reference: module.reference,
+          sha256: module.file.sha256,
+          identity: module.file.identity,
+          projectorExport: scenario.projectorExport,
+          prepareExport: scenario.prepareExport,
+        }),
+      }));
+    }
+  }
+  options.scenarioModules = Object.freeze([...modules.values()]);
+}
+
+async function refreshScenarioModules(options) {
+  for (const record of options.scenarioModules ?? []) {
+    await refreshVerifiedScenarioModule(options.artifacts.repositoryRoot, record);
+  }
 }
 
 async function readStableManifest(options) {
@@ -542,6 +737,9 @@ function deriveManifestCoverage(options) {
     const expectedProjector = `conformance/legacy-pi-core/scenarios/${definition.id}.mjs`;
     if (case_.scenarios.some(({ projectorReference }) => projectorReference !== expectedProjector)) {
       fail("ERR_RUN_PROVENANCE", "Scenario projector reference does not match its declared module");
+    }
+    if (case_.scenarios.some(({ normalizers }) => !sameJson(normalizers, definition.normalizers))) {
+      fail("ERR_RUN_NORMALIZER", "Scenario normalizers do not exactly match the manifest declaration");
     }
     const cohortCells = manifestCells.filter((cell) => cohortKey(cell) === cohortKey(first.cell));
     const expectedCells = selectModeCells(options.mode, cohortCells);
@@ -783,6 +981,7 @@ async function refreshRunIdentity(options) {
   await refreshArtifacts(options);
   await verifyProvenance(options);
   await verifyDrivers(options);
+  await refreshScenarioModules(options);
 }
 
 async function prospectiveCanonicalPath(path) {
@@ -834,7 +1033,54 @@ async function assertFreshAndDistinct(runDirectory, sandboxRoot, protectedRoot) 
 }
 
 function sameDirectoryIdentity(left, right) {
+  return (
+    left.isDirectory() &&
+    right.isDirectory() &&
+    !left.isSymbolicLink() &&
+    !right.isSymbolicLink() &&
+    samePathIdentity(left, right)
+  );
+}
+
+function samePathIdentity(left, right) {
   return left.dev === right.dev && left.ino === right.ino && left.mode === right.mode;
+}
+
+function sanitizedFailureCode(error) {
+  const code = error instanceof RunModeError ? error.code : error?.code;
+  return typeof code === "string" && /^[A-Z][A-Z0-9_]*$/u.test(code) ? code : "ERR_UNKNOWN";
+}
+
+function cleanupFailure(primaryError, failures) {
+  const cleanupFailures = Object.freeze(failures.map(({ operation, error }) => Object.freeze({
+    operation,
+    code: sanitizedFailureCode(error),
+  })));
+  const primaryCode = primaryError === undefined ? undefined : sanitizedFailureCode(primaryError);
+  const message = primaryCode === "ERR_RUN_PUBLICATION"
+    ? "Run publication failed and cleanup failed"
+    : primaryError === undefined
+      ? "Run cleanup failed"
+      : "Run failed and cleanup failed";
+  const cause = new AggregateError(
+    cleanupFailures.map(({ operation, code }) =>
+      new RunModeError("ERR_RUN_CLEANUP_STEP", `${operation} failed (${code})`)),
+    message,
+  );
+  const error = new RunModeError("ERR_RUN_CLEANUP", message, { cause });
+  Object.defineProperties(error, {
+    primaryCode: { value: primaryCode, enumerable: true },
+    cleanupFailures: { value: cleanupFailures, enumerable: true },
+  });
+  return error;
+}
+
+async function collectCleanupFailure(failures, operation, callback) {
+  try {
+    await callback();
+  } catch (error) {
+    failures.push({ operation, error });
+  }
 }
 
 async function createPublication(finalRunDirectory, runId) {
@@ -848,43 +1094,69 @@ async function createPublication(finalRunDirectory, runId) {
     fail("ERR_RUN_PATH", "Run directory parent must be a non-symlink directory");
   }
   const lockPath = join(parent, `.${basename(finalRunDirectory)}.publish.lock`);
-  let lockHandle;
+  const publication = {
+    finalRunDirectory,
+    parent,
+    parentIdentity,
+    lockPath,
+    lockHandle: undefined,
+    lockIdentity: undefined,
+    stage: undefined,
+    stageIdentity: undefined,
+    renamed: false,
+    published: false,
+  };
   try {
-    lockHandle = await open(
-      lockPath,
-      constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | noFollow,
-      0o600,
-    );
+    try {
+      publication.lockHandle = await open(
+        lockPath,
+        constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | noFollow,
+        0o600,
+      );
+    } catch (error) {
+      fail("ERR_RUN_FRESHNESS", "Run publication is already reserved", error);
+    }
+    publication.lockIdentity = await publication.lockHandle.stat({ bigint: true });
+    const lockPathIdentity = await lstat(lockPath, { bigint: true });
+    if (
+      !publication.lockIdentity.isFile() ||
+      lockPathIdentity.isSymbolicLink() ||
+      !lockPathIdentity.isFile() ||
+      !samePathIdentity(lockPathIdentity, publication.lockIdentity)
+    ) {
+      fail("ERR_RUN_PUBLICATION", "Run publication lock identity changed during construction");
+    }
+    await publication.lockHandle.writeFile(`${runId}\n`, "utf8");
+    await publication.lockHandle.sync();
+    publication.stage = await mkdtemp(join(parent, `.${basename(finalRunDirectory)}.stage-`));
+    publication.stageIdentity = await lstat(publication.stage, { bigint: true });
+    if (publication.stageIdentity.isSymbolicLink() || !publication.stageIdentity.isDirectory()) {
+      fail("ERR_RUN_PUBLICATION", "Staged run directory has an invalid construction identity");
+    }
+    return publication;
   } catch (error) {
-    fail("ERR_RUN_FRESHNESS", "Run publication is already reserved", error);
-  }
-  let stage;
-  try {
-    await lockHandle.writeFile(`${runId}\n`, "utf8");
-    await lockHandle.sync();
-    const lockIdentity = await lockHandle.stat({ bigint: true });
-    stage = await mkdtemp(join(parent, `.${basename(finalRunDirectory)}.stage-`));
-    const stageIdentity = await lstat(stage, { bigint: true });
-    return {
-      finalRunDirectory,
-      parent,
-      parentIdentity,
-      lockPath,
-      lockHandle,
-      lockIdentity,
-      stage,
-      stageIdentity,
-      published: false,
-    };
-  } catch (error) {
-    await lockHandle.close().catch(() => {});
-    await unlink(lockPath).catch(() => {});
-    if (stage !== undefined) await rm(stage, { recursive: true, force: true });
+    const failures = [];
+    if (publication.stage !== undefined) {
+      if (publication.stageIdentity === undefined) {
+        failures.push({
+          operation: "staged run directory identity cleanup",
+          error: new RunModeError("ERR_RUN_CLEANUP_IDENTITY", "Staged run directory identity is unavailable"),
+        });
+      } else {
+        await collectCleanupFailure(failures, "staged run directory cleanup", () =>
+          removeOwnedPath(publication.stage, publication.stageIdentity, true));
+      }
+    }
+    await closePublicationLock(publication, failures);
+    if (failures.length > 0) throw cleanupFailure(error, failures);
     throw error;
   }
 }
 
 async function removeOwnedPath(path, identity, directory) {
+  if (identity === undefined) {
+    fail("ERR_RUN_CLEANUP", "Owned publication path identity is unavailable during cleanup");
+  }
   let current;
   try {
     current = await lstat(path, { bigint: true });
@@ -892,23 +1164,36 @@ async function removeOwnedPath(path, identity, directory) {
     if (error?.code === "ENOENT") return;
     throw error;
   }
-  if (current.dev !== identity.dev || current.ino !== identity.ino) return;
+  const expectedType = directory ? current.isDirectory() : current.isFile();
+  if (current.isSymbolicLink() || !expectedType || !samePathIdentity(current, identity)) {
+    fail("ERR_RUN_CLEANUP", "Owned publication path identity changed during cleanup");
+  }
   if (directory) await rm(path, { recursive: true, force: true });
   else await unlink(path);
 }
 
-async function closePublicationLock(publication) {
-  await publication.lockHandle?.close().catch(() => {});
-  publication.lockHandle = undefined;
-  await removeOwnedPath(publication.lockPath, publication.lockIdentity, false).catch(() => {});
+async function closePublicationLock(publication, failures) {
+  if (publication.lockHandle !== undefined) {
+    const lockHandle = publication.lockHandle;
+    publication.lockHandle = undefined;
+    await collectCleanupFailure(failures, "publication lock close", () => lockHandle.close());
+  }
+  if (publication.lockIdentity !== undefined) {
+    await collectCleanupFailure(failures, "publication lock cleanup", () =>
+      removeOwnedPath(publication.lockPath, publication.lockIdentity, false));
+  }
 }
 
-async function abortPublication(publication) {
+async function abortPublication(publication, failures) {
   if (publication === undefined) return;
   if (!publication.published) {
-    await removeOwnedPath(publication.stage, publication.stageIdentity, true).catch(() => {});
+    const ownedPath = publication.renamed ? publication.finalRunDirectory : publication.stage;
+    if (ownedPath !== undefined && publication.stageIdentity !== undefined) {
+      await collectCleanupFailure(failures, "staged run directory cleanup", () =>
+        removeOwnedPath(ownedPath, publication.stageIdentity, true));
+    }
   }
-  await closePublicationLock(publication);
+  await closePublicationLock(publication, failures);
 }
 
 async function publishRunDirectory(publication) {
@@ -917,35 +1202,124 @@ async function publishRunDirectory(publication) {
   if (!sameDirectoryIdentity(currentParent, publication.parentIdentity)) {
     fail("ERR_RUN_PUBLICATION", "Run directory parent changed before publication");
   }
-  try {
-    await lstat(publication.finalRunDirectory);
-    fail("ERR_RUN_FRESHNESS", "Final run directory was claimed before atomic publication");
-  } catch (error) {
-    if (error instanceof RunModeError) throw error;
-    if (error?.code !== "ENOENT") fail("ERR_RUN_PUBLICATION", "Final run path could not be verified", error);
+  async function assertFinalPathFresh() {
+    try {
+      await lstat(publication.finalRunDirectory);
+      fail("ERR_RUN_FRESHNESS", "Final run directory was claimed before atomic publication");
+    } catch (error) {
+      if (error instanceof RunModeError) throw error;
+      if (error?.code !== "ENOENT") fail("ERR_RUN_PUBLICATION", "Final run path could not be verified", error);
+    }
   }
-  const stageHandle = await open(publication.stage, constants.O_RDONLY).catch((error) =>
+
+  function assertStageIdentity(identity, message) {
+    if (!sameDirectoryIdentity(identity, publication.stageIdentity)) {
+      fail("ERR_RUN_PUBLICATION", message);
+    }
+  }
+
+  await assertFinalPathFresh();
+  const stagePathIdentity = await lstat(publication.stage, { bigint: true }).catch((error) =>
     fail("ERR_RUN_PUBLICATION", "Staged run directory is unavailable", error));
+  assertStageIdentity(stagePathIdentity, "Staged run directory identity changed before publication");
+
+  let stageHandle;
+  let parentHandle;
+  let primaryError;
+  const handleFailures = [];
   try {
-    await stageHandle.sync();
-  } finally {
-    await stageHandle.close();
-  }
-  try {
-    // Portable directory publication retains one inherent check-to-rename interval for external actors.
-    await rename(publication.stage, publication.finalRunDirectory);
+    stageHandle = await open(
+      publication.stage,
+      constants.O_RDONLY | noFollow | directoryOnly,
+    ).catch((error) => fail("ERR_RUN_PUBLICATION", "Staged run directory is unavailable", error));
+    assertStageIdentity(
+      await stageHandle.stat({ bigint: true }),
+      "Opened staged run directory does not match its construction identity",
+    );
+    assertStageIdentity(
+      await lstat(publication.stage, { bigint: true }),
+      "Staged run directory pathname changed after opening",
+    );
+    await stageHandle.sync().catch((error) =>
+      fail("ERR_RUN_PUBLICATION", "Staged run directory synchronization failed", error));
+    assertStageIdentity(
+      await lstat(publication.stage, { bigint: true }),
+      "Staged run directory pathname changed before atomic publication",
+    );
+    const refreshedParent = await lstat(publication.parent, { bigint: true }).catch((error) =>
+      fail("ERR_RUN_PUBLICATION", "Run directory parent changed before atomic publication", error));
+    if (!sameDirectoryIdentity(refreshedParent, publication.parentIdentity)) {
+      fail("ERR_RUN_PUBLICATION", "Run directory parent changed before atomic publication");
+    }
+    await assertFinalPathFresh();
+    try {
+      // Node exposes no portable rename-by-handle primitive, leaving this final check-to-rename interval.
+      await rename(publication.stage, publication.finalRunDirectory);
+      publication.renamed = true;
+    } catch (error) {
+      fail("ERR_RUN_PUBLICATION", "Final run directory could not be published atomically", error);
+    }
+    assertStageIdentity(
+      await lstat(publication.finalRunDirectory, { bigint: true }),
+      "Published run directory does not match the verified stage identity",
+    );
+    assertStageIdentity(
+      await stageHandle.stat({ bigint: true }),
+      "Published run directory handle changed during atomic publication",
+    );
+    parentHandle = await open(
+      publication.parent,
+      constants.O_RDONLY | noFollow | directoryOnly,
+    ).catch((error) =>
+      fail("ERR_RUN_PUBLICATION", "Published run parent could not be opened for synchronization", error));
+    if (!sameDirectoryIdentity(await parentHandle.stat({ bigint: true }), publication.parentIdentity)) {
+      fail("ERR_RUN_PUBLICATION", "Published run parent handle changed before synchronization");
+    }
+    await parentHandle.sync().catch((error) =>
+      fail("ERR_RUN_PUBLICATION", "Published run parent synchronization failed", error));
   } catch (error) {
-    fail("ERR_RUN_PUBLICATION", "Final run directory could not be published atomically", error);
+    primaryError = error instanceof RunModeError
+      ? error
+      : new RunModeError("ERR_RUN_PUBLICATION", "Run publication failed closed", { cause: error });
   }
-  publication.published = true;
-  const parentHandle = await open(publication.parent, constants.O_RDONLY).catch((error) =>
-    fail("ERR_RUN_PUBLICATION", "Published run parent could not be opened for synchronization", error));
+  if (parentHandle !== undefined) {
+    await collectCleanupFailure(handleFailures, "published run parent handle close", () => parentHandle.close());
+  }
+  if (primaryError !== undefined || handleFailures.length > 0) {
+    if (stageHandle !== undefined) {
+      await collectCleanupFailure(handleFailures, "staged run directory handle close", () => stageHandle.close());
+    }
+    if (handleFailures.length > 0) throw cleanupFailure(primaryError, handleFailures);
+    throw primaryError;
+  }
+
+  const lockFailures = [];
+  await closePublicationLock(publication, lockFailures);
+  if (lockFailures.length > 0) {
+    await collectCleanupFailure(lockFailures, "staged run directory handle close", () => stageHandle.close());
+    throw cleanupFailure(undefined, lockFailures);
+  }
   try {
-    await parentHandle.sync();
-  } finally {
-    await parentHandle.close();
+    assertStageIdentity(
+      await lstat(publication.finalRunDirectory, { bigint: true }),
+      "Published run directory identity changed before publication completed",
+    );
+    assertStageIdentity(
+      await stageHandle.stat({ bigint: true }),
+      "Published run directory handle changed before publication completed",
+    );
+  } catch (error) {
+    primaryError = error instanceof RunModeError
+      ? error
+      : new RunModeError("ERR_RUN_PUBLICATION", "Published run identity verification failed", { cause: error });
   }
-  await closePublicationLock(publication);
+  await collectCleanupFailure(handleFailures, "staged run directory handle close", () => stageHandle.close());
+  if (handleFailures.length > 0) throw cleanupFailure(primaryError, handleFailures);
+  if (primaryError !== undefined) throw primaryError;
+  const finalIdentity = await lstat(publication.finalRunDirectory, { bigint: true }).catch((error) =>
+    fail("ERR_RUN_PUBLICATION", "Published run directory is unavailable before completion", error));
+  assertStageIdentity(finalIdentity, "Published run directory identity changed before publication completed");
+  publication.published = true;
 }
 
 function validateRelativeOraclePath(value) {
@@ -1110,7 +1484,7 @@ function evidenceReference(endpoint, kind, published) {
   return Object.freeze({ endpoint, kind, ...published });
 }
 
-function sanitizedDriverIdentity(identity) {
+function sanitizedDriverIdentity(identity, scenarioModule) {
   const artifact = (value) => value === undefined
     ? undefined
     : { sha256: value.sha256, identity: { ...value.identity } };
@@ -1122,10 +1496,21 @@ function sanitizedDriverIdentity(identity) {
     artifact: artifact(identity.artifact),
     script: artifact(identity.script),
     binding: artifact(identity.binding),
+    scenarioModule: {
+      reference: scenarioModule.reference,
+      sha256: scenarioModule.sha256,
+      identity: { ...scenarioModule.identity },
+      projectorExport: scenarioModule.projectorExport,
+      ...(scenarioModule.prepareExport === undefined
+        ? {}
+        : { prepareExport: scenarioModule.prepareExport }),
+    },
   };
 }
 
 async function publishProcessEvidence(options, scenario, result) {
+  const runtime = scenarioRuntime.get(scenario);
+  if (runtime === undefined) fail("ERR_RUN_PROVENANCE", "Scenario callbacks were not verified by this harness");
   const bytes = getProductResultEvidence(result);
   const stem = evidenceStem(scenario.cell);
   const stdout = await writeRawArtifact({
@@ -1146,7 +1531,10 @@ async function publishProcessEvidence(options, scenario, result) {
   const driverIdentity = await writeRawArtifact({
     runDirectory: options.runDirectory,
     path: `raw/${stem}.driver.json`,
-    data: `${JSON.stringify(sanitizedDriverIdentity(options.driverIdentities[scenario.cell.endpoint]), null, 2)}\n`,
+    data: `${JSON.stringify(sanitizedDriverIdentity(
+      options.driverIdentities[scenario.cell.endpoint],
+      runtime.module,
+    ), null, 2)}\n`,
   });
   return {
     raw: [
@@ -1189,6 +1577,9 @@ async function publishComparison(options, scenario, comparison) {
 async function executeScenario(options, prepared) {
   const { scenario, sandbox, registry, productSnapshot } = prepared;
   try {
+    await refreshScenarioModules(options);
+    const runtime = scenarioRuntime.get(scenario);
+    if (runtime === undefined) fail("ERR_RUN_PROVENANCE", "Scenario callbacks were not verified by this harness");
     const result = await runPreparedProductScenario(
       options.drivers[scenario.cell.endpoint],
       productSnapshot,
@@ -1201,7 +1592,7 @@ async function executeScenario(options, prepared) {
     if (healthyResult(result)) {
       let projected;
       try {
-        projected = await scenario.project(result);
+        projected = await runtime.projector(result);
       } catch {
         observationFailure = "projector-failed";
       }
@@ -1239,6 +1630,8 @@ async function prepareScenarios(options) {
     for (const case_ of options.cases) {
       const items = [];
       for (const scenario of case_.scenarios) {
+        const runtime = scenarioRuntime.get(scenario);
+        if (runtime === undefined) fail("ERR_RUN_PROVENANCE", "Scenario callbacks were not verified by this harness");
         const registry = new ProcessRegistry();
         const sandbox = await createScenarioSandbox({
           root: options.sandboxRoot,
@@ -1247,7 +1640,7 @@ async function prepareScenarios(options) {
         const item = { scenario, registry, sandbox };
         preparedItems.push(item);
         item.productSnapshot = await prepareProductScenarioSnapshot(
-          scenario.productSnapshot,
+          runtime.productSnapshot,
           sandbox,
           registry,
         );
@@ -1365,6 +1758,8 @@ async function prepareRun(mode, rawOptions) {
     deriveManifestCoverage(options);
     validateDrivers(options);
     await refreshRunIdentity(options);
+    await resolveScenarioCallbacks(options);
+    await refreshRunIdentity(options);
     let oracle;
     if (mode === "baseline") {
       oracle = await readStableOracle(options.oracle);
@@ -1381,25 +1776,31 @@ async function prepareRun(mode, rawOptions) {
     options.publication = await createPublication(options.finalRunDirectory, options.runId);
     options.runDirectory = options.publication.stage;
     await prepareScenarios(options);
+    await refreshRunIdentity(options);
     return options;
   } catch (error) {
-    await cleanupPrepared(options.preparedItems).catch(() => {});
-    await abortPublication(options.publication);
-    await rm(options.sandboxRoot, { recursive: true, force: true });
-    throw error;
+    return failRun(options, error);
   }
 }
 
 async function finishRun(options, result) {
+  await refreshRunIdentity(options);
   await publishRunDirectory(options.publication);
   return deepFreeze(result);
 }
 
 async function failRun(options, error) {
-  await cleanupPrepared(options.preparedItems).catch(() => {});
-  await abortPublication(options.publication);
-  await rm(options.sandboxRoot, { recursive: true, force: true });
-  throw error;
+  const primaryError = error instanceof RunModeError
+    ? error
+    : new RunModeError("ERR_RUN_FAILURE", "Run operation failed closed", { cause: error });
+  const failures = [];
+  await collectCleanupFailure(failures, "scenario resource cleanup", () =>
+    cleanupPrepared(options.preparedItems));
+  await abortPublication(options.publication, failures);
+  await collectCleanupFailure(failures, "scenario sandbox cleanup", () =>
+    rm(options.sandboxRoot, { recursive: true, force: true }));
+  if (failures.length > 0) throw cleanupFailure(primaryError, failures);
+  throw primaryError;
 }
 
 /**
@@ -1738,10 +2139,10 @@ async function cliMain(arguments_) {
       "run the declared platform shard",
     );
   }
-  const moduleUrl = new URL(`../scenarios/${scenarioDefinition.id}.mjs`, import.meta.url);
+  const projectorReference = `conformance/legacy-pi-core/scenarios/${scenarioDefinition.id}.mjs`;
   let scenarioModule;
   try {
-    scenarioModule = await import(moduleUrl);
+    scenarioModule = await loadVerifiedScenarioModule(repositoryRoot, projectorReference);
   } catch {
     return blockedCli(
       mode,
@@ -1750,7 +2151,7 @@ async function cliMain(arguments_) {
     );
   }
   const exportName = scenarioDefinition.id.replaceAll("-", "_");
-  const definition = scenarioModule[exportName];
+  const definition = scenarioModule.namespace[exportName];
   if (!isPlainObject(definition) || typeof definition.createScenario !== "function") {
     return blockedCli(
       mode,
@@ -1758,12 +2159,12 @@ async function cliMain(arguments_) {
       "implement the Task 6 scenario construction contract",
     );
   }
-  const projectorReference = `conformance/legacy-pi-core/scenarios/${scenarioDefinition.id}.mjs`;
   const scenarioValues = await Promise.all(selectedCells.map(async (cell) => ({
     ...await definition.createScenario({ cell: { ...cell }, mode }),
     cell: { ...cell },
     projectorReference,
   })));
+  await refreshVerifiedScenarioModule(repositoryRoot, scenarioModule);
   const byCohort = new Map();
   for (const scenario of scenarioValues) {
     const key = cohortKey(scenario.cell);
@@ -1772,6 +2173,16 @@ async function cliMain(arguments_) {
     byCohort.set(key, values_);
   }
   const cases = [...byCohort.values()].map((scenarios) => ({ scenarios }));
+  const validatedCases = validateCases(cases);
+  for (const case_ of validatedCases) {
+    for (const scenario of case_.scenarios) {
+      selectedModuleExport(scenarioModule, scenario.projectorExport, "Scenario projector export");
+      if (scenario.prepareExport !== undefined) {
+        selectedModuleExport(scenarioModule, scenario.prepareExport, "Scenario prepare export");
+      }
+    }
+  }
+  await refreshVerifiedScenarioModule(repositoryRoot, scenarioModule);
   const artifacts = await resolveArtifacts({
     repositoryRoot,
     legacyDir: values["--legacy-dir"],
