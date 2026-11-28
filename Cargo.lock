@@ -3279,6 +3279,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_stacker",
+ "struson",
  "thiserror 2.0.20",
  "time",
  "tokio",
@@ -5485,6 +5486,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "struson"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "60403e492d4ad35ffec98a0f4a2e8a3c67220a10ffc3e8503fc0c2206241af22"
+dependencies = [
+ "thiserror 2.0.20",
 ]
 
 [[package]]
