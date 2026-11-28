@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { access, lstat, open, readFile, realpath } from "node:fs/promises";
+import { devNull } from "node:os";
 import {
   basename,
   dirname,
@@ -251,6 +252,8 @@ function gitEnvironment() {
       delete environment[name];
     }
   }
+  environment.GIT_CONFIG_GLOBAL = devNull;
+  environment.GIT_CONFIG_NOSYSTEM = "1";
   environment.GIT_OPTIONAL_LOCKS = "0";
   return environment;
 }

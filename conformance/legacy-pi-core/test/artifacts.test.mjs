@@ -551,6 +551,42 @@ test("formal resolution ignores injected Git configuration that hides untracked 
   );
 });
 
+test("formal resolution ignores ambient global Git excludes", async (t) => {
+  const value = await fixture(t, { pinnedLegacy: true });
+  const untrackedName = "untracked-hidden-by-ambient-config";
+  const excludesPath = join(value.root, "ambient-global-excludes");
+  const ambientHome = join(value.root, "ambient-home");
+  const ambientXdg = join(value.root, "ambient-xdg");
+  const homeConfig = join(ambientHome, ".gitconfig");
+  const xdgConfig = join(ambientXdg, "git/config");
+  await mkdir(ambientHome, { recursive: true });
+  await mkdir(dirname(xdgConfig), { recursive: true });
+  await writeFile(join(value.repositoryRoot, untrackedName), "dirty\n");
+  await writeFile(excludesPath, `${untrackedName}\n`);
+  await git(["config", "--file", homeConfig, "core.excludesFile", excludesPath]);
+  await git(["config", "--file", xdgConfig, "core.excludesFile", excludesPath]);
+
+  const ambient = {
+    HOME: ambientHome,
+    XDG_CONFIG_HOME: ambientXdg,
+  };
+  const original = Object.fromEntries(
+    Object.keys(ambient).map((name) => [name, process.env[name]]),
+  );
+  Object.assign(process.env, ambient);
+  t.after(() => {
+    for (const [name, value_] of Object.entries(original)) {
+      if (value_ === undefined) delete process.env[name];
+      else process.env[name] = value_;
+    }
+  });
+
+  await rejection(
+    resolveArtifacts(options(value, { formal: true })),
+    /Rust source worktree must be clean for formal runs/,
+  );
+});
+
 test("routine resolution records dirty and mismatched source provenance", async (t) => {
   const value = await fixture(t);
   await writeFile(join(value.repositoryRoot, "untracked-rust-file"), "dirty\n");
