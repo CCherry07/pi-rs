@@ -272,9 +272,9 @@ async fn final_discoveries_change_next_request_and_persist_normal_loadouts() {
         [vec!["alpha", "beta"], vec!["alpha"]]
     );
     let document = session.history().load().unwrap();
-    let loaded = document.entries.iter().position(|entry| matches!(&entry.entry, SessionEntry::ActiveToolsChange(change) if change.active_tool_names == ["discover", "beta"])).unwrap();
+    let loaded = document.entries.iter().position(|entry| matches!(entry.entry.as_ref(), SessionEntry::ActiveToolsChange(change) if change.active_tool_names == ["discover", "beta"])).unwrap();
     assert!(
-        matches!(&document.entries[loaded - 1].entry, SessionEntry::Message(message) if matches!(message.message.as_standard(), Some(Message::ToolResult(result)) if result.tool_name == "discover"))
+        matches!(document.entries[loaded - 1].entry.as_ref(), SessionEntry::Message(message) if matches!(message.message.as_standard(), Some(Message::ToolResult(result)) if result.tool_name == "discover"))
     );
     session.prompt("again").await.unwrap();
     assert_eq!(requests.requests()[3].system_prompt, "discover,beta:hook");
@@ -335,7 +335,7 @@ async fn failed_results_do_not_activate_deferred_tools() {
             .unwrap()
             .entries
             .iter()
-            .filter(|entry| matches!(entry.entry, SessionEntry::ActiveToolsChange(_)))
+            .filter(|entry| { matches!(entry.entry.as_ref(), SessionEntry::ActiveToolsChange(_)) })
             .count(),
         0
     );
@@ -376,7 +376,7 @@ async fn sequential_searches_see_prior_discoveries_in_the_same_batch() {
             .unwrap()
             .entries
             .iter()
-            .filter(|entry| matches!(entry.entry, SessionEntry::ActiveToolsChange(_)))
+            .filter(|entry| { matches!(entry.entry.as_ref(), SessionEntry::ActiveToolsChange(_)) })
             .count(),
         1
     );
@@ -443,7 +443,7 @@ async fn failed_discovery_write_restores_the_saved_selection_before_settlement()
             .unwrap()
             .entries
             .iter()
-            .filter(|entry| matches!(entry.entry, SessionEntry::ActiveToolsChange(_)))
+            .filter(|entry| { matches!(entry.entry.as_ref(), SessionEntry::ActiveToolsChange(_)) })
             .count(),
         0
     );

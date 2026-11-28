@@ -271,7 +271,7 @@ async fn completed_assistant_tool_turn_resets_the_recovery_budget() {
     // again rather than rejected as a repeated attempt from the original turn.
     assert_eq!(harness.provider.requests().len(), 4);
     let omissions = harness.session.history().load().unwrap().entries.iter().filter(|record|
-        matches!(&record.entry, SessionEntry::ContextEdit(edit) if edit.replacement.is_none())).count();
+        matches!(record.entry.as_ref(), SessionEntry::ContextEdit(edit) if edit.replacement.is_none())).count();
     assert_eq!(omissions, 2);
     assert_eq!(
         *harness.reasons.lock().unwrap(),
@@ -366,7 +366,7 @@ async fn successful_overflow_compacts_without_retrying_the_completed_response() 
             .unwrap()
             .entries
             .iter()
-            .any(|record| matches!(record.entry, SessionEntry::ContextEdit(_)))
+            .any(|record| matches!(record.entry.as_ref(), SessionEntry::ContextEdit(_)))
     );
 }
 
@@ -730,7 +730,7 @@ async fn resumed_recovery_omits_the_failed_tool_call_and_its_result_before_the_n
         .unwrap()
         .entries
         .iter()
-        .filter_map(|record| match &record.entry {
+        .filter_map(|record| match record.entry.as_ref() {
             SessionEntry::ContextEdit(edit) if edit.replacement.is_none() => {
                 Some(edit.target_id.clone())
             }
@@ -786,7 +786,7 @@ async fn failed_summary_does_not_resurrect_the_recovery_attempt() {
             .unwrap()
             .entries
             .iter()
-            .any(|record| matches!(record.entry, SessionEntry::Compaction(_)))
+            .any(|record| matches!(record.entry.as_ref(), SessionEntry::Compaction(_)))
     );
     assert!(
         session
@@ -795,7 +795,7 @@ async fn failed_summary_does_not_resurrect_the_recovery_attempt() {
             .unwrap()
             .entries
             .iter()
-            .any(|record| matches!(record.entry, SessionEntry::ContextEdit(_)))
+            .any(|record| matches!(record.entry.as_ref(), SessionEntry::ContextEdit(_)))
     );
 }
 
@@ -813,15 +813,23 @@ async fn cancelled_recovery_omission_is_durable_even_without_a_summary() {
     harness.session.prompt("finish work").await.unwrap();
 
     let raw = harness.session.history().load().unwrap();
-    assert!(raw.entries.iter().any(|record| matches!(&record.entry,
+    assert!(
+        raw.entries
+            .iter()
+            .any(|record| matches!(record.entry.as_ref(),
         SessionEntry::Message(entry) if matches!(entry.message.as_standard(),
-            Some(Message::Assistant(message)) if message.stop_reason == StopReason::Error))));
-    assert!(raw.entries.iter().any(|record| matches!(&record.entry,
-        SessionEntry::ContextEdit(edit) if edit.replacement.is_none())));
+            Some(Message::Assistant(message)) if message.stop_reason == StopReason::Error)))
+    );
+    assert!(
+        raw.entries
+            .iter()
+            .any(|record| matches!(record.entry.as_ref(),
+        SessionEntry::ContextEdit(edit) if edit.replacement.is_none()))
+    );
     assert!(
         !raw.entries
             .iter()
-            .any(|record| matches!(record.entry, SessionEntry::Compaction(_)))
+            .any(|record| matches!(record.entry.as_ref(), SessionEntry::Compaction(_)))
     );
     assert!(
         !harness

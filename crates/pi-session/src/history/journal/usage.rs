@@ -1,7 +1,8 @@
 use pi_core::{Message, Usage, UsageCost};
 
 use crate::history::{
-    LaneRecord, LaneRecordEntry, SessionDocument, SessionEntry, SessionRecord, UsageAttribution,
+    LaneRecordEntry, SessionDocument, SessionEntry, SharedLaneRecord, SharedSessionRecord,
+    UsageAttribution,
 };
 
 /// Returns usage billed by one durable session entry.
@@ -84,8 +85,11 @@ pub fn aggregate_document_usage(document: &SessionDocument) -> Usage {
     aggregate_usage(&document.entries, &document.records)
 }
 
-pub(super) fn aggregate_usage(entries: &[SessionRecord], records: &[LaneRecord]) -> Usage {
-    let base = aggregate_session_usage(entries.iter().map(|record| &record.entry));
+pub(super) fn aggregate_usage(
+    entries: &[SharedSessionRecord],
+    records: &[SharedLaneRecord],
+) -> Usage {
+    let base = aggregate_session_usage(entries.iter().map(|record| record.entry.as_ref()));
     let mut input = i128::from(base.input);
     let mut output = i128::from(base.output);
     let mut cache_read = i128::from(base.cache_read);
@@ -95,7 +99,7 @@ pub(super) fn aggregate_usage(entries: &[SessionRecord], records: &[LaneRecord])
     let mut cost = base.cost;
 
     for adjustment in records.iter().filter_map(|record| {
-        let LaneRecordEntry::Usage(record) = &record.record else {
+        let LaneRecordEntry::Usage(record) = record.record.as_ref() else {
             return None;
         };
         matches!(record.attribution, UsageAttribution::Adjustment { .. }).then_some(&record.usage)
@@ -155,6 +159,8 @@ fn nonnegative_u64(value: i128) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use pi_core::{
         AssistantMessage, ContentBlock, ModelId, ProviderId, StopReason, TextContent, ToolCallId,
         ToolResultMessage,
@@ -165,6 +171,16 @@ mod tests {
         AgentMessage, BranchSummaryEntry, CompactionEntry, LaneRecord, SessionDocument,
         SessionHeader, SessionStats, SessionUsage, UsageAttribution, UsageRecord,
     };
+
+    fn message_entry(message: Message) -> SessionEntry {
+        SessionEntry::message(
+            AgentMessage::from_message_with_max_depth(
+                message,
+                crate::history::SESSION_JSON_MAX_DEPTH,
+            )
+            .unwrap(),
+        )
+    }
 
     fn usage(input: u64, output: u64, cache_read: u64, cache_write: u64, cost: f64) -> Usage {
         Usage {
@@ -183,7 +199,7 @@ mod tests {
 
     #[test]
     fn totals_include_tool_results_compactions_and_branch_summaries() {
-        let assistant = SessionEntry::message(Message::assistant(AssistantMessage {
+        let assistant = message_entry(Message::assistant(AssistantMessage {
             duration_ms: None,
             thinking_level: None,
             content: vec![ContentBlock::Text(TextContent::new("answer"))],
@@ -202,7 +218,7 @@ mod tests {
             end_turn: None,
             timestamp_ms: 1,
         }));
-        let tool_result = SessionEntry::message(Message::tool_result(ToolResultMessage {
+        let tool_result = message_entry(Message::tool_result(ToolResultMessage {
             duration_ms: None,
             tool_call_id: ToolCallId::new("call"),
             tool_name: "metered".to_string(),
@@ -244,7 +260,7 @@ mod tests {
 
     #[test]
     fn document_totals_add_only_explicit_usage_adjustments() {
-        let assistant = SessionEntry::message(Message::assistant(AssistantMessage {
+        let assistant = message_entry(Message::assistant(AssistantMessage {
             duration_ms: None,
             thinking_level: None,
             content: vec![ContentBlock::Text(TextContent::new("answer"))],
@@ -263,38 +279,40 @@ mod tests {
             end_turn: None,
             timestamp_ms: 1,
         }));
-        let adjustment = |id: &str, input: i64, output: i64, cost: f64| LaneRecord {
-            id: id.to_string(),
-            seq: 2,
-            lane: crate::history::MAIN_LANE.to_string(),
-            timestamp_ms: 2,
-            record: LaneRecordEntry::Usage(UsageRecord {
-                usage: SessionUsage {
-                    input,
-                    output,
-                    total_tokens: input.saturating_add(output),
-                    cost: UsageCost {
-                        total: cost,
-                        ..UsageCost::default()
+        let adjustment = |id: &str, input: i64, output: i64, cost: f64| {
+            Arc::new(LaneRecord {
+                id: id.to_string(),
+                seq: 2,
+                lane: crate::history::MAIN_LANE.to_string(),
+                timestamp_ms: 2,
+                record: Arc::new(LaneRecordEntry::Usage(UsageRecord {
+                    usage: SessionUsage {
+                        input,
+                        output,
+                        total_tokens: input.saturating_add(output),
+                        cost: UsageCost {
+                            total: cost,
+                            ..UsageCost::default()
+                        },
+                        ..SessionUsage::default()
                     },
-                    ..SessionUsage::default()
-                },
-                attribution: UsageAttribution::Adjustment {
-                    run_id: None,
-                    entry_id: None,
-                    details: None,
-                },
-            }),
+                    attribution: UsageAttribution::Adjustment {
+                        run_id: None,
+                        entry_id: None,
+                        details: None,
+                    },
+                })),
+            })
         };
         let document = SessionDocument {
             header: SessionHeader::new("usage", "."),
-            entries: vec![crate::history::SessionRecord {
+            entries: vec![Arc::new(crate::history::SessionRecord {
                 id: "assistant".to_string(),
                 seq: 1,
                 parent_id: None,
                 timestamp_ms: 1,
-                entry: assistant,
-            }],
+                entry: Arc::new(assistant),
+            })],
             records: vec![
                 adjustment("background-review", 5, 1, 0.5),
                 adjustment("credit", -2, 0, -0.1),

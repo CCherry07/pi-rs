@@ -3,10 +3,12 @@ use super::*;
 
 impl SessionActivity {
     pub(in crate::runtime) fn next_queued(&self) -> Option<(String, Message)> {
-        self.lock()
-            .recovered_queue
-            .first()
-            .map(|item| (item.target.id.clone(), item.message.clone()))
+        self.lock().recovered_queue.first().map(|item| {
+            (
+                item.target.id.clone(),
+                clone_message(&item.message).expect("queued messages pass bounded admission"),
+            )
+        })
     }
 
     pub(in crate::runtime) fn begin_queued(
@@ -26,20 +28,20 @@ impl SessionActivity {
             .ok_or_else(|| {
                 SessionError::InvalidPayload("Queued input changed before it could start".into())
             })?;
-        let mut item = state.recovered_queue[index].clone();
+        let mut item = state.recovered_queue[index].try_clone()?;
         let run_id = next_unique_id("run");
         self.store.append_record(NewLaneRecord {
             id: run_id.clone(),
             lane: MAIN_LANE.into(),
-            record: LaneRecordEntry::OperationStarted {
+            record: Arc::new(LaneRecordEntry::OperationStarted {
                 source_leaf_id: self.store.leaf_id(),
                 intent: OperationIntent::Run {
-                    original_prompt: vec![AgentMessage::from(item.message.clone())],
+                    original_prompt: vec![agent_message(clone_message(&item.message)?)?],
                     initial_messages: vec![item.target.clone()],
                     system_prompt_override: None,
                     resume_data: None,
                 },
-            },
+            }),
         })?;
         state.recovered_queue.remove(index);
         // The original next-run queue identity remains valid until message_end.
@@ -100,12 +102,15 @@ impl SessionActivity {
                 .expect("live queued input")
                 .pending
         };
-        let original: Vec<_> = pending
+        let original = pending
             .iter()
             .filter(|item| !item.started && (recovered || item.kind == Some(kind)))
-            .cloned()
-            .collect();
-        let mut replacement = original.clone();
+            .map(PendingSessionMessage::try_clone)
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut replacement = original
+            .iter()
+            .map(PendingSessionMessage::try_clone)
+            .collect::<Result<Vec<_>, _>>()?;
         let index = replacement
             .iter()
             .position(|item| item.target.id == entry_id)
@@ -152,11 +157,11 @@ impl SessionActivity {
                     records.push(NewLaneRecord {
                         id: next_unique_id("queue"),
                         lane: MAIN_LANE.into(),
-                        record: LaneRecordEntry::QueueEnqueued {
+                        record: Arc::new(LaneRecordEntry::QueueEnqueued {
                             queue: kind,
                             run_id: item.run_id.clone(),
                             target: item.target.clone(),
-                        },
+                        }),
                     });
                 }
             }
@@ -182,8 +187,8 @@ impl SessionActivity {
                 .collect::<Vec<_>>();
             let messages = replacement
                 .iter()
-                .map(|item| (item.target.id.clone(), item.message.clone()))
-                .collect();
+                .map(|item| Ok((item.target.id.clone(), clone_message(&item.message)?)))
+                .collect::<Result<Vec<_>, SessionError>>()?;
             if !agent.replace_identified_queue(destination, &expected, messages, commit)? {
                 return Err(SessionError::Busy);
             }
@@ -204,9 +209,9 @@ fn cancel_record(item: &PendingSessionMessage) -> NewLaneRecord {
     NewLaneRecord {
         id: next_unique_id("queue-cancel"),
         lane: MAIN_LANE.into(),
-        record: LaneRecordEntry::QueueCancelled {
+        record: Arc::new(LaneRecordEntry::QueueCancelled {
             run_id: item.run_id.clone(),
             entry_id: item.target.id.clone(),
-        },
+        }),
     }
 }

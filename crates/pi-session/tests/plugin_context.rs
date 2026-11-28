@@ -580,8 +580,14 @@ async fn native_history_queries_keep_default_projection_with_custom_runtime_proj
         Arc::new(move |_, _, _| {
             projector_calls.fetch_add(1, Ordering::SeqCst);
             vec![
-                pi_core::Message::User(pi_core::UserMessage::text("runtime-only".repeat(1_000), 0))
-                    .into(),
+                pi_session::AgentMessage::from_message_with_max_depth(
+                    pi_core::Message::User(pi_core::UserMessage::text(
+                        "runtime-only".repeat(1_000),
+                        0,
+                    )),
+                    1024,
+                )
+                .unwrap(),
             ]
         }),
     );
@@ -591,9 +597,17 @@ async fn native_history_queries_keep_default_projection_with_custom_runtime_proj
     session
         .append_custom_entry("query-probe", Some(serde_json::json!({"kept":true})))
         .unwrap();
-    assert!(session.context_messages().unwrap().contains(
-        &pi_core::Message::User(pi_core::UserMessage::text("runtime-only".repeat(1_000), 0)).into()
-    ));
+    assert!(
+        session.context_messages().unwrap().contains(
+            &pi_session::AgentMessage::from_message_with_max_depth(
+                pi_core::Message::User(
+                    pi_core::UserMessage::text("runtime-only".repeat(1_000), 0,)
+                ),
+                1024,
+            )
+            .unwrap()
+        )
+    );
     let calls_before_query = calls.load(Ordering::SeqCst);
     assert!(calls_before_query > 0);
 
@@ -825,7 +839,7 @@ async fn pi_plugin_context_binds_the_direct_native_plugin_view() {
     let usage = document
         .records
         .iter()
-        .find_map(|record| match &record.record {
+        .find_map(|record| match record.record.as_ref() {
             pi_session::LaneRecordEntry::Usage(usage) => Some(usage),
             _ => None,
         })

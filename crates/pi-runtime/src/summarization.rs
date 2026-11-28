@@ -60,16 +60,15 @@ fn estimate_input(request: &RuntimeCompletionRequest) -> u64 {
         0
     };
     let mut tokens = text_tokens(&request.system_prompt);
-    for original in &request.messages {
-        let message = original.clone().into_provider_message();
-        let timestamp = match &message {
+    for message in &request.messages {
+        let timestamp = match message {
             Message::System(m) => m.timestamp_ms,
             Message::User(m) => m.timestamp_ms,
             Message::Assistant(m) => m.timestamp_ms,
             Message::ToolResult(m) => m.timestamp_ms,
             Message::Custom(_) => unreachable!("custom messages are projected"),
         };
-        let usage = if let Message::Assistant(m) = &message {
+        let usage = if let Message::Assistant(m) = message {
             let usage = &m.usage;
             let total = if usage.total_tokens != 0 {
                 usage.total_tokens
@@ -87,7 +86,7 @@ fn estimate_input(request: &RuntimeCompletionRequest) -> u64 {
         } else {
             None
         };
-        tokens = usage.unwrap_or_else(|| tokens.saturating_add(message_tokens(&message)));
+        tokens = usage.unwrap_or_else(|| tokens.saturating_add(message_tokens(message)));
         latest_prefix = latest_prefix.max(timestamp);
     }
     tokens

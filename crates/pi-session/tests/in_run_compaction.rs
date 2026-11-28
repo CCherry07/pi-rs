@@ -100,12 +100,9 @@ async fn threshold_compaction_between_tool_turns_resumes_with_composed_turn_cont
             async move {
                 prepare_calls.fetch_add(1, Ordering::SeqCst);
                 let (_, document) = SessionStore::open(&session_path).unwrap();
-                assert!(
-                    document
-                        .entries
-                        .iter()
-                        .any(|record| matches!(record.entry, SessionEntry::Compaction(_)))
-                );
+                assert!(document.entries.iter().any(|record| {
+                    matches!(record.entry.as_ref(), SessionEntry::Compaction(_))
+                }));
                 let mut next = Arc::unwrap_or_clone(context.context);
                 next.system_prompt = "composed after compaction".to_string();
                 Ok(Some(AgentLoopTurnUpdate {
@@ -171,7 +168,7 @@ async fn threshold_compaction_between_tool_turns_resumes_with_composed_turn_cont
             .unwrap()
             .entries
             .iter()
-            .filter(|record| matches!(record.entry, SessionEntry::Compaction(_)))
+            .filter(|record| matches!(record.entry.as_ref(), SessionEntry::Compaction(_)))
             .count(),
         1
     );
@@ -249,7 +246,7 @@ async fn failed_in_run_compaction_is_best_effort_and_does_not_stop_the_agent() {
             .unwrap()
             .entries
             .iter()
-            .any(|record| matches!(record.entry, SessionEntry::Compaction(_)))
+            .any(|record| matches!(record.entry.as_ref(), SessionEntry::Compaction(_)))
     );
 }
 

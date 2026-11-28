@@ -36,9 +36,9 @@ pub(super) fn needs_ancestry_validation(entry: &SessionEntry) -> bool {
 
 pub(super) fn validate_entry_ancestry(
     record: &crate::history::SessionRecord,
-    path: &[crate::history::SessionRecord],
+    path: &[crate::history::SharedSessionRecord],
 ) -> Result<(), HistoryError> {
-    match &record.entry {
+    match record.entry.as_ref() {
         SessionEntry::ContextEdit(edit) => {
             crate::history::projection::validate_context_edit(edit, path)
         }
@@ -212,6 +212,8 @@ pub(crate) fn validate_record_query(query: &RecordQuery) -> Result<(), HistoryEr
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use pi_core::{
         AssistantMessage, Message, ModelId, ProviderId, StopReason, Usage, UsageCost, UserMessage,
     };
@@ -222,6 +224,18 @@ mod tests {
         OperationOutcome, ProvisionedEntry, RecordQuery, SessionEntry, SessionEntryType,
         SessionHeader, SessionStats, SessionStore, SessionUsage, UsageAttribution, UsageRecord,
     };
+
+    fn agent_message(message: Message) -> crate::history::AgentMessage {
+        crate::history::AgentMessage::from_message_with_max_depth(
+            message,
+            crate::history::SESSION_JSON_MAX_DEPTH,
+        )
+        .unwrap()
+    }
+
+    fn shared_entry(entry: SessionEntry) -> crate::history::SharedSessionEntry {
+        Arc::new(entry)
+    }
 
     fn deferred_session() -> SessionStore {
         let directory = tempfile::tempdir().unwrap();
@@ -236,7 +250,7 @@ mod tests {
         NewLaneRecord {
             id: id.to_string(),
             lane: lane.to_string(),
-            record: LaneRecordEntry::OperationStarted {
+            record: Arc::new(LaneRecordEntry::OperationStarted {
                 source_leaf_id: None,
                 intent: OperationIntent::Run {
                     original_prompt: Vec::new(),
@@ -244,7 +258,7 @@ mod tests {
                     system_prompt_override: None,
                     resume_data: None,
                 },
-            },
+            }),
         }
     }
 
@@ -255,7 +269,9 @@ mod tests {
             .append_entry(
                 ProvisionedEntry {
                     id: "root".to_string(),
-                    entry: SessionEntry::message(Message::User(UserMessage::text("root", 1))),
+                    entry: shared_entry(SessionEntry::message(agent_message(Message::User(
+                        UserMessage::text("root", 1),
+                    )))),
                 },
                 MAIN_LANE,
             )
@@ -265,10 +281,10 @@ mod tests {
             .append_entry(
                 ProvisionedEntry {
                     id: "child".to_string(),
-                    entry: SessionEntry::Custom(crate::history::CustomEntry {
+                    entry: shared_entry(SessionEntry::Custom(crate::history::CustomEntry {
                         custom_type: "note".to_string(),
                         data: Some(serde_json::json!({"value": 1})),
-                    }),
+                    })),
                 },
                 "thread",
             )
@@ -280,7 +296,7 @@ mod tests {
             .unwrap();
         session.move_lane(MAIN_LANE, Some(&child.id)).unwrap();
 
-        assert_eq!((root.parent_id, root.seq), (None, 1));
+        assert_eq!((root.parent_id.as_deref(), root.seq), (None, 1));
         assert_eq!((child.parent_id.as_deref(), child.seq), (Some("root"), 3));
         assert_eq!(operation.seq, 4);
         assert_eq!(
@@ -325,11 +341,11 @@ mod tests {
             .append_record(NewLaneRecord {
                 id: "finish".to_string(),
                 lane: MAIN_LANE.to_string(),
-                record: LaneRecordEntry::OperationFinished {
-                    run_id: first.id,
+                record: Arc::new(LaneRecordEntry::OperationFinished {
+                    run_id: first.id.clone(),
                     outcome: OperationOutcome::Completed,
                     error: None,
-                },
+                }),
             })
             .unwrap();
         assert!(
@@ -347,7 +363,7 @@ mod tests {
             .append_record(NewLaneRecord {
                 id: "invalid-usage".to_string(),
                 lane: MAIN_LANE.to_string(),
-                record: LaneRecordEntry::Usage(UsageRecord {
+                record: Arc::new(LaneRecordEntry::Usage(UsageRecord {
                     usage: SessionUsage {
                         cost: UsageCost {
                             total: f64::NAN,
@@ -360,7 +376,7 @@ mod tests {
                         entry_id: None,
                         details: None,
                     },
-                }),
+                })),
             })
             .unwrap_err();
         assert!(matches!(error, HistoryError::InvalidPayload(_)));
@@ -374,7 +390,9 @@ mod tests {
             .append_entry(
                 ProvisionedEntry {
                     id: "root".to_string(),
-                    entry: SessionEntry::message(Message::User(UserMessage::text("root", 1))),
+                    entry: shared_entry(SessionEntry::message(agent_message(Message::User(
+                        UserMessage::text("root", 1),
+                    )))),
                 },
                 MAIN_LANE,
             )
@@ -383,10 +401,10 @@ mod tests {
             .append_entry(
                 ProvisionedEntry {
                     id: "note".to_string(),
-                    entry: SessionEntry::Custom(crate::history::CustomEntry {
+                    entry: shared_entry(SessionEntry::Custom(crate::history::CustomEntry {
                         custom_type: "note".to_string(),
                         data: None,
-                    }),
+                    })),
                 },
                 MAIN_LANE,
             )
@@ -430,7 +448,7 @@ mod tests {
             .append_entry(
                 ProvisionedEntry {
                     id: "assistant".to_string(),
-                    entry: SessionEntry::message(assistant),
+                    entry: shared_entry(SessionEntry::message(agent_message(assistant))),
                 },
                 MAIN_LANE,
             )
@@ -441,7 +459,7 @@ mod tests {
             .append_record(NewLaneRecord {
                 id: "usage".to_string(),
                 lane: MAIN_LANE.to_string(),
-                record: LaneRecordEntry::Usage(UsageRecord {
+                record: Arc::new(LaneRecordEntry::Usage(UsageRecord {
                     usage: SessionUsage {
                         input: 10,
                         output: 5,
@@ -461,14 +479,14 @@ mod tests {
                         attempt: 1,
                         stop_reason: crate::history::SessionStopReason::Stop,
                     },
-                }),
+                })),
             })
             .unwrap();
         session
             .append_record(NewLaneRecord {
                 id: "adjustment".to_string(),
                 lane: MAIN_LANE.to_string(),
-                record: LaneRecordEntry::Usage(UsageRecord {
+                record: Arc::new(LaneRecordEntry::Usage(UsageRecord {
                     usage: SessionUsage {
                         input: -2,
                         total_tokens: -2,
@@ -483,7 +501,7 @@ mod tests {
                         entry_id: None,
                         details: None,
                     },
-                }),
+                })),
             })
             .unwrap();
 

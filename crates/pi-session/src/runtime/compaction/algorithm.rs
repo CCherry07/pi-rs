@@ -6,7 +6,7 @@
 use async_trait::async_trait;
 use pi_core::session::{
     AgentMessage, CompactionPreparation, CompactionSettings, FileOperations, ProjectedSessionEntry,
-    SessionEntry, SessionRecord,
+    SessionEntry, SharedSessionRecord,
 };
 use pi_core::{AbortSignal, ContentBlock, Message, StopReason, ThinkingLevel, Usage, UsageCost};
 use serde_json::Value;
@@ -131,13 +131,18 @@ pub trait SessionCompactionPolicy: Send + Sync {
     }
 
     /// Enriches the prepared input before session lifecycle hooks see it.
-    fn prepare(&self, _path_entries: &[SessionRecord], _preparation: &mut CompactionPreparation) {}
+    fn prepare(
+        &self,
+        _path_entries: &[SharedSessionRecord],
+        _preparation: &mut CompactionPreparation,
+    ) {
+    }
 
     /// Enriches an abandoned branch before summarization. Domains can carry
     /// branch-specific metadata without changing the generic session rules.
     fn prepare_branch(
         &self,
-        path_entries: &[SessionRecord],
+        path_entries: &[SharedSessionRecord],
         preparation: &mut CompactionPreparation,
     ) {
         self.prepare(path_entries, preparation);
@@ -315,9 +320,13 @@ pub fn estimate_tokens(message: &AgentMessage) -> u64 {
                     .sum::<usize>();
             // The lossless wrapper retains toolsAdded even when it is a newer
             // system-message extension than the provider-facing typed value.
-            let wire = serde_json::to_value(message).expect("agent message serializes");
+            let wire = pi_core::json::to_value_with_max_depth(
+                message,
+                crate::history::SESSION_JSON_MAX_DEPTH,
+            )
+            .expect("session messages pass bounded admission");
             if let Some(tools) = wire.get("toolsAdded").filter(|value| !value.is_null()) {
-                chars += utf16_len(&tools.to_string());
+                chars += utf16_len(&json_text(tools));
             }
             chars
         }
@@ -330,7 +339,7 @@ pub fn estimate_tokens(message: &AgentMessage) -> u64 {
                 ContentBlock::Thinking(thinking) => utf16_len(&thinking.thinking),
                 ContentBlock::Image(_) => 0,
                 ContentBlock::ToolCall(call) => {
-                    utf16_len(&call.name) + utf16_len(&call.arguments.to_string())
+                    utf16_len(&call.name) + utf16_len(&json_text(&call.arguments))
                 }
             })
             .sum(),
@@ -358,10 +367,12 @@ pub(super) fn prepare_projected_compaction(
         .iter()
         .position(|entry| entry.is_compaction && !entry.messages.is_empty());
     let previous_summary =
-        previous_index.and_then(|index| match &compactable[index].source_entry.entry {
-            SessionEntry::Compaction(previous) => Some(previous.summary.clone()),
-            _ => None,
-        });
+        previous_index.and_then(
+            |index| match compactable[index].source_entry.entry.as_ref() {
+                SessionEntry::Compaction(previous) => Some(previous.summary.clone()),
+                _ => None,
+            },
+        );
     let boundary_start = previous_index.map_or(0, |index| index + 1);
     let cut = find_cut_point_compactable(
         &compactable,
@@ -428,11 +439,11 @@ pub(super) fn format_conversation(messages: impl IntoIterator<Item = Message>) -
                         ContentBlock::Text(value) => text.push(value.text.clone()),
                         ContentBlock::ToolCall(call) => {
                             let args = call.arguments.as_object().map_or_else(
-                                || call.arguments.to_string(),
+                                || json_text(&call.arguments),
                                 |arguments| {
                                     arguments
                                         .iter()
-                                        .map(|(key, value)| format!("{key}={value}"))
+                                        .map(|(key, value)| format!("{key}={}", json_text(value)))
                                         .collect::<Vec<_>>()
                                         .join(", ")
                                 },
@@ -459,7 +470,10 @@ pub(super) fn format_conversation(messages: impl IntoIterator<Item = Message>) -
                 }
             }
             Message::Custom(message) => {
-                let content = content_text(&message.content.to_blocks());
+                let content = match &message.content {
+                    pi_core::CustomMessageContent::Text(text) => text.clone(),
+                    pi_core::CustomMessageContent::Blocks(blocks) => content_text(blocks),
+                };
                 if !content.is_empty() {
                     parts.push(format!("[User]: {content}"));
                 }
@@ -526,7 +540,7 @@ pub(super) fn compaction_thinking_level(
 
 #[derive(Debug, Clone)]
 struct CompactableEntry {
-    source_entry: SessionRecord,
+    source_entry: SharedSessionRecord,
     messages: Vec<AgentMessage>,
     is_compaction: bool,
     intrinsically_visible: bool,
@@ -537,16 +551,18 @@ impl CompactableEntry {
         // Snapshot-only older Rust checkpoints may not have retained provenance.
         // Their tail messages use the checkpoint as source, but are conversation,
         // not the checkpoint's own summary/system contribution.
-        let is_compaction = matches!(entry.source_entry.entry, SessionEntry::Compaction(_))
-            && (entry.messages.is_empty()
-                || entry
-                    .messages
-                    .iter()
-                    .any(|message| message.role() == "compactionSummary"));
+        let is_compaction = matches!(
+            entry.source_entry.entry.as_ref(),
+            SessionEntry::Compaction(_)
+        ) && (entry.messages.is_empty()
+            || entry
+                .messages
+                .iter()
+                .any(|message| message.role() == "compactionSummary"));
         // Edits can omit message/custom_message records. Other entries cannot
         // be edited, so use their already-projected visibility without invoking
         // potentially stateful custom projectors a second time.
-        let intrinsically_visible = match &entry.source_entry.entry {
+        let intrinsically_visible = match entry.source_entry.entry.as_ref() {
             SessionEntry::Message(message) => !matches!(
                 message.message.as_standard(),
                 Some(Message::Assistant(assistant)) if assistant.stop_reason == StopReason::Deferred
@@ -637,12 +653,12 @@ fn find_cut_point_compactable(
         .map(|entry| entry.source_entry.id.as_str())
         .collect::<std::collections::HashSet<_>>();
     let external_replacement = suffix.iter().any(|entry| matches!(
-        &entry.source_entry.entry,
+        entry.source_entry.entry.as_ref(),
         SessionEntry::ContextEdit(edit) if edit.replacement.is_some() && !omitted_ids.contains(edit.target_id.as_str())
     ));
     let recovery_suffix = exceeded_budget && !external_replacement
         && suffix.iter().any(|entry| entry.is_omitted() && matches!(
-            &entry.source_entry.entry, SessionEntry::Message(message) if message.message.role() == "assistant"
+            entry.source_entry.entry.as_ref(), SessionEntry::Message(message) if message.message.role() == "assistant"
         ))
         && suffix.iter().all(|entry| !entry.is_compaction && (!entry.intrinsically_visible || entry.is_omitted()));
     if recovery_suffix {
@@ -691,6 +707,11 @@ fn assistant_usage(message: &AgentMessage) -> Option<&Usage> {
 
 fn utf16_len(text: &str) -> usize {
     text.encode_utf16().count()
+}
+
+fn json_text(value: &serde_json::Value) -> String {
+    pi_core::json::to_string_with_max_depth(value, crate::history::SESSION_JSON_MAX_DEPTH)
+        .expect("session values pass bounded admission")
 }
 
 fn content_chars(content: &[ContentBlock]) -> usize {

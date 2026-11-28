@@ -1,5 +1,7 @@
 //! Lightweight decoding for the built-in, read-only transcript projection.
 
+use std::sync::Arc;
+
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
@@ -64,15 +66,15 @@ pub(super) fn decode_custom_mutation(line: &[u8]) -> Result<SessionMutation, ser
     };
     Ok(SessionMutation::Entry {
         lane: custom.lane,
-        record: SessionRecord {
+        record: Arc::new(SessionRecord {
             id: custom.id,
             seq: custom.seq,
             parent_id: custom.parent_id,
             timestamp_ms: custom.timestamp_ms,
-            entry: SessionEntry::Custom(CustomEntry {
+            entry: Arc::new(SessionEntry::Custom(CustomEntry {
                 custom_type: custom.custom_type,
                 data,
-            }),
-        },
+            })),
+        }),
     })
 }

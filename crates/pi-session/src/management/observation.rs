@@ -24,10 +24,6 @@ pub enum SessionResetReason {
 }
 
 #[derive(Debug, Clone)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "Keep product events inline to avoid allocating another box for every streamed delta"
-)]
 pub enum SessionUpdate {
     Event {
         version: SessionVersion,

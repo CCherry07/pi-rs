@@ -7,7 +7,7 @@ use pi_shell::{ShellResult, ShellStream};
 use tokio::sync::broadcast;
 
 use super::observers::{EventObservers, SessionEventObserver, SessionEventObserverGuard};
-use crate::{CompactionReason, SessionRecord};
+use crate::{CompactionReason, SharedSessionRecord};
 
 const DEFAULT_EVENT_CAPACITY: usize = 512;
 
@@ -73,7 +73,7 @@ pub enum AgentSessionEvent {
         reason: CompactionReason,
         /// The committed compaction record. Keeping its tree identity lets
         /// Pi JSON/RPC consumers recover `firstKeptEntryId` exactly.
-        result: Option<SessionRecord>,
+        result: Option<SharedSessionRecord>,
         estimated_tokens_after: Option<u64>,
         aborted: bool,
         will_retry: bool,
@@ -101,7 +101,7 @@ pub enum AgentSessionEvent {
     },
     SummarizationRetryFinished,
     EntryAppended {
-        entry: SessionRecord,
+        entry: SharedSessionRecord,
         origin: EntryAppendOrigin,
     },
     /// Detached provider usage was added to the session ledger without a
@@ -329,7 +329,7 @@ impl AgentSessionEventHub {
         });
     }
 
-    pub(crate) fn publish_entry(&self, entry: SessionRecord, origin: EntryAppendOrigin) {
+    pub(crate) fn publish_entry(&self, entry: SharedSessionRecord, origin: EntryAppendOrigin) {
         self.publish(
             AgentSessionEvent::EntryAppended {
                 entry: entry.clone(),
@@ -341,7 +341,7 @@ impl AgentSessionEventHub {
 
     pub(crate) fn publish_initialized_context(
         &self,
-        entry: SessionRecord,
+        entry: SharedSessionRecord,
         agent: AgentStateSnapshot,
         origin: EntryAppendOrigin,
     ) {
@@ -367,7 +367,7 @@ impl AgentSessionEventHub {
 
     pub(crate) fn publish_configuration(
         &self,
-        entries: Vec<SessionRecord>,
+        entries: Vec<SharedSessionRecord>,
         agent: AgentStateSnapshot,
         thinking_level: Option<ThinkingLevel>,
     ) {
@@ -412,7 +412,7 @@ impl AgentSessionEventHub {
     pub(crate) fn publish_compaction_end(
         &self,
         reason: CompactionReason,
-        result: Option<SessionRecord>,
+        result: Option<SharedSessionRecord>,
         aborted: bool,
         will_retry: bool,
         error_message: Option<String>,

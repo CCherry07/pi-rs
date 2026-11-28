@@ -138,7 +138,7 @@ async fn initial_tool_selection_survives_resume_without_a_synthetic_history_chan
             initial
                 .entries
                 .iter()
-                .all(|record| !matches!(record.entry, SessionEntry::ActiveToolsChange(_)))
+                .all(|record| !matches!(record.entry.as_ref(), SessionEntry::ActiveToolsChange(_)))
         );
         assert_eq!(
             initial.context().unwrap().active_tool_names,
@@ -339,10 +339,10 @@ async fn model_and_thinking_commit_in_order_with_immediate_snapshot_reload_and_r
     let changes = &document.entries[before.document.entries.len()..];
     assert_eq!(changes.len(), 2);
     assert!(
-        matches!(&changes[0].entry, SessionEntry::ModelChange(entry) if entry.model_id.as_str() == "plain")
+        matches!(changes[0].entry.as_ref(), SessionEntry::ModelChange(entry) if entry.model_id.as_str() == "plain")
     );
     assert!(
-        matches!(&changes[1].entry, SessionEntry::ThinkingLevelChange(entry) if entry.thinking_level == "off")
+        matches!(changes[1].entry.as_ref(), SessionEntry::ThinkingLevelChange(entry) if entry.thinking_level == "off")
     );
     assert!(
         matches!(events.try_recv().unwrap().event, AgentSessionEvent::EntryAppended { entry, .. } if entry.id == changes[0].id)
@@ -370,7 +370,7 @@ async fn model_and_thinking_commit_in_order_with_immediate_snapshot_reload_and_r
         document.entries.len() + 1
     );
     assert!(
-        matches!(events.try_recv().unwrap().event, AgentSessionEvent::EntryAppended { entry, .. } if matches!(entry.entry, SessionEntry::ModelChange(_)))
+        matches!(events.try_recv().unwrap().event, AgentSessionEvent::EntryAppended { entry, .. } if matches!(entry.entry.as_ref(), SessionEntry::ModelChange(_)))
     );
     assert!(events.try_recv().is_err());
     session.set_thinking_level(ThinkingLevel::Low).unwrap();

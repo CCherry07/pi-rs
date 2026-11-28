@@ -93,13 +93,13 @@ async fn tree_hook_replaces_summary_before_provider_and_publishes_immutable_hist
         .find(|entry| entry.id == label_id)
         .unwrap();
     assert_eq!(label.parent_id.as_deref(), Some(id.as_str()));
-    assert!(matches!(&label.entry, SessionEntry::Custom(custom)
+    assert!(matches!(label.entry.as_ref(), SessionEntry::Custom(custom)
         if custom.custom_type == "pi.coding-agent.legacy.label"));
     assert_eq!(tree.labels[&id], "plugin label");
     let entry = tree.entries.iter().find(|entry| entry.id == id).unwrap();
     assert_eq!(entry.parent_id.as_deref(), Some(target.as_str()));
     assert!(
-        matches!(&entry.entry, SessionEntry::BranchSummary(summary) if summary.summary == "plugin summary")
+        matches!(entry.entry.as_ref(), SessionEntry::BranchSummary(summary) if summary.summary == "plugin summary")
     );
     // A retained event is frozen; later writes must not mutate its tree.
     session.set_name(Some("later".into())).await.unwrap();

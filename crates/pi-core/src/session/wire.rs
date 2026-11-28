@@ -241,6 +241,11 @@ impl AgentMessage {
     }
 
     #[doc(hidden)]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    #[doc(hidden)]
     pub fn shares_replay_source_with(&self, other: &Self) -> bool {
         match (self.0.as_ref(), other.0.as_ref()) {
             (
@@ -423,6 +428,17 @@ impl SystemMessageSnapshot {
 
     pub fn as_message(&self) -> &AgentMessage {
         &self.0
+    }
+
+    pub fn timestamp_ms(&self) -> Option<i64> {
+        match self.0.as_standard() {
+            Some(Message::System(message)) => Some(message.timestamp_ms),
+            _ => self
+                .0
+                .as_custom()
+                .and_then(|value| value.get("timestamp"))
+                .and_then(Value::as_i64),
+        }
     }
 
     /// Bind a newly appended checkpoint snapshot to its authoritative entry time.

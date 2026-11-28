@@ -3,6 +3,7 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use pi_core::Message;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
 
@@ -16,14 +17,32 @@ use crate::history::{
     LanePointer, LaneRecord, LaneRecordEntry, LogItem, MAIN_LANE, MessageEntry, NewLaneRecord,
     ProvisionedEntry, RecordQuery, SESSION_SCHEMA_VERSION, SessionContext,
     SessionContextBuildOptions, SessionDocument, SessionEntry, SessionFact, SessionHeader,
-    SessionMutation, SessionRecord, SessionStats, SessionWireError, build_session_context,
-    next_unique_id, now_ms,
+    SessionMutation, SessionRecord, SessionStats, SessionWireError, SharedLaneRecord,
+    SharedSessionEntry, SharedSessionRecord, build_session_context, next_unique_id, now_ms,
 };
 
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 const PARALLEL_REPLAY_MIN_BYTES: usize = 1_048_576;
 const PARALLEL_REPLAY_MIN_MUTATIONS: usize = 2_048;
 const PARALLEL_REPLAY_MAX_WORKERS: usize = 8;
+
+/// Fallible conversion accepted by journal message append APIs.
+pub trait IntoJournalMessage {
+    fn into_journal_message(self) -> Result<AgentMessage, HistoryError>;
+}
+
+impl IntoJournalMessage for AgentMessage {
+    fn into_journal_message(self) -> Result<AgentMessage, HistoryError> {
+        Ok(self)
+    }
+}
+
+impl IntoJournalMessage for Message {
+    fn into_journal_message(self) -> Result<AgentMessage, HistoryError> {
+        AgentMessage::from_message_with_max_depth(self, crate::history::SESSION_JSON_MAX_DEPTH)
+            .map_err(HistoryError::from)
+    }
+}
 
 /// Shared owner of one session's history and its validated, durable mutations.
 /// Clones continue the same history and mutation sequence.
@@ -188,7 +207,17 @@ impl SessionStore {
             modified_at,
             source_format: SESSION_SCHEMA_VERSION,
             parent_session_id: header.parent_session_id.clone(),
-            metadata: header.metadata.clone(),
+            metadata: header
+                .metadata
+                .as_ref()
+                .map(|metadata| {
+                    pi_core::json::clone_with_max_depth(
+                        metadata,
+                        crate::history::SESSION_JSON_MAX_DEPTH,
+                    )
+                })
+                .transpose()
+                .expect("stored session metadata passed bounded admission"),
         };
         Self {
             inner: Arc::new(SessionStoreInner {
@@ -210,11 +239,23 @@ impl SessionStore {
     }
 
     pub fn header(&self) -> SessionHeader {
-        self.inner.header.clone()
+        self.header_with_max_depth(crate::history::SESSION_JSON_MAX_DEPTH)
+            .expect("stored session header passed bounded admission")
+    }
+
+    pub fn header_with_max_depth(&self, max_depth: usize) -> Result<SessionHeader, HistoryError> {
+        let encoded = pi_core::json::to_vec_with_max_depth(&self.inner.header, max_depth)
+            .map_err(|error| HistoryError::InvalidPayload(error.to_string()))?;
+        pi_core::json::from_slice_with_max_depth(&encoded, max_depth)
+            .map_err(|error| HistoryError::InvalidPayload(error.to_string()))
     }
 
     pub fn metadata(&self) -> Result<JsonlSessionMetadata, HistoryError> {
-        let mut metadata = self.inner.metadata.clone();
+        let mut metadata = pi_core::json::clone_with_max_depth(
+            &self.inner.metadata,
+            crate::history::SESSION_JSON_MAX_DEPTH,
+        )
+        .map_err(|error| HistoryError::InvalidPayload(error.to_string()))?;
         if self.is_materialized() {
             metadata.modified_at = file_modified_at(&self.inner.path)?;
         }
@@ -286,7 +327,8 @@ impl SessionStore {
     }
 
     pub fn load(&self) -> Result<SessionDocument, HistoryError> {
-        Ok(self.state().document(self.inner.header.clone()))
+        let header = self.header_with_max_depth(crate::history::SESSION_JSON_MAX_DEPTH)?;
+        Ok(self.state().document(header))
     }
 
     /// Returns a revision-stable immutable document shared by all readers.
@@ -294,7 +336,8 @@ impl SessionStore {
     /// incrementally, or materializes a new document if readers still hold the
     /// previous view. Reads at the same revision clone only the [`Arc`].
     pub fn shared_document(&self) -> Result<Arc<SessionDocument>, HistoryError> {
-        Ok(self.state().shared_document(self.inner.header.clone()))
+        let header = self.header_with_max_depth(crate::history::SESSION_JSON_MAX_DEPTH)?;
+        Ok(self.state().shared_document(header))
     }
 
     pub fn main_branch_snapshot(&self) -> Result<Vec<SessionMutation>, HistoryError> {
@@ -309,7 +352,7 @@ impl SessionStore {
         self.state().require_lane(lane)
     }
 
-    pub fn get_entry(&self, id: &str) -> Option<SessionRecord> {
+    pub fn get_entry(&self, id: &str) -> Option<SharedSessionRecord> {
         self.state().get_entry(id)
     }
 
@@ -355,29 +398,29 @@ impl SessionStore {
         &self,
         provisioned: ProvisionedEntry,
         lane: &str,
-    ) -> Result<SessionRecord, HistoryError> {
+    ) -> Result<SharedSessionRecord, HistoryError> {
         validate_provisioned_entry(&provisioned)?;
         let mut state = self.state();
         let parent_id = state.require_lane(lane)?;
         state.validate_unused_id(&provisioned.id)?;
         let timestamp_ms = now_ms();
-        let record = SessionRecord {
+        let record = Arc::new(SessionRecord {
             id: provisioned.id,
             seq: state.next_sequence(),
             parent_id,
             timestamp_ms,
-            entry: bind_checkpoint_timestamp(provisioned.entry, timestamp_ms)?,
-        };
+            entry: normalize_entry_for_commit(&provisioned.entry, timestamp_ms)?,
+        });
         let mutation = SessionMutation::Entry {
             lane: Some(lane.to_string()),
-            record: record.clone(),
+            record: Arc::clone(&record),
         };
         self.commit(&mut state, mutation)?;
         Ok(record)
     }
 
     pub fn append_to_lane(&self, entry: SessionEntry, lane: &str) -> Result<String, HistoryError> {
-        Ok(self.append_session_record_to_lane(entry, lane)?.id)
+        Ok(self.append_session_record_to_lane(entry, lane)?.id.clone())
     }
 
     /// Appends an entry and returns the authoritative tree record that was
@@ -387,7 +430,15 @@ impl SessionStore {
         &self,
         entry: SessionEntry,
         lane: &str,
-    ) -> Result<SessionRecord, HistoryError> {
+    ) -> Result<SharedSessionRecord, HistoryError> {
+        self.append_shared_session_record_to_lane(Arc::new(entry), lane)
+    }
+
+    pub(crate) fn append_shared_session_record_to_lane(
+        &self,
+        entry: SharedSessionEntry,
+        lane: &str,
+    ) -> Result<SharedSessionRecord, HistoryError> {
         self.append_entry(
             ProvisionedEntry {
                 id: next_unique_id("entry"),
@@ -404,12 +455,19 @@ impl SessionStore {
     pub fn append_session_record(
         &self,
         entry: SessionEntry,
-    ) -> Result<SessionRecord, HistoryError> {
+    ) -> Result<SharedSessionRecord, HistoryError> {
         self.append_session_record_to_lane(entry, MAIN_LANE)
     }
 
-    pub fn append_message(&self, message: impl Into<AgentMessage>) -> Result<String, HistoryError> {
-        self.append(SessionEntry::message(message))
+    pub(crate) fn append_shared_session_record(
+        &self,
+        entry: SharedSessionEntry,
+    ) -> Result<SharedSessionRecord, HistoryError> {
+        self.append_shared_session_record_to_lane(entry, MAIN_LANE)
+    }
+
+    pub fn append_message(&self, message: impl IntoJournalMessage) -> Result<String, HistoryError> {
+        self.append(SessionEntry::message(message.into_journal_message()?))
     }
 
     pub fn append_custom_entry(
@@ -427,33 +485,70 @@ impl SessionStore {
         &self,
         entries: impl IntoIterator<Item = SessionEntry>,
     ) -> Result<Vec<String>, HistoryError> {
-        self.append_batch_records(entries)
-            .map(|records| records.into_iter().map(|record| record.id).collect())
+        self.append_batch_records(entries).map(|records| {
+            records
+                .into_iter()
+                .map(|record| record.id.clone())
+                .collect()
+        })
     }
 
     pub fn append_batch_records(
         &self,
         entries: impl IntoIterator<Item = SessionEntry>,
-    ) -> Result<Vec<SessionRecord>, HistoryError> {
+    ) -> Result<Vec<SharedSessionRecord>, HistoryError> {
+        self.append_shared_batch_records(entries.into_iter().map(Arc::new))
+    }
+
+    pub(crate) fn append_shared_batch_records(
+        &self,
+        entries: impl IntoIterator<Item = SharedSessionEntry>,
+    ) -> Result<Vec<SharedSessionRecord>, HistoryError> {
+        let entries = entries
+            .into_iter()
+            .map(|entry| (entry, now_ms()))
+            .collect::<Vec<_>>();
+        self.append_prepared_batch_records(entries, false)
+    }
+
+    pub(crate) fn append_normalized_batch_records(
+        &self,
+        entries: impl IntoIterator<Item = (SharedSessionEntry, i64)>,
+    ) -> Result<Vec<SharedSessionRecord>, HistoryError> {
+        self.append_prepared_batch_records(entries, true)
+    }
+
+    fn append_prepared_batch_records(
+        &self,
+        entries: impl IntoIterator<Item = (SharedSessionEntry, i64)>,
+        already_normalized: bool,
+    ) -> Result<Vec<SharedSessionRecord>, HistoryError> {
         let mut state = self.state();
         let mut mutations = Vec::new();
         let mut records = Vec::new();
         let mut parent_id = state.require_lane(MAIN_LANE)?;
         let mut next_sequence = state.next_sequence();
-        for entry in entries {
+        for (entry, timestamp_ms) in entries {
             let id = next_unique_id("entry");
-            let timestamp_ms = now_ms();
-            let entry = bind_checkpoint_timestamp(entry, timestamp_ms)?;
-            let record = SessionRecord {
+            validate_provisioned_entry(&ProvisionedEntry {
+                id: id.clone(),
+                entry: Arc::clone(&entry),
+            })?;
+            let entry = if already_normalized {
+                entry
+            } else {
+                normalize_entry_for_commit(&entry, timestamp_ms)?
+            };
+            let record = Arc::new(SessionRecord {
                 id: id.clone(),
                 seq: next_sequence,
                 parent_id,
                 timestamp_ms,
                 entry,
-            };
+            });
             let mutation = SessionMutation::Entry {
                 lane: Some(MAIN_LANE.to_string()),
-                record: record.clone(),
+                record: Arc::clone(&record),
             };
             mutations.push(mutation);
             parent_id = Some(id.clone());
@@ -464,7 +559,10 @@ impl SessionStore {
         Ok(records)
     }
 
-    pub fn append_record(&self, new_record: NewLaneRecord) -> Result<LaneRecord, HistoryError> {
+    pub fn append_record(
+        &self,
+        new_record: NewLaneRecord,
+    ) -> Result<SharedLaneRecord, HistoryError> {
         let mut records = self.append_records_batch([new_record])?;
         Ok(records.pop().expect("one requested lane record"))
     }
@@ -473,7 +571,7 @@ impl SessionStore {
     pub(crate) fn append_records_batch(
         &self,
         new_records: impl IntoIterator<Item = NewLaneRecord>,
-    ) -> Result<Vec<LaneRecord>, HistoryError> {
+    ) -> Result<Vec<SharedLaneRecord>, HistoryError> {
         let mut state = self.state();
         let mut open_operations = std::collections::HashMap::<String, Vec<String>>::new();
         let mut record_ids = std::collections::HashSet::new();
@@ -488,7 +586,7 @@ impl SessionStore {
                 return Err(HistoryError::AlreadyExists(new_record.id));
             }
             if matches!(
-                new_record.record,
+                new_record.record.as_ref(),
                 LaneRecordEntry::OperationStarted { .. }
                     | LaneRecordEntry::OperationFinished { .. }
             ) {
@@ -498,11 +596,11 @@ impl SessionStore {
                         state
                             .find_open_operations(&new_record.lane, None)?
                             .into_iter()
-                            .map(|record| record.id)
+                            .map(|record| record.id.clone())
                             .collect(),
                     ),
                 };
-                match &new_record.record {
+                match new_record.record.as_ref() {
                     LaneRecordEntry::OperationStarted { .. } => {
                         if let Some(id) = open.first() {
                             return Err(HistoryError::Storage(format!(
@@ -518,16 +616,16 @@ impl SessionStore {
                     _ => unreachable!(),
                 }
             }
-            let record = LaneRecord {
+            let record = Arc::new(LaneRecord {
                 id: new_record.id,
                 seq: next_sequence,
                 lane: new_record.lane,
                 timestamp_ms: now_ms(),
                 record: new_record.record,
-            };
+            });
             next_sequence = next_sequence.saturating_add(1);
             mutations.push(SessionMutation::Record {
-                record: record.clone(),
+                record: Arc::clone(&record),
             });
             records.push(record);
         }
@@ -535,14 +633,17 @@ impl SessionStore {
         Ok(records)
     }
 
-    pub fn find_entries(&self, query: &EntryQuery) -> Result<Vec<SessionRecord>, HistoryError> {
+    pub fn find_entries(
+        &self,
+        query: &EntryQuery,
+    ) -> Result<Vec<SharedSessionRecord>, HistoryError> {
         self.state().find_entries(query)
     }
 
     pub fn find_entries_on_branch(
         &self,
         query: &BranchQuery,
-    ) -> Result<Vec<SessionRecord>, HistoryError> {
+    ) -> Result<Vec<SharedSessionRecord>, HistoryError> {
         self.find_entries_on_lane_branch(MAIN_LANE, query)
     }
 
@@ -550,20 +651,20 @@ impl SessionStore {
         &self,
         lane: &str,
         query: &BranchQuery,
-    ) -> Result<Vec<SessionRecord>, HistoryError> {
+    ) -> Result<Vec<SharedSessionRecord>, HistoryError> {
         self.state().find_entries_on_branch(query, lane)
     }
 
     /// Reads the active main branch directly from the journal's structural
     /// index without materializing records, facts, or the full mutation log.
-    pub fn branch_entries(&self) -> Result<Vec<SessionRecord>, HistoryError> {
+    pub fn branch_entries(&self) -> Result<Vec<SharedSessionRecord>, HistoryError> {
         self.state().branch_entries_for_lane(MAIN_LANE)
     }
 
     pub fn branch_entries_at(
         &self,
         leaf_id: Option<&str>,
-    ) -> Result<Vec<SessionRecord>, HistoryError> {
+    ) -> Result<Vec<SharedSessionRecord>, HistoryError> {
         self.state().branch_entries_at(leaf_id)
     }
 
@@ -584,7 +685,7 @@ impl SessionStore {
         let entries = self.branch_entries()?;
         self.inner
             .header
-            .with_initial_tools(build_session_context(&entries, options))
+            .with_initial_tools(build_session_context(&entries, options)?)
     }
 
     pub fn context_at_with_options(
@@ -601,7 +702,7 @@ impl SessionStore {
         let entries = self.branch_entries_at(leaf_id)?;
         self.inner
             .header
-            .with_initial_tools(build_session_context(&entries, options))
+            .with_initial_tools(build_session_context(&entries, options)?)
     }
 
     /// The last branch mutation overrides the session's initial selection.
@@ -616,14 +717,14 @@ impl SessionStore {
             ..Default::default()
         })?;
         if let Some(record) = latest.into_iter().next()
-            && let SessionEntry::ActiveToolsChange(change) = record.entry
+            && let SessionEntry::ActiveToolsChange(change) = record.entry.as_ref()
         {
-            return Ok(Some(change.active_tool_names));
+            return Ok(Some(change.active_tool_names.clone()));
         }
         self.inner.header.initial_active_tools()
     }
 
-    pub fn find_records(&self, query: &RecordQuery) -> Result<Vec<LaneRecord>, HistoryError> {
+    pub fn find_records(&self, query: &RecordQuery) -> Result<Vec<SharedLaneRecord>, HistoryError> {
         self.state().find_records(query)
     }
 
@@ -631,7 +732,7 @@ impl SessionStore {
         &self,
         lane: &str,
         limit: Option<usize>,
-    ) -> Result<Vec<LaneRecord>, HistoryError> {
+    ) -> Result<Vec<SharedLaneRecord>, HistoryError> {
         self.state().find_open_operations(lane, limit)
     }
 
@@ -660,7 +761,7 @@ impl SessionStore {
     pub(crate) fn set_name_with_entry(
         &self,
         name: Option<String>,
-    ) -> Result<SessionRecord, HistoryError> {
+    ) -> Result<SharedSessionRecord, HistoryError> {
         self.append_metadata_fact(SessionFact::Name { name }, "session_info")
     }
 
@@ -668,7 +769,7 @@ impl SessionStore {
         &self,
         target_id: &str,
         label: Option<String>,
-    ) -> Result<SessionRecord, HistoryError> {
+    ) -> Result<SharedSessionRecord, HistoryError> {
         self.append_metadata_fact(
             SessionFact::Label {
                 target_id: target_id.to_string(),
@@ -682,7 +783,7 @@ impl SessionStore {
         &self,
         fact: SessionFact,
         kind: &str,
-    ) -> Result<SessionRecord, HistoryError> {
+    ) -> Result<SharedSessionRecord, HistoryError> {
         let mut state = self.state();
         let mut data = serde_json::Map::new();
         data.insert("type".into(), Value::String(kind.to_string()));
@@ -700,22 +801,22 @@ impl SessionStore {
                 }
             }
         }
-        let record = SessionRecord {
+        let record = Arc::new(SessionRecord {
             id: next_unique_id("entry"),
             seq: state.next_sequence(),
             parent_id: state.require_lane(MAIN_LANE)?,
             timestamp_ms: now_ms(),
-            entry: SessionEntry::Custom(crate::history::CustomEntry {
+            entry: Arc::new(SessionEntry::Custom(crate::history::CustomEntry {
                 custom_type: format!("pi.coding-agent.legacy.{kind}"),
                 data: Some(Value::Object(data)),
-            }),
-        };
+            })),
+        });
         self.commit_mutations(
             &mut state,
             vec![
                 SessionMutation::Entry {
                     lane: Some(MAIN_LANE.to_string()),
-                    record: record.clone(),
+                    record: Arc::clone(&record),
                 },
                 SessionMutation::Fact {
                     seq: record.seq.saturating_add(1),
@@ -768,11 +869,30 @@ impl SessionStore {
         }
         let mut mutations = self.state().create_fork_mutations(options)?;
         for mutation in &mut mutations {
-            if let SessionMutation::Entry { record, .. } = mutation
-                && let SessionEntry::Message(entry) = &mut record.entry
-            {
-                entry.message = entry.message.compact_replay_source();
+            let SessionMutation::Entry { record, .. } = mutation else {
+                continue;
+            };
+            let SessionEntry::Message(entry) = record.entry.as_ref() else {
+                continue;
+            };
+            let message = entry
+                .message
+                .compact_replay_source_with_max_depth(crate::history::SESSION_JSON_MAX_DEPTH)
+                .map_err(HistoryError::from)?;
+            if entry.message.ptr_eq(&message) {
+                continue;
             }
+            let entry = Arc::new(SessionEntry::Message(MessageEntry {
+                message,
+                terminate: entry.terminate,
+            }));
+            *record = Arc::new(SessionRecord {
+                id: record.id.clone(),
+                seq: record.seq,
+                parent_id: record.parent_id.clone(),
+                timestamp_ms: record.timestamp_ms,
+                entry,
+            });
         }
         let mut validation_state = SessionState::default();
         for mutation in &mutations {
@@ -950,20 +1070,20 @@ impl RawMessageMutation<'_> {
         }
         Ok(SessionMutation::Entry {
             lane: self.lane,
-            record: SessionRecord {
+            record: Arc::new(SessionRecord {
                 id: self.id,
                 seq: self.seq,
                 parent_id: self.parent_id,
                 timestamp_ms: self.timestamp_ms,
-                entry: SessionEntry::Message(MessageEntry {
+                entry: Arc::new(SessionEntry::Message(MessageEntry {
                     message: AgentMessage::from_shared_raw_json_with_max_depth(
                         source,
                         start..end,
                         crate::history::SESSION_JSON_MAX_DEPTH,
                     )?,
                     terminate: self.terminate,
-                }),
-            },
+                })),
+            }),
         })
     }
 }
@@ -1390,20 +1510,36 @@ fn file_modified_at(path: &Path) -> Result<f64, HistoryError> {
         .map_or(0.0, |duration| duration.as_secs_f64() * 1_000.0))
 }
 
-fn bind_checkpoint_timestamp(
-    mut entry: SessionEntry,
+pub fn normalize_entry_for_commit(
+    entry: &SharedSessionEntry,
     timestamp_ms: i64,
-) -> Result<SessionEntry, HistoryError> {
-    if let SessionEntry::Compaction(compaction) = &mut entry
-        && let Some(system) = &compaction.system_message
-    {
-        compaction.system_message = Some(
-            system
-                .with_timestamp(timestamp_ms)
-                .map_err(|error| HistoryError::InvalidPayload(error.to_string()))?,
-        );
+) -> Result<SharedSessionEntry, HistoryError> {
+    let SessionEntry::Compaction(compaction) = entry.as_ref() else {
+        return Ok(Arc::clone(entry));
+    };
+    let Some(system) = &compaction.system_message else {
+        return Ok(Arc::clone(entry));
+    };
+    if system.timestamp_ms() == Some(timestamp_ms) {
+        return Ok(Arc::clone(entry));
     }
-    Ok(entry)
+
+    let mut normalized: SessionEntry =
+        pi_core::json::clone_with_max_depth(entry.as_ref(), crate::history::SESSION_JSON_MAX_DEPTH)
+            .map_err(|error| HistoryError::InvalidPayload(error.to_string()))?;
+    let SessionEntry::Compaction(compaction) = &mut normalized else {
+        unreachable!("bounded copy preserves the session entry variant");
+    };
+    let system = compaction
+        .system_message
+        .as_ref()
+        .expect("checked compaction system message");
+    compaction.system_message = Some(
+        system
+            .with_timestamp_with_max_depth(timestamp_ms, crate::history::SESSION_JSON_MAX_DEPTH)
+            .map_err(HistoryError::from)?,
+    );
+    Ok(Arc::new(normalized))
 }
 
 #[cfg(test)]
@@ -1425,6 +1561,16 @@ mod tests {
         }
     }
 
+    fn message_entry(message: Message) -> SessionEntry {
+        SessionEntry::message(
+            AgentMessage::from_message_with_max_depth(
+                message,
+                crate::history::SESSION_JSON_MAX_DEPTH,
+            )
+            .unwrap(),
+        )
+    }
+
     fn writer_state(store: &SessionStore) -> (bool, usize) {
         let persistence = store.inner.persistence.lock().unwrap();
         match &*persistence {
@@ -1443,7 +1589,7 @@ mod tests {
         let started = |id: &str| NewLaneRecord {
             id: id.into(),
             lane: MAIN_LANE.into(),
-            record: LaneRecordEntry::OperationStarted {
+            record: Arc::new(LaneRecordEntry::OperationStarted {
                 source_leaf_id: None,
                 intent: OperationIntent::Run {
                     original_prompt: Vec::new(),
@@ -1451,7 +1597,7 @@ mod tests {
                     system_prompt_override: None,
                     resume_data: None,
                 },
-            },
+            }),
         };
         let before = std::fs::read(&path).unwrap();
         assert!(matches!(
@@ -1470,11 +1616,11 @@ mod tests {
                 NewLaneRecord {
                     id: "finished".into(),
                     lane: MAIN_LANE.into(),
-                    record: LaneRecordEntry::OperationFinished {
+                    record: Arc::new(LaneRecordEntry::OperationFinished {
                         run_id: "first".into(),
                         outcome: OperationOutcome::Completed,
                         error: None,
-                    },
+                    }),
                 },
                 started("second"),
             ])
@@ -1497,7 +1643,7 @@ mod tests {
             .unwrap();
         let ids = store
             .append_batch((0..4096).map(|i| {
-                SessionEntry::message(Message::User(UserMessage::text(format!("message-{i}"), i)))
+                message_entry(Message::User(UserMessage::text(format!("message-{i}"), i)))
             }))
             .unwrap();
         store.create_lane("worker", Some(&ids[63])).unwrap();
@@ -1508,10 +1654,10 @@ mod tests {
             },
             ..Default::default()
         };
-        let get_ids = |records: Vec<SessionRecord>| {
+        let get_ids = |records: Vec<SharedSessionRecord>| {
             records
                 .into_iter()
-                .map(|record| record.id)
+                .map(|record| record.id.clone())
                 .collect::<Vec<_>>()
         };
         assert_eq!(
@@ -1754,10 +1900,11 @@ mod tests {
             assert_eq!(actual.labels, persisted.labels);
             assert_eq!(actual.lanes, persisted.lanes);
             assert_eq!(actual.name, persisted.name);
-            let SessionEntry::Message(original) = source.get_entry(&first).unwrap().entry else {
+            let original_record = source.get_entry(&first).unwrap();
+            let SessionEntry::Message(original) = original_record.entry.as_ref() else {
                 panic!()
             };
-            let SessionEntry::Message(copied) = &actual.entries[0].entry else {
+            let SessionEntry::Message(copied) = actual.entries[0].entry.as_ref() else {
                 panic!()
             };
             assert!(!copied.message.shares_replay_source_with(&original.message));
@@ -1897,8 +2044,8 @@ mod tests {
                 .unwrap();
             check();
             log.append_batch([
-                SessionEntry::message(Message::User(UserMessage::text("second", 2))),
-                SessionEntry::message(Message::User(UserMessage::text("third", 3))),
+                message_entry(Message::User(UserMessage::text("second", 2))),
+                message_entry(Message::User(UserMessage::text("third", 3))),
             ])
             .unwrap();
             log.append_custom_entry("checkpoint", Some(serde_json::json!({"version": 1})))
@@ -1907,7 +2054,7 @@ mod tests {
             log.create_lane("worker", Some(&root)).unwrap();
             check();
             log.append_to_lane(
-                SessionEntry::message(Message::User(UserMessage::text("worker", 4))),
+                message_entry(Message::User(UserMessage::text("worker", 4))),
                 "worker",
             )
             .unwrap();
@@ -1922,7 +2069,7 @@ mod tests {
             log.append_record(NewLaneRecord {
                 id: "usage".to_string(),
                 lane: MAIN_LANE.to_string(),
-                record: LaneRecordEntry::Usage(UsageRecord {
+                record: Arc::new(LaneRecordEntry::Usage(UsageRecord {
                     usage: SessionUsage {
                         input: 10,
                         output: 5,
@@ -1940,7 +2087,7 @@ mod tests {
                         entry_id: None,
                         details: None,
                     },
-                }),
+                })),
             })
             .unwrap();
             check();
@@ -1985,18 +2132,18 @@ mod tests {
         let path = directory.path().join("session.jsonl");
         let log = SessionStore::create(&path, header()).unwrap();
         log.append_batch([
-            SessionEntry::message(Message::User(UserMessage::text("first", 1))),
-            SessionEntry::message(Message::User(UserMessage::text("second", 2))),
+            message_entry(Message::User(UserMessage::text("first", 1))),
+            message_entry(Message::User(UserMessage::text("second", 2))),
         ])
         .unwrap();
         drop(log);
 
         let reopened = SessionStore::open_handle(&path).unwrap();
         let entries = reopened.branch_entries().unwrap();
-        let SessionEntry::Message(first) = &entries[0].entry else {
+        let SessionEntry::Message(first) = entries[0].entry.as_ref() else {
             panic!("expected message entry");
         };
-        let SessionEntry::Message(second) = &entries[1].entry else {
+        let SessionEntry::Message(second) = entries[1].entry.as_ref() else {
             panic!("expected message entry");
         };
 
@@ -2010,7 +2157,7 @@ mod tests {
         let log = SessionStore::create(&path, header()).unwrap();
         let payload = "x".repeat(512);
         log.append_batch((0..2_048).map(|index| {
-            SessionEntry::message(Message::User(UserMessage::text(
+            message_entry(Message::User(UserMessage::text(
                 format!("{index}:{payload}"),
                 index,
             )))
@@ -2029,21 +2176,21 @@ mod tests {
 
         assert_eq!(entries.len(), 2_048);
         assert!(matches!(
-            &entries[0].entry,
+            entries[0].entry.as_ref(),
             SessionEntry::Message(message)
                 if matches!(message.message.as_standard(), Some(Message::User(user))
                     if user.content.iter().any(|block| matches!(block,
                         pi_core::ContentBlock::Text(text) if text.text.starts_with("0:"))))
         ));
         assert!(matches!(
-            &entries[2_047].entry,
+            entries[2_047].entry.as_ref(),
             SessionEntry::Message(message)
                 if matches!(message.message.as_standard(), Some(Message::User(user))
                     if user.content.iter().any(|block| matches!(block,
                         pi_core::ContentBlock::Text(text) if text.text.starts_with("2047:"))))
         ));
         let (SessionEntry::Message(first), SessionEntry::Message(last)) =
-            (&entries[0].entry, &entries[2_047].entry)
+            (entries[0].entry.as_ref(), entries[2_047].entry.as_ref())
         else {
             panic!("expected message entries");
         };

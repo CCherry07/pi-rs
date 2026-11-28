@@ -8,8 +8,8 @@ use pi_plugin::{CommandSpec, ContextUsage, PluginDiagnostic, ProviderStatus};
 use pi_runtime::{PiRuntime, ResourceDiagnostic};
 
 use crate::{
-    BranchQuery, EntryQuery, HistoryError, JsonlSessionMetadata, LaneRecord, SessionContext,
-    SessionDocument, SessionError, SessionHeader, SessionRecord, SessionStats, SessionStore,
+    BranchQuery, EntryQuery, HistoryError, JsonlSessionMetadata, SessionContext, SessionDocument,
+    SessionError, SessionHeader, SessionStats, SessionStore, SharedLaneRecord, SharedSessionRecord,
     build_context_entries, current_session_context_tokens,
 };
 
@@ -23,7 +23,7 @@ impl super::AgentSession {
         let branch = self.store.branch_entries()?;
         let context = self.store.context()?;
         let tokens =
-            current_session_context_tokens(&branch, &context.messages).map(|usage| usage.tokens);
+            current_session_context_tokens(&branch, &context.messages)?.map(|usage| usage.tokens);
         let percent = tokens.map(|tokens| {
             if context_window == 0 {
                 0.0
@@ -205,6 +205,12 @@ impl<'a> SessionHistory<'a> {
         self.store.header()
     }
 
+    pub fn header_with_max_depth(&self, max_depth: usize) -> Result<SessionHeader, SessionError> {
+        self.store
+            .header_with_max_depth(max_depth)
+            .map_err(Into::into)
+    }
+
     pub fn metadata(&self) -> Result<JsonlSessionMetadata, SessionError> {
         self.store.metadata().map_err(Into::into)
     }
@@ -229,22 +235,25 @@ impl<'a> SessionHistory<'a> {
         self.store.leaf_id()
     }
 
-    pub fn get_entry(&self, id: &str) -> Option<SessionRecord> {
+    pub fn get_entry(&self, id: &str) -> Option<SharedSessionRecord> {
         self.store.get_entry(id)
     }
 
-    pub fn branch_entries(&self) -> Result<Vec<SessionRecord>, SessionError> {
+    pub fn branch_entries(&self) -> Result<Vec<SharedSessionRecord>, SessionError> {
         self.store.branch_entries().map_err(Into::into)
     }
 
-    pub fn find_entries(&self, query: &EntryQuery) -> Result<Vec<SessionRecord>, SessionError> {
+    pub fn find_entries(
+        &self,
+        query: &EntryQuery,
+    ) -> Result<Vec<SharedSessionRecord>, SessionError> {
         self.store.find_entries(query).map_err(Into::into)
     }
 
     pub fn find_entries_on_branch(
         &self,
         query: &BranchQuery,
-    ) -> Result<Vec<SessionRecord>, SessionError> {
+    ) -> Result<Vec<SharedSessionRecord>, SessionError> {
         self.store.find_entries_on_branch(query).map_err(Into::into)
     }
 
@@ -252,7 +261,7 @@ impl<'a> SessionHistory<'a> {
         &self,
         lane: &str,
         limit: Option<usize>,
-    ) -> Result<Vec<LaneRecord>, SessionError> {
+    ) -> Result<Vec<SharedLaneRecord>, SessionError> {
         self.store
             .find_open_operations(lane, limit)
             .map_err(Into::into)
@@ -260,7 +269,7 @@ impl<'a> SessionHistory<'a> {
 
     /// Default context-bearing records, preserving journal identities and wire extensions.
     /// Runtime-specific transforms and message projectors do not participate in this view.
-    pub(crate) fn context_entries(&self) -> Result<Vec<SessionRecord>, HistoryError> {
+    pub(crate) fn context_entries(&self) -> Result<Vec<SharedSessionRecord>, HistoryError> {
         let document = self.store.shared_document()?;
         let branch = document.branch()?.into_iter().cloned().collect::<Vec<_>>();
         Ok(build_context_entries(&branch, &Default::default()))

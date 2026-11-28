@@ -14,7 +14,7 @@ use pi_core::{
 use super::*;
 use crate::{
     AgentMessage, CompactionSettings, MessageEntry, SessionContextBuildOptions, SessionEntry,
-    SessionRecord, build_session_context,
+    SessionRecord, SharedSessionRecord, build_session_context,
 };
 
 #[test]
@@ -42,8 +42,13 @@ fn usage(total_tokens: u64) -> Usage {
     }
 }
 
+fn agent_message(message: Message) -> AgentMessage {
+    AgentMessage::from_message_with_max_depth(message, crate::history::SESSION_JSON_MAX_DEPTH)
+        .unwrap()
+}
+
 fn user(text: &str) -> AgentMessage {
-    Message::User(UserMessage::text(text, 0)).into()
+    agent_message(Message::User(UserMessage::text(text, 0)))
 }
 
 fn assistant(text: &str, total_tokens: u64) -> AgentMessage {
@@ -51,7 +56,7 @@ fn assistant(text: &str, total_tokens: u64) -> AgentMessage {
 }
 
 fn assistant_at(text: &str, total_tokens: u64, timestamp_ms: i64) -> AgentMessage {
-    Message::assistant(AssistantMessage {
+    agent_message(Message::assistant(AssistantMessage {
         duration_ms: None,
         thinking_level: None,
         content: vec![ContentBlock::Text(TextContent::new(text))],
@@ -69,21 +74,20 @@ fn assistant_at(text: &str, total_tokens: u64, timestamp_ms: i64) -> AgentMessag
         raw_stop_reason: None,
         end_turn: None,
         timestamp_ms,
-    })
-    .into()
+    }))
 }
 
-fn record(index: usize, entry: SessionEntry) -> SessionRecord {
-    SessionRecord {
+fn record(index: usize, entry: SessionEntry) -> SharedSessionRecord {
+    Arc::new(SessionRecord {
         id: format!("entry-{index}"),
         seq: index as u64,
         parent_id: index.checked_sub(1).map(|value| format!("entry-{value}")),
         timestamp_ms: index as i64,
-        entry,
-    }
+        entry: Arc::new(entry),
+    })
 }
 
-fn message_record(index: usize, message: AgentMessage) -> SessionRecord {
+fn message_record(index: usize, message: AgentMessage) -> SharedSessionRecord {
     record(
         index,
         SessionEntry::Message(MessageEntry {
@@ -100,10 +104,14 @@ fn preparation_projects_once_before_enriching_the_computed_plan() {
     }
 
     impl SessionCompactionPolicy for RecordingPolicy {
-        fn prepare(&self, entries: &[SessionRecord], preparation: &mut CompactionPreparation) {
+        fn prepare(
+            &self,
+            entries: &[SharedSessionRecord],
+            preparation: &mut CompactionPreparation,
+        ) {
             let mut events = self.events.lock().unwrap();
             assert_eq!(*events, ["transform", "project"]);
-            assert!(matches!(entries[0].entry, SessionEntry::Custom(_)));
+            assert!(matches!(entries[0].entry.as_ref(), SessionEntry::Custom(_)));
             assert_eq!(preparation.first_kept_entry_id.as_deref(), Some("entry-1"));
             assert_eq!(preparation.tokens_before, 42);
             assert_eq!(preparation.turn_prefix_messages, [user("projected input")]);
@@ -151,6 +159,7 @@ fn preparation_projects_once_before_enriching_the_computed_plan() {
             events: events.clone(),
         },
     )
+    .unwrap()
     .unwrap();
 
     assert_eq!(*events.lock().unwrap(), ["transform", "project", "prepare"]);
@@ -218,7 +227,7 @@ fn estimate_uses_last_valid_usage_plus_trailing_messages() {
     if let Some(Message::Assistant(message)) = failed.as_standard() {
         let mut value = (**message).clone();
         value.stop_reason = StopReason::Error;
-        failed = Message::assistant(value).into();
+        failed = agent_message(Message::assistant(value));
     }
     let messages = vec![assistant("done", 100), user("tail"), failed];
     let estimate = estimate_context_tokens(&messages);
@@ -239,7 +248,7 @@ fn raw_estimate_uses_usage_regardless_of_a_newer_prefix_timestamp() {
         }))
         .unwrap(),
         assistant_at("retained answer", 9_500, 100),
-        Message::User(UserMessage::text("x".repeat(4_000), 300)).into(),
+        agent_message(Message::User(UserMessage::text("x".repeat(4_000), 300))),
     ];
 
     let estimate = estimate_context_tokens(&messages);
@@ -299,7 +308,7 @@ fn cut_point_never_starts_at_a_tool_result() {
         message_record(1, assistant("call", 10)),
         message_record(
             2,
-            Message::tool_result(ToolResultMessage {
+            agent_message(Message::tool_result(ToolResultMessage {
                 duration_ms: None,
                 tool_call_id: ToolCallId::new("call-1"),
                 tool_name: "read".to_string(),
@@ -309,15 +318,14 @@ fn cut_point_never_starts_at_a_tool_result() {
                 added_tool_names: None,
                 is_error: false,
                 timestamp_ms: 0,
-            })
-            .into(),
+            })),
         ),
         message_record(3, assistant("finish", 20)),
     ];
     let projected = entries
         .iter()
         .map(|record| {
-            let SessionEntry::Message(entry) = &record.entry else {
+            let SessionEntry::Message(entry) = record.entry.as_ref() else {
                 unreachable!("message fixture");
             };
             pi_core::session::ProjectedSessionEntry {
@@ -369,6 +377,7 @@ fn preparation_carries_previous_summary_and_retained_tail() {
         &SessionContextBuildOptions::default(),
         &GenericCompactionPolicy,
     )
+    .unwrap()
     .unwrap();
     assert_eq!(preparation.previous_summary.as_deref(), Some("previous"));
     assert_eq!(preparation.file_ops, FileOperations::default());
@@ -391,6 +400,7 @@ fn preparation_requires_compactable_history_after_the_latest_compaction() {
             &SessionContextBuildOptions::default(),
             &GenericCompactionPolicy,
         )
+        .unwrap()
         .is_none()
     );
     let latest = record(
@@ -414,6 +424,7 @@ fn preparation_requires_compactable_history_after_the_latest_compaction() {
             &SessionContextBuildOptions::default(),
             &GenericCompactionPolicy,
         )
+        .unwrap()
         .is_none()
     );
 }
@@ -435,12 +446,12 @@ fn retained_pre_compaction_usage_is_not_treated_as_current_usage() {
             usage: None,
         }),
     )];
-    let context = build_session_context(&entries, &SessionContextBuildOptions::default());
-    let estimate = estimate_session_context_tokens(&entries, &context.messages);
+    let context = build_session_context(&entries, &SessionContextBuildOptions::default()).unwrap();
+    let estimate = estimate_session_context_tokens(&entries, &context.messages).unwrap();
     assert_eq!(estimate.usage_tokens, 0);
     assert!(estimate.tokens < 100_000);
     assert_eq!(
-        current_session_context_tokens(&entries, &context.messages),
+        current_session_context_tokens(&entries, &context.messages).unwrap(),
         None
     );
 }
@@ -462,12 +473,17 @@ fn post_compaction_assistant_usage_restores_current_context_accounting() {
                 usage: None,
             }),
         ),
-        message_record(1, Message::User(UserMessage::text("continue", 3)).into()),
+        message_record(
+            1,
+            agent_message(Message::User(UserMessage::text("continue", 3))),
+        ),
         message_record(2, assistant_at("fresh", 250, 4)),
     ];
-    let context = build_session_context(&entries, &SessionContextBuildOptions::default());
+    let context = build_session_context(&entries, &SessionContextBuildOptions::default()).unwrap();
 
-    let estimate = current_session_context_tokens(&entries, &context.messages).unwrap();
+    let estimate = current_session_context_tokens(&entries, &context.messages)
+        .unwrap()
+        .unwrap();
 
     assert_eq!(estimate.tokens, 250);
     assert_eq!(estimate.usage_tokens, 250);
@@ -590,7 +606,7 @@ async fn incomplete_or_tool_call_summaries_are_rejected() {
 
 #[test]
 fn serialize_truncates_tool_results() {
-    let message: AgentMessage = Message::tool_result(ToolResultMessage {
+    let message = agent_message(Message::tool_result(ToolResultMessage {
         duration_ms: None,
         tool_call_id: ToolCallId::new("call-1"),
         tool_name: "read".to_string(),
@@ -600,8 +616,7 @@ fn serialize_truncates_tool_results() {
         added_tool_names: None,
         is_error: false,
         timestamp_ms: 0,
-    })
-    .into();
+    }));
     let serialized = serialize_conversation(&[message]);
     assert!(serialized.contains("[... 3000 more characters truncated]"));
 }
@@ -902,7 +917,7 @@ async fn generic_split_turn_summarizes_without_interpreting_coding_tools() {
             "edit",
             json!({"path":"src/lib.rs"}),
         ))];
-        calling = Message::assistant(value).into();
+        calling = agent_message(Message::assistant(value));
     }
     let preparation = CompactionPreparation {
         first_kept_entry_id: None,

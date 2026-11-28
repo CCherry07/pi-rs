@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use crate::history::ProjectedSessionEntry;
 use crate::history::{
     AgentMessage, CustomEntry, HistoryError, MAIN_LANE, SessionDocument, SessionEntry,
-    SessionRecord,
+    SessionRecord, SharedSessionRecord,
 };
 
 const BRANCH_SUMMARY_PREFIX: &str =
@@ -33,9 +33,10 @@ pub struct SessionContext {
     pub active_tool_names: Option<Vec<String>>,
 }
 
-pub type ContextEntryTransform = Arc<dyn Fn(&[SessionRecord]) -> Vec<SessionRecord> + Send + Sync>;
+pub type ContextEntryTransform =
+    Arc<dyn Fn(&[SharedSessionRecord]) -> Vec<SharedSessionRecord> + Send + Sync>;
 pub type CustomEntryContextMessageProjector =
-    Arc<dyn Fn(&CustomEntry, usize, &[SessionRecord]) -> Vec<AgentMessage> + Send + Sync>;
+    Arc<dyn Fn(&CustomEntry, usize, &[SharedSessionRecord]) -> Vec<AgentMessage> + Send + Sync>;
 
 #[derive(Clone, Default)]
 pub struct SessionContextBuildOptions {
@@ -46,10 +47,12 @@ pub struct SessionContextBuildOptions {
 /// Applies Pi's built-in context boundary: only the latest compaction and the
 /// entries after it remain. The compaction's retained tail is materialized by
 /// `session_entry_to_context_messages` rather than spliced into the tree.
-pub fn default_context_entry_transform(path_entries: &[SessionRecord]) -> Vec<SessionRecord> {
+pub fn default_context_entry_transform(
+    path_entries: &[SharedSessionRecord],
+) -> Vec<SharedSessionRecord> {
     match path_entries
         .iter()
-        .rposition(|record| matches!(record.entry, SessionEntry::Compaction(_)))
+        .rposition(|record| matches!(record.entry.as_ref(), SessionEntry::Compaction(_)))
     {
         Some(index) => path_entries[index..].to_vec(),
         None => path_entries.to_vec(),
@@ -57,9 +60,9 @@ pub fn default_context_entry_transform(path_entries: &[SessionRecord]) -> Vec<Se
 }
 
 pub fn build_context_entries(
-    path_entries: &[SessionRecord],
+    path_entries: &[SharedSessionRecord],
     options: &SessionContextBuildOptions,
-) -> Vec<SessionRecord> {
+) -> Vec<SharedSessionRecord> {
     let mut entries = default_context_entry_transform(path_entries);
     for transform in &options.entry_transforms {
         entries = transform(&entries);
@@ -70,19 +73,19 @@ pub fn build_context_entries(
 pub fn session_entry_to_context_messages(
     record: &SessionRecord,
     index: usize,
-    entries: &[SessionRecord],
+    entries: &[SharedSessionRecord],
     options: &SessionContextBuildOptions,
-) -> Vec<AgentMessage> {
+) -> Result<Vec<AgentMessage>, HistoryError> {
     session_entry_to_context_messages_inner(record, index, Some(entries), options)
 }
 
 fn session_entry_to_context_messages_inner(
     record: &SessionRecord,
     index: usize,
-    entries: Option<&[SessionRecord]>,
+    entries: Option<&[SharedSessionRecord]>,
     options: &SessionContextBuildOptions,
-) -> Vec<AgentMessage> {
-    match &record.entry {
+) -> Result<Vec<AgentMessage>, HistoryError> {
+    let messages = match record.entry.as_ref() {
         SessionEntry::Message(message) => {
             if matches!(
                 message.message.as_standard(),
@@ -94,7 +97,13 @@ fn session_entry_to_context_messages_inner(
             }
         }
         SessionEntry::CustomMessage(message) => {
-            vec![AgentMessage::from(message.to_message(record.timestamp_ms))]
+            let message = message
+                .to_message_with_max_depth(record.timestamp_ms, super::SESSION_JSON_MAX_DEPTH)
+                .map_err(HistoryError::from)?;
+            vec![
+                AgentMessage::from_message_with_max_depth(message, super::SESSION_JSON_MAX_DEPTH)
+                    .map_err(HistoryError::from)?,
+            ]
         }
         SessionEntry::Compaction(compaction) => {
             let prefix = 1 + usize::from(compaction.system_message.is_some());
@@ -129,33 +138,40 @@ fn session_entry_to_context_messages_inner(
             crate::history::provenance::read_seed(&record.entry)
                 .map_or_else(Vec::new, |seed| seed.messages)
         }
-        SessionEntry::Custom(custom) => entries
-            .and_then(|entries| {
-                options
-                    .entry_projectors
-                    .get(&custom.custom_type)
-                    .map(|projector| projector(custom, index, entries))
-            })
-            .unwrap_or_default(),
+        SessionEntry::Custom(custom) => {
+            let messages = entries
+                .and_then(|entries| {
+                    options
+                        .entry_projectors
+                        .get(&custom.custom_type)
+                        .map(|projector| projector(custom, index, entries))
+                })
+                .unwrap_or_default();
+            for message in &messages {
+                validate_projector_message(message)?;
+            }
+            messages
+        }
         SessionEntry::ModelChange(_)
         | SessionEntry::ThinkingLevelChange(_)
         | SessionEntry::ActiveToolsChange(_)
         | SessionEntry::BranchSummary(_)
         | SessionEntry::ContextEdit(_) => Vec::new(),
-    }
+    };
+    Ok(messages)
 }
 
 pub(crate) fn build_default_session_context_from_refs(
-    path_entries: &[&SessionRecord],
-) -> SessionContext {
+    path_entries: &[&SharedSessionRecord],
+) -> Result<SessionContext, HistoryError> {
     if path_entries
         .iter()
-        .any(|record| matches!(record.entry, SessionEntry::ContextEdit(_)))
+        .any(|record| matches!(record.entry.as_ref(), SessionEntry::ContextEdit(_)))
     {
         return build_session_context(
             &path_entries
                 .iter()
-                .map(|entry| (*entry).clone())
+                .map(|entry| Arc::clone(entry))
                 .collect::<Vec<_>>(),
             &SessionContextBuildOptions::default(),
         );
@@ -164,7 +180,7 @@ pub(crate) fn build_default_session_context_from_refs(
     let mut model = None;
     let mut active_tool_names = None;
     for record in path_entries {
-        match &record.entry {
+        match record.entry.as_ref() {
             SessionEntry::ThinkingLevelChange(change) => {
                 thinking_level.clone_from(&change.thinking_level);
             }
@@ -198,51 +214,50 @@ pub(crate) fn build_default_session_context_from_refs(
 
     let context_start = path_entries
         .iter()
-        .rposition(|record| matches!(record.entry, SessionEntry::Compaction(_)))
+        .rposition(|record| matches!(record.entry.as_ref(), SessionEntry::Compaction(_)))
         .unwrap_or(0);
     let options = SessionContextBuildOptions::default();
-    let messages = path_entries[context_start..]
-        .iter()
-        .enumerate()
-        .flat_map(|(index, record)| {
-            session_entry_to_context_messages_inner(record, index, None, &options)
-        })
-        .collect();
-    SessionContext {
+    let mut messages = Vec::new();
+    for (index, record) in path_entries[context_start..].iter().enumerate() {
+        messages.extend(session_entry_to_context_messages_inner(
+            record, index, None, &options,
+        )?);
+    }
+    Ok(SessionContext {
         messages,
         thinking_level,
         model,
         active_tool_names,
-    }
+    })
 }
 
 pub fn build_session_context(
-    path_entries: &[SessionRecord],
+    path_entries: &[SharedSessionRecord],
     options: &SessionContextBuildOptions,
-) -> SessionContext {
-    let messages = project_session_entries(path_entries, options)
+) -> Result<SessionContext, HistoryError> {
+    let messages = project_session_entries(path_entries, options)?
         .into_iter()
         .flat_map(|entry| entry.messages)
         .collect();
-    context_from_messages(path_entries, messages)
+    Ok(context_from_messages(path_entries, messages))
 }
 
 /// Reads provenance and context from the same projection. Callers using custom,
 /// potentially stateful projectors must preserve their existing invocation order.
 pub(crate) fn build_session_context_and_entries(
-    path: &[SessionRecord],
+    path: &[SharedSessionRecord],
     options: &SessionContextBuildOptions,
-) -> (SessionContext, Vec<ProjectedSessionEntry>) {
-    let entries = project_session_entries(path, options);
+) -> Result<(SessionContext, Vec<ProjectedSessionEntry>), HistoryError> {
+    let entries = project_session_entries(path, options)?;
     let messages = entries
         .iter()
         .flat_map(|entry| entry.messages.iter().cloned())
         .collect();
-    (context_from_messages(path, messages), entries)
+    Ok((context_from_messages(path, messages), entries))
 }
 
 fn context_from_messages(
-    path_entries: &[SessionRecord],
+    path_entries: &[SharedSessionRecord],
     messages: Vec<AgentMessage>,
 ) -> SessionContext {
     // Configuration derives from the full path, not the post-compaction
@@ -251,7 +266,7 @@ fn context_from_messages(
     let mut model = None;
     let mut active_tool_names = None;
     for record in path_entries {
-        match &record.entry {
+        match record.entry.as_ref() {
             SessionEntry::ThinkingLevelChange(change) => {
                 thinking_level.clone_from(&change.thinking_level);
             }
@@ -292,26 +307,26 @@ fn context_from_messages(
 }
 
 pub fn project_session_entries(
-    path: &[SessionRecord],
+    path: &[SharedSessionRecord],
     options: &SessionContextBuildOptions,
-) -> Vec<ProjectedSessionEntry> {
+) -> Result<Vec<ProjectedSessionEntry>, HistoryError> {
     let entries = build_context_entries(path, options);
     let edits = entries
         .iter()
-        .filter_map(|record| match &record.entry {
+        .filter_map(|record| match record.entry.as_ref() {
             SessionEntry::ContextEdit(edit) => Some((edit.target_id.as_str(), edit)),
             _ => None,
         })
         .collect::<HashMap<_, _>>();
     let mut output = Vec::new();
     for (index, record) in entries.iter().enumerate() {
-        let mut messages = session_entry_to_context_messages(record, index, &entries, options);
-        if let SessionEntry::Compaction(compaction) = &record.entry {
+        let mut messages = session_entry_to_context_messages(record, index, &entries, options)?;
+        if let SessionEntry::Compaction(compaction) = record.entry.as_ref() {
             let end = path
                 .iter()
                 .position(|entry| entry.id == record.id)
                 .unwrap_or(path.len());
-            let ids = retained_entry_ids(compaction, &path[..end], options);
+            let ids = retained_entry_ids(compaction, &path[..end], options)?;
             let prefix = 1 + usize::from(compaction.system_message.is_some());
             let tail = messages.split_off(prefix.min(messages.len()));
             output.push(ProjectedSessionEntry {
@@ -324,10 +339,14 @@ pub fn project_session_entries(
                     .as_deref()
                     .and_then(|id| path.iter().find(|entry| entry.id == id))
                     .unwrap_or(record);
-                let messages = id.as_deref().and_then(|id| edits.get(id)).map_or_else(
-                    || vec![message.clone()],
-                    |edit| edit.apply(&message).into_iter().collect(),
-                );
+                let messages = match id.as_deref().and_then(|id| edits.get(id)) {
+                    Some(edit) => edit
+                        .apply_with_max_depth(&message, super::SESSION_JSON_MAX_DEPTH)
+                        .map_err(HistoryError::from)?
+                        .into_iter()
+                        .collect(),
+                    None => vec![message],
+                };
                 retained.push(ProjectedSessionEntry {
                     source_entry: source.clone(),
                     messages,
@@ -341,10 +360,16 @@ pub fn project_session_entries(
             ));
         } else {
             if let Some(edit) = edits.get(record.id.as_str()) {
-                messages = messages
-                    .iter()
-                    .filter_map(|message| edit.apply(message))
-                    .collect();
+                let mut edited = Vec::with_capacity(messages.len());
+                for message in &messages {
+                    if let Some(message) = edit
+                        .apply_with_max_depth(message, super::SESSION_JSON_MAX_DEPTH)
+                        .map_err(HistoryError::from)?
+                    {
+                        edited.push(message);
+                    }
+                }
+                messages = edited;
             }
             output.push(ProjectedSessionEntry {
                 source_entry: record.clone(),
@@ -352,7 +377,7 @@ pub fn project_session_entries(
             });
         }
     }
-    output
+    Ok(output)
 }
 
 /// Retained snapshots remain authoritative for model-visible context. An explicit
@@ -362,7 +387,7 @@ pub fn project_session_entries(
 fn restore_invisible_retained_entries(
     retained: Vec<ProjectedSessionEntry>,
     first_kept_id: Option<&str>,
-    path: &[SessionRecord],
+    path: &[SharedSessionRecord],
     options: &SessionContextBuildOptions,
 ) -> Vec<ProjectedSessionEntry> {
     let Some(start) = first_kept_id.and_then(|id| path.iter().position(|entry| entry.id == id))
@@ -387,7 +412,7 @@ fn restore_invisible_retained_entries(
     }
     let edits = path
         .iter()
-        .filter_map(|entry| match &entry.entry {
+        .filter_map(|entry| match entry.entry.as_ref() {
             SessionEntry::ContextEdit(edit) => Some((edit.target_id.as_str(), edit)),
             _ => None,
         })
@@ -407,7 +432,7 @@ fn restore_invisible_retained_entries(
             }
             continue;
         }
-        let invisible = match &source.entry {
+        let invisible = match source.entry.as_ref() {
             SessionEntry::Message(message) => {
                 edits
                     .get(source.id.as_str())
@@ -418,7 +443,7 @@ fn restore_invisible_retained_entries(
                 .get(source.id.as_str())
                 .is_some_and(|edit| edit.replacement.is_none()),
             SessionEntry::Custom(custom) => {
-                !crate::history::provenance::is_seed(&source.entry)
+                !crate::history::provenance::is_seed(source.entry.as_ref())
                     && !options.entry_projectors.contains_key(&custom.custom_type)
             }
             SessionEntry::BranchSummary(_) => false,
@@ -440,11 +465,11 @@ fn restore_invisible_retained_entries(
 
 fn retained_entry_ids(
     compaction: &crate::history::CompactionEntry,
-    path: &[SessionRecord],
+    path: &[SharedSessionRecord],
     options: &SessionContextBuildOptions,
-) -> Vec<Option<String>> {
+) -> Result<Vec<Option<String>>, HistoryError> {
     if compaction.retained_entry_ids.len() == compaction.retained_tail.len() {
-        return compaction.retained_entry_ids.clone();
+        return Ok(compaction.retained_entry_ids.clone());
     }
     // Older v4 checkpoints have snapshots only. Match their retained messages in order.
     let mut cursor = path.len();
@@ -453,28 +478,36 @@ fn retained_entry_ids(
         .iter()
         .rev()
         .map(|message| {
-            let found = path[..cursor].iter().rposition(|entry| {
-                !matches!(entry.entry, SessionEntry::Compaction(_))
-                    && session_entry_to_context_messages_inner(entry, 0, None, options)
-                        .iter()
-                        .any(|candidate| candidate == message)
-            });
-            found.map(|index| {
+            let mut found = None;
+            for index in (0..cursor).rev() {
+                let entry = &path[index];
+                if matches!(entry.entry.as_ref(), SessionEntry::Compaction(_)) {
+                    continue;
+                }
+                if session_entry_to_context_messages_inner(entry, 0, None, options)?
+                    .iter()
+                    .any(|candidate| candidate == message)
+                {
+                    found = Some(index);
+                    break;
+                }
+            }
+            Ok(found.map(|index| {
                 cursor = index;
                 path[index].id.clone()
-            })
+            }))
         })
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>, HistoryError>>()?;
     ids.reverse();
-    ids
+    Ok(ids)
 }
 
 pub fn annotate_compaction(
     compaction: &mut crate::history::CompactionEntry,
-    path: &[SessionRecord],
+    path: &[SharedSessionRecord],
     options: &SessionContextBuildOptions,
-) {
-    let projected = project_session_entries(path, options);
+) -> Result<(), HistoryError> {
+    let projected = project_session_entries(path, options)?;
     let candidates = projected
         .iter()
         .flat_map(|entry| {
@@ -501,11 +534,12 @@ pub fn annotate_compaction(
         .collect::<Vec<_>>();
     ids.reverse();
     compaction.retained_entry_ids = ids;
+    Ok(())
 }
 
 pub fn validate_context_edit(
     edit: &crate::history::ContextEditEntry,
-    path: &[SessionRecord],
+    path: &[SharedSessionRecord],
 ) -> Result<(), HistoryError> {
     let target = path
         .iter()
@@ -516,14 +550,18 @@ pub fn validate_context_edit(
                 edit.target_id
             ))
         })?;
-    let message = match &target.entry {
+    let message = match target.entry.as_ref() {
         SessionEntry::Message(entry)
             if matches!(entry.message.role(), "user" | "assistant" | "toolResult") =>
         {
             entry.message.clone()
         }
         SessionEntry::CustomMessage(entry) => {
-            AgentMessage::from(entry.to_message(target.timestamp_ms))
+            let message = entry
+                .to_message_with_max_depth(target.timestamp_ms, super::SESSION_JSON_MAX_DEPTH)
+                .map_err(HistoryError::from)?;
+            AgentMessage::from_message_with_max_depth(message, super::SESSION_JSON_MAX_DEPTH)
+                .map_err(HistoryError::from)?
         }
         _ => {
             return Err(HistoryError::InvalidEntry(format!(
@@ -532,7 +570,12 @@ pub fn validate_context_edit(
             )));
         }
     };
-    if edit.replacement.is_some() && edit.apply(&message).is_none() {
+    if edit.replacement.is_some()
+        && edit
+            .apply_with_max_depth(&message, super::SESSION_JSON_MAX_DEPTH)
+            .map_err(HistoryError::from)?
+            .is_none()
+    {
         return Err(HistoryError::InvalidEntry(
             "invalid context edit content for target role".into(),
         ));
@@ -587,7 +630,7 @@ fn repair_dangling_tool_calls(messages: Vec<Message>) -> Vec<Message> {
                     assistant
                         .tool_calls()
                         .into_iter()
-                        .map(|call| (call.id, call.name, assistant.timestamp_ms)),
+                        .map(|call| (call.id.clone(), call.name.clone(), assistant.timestamp_ms)),
                 );
             }
             Message::ToolResult(result) => {
@@ -628,9 +671,47 @@ fn append_missing_tool_results(
     }));
 }
 
+fn validate_projector_message(message: &AgentMessage) -> Result<(), HistoryError> {
+    pi_core::json::to_vec_with_max_depth(message, super::SESSION_JSON_MAX_DEPTH)
+        .map_err(|error| HistoryError::InvalidPayload(error.to_string()))?;
+    if let Some(message) = message.as_standard() {
+        let message = pi_core::json::clone_with_max_depth(message, super::SESSION_JSON_MAX_DEPTH)
+            .map_err(|error| HistoryError::InvalidPayload(error.to_string()))?;
+        message
+            .into_provider_message_with_max_depth(super::SESSION_JSON_MAX_DEPTH)
+            .map_err(|error| HistoryError::InvalidPayload(error.to_string()))?;
+        return Ok(());
+    }
+    let Some(value) = message.as_custom() else {
+        return Ok(());
+    };
+    let role = value.get("role").and_then(Value::as_str);
+    let intentionally_omitted = role == Some("bashExecution")
+        && value.get("excludeFromContext") == Some(&Value::Bool(true));
+    let requires_conversion = matches!(
+        role,
+        Some("branchSummary" | "compactionSummary" | "custom" | "bashExecution")
+    );
+    if requires_conversion
+        && !intentionally_omitted
+        && agent_message_to_provider_message(message).is_none()
+    {
+        return Err(HistoryError::InvalidPayload(format!(
+            "custom projector produced an invalid {role:?} message"
+        )));
+    }
+    Ok(())
+}
+
 pub fn agent_message_to_provider_message(message: &AgentMessage) -> Option<Message> {
     if let Some(message) = message.as_standard() {
-        return Some(message.clone().into_provider_message());
+        let message = pi_core::json::clone_with_max_depth(message, super::SESSION_JSON_MAX_DEPTH)
+            .expect("session messages pass bounded admission");
+        return Some(
+            message
+                .into_provider_message_with_max_depth(super::SESSION_JSON_MAX_DEPTH)
+                .expect("session messages pass bounded provider projection validation"),
+        );
     }
     let value = message.as_custom()?;
     match value.get("role").and_then(Value::as_str)? {
@@ -653,7 +734,18 @@ pub fn agent_message_to_provider_message(message: &AgentMessage) -> Option<Messa
                 Value::String(text) => {
                     vec![ContentBlock::Text(pi_core::TextContent::new(text.clone()))]
                 }
-                Value::Array(_) => serde_json::from_value(value.get("content")?.clone()).ok()?,
+                Value::Array(_) => {
+                    let encoded = pi_core::json::to_vec_with_max_depth(
+                        value.get("content")?,
+                        super::SESSION_JSON_MAX_DEPTH,
+                    )
+                    .ok()?;
+                    pi_core::json::from_slice_with_max_depth(
+                        &encoded,
+                        super::SESSION_JSON_MAX_DEPTH,
+                    )
+                    .ok()?
+                }
                 _ => return None,
             };
             Some(Message::User(UserMessage {
@@ -672,11 +764,17 @@ pub fn agent_message_to_provider_message(message: &AgentMessage) -> Option<Messa
 
 pub fn agent_message_to_runtime_message(message: &AgentMessage) -> Option<Message> {
     if let Some(message) = message.as_standard() {
-        return Some(message.clone());
+        return Some(
+            pi_core::json::clone_with_max_depth(message, super::SESSION_JSON_MAX_DEPTH)
+                .expect("session messages pass bounded admission"),
+        );
     }
     let value = message.as_custom()?;
     if value.get("role").and_then(Value::as_str) == Some("custom") {
-        return serde_json::from_value(value.clone()).ok();
+        let encoded =
+            pi_core::json::to_vec_with_max_depth(value, super::SESSION_JSON_MAX_DEPTH).ok()?;
+        return pi_core::json::from_slice_with_max_depth(&encoded, super::SESSION_JSON_MAX_DEPTH)
+            .ok();
     }
     agent_message_to_provider_message(message)
 }
@@ -720,10 +818,22 @@ impl SessionDocument {
     pub fn messages(&self) -> Vec<AgentMessage> {
         self.entries
             .iter()
-            .filter_map(|record| match &record.entry {
+            .filter_map(|record| match record.entry.as_ref() {
                 SessionEntry::Message(message) => Some(message.message.clone()),
                 SessionEntry::CustomMessage(message) => {
-                    Some(AgentMessage::from(message.to_message(record.timestamp_ms)))
+                    let message = message
+                        .to_message_with_max_depth(
+                            record.timestamp_ms,
+                            super::SESSION_JSON_MAX_DEPTH,
+                        )
+                        .expect("persisted custom message passed session admission");
+                    Some(
+                        AgentMessage::from_message_with_max_depth(
+                            message,
+                            super::SESSION_JSON_MAX_DEPTH,
+                        )
+                        .expect("persisted custom message passed session admission"),
+                    )
                 }
                 _ => None,
             })
@@ -738,15 +848,18 @@ impl SessionDocument {
             .ok_or_else(|| HistoryError::InvalidLane(format!("lane not found: {lane}")))
     }
 
-    pub fn branch(&self) -> Result<Vec<&SessionRecord>, HistoryError> {
+    pub fn branch(&self) -> Result<Vec<&SharedSessionRecord>, HistoryError> {
         self.branch_for_lane(MAIN_LANE)
     }
 
-    pub fn branch_for_lane(&self, lane: &str) -> Result<Vec<&SessionRecord>, HistoryError> {
+    pub fn branch_for_lane(&self, lane: &str) -> Result<Vec<&SharedSessionRecord>, HistoryError> {
         self.branch_at(self.leaf_id(lane)?)
     }
 
-    pub fn branch_at(&self, leaf_id: Option<&str>) -> Result<Vec<&SessionRecord>, HistoryError> {
+    pub fn branch_at(
+        &self,
+        leaf_id: Option<&str>,
+    ) -> Result<Vec<&SharedSessionRecord>, HistoryError> {
         let by_id = self
             .entries
             .iter()
@@ -801,7 +914,7 @@ impl SessionDocument {
             let path = self.branch_at(leaf_id)?;
             return self
                 .header
-                .with_initial_tools(build_default_session_context_from_refs(&path));
+                .with_initial_tools(build_default_session_context_from_refs(&path)?);
         }
         let path = self
             .branch_at(leaf_id)?
@@ -809,7 +922,7 @@ impl SessionDocument {
             .cloned()
             .collect::<Vec<_>>();
         self.header
-            .with_initial_tools(build_session_context(&path, options))
+            .with_initial_tools(build_session_context(&path, options)?)
     }
 }
 
@@ -829,22 +942,32 @@ mod tests {
         SessionEntry, ThinkingLevelEntry,
     };
 
-    fn record(id: &str, seq: u64, parent_id: Option<&str>, entry: SessionEntry) -> SessionRecord {
-        SessionRecord {
+    fn record(
+        id: &str,
+        seq: u64,
+        parent_id: Option<&str>,
+        entry: SessionEntry,
+    ) -> SharedSessionRecord {
+        Arc::new(SessionRecord {
             id: id.to_string(),
             seq,
             parent_id: parent_id.map(str::to_string),
             timestamp_ms: i64::try_from(seq).unwrap(),
-            entry,
-        }
+            entry: Arc::new(entry),
+        })
+    }
+
+    fn agent_message(message: Message) -> AgentMessage {
+        AgentMessage::from_message_with_max_depth(message, crate::history::SESSION_JSON_MAX_DEPTH)
+            .unwrap()
     }
 
     fn user(text: &str) -> AgentMessage {
-        Message::User(UserMessage::text(text, 1)).into()
+        agent_message(Message::User(UserMessage::text(text, 1)))
     }
 
     fn assistant(text: &str, stop_reason: StopReason) -> AgentMessage {
-        Message::assistant(AssistantMessage {
+        agent_message(Message::assistant(AssistantMessage {
             duration_ms: None,
             thinking_level: None,
             content: vec![ContentBlock::Text(TextContent::new(text))],
@@ -862,12 +985,11 @@ mod tests {
             raw_stop_reason: None,
             end_turn: None,
             timestamp_ms: 1,
-        })
-        .into()
+        }))
     }
 
     fn assistant_tool_call(id: &str, name: &str) -> AgentMessage {
-        Message::assistant(AssistantMessage {
+        agent_message(Message::assistant(AssistantMessage {
             duration_ms: None,
             thinking_level: None,
             content: vec![ContentBlock::ToolCall(ToolCall::new(id, name, json!({})))],
@@ -885,8 +1007,7 @@ mod tests {
             raw_stop_reason: None,
             end_turn: None,
             timestamp_ms: 2,
-        })
-        .into()
+        }))
     }
 
     #[test]
@@ -912,7 +1033,7 @@ mod tests {
             "result",
             3,
             Some("batch"),
-            SessionEntry::message(Message::ToolResult(
+            SessionEntry::message(agent_message(Message::ToolResult(
                 ToolResultMessage {
                     duration_ms: None,
                     tool_call_id: ToolCallId::new("child-a"),
@@ -925,12 +1046,14 @@ mod tests {
                     timestamp_ms: 3,
                 }
                 .into(),
-            )),
+            ))),
         ));
         let second = crate::history::provenance::fork_entries(&entries, current.as_standard());
         assert_eq!(first, second);
         assert_eq!(
-            build_session_context(second, &Default::default()).provider_messages(),
+            build_session_context(second, &Default::default())
+                .unwrap()
+                .provider_messages(),
             vec![Message::User(UserMessage::text("current request", 1))]
         );
         assert_eq!(
@@ -1066,9 +1189,12 @@ mod tests {
             ),
         ];
 
-        let context = build_session_context(&path, &SessionContextBuildOptions::default());
+        let context = build_session_context(&path, &SessionContextBuildOptions::default()).unwrap();
         let path_refs = path.iter().collect::<Vec<_>>();
-        assert_eq!(build_default_session_context_from_refs(&path_refs), context);
+        assert_eq!(
+            build_default_session_context_from_refs(&path_refs).unwrap(),
+            context
+        );
         assert_eq!(context.messages.len(), 4);
         assert_eq!(
             context
@@ -1118,8 +1244,40 @@ mod tests {
             }),
         );
 
-        let context = build_session_context(&path, &options);
+        let context = build_session_context(&path, &options).unwrap();
         assert_eq!(context.messages.len(), 2);
+    }
+
+    #[test]
+    fn malformed_known_custom_projector_output_is_rejected() {
+        let path = vec![record(
+            "custom",
+            1,
+            None,
+            SessionEntry::Custom(CustomEntry {
+                custom_type: "note".to_string(),
+                data: None,
+            }),
+        )];
+        let mut options = SessionContextBuildOptions::default();
+        options.entry_projectors.insert(
+            "note".to_string(),
+            Arc::new(|_, _, _| {
+                vec![
+                    AgentMessage::custom(json!({
+                        "role": "custom",
+                        "customType": "notice",
+                        "content": {"not": "valid custom content"},
+                        "display": false,
+                        "timestamp": 1
+                    }))
+                    .unwrap(),
+                ]
+            }),
+        );
+
+        let error = build_session_context(&path, &options).unwrap_err();
+        assert!(error.to_string().contains("custom projector produced"));
     }
 
     #[test]
@@ -1181,7 +1339,8 @@ mod tests {
         let context = build_session_context(
             &[record("custom", 5, None, entry)],
             &SessionContextBuildOptions::default(),
-        );
+        )
+        .unwrap();
         assert_eq!(context.messages[0].role(), "custom");
         assert!(matches!(
             &context.runtime_messages()[0],

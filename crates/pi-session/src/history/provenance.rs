@@ -3,7 +3,7 @@
 use pi_core::Message;
 use serde::{Deserialize, Serialize};
 
-use crate::history::{AgentMessage, SessionEntry, SessionRecord};
+use crate::history::{AgentMessage, SessionEntry, SharedSessionRecord};
 
 pub const CUSTOM_TYPE: &str = "pi.isolated_context";
 pub const ORIGIN_CUSTOM_TYPE: &str = "pi.isolated_origin";
@@ -34,10 +34,10 @@ impl crate::history::SessionDocument {
         &self,
     ) -> Result<Option<String>, crate::history::HistoryError> {
         Ok(self.branch()?.into_iter().find_map(|record| {
-            if let Some(seed) = read_seed(&record.entry) {
+            if let Some(seed) = read_seed(record.entry.as_ref()) {
                 return Some(seed.parent_session_id);
             }
-            let SessionEntry::Custom(custom) = &record.entry else {
+            let SessionEntry::Custom(custom) = record.entry.as_ref() else {
                 return None;
             };
             (custom.custom_type == ORIGIN_CUSTOM_TYPE).then_some(())?;
@@ -54,7 +54,7 @@ impl crate::history::SessionDocument {
         &self,
     ) -> Result<Option<InheritedSessionContext>, crate::history::HistoryError> {
         Ok(self.branch()?.into_iter().find_map(|record| {
-            let seed = read_seed(&record.entry)?;
+            let seed = read_seed(record.entry.as_ref())?;
             Some(InheritedSessionContext {
                 parent_session_id: seed.parent_session_id,
                 parent_entry_id: seed.parent_entry_id,
@@ -76,20 +76,34 @@ pub(crate) fn read_seed(entry: &SessionEntry) -> Option<IsolatedContextSeed> {
     if custom.custom_type != CUSTOM_TYPE {
         return None;
     }
-    serde_json::from_value(custom.data.as_ref()?.clone()).ok()
+    let encoded = pi_core::json::to_vec_with_max_depth(
+        custom.data.as_ref()?,
+        crate::history::SESSION_JSON_MAX_DEPTH,
+    )
+    .ok()?;
+    pi_core::json::from_slice_with_max_depth(&encoded, crate::history::SESSION_JSON_MAX_DEPTH).ok()
 }
 
 /// MessageEnd persistence is awaited before tool dispatch. Even if earlier
 /// siblings have finished, the last non-result message is the requesting
 /// assistant. Excluding that entire batch gives every sibling the same prefix.
 pub fn fork_entries<'a>(
-    entries: &'a [SessionRecord],
+    entries: &'a [SharedSessionRecord],
     active_request: Option<&Message>,
-) -> &'a [SessionRecord] {
-    if let Some(request @ Message::Assistant(assistant)) = active_request
+) -> &'a [SharedSessionRecord] {
+    if let Some(Message::Assistant(assistant)) = active_request
         && !assistant.tool_calls().is_empty()
         && let Some(index) = entries.iter().rposition(|record| {
-            matches!(&record.entry, SessionEntry::Message(entry) if entry.message.as_standard() == Some(request))
+            matches!(
+                record.entry.as_ref(),
+                SessionEntry::Message(entry)
+                    if matches!(
+                        entry.message.as_standard(),
+                        Some(Message::Assistant(value)) if pi_core::json::semantically_equal_with_max_depth(
+                            value.as_ref(), assistant.as_ref(), crate::history::SESSION_JSON_MAX_DEPTH
+                        ).expect("isolated fork messages pass bounded admission")
+                    )
+            )
         })
     {
         return &entries[..index];
@@ -150,7 +164,13 @@ mod tests {
 
     #[test]
     fn recent_turns_start_at_a_user_boundary_and_keep_complete_groups() {
-        let user = |text| AgentMessage::from(Message::User(pi_core::UserMessage::text(text, 0)));
+        let user = |text| {
+            AgentMessage::from_message_with_max_depth(
+                Message::User(pi_core::UserMessage::text(text, 0)),
+                crate::history::SESSION_JSON_MAX_DEPTH,
+            )
+            .unwrap()
+        };
         let note =
             |text| AgentMessage::custom(serde_json::json!({"role":"note","text":text})).unwrap();
         let messages = vec![

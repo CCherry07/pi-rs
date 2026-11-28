@@ -73,7 +73,10 @@ impl IsolatedSessionObservation {
         let document = session.store().shared_document().ok()?;
         let context_tokens = session.store().context().ok().and_then(|context| {
             let branch = session.store().branch_entries().ok()?;
-            current_session_context_tokens(&branch, &context.messages).map(|usage| usage.tokens)
+            current_session_context_tokens(&branch, &context.messages)
+                .ok()
+                .flatten()
+                .map(|usage| usage.tokens)
         });
         Some(IsolatedSessionUsageSnapshot {
             usage: aggregate_document_usage(&document),
@@ -361,7 +364,7 @@ impl IsolatedSessionRegistry {
                 match run
                     .session
                     .current()
-                    .enqueue_message(message.clone(), QueueKind::FollowUp)
+                    .enqueue_message(clone_message(&message)?, QueueKind::FollowUp)
                 {
                     Ok(_) => {
                         return Ok(IsolatedFollowUpReceipt {
@@ -383,7 +386,7 @@ impl IsolatedSessionRegistry {
             }
             let turn_id = IsolatedSessionTurnId::new(uuid::Uuid::now_v7().to_string());
             let mut messages = std::mem::take(&mut state.mailbox);
-            messages.push(message.clone());
+            messages.push(clone_message(&message)?);
             let readiness = start_turn_locked(&run, &mut state, turn_id.clone(), messages, None);
             break (turn_id, readiness);
         };
@@ -511,6 +514,18 @@ impl IsolatedSessionRegistry {
     }
 }
 
+fn clone_message(message: &Message) -> Result<Message, String> {
+    match message {
+        Message::Assistant(message) => Ok(Message::Assistant(Arc::clone(message))),
+        Message::ToolResult(message) => Ok(Message::ToolResult(Arc::clone(message))),
+        Message::Custom(message) => Ok(Message::Custom(Arc::clone(message))),
+        Message::System(_) | Message::User(_) => {
+            pi_core::json::clone_with_max_depth(message, crate::history::SESSION_JSON_MAX_DEPTH)
+                .map_err(|error| error.to_string())
+        }
+    }
+}
+
 fn deliver_message(
     run: &Arc<IsolatedSessionRun>,
     message: Message,
@@ -523,7 +538,7 @@ fn deliver_message(
         match run
             .session
             .current()
-            .enqueue_message(message.clone(), QueueKind::Steer)
+            .enqueue_message(clone_message(&message)?, QueueKind::Steer)
         {
             Ok(_) => {
                 return Ok(IsolatedMessageReceipt {
@@ -661,7 +676,7 @@ async fn run_prompt(
 
 fn user_message(content: CustomMessageContent) -> Message {
     Message::User(UserMessage {
-        content: content.to_blocks(),
+        content: content.into_blocks(),
         timestamp_ms: now_ms(),
     })
 }

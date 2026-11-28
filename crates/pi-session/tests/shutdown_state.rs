@@ -155,7 +155,7 @@ async fn reload_retains_shutdown_records_and_continuous_log_sequences() {
                 .unwrap()
                 .records
                 .iter()
-                .filter(|record| { matches!(record.record, LaneRecordEntry::Usage(_)) })
+                .filter(|record| { matches!(record.record.as_ref(), LaneRecordEntry::Usage(_)) })
                 .count(),
             1,
             "the replacement must include final plugin writes (materialized={materialized})",
@@ -232,7 +232,7 @@ async fn cancelled_shutdown_retires_the_plugin_context_after_its_final_write() {
     session.shutdown().await;
     let entries = session.history().load().unwrap().entries;
     assert_eq!(entries.iter().filter(|entry| matches!(
-        &entry.entry,
+        entry.entry.as_ref(),
         pi_session::SessionEntry::Custom(custom) if custom.custom_type == "checkpoint-fixture"
     )).count(), 1);
     manager.shutdown().await.unwrap();

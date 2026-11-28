@@ -14,7 +14,7 @@ mod usage;
 mod validation;
 mod writer;
 
-pub use jsonl::SessionStore;
+pub use jsonl::{IntoJournalMessage, SessionStore, normalize_entry_for_commit};
 pub use reducer::{
     EffectiveLaneConfiguration, LaneOperationState, LaneReductionInput, LaneReductionResult,
     LaneState, LaneStepState, NewestOwnEntryState, OperationTargetState, RecordLogCorruption,

@@ -1,7 +1,9 @@
 use super::context::{
     PiPluginContext, PluginMcpMutation, context_failed, require_command, value, values,
 };
-use crate::{MAIN_LANE, QueueKind, SessionDocument, SessionEntryType, SessionRecord};
+use crate::{
+    MAIN_LANE, QueueKind, SessionDocument, SessionEntryType, SessionRecord, SharedSessionRecord,
+};
 use async_trait::async_trait;
 use pi_core::{AbortSignal, AssistantMessage, CustomMessageContent, CustomMessageInput, Usage};
 use pi_plugin::{
@@ -56,7 +58,7 @@ impl SessionContextAccess for PiPluginContext {
         let entries = document
             .entries
             .iter()
-            .map(session_entry_view)
+            .map(|record| session_entry_view(record.as_ref()))
             .collect::<Result<Vec<_>, _>>()?;
         let entry_indices = entries
             .iter()
@@ -225,7 +227,12 @@ impl SessionContextAccess for PiPluginContext {
     }
 
     fn session_header(&self) -> Result<Value, PluginContextError> {
-        value(self.session()?.store().header())
+        let header = self
+            .session()?
+            .store()
+            .header_with_max_depth(crate::history::SESSION_JSON_MAX_DEPTH)
+            .map_err(context_failed)?;
+        value(header)
     }
 
     fn session_entries(&self) -> Result<Vec<Value>, PluginContextError> {
@@ -626,13 +633,14 @@ fn session_entry_view(record: &SessionRecord) -> Result<SessionEntryView, Plugin
         SessionEntryType::Custom => SessionEntryKind::Custom,
         SessionEntryType::ContextEdit => SessionEntryKind::ContextEdit,
     };
-    Ok(SessionEntryView::new(
+    SessionEntryView::new(
         record.id.clone(),
         record.parent_id.clone(),
         record.timestamp_ms,
         kind,
         value(record)?,
-    ))
+    )
+    .map_err(|error| PluginContextError::Failed(error.to_string()))
 }
 
 fn custom_delivery(
@@ -675,7 +683,7 @@ fn delivery_failed(error: crate::SessionError) -> PluginContextError {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SessionTreeWireNode {
-    entry: SessionRecord,
+    entry: SharedSessionRecord,
     children: Vec<SessionTreeWireNode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     label: Option<String>,
@@ -687,7 +695,7 @@ fn session_tree(document: &SessionDocument) -> Vec<SessionTreeWireNode> {
         .iter()
         .map(|entry| entry.id.as_str())
         .collect::<HashSet<_>>();
-    let mut children = HashMap::<Option<String>, Vec<SessionRecord>>::new();
+    let mut children = HashMap::<Option<String>, Vec<SharedSessionRecord>>::new();
     for entry in &document.entries {
         let parent = entry
             .parent_id
@@ -701,8 +709,8 @@ fn session_tree(document: &SessionDocument) -> Vec<SessionTreeWireNode> {
     }
 
     fn build(
-        entry: SessionRecord,
-        children: &mut HashMap<Option<String>, Vec<SessionRecord>>,
+        entry: SharedSessionRecord,
+        children: &mut HashMap<Option<String>, Vec<SharedSessionRecord>>,
         labels: &HashMap<String, String>,
     ) -> SessionTreeWireNode {
         let descendants = children

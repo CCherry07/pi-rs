@@ -288,7 +288,7 @@ async fn custom_delivery_waits_for_activity_and_busy_user_delivery_is_rejected()
             .is_err()
     );
     assert!(!session.history().load().unwrap().entries.iter().any(|record|
-        matches!(&record.entry, pi_session::SessionEntry::CustomMessage(message) if message.custom_type == "after-activity")
+        matches!(record.entry.as_ref(), pi_session::SessionEntry::CustomMessage(message) if message.custom_type == "after-activity")
     ));
     release.notify_one();
     run.await.unwrap().unwrap();
@@ -297,7 +297,7 @@ async fn custom_delivery_waits_for_activity_and_busy_user_delivery_is_rejected()
         .unwrap()
         .unwrap();
     let history = session.history().load().unwrap();
-    assert!(matches!(&history.entries.last().unwrap().entry,
+    assert!(matches!(history.entries.last().unwrap().entry.as_ref(),
         pi_session::SessionEntry::CustomMessage(message) if message.custom_type == "after-activity"
     ));
     assert_eq!(requests.requests().len(), 1);
@@ -360,7 +360,7 @@ async fn background_delivery_reports_failure_when_its_generation_closes() {
     .await
     .unwrap();
     assert!(!session.history().load().unwrap().entries.iter().any(|record|
-        matches!(&record.entry, pi_session::SessionEntry::CustomMessage(message) if message.custom_type == "retired-write")
+        matches!(record.entry.as_ref(), pi_session::SessionEntry::CustomMessage(message) if message.custom_type == "retired-write")
     ));
     assert!(context.access_for_adapter().is_err());
 }
@@ -490,7 +490,12 @@ async fn prompt_and_structured_messages_share_completion_and_release_failed_admi
         document
             .records
             .iter()
-            .filter(|record| matches!(record.record, LaneRecordEntry::OperationStarted { .. }))
+            .filter(|record| {
+                matches!(
+                    record.record.as_ref(),
+                    LaneRecordEntry::OperationStarted { .. }
+                )
+            })
             .count(),
         3
     );
@@ -498,7 +503,12 @@ async fn prompt_and_structured_messages_share_completion_and_release_failed_admi
         document
             .records
             .iter()
-            .filter(|record| matches!(record.record, LaneRecordEntry::OperationFinished { .. }))
+            .filter(|record| {
+                matches!(
+                    record.record.as_ref(),
+                    LaneRecordEntry::OperationFinished { .. }
+                )
+            })
             .count(),
         3
     );

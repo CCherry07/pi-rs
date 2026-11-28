@@ -1,4 +1,6 @@
 //! Fold transcript system deltas without losing tool declarations or section order.
+use std::sync::Arc;
+
 use pi_core::session::SystemMessageSnapshot;
 use serde_json::{Map, Value, json};
 
@@ -12,7 +14,7 @@ pub(crate) fn current_system_snapshot(
     let mut tools: Vec<Value> = Vec::new();
     let mut timestamp = None;
     for message in messages.iter().filter(|message| message.role() == "system") {
-        let value = serde_json::to_value(message)
+        let value = pi_core::json::to_value_with_max_depth(message, super::SESSION_JSON_MAX_DEPTH)
             .map_err(|error| HistoryError::InvalidPayload(error.to_string()))?;
         timestamp = timestamp.or_else(|| value["timestamp"].as_i64());
         let text = match &value["content"] {
@@ -57,12 +59,17 @@ pub(crate) fn current_system_snapshot(
                 })?;
                 if key == "toolsRemoved" {
                     tools.retain(|existing| existing["name"] != name);
-                } else if let Some(existing) =
-                    tools.iter_mut().find(|existing| existing["name"] == name)
-                {
-                    *existing = tool.clone();
                 } else {
-                    tools.push(tool.clone());
+                    let tool =
+                        pi_core::json::clone_with_max_depth(tool, super::SESSION_JSON_MAX_DEPTH)
+                            .map_err(|error| HistoryError::InvalidPayload(error.to_string()))?;
+                    if let Some(existing) =
+                        tools.iter_mut().find(|existing| existing["name"] == name)
+                    {
+                        *existing = tool;
+                    } else {
+                        tools.push(tool);
+                    }
                 }
             }
         }
@@ -80,10 +87,19 @@ pub(crate) fn current_system_snapshot(
         );
     }
     if !tools.is_empty() {
-        result["toolsAdded"] = json!(tools);
+        result["toolsAdded"] = Value::Array(tools);
     }
-    let message = AgentMessage::custom(result)
-        .map_err(|error| HistoryError::InvalidPayload(error.to_string()))?;
+    let encoded = Arc::new(
+        pi_core::json::to_vec_with_max_depth(&result, super::SESSION_JSON_MAX_DEPTH)
+            .map_err(|error| HistoryError::InvalidPayload(error.to_string()))?,
+    );
+    let range = 0..encoded.len();
+    let message = AgentMessage::from_shared_raw_json_with_max_depth(
+        encoded,
+        range,
+        super::SESSION_JSON_MAX_DEPTH,
+    )
+    .map_err(|error| HistoryError::InvalidPayload(error.to_string()))?;
     SystemMessageSnapshot::new(message)
         .map(Some)
         .map_err(|error| HistoryError::InvalidPayload(error.to_string()))

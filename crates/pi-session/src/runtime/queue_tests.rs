@@ -1,6 +1,54 @@
 use super::*;
 
 #[tokio::test]
+async fn queue_copies_accepted_deep_user_values_on_the_default_stack() {
+    let directory = tempfile::tempdir().unwrap();
+    let session = AgentSession::create(
+        scripted_runtime([ScriptedTurn::Text("unused".into())]),
+        directory.path().join("deep-queue.jsonl"),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    let agent = session.runtime.agent();
+    let operation = session
+        .activity
+        .begin(crate::runtime::activity::ActivityPhase::Running)
+        .await;
+    let seed = Message::User(UserMessage::text("seed", 1));
+    let run = session
+        .activity
+        .begin_messages(1, std::slice::from_ref(&seed))
+        .unwrap();
+    let arguments = (0..512).fold(serde_json::Value::Null, |value, _| {
+        serde_json::Value::Array(vec![value])
+    });
+    let deep = Message::User(UserMessage {
+        content: vec![ContentBlock::ToolCall(pi_core::ToolCall::new(
+            "call", "deep", arguments,
+        ))],
+        timestamp_ms: 2,
+    });
+    let PromptOutcome::Queued { entry_id, .. } = session
+        .activity
+        .enqueue_message(agent, deep, QueueKind::FollowUp)
+        .unwrap()
+    else {
+        panic!("expected queued input")
+    };
+    // Even the no-op reorder path snapshots both sides of the editable queue.
+    session
+        .activity
+        .edit_queue(agent, &entry_id, Some(Some(&entry_id)))
+        .unwrap();
+
+    session.clear_queue().unwrap();
+    drop(run);
+    drop(operation);
+    session.shutdown().await;
+}
+
+#[tokio::test]
 async fn started_delivery_keeps_its_journal_identity_until_commit_and_restores_only_if_uncommitted()
 {
     for commit in [false, true] {
@@ -427,7 +475,7 @@ async fn idle_user_queues_keep_delivery_modes_and_join_the_next_explicit_prompt(
             .unwrap()
             .records
             .iter()
-            .filter_map(|record| match &record.record {
+            .filter_map(|record| match record.record.as_ref() {
                 LaneRecordEntry::QueueEnqueued { queue, run_id, .. } => Some((*queue, run_id)),
                 _ => None,
             })
@@ -517,7 +565,7 @@ async fn idle_user_queue_clear_and_recovery_keep_v4_next_run_semantics() {
             .unwrap()
             .entries
             .iter()
-            .filter(|entry| matches!(entry.entry, SessionEntry::Message(_)))
+            .filter(|entry| matches!(entry.entry.as_ref(), SessionEntry::Message(_)))
             .count(),
         2
     );

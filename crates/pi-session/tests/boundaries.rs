@@ -79,7 +79,7 @@ impl Plugin for BoundaryPlugin {
     }
 }
 fn input(text: &str) -> SessionBoundaryDraft {
-    SessionBoundaryDraft::CustomMessage(CustomMessageEntry {
+    SessionBoundaryDraft::custom_message(CustomMessageEntry {
         custom_type: "boundary-input".into(),
         content: CustomMessageContent::Text(text.into()),
         display: false,
@@ -371,7 +371,7 @@ async fn turn_boundary_commits_edits_before_the_next_request_and_chains_previews
         }
         result(
             vec![
-                SessionBoundaryDraft::ContextEdit(ContextEditEntry {
+                SessionBoundaryDraft::context_edit(ContextEditEntry {
                     target_id: event.message_entry_id.unwrap(),
                     replacement: replacement("edited answer"),
                 }),
@@ -408,7 +408,7 @@ async fn turn_boundary_commits_edits_before_the_next_request_and_chains_previews
     assert!(text(&provider.requests()[1].messages).contains("edited answer"));
     assert!(text(&provider.requests()[1].messages).contains("continue work"));
     let (_, document) = SessionStore::open(&path).unwrap();
-    assert!(document.entries.iter().any(|entry| matches!(&entry.entry, SessionEntry::Message(value) if serde_json::to_string(value).unwrap().contains("first"))));
+    assert!(document.entries.iter().any(|entry| matches!(entry.entry.as_ref(), SessionEntry::Message(value) if serde_json::to_string(value).unwrap().contains("first"))));
 }
 
 #[tokio::test]
@@ -484,7 +484,7 @@ async fn invalid_drafts_are_atomic_and_later_handlers_can_repair_them() {
             result(
                 vec![
                     input("must not leak"),
-                    SessionBoundaryDraft::ContextEdit(ContextEditEntry {
+                    SessionBoundaryDraft::context_edit(ContextEditEntry {
                         target_id: "missing".into(),
                         replacement: None,
                     }),
@@ -561,7 +561,7 @@ async fn edits_are_branch_local_survive_resume_and_preserve_metadata() {
     let target = branch
         .iter()
         .find(
-            |record| matches!(&record.entry, SessionEntry::Message(m) if m.message.role()=="user"),
+            |record| matches!(record.entry.as_ref(), SessionEntry::Message(m) if m.message.role()=="user"),
         )
         .unwrap()
         .id
@@ -617,7 +617,7 @@ async fn editing_retained_messages_after_repeated_compaction_keeps_provenance() 
         .unwrap()
         .iter()
         .find(
-            |record| matches!(&record.entry, SessionEntry::Message(m) if m.message.role()=="user"),
+            |record| matches!(record.entry.as_ref(), SessionEntry::Message(m) if m.message.role()=="user"),
         )
         .unwrap()
         .id
@@ -664,7 +664,8 @@ async fn editing_retained_messages_after_repeated_compaction_keeps_provenance() 
             .cloned()
             .collect::<Vec<_>>(),
         &Default::default(),
-    );
+    )
+    .unwrap();
     assert!(
         serde_json::to_string(&context.messages)
             .unwrap()
@@ -793,7 +794,8 @@ fn content_edits_preserve_wire_metadata_and_reject_cross_branch_batches() {
         target_id: target.id.clone(),
         replacement: replacement("changed"),
     };
-    let projected = serde_json::to_value(edit.apply(&original).unwrap()).unwrap();
+    let projected =
+        serde_json::to_value(edit.apply_with_max_depth(&original, 1024).unwrap().unwrap()).unwrap();
     assert_eq!(projected["signature"], "signed");
     assert_eq!(projected["extra"], json!({"version":9}));
     log.move_lane(pi_session::MAIN_LANE, None).unwrap();
@@ -829,7 +831,7 @@ async fn tool_results_are_durable_and_editable_before_the_next_provider_request(
         );
         assert!(log.get_entry(&event.tool_result_entry_ids[0]).is_some());
         result(
-            vec![SessionBoundaryDraft::ContextEdit(ContextEditEntry {
+            vec![SessionBoundaryDraft::context_edit(ContextEditEntry {
                 target_id: event.tool_result_entry_ids[0].clone(),
                 replacement: replacement("sanitized result"),
             })],
@@ -865,7 +867,7 @@ async fn tool_results_are_durable_and_editable_before_the_next_provider_request(
     let requests = provider.requests();
     assert_eq!(requests.len(), 2);
     assert!(requests[1].messages.iter().any(|message| matches!(message, Message::ToolResult(value) if serde_json::to_string(value).unwrap().contains("sanitized result"))));
-    assert!(session.history().branch_entries().unwrap().iter().any(|entry| matches!(&entry.entry, SessionEntry::Message(m) if m.message.role()=="toolResult" && serde_json::to_string(&m.message).unwrap().contains("secret"))));
+    assert!(session.history().branch_entries().unwrap().iter().any(|entry| matches!(entry.entry.as_ref(), SessionEntry::Message(m) if m.message.role()=="toolResult" && serde_json::to_string(&m.message).unwrap().contains("secret"))));
 }
 
 struct BoundaryCompactionProbe {
@@ -887,7 +889,7 @@ impl Plugin for BoundaryCompactionProbe {
         }
         Ok(if self.edits {
             result(
-                vec![SessionBoundaryDraft::ContextEdit(ContextEditEntry {
+                vec![SessionBoundaryDraft::context_edit(ContextEditEntry {
                     target_id: event.message_entry_id.unwrap(),
                     replacement: replacement("small answer"),
                 })],
@@ -897,7 +899,7 @@ impl Plugin for BoundaryCompactionProbe {
             result(
                 vec![
                     input(&"unsent boundary input ".repeat(1000)),
-                    SessionBoundaryDraft::Custom(pi_session::CustomEntry {
+                    SessionBoundaryDraft::custom(pi_session::CustomEntry {
                         custom_type: "metadata after input".into(),
                         data: None,
                     }),
@@ -1042,11 +1044,11 @@ async fn boundary_compaction_previews_and_commits_retained_edits_or_summary_only
                 .id
                 .clone();
             let mut entries = vec![
-                SessionBoundaryDraft::ContextEdit(ContextEditEntry {
+                SessionBoundaryDraft::context_edit(ContextEditEntry {
                     target_id: user.clone(),
                     replacement: replacement("edited retained input"),
                 }),
-                SessionBoundaryDraft::Compaction(pi_plugin::BoundaryCompaction {
+                SessionBoundaryDraft::compaction(pi_plugin::BoundaryCompaction {
                     summary: "boundary checkpoint".into(),
                     first_kept_entry_id: retain.then_some(user),
                     details: None,
@@ -1054,7 +1056,7 @@ async fn boundary_compaction_previews_and_commits_retained_edits_or_summary_only
                 }),
             ];
             if retain {
-                entries.push(SessionBoundaryDraft::ContextEdit(ContextEditEntry {
+                entries.push(SessionBoundaryDraft::context_edit(ContextEditEntry {
                     target_id: event.message_entry_id.unwrap(),
                     replacement: None,
                 }));

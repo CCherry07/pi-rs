@@ -479,10 +479,11 @@ impl ResolvedSessionTarget {
         let reload_model = reload_model(&store, reason)?;
         let recovery = SessionRecoveryPlan::prepare(&store)?;
         let restored_configuration = Some(recovery.configuration(&store)?);
+        let header = store.header_with_max_depth(crate::history::SESSION_JSON_MAX_DEPTH)?;
         let request = SessionGenerationRequest {
             runtime_scope,
-            workspace: store.header().workspace()?.snapshot(),
-            cwd: store.header().cwd.clone(),
+            workspace: header.workspace()?.snapshot(),
+            cwd: header.cwd.clone(),
             session_path: store.path().to_path_buf(),
             reason,
             generation_overlay,
@@ -701,9 +702,12 @@ impl SessionSlot {
                 }
                 .with_in_memory(!current.store().is_persistent());
                 let mut target = if inherit_workspace {
+                    let header = current
+                        .store()
+                        .header_with_max_depth(crate::history::SESSION_JSON_MAX_DEPTH)?;
                     target.with_workspace(
                         current.runtime().workspace().spec().clone(),
-                        current.store().header().metadata,
+                        header.metadata,
                     )
                 } else {
                     target
@@ -785,7 +789,9 @@ impl SessionSlot {
         }
 
         let _session_transition = current.begin_replacement().await?;
-        let source = current.store().header();
+        let source = current
+            .store()
+            .header_with_max_depth(crate::history::SESSION_JSON_MAX_DEPTH)?;
         let id = uuid::Uuid::now_v7().to_string();
         let path = current
             .store()

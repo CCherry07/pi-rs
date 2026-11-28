@@ -57,6 +57,11 @@ impl SessionBoundaryDraft {
         Self(Arc::new(SessionBoundaryDraftInner::Invalid(value)))
     }
 
+    /// Whether two draft handles refer to the same immutable proposal payload.
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     pub fn view(&self) -> SessionBoundaryDraftView<'_> {
         match self.0.as_ref() {
             SessionBoundaryDraftInner::Custom(value) => SessionBoundaryDraftView::Custom(value),

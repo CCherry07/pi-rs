@@ -36,7 +36,7 @@ async fn normalized_tool_intent_commits_the_provisioned_system_identity_and_repl
     let provisioned = history
         .records
         .iter()
-        .find_map(|record| match &record.record {
+        .find_map(|record| match record.record.as_ref() {
             LaneRecordEntry::OperationStarted {
                 intent:
                     OperationIntent::Run {

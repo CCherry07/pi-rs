@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use pi_core::{CustomMessageContent, Message, Usage, UserMessage};
 use pi_session::{
     ActiveToolsEntry, AgentMessage, CompactionEntry, CustomMessageEntry, ForkOptions, ForkPosition,
@@ -183,7 +185,7 @@ fn transcript_omits_opaque_state_but_preserves_displayed_messages_and_wire_exten
     assert_projection_matches(&path);
     let transcript = SessionStore::read_transcript(&path).unwrap();
     assert!(
-        matches!(&transcript.branch[0].entry, SessionEntry::Custom(entry) if entry.data.is_none())
+        matches!(transcript.branch[0].entry.as_ref(), SessionEntry::Custom(entry) if entry.data.is_none())
     );
     assert_eq!(
         serde_json::to_value(&transcript.context.messages[0]).unwrap(),
@@ -193,7 +195,7 @@ fn transcript_omits_opaque_state_but_preserves_displayed_messages_and_wire_exten
     assert_eq!(std::fs::read(&path).unwrap(), before);
     let full = SessionStore::read(&path).unwrap();
     assert!(
-        matches!(&full.entries[0].entry, SessionEntry::Custom(entry) if entry.data.as_ref() == Some(&opaque))
+        matches!(full.entries[0].entry.as_ref(), SessionEntry::Custom(entry) if entry.data.as_ref() == Some(&opaque))
     );
 }
 
@@ -227,7 +229,13 @@ fn transcript_preserves_branch_compaction_and_native_inherited_context() {
             from_hook: None,
             system_message: None,
             summary: "summary".into(),
-            retained_tail: vec![Message::User(UserMessage::text("retained", 3)).into()],
+            retained_tail: vec![
+                AgentMessage::from_message_with_max_depth(
+                    Message::User(UserMessage::text("retained", 3)),
+                    1024,
+                )
+                .unwrap(),
+            ],
             retained_entry_ids: vec![],
             tokens_before: 100,
             details: None,
@@ -246,18 +254,20 @@ fn transcript_preserves_branch_compaction_and_native_inherited_context() {
         .append_record(pi_session::NewLaneRecord {
             id: "adjustment".into(),
             lane: MAIN_LANE.into(),
-            record: pi_session::LaneRecordEntry::Usage(pi_session::UsageRecord {
-                usage: pi_session::SessionUsage {
-                    input: 2,
-                    total_tokens: 2,
-                    ..Default::default()
+            record: Arc::new(pi_session::LaneRecordEntry::Usage(
+                pi_session::UsageRecord {
+                    usage: pi_session::SessionUsage {
+                        input: 2,
+                        total_tokens: 2,
+                        ..Default::default()
+                    },
+                    attribution: pi_session::UsageAttribution::Adjustment {
+                        run_id: None,
+                        entry_id: None,
+                        details: None,
+                    },
                 },
-                attribution: pi_session::UsageAttribution::Adjustment {
-                    run_id: None,
-                    entry_id: None,
-                    details: None,
-                },
-            }),
+            )),
         })
         .unwrap();
     assert_projection_matches(&path);
@@ -357,10 +367,15 @@ fn transcript_preserves_context_edits_and_configuration_across_parallel_replay()
     store.materialize().unwrap();
     assert_projection_matches(&path);
     let transcript = SessionStore::read_transcript(&path).unwrap();
-    assert!(transcript.branch.iter().all(|record| match &record.entry {
-        SessionEntry::Custom(custom) => custom.data.is_none(),
-        _ => true,
-    }));
+    assert!(
+        transcript
+            .branch
+            .iter()
+            .all(|record| match record.entry.as_ref() {
+                SessionEntry::Custom(custom) => custom.data.is_none(),
+                _ => true,
+            })
+    );
     assert_eq!(transcript.context.thinking_level, "high");
     assert_eq!(
         transcript.context.active_tool_names,

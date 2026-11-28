@@ -19,7 +19,7 @@ use super::selection_intent::ToolSelection;
 use crate::runtime::events::AgentSessionEventHub;
 use crate::{
     BranchSummaryEntry, SessionContext, SessionContextBuildOptions, SessionEntry, SessionError,
-    SessionModel, SessionRecord, SessionStore,
+    SessionModel, SessionStore, SharedSessionEntry, SharedSessionRecord,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -34,7 +34,7 @@ pub(super) enum ContextActivation {
 }
 
 pub(super) struct ContextCommit {
-    pub(super) record: SessionRecord,
+    pub(super) record: SharedSessionRecord,
     pub(super) context: SessionContext,
 }
 
@@ -110,6 +110,23 @@ impl ContextUpdates {
         activation: ContextActivation,
     ) -> Result<(), SessionError> {
         let records = self.store.append_batch_records(entries)?;
+        self.activate_batch(records, activation)
+    }
+
+    pub(super) fn append_normalized_batch(
+        &self,
+        entries: Vec<(SharedSessionEntry, i64)>,
+        activation: ContextActivation,
+    ) -> Result<(), SessionError> {
+        let records = self.store.append_normalized_batch_records(entries)?;
+        self.activate_batch(records, activation)
+    }
+
+    fn activate_batch(
+        &self,
+        records: Vec<SharedSessionRecord>,
+        activation: ContextActivation,
+    ) -> Result<(), SessionError> {
         if !records.is_empty() {
             self.activate_and_publish(
                 &self.current()?,
@@ -147,7 +164,7 @@ impl ContextUpdates {
         leaf_id: Option<&str>,
         summary: BranchSummaryEntry,
         label: Option<String>,
-    ) -> Result<SessionRecord, SessionError> {
+    ) -> Result<SharedSessionRecord, SessionError> {
         self.store.move_lane(crate::MAIN_LANE, leaf_id)?;
         let record = self
             .store
@@ -185,7 +202,7 @@ impl ContextUpdates {
         assistant: &AssistantMessage,
     ) -> Result<(), SessionError> {
         let branch = self.store.branch_entries()?;
-        let projection = crate::project_session_entries(&branch, &self.options);
+        let projection = crate::project_session_entries(&branch, &self.options)?;
         let messages = projection
             .iter()
             .flat_map(|entry| {
@@ -196,7 +213,9 @@ impl ContextUpdates {
             })
             .collect::<Vec<_>>();
         let target = messages.iter().rposition(|(_, message)| {
-            matches!(message.as_standard(), Some(Message::Assistant(value)) if value.as_ref() == assistant)
+            matches!(message.as_standard(), Some(Message::Assistant(value)) if pi_core::json::semantically_equal_with_max_depth(
+                value.as_ref(), assistant, crate::history::SESSION_JSON_MAX_DEPTH
+            ).expect("projected assistant messages pass bounded admission"))
         }).or_else(|| messages.iter().rposition(|(_, message)| {
             matches!(message.as_standard(), Some(Message::Assistant(value))
                 if value.timestamp_ms == assistant.timestamp_ms
@@ -205,7 +224,9 @@ impl ContextUpdates {
         let Some(index) = target else {
             // Never repair only the live context: replay would resurrect the attempt.
             if self.runtime.agent().state().messages.iter().any(|message| {
-                matches!(message, Message::Assistant(value) if value.as_ref() == assistant)
+                matches!(message, Message::Assistant(value) if pi_core::json::semantically_equal_with_max_depth(
+                    value.as_ref(), assistant, crate::history::SESSION_JSON_MAX_DEPTH
+                ).expect("runtime assistant messages pass bounded admission"))
             }) {
                 return Err(SessionError::InvalidEntry(
                     "Cannot persist recovery omission because a projected message has no source entry".into(),
@@ -250,7 +271,7 @@ impl ContextUpdates {
     pub(super) fn activate_and_publish(
         &self,
         context: &SessionContext,
-        records: &[SessionRecord],
+        records: &[SharedSessionRecord],
         activation: ContextActivation,
         origin: crate::EntryAppendOrigin,
     ) -> Result<(), SessionError> {
@@ -386,7 +407,7 @@ impl AgentSession {
             .store
             .branch_entries_at(Some(&fork_point.parent_entry_id))?;
         let messages =
-            crate::build_session_context(&entries, self.context_updates.options()).messages;
+            crate::build_session_context(&entries, self.context_updates.options())?.messages;
         Ok(crate::history::IsolatedContextSeed {
             parent_session_id: self.store.id().to_string(),
             parent_entry_id: Some(fork_point.parent_entry_id.clone()),
@@ -417,8 +438,11 @@ impl AgentSession {
             SessionEntry::Custom(CustomEntry {
                 custom_type: crate::history::ISOLATED_CONTEXT_TYPE.to_string(),
                 data: Some(
-                    serde_json::to_value(seed)
-                        .map_err(|error| SessionError::InvalidPayload(error.to_string()))?,
+                    pi_core::json::to_value_with_max_depth(
+                        &seed,
+                        crate::history::SESSION_JSON_MAX_DEPTH,
+                    )
+                    .map_err(|error| SessionError::InvalidPayload(error.to_string()))?,
                 ),
             }),
             ContextActivation::KeepConfiguration,
@@ -435,7 +459,7 @@ impl AgentSession {
         data: Option<serde_json::Value>,
     ) -> Result<String, SessionError> {
         self.append_custom_record(custom_type, data)
-            .map(|record| record.id)
+            .map(|record| record.id.clone())
     }
 
     /// Persists extension state and returns its authoritative v4 record.
@@ -446,7 +470,7 @@ impl AgentSession {
         &self,
         custom_type: impl Into<String>,
         data: Option<serde_json::Value>,
-    ) -> Result<SessionRecord, SessionError> {
+    ) -> Result<SharedSessionRecord, SessionError> {
         self.ensure_open()?;
         // Agent/tool callbacks run inside the prompt operation and need to
         // journal extension state before returning their tool result. The
@@ -470,14 +494,14 @@ impl AgentSession {
         data: Option<serde_json::Value>,
     ) -> Result<String, SessionError> {
         self.append_custom_record_from_plugin(custom_type, data)
-            .map(|record| record.id)
+            .map(|record| record.id.clone())
     }
 
     pub(super) fn append_custom_record_from_plugin(
         &self,
         custom_type: impl Into<String>,
         data: Option<serde_json::Value>,
-    ) -> Result<SessionRecord, SessionError> {
+    ) -> Result<SharedSessionRecord, SessionError> {
         match self.lifecycle_state.load(Ordering::Acquire) {
             SESSION_OPEN | SESSION_SHUTTING_DOWN => {}
             SESSION_CLOSED => return Err(SessionError::Closed),
@@ -508,14 +532,14 @@ impl AgentSession {
         self.store.append_record(NewLaneRecord {
             id: id.clone(),
             lane: MAIN_LANE.to_string(),
-            record: LaneRecordEntry::Usage(UsageRecord {
+            record: Arc::new(LaneRecordEntry::Usage(UsageRecord {
                 usage: SessionUsage::from(&usage),
                 attribution: UsageAttribution::Adjustment {
                     run_id: None,
                     entry_id: None,
                     details,
                 },
-            }),
+            })),
         })?;
         self.events.publish_usage(usage);
         Ok(id)
@@ -533,7 +557,9 @@ impl AgentSession {
         &self,
         message: CustomMessage,
     ) -> Result<String, SessionError> {
-        let entry = SessionEntry::custom_message(&message);
+        let entry =
+            SessionEntry::clone_custom_message(&message, crate::history::SESSION_JSON_MAX_DEPTH)
+                .map_err(|error| SessionError::InvalidPayload(error.to_string()))?;
         let committed = self.context_updates.append_from(
             entry,
             ContextActivation::Restore,
@@ -552,7 +578,7 @@ impl AgentSession {
             pi_core::AgentEvent::MessageEnd { message },
             self.runtime.agent().state(),
         );
-        Ok(committed.record.id)
+        Ok(committed.record.id.clone())
     }
 
     pub fn set_label(&self, entry_id: &str, label: Option<String>) -> Result<(), SessionError> {

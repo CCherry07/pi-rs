@@ -2,9 +2,10 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use pi_core::{Usage, UsageCost};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 
 use super::projection::SessionContext;
@@ -97,9 +98,7 @@ impl SessionHeader {
             return Ok(None);
         };
         let selection: InitialToolSelection =
-            serde_json::from_value(value.clone()).map_err(|error| {
-                HistoryError::InvalidPayload(format!("invalid initial tool selection: {error}"))
-            })?;
+            deserialize_json_value(value, "initial tool selection")?;
         if selection.schema_version != 1 {
             return Err(HistoryError::InvalidPayload(
                 "unsupported initial tool selection schemaVersion".into(),
@@ -111,10 +110,13 @@ impl SessionHeader {
     pub(crate) fn set_initial_active_tools(&mut self, tools: Vec<String>) {
         self.metadata.get_or_insert_with(Map::new).insert(
             INITIAL_TOOL_SELECTION.into(),
-            serde_json::to_value(InitialToolSelection {
-                schema_version: 1,
-                active_tool_names: tools,
-            })
+            pi_core::json::to_value_with_max_depth(
+                &InitialToolSelection {
+                    schema_version: 1,
+                    active_tool_names: tools,
+                },
+                crate::history::SESSION_JSON_MAX_DEPTH,
+            )
             .expect("initial tool selection contains only strings"),
         );
     }
@@ -143,12 +145,7 @@ impl SessionHeader {
                 "unsupported workspace schemaVersion".into(),
             ));
         }
-        let spec: pi_core::WorkspaceSpec =
-            serde_json::from_value(value.clone()).map_err(|error| {
-                crate::history::HistoryError::InvalidPayload(format!(
-                    "invalid workspace metadata: {error}"
-                ))
-            })?;
+        let spec: pi_core::WorkspaceSpec = deserialize_json_value(value, "workspace metadata")?;
         if spec.cwd() != self.cwd {
             return Err(crate::history::HistoryError::InvalidPayload(
                 "workspace executionDir disagrees with session cwd".into(),
@@ -166,8 +163,11 @@ impl SessionHeader {
                 "workspace executionDir disagrees with session cwd".into(),
             ));
         }
-        let mut value = serde_json::to_value(workspace)
-            .map_err(|error| crate::history::HistoryError::InvalidPayload(error.to_string()))?;
+        let mut value = pi_core::json::to_value_with_max_depth(
+            workspace,
+            crate::history::SESSION_JSON_MAX_DEPTH,
+        )
+        .map_err(|error| crate::history::HistoryError::InvalidPayload(error.to_string()))?;
         value["schemaVersion"] = Value::from(1);
         self.metadata
             .get_or_insert_with(Map::new)
@@ -186,6 +186,19 @@ impl SessionHeader {
             metadata: None,
         }
     }
+}
+
+fn deserialize_json_value<T: DeserializeOwned>(
+    value: &Value,
+    description: &str,
+) -> Result<T, HistoryError> {
+    let encoded =
+        pi_core::json::to_vec_with_max_depth(value, crate::history::SESSION_JSON_MAX_DEPTH)
+            .map_err(|error| {
+                HistoryError::InvalidPayload(format!("invalid {description}: {error}"))
+            })?;
+    pi_core::json::from_slice_with_max_depth(&encoded, crate::history::SESSION_JSON_MAX_DEPTH)
+        .map_err(|error| HistoryError::InvalidPayload(format!("invalid {description}: {error}")))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -486,16 +499,19 @@ pub enum LaneRecordType {
     Usage,
 }
 
+pub type SharedLaneRecordEntry = Arc<LaneRecordEntry>;
+pub type SharedLaneRecord = Arc<LaneRecord>;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NewLaneRecord {
     pub id: String,
     pub lane: String,
     #[serde(flatten)]
-    pub record: LaneRecordEntry,
+    pub record: SharedLaneRecordEntry,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LaneRecord {
     pub id: String,
@@ -504,7 +520,7 @@ pub struct LaneRecord {
     #[serde(rename = "timestamp", with = "iso_timestamp_ms")]
     pub timestamp_ms: i64,
     #[serde(flatten)]
-    pub record: LaneRecordEntry,
+    pub record: SharedLaneRecordEntry,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -543,11 +559,11 @@ pub enum SessionMutation {
         #[serde(skip_serializing_if = "Option::is_none")]
         lane: Option<String>,
         #[serde(flatten)]
-        record: SessionRecord,
+        record: SharedSessionRecord,
     },
     Record {
         #[serde(flatten)]
-        record: LaneRecord,
+        record: SharedLaneRecord,
     },
     Lane {
         seq: u64,
@@ -581,11 +597,11 @@ impl SessionMutation {
 pub enum LogItem {
     Entry {
         seq: u64,
-        entry: SessionRecord,
+        entry: SharedSessionRecord,
     },
     Record {
         seq: u64,
-        record: LaneRecord,
+        record: SharedLaneRecord,
     },
     Lane {
         seq: u64,
@@ -657,8 +673,8 @@ pub struct SessionStats {
 #[derive(Debug, Clone)]
 pub struct SessionDocument {
     pub header: SessionHeader,
-    pub entries: Vec<SessionRecord>,
-    pub records: Vec<LaneRecord>,
+    pub entries: Vec<SharedSessionRecord>,
+    pub records: Vec<SharedLaneRecord>,
     pub lanes: Vec<LanePointer>,
     pub log: Vec<LogItem>,
     pub name: Option<String>,
@@ -677,13 +693,13 @@ pub struct SessionDocument {
 pub struct SessionTranscript {
     pub header: SessionHeader,
     pub name: Option<String>,
-    pub branch: Vec<SessionRecord>,
+    pub branch: Vec<SharedSessionRecord>,
     pub context: super::SessionContext,
     /// Billed usage across all branches, including adjustment records.
     pub usage: Usage,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JsonlSessionMetadata {
     pub id: String,
     pub created_at: i64,
@@ -750,16 +766,16 @@ mod tests {
 
         let entry = SessionMutation::Entry {
             lane: Some("main".to_string()),
-            record: SessionRecord {
+            record: Arc::new(SessionRecord {
                 id: "entry-1".to_string(),
                 seq: 1,
                 parent_id: None,
                 timestamp_ms: 1_700_000_000_123,
-                entry: SessionEntry::Custom(CustomEntry {
+                entry: Arc::new(SessionEntry::Custom(CustomEntry {
                     custom_type: "note".to_string(),
                     data: Some(json!({"text": "hello"})),
-                }),
-            },
+                })),
+            }),
         };
         assert_eq!(
             serde_json::to_value(entry).unwrap(),
@@ -777,12 +793,12 @@ mod tests {
         );
 
         let started = SessionMutation::Record {
-            record: LaneRecord {
+            record: Arc::new(LaneRecord {
                 id: "run-1".to_string(),
                 seq: 2,
                 lane: "main".to_string(),
                 timestamp_ms: 1_700_000_000_124,
-                record: LaneRecordEntry::OperationStarted {
+                record: Arc::new(LaneRecordEntry::OperationStarted {
                     source_leaf_id: None,
                     intent: OperationIntent::Run {
                         original_prompt: Vec::new(),
@@ -790,8 +806,8 @@ mod tests {
                         system_prompt_override: None,
                         resume_data: None,
                     },
-                },
-            },
+                }),
+            }),
         };
         assert_eq!(
             serde_json::to_value(started).unwrap(),
@@ -849,7 +865,7 @@ mod tests {
         let SessionMutation::Entry { record, .. } = mutation else {
             panic!("expected entry mutation")
         };
-        let SessionEntry::Message(message) = record.entry else {
+        let SessionEntry::Message(message) = record.entry.as_ref() else {
             panic!("expected message entry")
         };
         assert!(matches!(

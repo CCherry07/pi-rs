@@ -11,8 +11,9 @@ use pi_plugin::{
 };
 use pi_runtime::PiRuntime;
 use pi_session::{
-    AgentSession, AgentSessionOptions, BranchSummaryEntry, CompactionEntry, CompactionSettings,
-    ContextEditEntry, ContextEditReplacement, SessionEntry, SessionHeader, SessionStore,
+    AgentMessage, AgentSession, AgentSessionOptions, BranchSummaryEntry, CompactionEntry,
+    CompactionSettings, ContextEditEntry, ContextEditReplacement, SessionEntry, SessionHeader,
+    SessionStore,
 };
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 
@@ -92,7 +93,7 @@ async fn session_stream_snapshots_share_history_and_context_edits_preserve_old_v
             .unwrap()
             .entries
             .iter()
-            .filter(|entry| matches!(entry.entry, SessionEntry::Message(_)))
+            .filter(|entry| matches!(entry.entry.as_ref(), SessionEntry::Message(_)))
             .count(),
         3
     );
@@ -244,7 +245,7 @@ async fn navigation_compaction_and_branch_summary_refresh_the_public_snapshot() 
             from_hook: None,
             system_message: None,
             summary: "compacted root".into(),
-            retained_tail: vec![tail.into()],
+            retained_tail: vec![AgentMessage::from_message_with_max_depth(tail, 1024).unwrap()],
             retained_entry_ids: Vec::new(),
             tokens_before: 100,
             details: None,
@@ -313,7 +314,7 @@ struct FinalContextEdit {
 impl FinalContextEdit {
     fn proposal(&self) -> BoundaryResult {
         BoundaryResult {
-            entries: Some(vec![SessionBoundaryDraft::ContextEdit(ContextEditEntry {
+            entries: Some(vec![SessionBoundaryDraft::context_edit(ContextEditEntry {
                 target_id: self.target_id.clone(),
                 replacement: Some(ContextEditReplacement {
                     content: CustomMessageContent::Text("rewritten input".into()),

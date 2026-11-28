@@ -200,7 +200,7 @@ enum PreparedSessionPrompt {
 /// Later hook/context changes cannot replace this result with another checkpoint.
 #[derive(Debug, Clone)]
 pub struct SessionCompactionResult {
-    record: crate::SessionRecord,
+    record: crate::SharedSessionRecord,
     estimated_tokens_after: u64,
 }
 
@@ -215,7 +215,7 @@ impl SessionCompactionResult {
 
 struct CompletedCompaction {
     context: SessionContext,
-    record: crate::SessionRecord,
+    record: crate::SharedSessionRecord,
     estimated_tokens_after: u64,
 }
 
