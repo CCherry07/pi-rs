@@ -464,6 +464,49 @@ test("built-in matchers normalize only real path, token, and loopback endpoint b
   );
 });
 
+test("UUID and timestamp boundaries classify complete supplementary Unicode code points", async (t) => {
+  const adjacentCodePoints = [
+    ["letter U+1D518", "\u{1D518}"],
+    ["number U+1D7D8", "\u{1D7D8}"],
+    ["mark U+1D165", "\u{1D165}"],
+  ];
+  const mappings = [
+    [
+      "generated-uuids",
+      "11111111-2222-4333-8444-555555555555",
+      "<uuid:1>",
+    ],
+    ["timestamps", "2026-11-28T09:10:11Z", "<timestamp:1>"],
+  ];
+
+  for (const [normalizer, source, placeholder] of mappings) {
+    for (const [codePointName, codePoint] of adjacentCodePoints) {
+      await t.test(`${normalizer} with ${codePointName}`, () => {
+        const records = [
+          { value: `${codePoint}${source}` },
+          { value: `${source}${codePoint}` },
+          { value: `|${source}` },
+          { value: `${source}|` },
+        ];
+
+        assert.deepEqual(
+          applyDeclaredNormalizers(
+            records,
+            [normalizer],
+            replacementContext(normalizer, [{ source, placeholder }]),
+          ),
+          [
+            { value: `${codePoint}${source}` },
+            { value: `${source}${codePoint}` },
+            { value: `|${placeholder}` },
+            { value: `${placeholder}|` },
+          ],
+        );
+      });
+    }
+  }
+});
+
 test("numeric timestamps preserve number kind within documented epoch and sentinel ranges", async (t) => {
   const seconds = 1_764_300_000;
   const milliseconds = 1_764_300_000_000;
@@ -574,6 +617,90 @@ test("mapping preflight rejects cross-rule collisions before any normalizer runs
         assert.deepEqual(calls, []);
       }
     });
+  }
+});
+
+test("mapping preflight rejects prefix and suffix placeholder formations before rules run", async (t) => {
+  const cases = [
+    {
+      name: "suffix formation",
+      input: "/tmp/a/child",
+      consumerSource: "<temp:1>/child",
+    },
+    {
+      name: "prefix formation",
+      input: "root=/tmp/a",
+      consumerSource: "root=<temp:1>",
+    },
+  ];
+
+  for (const entry of cases) {
+    for (const order of [["temp-paths", "consumer"], ["consumer", "temp-paths"]]) {
+      await t.test(`${entry.name} in ${order.join(" then ")} order`, () => {
+        const calls = [];
+        const availableRules = {
+          "temp-paths": rule("temp-paths", ["/**"], (value, context) => {
+            calls.push("temp-paths");
+            return NORMALIZERS["temp-paths"].normalize(value, context);
+          }),
+          consumer: rule("consumer", ["/**"], (value, context) => {
+            calls.push("consumer");
+            const [{ source, placeholder }] = context.replacements.consumer;
+            return value.map((record) => ({
+              ...record,
+              value: record.value === source ? placeholder : record.value,
+            }));
+          }),
+        };
+        const records = [{ value: entry.input }];
+        const context = {
+          replacements: {
+            "temp-paths": [{ source: "/tmp/a", placeholder: "<temp:1>" }],
+            consumer: [{ source: entry.consumerSource, placeholder: "done" }],
+          },
+        };
+
+        assert.throws(
+          () => applyNormalizerRules(
+            records,
+            order.map((name) => availableRules[name]),
+            context,
+          ),
+          /mapping|source|placeholder|pipeline|consume|form/i,
+        );
+        assert.deepEqual(calls, []);
+        assert.deepEqual(records, [{ value: entry.input }]);
+      });
+    }
+  }
+});
+
+test("longest temporary descendant prevents false formation and remains idempotent", () => {
+  const customRule = rule("consumer", ["/**"], (value, context) => {
+    const [{ source, placeholder }] = context.replacements.consumer;
+    return value.map((record) => ({
+      ...record,
+      value: record.value === source ? placeholder : record.value,
+    }));
+  });
+  const context = {
+    replacements: {
+      "temp-paths": [
+        { source: "/tmp/a", placeholder: "<temp:1>" },
+        { source: "/tmp/a/child", placeholder: "<temp:2>" },
+      ],
+      consumer: [{ source: "<temp:1>/child", placeholder: "done" }],
+    },
+  };
+  const records = [{ value: "/tmp/a/child" }];
+
+  for (const rules of [
+    [NORMALIZERS["temp-paths"], customRule],
+    [customRule, NORMALIZERS["temp-paths"]],
+  ]) {
+    const normalized = applyNormalizerRules(records, rules, context);
+    assert.deepEqual(normalized, [{ value: "<temp:2>" }]);
+    assert.deepEqual(applyNormalizerRules(normalized, rules, context), normalized);
   }
 });
 

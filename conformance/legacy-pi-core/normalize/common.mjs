@@ -641,9 +641,31 @@ function pathRightBoundaryMatches(text, source, end) {
   return isWhitespace(character) || PATH_RIGHT_DELIMITERS.has(character);
 }
 
+function codePointBefore(text, index) {
+  const trailingCodeUnit = text.charCodeAt(index - 1);
+  if (trailingCodeUnit >= 0xdc00 && trailingCodeUnit <= 0xdfff && index >= 2) {
+    const leadingCodeUnit = text.charCodeAt(index - 2);
+    if (leadingCodeUnit >= 0xd800 && leadingCodeUnit <= 0xdbff) {
+      return text.slice(index - 2, index);
+    }
+  }
+  return text[index - 1];
+}
+
+function codePointAt(text, index) {
+  const leadingCodeUnit = text.charCodeAt(index);
+  if (leadingCodeUnit >= 0xd800 && leadingCodeUnit <= 0xdbff && index + 1 < text.length) {
+    const trailingCodeUnit = text.charCodeAt(index + 1);
+    if (trailingCodeUnit >= 0xdc00 && trailingCodeUnit <= 0xdfff) {
+      return text.slice(index, index + 2);
+    }
+  }
+  return text[index];
+}
+
 function tokenBoundaryMatches(text, start, end) {
-  const leftMatches = start === 0 || !IDENTIFIER_TOKEN_PATTERN.test(text[start - 1]);
-  const rightMatches = end === text.length || !IDENTIFIER_TOKEN_PATTERN.test(text[end]);
+  const leftMatches = start === 0 || !IDENTIFIER_TOKEN_PATTERN.test(codePointBefore(text, start));
+  const rightMatches = end === text.length || !IDENTIFIER_TOKEN_PATTERN.test(codePointAt(text, end));
   return leftMatches && rightMatches;
 }
 
@@ -765,6 +787,27 @@ function assertMappingOccurrencesAreSafe(value, pipeline) {
   }
 }
 
+function placeholderFormsMappingSource(producer, produced, consumed) {
+  if (
+    typeof produced.source !== "string" ||
+    typeof produced.placeholder !== "string" ||
+    produced.placeholder.length === 0 ||
+    typeof consumed.source !== "string" ||
+    !consumed.source.includes(produced.placeholder)
+  ) {
+    return false;
+  }
+  const reconstructed = consumed.source.replaceAll(
+    produced.placeholder,
+    () => produced.source,
+  );
+  return normalizePrimitive(
+    producer.rule.name,
+    reconstructed,
+    producer.mappings,
+  ) === consumed.source;
+}
+
 function preparePipelineMappings(rules, replacements) {
   const pipeline = rules.map((rule) => ({
     rule,
@@ -804,10 +847,11 @@ function preparePipelineMappings(rules, replacements) {
               consumer.rule.name,
               produced.placeholder,
               consumed,
-            )
+            ) ||
+            placeholderFormsMappingSource(producer, produced, consumed)
           ) {
             throw new TypeError(
-              `normalizer '${producer.rule.name}' placeholder can be consumed by '${consumer.rule.name}'`,
+              `normalizer '${producer.rule.name}' placeholder can form a source consumed by '${consumer.rule.name}'`,
             );
           }
         }
