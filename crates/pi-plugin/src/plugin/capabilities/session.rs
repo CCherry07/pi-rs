@@ -8,6 +8,8 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use pi_core::session::SharedSessionRecord;
+
 use super::types::unbound;
 use super::{
     CompactOptions, ContextUsage, ForkOptions, NavigateTreeOptions, NewSessionOptions,
@@ -474,13 +476,16 @@ pub struct SessionEntryView {
     inner: Arc<SessionEntryViewInner>,
 }
 
+const SESSION_PLUGIN_JSON_MAX_DEPTH: usize = 1024;
+
 #[derive(Debug, PartialEq)]
 struct SessionEntryViewInner {
+    shared_record: Option<SharedSessionRecord>,
     id: String,
     parent_id: Option<String>,
     timestamp_ms: i64,
     kind: SessionEntryKind,
-    raw: Value,
+    raw: Arc<Value>,
 }
 
 impl SessionEntryView {
@@ -494,9 +499,28 @@ impl SessionEntryView {
     ) -> Self {
         Self {
             inner: Arc::new(SessionEntryViewInner {
+                shared_record: None,
                 id,
                 parent_id,
                 timestamp_ms,
+                kind,
+                raw: Arc::new(raw),
+            }),
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn from_shared_record(
+        record: SharedSessionRecord,
+        kind: SessionEntryKind,
+        raw: Arc<Value>,
+    ) -> Self {
+        Self {
+            inner: Arc::new(SessionEntryViewInner {
+                id: record.id.clone(),
+                parent_id: record.parent_id.clone(),
+                timestamp_ms: record.timestamp_ms,
+                shared_record: Some(record),
                 kind,
                 raw,
             }),
@@ -519,14 +543,30 @@ impl SessionEntryView {
         &self.inner.kind
     }
 
+    #[doc(hidden)]
+    pub fn shared_record(&self) -> Option<&SharedSessionRecord> {
+        self.inner.shared_record.as_ref()
+    }
+
     pub fn raw(&self) -> &Value {
-        &self.inner.raw
+        self.inner.raw.as_ref()
+    }
+
+    pub fn into_shared_raw(self) -> Arc<Value> {
+        match Arc::try_unwrap(self.inner) {
+            Ok(inner) => inner.raw,
+            Err(inner) => Arc::clone(&inner.raw),
+        }
     }
 
     pub fn into_raw(self) -> Value {
-        match Arc::try_unwrap(self.inner) {
-            Ok(inner) => inner.raw,
-            Err(inner) => inner.raw.clone(),
+        let raw = self.into_shared_raw();
+        match Arc::try_unwrap(raw) {
+            Ok(raw) => raw,
+            Err(raw) => {
+                pi_core::json::clone_with_max_depth(raw.as_ref(), SESSION_PLUGIN_JSON_MAX_DEPTH)
+                    .expect("session entry raw value was validated at plugin admission")
+            }
         }
     }
 }
@@ -537,6 +577,11 @@ impl SessionEntryView {
 /// label, and header queries are local and cannot observe mixed revisions.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionSnapshot {
+    inner: Arc<SessionSnapshotInner>,
+}
+
+#[derive(Debug, PartialEq)]
+struct SessionSnapshotInner {
     id: String,
     cwd: PathBuf,
     directory: PathBuf,
@@ -546,7 +591,7 @@ pub struct SessionSnapshot {
     entries: Vec<SessionEntryView>,
     branch: Vec<SessionEntryView>,
     labels: BTreeMap<String, String>,
-    raw_header: Value,
+    raw_header: Arc<Value>,
 }
 
 impl SessionSnapshot {
@@ -565,69 +610,76 @@ impl SessionSnapshot {
         raw_header: Value,
     ) -> Self {
         Self {
-            id,
-            cwd,
-            directory,
-            file,
-            name,
-            leaf_id,
-            entries,
-            branch,
-            labels,
-            raw_header,
+            inner: Arc::new(SessionSnapshotInner {
+                id,
+                cwd,
+                directory,
+                file,
+                name,
+                leaf_id,
+                entries,
+                branch,
+                labels,
+                raw_header: Arc::new(raw_header),
+            }),
         }
     }
 
     pub fn id(&self) -> &str {
-        &self.id
+        &self.inner.id
     }
 
     pub fn cwd(&self) -> &Path {
-        &self.cwd
+        &self.inner.cwd
     }
 
     pub fn directory(&self) -> &Path {
-        &self.directory
+        &self.inner.directory
     }
 
     pub fn file(&self) -> Option<&Path> {
-        self.file.as_deref()
+        self.inner.file.as_deref()
     }
 
     pub fn name(&self) -> Option<&str> {
-        self.name.as_deref()
+        self.inner.name.as_deref()
     }
 
     pub fn entries(&self) -> &[SessionEntryView] {
-        &self.entries
+        &self.inner.entries
     }
 
     pub fn branch(&self) -> &[SessionEntryView] {
-        &self.branch
+        &self.inner.branch
     }
 
     pub fn entry(&self, id: &str) -> Option<&SessionEntryView> {
-        self.entries.iter().find(|entry| entry.id() == id)
+        self.inner.entries.iter().find(|entry| entry.id() == id)
     }
 
     pub fn leaf(&self) -> Option<&SessionEntryView> {
-        self.leaf_id.as_deref().and_then(|id| self.entry(id))
+        self.inner.leaf_id.as_deref().and_then(|id| self.entry(id))
     }
 
     pub fn leaf_id(&self) -> Option<&str> {
-        self.leaf_id.as_deref()
+        self.inner.leaf_id.as_deref()
     }
 
     pub fn label(&self, id: &str) -> Option<&str> {
-        self.labels.get(id).map(String::as_str)
+        self.inner.labels.get(id).map(String::as_str)
     }
 
     pub fn labels(&self) -> &BTreeMap<String, String> {
-        &self.labels
+        &self.inner.labels
     }
 
     pub fn raw_header(&self) -> &Value {
-        &self.raw_header
+        self.inner.raw_header.as_ref()
+    }
+
+    #[doc(hidden)]
+    pub fn shared_raw_header(&self) -> &Arc<Value> {
+        &self.inner.raw_header
     }
 }
 

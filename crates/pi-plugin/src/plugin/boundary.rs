@@ -9,8 +9,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_BOUNDARY_DISPATCH_ID: AtomicU64 = AtomicU64::new(1);
 
+// Session plugin wire values need envelope headroom around the accepted depth-512 extension
+// payload. Keep this aligned with the v4 session document boundary without exposing product policy.
+const SESSION_BOUNDARY_JSON_MAX_DEPTH: usize = 1024;
+
 #[derive(Debug, Clone, PartialEq)]
-pub enum SessionBoundaryDraft {
+pub struct SessionBoundaryDraft(Arc<SessionBoundaryDraftInner>);
+
+#[derive(Debug, PartialEq)]
+enum SessionBoundaryDraftInner {
     Custom(CustomEntry),
     CustomMessage(CustomMessageEntry),
     ContextEdit(ContextEditEntry),
@@ -19,7 +26,55 @@ pub enum SessionBoundaryDraft {
     Invalid(Value),
 }
 
-#[derive(Serialize, Deserialize)]
+/// Borrowed proposal payload for host-side validation and normalization.
+#[derive(Debug, Clone, Copy)]
+pub enum SessionBoundaryDraftView<'a> {
+    Custom(&'a CustomEntry),
+    CustomMessage(&'a CustomMessageEntry),
+    ContextEdit(&'a ContextEditEntry),
+    Compaction(&'a BoundaryCompaction),
+    Invalid(&'a Value),
+}
+
+impl SessionBoundaryDraft {
+    pub fn custom(value: CustomEntry) -> Self {
+        Self(Arc::new(SessionBoundaryDraftInner::Custom(value)))
+    }
+
+    pub fn custom_message(value: CustomMessageEntry) -> Self {
+        Self(Arc::new(SessionBoundaryDraftInner::CustomMessage(value)))
+    }
+
+    pub fn context_edit(value: ContextEditEntry) -> Self {
+        Self(Arc::new(SessionBoundaryDraftInner::ContextEdit(value)))
+    }
+
+    pub fn compaction(value: BoundaryCompaction) -> Self {
+        Self(Arc::new(SessionBoundaryDraftInner::Compaction(value)))
+    }
+
+    pub fn invalid(value: Value) -> Self {
+        Self(Arc::new(SessionBoundaryDraftInner::Invalid(value)))
+    }
+
+    pub fn view(&self) -> SessionBoundaryDraftView<'_> {
+        match self.0.as_ref() {
+            SessionBoundaryDraftInner::Custom(value) => SessionBoundaryDraftView::Custom(value),
+            SessionBoundaryDraftInner::CustomMessage(value) => {
+                SessionBoundaryDraftView::CustomMessage(value)
+            }
+            SessionBoundaryDraftInner::ContextEdit(value) => {
+                SessionBoundaryDraftView::ContextEdit(value)
+            }
+            SessionBoundaryDraftInner::Compaction(value) => {
+                SessionBoundaryDraftView::Compaction(value)
+            }
+            SessionBoundaryDraftInner::Invalid(value) => SessionBoundaryDraftView::Invalid(value),
+        }
+    }
+}
+
+#[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum ValidBoundaryDraft {
     Custom(CustomEntry),
@@ -27,28 +82,51 @@ enum ValidBoundaryDraft {
     ContextEdit(ContextEditEntry),
     Compaction(BoundaryCompaction),
 }
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ValidBoundaryDraftRef<'a> {
+    Custom(&'a CustomEntry),
+    CustomMessage(&'a CustomMessageEntry),
+    ContextEdit(&'a ContextEditEntry),
+    Compaction(&'a BoundaryCompaction),
+}
+
 impl Serialize for SessionBoundaryDraft {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let value = match self {
-            Self::Custom(v) => ValidBoundaryDraft::Custom(v.clone()),
-            Self::CustomMessage(v) => ValidBoundaryDraft::CustomMessage(v.clone()),
-            Self::ContextEdit(v) => ValidBoundaryDraft::ContextEdit(v.clone()),
-            Self::Compaction(v) => ValidBoundaryDraft::Compaction(v.clone()),
-            Self::Invalid(v) => return v.serialize(serializer),
-        };
-        value.serialize(serializer)
+        match self.view() {
+            SessionBoundaryDraftView::Custom(value) => {
+                ValidBoundaryDraftRef::Custom(value).serialize(serializer)
+            }
+            SessionBoundaryDraftView::CustomMessage(value) => {
+                ValidBoundaryDraftRef::CustomMessage(value).serialize(serializer)
+            }
+            SessionBoundaryDraftView::ContextEdit(value) => {
+                ValidBoundaryDraftRef::ContextEdit(value).serialize(serializer)
+            }
+            SessionBoundaryDraftView::Compaction(value) => {
+                ValidBoundaryDraftRef::Compaction(value).serialize(serializer)
+            }
+            SessionBoundaryDraftView::Invalid(value) => value.serialize(serializer),
+        }
     }
 }
+
 impl<'de> Deserialize<'de> for SessionBoundaryDraft {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let value = Value::deserialize(deserializer)?;
+        let encoded = pi_core::json::to_vec_with_max_depth(&value, SESSION_BOUNDARY_JSON_MAX_DEPTH)
+            .map_err(serde::de::Error::custom)?;
         Ok(
-            match serde_json::from_value::<ValidBoundaryDraft>(value.clone()) {
-                Ok(ValidBoundaryDraft::Custom(v)) => Self::Custom(v),
-                Ok(ValidBoundaryDraft::CustomMessage(v)) => Self::CustomMessage(v),
-                Ok(ValidBoundaryDraft::ContextEdit(v)) => Self::ContextEdit(v),
-                Ok(ValidBoundaryDraft::Compaction(v)) => Self::Compaction(v),
-                Err(_) => Self::Invalid(value),
+            match pi_core::json::from_slice_with_max_depth::<ValidBoundaryDraft>(
+                &encoded,
+                SESSION_BOUNDARY_JSON_MAX_DEPTH,
+            ) {
+                Ok(ValidBoundaryDraft::Custom(value)) => Self::custom(value),
+                Ok(ValidBoundaryDraft::CustomMessage(value)) => Self::custom_message(value),
+                Ok(ValidBoundaryDraft::ContextEdit(value)) => Self::context_edit(value),
+                Ok(ValidBoundaryDraft::Compaction(value)) => Self::compaction(value),
+                Err(_) => Self::invalid(value),
             },
         )
     }

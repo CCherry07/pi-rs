@@ -3,11 +3,13 @@
 //! Agent and Session hooks share one Plugin instance. Persistence stays in pi-session.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use super::diagnostics::PluginDiagnosticSink;
 use crate::{AbortSignal, PluginId};
 use pi_core::session::{
-    BranchSummaryEntry, CompactionEntry, CompactionPreparation, CompactionReason, SessionRecord,
+    BranchSummaryEntry, CompactionEntry, CompactionPreparation, CompactionReason,
+    SharedSessionRecord,
 };
 use pi_plugin::{
     ContextParts, ModelsContext, PluginContextHandle, SessionContext as PluginSessionContext,
@@ -258,7 +260,7 @@ pub struct SessionBeforeForkEvent {
 #[derive(Debug, Clone)]
 pub struct SessionBeforeCompactEvent {
     pub preparation: CompactionPreparation,
-    pub branch_entries: Vec<SessionRecord>,
+    pub branch_entries: Vec<SharedSessionRecord>,
     pub custom_instructions: Option<String>,
     pub reason: CompactionReason,
     pub will_retry: bool,
@@ -302,11 +304,69 @@ pub struct TreePreparation {
     pub target_id: Option<String>,
     pub old_leaf_id: Option<String>,
     pub common_ancestor_id: Option<String>,
-    pub entries_to_summarize: Vec<SessionRecord>,
+    pub entries_to_summarize: Vec<SharedSessionRecord>,
     pub user_wants_summary: bool,
     pub custom_instructions: Option<String>,
     pub replace_instructions: bool,
     pub label: Option<String>,
+}
+
+/// Plugin-facing recursive tree node backed by immutable shared journal records.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionTreeWireNode(Arc<SessionTreeWireNodeInner>);
+
+#[derive(Debug, PartialEq)]
+struct SessionTreeWireNodeInner {
+    entry: SharedSessionRecord,
+    children: Vec<SessionTreeWireNode>,
+    label: Option<String>,
+}
+
+impl SessionTreeWireNode {
+    #[doc(hidden)]
+    pub fn new(
+        entry: SharedSessionRecord,
+        children: Vec<SessionTreeWireNode>,
+        label: Option<String>,
+    ) -> Self {
+        Self(Arc::new(SessionTreeWireNodeInner {
+            entry,
+            children,
+            label,
+        }))
+    }
+
+    pub fn entry(&self) -> &SharedSessionRecord {
+        &self.0.entry
+    }
+
+    pub fn children(&self) -> &[SessionTreeWireNode] {
+        &self.0.children
+    }
+
+    pub fn label(&self) -> Option<&str> {
+        self.0.label.as_deref()
+    }
+}
+
+impl serde::Serialize for SessionTreeWireNode {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(serde::Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Wire<'a> {
+            entry: &'a SharedSessionRecord,
+            children: &'a [SessionTreeWireNode],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            label: Option<&'a str>,
+        }
+
+        Wire {
+            entry: self.entry(),
+            children: self.children(),
+            label: self.label(),
+        }
+        .serialize(serializer)
+    }
 }
 
 #[derive(Debug, Clone)]

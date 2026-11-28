@@ -5,6 +5,7 @@ use pi_core::{
     AbortHandle, AssistantMessage, AssistantStream, AssistantStreamId, AssistantStreamView,
     ContentBlock, CustomMessageContent, ImageContent, Message, ModelId, PluginId, ProviderId,
     RunId, StopReason, StreamEvent, TextContent, ToolResultMessage, Usage, UserMessage,
+    session::{ContextEditEntry, CustomEntry, CustomMessageEntry},
 };
 use pi_js_plugin::{
     ExtensionContextQuery, JsAgentPluginManifest, JsCallbackDispatcher, JsCallbackError,
@@ -1097,6 +1098,53 @@ impl JsCallbackDispatcher for BoundaryDispatcher {
     }
 }
 
+#[test]
+fn boundary_draft_constructors_keep_javascript_wire_objects() {
+    let drafts = vec![
+        pi_plugin::SessionBoundaryDraft::custom(CustomEntry {
+            custom_type: "fixture".into(),
+            data: Some(json!({"answer": 42})),
+        }),
+        pi_plugin::SessionBoundaryDraft::custom_message(CustomMessageEntry {
+            custom_type: "notice".into(),
+            content: CustomMessageContent::Text("hello".into()),
+            display: true,
+            details: None,
+        }),
+        pi_plugin::SessionBoundaryDraft::context_edit(ContextEditEntry {
+            target_id: "entry-1".into(),
+            replacement: None,
+        }),
+        pi_plugin::SessionBoundaryDraft::compaction(pi_plugin::BoundaryCompaction {
+            summary: "summary".into(),
+            first_kept_entry_id: None,
+            details: None,
+            usage: None,
+        }),
+    ];
+
+    assert_eq!(
+        serde_json::to_value(drafts).unwrap(),
+        json!([
+            {"type": "custom", "customType": "fixture", "data": {"answer": 42}},
+            {
+                "type": "custom_message",
+                "customType": "notice",
+                "content": "hello",
+                "display": true
+            },
+            {"type": "context_edit", "targetId": "entry-1", "replacement": null},
+            {
+                "type": "compaction",
+                "summary": "summary",
+                "firstKeptEntryId": null,
+                "details": null,
+                "usage": null
+            }
+        ])
+    );
+}
+
 #[tokio::test]
 async fn boundary_callbacks_rebuild_previews_between_handlers_and_sources() {
     let generation = JsPluginGeneration::prepare(
@@ -1150,10 +1198,12 @@ async fn boundary_callbacks_rebuild_previews_between_handlers_and_sources() {
             None,
             pi_plugin::AgentActivityOutcome::Completed,
             |entries| {
-                if entries
-                    .iter()
-                    .any(|entry| matches!(entry, pi_plugin::SessionBoundaryDraft::ContextEdit(_)))
-                {
+                if entries.iter().any(|entry| {
+                    matches!(
+                        entry.view(),
+                        pi_plugin::SessionBoundaryDraftView::ContextEdit(_)
+                    )
+                }) {
                     return Err("unknown target".into());
                 }
                 Ok(pi_plugin::BoundaryContextPreview {

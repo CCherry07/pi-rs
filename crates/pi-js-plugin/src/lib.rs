@@ -40,6 +40,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 static NEXT_JS_INVOCATION_ID: AtomicU64 = AtomicU64::new(1);
+const SESSION_PLUGIN_JSON_MAX_DEPTH: usize = 1024;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -2564,7 +2565,11 @@ impl Plugin for JsPlugin {
         let Some(hook) = hook else {
             return Ok(pi_plugin::BoundaryResult::default());
         };
-        let mut payload = serde_json::to_value(event.state()).expect("boundary state serializes");
+        let mut payload =
+            pi_core::json::to_value_with_max_depth(event.state(), SESSION_PLUGIN_JSON_MAX_DEPTH)
+                .map_err(|error| {
+                    hook.failure(name, format!("invalid {name} event payload: {error}"))
+                })?;
         // Native contracts retain typed v4 records; only the JS adapter projects Pi's wire view.
         if let Some(entries) = payload["context"]["contextEntries"].as_array_mut() {
             for entry in entries {
@@ -2597,7 +2602,7 @@ impl Plugin for JsPlugin {
         let context = context
             .for_adapter_plugin(hook.plugin_id.clone())
             .with_diagnostic_source(hook.source_path.clone());
-        let result = self
+        let mut result = self
             .invoke_hook(
                 name,
                 &hook,
@@ -2613,19 +2618,26 @@ impl Plugin for JsPlugin {
         if result.is_null() {
             return Ok(pi_plugin::BoundaryResult::default());
         }
-        if let Some(entries) = result.get("entries")
-            && !entries.is_array()
+        if result
+            .get("entries")
+            .is_some_and(|entries| !entries.is_array())
         {
             context.report_hook_error(name, "boundary entries must be an array");
+            let continue_run = result.get("continue").and_then(Value::as_bool);
+            let entries = result
+                .as_object_mut()
+                .and_then(|result| result.remove("entries"))
+                .expect("checked boundary entries field");
             return Ok(pi_plugin::BoundaryResult {
-                entries: Some(vec![pi_plugin::SessionBoundaryDraft::Invalid(
-                    entries.clone(),
-                )]),
-                continue_run: result.get("continue").and_then(Value::as_bool),
+                entries: Some(vec![pi_plugin::SessionBoundaryDraft::invalid(entries)]),
+                continue_run,
             });
         }
-        serde_json::from_value(result)
-            .map_err(|error| hook.failure(name, format!("invalid {name} result: {error}")))
+        let result = pi_core::json::to_vec_with_max_depth(&result, SESSION_PLUGIN_JSON_MAX_DEPTH)
+            .and_then(|result| {
+                pi_core::json::from_slice_with_max_depth(&result, SESSION_PLUGIN_JSON_MAX_DEPTH)
+            });
+        result.map_err(|error| hook.failure(name, format!("invalid {name} result: {error}")))
     }
 
     fn boundary_hook_finished(&self, dispatch_id: u64) {
@@ -3065,6 +3077,11 @@ impl Plugin for JsPlugin {
         event: &SessionBeforeCompactEvent,
     ) -> Result<Option<SessionBeforeCompactResult>, PluginError> {
         let preparation = &event.preparation;
+        let branch_entries = pi_core::json::to_value_with_max_depth(
+            &event.branch_entries,
+            SESSION_PLUGIN_JSON_MAX_DEPTH,
+        )
+        .map_err(invalid_session_result)?;
         let result = self
             .session_invoke(
                 "session_before_compact",
@@ -3086,7 +3103,7 @@ impl Plugin for JsPlugin {
                         },
                         "settings": preparation.settings,
                     },
-                    "branchEntries": event.branch_entries,
+                    "branchEntries": branch_entries,
                     "customInstructions": event.custom_instructions,
                     "reason": event.reason,
                     "willRetry": event.will_retry,
@@ -3177,6 +3194,11 @@ impl Plugin for JsPlugin {
         context: &SessionPluginContext,
         event: &SessionBeforeTreeEvent,
     ) -> Result<Option<SessionBeforeTreeResult>, PluginError> {
+        let entries_to_summarize = pi_core::json::to_value_with_max_depth(
+            &event.preparation.entries_to_summarize,
+            SESSION_PLUGIN_JSON_MAX_DEPTH,
+        )
+        .map_err(invalid_session_result)?;
         let result = self
             .session_invoke(
                 "session_before_tree",
@@ -3187,7 +3209,7 @@ impl Plugin for JsPlugin {
                         "targetId": event.preparation.target_id,
                         "oldLeafId": event.preparation.old_leaf_id,
                         "commonAncestorId": event.preparation.common_ancestor_id,
-                        "entriesToSummarize": event.preparation.entries_to_summarize,
+                        "entriesToSummarize": entries_to_summarize,
                         "userWantsSummary": event.preparation.user_wants_summary,
                         "customInstructions": event.preparation.custom_instructions,
                         "replaceInstructions": event.preparation.replace_instructions,
