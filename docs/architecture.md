@@ -4256,6 +4256,14 @@ publication primitive. The exact shared writer identity remains pinned, so later
 mismatched public path without deleting its replacement. The generic session runtime still opens only validated v4 storage, and the CLI renders
 the generic confirmation without switching on transfer command names.
 
+Ordinary managed resume inspects a selected path only after `session_before_switch` permits the
+transition. A coding-agent v1-v3 source is staged through the same History import transaction into
+a UUID-named v4 file beside the current managed journal, while startup open uses the selected
+source's directory. Generation preparation receives the staged store and path. The source stays
+unchanged, rollback removes the destination before publication, successful publication commits it,
+and activation emits a transient notice naming the source version, source, and v4 destination.
+Current v4 resume continues to open the selected path directly without a migration notice.
+
 This ownership is a deliberate Rust plugin-first decomposition of Pi's
 `core/session-export.ts` and `core/agent-session-runtime.ts::importFromJsonl`. It preserves the
 existing Rust v4 wire format, lazy session materialization, and resume event ordering. Rust callers

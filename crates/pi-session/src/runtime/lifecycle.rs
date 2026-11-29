@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering;
 use std::sync::atomic::{AtomicBool, AtomicU8};
 use std::sync::{Arc, RwLock};
 
-use pi_plugin::SessionDispatchContext;
+use pi_plugin::{NoticeLevel, SessionDispatchContext};
 use pi_runtime::PiRuntime;
 
 use super::activity::{RecoveredQueue, SessionActivity};
@@ -33,6 +33,7 @@ use crate::{
 pub(crate) struct PreparedAgentSession {
     session: Arc<AgentSession>,
     activation_commit: Option<Box<dyn FnOnce() + Send>>,
+    activation_notice: Option<(NoticeLevel, String)>,
 }
 
 impl PreparedAgentSession {
@@ -64,6 +65,19 @@ impl PreparedAgentSession {
         self
     }
 
+    /// Publishes a transient notice after lifecycle activation has completed.
+    ///
+    /// Generation bindings are installed before activation, so frontend and
+    /// RPC observers receive this notice without persisting it in history.
+    pub(crate) fn with_activation_notice(
+        mut self,
+        level: NoticeLevel,
+        message: String,
+    ) -> PreparedAgentSession {
+        self.activation_notice = Some((level, message));
+        self
+    }
+
     pub(crate) async fn activate(mut self, event: SessionStartEvent) -> Arc<AgentSession> {
         if let Some(commit) = self.activation_commit.take() {
             commit();
@@ -72,6 +86,9 @@ impl PreparedAgentSession {
             .plugin_driver()
             .session_start(self.session.session_dispatch_context(), &event)
             .await;
+        if let Some((level, message)) = self.activation_notice.take() {
+            self.session.notify_plugin(message, level);
+        }
         self.session
     }
 }
@@ -177,6 +194,7 @@ impl AgentSession {
         Ok(PreparedAgentSession {
             session,
             activation_commit: None,
+            activation_notice: None,
         })
     }
 
@@ -273,6 +291,7 @@ impl AgentSession {
         Ok(PreparedAgentSession {
             session,
             activation_commit: None,
+            activation_notice: None,
         })
     }
 
