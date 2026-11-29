@@ -21,58 +21,46 @@ use serde_json::Value;
 mod raw_payload_adapter {
     use std::time::{Duration, Instant};
 
-    use pi_core::json::{JsonBudget, JsonDocument, JsonPolicy, JsonWriter};
-    use pi_core::{ClassifierContext, ClassifierModelSpec, ImageModelSpec, ImagesContext};
+    use pi_core::json::{JsonBudget, JsonDocument, JsonPolicy};
     use pi_plugin::ProviderError;
-    use serde_json::Value;
 
     const MIB: u64 = 1024 * 1024;
     static PAYLOAD: JsonPolicy = JsonPolicy::new(
         "provider.raw.model-operations.payload",
-        0,
         512 * MIB,
+        0,
         Duration::from_secs(60),
     );
 
     pub(super) fn system_one(
-        model: &ClassifierModelSpec,
-        input: &ClassifierContext,
+        encoded: Vec<u8>,
+        image_opt_in: bool,
         inherited_deadline: Option<Instant>,
     ) -> Result<(JsonDocument, bool), ProviderError> {
-        let (projected, image_opt_in) = super::system_one::payload(model, input)?;
-        Ok((admit(projected, inherited_deadline)?, image_opt_in))
+        Ok((admit(encoded, inherited_deadline)?, image_opt_in))
     }
 
     pub(super) fn decisions(
-        model_id: &str,
-        input: &ClassifierContext,
+        encoded: Vec<u8>,
         inherited_deadline: Option<Instant>,
     ) -> Result<JsonDocument, ProviderError> {
-        let projected = super::decisions::payload(model_id, input)?;
-        admit(projected, inherited_deadline)
+        admit(encoded, inherited_deadline)
     }
 
     pub(super) fn images(
-        model: &ImageModelSpec,
-        input: &ImagesContext,
+        encoded: Vec<u8>,
         inherited_deadline: Option<Instant>,
     ) -> Result<JsonDocument, ProviderError> {
-        let projected = super::images::payload(model, input);
-        admit(projected, inherited_deadline)
+        admit(encoded, inherited_deadline)
     }
 
     fn admit(
-        projected: Value,
+        encoded: Vec<u8>,
         inherited_deadline: Option<Instant>,
     ) -> Result<JsonDocument, ProviderError> {
-        let budget = JsonBudget::start(&PAYLOAD, inherited_deadline)
+        let mut budget = JsonBudget::start(&PAYLOAD, inherited_deadline)
             .map_err(|error| ProviderError::Protocol(error.to_string()))?;
-        let mut writer = JsonWriter::new(budget);
-        writer
-            .serde_value(&projected)
-            .map_err(|error| ProviderError::Protocol(error.to_string()))?;
-        writer
-            .finish()
+        JsonDocument::parse_owned(encoded, &mut budget)
             .map_err(|error| ProviderError::Protocol(error.to_string()))
     }
 }

@@ -269,69 +269,90 @@ fn raw_provider_codec_has_no_generic_value_bridge() {
 }
 
 #[test]
-fn every_provider_family_raw_adapter_projects_the_adjacent_exact_schema() {
+fn every_provider_family_raw_adapter_admits_adjacent_exact_bytes() {
     let adapters = [
-        (
-            include_str!("../../../plugins/providers/pi-plugin-openai/src/request.rs"),
-            "super::request_body(request)?",
-        ),
-        (
-            include_str!("../../../plugins/providers/pi-plugin-openai/src/responses.rs"),
-            "super::request_body(request)?",
-        ),
-        (
-            include_str!("../../../plugins/providers/pi-plugin-openai/src/codex.rs"),
-            "super::responses_request_body(request)?",
-        ),
-        (
-            include_str!("../../../plugins/providers/pi-plugin-anthropic/src/messages.rs"),
-            "super::request_body(request, mode)?",
-        ),
-        (
-            include_str!("../../../plugins/providers/pi-plugin-google/src/lib.rs"),
-            "super::request_body(request)?",
-        ),
-        (
-            include_str!("../../../plugins/providers/pi-plugin-bedrock/src/wire.rs"),
-            "super::request_body(request)?",
-        ),
-        (
-            include_str!("../../../plugins/providers/pi-plugin-mistral/src/lib.rs"),
-            "super::request_body(request)?",
-        ),
-        (
-            include_str!("../../../plugins/providers/pi-plugin-xai/src/lib.rs"),
-            "super::xai_request_body(request)?",
-        ),
+        include_str!("../../../plugins/providers/pi-plugin-openai/src/request.rs"),
+        include_str!("../../../plugins/providers/pi-plugin-openai/src/responses.rs"),
+        include_str!("../../../plugins/providers/pi-plugin-openai/src/codex.rs"),
+        include_str!("../../../plugins/providers/pi-plugin-anthropic/src/messages.rs"),
+        include_str!("../../../plugins/providers/pi-plugin-google/src/lib.rs"),
+        include_str!("../../../plugins/providers/pi-plugin-bedrock/src/wire.rs"),
+        include_str!("../../../plugins/providers/pi-plugin-mistral/src/lib.rs"),
+        include_str!("../../../plugins/providers/pi-plugin-xai/src/lib.rs"),
     ];
-    for (source, projector) in adapters {
-        assert!(source.contains("mod raw_payload_adapter"));
-        assert!(
-            source.contains(projector),
-            "missing exact projector {projector}"
-        );
-        assert!(source.contains("inherited_deadline: Option<Instant>"));
-        assert!(
-            !source.contains("Duration::from_secs(30),\n    );\n\n    pub(super) fn build_request")
-        );
+    for source in adapters {
+        let raw_module = source
+            .split_once("mod raw_payload_adapter {")
+            .expect("provider must define a private raw adapter")
+            .1
+            .split_once("\n}\n\n")
+            .expect("raw adapter must end before production code")
+            .0;
+        assert!(raw_module.contains("encoded: Vec<u8>"));
+        assert!(raw_module.contains("inherited_deadline: Option<Instant>"));
+        assert!(raw_module.contains("JsonDocument::parse_owned(encoded, &mut budget)"));
+        assert!(raw_module.contains("512 * MIB,\n        0,\n        Duration::from_secs(60)"));
+        assert!(!raw_module.contains("JsonWriter"));
+        assert!(!raw_module.contains("serde_json"));
+        assert!(!raw_module.contains("ProviderRequest"));
     }
 
     let stream = include_str!("../../../plugins/providers/pi-plugin-openai/src/stream.rs");
     assert!(stream.contains("pub(super) fn admit(\n            bytes: Vec<u8>,\n            inherited_deadline: Option<Instant>"));
 
     let models = include_str!("../../../plugins/providers/pi-plugin-models/src/operations.rs");
-    for projector in [
-        "super::system_one::payload(model, input)?",
-        "super::decisions::payload(model_id, input)?",
-        "super::images::payload(model, input)",
-    ] {
+    let raw_module = models
+        .split_once("mod raw_payload_adapter {")
+        .unwrap()
+        .1
+        .split_once("\n}\n\n")
+        .unwrap()
+        .0;
+    for operation in ["fn system_one(", "fn decisions(", "fn images("] {
         assert!(
-            models.contains(projector),
-            "missing model projector {projector}"
+            raw_module.contains(operation),
+            "missing model operation {operation}"
         );
     }
+    assert!(raw_module.contains("image_opt_in: bool"));
+    assert!(raw_module.contains("JsonDocument::parse_owned(encoded, &mut budget)"));
+    assert!(!raw_module.contains("serde_json"));
+}
 
-    let google = include_str!("../../../plugins/providers/pi-plugin-google/src/lib.rs");
-    let raw_module = google.split("mod raw_payload_adapter").nth(1).unwrap();
-    assert!(!raw_module.contains("writer.member_name(\"model\")"));
+#[test]
+fn private_provider_raw_adapters_do_not_invoke_legacy_dom_projectors() {
+    let adapters = [
+        include_str!("../../../plugins/providers/pi-plugin-openai/src/request.rs"),
+        include_str!("../../../plugins/providers/pi-plugin-openai/src/responses.rs"),
+        include_str!("../../../plugins/providers/pi-plugin-openai/src/codex.rs"),
+        include_str!("../../../plugins/providers/pi-plugin-anthropic/src/messages.rs"),
+        include_str!("../../../plugins/providers/pi-plugin-google/src/lib.rs"),
+        include_str!("../../../plugins/providers/pi-plugin-bedrock/src/wire.rs"),
+        include_str!("../../../plugins/providers/pi-plugin-mistral/src/lib.rs"),
+        include_str!("../../../plugins/providers/pi-plugin-xai/src/lib.rs"),
+        include_str!("../../../plugins/providers/pi-plugin-models/src/operations.rs"),
+    ];
+
+    for source in adapters {
+        let raw_module = source
+            .split_once("mod raw_payload_adapter {")
+            .expect("provider must define a private raw adapter")
+            .1
+            .split_once("\n}\n\n")
+            .expect("raw adapter must end before production code")
+            .0;
+        for forbidden in [
+            "super::request_body(",
+            "super::responses_request_body(",
+            "super::xai_request_body(",
+            "super::system_one::payload(",
+            "super::decisions::payload(",
+            "super::images::payload(",
+        ] {
+            assert!(
+                !raw_module.contains(forbidden),
+                "private raw adapter still invokes aggregate DOM projector {forbidden}"
+            );
+        }
+    }
 }

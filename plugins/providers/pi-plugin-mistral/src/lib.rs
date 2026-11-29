@@ -31,30 +31,26 @@ use serde_json::{Value, json};
 mod raw_payload_adapter {
     use std::time::{Duration, Instant};
 
-    use pi_core::json::{JsonBudget, JsonDocument, JsonPolicy, JsonWriter};
-    use pi_plugin::{ProviderError, ProviderRequest};
+    use pi_core::json::{JsonBudget, JsonDocument, JsonPolicy};
+    use pi_plugin::ProviderError;
 
     const MIB: u64 = 1024 * 1024;
     static PAYLOAD: JsonPolicy = JsonPolicy::new(
         "provider.raw.mistral.payload",
-        0,
         512 * MIB,
+        0,
         Duration::from_secs(60),
     );
 
+    /// Admits the exact bytes emitted by the adjacent Stage 2 projector.
+    /// Task 11 moves typed construction behind this byte-first boundary.
     pub(super) fn build_request(
-        request: &ProviderRequest,
+        encoded: Vec<u8>,
         inherited_deadline: Option<Instant>,
     ) -> Result<JsonDocument, ProviderError> {
-        let projected = super::request_body(request)?;
-        let budget = JsonBudget::start(&PAYLOAD, inherited_deadline)
+        let mut budget = JsonBudget::start(&PAYLOAD, inherited_deadline)
             .map_err(|error| ProviderError::Protocol(error.to_string()))?;
-        let mut writer = JsonWriter::new(budget);
-        writer
-            .serde_value(&projected)
-            .map_err(|error| ProviderError::Protocol(error.to_string()))?;
-        writer
-            .finish()
+        JsonDocument::parse_owned(encoded, &mut budget)
             .map_err(|error| ProviderError::Protocol(error.to_string()))
     }
 }
