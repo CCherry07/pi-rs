@@ -4,7 +4,7 @@
 
 **Goal:** Replace recursive arbitrary-JSON ownership with shared validated raw documents across session, tool, plugin, provider, RPC, MCP, and codemode paths while preserving Pi v4 wire behavior, lifecycle ordering, unknown-field fidelity, and bounded resource use.
 
-**Architecture:** `pi-core` owns a private-Struson `JsonDocument` foundation over shared flat bytes, iterative cursors/writers/editors, semantic equality, JSONL framing, and named byte/work/deadline policies. Private vertical codecs land and gain differential coverage before one workspace-compiling ABI-37 atom changes public raw contracts, migrates all callers, switches MCP to pi-owned lifecycle/transports, and enables codemode’s atomic chunked store. A final cleanup removes fixed-depth compatibility and obsolete third-party ownership.
+**Architecture:** Through the compatibility migration and cleanup, `pi-core` owns a private-Struson `JsonDocument` foundation over shared flat bytes, iterative cursors/writers/editors, semantic equality, JSONL framing, and named byte/work/deadline policies. Private vertical codecs land and gain differential coverage before one workspace-compiling ABI-37 atom changes public raw contracts, migrates all callers, switches MCP to pi-owned lifecycle/transports, and enables codemode’s atomic chunked store. Cleanup removes fixed-depth compatibility and obsolete third-party ownership; a final evidence gate then retains that deep module or extracts it into `pi-json` only if the package boundary is measurably deeper and cycle-free.
 
 **Tech Stack:** Rust 2024, exact `struson = 0.8.0` without default/Serde/simple features, Tokio, QuickJS/rquickjs, NAPI byte buffers, reqwest/SSE/OAuth, Pi v4 JSONL, deterministic loopback fixtures.
 
@@ -15,7 +15,7 @@
 - Keep `SharedSessionEntry = Arc<SessionEntry>`, `SharedSessionRecord = Arc<SessionRecord>`, and shared lane-record aliases; live paths clone only handles, while fork/export allocates new envelopes and shares unchanged payloads.
 - `JsonDocument` is `Arc<[u8]>` plus validated ranges. Clone and final drop never traverse JSON structure.
 - Do not implement `Deref`, `Index`, Serde `Serialize`/`Deserialize`, structural `PartialEq`, content-printing `Debug`, generic `to_value()`, or unrestricted `DeserializeOwned` for `JsonDocument`.
-- Pin `struson = 0.8.0` exactly with `default-features = false`; do not enable `serde` or `simple-api`, and do not expose Struson types outside `pi-core`.
+- Pin `struson = 0.8.0` exactly with `default-features = false`; do not enable `serde` or `simple-api`, and do not expose Struson types outside the canonical foundation owner (`pi-core` through Task 12, or `pi-json` only after a Task 13 GO decision).
 - Validation uses one budget-aware Struson stream with explicit `ReaderSettings`: no empty document, comments, trailing comma, multiple top-level values, or path tracking; no nesting limit or number restriction; duplicate detection remains disabled at transport validation.
 - Validation must not call `RawValue::from_string`, perform a separate full UTF-8 scan, use `serde_json::from_*`, or invoke another proportional parser.
 - Preserve untouched bytes exactly, including member order, duplicate names, escapes, whitespace, and number lexemes.
@@ -43,6 +43,7 @@ GitNexus currently marks `Tool` and provider `HttpTransport` as **CRITICAL** ups
 - Torn-tail repair must accept only final-record syntax/EOF parser categories, including newline-terminated final records, while resource/shape/header/non-final failures remain fatal; Task 4 owns the differential predicate test.
 - Composite budgets must include framing: codemode 528/1,040 MiB invocation frames and 512-logical/704-physical store transactions must reject before publication without production-sized test allocation; Tasks 5 and 10 own reduced-policy arithmetic tests.
 - MCP exactly-once correlation/subscription cancellation and RPC publication barriers must survive the ownership change; Tasks 8, 9, and 11 own lifecycle and ordering tests.
+- A final crate extraction must make the dependency/parser boundary measurably deeper without changing JSON semantics, wire/ABI behavior, or resource policy; Task 13 owns the GO/NO-GO evidence and, on GO, full migration tests.
 
 ---
 
@@ -1382,4 +1383,147 @@ Expected: all commands pass; graph output is complete/non-truncated.
 ```bash
 git add Cargo.toml Cargo.lock crates plugins apps domains bindings packages examples scripts docs
 git commit -m "chore: remove recursive JSON compatibility paths"
+```
+
+---
+
+### Task 13: Evaluate and, If Justified, Extract a `pi-json` Crate
+
+This is an autonomous architecture gate. Do not ask for an additional product decision: apply the scorecard below after Task 12, record the evidence, and implement the extraction only when every hard criterion passes. A no-go decision is a valid result, but it must be evidence-based and committed as an architecture evaluation.
+
+**Files (always):**
+- Create: `docs/research/pi-json-crate-evaluation.md`
+- Modify: `docs/architecture.md`
+
+**Files (only after a GO decision):**
+- Create: `crates/pi-json/Cargo.toml`
+- Move the canonical raw implementation from: `crates/pi-core/src/json/**`
+- Create or modify: `crates/pi-json/src/**`
+- Move foundational raw-JSON tests from: `crates/pi-core/tests/json_*.rs`
+- Create or modify: `crates/pi-json/tests/**`
+- Modify: `Cargo.toml`, `Cargo.lock`, `crates/pi-core/Cargo.toml`, `crates/pi-core/src/lib.rs`
+- Modify only the direct consumers whose dependency edge becomes narrower: their `Cargo.toml` files and `pi_core::json` imports
+- Modify: `fuzz/Cargo.toml`, `fuzz/fuzz_targets/raw_json.rs`
+- Modify: `crates/pi-bench/Cargo.toml`, `crates/pi-bench/benches/raw_json.rs`
+- Modify: `scripts/check-raw-json-boundaries.sh`
+
+**Interfaces:**
+- Consumes: the green, compatibility-clean raw JSON implementation from Task 12.
+- Produces on GO: a domain-neutral `pi-json` deep module that exclusively owns `JsonDocument`, fragments/cursors, budgets/errors, writer/editor/JSONL/equality, and the private Struson backend. `pi-core` may retain a deliberate source-compatibility re-export, but must not retain implementation or parser-policy ownership.
+- Produces on NO-GO: a committed evaluation explaining why `pi-core::json` remains the deeper and more stable boundary; no crate scaffolding or speculative dependency churn.
+
+- [ ] **Step 0: Measure the current boundary before choosing**
+
+Run graph analysis before any Rust move and preserve HIGH/CRITICAL/UNKNOWN warnings:
+
+```bash
+node .gitnexus/run.cjs context JsonDocument --repo .
+node .gitnexus/run.cjs impact JsonDocument --direction upstream --repo .
+node .gitnexus/run.cjs impact JsonWriter --direction upstream --repo .
+node .gitnexus/run.cjs query 'raw JSON validation traversal persistence provider plugin RPC MCP codemode ownership' --repo .
+rg -n 'pi_core::json|crate::json|JsonDocument|JsonBudget|JsonWriter|JsonEditor' crates plugins apps domains bindings examples --glob '*.rs'
+cargo tree -p pi-core -e normal
+cargo tree -i pi-core -e normal
+cargo tree -i struson -e features
+```
+
+Also inspect imports inside the entire JSON implementation. Classify each dependency as standard-library, parser/serialization backend, or product/domain coupling. Record consumer crates, dependency cycles that an extraction would create, parser-feature ownership, test/fuzz/benchmark ownership, and whether any candidate consumer can depend on `pi-json` without otherwise requiring `pi-core`.
+
+- [ ] **Step 1: Write the decision scorecard and select GO or NO-GO**
+
+Write `docs/research/pi-json-crate-evaluation.md` with all evidence and both considered designs: retain a deep `pi-core::json` module, or extract a deep foundational `pi-json` crate. Select **GO** only if every hard criterion is true:
+
+1. the implementation is domain-neutral and does not depend on `pi-core` product/session/message/model types;
+2. `pi-json` can sit below `pi-core` and every consumer without a dependency cycle or an upward dependency;
+3. one cohesive public surface owns validation, traversal, editing, equality, writing, JSONL framing, stable errors, and resource budgets—no parser-specific type or generic raw→`Value` bridge escapes;
+4. Struson and arbitrary-JSON policy become more isolated, with exactly one implementation owner rather than duplicated wrappers;
+5. at least three independently reusable workspace boundaries consume the abstraction, and at least one direct dependency edge or feature set becomes materially narrower;
+6. migration preserves exact bytes, resource/deadline accounting, 64 KiB-stack deep behavior, Pi v4 wire/lifecycle ordering, ABI 37, and all Task 12 audits without a semantic depth cap;
+7. the extraction does not require a second authoritative representation, a permanent compatibility implementation, or public API growth unrelated to raw JSON.
+
+Choose **NO-GO** if any criterion fails. State the failed criterion, why a crate would be shallower or merely organizational, and what measurable future change would justify reevaluation. Do not create `crates/pi-json` on NO-GO.
+
+- [ ] **Step 2: Commit a NO-GO decision, or verify RED for the GO extraction**
+
+For **NO-GO**, update `docs/architecture.md` with the retained ownership boundary, run the documentation gates in Step 6, and proceed directly to Step 7.
+
+For **GO**, first add dependency-contract tests that fail until:
+
+- `pi-json` owns the only Struson dependency and enables no `serde` or `simple-api` feature;
+- foundational raw-JSON lifecycle tests compile against `pi_json`, not `pi_core`;
+- `pi-json` has no dependency on `pi-core` or any product/domain/plugin crate;
+- the 100,000-level validation/traversal/edit/equality/write/final-drop suite still passes on a 64 KiB stack;
+- the final boundary audit accepts the new canonical crate and rejects duplicate implementation under `pi-core`.
+
+Capture genuine RED before moving implementation.
+
+- [ ] **Step 3: On GO, move the deep module without redesigning it**
+
+Use `git mv` for implementation and foundational tests so history remains traceable. Make `pi-json` the sole implementation owner. Preserve existing symbol names and semantics; this task is a package-boundary extraction, not a parser, policy, wire, ABI, or lifecycle redesign.
+
+If source compatibility is required, keep only a documented `pi-core::json` re-export of `pi_json`; no implementation files, backend dependencies, duplicate tests, policy constants, or compatibility conversions may remain in `pi-core`. Migrate consumers directly only when doing so removes an otherwise-unneeded `pi-core` dependency or materially narrows enabled features. Do not churn imports solely to advertise the new crate.
+
+- [ ] **Step 4: On GO, re-home tooling and prove dependency isolation**
+
+Point fuzzing and raw-JSON benchmarks at `pi-json`. Update the boundary script so the canonical implementation location, parser dependency, and re-export policy are machine-checked.
+
+```bash
+cargo test -p pi-json
+cargo check -p pi-json --all-targets
+cargo clippy -p pi-json --all-targets -- -D warnings
+cargo tree -p pi-json -e features
+cargo tree -i struson -e features
+scripts/check-raw-json-boundaries.sh --final
+```
+
+Expected: no `pi-core` edge from `pi-json`; Struson is reachable only through `pi-json` with exactly `default-features = false`; no second implementation or generic raw→`Value` path exists.
+
+- [ ] **Step 5: On GO, rerun behavioral and compatibility evidence**
+
+```bash
+cargo test -p pi-core
+cargo test -p pi-session
+cargo test -p pi-plugin
+cargo test -p pi-provider
+cargo test -p pi-rpc
+cargo test -p pi-plugin-mcp
+cargo test -p pi-plugin-codemode
+cargo test -p pi-coding --test integration raw_store_values_within_byte_budget_survive_selected_branch_reload_and_disk_resume
+cargo fuzz run raw_json -- -runs=10000
+PI_BENCH_ITERATIONS=5 cargo bench -p pi-bench --bench raw_json
+```
+
+All correctness and allocation/byte-count assertions must pass. Benchmark timing is evidence rather than a hard threshold, but regressions in bytes copied or peak retained source bytes block the extraction.
+
+- [ ] **Step 6: Run final gates for either decision**
+
+For a documentation-only NO-GO, run `cargo fmt --all -- --check`, documentation link/path checks, `git diff --check`, and the complete graph gate. For GO, run the full workspace gates:
+
+```bash
+cargo fmt --all -- --check
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cd packages/pi && npm run check && npm test
+cd ../..
+git diff --check
+node .gitnexus/run.cjs detect-changes --scope all --repo .
+```
+
+A partial/truncated graph result, new dependency cycle, unreviewed HIGH/CRITICAL path, wire/ABI change, or regression in a Task 12 audit blocks a GO commit.
+
+- [ ] **Step 7: Commit the evaluated decision**
+
+For **GO**:
+
+```bash
+git add Cargo.toml Cargo.lock crates/pi-json crates/pi-core crates/pi-bench fuzz scripts docs
+# Add only direct-consumer manifests/imports justified by the evaluation.
+git commit -m "refactor: extract depth-independent JSON foundation"
+```
+
+For **NO-GO**:
+
+```bash
+git add docs/research/pi-json-crate-evaluation.md docs/architecture.md
+git commit -m "docs: evaluate pi-json crate boundary"
 ```
