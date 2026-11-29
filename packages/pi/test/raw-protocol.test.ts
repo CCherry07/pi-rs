@@ -368,7 +368,11 @@ function decodeCallbackResult(frame: Uint8Array): Uint8Array | undefined {
 	let valueCount = 0;
 	let valueStart = 0;
 	let valueEnd = 0;
-	while (cursor < bytes.length) {
+	let topLevelClosed = false;
+	while (!topLevelClosed) {
+		if (cursor >= bytes.length) {
+			return invalidCallbackResult("unterminated top-level object");
+		}
 		const name = scanJsonString(bytes, cursor);
 		cursor = skipJsonWhitespace(bytes, name.end);
 		if (bytes[cursor] !== 0x3a) return invalidCallbackResult("expected colon");
@@ -389,7 +393,7 @@ function decodeCallbackResult(frame: Uint8Array): Uint8Array | undefined {
 		if (bytes[cursor] !== 0x7d) return invalidCallbackResult("expected object end");
 		cursor = skipJsonWhitespace(bytes, cursor + 1);
 		if (cursor !== bytes.length) return invalidCallbackResult("trailing bytes");
-		break;
+		topLevelClosed = true;
 	}
 
 	if (memberCount !== 1 || valueCount !== 1) {
@@ -518,6 +522,17 @@ test("callback result decoder rejects typo, extra, and duplicate value members",
 });
 
 const malformedCallbackValues: ReadonlyArray<readonly [string, Buffer]> = [
+	["top-level comma at EOF", Buffer.from('{"value":1,')],
+	["top-level comma and whitespace at EOF", Buffer.from('{"value":1,   ')],
+	[
+		"escaped top-level value name and comma at EOF",
+		Buffer.from('{"va\\u006cue":1,'),
+	],
+	[
+		"top-level composite member and comma at EOF",
+		Buffer.from('{"value":{"n":1},'),
+	],
+	["top-level missing close without comma", Buffer.from('{"value":1')],
 	["array trailing comma", Buffer.from('{"value":[1,]}')],
 	["array leading comma", Buffer.from('{"value":[,1]}')],
 	["object missing colon", Buffer.from('{"value":{"a" 1}}')],
@@ -605,6 +620,11 @@ test("callback result decoder preserves whitespace and escaped value member name
 	assert.equal(
 		Buffer.from(decodeCallbackResult(escapedName) ?? []).toString(),
 		"1e+02",
+	);
+	const closedWithWhitespace = Buffer.from('{"value":1} \t\r\n');
+	assert.equal(
+		Buffer.from(decodeCallbackResult(closedWithWhitespace) ?? []).toString(),
+		"1",
 	);
 	const nestedDuplicates = Buffer.from('{"value":{"n":1e+02,"n":2}}');
 	assert.equal(
