@@ -1,4 +1,6 @@
 mod context;
+#[allow(dead_code)] // Prepared privately for the Task 11 raw-path cutover.
+mod raw_protocol;
 #[cfg(test)]
 mod tool_result_patch_tests;
 

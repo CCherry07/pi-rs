@@ -25,6 +25,8 @@ mod plugin;
 mod prepare;
 mod prompt;
 mod provider;
+#[allow(dead_code)] // Prepared privately for the Task 11 raw-path cutover.
+mod raw_codec;
 mod registry;
 mod tool;
 pub use command::{

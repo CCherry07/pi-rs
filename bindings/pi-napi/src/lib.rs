@@ -1,6 +1,8 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod pending_requests;
+#[allow(dead_code)] // Prepared privately for the Task 11 raw-path cutover.
+mod raw_protocol;
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, RwLock};
