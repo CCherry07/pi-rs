@@ -2,6 +2,7 @@
 //!
 //! This module uses foundational values without importing Runtime, Management or plugins.
 //! SessionStore commits validated mutations and retains the existing JSONL wire format.
+mod codec;
 mod journal;
 mod projection;
 mod provenance;

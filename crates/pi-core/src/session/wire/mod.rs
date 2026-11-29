@@ -9,6 +9,9 @@ use crate::{CustomMessage, CustomMessageContent, Message, ModelId, ProviderId, U
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, value::RawValue};
 
+#[allow(dead_code)]
+pub(crate) mod codec;
+
 #[derive(Debug, thiserror::Error)]
 pub enum SessionWireError {
     #[error("invalid session payload: {0}")]

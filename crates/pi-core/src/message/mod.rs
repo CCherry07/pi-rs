@@ -5,6 +5,9 @@ use serde_json::Value;
 
 use crate::{ModelId, ProviderId, StopReason, ToolCallId, Usage};
 
+#[allow(dead_code)]
+pub(crate) mod codec;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "role", rename_all = "camelCase")]
 pub enum Message {
