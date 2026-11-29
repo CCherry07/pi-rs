@@ -43,7 +43,7 @@ async fn current_oracle_invisible_cut_survives_live_persisted_rpc_replay_and_for
         let records: Vec<SessionRecord> =
             serde_json::from_value(case["rustEntries"].clone()).unwrap();
         for mut record in records {
-            if let SessionEntry::Message(message) = &mut record.entry
+            if let SessionEntry::Message(message) = std::sync::Arc::make_mut(&mut record.entry)
                 && message.message.role() == "assistant"
             {
                 let mut value = serde_json::to_value(&message.message).unwrap();

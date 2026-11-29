@@ -9,5 +9,7 @@
 mod events;
 pub mod json_wire;
 mod output;
+#[allow(dead_code)] // Prepared privately for the Task 11 raw RPC cutover.
+mod raw_frame;
 pub mod rpc;
 pub mod ui;

@@ -1050,7 +1050,7 @@ fn session_stats_json(session: &AgentSession) -> Result<Value, String> {
     let mut tool_calls = 0usize;
     let mut total_messages = 0usize;
     for record in &document.entries {
-        if let SessionEntry::Message(message) = &record.entry {
+        if let SessionEntry::Message(message) = record.entry.as_ref() {
             total_messages += 1;
             match message.message.as_standard() {
                 Some(Message::User(_)) => user_messages += 1,
@@ -1094,7 +1094,9 @@ fn session_stats_json(session: &AgentSession) -> Result<Value, String> {
         let messages = session
             .context_messages()
             .map_err(|error| error.to_string())?;
-        let tokens = current_session_context_tokens(&branch, &messages).map(|usage| usage.tokens);
+        let tokens = current_session_context_tokens(&branch, &messages)
+            .map_err(|error| error.to_string())?
+            .map(|usage| usage.tokens);
         value["contextUsage"] = json!({
             "tokens":tokens,
             "contextWindow":context_window,
@@ -1123,7 +1125,7 @@ fn tree_json(document: &SessionDocument) -> Result<Vec<Value>, String> {
                 if let Some(label) = document.labels.get(&record.id) {
                     node["label"] = json!(label);
                     if let Some(change) = document.entries.iter().rev().find(|change| {
-                        matches!(&change.entry, SessionEntry::Custom(custom)
+                        matches!(change.entry.as_ref(), SessionEntry::Custom(custom)
                             if custom.custom_type == "pi.coding-agent.legacy.label"
                             && custom.data.as_ref().and_then(|data| data.get("targetId")).and_then(Value::as_str) == Some(record.id.as_str()))
                     }) {
@@ -1138,7 +1140,7 @@ fn tree_json(document: &SessionDocument) -> Result<Vec<Value>, String> {
 }
 
 fn user_entry_text(record: &SessionRecord) -> Option<String> {
-    let SessionEntry::Message(message) = &record.entry else {
+    let SessionEntry::Message(message) = record.entry.as_ref() else {
         return None;
     };
     let Some(Message::User(user)) = message.message.as_standard() else {

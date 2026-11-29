@@ -311,7 +311,7 @@ async fn session_cancellation_and_manual_compaction_match_rpc_responses() {
         let mut native_compaction_entry = false;
         while let Ok(event) = events.events.try_recv() {
             if let pi_session::AgentSessionEvent::EntryAppended { entry, origin } = &event.event
-                && matches!(entry.entry, SessionEntry::Compaction(_))
+                && matches!(entry.entry.as_ref(), SessionEntry::Compaction(_))
             {
                 native_compaction_entry = true;
                 assert_eq!(*origin, pi_session::EntryAppendOrigin::Compaction);
@@ -638,6 +638,7 @@ fn append(store: &SessionStore, message: Value) -> String {
         .append_session_record(SessionEntry::message(message))
         .unwrap()
         .id
+        .clone()
 }
 
 #[tokio::test]
@@ -817,7 +818,7 @@ async fn configuration_stays_in_history_and_native_updates_without_extra_rpc_ent
         panic!("native update missing: {:?}", event.event);
     };
     assert_eq!(*origin, pi_session::EntryAppendOrigin::Configuration);
-    assert!(matches!(entry.entry, SessionEntry::ModelChange(_)));
+    assert!(matches!(entry.entry.as_ref(), SessionEntry::ModelChange(_)));
     let model_record = entry.clone();
     let after = success(&session, json!({"type":"get_entries"})).await;
     assert_eq!(

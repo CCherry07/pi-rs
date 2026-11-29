@@ -20,6 +20,8 @@ use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
+const RPC_SESSION_JSON_MAX_DEPTH: usize = 1024;
+
 pub fn session_header_json(header: &SessionHeader) -> Result<Value, String> {
     let timestamp = OffsetDateTime::from_unix_timestamp_nanos(
         i128::from(header.created_at).saturating_mul(1_000_000),
@@ -210,7 +212,7 @@ pub(crate) fn session_entry_json(
     record: &SessionRecord,
     document: &SessionDocument,
 ) -> Result<Value, String> {
-    if let SessionEntry::Custom(custom) = &record.entry
+    if let SessionEntry::Custom(custom) = record.entry.as_ref()
         && custom.custom_type.starts_with("pi.coding-agent.legacy.")
         && let Some(original @ Value::Object(_)) = &custom.data
     {
@@ -227,7 +229,7 @@ pub(crate) fn session_entry_json(
         "timestamp".to_string(),
         Value::String(timestamp_string(record.timestamp_ms)?),
     );
-    match &record.entry {
+    match record.entry.as_ref() {
         SessionEntry::Message(message) => {
             object.insert("type".to_string(), json!("message"));
             object.insert("message".to_string(), json!(message.message));
@@ -308,7 +310,7 @@ pub(crate) fn compaction_result_json(
     record: &SessionRecord,
     document: &SessionDocument,
 ) -> Result<Value, String> {
-    let SessionEntry::Compaction(compaction) = &record.entry else {
+    let SessionEntry::Compaction(compaction) = record.entry.as_ref() else {
         return Err(format!("session entry {} is not a compaction", record.id));
     };
     let mut object = Map::new();
@@ -355,11 +357,16 @@ fn first_kept_entry_id(
     }
     path.into_iter()
         .rev()
-        .find(|record| match &record.entry {
+        .find(|record| match record.entry.as_ref() {
             SessionEntry::Message(message) => &message.message == first,
-            SessionEntry::CustomMessage(message) => {
-                AgentMessage::from(message.to_message(record.timestamp_ms)) == *first
-            }
+            SessionEntry::CustomMessage(message) => message
+                .to_message_with_max_depth(record.timestamp_ms, RPC_SESSION_JSON_MAX_DEPTH)
+                .ok()
+                .and_then(|message| {
+                    AgentMessage::from_message_with_max_depth(message, RPC_SESSION_JSON_MAX_DEPTH)
+                        .ok()
+                })
+                .is_some_and(|message| message == *first),
             _ => false,
         })
         .map(|record| record.id.clone())
@@ -817,11 +824,16 @@ mod tests {
             SessionHeader::new("session", directory.path()),
         )
         .unwrap();
-        let record = log
-            .append_session_record(SessionEntry::message(Message::User(UserMessage {
+        let message = AgentMessage::from_message_with_max_depth(
+            Message::User(UserMessage {
                 content: vec![ContentBlock::Text(TextContent::new("hello"))],
                 timestamp_ms: 1,
-            })))
+            }),
+            RPC_SESSION_JSON_MAX_DEPTH,
+        )
+        .unwrap();
+        let record = log
+            .append_session_record(SessionEntry::message(message))
             .unwrap();
         let document = log.load().unwrap();
 

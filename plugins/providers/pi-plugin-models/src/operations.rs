@@ -17,6 +17,63 @@ use pi_provider::{
 };
 use serde_json::Value;
 
+#[allow(dead_code)] // Private Stage 2 adapter; production wiring is deferred to Task 11.
+mod raw_payload_adapter {
+    use std::time::Duration;
+
+    use pi_core::json::{JsonBudget, JsonDocument, JsonError, JsonPolicy, JsonWriter};
+
+    const MIB: u64 = 1024 * 1024;
+    static ITEM: JsonPolicy = JsonPolicy::new(
+        "provider.raw.model-operations.item",
+        128 * MIB,
+        0,
+        Duration::from_secs(30),
+    );
+    static PAYLOAD: JsonPolicy = JsonPolicy::new(
+        "provider.raw.model-operations.payload",
+        0,
+        512 * MIB,
+        Duration::from_secs(30),
+    );
+
+    pub(super) struct RawItem(JsonDocument);
+
+    impl RawItem {
+        pub(super) fn admit(bytes: Vec<u8>) -> Result<Self, JsonError> {
+            let mut budget = JsonBudget::start(&ITEM, None)?;
+            Ok(Self(JsonDocument::parse_owned(bytes, &mut budget)?))
+        }
+    }
+
+    pub(super) fn build_request(
+        model: &str,
+        input: &RawItem,
+        schema: &RawItem,
+        routing: &RawItem,
+        sampling: &RawItem,
+        extensions: &RawItem,
+    ) -> Result<JsonDocument, JsonError> {
+        let budget = JsonBudget::start(&PAYLOAD, None)?;
+        let mut writer = JsonWriter::new(budget);
+        writer.begin_object()?;
+        writer.member_name("model")?;
+        writer.string(model)?;
+        writer.member_name("input")?;
+        writer.raw_value(input.0.root())?;
+        writer.member_name("schema")?;
+        writer.raw_value(schema.0.root())?;
+        writer.member_name("routing")?;
+        writer.raw_value(routing.0.root())?;
+        writer.member_name("sampling")?;
+        writer.raw_value(sampling.0.root())?;
+        writer.member_name("extensions")?;
+        writer.raw_value(extensions.0.root())?;
+        writer.end_object()?;
+        writer.finish()
+    }
+}
+
 pub(crate) struct OperationClient<'a> {
     pub transport: &'a dyn HttpTransport,
     pub context: &'a ProviderCallContext,

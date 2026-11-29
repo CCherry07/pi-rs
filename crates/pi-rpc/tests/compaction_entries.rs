@@ -21,7 +21,7 @@ fn history_projection_preserves_compaction_metadata_and_retain_none_identity() {
         .append_entry(
             pi_session::ProvisionedEntry {
                 id: raw["id"].as_str().unwrap().into(),
-                entry: SessionEntry::Compaction(payload),
+                entry: SessionEntry::Compaction(payload).into(),
             },
             pi_session::MAIN_LANE,
         )

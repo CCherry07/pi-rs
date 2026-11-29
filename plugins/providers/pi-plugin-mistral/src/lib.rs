@@ -27,6 +27,63 @@ use pi_provider::{
 use pi_utils::time::unix_timestamp_ms as now_ms;
 use serde_json::{Value, json};
 
+#[allow(dead_code)] // Private Stage 2 adapter; production wiring is deferred to Task 11.
+mod raw_payload_adapter {
+    use std::time::Duration;
+
+    use pi_core::json::{JsonBudget, JsonDocument, JsonError, JsonPolicy, JsonWriter};
+
+    const MIB: u64 = 1024 * 1024;
+    static ITEM: JsonPolicy = JsonPolicy::new(
+        "provider.raw.mistral.item",
+        128 * MIB,
+        0,
+        Duration::from_secs(30),
+    );
+    static PAYLOAD: JsonPolicy = JsonPolicy::new(
+        "provider.raw.mistral.payload",
+        0,
+        512 * MIB,
+        Duration::from_secs(30),
+    );
+
+    pub(super) struct RawItem(JsonDocument);
+
+    impl RawItem {
+        pub(super) fn admit(bytes: Vec<u8>) -> Result<Self, JsonError> {
+            let mut budget = JsonBudget::start(&ITEM, None)?;
+            Ok(Self(JsonDocument::parse_owned(bytes, &mut budget)?))
+        }
+    }
+
+    pub(super) fn build_request(
+        model: &str,
+        messages: &RawItem,
+        tools: &RawItem,
+        sampling: &RawItem,
+        extensions: &RawItem,
+        routing: &RawItem,
+    ) -> Result<JsonDocument, JsonError> {
+        let budget = JsonBudget::start(&PAYLOAD, None)?;
+        let mut writer = JsonWriter::new(budget);
+        writer.begin_object()?;
+        writer.member_name("model")?;
+        writer.string(model)?;
+        writer.member_name("messages")?;
+        writer.raw_value(messages.0.root())?;
+        writer.member_name("tools")?;
+        writer.raw_value(tools.0.root())?;
+        writer.member_name("sampling")?;
+        writer.raw_value(sampling.0.root())?;
+        writer.member_name("extensions")?;
+        writer.raw_value(extensions.0.root())?;
+        writer.member_name("routing")?;
+        writer.raw_value(routing.0.root())?;
+        writer.end_object()?;
+        writer.finish()
+    }
+}
+
 pub const MISTRAL_CONVERSATIONS_API: &str = "mistral-conversations";
 pub const MISTRAL_PROVIDER_ID: &str = "mistral";
 pub const MISTRAL_BASE_URL: &str = "https://api.mistral.ai";

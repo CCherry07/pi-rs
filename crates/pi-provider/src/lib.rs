@@ -5,6 +5,8 @@
 mod constrained_sampling;
 mod credentials;
 mod headers;
+#[allow(dead_code)] // Prepared privately for the Task 11 raw provider cutover.
+mod raw_payload;
 mod sse;
 mod strict_tool_limits;
 mod transport;
