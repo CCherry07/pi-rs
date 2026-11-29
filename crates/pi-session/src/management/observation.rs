@@ -111,12 +111,13 @@ impl SessionObservation {
                 return Some(reset);
             }
             if let Some(event) = self.pending_replacement_notice.take() {
+                // The observer cursor is authoritative once the replacement
+                // snapshot has been returned. A retained transient may have
+                // been published before that snapshot advanced, so expose it
+                // at the later cursor revision instead of moving backward.
                 self.version.revision = self.version.revision.max(event.revision);
                 return Some(SessionUpdate::Event {
-                    version: SessionVersion {
-                        epoch: self.version.epoch,
-                        revision: event.revision,
-                    },
+                    version: self.version,
                     event: event.event,
                 });
             }

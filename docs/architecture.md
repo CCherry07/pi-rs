@@ -4267,11 +4267,16 @@ and replacement publication emits a transient notice naming the source version, 
 destination. The exact order is `old session_shutdown → new session_start → watch publication →
 migration notice → stage commit`. The slot records the revisioned notice for that replacement epoch
 under the same publication gate used by `SessionObservation`: an observer crossing generations
-returns its replacement reset first, then receives that transient notice exactly once, while an
-observer created after publication starts from the current snapshot without replaying it. Candidate
+returns its replacement reset first, then receives that transient notice exactly once. The
+observer's post-reset cursor is the authoritative notice revision, taking the greater of the
+retained event revision and the replacement snapshot revision so one epoch never moves backward.
+An observer created after publication starts from the current snapshot without replaying the notice. Candidate
 activation commit, `session_start`, and watch publication have no error return after validation.
 Per-session close or manager shutdown can still cancel and roll back the activated, unpublished
-candidate while `session_start` is pending.
+candidate while `session_start` is pending. Direct transition cancellation has the same rollback
+boundary. Deterministic lifecycle barriers cover Legacy stages that have completed preparation and
+activation but remain blocked before watch publication, including destination removal, unchanged
+source bytes, and retention of the current managed handle and path.
 Current v4 resume continues to open the selected path directly without a migration notice.
 
 This ownership is a deliberate Rust plugin-first decomposition of Pi's

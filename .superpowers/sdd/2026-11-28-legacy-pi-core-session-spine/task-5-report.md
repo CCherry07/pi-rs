@@ -130,3 +130,46 @@ critical risk. Neither result reported partial or truncated analysis. The listed
 connect generic JavaScript identifiers such as `prepareLegacy` and `fail` to unrelated Rust and TUI
 processes, so the risk signal was retained and checked against package tests, the filtered workspace
 run, workspace Clippy, and the real CLI conformance test.
+
+## Scoped review fix round 2
+
+Legacy rollback now has direct deterministic barriers after preparation and activation. One test
+cancels the internal transition while `session_start` is pending. A second closes the managed
+session at the same boundary. Both prove that the staged destination is removed, the selected source
+bytes remain identical, and the managed current session and path never publish the candidate. The
+public `PiSession::resume_session` complete-on-drop contract remains covered separately.
+
+`SessionObservation` now exposes a retained replacement notice at the authoritative observer cursor
+revision. When the replacement snapshot advances after the notice is retained but before the
+observer subscribes, the notice uses the greater snapshot/event revision. Reset, notice, and later
+events therefore remain monotonic within the replacement epoch. The regression was red before the
+implementation.
+
+```text
+cargo test --locked -p pi-session --test observation retained_legacy_notice_never_regresses_the_replacement_revision -- --exact --nocapture
+assertion failed: notice_version.revision >= reset_version.revision
+```
+
+The notice delivery regression now uses a known subsequent event to prove that an existing observer
+receives the migration notice once and a late observer does not replay it. It no longer uses a 20 ms
+empty-window assertion.
+
+The round 2 inputs passed these gates.
+
+```text
+cargo test --locked -p pi-session --lib legacy_resume_during_session_start -- --nocapture
+cargo test --locked -p pi-session --test observation retained_legacy_notice_never_regresses_the_replacement_revision -- --exact --nocapture
+cargo test --locked -p pi-session --test observation legacy_resume_notice_follows_replacement_reset_exactly_once -- --exact --nocapture
+cargo test --locked -p pi-session
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo fmt --all -- --check
+git diff --check
+```
+
+Round 2 did not change `pi-rpc` or C04 Node inputs, so those gates were not repeated. GitNexus
+`detect-changes --scope all` reported 6 files, 1 symbol, 0 affected processes, and low risk. The
+`main` comparison reported 64 files, 389 symbols, 9 affected execution flows, and high risk. Neither
+result reported partial or truncated analysis. The pre-edit `ReplacementNotice` impact was critical
+across 116 symbols, 159 processes, and 20 modules, while the exact `SessionObservation` and
+`SessionSlot` impl targets remained unresolved. Text callers and the focused transaction tests
+resolved those unknown method edges before editing.

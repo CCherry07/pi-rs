@@ -147,19 +147,96 @@ async fn legacy_resume_notice_follows_replacement_reset_exactly_once() {
             ..
         } if message.contains("Resumed Legacy Pi v3")
     ));
-    assert!(
-        tokio::time::timeout(Duration::from_millis(20), observation.recv())
-            .await
-            .is_err(),
-        "migration notice must be transient and delivered exactly once"
-    );
     let mut late_observation = handle.observe();
-    assert!(
-        tokio::time::timeout(Duration::from_millis(20), late_observation.recv())
-            .await
-            .is_err(),
-        "an observation created after publication must not replay the migration notice"
+    handle
+        .current()
+        .notify_plugin("post-migration boundary".into(), NoticeLevel::Info);
+    assert!(matches!(
+        next(&mut observation).await,
+        SessionUpdate::Event {
+            event: AgentSessionEvent::PluginNotice { message, level: NoticeLevel::Info },
+            ..
+        } if message == "post-migration boundary"
+    ));
+    assert!(matches!(
+        next(&mut late_observation).await,
+        SessionUpdate::Event {
+            event: AgentSessionEvent::PluginNotice { message, level: NoticeLevel::Info },
+            ..
+        } if message == "post-migration boundary"
+    ));
+    manager.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn retained_legacy_notice_never_regresses_the_replacement_revision() {
+    let directory = tempfile::tempdir().unwrap();
+    let managed = directory.path().join("managed");
+    let selected = directory.path().join("selected");
+    std::fs::create_dir_all(&managed).unwrap();
+    std::fs::create_dir_all(&selected).unwrap();
+    let source = selected.join("legacy.jsonl");
+    write_legacy_session(&source, directory.path());
+    let manager = MultiSessionManager::new(Factory(Arc::default()));
+    let handle = manager
+        .create_session(CreateSessionOptions::new(
+            directory.path(),
+            managed.join("current.jsonl"),
+        ))
+        .await
+        .unwrap();
+    let mut observation = handle.observe();
+
+    handle.resume_session(&source).await.unwrap();
+    handle
+        .current()
+        .set_name(Some("advanced before replacement subscription".into()))
+        .await
+        .unwrap();
+
+    let SessionUpdate::Reset {
+        version: reset_version,
+        reason: SessionResetReason::Replacement,
+        snapshot,
+    } = next(&mut observation).await
+    else {
+        panic!("replacement reset must precede the retained migration notice")
+    };
+    assert_eq!(reset_version.revision, snapshot.revision);
+    assert_eq!(
+        snapshot.name.as_deref(),
+        Some("advanced before replacement subscription")
     );
+    let SessionUpdate::Event {
+        version: notice_version,
+        event:
+            AgentSessionEvent::PluginNotice {
+                message,
+                level: NoticeLevel::Info,
+            },
+    } = next(&mut observation).await
+    else {
+        panic!("retained migration notice must follow the replacement reset")
+    };
+    assert!(message.contains("Resumed Legacy Pi v3"));
+    assert_eq!(notice_version.epoch, reset_version.epoch);
+    assert!(notice_version.revision >= reset_version.revision);
+
+    handle
+        .current()
+        .notify_plugin("after retained notice".into(), NoticeLevel::Info);
+    let SessionUpdate::Event {
+        version: next_version,
+        event,
+    } = next(&mut observation).await
+    else {
+        panic!("known subsequent event must remain observable")
+    };
+    assert!(next_version.revision >= notice_version.revision);
+    assert!(matches!(
+        event,
+        AgentSessionEvent::PluginNotice { message, .. } if message == "after retained notice"
+    ));
     manager.shutdown().await.unwrap();
 }
 

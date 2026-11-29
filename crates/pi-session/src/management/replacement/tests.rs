@@ -181,6 +181,14 @@ struct GatedResumeFactory {
     resume: Arc<tokio::sync::Notify>,
 }
 
+#[derive(Clone, Default)]
+struct ResumeStartBarrier {
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+struct ResumeStartGate(ResumeStartBarrier);
+
 struct PreparedSwitchProbe {
     path: PathBuf,
     store: SessionStore,
@@ -328,6 +336,25 @@ impl Plugin for OverlayPlugin {
     }
 
     fn register(&self, _context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+        Ok(())
+    }
+}
+
+#[pi_plugin::plugin]
+impl Plugin for ResumeStartGate {
+    fn id(&self) -> PluginId {
+        PluginId::new("resume-start-gate")
+    }
+
+    async fn session_start(
+        &self,
+        _context: &SessionPluginContext,
+        event: &SessionStartEvent,
+    ) -> Result<(), PluginError> {
+        if event.reason == SessionStartReason::Resume {
+            self.0.entered.notify_one();
+            self.0.release.notified().await;
+        }
         Ok(())
     }
 }
@@ -905,6 +932,112 @@ async fn dropping_a_legacy_resume_transition_removes_the_stage_and_keeps_current
     assert_eq!(managed_jsonl_paths(&managed), Vec::<PathBuf>::new());
     assert_eq!(std::fs::read(&source).unwrap(), source_bytes);
     manager.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn cancelling_direct_legacy_resume_during_session_start_rolls_back_before_publication() {
+    let root = tempfile::tempdir().unwrap();
+    let managed = root.path().join("managed");
+    let selected = root.path().join("selected");
+    std::fs::create_dir_all(&managed).unwrap();
+    std::fs::create_dir_all(&selected).unwrap();
+    let source = selected.join("legacy.jsonl");
+    let source_bytes = write_legacy_resume_fixture(&source, 3);
+    let current_path = managed.join("current.jsonl");
+    let barrier = ResumeStartBarrier::default();
+    let plugin_barrier = barrier.clone();
+    let overlay = SessionGenerationOverlay::new()
+        .with_plugin(move || Arc::new(ResumeStartGate(plugin_barrier.clone())));
+    let factory = TestFactory::new();
+    let manager = MultiSessionManager::new(factory.clone());
+    let session = manager
+        .create_session(pi_session::CreateSessionOptions {
+            generation_overlay: overlay,
+            ..pi_session::CreateSessionOptions::new(root.path(), &current_path)
+        })
+        .await
+        .unwrap();
+    let original = session.current();
+    let replacements = session.subscribe();
+    let transition = tokio::spawn({
+        let slot = session.slot.clone();
+        let source = source.clone();
+        async move {
+            slot.transition(ResolvedSessionTransition::Resume {
+                path: source,
+                store: None,
+                publication: None,
+            })
+            .await
+        }
+    });
+
+    barrier.entered.notified().await;
+    let destination = factory.requests()[1].session_path.clone();
+    assert!(destination.exists());
+    assert!(Arc::ptr_eq(&original, &session.current()));
+    assert_eq!(session.path(), current_path);
+    assert!(!replacements.has_changed().unwrap());
+
+    transition.abort();
+    assert!(transition.await.unwrap_err().is_cancelled());
+
+    assert!(!destination.exists());
+    assert_eq!(std::fs::read(&source).unwrap(), source_bytes);
+    assert!(Arc::ptr_eq(&original, &session.current()));
+    assert_eq!(session.path(), current_path);
+    assert!(!replacements.has_changed().unwrap());
+    manager.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn closing_legacy_resume_during_session_start_rolls_back_before_publication() {
+    let root = tempfile::tempdir().unwrap();
+    let managed = root.path().join("managed");
+    let selected = root.path().join("selected");
+    std::fs::create_dir_all(&managed).unwrap();
+    std::fs::create_dir_all(&selected).unwrap();
+    let source = selected.join("legacy.jsonl");
+    let source_bytes = write_legacy_resume_fixture(&source, 3);
+    let current_path = managed.join("current.jsonl");
+    let barrier = ResumeStartBarrier::default();
+    let plugin_barrier = barrier.clone();
+    let overlay = SessionGenerationOverlay::new()
+        .with_plugin(move || Arc::new(ResumeStartGate(plugin_barrier.clone())));
+    let factory = TestFactory::new();
+    let manager = MultiSessionManager::new(factory.clone());
+    let session = manager
+        .create_session(pi_session::CreateSessionOptions {
+            generation_overlay: overlay,
+            ..pi_session::CreateSessionOptions::new(root.path(), &current_path)
+        })
+        .await
+        .unwrap();
+    let original = session.current();
+    let replacement = tokio::spawn({
+        let session = session.clone();
+        let source = source.clone();
+        async move { session.resume_session(source).await }
+    });
+
+    barrier.entered.notified().await;
+    let destination = factory.requests()[1].session_path.clone();
+    assert!(destination.exists());
+    assert!(Arc::ptr_eq(&original, &session.current()));
+    assert_eq!(session.path(), current_path);
+
+    manager.close_session(&session).await.unwrap();
+
+    assert!(matches!(
+        replacement.await.unwrap(),
+        Err(MultiSessionManagerError::Session(SessionError::Closed))
+    ));
+    assert!(!destination.exists());
+    assert_eq!(std::fs::read(&source).unwrap(), source_bytes);
+    assert!(Arc::ptr_eq(&original, &session.current()));
+    assert_eq!(session.path(), current_path);
+    assert!(session.current().is_closed());
+    assert!(manager.sessions().is_empty());
 }
 
 #[tokio::test]
