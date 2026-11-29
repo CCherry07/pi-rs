@@ -23,7 +23,9 @@ pub(crate) struct RawMessageWire {
     pub(crate) document: JsonDocument,
     pub(crate) role: String,
     pub(crate) timestamp_ms: i64,
-    pub(crate) content: JsonDocument,
+    pub(crate) content: Option<JsonDocument>,
+    pub(crate) custom_type: Option<String>,
+    pub(crate) display: bool,
 }
 
 pub(crate) struct MessageWireCodec;
@@ -55,19 +57,21 @@ impl MessageWireCodec {
             }
             members
         };
+        let fields = members
+            .into_iter()
+            .map(|member| {
+                Ok((
+                    member.name().copy_decoded(&mut field_budget)?,
+                    member.value().share(),
+                ))
+            })
+            .collect::<Result<Vec<_>, JsonError>>()?;
         let mut role = None;
         let mut timestamp = None;
-        let mut content = None;
-        for member in members {
-            let name = member.name().copy_decoded(&mut field_budget)?;
+        for (name, value) in &fields {
             match name.as_str() {
-                "role" => set_once(&mut role, member.value().share(), "duplicate role")?,
-                "timestamp" => set_once(
-                    &mut timestamp,
-                    member.value().share(),
-                    "duplicate timestamp",
-                )?,
-                "content" => set_once(&mut content, member.value().share(), "duplicate content")?,
+                "role" => set_once(&mut role, value.clone(), "duplicate role")?,
+                "timestamp" => set_once(&mut timestamp, value.clone(), "duplicate timestamp")?,
                 _ => {}
             }
         }
@@ -84,12 +88,54 @@ impl MessageWireCodec {
             .root()
             .as_i64()
             .map_err(MessageWireCodecError::Json)?;
-        let content = required(content, "missing content")?;
+
+        let mut content = None;
+        let mut custom_type = None;
+        let mut display = None;
+        for (name, value) in fields {
+            match (role.as_str(), name.as_str()) {
+                (_, "content") => {
+                    set_once(&mut content, value, "duplicate content")?;
+                }
+                ("custom", "customType") => {
+                    set_once(&mut custom_type, value, "duplicate customType")?;
+                }
+                ("custom", "display") => {
+                    set_once(&mut display, value, "duplicate display")?;
+                }
+                _ => {}
+            }
+        }
+
+        let (custom_type, display) = if role == "custom" {
+            if let Some(content) = &content
+                && !matches!(content.root_kind(), JsonKind::String | JsonKind::Array)
+            {
+                return Err(MessageWireCodecError::Shape("invalid custom content"));
+            }
+            let custom_type = required(custom_type, "missing customType")?
+                .root()
+                .as_str(&mut field_budget)?
+                .into_owned();
+            let display = display
+                .map(|value| value.root().as_bool())
+                .transpose()
+                .map_err(MessageWireCodecError::Json)?
+                .unwrap_or(false);
+            (Some(custom_type), display)
+        } else {
+            (None, false)
+        };
+        if role != "custom" && content.is_none() {
+            return Err(MessageWireCodecError::Shape("missing content"));
+        }
         Ok(RawMessageWire {
             document,
             role,
             timestamp_ms,
             content,
+            custom_type,
+            display,
         })
     }
 
@@ -144,8 +190,32 @@ mod tests {
         assert_eq!(raw.role, "user");
         assert_eq!(raw.timestamp_ms, 7);
         assert_eq!(serde_json::to_value(expected).unwrap()["role"], "user");
-        assert_eq!(raw.content.root_kind(), JsonKind::Array);
-        assert!(raw.document.shares_source_with(&raw.content));
+        let content = raw.content.as_ref().unwrap();
+        assert_eq!(content.root_kind(), JsonKind::Array);
+        assert!(raw.document.shares_source_with(content));
+    }
+
+    #[test]
+    fn custom_message_heads_match_serde_defaults_and_requirements() {
+        for bytes in [
+            br#"{"role":"custom","customType":"notice","timestamp":1}"#.as_slice(),
+            br#"{"role":"custom","customType":"notice","content":"shown","display":true,"timestamp":1}"#.as_slice(),
+        ] {
+            assert!(serde_json::from_slice::<Message>(bytes).is_ok());
+            let decoded = MessageWireCodec::decode(bytes.to_vec(), &TEST_POLICY).unwrap();
+            let mut encoded = Vec::new();
+            MessageWireCodec::encode_noop(&mut encoded, &decoded).unwrap();
+            assert_eq!(encoded, bytes);
+        }
+
+        for bytes in [
+            br#"{"role":"custom","content":"missing type","timestamp":1}"#.as_slice(),
+            br#"{"role":"custom","customType":"notice","content":null,"timestamp":1}"#.as_slice(),
+            br#"{"role":"custom","customType":"notice","display":"yes","timestamp":1}"#.as_slice(),
+        ] {
+            assert!(serde_json::from_slice::<Message>(bytes).is_err());
+            assert!(MessageWireCodec::decode(bytes.to_vec(), &TEST_POLICY).is_err());
+        }
     }
 
     #[test]

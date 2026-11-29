@@ -1,14 +1,18 @@
 use std::io::Cursor;
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use pi_core::json::{JsonErrorKind, JsonPolicy};
 use serde_json::Value;
 
 use super::{
     LineFraming, SessionCodecErrorKind, SessionCodecPolicies, SessionLineCodec, append_batch_jsonl,
-    encode_noop_stream, write_main_branch_jsonl,
+    append_batch_jsonl_with_clock, encode_noop_stream, encode_noop_stream_with_clock,
+    write_main_branch_jsonl, write_main_branch_jsonl_with_clock,
+    write_main_branch_jsonl_with_fault,
 };
-use crate::history::{SessionHeader, SessionMutation};
+use crate::history::{SessionHeader, SessionMutation, SessionStore};
 
 fn leak_policy(name: &'static str, bytes: u64) -> &'static JsonPolicy {
     Box::leak(Box::new(JsonPolicy::new(
@@ -27,15 +31,57 @@ fn policies(header: u64, record: u64, stream: u64) -> SessionCodecPolicies {
     }
 }
 
+fn leak_custom_policy(
+    name: &'static str,
+    input: u64,
+    output: u64,
+    work: u64,
+    elapsed: Duration,
+) -> &'static JsonPolicy {
+    Box::leak(Box::new(
+        JsonPolicy::new(name, input, output, elapsed).with_max_work_units(work),
+    ))
+}
+
+fn custom_policies(
+    header: &'static JsonPolicy,
+    record: &'static JsonPolicy,
+    stream: &'static JsonPolicy,
+) -> SessionCodecPolicies {
+    SessionCodecPolicies {
+        header,
+        record,
+        stream,
+    }
+}
+
 fn canonical_header() -> Vec<u8> {
     br#"{"kind":"header","version":4,"id":"session","createdAt":1,"cwd":"/project"}"#.to_vec()
 }
 
 fn message_record(seq: u64, id: &str) -> Vec<u8> {
+    message_record_with_timestamp(seq, id, "1")
+}
+
+fn message_record_with_timestamp(seq: u64, id: &str, timestamp: &str) -> Vec<u8> {
     format!(
-        r#"{{"kind":"entry","lane":"main","type":"message","id":"{id}","seq":{seq},"parentId":null,"timestamp":1,"message":{{"role":"user","content":"hello","timestamp":1}}}}"#
+        r#"{{"kind":"entry","lane":"main","type":"message","id":"{id}","seq":{seq},"parentId":null,"timestamp":{timestamp},"message":{{"role":"user","content":"hello","timestamp":1}}}}"#
     )
     .into_bytes()
+}
+
+fn production_accepts(header: &[u8], records: &[&[u8]]) -> bool {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("oracle.jsonl");
+    let bytes = stream(
+        header,
+        &records
+            .iter()
+            .map(|record| (*record, LineFraming::Lf))
+            .collect::<Vec<_>>(),
+    );
+    std::fs::write(&path, bytes).unwrap();
+    SessionStore::read(path).is_ok()
 }
 
 fn stream(header: &[u8], records: &[(&[u8], LineFraming)]) -> Vec<u8> {
@@ -165,6 +211,81 @@ fn raw_mutation_kind(mutation: &SessionMutation) -> &'static str {
         SessionMutation::Record { .. } => "record",
         SessionMutation::Lane { .. } => "lane",
         SessionMutation::Fact { .. } => "fact",
+    }
+}
+
+#[test]
+fn numeric_heads_match_production_safe_integer_boundaries() {
+    const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+    let codec = SessionLineCodec::new(SessionCodecPolicies::default());
+
+    for (created_at, accepted) in [
+        ("0", true),
+        ("9007199254740991", true),
+        ("-1", false),
+        ("9007199254740992", false),
+    ] {
+        let header = format!(
+            r#"{{"kind":"header","version":4,"id":"session","createdAt":{created_at},"cwd":"/project"}}"#
+        );
+        assert_eq!(production_accepts(header.as_bytes(), &[]), accepted);
+        assert_eq!(
+            codec.decode_header_slice(header.as_bytes()).is_ok(),
+            accepted
+        );
+    }
+
+    for (seq, accepted) in [
+        (1, true),
+        (MAX_SAFE_INTEGER, true),
+        (0, false),
+        (MAX_SAFE_INTEGER + 1, false),
+    ] {
+        let mutation = format!(r#"{{"kind":"lane","seq":{seq},"lane":"main","leafId":null}}"#);
+        assert!(serde_json::from_slice::<SessionMutation>(mutation.as_bytes()).is_ok());
+        if seq == 1 || !accepted {
+            assert_eq!(
+                production_accepts(&canonical_header(), &[mutation.as_bytes()]),
+                accepted
+            );
+        }
+        assert_eq!(
+            codec.decode_record_slice(mutation.as_bytes()).is_ok(),
+            accepted
+        );
+    }
+
+    for (timestamp, accepted) in [
+        ("0", true),
+        ("9007199254740991", true),
+        ("-1", false),
+        ("9007199254740992", false),
+        (r#""1970-01-01T00:00:00Z""#, true),
+        (r#""1969-12-31T23:59:59.999Z""#, false),
+    ] {
+        let mutation = message_record_with_timestamp(1, "timestamp", timestamp);
+        assert!(serde_json::from_slice::<SessionMutation>(&mutation).is_ok());
+        assert_eq!(
+            production_accepts(&canonical_header(), &[&mutation]),
+            accepted
+        );
+        assert_eq!(codec.decode_record_slice(&mutation).is_ok(), accepted);
+    }
+}
+
+#[test]
+fn mutation_heads_ignore_fields_owned_by_other_variants() {
+    let codec = SessionLineCodec::new(SessionCodecPolicies::default());
+    let variants = [
+        br#"{"kind":"lane","seq":1,"lane":"worker","leafId":null,"type":null,"type":false,"id":1,"id":2,"parentId":true,"timestamp":{}}"#.as_slice(),
+        br#"{"kind":"fact","seq":1,"fact":"name","name":"title","id":null,"id":false,"lane":1,"lane":2,"type":null,"leafId":{}}"#.as_slice(),
+        br#"{"kind":"entry","seq":1,"lane":"main","type":"context_edit","id":"edit","parentId":null,"timestamp":1,"targetId":"target","replacement":{"content":[]},"leafId":null,"leafId":false,"fact":null,"fact":[]}"#.as_slice(),
+    ];
+
+    for variant in variants {
+        assert!(serde_json::from_slice::<SessionMutation>(variant).is_ok());
+        let decoded = codec.decode_record_slice(variant).unwrap();
+        assert!(decoded.head.as_mutation().is_some());
     }
 }
 
@@ -299,9 +420,349 @@ fn append_batch_checks_every_record_and_the_complete_stream_before_write() {
         append_batch_jsonl(&codec, &mut writer, &[first.as_slice(), third.as_slice()]).unwrap_err();
     assert!(matches!(
         stream_error.kind,
-        SessionCodecErrorKind::StreamLimit { .. }
+        SessionCodecErrorKind::Json(JsonErrorKind::OutputLimitExceeded {
+            policy: "test-session-stream",
+            limit,
+        }) if limit == aggregate_limit
     ));
     assert!(writer.is_empty());
+}
+
+#[test]
+fn append_batch_accounts_for_exact_document_bytes_before_write() {
+    let canonical = message_record(1, "spaced");
+    let spaced = [vec![b' '; 128], canonical.clone(), vec![b' '; 128]].concat();
+    let value_only_limit = u64::try_from(canonical.len() + 1).unwrap();
+    let codec = SessionLineCodec::new(policies(256, 1024, value_only_limit));
+    let mut writer = Vec::new();
+
+    let error = append_batch_jsonl(&codec, &mut writer, &[&spaced]).unwrap_err();
+
+    assert!(matches!(
+        error.kind,
+        SessionCodecErrorKind::Json(JsonErrorKind::OutputLimitExceeded {
+            policy: "test-session-stream",
+            limit,
+        }) if limit == value_only_limit
+    ));
+    assert!(writer.is_empty());
+}
+
+#[test]
+fn encoder_budgets_enforce_output_work_and_deadline_before_writer_mutation() {
+    let record = message_record(1, "budgeted");
+    let roomy_header = leak_custom_policy(
+        "encode-header-roomy",
+        4096,
+        4096,
+        1_000_000,
+        Duration::from_secs(30),
+    );
+    let small_record_output = leak_custom_policy(
+        "encode-record-output",
+        4096,
+        32,
+        1_000_000,
+        Duration::from_secs(30),
+    );
+    let roomy_stream = leak_custom_policy(
+        "encode-stream-roomy",
+        4096,
+        4096,
+        1_000_000,
+        Duration::from_secs(30),
+    );
+    let codec = SessionLineCodec::new(custom_policies(
+        roomy_header,
+        small_record_output,
+        roomy_stream,
+    ));
+    let mut writer = Vec::new();
+    let record_output = append_batch_jsonl(&codec, &mut writer, &[&record]).unwrap_err();
+    assert!(matches!(
+        record_output.kind,
+        SessionCodecErrorKind::Json(JsonErrorKind::OutputLimitExceeded {
+            policy: "encode-record-output",
+            limit: 32,
+        })
+    ));
+    assert!(writer.is_empty());
+
+    let roomy_record = leak_custom_policy(
+        "encode-record-roomy",
+        4096,
+        4096,
+        1_000_000,
+        Duration::from_secs(30),
+    );
+    let stream_output = u64::try_from(record.len()).unwrap();
+    let small_stream_output = leak_custom_policy(
+        "encode-stream-output",
+        4096,
+        stream_output,
+        1_000_000,
+        Duration::from_secs(30),
+    );
+    let codec = SessionLineCodec::new(custom_policies(
+        roomy_header,
+        roomy_record,
+        small_stream_output,
+    ));
+    let stream_output_error = append_batch_jsonl(&codec, &mut writer, &[&record]).unwrap_err();
+    assert!(matches!(
+        stream_output_error.kind,
+        SessionCodecErrorKind::Json(JsonErrorKind::OutputLimitExceeded {
+            policy: "encode-stream-output",
+            limit,
+        }) if limit == stream_output
+    ));
+    assert!(writer.is_empty());
+
+    let many_records = (1..=32)
+        .map(|seq| message_record(seq, &format!("many-{seq}")))
+        .collect::<Vec<_>>();
+    let many_refs = many_records.iter().map(Vec::as_slice).collect::<Vec<_>>();
+    let work_limit = u64::try_from(many_records[0].len() + 1).unwrap() * 4;
+    let low_work_stream = leak_custom_policy(
+        "encode-stream-work",
+        64 * 1024,
+        64 * 1024,
+        work_limit,
+        Duration::from_secs(30),
+    );
+    let codec = SessionLineCodec::new(custom_policies(roomy_header, roomy_record, low_work_stream));
+    let work_error = append_batch_jsonl(&codec, &mut writer, &many_refs).unwrap_err();
+    assert!(matches!(
+        work_error.kind,
+        SessionCodecErrorKind::Json(JsonErrorKind::WorkLimitExceeded {
+            policy: "encode-stream-work",
+            limit,
+        }) if limit == work_limit
+    ));
+    assert!(writer.is_empty());
+
+    let deadline_stream = leak_custom_policy(
+        "encode-stream-deadline",
+        4096,
+        4096,
+        1_000_000,
+        Duration::from_secs(1),
+    );
+    let codec = SessionLineCodec::new(custom_policies(roomy_header, roomy_record, deadline_stream));
+    let start = Instant::now();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let deadline_error = append_batch_jsonl_with_clock(&codec, &mut writer, &[&record], {
+        let calls = Arc::clone(&calls);
+        move || {
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                start
+            } else {
+                start + Duration::from_secs(2)
+            }
+        }
+    })
+    .unwrap_err();
+    assert!(matches!(
+        deadline_error.kind,
+        SessionCodecErrorKind::Json(JsonErrorKind::DeadlineExceeded {
+            policy: "encode-stream-deadline",
+        })
+    ));
+    assert!(writer.is_empty());
+}
+
+#[test]
+fn noop_and_file_encoders_enforce_stream_budgets_before_publication() {
+    let record = message_record(1, "all-encoders");
+    let input = stream(&canonical_header(), &[(&record, LineFraming::Lf)]);
+    let roomy_header = leak_custom_policy(
+        "all-encoders-header",
+        4096,
+        4096,
+        1_000_000,
+        Duration::from_secs(30),
+    );
+    let roomy_record = leak_custom_policy(
+        "all-encoders-record",
+        4096,
+        4096,
+        1_000_000,
+        Duration::from_secs(30),
+    );
+    let low_output_stream = leak_custom_policy(
+        "noop-stream-output",
+        4096,
+        u64::try_from(input.len() - 1).unwrap(),
+        1_000_000,
+        Duration::from_secs(30),
+    );
+    let codec = SessionLineCodec::new(custom_policies(
+        roomy_header,
+        roomy_record,
+        low_output_stream,
+    ));
+    let decoded = codec.decode_stream(Cursor::new(&input)).unwrap();
+    let mut writer = Vec::new();
+    let error = encode_noop_stream(&mut writer, &decoded).unwrap_err();
+    assert!(matches!(
+        error.kind,
+        SessionCodecErrorKind::Json(JsonErrorKind::OutputLimitExceeded {
+            policy: "noop-stream-output",
+            limit,
+        }) if limit == u64::try_from(input.len() - 1).unwrap()
+    ));
+    assert!(writer.is_empty());
+
+    let small_header_output = leak_custom_policy(
+        "noop-header-output",
+        4096,
+        64,
+        1_000_000,
+        Duration::from_secs(30),
+    );
+    let roomy_stream = leak_custom_policy(
+        "noop-stream-roomy",
+        4096,
+        4096,
+        1_000_000,
+        Duration::from_secs(30),
+    );
+    let codec = SessionLineCodec::new(custom_policies(
+        small_header_output,
+        roomy_record,
+        roomy_stream,
+    ));
+    let decoded = codec.decode_stream(Cursor::new(&input)).unwrap();
+    let header_error = encode_noop_stream(&mut writer, &decoded).unwrap_err();
+    assert!(matches!(
+        header_error.kind,
+        SessionCodecErrorKind::Json(JsonErrorKind::OutputLimitExceeded {
+            policy: "noop-header-output",
+            limit: 64,
+        })
+    ));
+    assert!(writer.is_empty());
+
+    let low_work_stream =
+        leak_custom_policy("file-stream-work", 4096, 4096, 1, Duration::from_secs(30));
+    let codec = SessionLineCodec::new(custom_policies(roomy_header, roomy_record, low_work_stream));
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("work-limited.jsonl");
+    let error = write_main_branch_jsonl(
+        &codec,
+        &path,
+        canonical_header(),
+        std::slice::from_ref(&record),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        error.kind,
+        SessionCodecErrorKind::Json(JsonErrorKind::WorkLimitExceeded {
+            policy: "file-stream-work",
+            limit: 1,
+        })
+    ));
+    assert!(!path.exists());
+}
+
+#[test]
+fn every_encoder_checks_an_injected_stream_deadline_before_mutation() {
+    let record = message_record(1, "deadline");
+    let deadline_stream = leak_custom_policy(
+        "all-encoders-deadline",
+        4096,
+        4096,
+        1_000_000,
+        Duration::from_secs(1),
+    );
+    let roomy_header = leak_custom_policy(
+        "deadline-header",
+        4096,
+        4096,
+        1_000_000,
+        Duration::from_secs(30),
+    );
+    let roomy_record = leak_custom_policy(
+        "deadline-record",
+        4096,
+        4096,
+        1_000_000,
+        Duration::from_secs(30),
+    );
+    let codec = SessionLineCodec::new(custom_policies(roomy_header, roomy_record, deadline_stream));
+    let input = stream(&canonical_header(), &[(&record, LineFraming::Lf)]);
+    let decoded = codec.decode_stream(Cursor::new(&input)).unwrap();
+    let start = Instant::now();
+    let expired_clock = || {
+        let calls = Arc::new(AtomicUsize::new(0));
+        move || {
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                start
+            } else {
+                start + Duration::from_secs(2)
+            }
+        }
+    };
+
+    let mut writer = Vec::new();
+    let noop_error =
+        encode_noop_stream_with_clock(&mut writer, &decoded, expired_clock()).unwrap_err();
+    assert!(matches!(
+        noop_error.kind,
+        SessionCodecErrorKind::Json(JsonErrorKind::DeadlineExceeded {
+            policy: "all-encoders-deadline",
+        })
+    ));
+    assert!(writer.is_empty());
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("deadline.jsonl");
+    let file_error = write_main_branch_jsonl_with_clock(
+        &codec,
+        &path,
+        canonical_header(),
+        &[record],
+        expired_clock(),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        file_error.kind,
+        SessionCodecErrorKind::Json(JsonErrorKind::DeadlineExceeded {
+            policy: "all-encoders-deadline",
+        })
+    ));
+    assert!(!path.exists());
+}
+
+#[test]
+fn main_branch_writer_stages_and_cleans_up_after_injected_write_failure() {
+    let codec = SessionLineCodec::new(SessionCodecPolicies::default());
+    let directory = tempfile::tempdir().unwrap();
+    let target = directory.path().join("session.jsonl");
+    let old = b"old session bytes\n";
+    std::fs::write(&target, old).unwrap();
+    let record = message_record(1, "fault");
+
+    let error = write_main_branch_jsonl_with_fault(
+        &codec,
+        &target,
+        canonical_header(),
+        std::slice::from_ref(&record),
+        16,
+    )
+    .unwrap_err();
+
+    assert!(matches!(error.kind, SessionCodecErrorKind::Io(_)));
+    assert_eq!(std::fs::read(&target).unwrap(), old);
+    assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+
+    std::fs::remove_file(&target).unwrap();
+    let error =
+        write_main_branch_jsonl_with_fault(&codec, &target, canonical_header(), &[record], 16)
+            .unwrap_err();
+    assert!(matches!(error.kind, SessionCodecErrorKind::Io(_)));
+    assert!(!target.exists());
+    assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
 }
 
 #[test]
@@ -378,6 +839,27 @@ fn torn_tail_categories_match_legacy_serde_classification() {
         SessionCodecErrorKind::Json(JsonErrorKind::InputLimitExceeded { .. })
     ));
     assert!(!resource_error.is_repairable_torn_tail());
+}
+
+#[test]
+fn direct_and_batch_record_errors_require_explicit_physical_finality() {
+    let codec = SessionLineCodec::new(SessionCodecPolicies::default());
+    let eof = br#"{"kind":"entry""#;
+    let valid = message_record(1, "valid");
+
+    let direct = codec.decode_record_slice(eof).unwrap_err();
+    assert!(!direct.is_repairable_torn_tail());
+
+    let mut writer = Vec::new();
+    let first_of_many =
+        append_batch_jsonl(&codec, &mut writer, &[eof.as_slice(), &valid]).unwrap_err();
+    assert!(!first_of_many.is_repairable_torn_tail());
+    assert!(writer.is_empty());
+
+    let explicit_final =
+        append_batch_jsonl(&codec, &mut writer, &[&valid, eof.as_slice()]).unwrap_err();
+    assert!(explicit_final.is_repairable_torn_tail());
+    assert!(writer.is_empty());
 }
 
 #[test]

@@ -9,6 +9,8 @@ use pi_core::json::{
 };
 use serde::Deserialize;
 
+const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+
 pub(super) static SESSION_HEADER_POLICY: JsonPolicy = JsonPolicy::new(
     "session-header",
     1024 * 1024,
@@ -136,7 +138,7 @@ pub(super) struct DecodedSessionLine {
 pub(super) struct DecodedSessionStream {
     pub(super) header: DecodedSessionLine,
     pub(super) records: Vec<DecodedSessionLine>,
-    pub(super) stream_policy: &'static JsonPolicy,
+    pub(super) policies: SessionCodecPolicies,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -182,12 +184,21 @@ impl SessionCodecError {
         }
     }
 
-    pub(super) fn stream_limit(policy: &'static JsonPolicy, line: usize) -> Self {
+    pub(super) fn stream_input_limit(policy: &'static JsonPolicy, line: usize) -> Self {
         Self {
             kind: SessionCodecErrorKind::StreamLimit {
                 policy: policy.name,
                 limit: policy.max_input_bytes,
             },
+            line,
+            header: false,
+            final_line: false,
+        }
+    }
+
+    pub(super) fn resource(kind: JsonErrorKind, line: usize) -> Self {
+        Self {
+            kind: SessionCodecErrorKind::Json(kind),
             line,
             header: false,
             final_line: false,
@@ -270,15 +281,30 @@ impl SessionLineCodec {
         bytes: Vec<u8>,
     ) -> Result<DecodedSessionLine, SessionCodecError> {
         self.check_line_length(bytes.len(), self.policies.record, 2, false)?;
-        self.decode_owned_line(bytes, LineFraming::Unterminated, 2, false, true)
+        self.decode_owned_line(bytes, LineFraming::Unterminated, 2, false, false)
     }
 
     pub(super) fn decode_record_slice(
         self,
         bytes: &[u8],
     ) -> Result<DecodedSessionLine, SessionCodecError> {
-        self.check_line_length(bytes.len(), self.policies.record, 2, false)?;
-        self.decode_owned_line(bytes.to_vec(), LineFraming::Unterminated, 2, false, true)
+        self.decode_record_slice_at(bytes, 2, false)
+    }
+
+    pub(super) fn decode_record_slice_at(
+        self,
+        bytes: &[u8],
+        line_number: usize,
+        final_line: bool,
+    ) -> Result<DecodedSessionLine, SessionCodecError> {
+        self.check_line_length(bytes.len(), self.policies.record, line_number, false)?;
+        self.decode_owned_line(
+            bytes.to_vec(),
+            LineFraming::Unterminated,
+            line_number,
+            false,
+            final_line,
+        )
     }
 
     pub(super) fn decode_stream<R: BufRead>(
@@ -339,7 +365,7 @@ impl SessionLineCodec {
         Ok(DecodedSessionStream {
             header,
             records,
-            stream_policy: self.policies.stream,
+            policies: self.policies,
         })
     }
 
@@ -371,7 +397,10 @@ impl SessionLineCodec {
 
     fn check_stream_limit(self, consumed: u64, line: usize) -> Result<(), SessionCodecError> {
         if consumed > self.policies.stream.max_input_bytes {
-            Err(SessionCodecError::stream_limit(self.policies.stream, line))
+            Err(SessionCodecError::stream_input_limit(
+                self.policies.stream,
+                line,
+            ))
         } else {
             Ok(())
         }
@@ -531,9 +560,11 @@ fn decode_header_head(
         ));
     }
     let id = string(required(id, "missing header id")?, &mut field_budget)?;
-    let created_at = required(created_at, "missing header createdAt")?
-        .root()
-        .as_i64()?;
+    let created_at = safe_integer(
+        required(created_at, "missing header createdAt")?,
+        true,
+        "header createdAt must be a non-negative safe integer",
+    )?;
     let cwd = PathBuf::from(string(
         required(cwd, "missing header cwd")?,
         &mut field_budget,
@@ -564,45 +595,20 @@ fn decode_mutation_head(
     policy: &'static JsonPolicy,
 ) -> Result<SessionMutationHead, SessionCodecErrorKind> {
     let mut field_budget = JsonBudget::start(policy, Some(scan_budget.deadline()))?;
-    let members = immediate_members(document, scan_budget)?;
+    let fields = immediate_members(document, scan_budget)?
+        .into_iter()
+        .map(|member| {
+            Ok((
+                member.name().copy_decoded(&mut field_budget)?,
+                member.value().share(),
+            ))
+        })
+        .collect::<Result<Vec<_>, JsonError>>()?;
+
     let mut kind = None;
-    let mut seq = None;
-    let mut lane = None;
-    let mut id = None;
-    let mut entry_type = None;
-    let mut timestamp = None;
-    let mut parent_id = None;
-    let mut leaf_id = None;
-    let mut fact = None;
-    for member in members {
-        let name = member.name().copy_decoded(&mut field_budget)?;
-        match name.as_str() {
-            "kind" => set_once(&mut kind, member.value().share(), "duplicate mutation kind")?,
-            "seq" => set_once(&mut seq, member.value().share(), "duplicate mutation seq")?,
-            "lane" => set_once(&mut lane, member.value().share(), "duplicate mutation lane")?,
-            "id" => set_once(&mut id, member.value().share(), "duplicate mutation id")?,
-            "type" => set_once(
-                &mut entry_type,
-                member.value().share(),
-                "duplicate mutation type",
-            )?,
-            "timestamp" => set_once(
-                &mut timestamp,
-                member.value().share(),
-                "duplicate mutation timestamp",
-            )?,
-            "parentId" => set_once(
-                &mut parent_id,
-                member.value().share(),
-                "duplicate mutation parentId",
-            )?,
-            "leafId" => set_once(
-                &mut leaf_id,
-                member.value().share(),
-                "duplicate mutation leafId",
-            )?,
-            "fact" => set_once(&mut fact, member.value().share(), "duplicate mutation fact")?,
-            _ => {}
+    for (name, value) in &fields {
+        if name == "kind" {
+            set_once(&mut kind, value.clone(), "duplicate mutation kind")?;
         }
     }
     let kind = match string(required(kind, "missing mutation kind")?, &mut field_budget)?.as_str() {
@@ -612,12 +618,49 @@ fn decode_mutation_head(
         "fact" => SessionMutationKind::Fact,
         _ => return Err(SessionCodecErrorKind::Shape("unknown mutation kind")),
     };
-    let seq = required(seq, "missing mutation seq")?.root().as_u64()?;
-    if seq == 0 {
-        return Err(SessionCodecErrorKind::Semantic(
-            "session mutation sequence must be positive",
-        ));
+
+    let mut seq = None;
+    let mut lane = None;
+    let mut id = None;
+    let mut entry_type = None;
+    let mut timestamp = None;
+    let mut parent_id = None;
+    let mut leaf_id = None;
+    let mut fact = None;
+    for (name, value) in fields {
+        let destination = match (kind, name.as_str()) {
+            (_, "seq") => Some((&mut seq, "duplicate mutation seq")),
+            (SessionMutationKind::Entry, "lane")
+            | (SessionMutationKind::Record, "lane")
+            | (SessionMutationKind::Lane, "lane") => Some((&mut lane, "duplicate mutation lane")),
+            (SessionMutationKind::Entry, "id") | (SessionMutationKind::Record, "id") => {
+                Some((&mut id, "duplicate mutation id"))
+            }
+            (SessionMutationKind::Entry, "type") | (SessionMutationKind::Record, "type") => {
+                Some((&mut entry_type, "duplicate mutation type"))
+            }
+            (SessionMutationKind::Entry, "timestamp")
+            | (SessionMutationKind::Record, "timestamp") => {
+                Some((&mut timestamp, "duplicate mutation timestamp"))
+            }
+            (SessionMutationKind::Entry, "parentId") => {
+                Some((&mut parent_id, "duplicate mutation parentId"))
+            }
+            (SessionMutationKind::Lane, "leafId") => {
+                Some((&mut leaf_id, "duplicate mutation leafId"))
+            }
+            (SessionMutationKind::Fact, "fact") => Some((&mut fact, "duplicate mutation fact")),
+            _ => None,
+        };
+        if let Some((destination, message)) = destination {
+            set_once(destination, value, message)?;
+        }
     }
+    let seq = safe_u64(
+        required(seq, "missing mutation seq")?,
+        false,
+        "session mutation sequence must be a positive safe integer",
+    )?;
     let lane = lane
         .map(|value| string(value, &mut field_budget))
         .transpose()?;
@@ -771,9 +814,40 @@ fn require_fact_type(fact: Option<&str>) -> Result<(), SessionCodecErrorKind> {
 struct TimestampValue(#[serde(with = "pi_core::session::iso_timestamp_ms")] i64);
 
 fn decode_timestamp(document: &JsonDocument) -> Result<i64, SessionCodecErrorKind> {
-    serde_json::from_slice::<TimestampValue>(document.as_value_bytes())
+    let timestamp = serde_json::from_slice::<TimestampValue>(document.as_value_bytes())
         .map(|value| value.0)
-        .map_err(|_| SessionCodecErrorKind::Shape("invalid mutation timestamp"))
+        .map_err(|_| SessionCodecErrorKind::Shape("invalid mutation timestamp"))?;
+    if timestamp < 0 || u64::try_from(timestamp).is_ok_and(|value| value > MAX_SAFE_INTEGER) {
+        return Err(SessionCodecErrorKind::Semantic(
+            "session mutation timestamp must be a non-negative safe integer",
+        ));
+    }
+    Ok(timestamp)
+}
+
+fn safe_integer(
+    document: JsonDocument,
+    allow_zero: bool,
+    message: &'static str,
+) -> Result<i64, SessionCodecErrorKind> {
+    let value = safe_u64(document, allow_zero, message)?;
+    Ok(i64::try_from(value).expect("safe integers always fit i64"))
+}
+
+fn safe_u64(
+    document: JsonDocument,
+    allow_zero: bool,
+    message: &'static str,
+) -> Result<u64, SessionCodecErrorKind> {
+    let value = document
+        .root()
+        .as_u64()
+        .map_err(|_| SessionCodecErrorKind::Semantic(message))?;
+    if value > MAX_SAFE_INTEGER || (!allow_zero && value == 0) {
+        Err(SessionCodecErrorKind::Semantic(message))
+    } else {
+        Ok(value)
+    }
 }
 
 fn required<T>(value: Option<T>, message: &'static str) -> Result<T, SessionCodecErrorKind> {

@@ -21,9 +21,9 @@ regex = "1"
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 thiserror.workspace = true
+tempfile = "3.21.0"
 tokio.workspace = true
 uuid = { version = "1.18.1", features = ["v7"] }
 
 [dev-dependencies]
 pi-test-support.workspace = true
-tempfile = "3.21.0"
