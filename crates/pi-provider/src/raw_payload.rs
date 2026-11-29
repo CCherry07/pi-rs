@@ -15,7 +15,7 @@ static PROVIDER_AGGREGATE: JsonPolicy = JsonPolicy::new(
     "provider.raw.aggregate",
     512 * MIB,
     512 * MIB,
-    Duration::from_secs(30),
+    Duration::from_secs(60),
 );
 
 #[derive(Clone, Copy)]
@@ -41,6 +41,8 @@ impl RawProviderPolicies {
 pub(crate) struct RawProviderLimits {
     pub(crate) item_bytes: u64,
     pub(crate) aggregate_bytes: u64,
+    pub(crate) item_elapsed: Duration,
+    pub(crate) aggregate_elapsed: Duration,
 }
 
 /// Provider-specific envelope validation has completed for this document.
@@ -72,8 +74,12 @@ pub(crate) enum RawProviderError {
     Json(#[from] JsonError),
     #[error("provider payload root must be an object, got {actual:?}")]
     InvalidPayloadRoot { actual: JsonKind },
+    #[error("provider item is {actual} bytes; item limit is {limit}")]
+    ItemLimit { actual: u64, limit: u64 },
     #[error("{operation} size overflow")]
     SizeOverflow { operation: &'static str },
+    #[error("provider aggregate operation cannot continue after a failed terminal write")]
+    OperationConsumed,
     #[error("{operation} is {actual} bytes; aggregate limit is {limit}")]
     AggregateLimit {
         operation: &'static str,
@@ -115,12 +121,31 @@ impl RawProviderCodec {
         RawProviderLimits {
             item_bytes: self.policies.item.max_input_bytes,
             aggregate_bytes: self.policies.aggregate.max_output_bytes,
+            item_elapsed: self.policies.item.max_elapsed,
+            aggregate_elapsed: self.policies.aggregate.max_elapsed,
         }
+    }
+
+    /// Starts one provider-owned operation. Every admitted leaf shares the
+    /// item work/deadline allowance and every whole-envelope replacement
+    /// shares the aggregate allowance selected at this boundary.
+    pub(crate) fn start_operation(&self) -> Result<RawProviderOperation, RawProviderError> {
+        Ok(RawProviderOperation {
+            item_policy: self.policies.item,
+            aggregate_item_bytes: self.policies.aggregate.max_input_bytes,
+            aggregate_output_bytes: self.policies.aggregate.max_output_bytes,
+            item_budget: JsonBudget::start(self.policies.item, self.inherited_deadline)?,
+            aggregate_budget: Some(JsonBudget::start(
+                self.policies.aggregate,
+                self.inherited_deadline,
+            )?),
+            admitted_item_bytes: 0,
+        })
     }
 
     /// Admits one open-ended leaf before it can join a provider aggregate.
     pub(crate) fn parse_item(&self, bytes: Vec<u8>) -> Result<JsonDocument, RawProviderError> {
-        parse(bytes, self.policies.item, self.inherited_deadline)
+        self.start_operation()?.parse_item(bytes)
     }
 
     /// Admits a complete provider envelope without changing any supplied byte.
@@ -128,76 +153,21 @@ impl RawProviderCodec {
         &self,
         bytes: Vec<u8>,
     ) -> Result<ProviderPayload, RawProviderError> {
-        let document = parse(bytes, self.policies.aggregate, self.inherited_deadline)?;
-        payload(document)
-    }
-
-    /// Applies one future raw hook. The next hook only receives a completely
-    /// admitted replacement, so invalid/oversized bytes cannot be published.
-    pub(crate) fn apply_hook<F>(
-        &self,
-        current: &ProviderPayload,
-        hook: F,
-    ) -> Result<ProviderPayload, RawProviderError>
-    where
-        F: FnOnce(&[u8]) -> Result<Vec<u8>, RawProviderError>,
-    {
-        let replacement = hook(current.as_bytes())?;
-        self.admit_payload(replacement)
+        self.start_operation()?.admit_payload(bytes)
     }
 
     pub(crate) fn build_array(
         &self,
         items: &[&JsonDocument],
     ) -> Result<JsonDocument, RawProviderError> {
-        self.checked_aggregate_bytes("provider array", items.iter().map(|item| value_len(item)))?;
-        let budget = JsonBudget::start(self.policies.aggregate, self.inherited_deadline)?;
-        let mut writer = JsonWriter::new(budget);
-        writer.begin_array()?;
-        for item in items {
-            writer.raw_value(item.root())?;
-        }
-        writer.end_array()?;
-        Ok(writer.finish()?)
+        self.start_operation()?.build_array(items)
     }
 
     pub(crate) fn build_payload(
         &self,
         fields: &[ProviderField<'_>],
     ) -> Result<ProviderPayload, RawProviderError> {
-        self.checked_aggregate_bytes(
-            "provider payload",
-            fields.iter().flat_map(field_minimum_lengths),
-        )?;
-        let budget = JsonBudget::start(self.policies.aggregate, self.inherited_deadline)?;
-        let mut writer = JsonWriter::new(budget);
-        writer.begin_object()?;
-        for field in fields {
-            match field {
-                ProviderField::String(name, value) => {
-                    writer.member_name(name)?;
-                    writer.string(value)?;
-                }
-                ProviderField::Bool(name, value) => {
-                    writer.member_name(name)?;
-                    writer.bool(*value)?;
-                }
-                ProviderField::Number(name, value) => {
-                    writer.member_name(name)?;
-                    writer.number_lexeme(value)?;
-                }
-                ProviderField::Raw(name, value) => {
-                    writer.member_name(name)?;
-                    writer.raw_value(value.root())?;
-                }
-                ProviderField::Null(name) => {
-                    writer.member_name(name)?;
-                    writer.null()?;
-                }
-            }
-        }
-        writer.end_object()?;
-        payload(writer.finish()?)
+        self.start_operation()?.build_payload(fields)
     }
 
     pub(crate) fn checked_aggregate_bytes(
@@ -205,31 +175,170 @@ impl RawProviderCodec {
         operation: &'static str,
         parts: impl IntoIterator<Item = u64>,
     ) -> Result<u64, RawProviderError> {
-        let mut total = 0_u64;
-        for part in parts {
-            total = total
-                .checked_add(part)
-                .ok_or(RawProviderError::SizeOverflow { operation })?;
-        }
-        let limit = self.policies.aggregate.max_output_bytes;
-        if total > limit {
-            return Err(RawProviderError::AggregateLimit {
-                operation,
-                actual: total,
-                limit,
-            });
-        }
-        Ok(total)
+        checked_bytes(self.policies.aggregate.max_output_bytes, operation, parts)
     }
 }
 
-fn parse(
-    bytes: Vec<u8>,
-    policy: &'static JsonPolicy,
-    inherited_deadline: Option<Instant>,
-) -> Result<JsonDocument, RawProviderError> {
-    let mut budget = JsonBudget::start(policy, inherited_deadline)?;
-    Ok(JsonDocument::parse_owned(bytes, &mut budget)?)
+pub(crate) struct RawProviderOperation {
+    item_policy: &'static JsonPolicy,
+    aggregate_item_bytes: u64,
+    aggregate_output_bytes: u64,
+    item_budget: JsonBudget,
+    aggregate_budget: Option<JsonBudget>,
+    admitted_item_bytes: u64,
+}
+
+impl RawProviderOperation {
+    pub(crate) fn parse_item(&mut self, bytes: Vec<u8>) -> Result<JsonDocument, RawProviderError> {
+        let length = u64::try_from(bytes.len()).map_err(|_| RawProviderError::SizeOverflow {
+            operation: "provider item",
+        })?;
+        if length > self.item_policy.max_input_bytes {
+            return Err(RawProviderError::ItemLimit {
+                actual: length,
+                limit: self.item_policy.max_input_bytes,
+            });
+        }
+        let next =
+            self.admitted_item_bytes
+                .checked_add(length)
+                .ok_or(RawProviderError::SizeOverflow {
+                    operation: "provider items",
+                })?;
+        let aggregate_limit = self.aggregate_item_bytes;
+        if next > aggregate_limit {
+            return Err(RawProviderError::AggregateLimit {
+                operation: "provider items",
+                actual: next,
+                limit: aggregate_limit,
+            });
+        }
+        self.admitted_item_bytes = next;
+        Ok(JsonDocument::parse_pre_admitted_owned(
+            bytes,
+            &mut self.item_budget,
+        )?)
+    }
+
+    pub(crate) fn admit_payload(
+        &mut self,
+        bytes: Vec<u8>,
+    ) -> Result<ProviderPayload, RawProviderError> {
+        let budget = self
+            .aggregate_budget
+            .as_mut()
+            .ok_or(RawProviderError::OperationConsumed)?;
+        payload(JsonDocument::parse_owned(bytes, budget)?)
+    }
+
+    pub(crate) fn apply_hook<F>(
+        &mut self,
+        current: &ProviderPayload,
+        hook: F,
+    ) -> Result<ProviderPayload, RawProviderError>
+    where
+        F: FnOnce(&[u8]) -> Result<Vec<u8>, RawProviderError>,
+    {
+        self.admit_payload(hook(current.as_bytes())?)
+    }
+
+    pub(crate) fn build_array(
+        &mut self,
+        items: &[&JsonDocument],
+    ) -> Result<JsonDocument, RawProviderError> {
+        checked_bytes(
+            self.aggregate_output_bytes,
+            "provider array",
+            items.iter().map(|item| value_len(item)),
+        )?;
+        let budget = self
+            .aggregate_budget
+            .take()
+            .ok_or(RawProviderError::OperationConsumed)?;
+        let mut writer = JsonWriter::new(budget);
+        writer.begin_array()?;
+        for item in items {
+            writer.raw_value(item.root())?;
+        }
+        writer.end_array()?;
+        let (document, budget) = writer.finish_with_budget()?;
+        self.aggregate_budget = Some(budget);
+        Ok(document)
+    }
+
+    pub(crate) fn build_payload(
+        &mut self,
+        fields: &[ProviderField<'_>],
+    ) -> Result<ProviderPayload, RawProviderError> {
+        checked_bytes(
+            self.aggregate_output_bytes,
+            "provider payload",
+            fields.iter().flat_map(field_minimum_lengths),
+        )?;
+        let budget = self
+            .aggregate_budget
+            .take()
+            .ok_or(RawProviderError::OperationConsumed)?;
+        let mut writer = JsonWriter::new(budget);
+        writer.begin_object()?;
+        write_fields(&mut writer, fields)?;
+        writer.end_object()?;
+        let (document, budget) = writer.finish_with_budget()?;
+        self.aggregate_budget = Some(budget);
+        payload(document)
+    }
+}
+
+fn write_fields(
+    writer: &mut JsonWriter,
+    fields: &[ProviderField<'_>],
+) -> Result<(), RawProviderError> {
+    for field in fields {
+        match field {
+            ProviderField::String(name, value) => {
+                writer.member_name(name)?;
+                writer.string(value)?;
+            }
+            ProviderField::Bool(name, value) => {
+                writer.member_name(name)?;
+                writer.bool(*value)?;
+            }
+            ProviderField::Number(name, value) => {
+                writer.member_name(name)?;
+                writer.number_lexeme(value)?;
+            }
+            ProviderField::Raw(name, value) => {
+                writer.member_name(name)?;
+                writer.raw_value(value.root())?;
+            }
+            ProviderField::Null(name) => {
+                writer.member_name(name)?;
+                writer.null()?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn checked_bytes(
+    limit: u64,
+    operation: &'static str,
+    parts: impl IntoIterator<Item = u64>,
+) -> Result<u64, RawProviderError> {
+    let mut total = 0_u64;
+    for part in parts {
+        total = total
+            .checked_add(part)
+            .ok_or(RawProviderError::SizeOverflow { operation })?;
+    }
+    if total > limit {
+        return Err(RawProviderError::AggregateLimit {
+            operation,
+            actual: total,
+            limit,
+        });
+    }
+    Ok(total)
 }
 
 fn payload(document: JsonDocument) -> Result<ProviderPayload, RawProviderError> {

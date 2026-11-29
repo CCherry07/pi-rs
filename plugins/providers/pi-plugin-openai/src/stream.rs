@@ -6,7 +6,7 @@ use serde_json::Value;
 
 #[allow(dead_code)] // Private Stage 2 adapter; production wiring is deferred to Task 11.
 mod raw_payload_adapter {
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use pi_core::json::{JsonBudget, JsonDocument, JsonError, JsonPolicy};
 
@@ -21,8 +21,11 @@ mod raw_payload_adapter {
     pub(super) struct RawStreamItem(JsonDocument);
 
     impl RawStreamItem {
-        pub(super) fn admit(bytes: Vec<u8>) -> Result<Self, JsonError> {
-            let mut budget = JsonBudget::start(&STREAM_ITEM, None)?;
+        pub(super) fn admit(
+            bytes: Vec<u8>,
+            inherited_deadline: Option<Instant>,
+        ) -> Result<Self, JsonError> {
+            let mut budget = JsonBudget::start(&STREAM_ITEM, inherited_deadline)?;
             Ok(Self(JsonDocument::parse_owned(bytes, &mut budget)?))
         }
 

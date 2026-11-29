@@ -24,7 +24,7 @@ static RPC_VALUE: JsonPolicy =
     JsonPolicy::new("rpc.raw.value", 512 * MIB, 0, Duration::from_secs(30));
 static RPC_OUTPUT: JsonPolicy = JsonPolicy::new(
     "rpc.raw.complete-output-frame",
-    0,
+    512 * MIB,
     512 * MIB,
     Duration::from_secs(30),
 );
@@ -157,9 +157,6 @@ pub(crate) enum RawRpcError {
         actual: u64,
         limit: u64,
     },
-    DeadlineExceeded {
-        operation: &'static str,
-    },
 }
 
 impl From<JsonError> for RawRpcError {
@@ -197,9 +194,6 @@ impl Display for RawRpcError {
                 formatter,
                 "{operation} is {actual} bytes; frame limit is {limit}"
             ),
-            Self::DeadlineExceeded { operation } => {
-                write!(formatter, "{operation} exceeded its inherited deadline")
-            }
         }
     }
 }
@@ -254,8 +248,8 @@ impl RawRpcCodec {
     }
 
     pub(crate) fn decode_line(&self, bytes: Vec<u8>) -> Result<DecodedRpcFrame, RawRpcError> {
-        let document = parse(bytes, self.policies.physical_line, self.inherited_deadline)?;
-        self.decode_document(document, self.policies.physical_line)
+        let mut budget = JsonBudget::start(self.policies.physical_line, self.inherited_deadline)?;
+        self.decode_line_with_budget(bytes, &mut budget)
     }
 
     pub(crate) fn build_output_frame(
@@ -266,63 +260,16 @@ impl RawRpcCodec {
         let budget = JsonBudget::start(self.policies.output, self.inherited_deadline)?;
         let mut writer = JsonWriter::new(budget);
         writer.begin_object()?;
-        for field in fields {
-            match field {
-                RpcOutputField::String(name, value) => {
-                    writer.member_name(name)?;
-                    writer.string(value)?;
-                }
-                RpcOutputField::Bool(name, value) => {
-                    writer.member_name(name)?;
-                    writer.bool(*value)?;
-                }
-                RpcOutputField::Number(name, value) => {
-                    writer.member_name(name)?;
-                    writer.number_lexeme(value)?;
-                }
-                RpcOutputField::Raw(name, value) => {
-                    writer.member_name(name)?;
-                    writer.raw_value(value.root())?;
-                }
-                RpcOutputField::Null(name) => {
-                    writer.member_name(name)?;
-                    writer.null()?;
-                }
-            }
-        }
+        write_output_fields(&mut writer, fields)?;
         writer.end_object()?;
-        let decoded = self.decode_document(writer.finish()?, self.policies.output)?;
-        Ok(decoded.frame)
+        Ok(RpcFrame(writer.finish()?))
     }
 
-    /// Completes the whole physical frame before returning bytes to an ordered
-    /// writer. A failure drops private partial bytes and exposes no queue item.
-    pub(crate) fn complete_output(&self, frame: RpcFrame) -> Result<Vec<u8>, RawRpcError> {
-        let document_length =
-            u64::try_from(frame.as_bytes().len()).map_err(|_| RawRpcError::SizeOverflow {
-                operation: "rpc output",
-            })?;
-        let complete_length = self.checked_frame_bytes("rpc output", [document_length, 1])?;
-        let capacity = usize::try_from(complete_length).map_err(|_| RawRpcError::SizeOverflow {
-            operation: "rpc output",
-        })?;
-        let deadline = operation_deadline(self.policies.output, self.inherited_deadline)?;
-        let mut complete = Vec::with_capacity(capacity);
-        for chunk in frame.as_bytes().chunks(4 * 1024) {
-            if Instant::now() >= deadline {
-                return Err(RawRpcError::DeadlineExceeded {
-                    operation: "rpc output",
-                });
-            }
-            complete.extend_from_slice(chunk);
-        }
-        if Instant::now() >= deadline {
-            return Err(RawRpcError::DeadlineExceeded {
-                operation: "rpc output",
-            });
-        }
-        complete.push(b'\n');
-        Ok(complete)
+    /// Creates the private publication barrier used by the Task 11 cutover.
+    /// The sink is called exactly once and only after complete JSON validation,
+    /// budgeted copying, and line-feed completion succeed.
+    pub(crate) fn publisher<'a, S: RawRpcSink>(self, sink: &'a mut S) -> RawRpcPublisher<'a, S> {
+        RawRpcPublisher { codec: self, sink }
     }
 
     pub(crate) fn checked_frame_bytes(
@@ -347,10 +294,19 @@ impl RawRpcCodec {
         Ok(total)
     }
 
+    fn decode_line_with_budget(
+        &self,
+        bytes: Vec<u8>,
+        budget: &mut JsonBudget,
+    ) -> Result<DecodedRpcFrame, RawRpcError> {
+        let document = JsonDocument::parse_owned(bytes, budget)?;
+        self.decode_document(document, budget)
+    }
+
     fn decode_document(
         &self,
         document: JsonDocument,
-        policy: &'static JsonPolicy,
+        budget: &mut JsonBudget,
     ) -> Result<DecodedRpcFrame, RawRpcError> {
         if document.root_kind() != JsonKind::Object {
             return Err(RawRpcError::InvalidFrameRoot {
@@ -358,38 +314,28 @@ impl RawRpcCodec {
             });
         }
 
-        let mut scan_budget = JsonBudget::start(policy, self.inherited_deadline)?;
-        let mut cursor = document.object(&mut scan_budget)?;
-        let mut members = Vec::new();
-        while let Some(member) = cursor.next_member()? {
-            members.push(member);
-        }
-        drop(cursor);
-        let mut decode_budget = JsonBudget::start(policy, self.inherited_deadline)?;
-
+        let mut cursor = document.object(budget)?;
         let mut frame_type = None;
         let mut id = None;
         let mut message = None;
         let mut images = None;
         let mut streaming_behavior = None;
-        for member in members {
-            let name = member.name().copy_decoded(&mut decode_budget)?;
+        while let Some((name, value)) = cursor.next_decoded_member()? {
             match name.as_str() {
-                "type" => frame_type = Some(member.value().share()),
-                "id" => id = Some(member.value().share()),
-                "message" => message = Some(member.value().share()),
-                "images" => images = Some(member.value().share()),
-                "streamingBehavior" => streaming_behavior = Some(member.value().share()),
+                "type" => frame_type = Some(value.share()),
+                "id" => id = Some(value.share()),
+                "message" => message = Some(value.share()),
+                "images" => images = Some(value.share()),
+                "streamingBehavior" => streaming_behavior = Some(value.share()),
                 _ => {}
             }
         }
+        drop(cursor);
 
         let command_type = frame_type
             .as_ref()
             .ok_or(RawRpcError::MissingType)
-            .and_then(|value| {
-                decode_string(value, &mut decode_budget).map_err(|_| RawRpcError::MissingType)
-            })?;
+            .and_then(|value| decode_string(value, budget).map_err(|_| RawRpcError::MissingType))?;
         let id = match id {
             None => None,
             Some(value) => match value.root_kind() {
@@ -407,21 +353,17 @@ impl RawRpcCodec {
                     field: "message",
                 })
                 .and_then(|value| {
-                    decode_string(value, &mut decode_budget).map_err(|_| {
-                        RawRpcError::InvalidCommandField {
-                            command: "prompt",
-                            field: "message",
-                        }
+                    decode_string(value, budget).map_err(|_| RawRpcError::InvalidCommandField {
+                        command: "prompt",
+                        field: "message",
                     })
                 })?;
             let streaming_behavior = streaming_behavior
                 .as_ref()
                 .map(|value| {
-                    decode_string(value, &mut decode_budget).map_err(|_| {
-                        RawRpcError::InvalidCommandField {
-                            command: "prompt",
-                            field: "streamingBehavior",
-                        }
+                    decode_string(value, budget).map_err(|_| RawRpcError::InvalidCommandField {
+                        command: "prompt",
+                        field: "streamingBehavior",
                     })
                 })
                 .transpose()?;
@@ -441,6 +383,80 @@ impl RawRpcCodec {
             command,
         })
     }
+}
+
+pub(crate) trait RawRpcSink {
+    fn publish(&mut self, complete_frame: Vec<u8>);
+}
+
+pub(crate) struct RawRpcPublisher<'a, S: RawRpcSink> {
+    codec: RawRpcCodec,
+    sink: &'a mut S,
+}
+
+impl<S: RawRpcSink> RawRpcPublisher<'_, S> {
+    pub(crate) fn publish_fields(
+        &mut self,
+        fields: &[RpcOutputField<'_>],
+    ) -> Result<(), RawRpcError> {
+        self.codec
+            .checked_frame_bytes("rpc output", fields.iter().flat_map(field_minimum_lengths))?;
+        let budget = JsonBudget::start(self.codec.policies.output, self.codec.inherited_deadline)?;
+        let mut writer = JsonWriter::new(budget);
+        writer.begin_object()?;
+        write_output_fields(&mut writer, fields)?;
+        writer.end_object()?;
+        let complete = writer.finish_line()?;
+        self.sink.publish(complete);
+        Ok(())
+    }
+
+    pub(crate) fn publish_bytes(&mut self, bytes: Vec<u8>) -> Result<(), RawRpcError> {
+        let mut budget =
+            JsonBudget::start(self.codec.policies.output, self.codec.inherited_deadline)?;
+        let document = JsonDocument::parse_owned(bytes, &mut budget)?;
+        if document.root_kind() != JsonKind::Object {
+            return Err(RawRpcError::InvalidFrameRoot {
+                actual: document.root_kind(),
+            });
+        }
+        let mut writer = JsonWriter::new(budget);
+        writer.raw_value(document.root())?;
+        let complete = writer.finish_line()?;
+        self.sink.publish(complete);
+        Ok(())
+    }
+}
+
+fn write_output_fields(
+    writer: &mut JsonWriter,
+    fields: &[RpcOutputField<'_>],
+) -> Result<(), RawRpcError> {
+    for field in fields {
+        match field {
+            RpcOutputField::String(name, value) => {
+                writer.member_name(name)?;
+                writer.string(value)?;
+            }
+            RpcOutputField::Bool(name, value) => {
+                writer.member_name(name)?;
+                writer.bool(*value)?;
+            }
+            RpcOutputField::Number(name, value) => {
+                writer.member_name(name)?;
+                writer.number_lexeme(value)?;
+            }
+            RpcOutputField::Raw(name, value) => {
+                writer.member_name(name)?;
+                writer.raw_value(value.root())?;
+            }
+            RpcOutputField::Null(name) => {
+                writer.member_name(name)?;
+                writer.null()?;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) struct RawRpcReader {
@@ -471,7 +487,8 @@ impl RawRpcReader {
         if line.bytes.last() == Some(&b'\r') {
             line.bytes.pop();
         }
-        self.codec.decode_line(line.bytes).map(Some)
+        let document = JsonDocument::parse_pre_admitted_owned(line.bytes, &mut budget)?;
+        self.codec.decode_document(document, &mut budget).map(Some)
     }
 }
 
@@ -509,23 +526,4 @@ fn field_minimum_lengths(field: &RpcOutputField<'_>) -> [u64; 2] {
         u64::try_from(name.len()).expect("RPC field name length fits u64"),
         value_length,
     ]
-}
-
-fn operation_deadline(
-    policy: &'static JsonPolicy,
-    inherited_deadline: Option<Instant>,
-) -> Result<Instant, RawRpcError> {
-    let now = Instant::now();
-    let policy_deadline =
-        now.checked_add(policy.max_elapsed)
-            .ok_or(RawRpcError::DeadlineExceeded {
-                operation: "rpc output",
-            })?;
-    let deadline = inherited_deadline.map_or(policy_deadline, |value| value.min(policy_deadline));
-    if now >= deadline {
-        return Err(RawRpcError::DeadlineExceeded {
-            operation: "rpc output",
-        });
-    }
-    Ok(deadline)
 }

@@ -4,11 +4,12 @@
 mod raw_frame;
 
 use std::io::Cursor;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pi_core::json::JsonPolicy;
 use raw_frame::{
-    DecodedRpcCommand, MIB, RawRpcCodec, RawRpcError, RawRpcPolicies, RawRpcReader, RpcOutputField,
+    DecodedRpcCommand, MIB, RawRpcCodec, RawRpcError, RawRpcPolicies, RawRpcReader, RawRpcSink,
+    RpcOutputField,
 };
 use serde_json::Value;
 
@@ -17,13 +18,27 @@ static SMALL_LINE: JsonPolicy =
 static SMALL_DOCUMENT: JsonPolicy =
     JsonPolicy::new("test.rpc.document", 4096, 0, Duration::from_secs(5));
 static SMALL_OUTPUT: JsonPolicy =
-    JsonPolicy::new("test.rpc.output", 0, 8192, Duration::from_secs(5));
+    JsonPolicy::new("test.rpc.output", 8192, 8192, Duration::from_secs(5));
 static TINY_LINE: JsonPolicy =
     JsonPolicy::new("test.rpc.tiny-line", 24, 24, Duration::from_secs(5));
 static TINY_DOCUMENT: JsonPolicy =
     JsonPolicy::new("test.rpc.tiny-document", 24, 0, Duration::from_secs(5));
 static TINY_OUTPUT: JsonPolicy =
-    JsonPolicy::new("test.rpc.tiny-output", 0, 16, Duration::from_secs(5));
+    JsonPolicy::new("test.rpc.tiny-output", 16, 16, Duration::from_secs(5));
+static TIGHT_INPUT_WORK: JsonPolicy = JsonPolicy::new(
+    "test.rpc.tight-input-work",
+    4096,
+    4096,
+    Duration::from_secs(5),
+)
+.with_max_work_units(80);
+static TIGHT_OUTPUT_WORK: JsonPolicy = JsonPolicy::new(
+    "test.rpc.tight-output-work",
+    4096,
+    4096,
+    Duration::from_secs(5),
+)
+.with_max_work_units(80);
 
 fn small_codec() -> RawRpcCodec {
     RawRpcCodec::with_policies(RawRpcPolicies::injected(
@@ -92,20 +107,33 @@ fn duplicate_shallow_heads_use_the_last_value_without_touching_unknown_payloads(
     );
 }
 
+#[derive(Default)]
+struct RecordingSink {
+    frames: Vec<Vec<u8>>,
+}
+
+impl RawRpcSink for RecordingSink {
+    fn publish(&mut self, complete_frame: Vec<u8>) {
+        self.frames.push(complete_frame);
+    }
+}
+
 #[test]
-fn output_frames_complete_before_lf_enqueue_and_preserve_order_and_raw_leaves() {
+fn ordered_publisher_completes_before_one_sink_call_and_matches_current_encoder_bytes() {
     let codec = small_codec();
     let raw = codec
         .parse_value(br#"{"dup":1,"dup":2,"escaped":"\u0061","n":1e+02}"#.to_vec())
         .unwrap();
-    let event = codec
-        .build_output_frame(&[
+    let mut sink = RecordingSink::default();
+    let mut publisher = codec.publisher(&mut sink);
+    publisher
+        .publish_fields(&[
             RpcOutputField::String("type", "message_update"),
             RpcOutputField::Raw("message", &raw),
         ])
         .unwrap();
-    let response = codec
-        .build_output_frame(&[
+    publisher
+        .publish_fields(&[
             RpcOutputField::String("type", "response"),
             RpcOutputField::String("id", "req-1"),
             RpcOutputField::String("command", "get_state"),
@@ -114,12 +142,18 @@ fn output_frames_complete_before_lf_enqueue_and_preserve_order_and_raw_leaves() 
         ])
         .unwrap();
 
-    let queue = vec![
-        codec.complete_output(event).unwrap(),
-        codec.complete_output(response).unwrap(),
-    ];
+    let mut legacy_event = serde_json::to_vec(&serde_json::json!({
+        "type": "message_update",
+        "message": {"dup": 2, "escaped": "a", "n": 100.0}
+    }))
+    .unwrap();
+    legacy_event.push(b'\n');
     assert_eq!(
-        queue,
+        serde_json::from_slice::<Value>(&sink.frames[0]).unwrap(),
+        serde_json::from_slice::<Value>(&legacy_event).unwrap()
+    );
+    assert_eq!(
+        sink.frames,
         vec![
             br#"{"type":"message_update","message":{"dup":1,"dup":2,"escaped":"\u0061","n":1e+02}}
 "#
@@ -132,7 +166,35 @@ fn output_frames_complete_before_lf_enqueue_and_preserve_order_and_raw_leaves() 
 }
 
 #[test]
-fn checked_line_and_output_limits_fail_before_dispatch_or_queue_insertion() {
+fn field_projection_has_exact_byte_and_member_order_parity_with_current_encoder() {
+    let codec = small_codec();
+    let data = codec.parse_value(br#"{"answer":42}"#.to_vec()).unwrap();
+    let mut sink = RecordingSink::default();
+    codec
+        .publisher(&mut sink)
+        .publish_fields(&[
+            RpcOutputField::String("type", "response"),
+            RpcOutputField::String("id", "req-1"),
+            RpcOutputField::String("command", "get_state"),
+            RpcOutputField::Bool("success", true),
+            RpcOutputField::Raw("data", &data),
+        ])
+        .unwrap();
+
+    let mut current = serde_json::to_vec(&serde_json::json!({
+        "type": "response",
+        "id": "req-1",
+        "command": "get_state",
+        "success": true,
+        "data": {"answer": 42}
+    }))
+    .unwrap();
+    current.push(b'\n');
+    assert_eq!(sink.frames, vec![current]);
+}
+
+#[test]
+fn publication_barrier_leaves_sink_untouched_for_every_prepublication_failure() {
     let codec = RawRpcCodec::with_policies(RawRpcPolicies::injected(
         &TINY_LINE,
         &TINY_DOCUMENT,
@@ -143,23 +205,26 @@ fn checked_line_and_output_limits_fail_before_dispatch_or_queue_insertion() {
 "#,
     );
     let mut reader = RawRpcReader::new(codec);
-    let mut dispatched = 0;
-    if reader.next(&mut source).is_ok() {
-        dispatched += 1;
-    }
-    assert_eq!(dispatched, 0);
+    assert!(reader.next(&mut source).is_err());
 
-    // The JSON document is exactly 16 bytes. The physical output is 17 bytes
-    // after LF, so completion must fail without making a queue entry visible.
-    let frame = codec
-        .build_output_frame(&[RpcOutputField::String("type", "event")])
-        .unwrap();
-    assert_eq!(frame.as_bytes().len(), 16);
-    let mut queue = Vec::new();
-    if let Ok(complete) = codec.complete_output(frame) {
-        queue.push(complete);
-    }
-    assert!(queue.is_empty());
+    let mut sink = RecordingSink::default();
+    let mut publisher = codec.publisher(&mut sink);
+    assert!(
+        publisher
+            .publish_bytes(br#"{"invalid":}"#.to_vec())
+            .is_err()
+    );
+    assert!(
+        publisher
+            .publish_fields(&[RpcOutputField::Number("id", "01")])
+            .is_err()
+    );
+    assert!(
+        publisher
+            .publish_fields(&[RpcOutputField::String("type", "event")])
+            .is_err()
+    );
+    assert!(sink.frames.is_empty());
 
     assert!(matches!(
         codec.checked_frame_bytes("rpc output", [u64::MAX, 1]),
@@ -175,13 +240,15 @@ fn deep_rpc_values_are_copied_without_recursive_materialization() {
     bytes.extend_from_slice(b"-0.0e+00");
     bytes.extend(std::iter::repeat_n(b']', depth));
     let deep = codec.parse_value(bytes.clone()).unwrap();
-    let frame = codec
-        .build_output_frame(&[
+    let mut sink = RecordingSink::default();
+    codec
+        .publisher(&mut sink)
+        .publish_fields(&[
             RpcOutputField::String("type", "message_update"),
             RpcOutputField::Raw("message", &deep),
         ])
         .unwrap();
-    let complete = codec.complete_output(frame).unwrap();
+    let complete = &sink.frames[0];
     let prefix = br#"{"type":"message_update","message":"#;
     assert!(complete.starts_with(prefix));
     assert_eq!(&complete[prefix.len()..complete.len() - 2], bytes);
@@ -200,8 +267,10 @@ fn extended_oracle_fixtures_freeze_tool_and_last_text_frame_bytes() {
     let partial = codec
         .parse_value(tool["partialResult"].as_str().unwrap().as_bytes().to_vec())
         .unwrap();
-    let tool_frame = codec
-        .build_output_frame(&[
+    let mut sink = RecordingSink::default();
+    codec
+        .publisher(&mut sink)
+        .publish_fields(&[
             RpcOutputField::String("type", tool["type"].as_str().unwrap()),
             RpcOutputField::String("toolCallId", tool["toolCallId"].as_str().unwrap()),
             RpcOutputField::Raw("args", &args),
@@ -209,7 +278,7 @@ fn extended_oracle_fixtures_freeze_tool_and_last_text_frame_bytes() {
         ])
         .unwrap();
     assert_eq!(
-        codec.complete_output(tool_frame).unwrap(),
+        sink.frames[0],
         tool["expectedLine"].as_str().unwrap().as_bytes()
     );
 
@@ -222,8 +291,9 @@ fn extended_oracle_fixtures_freeze_tool_and_last_text_frame_bytes() {
     let result = codec
         .parse_value(last["result"].as_str().unwrap().as_bytes().to_vec())
         .unwrap();
-    let response = codec
-        .build_output_frame(&[
+    codec
+        .publisher(&mut sink)
+        .publish_fields(&[
             RpcOutputField::String("type", "response"),
             RpcOutputField::Raw("id", &id),
             RpcOutputField::String("command", "get_last_assistant_text"),
@@ -232,9 +302,50 @@ fn extended_oracle_fixtures_freeze_tool_and_last_text_frame_bytes() {
         ])
         .unwrap();
     assert_eq!(
-        codec.complete_output(response).unwrap(),
+        sink.frames[1],
         last["expectedLine"].as_str().unwrap().as_bytes()
     );
+}
+
+#[test]
+fn input_and_output_phases_share_work_and_inherited_deadlines() {
+    let codec = RawRpcCodec::with_policies(RawRpcPolicies::injected(
+        &TIGHT_INPUT_WORK,
+        &SMALL_DOCUMENT,
+        &TIGHT_OUTPUT_WORK,
+    ));
+    let mut reader = RawRpcReader::new(codec);
+    let mut source = Cursor::new(b"{\"type\":\"get_state\"}\n".as_slice());
+    assert!(reader.next(&mut source).is_err());
+
+    let mut sink = RecordingSink::default();
+    let mut publisher = codec.publisher(&mut sink);
+    assert!(
+        publisher
+            .publish_bytes(br#"{"type":"event","payload":"12345678901234567890"}"#.to_vec())
+            .is_err()
+    );
+    assert!(sink.frames.is_empty());
+
+    let expired = RawRpcCodec::standard().with_inherited_deadline(Some(Instant::now()));
+    let mut reader = RawRpcReader::new(expired);
+    let mut source = Cursor::new(b"{\"type\":\"get_state\"}\n".as_slice());
+    assert!(reader.next(&mut source).is_err());
+    let mut publisher = expired.publisher(&mut sink);
+    assert!(
+        publisher
+            .publish_fields(&[RpcOutputField::String("type", "event")])
+            .is_err()
+    );
+    assert!(sink.frames.is_empty());
+}
+
+#[test]
+fn task6_rpc_compatibility_does_not_hide_projection_failure_or_add_a_depth_cap() {
+    let source = include_str!("../src/json_wire.rs");
+    assert!(!source.contains("RPC_SESSION_JSON_MAX_DEPTH"));
+    assert!(!source.contains("to_message_with_max_depth(record.timestamp_ms"));
+    assert!(!source.contains(".ok()\n                .and_then"));
 }
 
 #[test]

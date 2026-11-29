@@ -70,6 +70,20 @@ impl JsonDocument {
         Self::parse_admitted_range(source, document_range, budget)
     }
 
+    /// Validates owned bytes already admitted by the same operation budget.
+    ///
+    /// JSONL owners use this after the physical-line reader has charged the
+    /// source bytes. Validation still charges deterministic parse work and
+    /// observes the same inherited deadline without double-charging input.
+    pub fn parse_pre_admitted_owned(
+        bytes: Vec<u8>,
+        budget: &mut JsonBudget,
+    ) -> Result<Self, JsonError> {
+        let source = JsonBuffer::from_vec(bytes);
+        let document_range = 0..source.as_bytes().len();
+        Self::parse_admitted_range(source, document_range, budget)
+    }
+
     /// Validates one complete JSON document in an existing shared source range.
     pub fn parse_shared_range(
         source: JsonBuffer,

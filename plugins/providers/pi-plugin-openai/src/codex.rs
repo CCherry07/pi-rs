@@ -21,58 +21,33 @@ use serde_json::{Value, json};
 
 #[allow(dead_code)] // Private Stage 2 adapter; production wiring is deferred to Task 11.
 mod raw_payload_adapter {
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
-    use pi_core::json::{JsonBudget, JsonDocument, JsonError, JsonPolicy, JsonWriter};
+    use pi_core::json::{JsonBudget, JsonDocument, JsonPolicy, JsonWriter};
+    use pi_plugin::{ProviderError, ProviderRequest};
 
     const MIB: u64 = 1024 * 1024;
-    static ITEM: JsonPolicy = JsonPolicy::new(
-        "provider.raw.openai-codex.item",
-        128 * MIB,
-        0,
-        Duration::from_secs(30),
-    );
     static PAYLOAD: JsonPolicy = JsonPolicy::new(
         "provider.raw.openai-codex.payload",
         0,
         512 * MIB,
-        Duration::from_secs(30),
+        Duration::from_secs(60),
     );
 
-    pub(super) struct RawItem(JsonDocument);
-
-    impl RawItem {
-        pub(super) fn admit(bytes: Vec<u8>) -> Result<Self, JsonError> {
-            let mut budget = JsonBudget::start(&ITEM, None)?;
-            Ok(Self(JsonDocument::parse_owned(bytes, &mut budget)?))
-        }
-    }
-
     pub(super) fn build_request(
-        model: &str,
-        input: &RawItem,
-        tools: &RawItem,
-        reasoning: &RawItem,
-        encrypted_replay: &RawItem,
-        extensions: &RawItem,
-    ) -> Result<JsonDocument, JsonError> {
-        let budget = JsonBudget::start(&PAYLOAD, None)?;
+        request: &ProviderRequest,
+        inherited_deadline: Option<Instant>,
+    ) -> Result<JsonDocument, ProviderError> {
+        let projected = super::responses_request_body(request)?;
+        let budget = JsonBudget::start(&PAYLOAD, inherited_deadline)
+            .map_err(|error| ProviderError::Protocol(error.to_string()))?;
         let mut writer = JsonWriter::new(budget);
-        writer.begin_object()?;
-        writer.member_name("model")?;
-        writer.string(model)?;
-        writer.member_name("input")?;
-        writer.raw_value(input.0.root())?;
-        writer.member_name("tools")?;
-        writer.raw_value(tools.0.root())?;
-        writer.member_name("reasoning")?;
-        writer.raw_value(reasoning.0.root())?;
-        writer.member_name("encryptedReplay")?;
-        writer.raw_value(encrypted_replay.0.root())?;
-        writer.member_name("extensions")?;
-        writer.raw_value(extensions.0.root())?;
-        writer.end_object()?;
-        writer.finish()
+        writer
+            .serde_value(&projected)
+            .map_err(|error| ProviderError::Protocol(error.to_string()))?;
+        writer
+            .finish()
+            .map_err(|error| ProviderError::Protocol(error.to_string()))
     }
 }
 use tokio::net::TcpStream;

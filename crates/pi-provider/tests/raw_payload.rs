@@ -4,7 +4,7 @@
 mod raw_payload;
 
 use std::cell::Cell;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pi_core::json::{JsonDocument, JsonPolicy};
 use raw_payload::{MIB, ProviderField, RawProviderCodec, RawProviderError, RawProviderPolicies};
@@ -25,6 +25,26 @@ static TINY_AGGREGATE: JsonPolicy = JsonPolicy::new(
     40,
     Duration::from_secs(5),
 );
+static SHARED_WORK_ITEM: JsonPolicy = JsonPolicy::new(
+    "test.provider.shared-work-item",
+    96,
+    0,
+    Duration::from_secs(5),
+)
+.with_max_work_units(40);
+static SHARED_WORK_AGGREGATE: JsonPolicy = JsonPolicy::new(
+    "test.provider.shared-work-aggregate",
+    1024,
+    1024,
+    Duration::from_secs(5),
+);
+static SHARED_OUTPUT_WORK_AGGREGATE: JsonPolicy = JsonPolicy::new(
+    "test.provider.shared-output-work-aggregate",
+    1024,
+    1024,
+    Duration::from_secs(5),
+)
+.with_max_work_units(80);
 
 fn small_codec() -> RawProviderCodec {
     RawProviderCodec::with_policies(RawProviderPolicies::injected(&SMALL_ITEM, &SMALL_AGGREGATE))
@@ -110,19 +130,20 @@ fn shallow_envelope_matches_legacy_dom_semantics() {
 fn provider_hook_chain_receives_previous_exact_replacement_and_transport_sees_last() {
     let codec = RawProviderCodec::standard();
     let initial_bytes = b" { \"model\" : \"m\", \"future\": {\"dup\":1,\"dup\":2,\"n\":1e+02} } \t";
-    let initial = codec.admit_payload(initial_bytes.to_vec()).unwrap();
+    let mut operation = codec.start_operation().unwrap();
+    let initial = operation.admit_payload(initial_bytes.to_vec()).unwrap();
     assert_eq!(initial.as_bytes(), initial_bytes);
 
     let mut observed = Vec::new();
     observed.push(initial.as_bytes().to_vec());
-    let first = codec
+    let first = operation
         .apply_hook(&initial, |bytes| {
             assert_eq!(bytes, initial_bytes);
             Ok(br#"{"model":"m","hook":1,"raw":{"x":1,"x":2}}"#.to_vec())
         })
         .unwrap();
     observed.push(first.as_bytes().to_vec());
-    let second = codec
+    let second = operation
         .apply_hook(&first, |bytes| {
             assert_eq!(bytes, br#"{"model":"m","hook":1,"raw":{"x":1,"x":2}}"#);
             Ok(br#" {"model":"m","hook":2,"n":1e+02,"s":"\u0061"} "#.to_vec())
@@ -170,10 +191,11 @@ fn item_aggregate_and_checked_arithmetic_fail_before_later_hooks_or_transport() 
     let transport_calls = Cell::new(0);
 
     let oversized = codec.parse_item(br#""1234567890123456""#.to_vec());
-    assert!(matches!(oversized, Err(RawProviderError::Json(_))));
+    assert!(matches!(oversized, Err(RawProviderError::ItemLimit { .. })));
 
-    let initial = codec.admit_payload(br#"{"ok":true}"#.to_vec()).unwrap();
-    let rejected = codec.apply_hook(&initial, |_| {
+    let mut operation = codec.start_operation().unwrap();
+    let initial = operation.admit_payload(br#"{"ok":true}"#.to_vec()).unwrap();
+    let rejected = operation.apply_hook(&initial, |_| {
         Ok(br#"{"replacement":"this replacement exceeds forty bytes total"}"#.to_vec())
     });
     if let Ok(replacement) = rejected {
@@ -199,10 +221,44 @@ fn item_aggregate_and_checked_arithmetic_fail_before_later_hooks_or_transport() 
 }
 
 #[test]
-fn standard_provider_limits_are_128_mib_per_item_and_512_mib_aggregate() {
+fn one_provider_operation_shares_item_work_and_inherited_deadline() {
+    let codec = RawProviderCodec::with_policies(RawProviderPolicies::injected(
+        &SHARED_WORK_ITEM,
+        &SHARED_WORK_AGGREGATE,
+    ));
+    let mut operation = codec.start_operation().unwrap();
+    operation.parse_item(br#"{"first":true}"#.to_vec()).unwrap();
+    assert!(matches!(
+        operation.parse_item(br#"{"second":true}"#.to_vec()),
+        Err(RawProviderError::Json(_))
+    ));
+
+    let expired = RawProviderCodec::standard()
+        .with_inherited_deadline(Some(Instant::now()))
+        .start_operation();
+    assert!(matches!(expired, Err(RawProviderError::Json(_))));
+
+    let codec = RawProviderCodec::with_policies(RawProviderPolicies::injected(
+        &SMALL_ITEM,
+        &SHARED_OUTPUT_WORK_AGGREGATE,
+    ));
+    let mut operation = codec.start_operation().unwrap();
+    operation
+        .build_payload(&[ProviderField::String("type", "event")])
+        .unwrap();
+    assert!(matches!(
+        operation.build_payload(&[ProviderField::String("type", "event")]),
+        Err(RawProviderError::Json(_))
+    ));
+}
+
+#[test]
+fn standard_provider_limits_are_128_mib_per_item_512_mib_aggregate_and_30_60_seconds() {
     let limits = RawProviderCodec::standard().limits();
     assert_eq!(limits.item_bytes, 128 * MIB);
     assert_eq!(limits.aggregate_bytes, 512 * MIB);
+    assert_eq!(limits.item_elapsed, Duration::from_secs(30));
+    assert_eq!(limits.aggregate_elapsed, Duration::from_secs(60));
 }
 
 #[test]
@@ -213,20 +269,69 @@ fn raw_provider_codec_has_no_generic_value_bridge() {
 }
 
 #[test]
-fn every_provider_family_contains_an_unwired_raw_adapter() {
-    let files = [
-        include_str!("../../../plugins/providers/pi-plugin-openai/src/request.rs"),
-        include_str!("../../../plugins/providers/pi-plugin-openai/src/responses.rs"),
-        include_str!("../../../plugins/providers/pi-plugin-openai/src/codex.rs"),
-        include_str!("../../../plugins/providers/pi-plugin-openai/src/stream.rs"),
-        include_str!("../../../plugins/providers/pi-plugin-anthropic/src/messages.rs"),
-        include_str!("../../../plugins/providers/pi-plugin-google/src/lib.rs"),
-        include_str!("../../../plugins/providers/pi-plugin-bedrock/src/wire.rs"),
-        include_str!("../../../plugins/providers/pi-plugin-mistral/src/lib.rs"),
-        include_str!("../../../plugins/providers/pi-plugin-xai/src/lib.rs"),
-        include_str!("../../../plugins/providers/pi-plugin-models/src/operations.rs"),
+fn every_provider_family_raw_adapter_projects_the_adjacent_exact_schema() {
+    let adapters = [
+        (
+            include_str!("../../../plugins/providers/pi-plugin-openai/src/request.rs"),
+            "super::request_body(request)?",
+        ),
+        (
+            include_str!("../../../plugins/providers/pi-plugin-openai/src/responses.rs"),
+            "super::request_body(request)?",
+        ),
+        (
+            include_str!("../../../plugins/providers/pi-plugin-openai/src/codex.rs"),
+            "super::responses_request_body(request)?",
+        ),
+        (
+            include_str!("../../../plugins/providers/pi-plugin-anthropic/src/messages.rs"),
+            "super::request_body(request, mode)?",
+        ),
+        (
+            include_str!("../../../plugins/providers/pi-plugin-google/src/lib.rs"),
+            "super::request_body(request)?",
+        ),
+        (
+            include_str!("../../../plugins/providers/pi-plugin-bedrock/src/wire.rs"),
+            "super::request_body(request)?",
+        ),
+        (
+            include_str!("../../../plugins/providers/pi-plugin-mistral/src/lib.rs"),
+            "super::request_body(request)?",
+        ),
+        (
+            include_str!("../../../plugins/providers/pi-plugin-xai/src/lib.rs"),
+            "super::xai_request_body(request)?",
+        ),
     ];
-    for source in files {
+    for (source, projector) in adapters {
         assert!(source.contains("mod raw_payload_adapter"));
+        assert!(
+            source.contains(projector),
+            "missing exact projector {projector}"
+        );
+        assert!(source.contains("inherited_deadline: Option<Instant>"));
+        assert!(
+            !source.contains("Duration::from_secs(30),\n    );\n\n    pub(super) fn build_request")
+        );
     }
+
+    let stream = include_str!("../../../plugins/providers/pi-plugin-openai/src/stream.rs");
+    assert!(stream.contains("pub(super) fn admit(\n            bytes: Vec<u8>,\n            inherited_deadline: Option<Instant>"));
+
+    let models = include_str!("../../../plugins/providers/pi-plugin-models/src/operations.rs");
+    for projector in [
+        "super::system_one::payload(model, input)?",
+        "super::decisions::payload(model_id, input)?",
+        "super::images::payload(model, input)",
+    ] {
+        assert!(
+            models.contains(projector),
+            "missing model projector {projector}"
+        );
+    }
+
+    let google = include_str!("../../../plugins/providers/pi-plugin-google/src/lib.rs");
+    let raw_module = google.split("mod raw_payload_adapter").nth(1).unwrap();
+    assert!(!raw_module.contains("writer.member_name(\"model\")"));
 }

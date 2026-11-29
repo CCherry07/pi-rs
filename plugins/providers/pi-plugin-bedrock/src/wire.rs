@@ -14,55 +14,33 @@ use serde_json::{Map, Value, json};
 
 #[allow(dead_code)] // Private Stage 2 adapter; production wiring is deferred to Task 11.
 mod raw_payload_adapter {
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
-    use pi_core::json::{JsonBudget, JsonDocument, JsonError, JsonPolicy, JsonWriter};
+    use pi_core::json::{JsonBudget, JsonDocument, JsonPolicy, JsonWriter};
+    use pi_plugin::{ProviderError, ProviderRequest};
 
     const MIB: u64 = 1024 * 1024;
-    static ITEM: JsonPolicy = JsonPolicy::new(
-        "provider.raw.bedrock.item",
-        128 * MIB,
-        0,
-        Duration::from_secs(30),
-    );
     static PAYLOAD: JsonPolicy = JsonPolicy::new(
         "provider.raw.bedrock.payload",
         0,
         512 * MIB,
-        Duration::from_secs(30),
+        Duration::from_secs(60),
     );
 
-    pub(super) struct RawItem(JsonDocument);
-
-    impl RawItem {
-        pub(super) fn admit(bytes: Vec<u8>) -> Result<Self, JsonError> {
-            let mut budget = JsonBudget::start(&ITEM, None)?;
-            Ok(Self(JsonDocument::parse_owned(bytes, &mut budget)?))
-        }
-    }
-
     pub(super) fn build_request(
-        messages: &RawItem,
-        tool_config: &RawItem,
-        inference_config: &RawItem,
-        additional_fields: &RawItem,
-        extensions: &RawItem,
-    ) -> Result<JsonDocument, JsonError> {
-        let budget = JsonBudget::start(&PAYLOAD, None)?;
+        request: &ProviderRequest,
+        inherited_deadline: Option<Instant>,
+    ) -> Result<JsonDocument, ProviderError> {
+        let projected = super::request_body(request)?;
+        let budget = JsonBudget::start(&PAYLOAD, inherited_deadline)
+            .map_err(|error| ProviderError::Protocol(error.to_string()))?;
         let mut writer = JsonWriter::new(budget);
-        writer.begin_object()?;
-        writer.member_name("messages")?;
-        writer.raw_value(messages.0.root())?;
-        writer.member_name("toolConfig")?;
-        writer.raw_value(tool_config.0.root())?;
-        writer.member_name("inferenceConfig")?;
-        writer.raw_value(inference_config.0.root())?;
-        writer.member_name("additionalModelRequestFields")?;
-        writer.raw_value(additional_fields.0.root())?;
-        writer.member_name("extensions")?;
-        writer.raw_value(extensions.0.root())?;
-        writer.end_object()?;
-        writer.finish()
+        writer
+            .serde_value(&projected)
+            .map_err(|error| ProviderError::Protocol(error.to_string()))?;
+        writer
+            .finish()
+            .map_err(|error| ProviderError::Protocol(error.to_string()))
     }
 }
 

@@ -132,6 +132,50 @@ impl JsonWriter {
         self.append(value.as_bytes())
     }
 
+    /// Projects an existing Serde JSON value without recursive traversal.
+    ///
+    /// This is intentionally one-way: raw documents never materialize as a
+    /// `serde_json::Value`. Provider compatibility adapters use it to preserve
+    /// the current map order and scalar spelling while charging one raw-output
+    /// operation before publication.
+    pub fn serde_value(&mut self, value: &serde_json::Value) -> Result<(), JsonError> {
+        let mut actions = vec![SerdeValueAction::Value(value)];
+        while let Some(action) = actions.pop() {
+            match action {
+                SerdeValueAction::Value(serde_json::Value::Null) => self.null()?,
+                SerdeValueAction::Value(serde_json::Value::Bool(value)) => self.bool(*value)?,
+                SerdeValueAction::Value(serde_json::Value::Number(value)) => {
+                    self.number_lexeme(&value.to_string())?;
+                }
+                SerdeValueAction::Value(serde_json::Value::String(value)) => self.string(value)?,
+                SerdeValueAction::Value(serde_json::Value::Array(values)) => {
+                    self.begin_array()?;
+                    actions.push(SerdeValueAction::Array(values.iter()));
+                }
+                SerdeValueAction::Value(serde_json::Value::Object(values)) => {
+                    self.begin_object()?;
+                    actions.push(SerdeValueAction::Object(values.iter()));
+                }
+                SerdeValueAction::Array(mut values) => match values.next() {
+                    Some(value) => {
+                        actions.push(SerdeValueAction::Array(values));
+                        actions.push(SerdeValueAction::Value(value));
+                    }
+                    None => self.end_array()?,
+                },
+                SerdeValueAction::Object(mut values) => match values.next() {
+                    Some((name, value)) => {
+                        self.member_name(name)?;
+                        actions.push(SerdeValueAction::Object(values));
+                        actions.push(SerdeValueAction::Value(value));
+                    }
+                    None => self.end_object()?,
+                },
+            }
+        }
+        Ok(())
+    }
+
     /// Copies a previously validated complete object member exactly.
     pub fn raw_member(&mut self, member: JsonMember<'_>) -> Result<(), JsonError> {
         self.ensure_active()?;
@@ -155,8 +199,41 @@ impl JsonWriter {
 
     /// Finishes one complete JSON document or returns the first writer error.
     pub fn finish(self) -> Result<JsonDocument, JsonError> {
-        if let Some(error) = self.poisoned {
-            return Err(error);
+        self.finish_with_budget().map(|(document, _)| document)
+    }
+
+    /// Finishes a document and returns the same charged operation budget.
+    ///
+    /// Multi-stage owners use this to continue one work/deadline allowance
+    /// across intermediate raw fragments and the final aggregate.
+    pub fn finish_with_budget(self) -> Result<(JsonDocument, JsonBudget), JsonError> {
+        let root_kind = self.complete_root()?;
+        self.budget.checkpoint()?;
+        let length = self.output.len();
+        let document = JsonDocument::from_validated_parts(
+            JsonBuffer::from_vec(self.output),
+            0..length,
+            0..length,
+            root_kind,
+        );
+        Ok((document, self.budget))
+    }
+
+    /// Finishes one complete JSONL physical line under this same budget.
+    ///
+    /// The line feed is charged and copied before any bytes are returned, so a
+    /// caller can publish the returned buffer atomically without exposing a
+    /// partial JSON document.
+    pub fn finish_line(mut self) -> Result<Vec<u8>, JsonError> {
+        self.complete_root()?;
+        self.append(b"\n")?;
+        self.budget.checkpoint()?;
+        Ok(self.output)
+    }
+
+    fn complete_root(&self) -> Result<JsonKind, JsonError> {
+        if let Some(error) = &self.poisoned {
+            return Err(error.clone());
         }
         let Some(root_kind) = self.root_kind else {
             return Err(JsonError::new(JsonErrorKind::InvalidWriterState, None));
@@ -164,14 +241,7 @@ impl JsonWriter {
         if !self.stack.is_empty() {
             return Err(JsonError::new(JsonErrorKind::InvalidWriterState, None));
         }
-        self.budget.checkpoint()?;
-        let length = self.output.len();
-        Ok(JsonDocument::from_validated_parts(
-            JsonBuffer::from_vec(self.output),
-            0..length,
-            0..length,
-            root_kind,
-        ))
+        Ok(root_kind)
     }
 
     fn begin_container(
@@ -282,6 +352,12 @@ impl JsonWriter {
         }
         Err(self.poisoned.as_ref().expect("poison was set").clone())
     }
+}
+
+enum SerdeValueAction<'a> {
+    Value(&'a serde_json::Value),
+    Array(std::slice::Iter<'a, serde_json::Value>),
+    Object(serde_json::map::Iter<'a>),
 }
 
 #[derive(Clone, Copy)]

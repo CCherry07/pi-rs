@@ -148,6 +148,18 @@ impl<'doc> JsonObjectCursor<'doc> {
             member.value_kind,
         )))
     }
+
+    /// Returns the next immediate member with its name decoded under the
+    /// cursor's existing operation budget.
+    pub fn next_decoded_member(
+        &mut self,
+    ) -> Result<Option<(String, JsonFragment<'doc>)>, JsonError> {
+        let Some(member) = self.next_member()? else {
+            return Ok(None);
+        };
+        let name = member.name().copy_decoded(self.budget)?;
+        Ok(Some((name, member.value())))
+    }
 }
 
 /// Iterative convenience cursor over immediate array elements.

@@ -111,6 +111,22 @@ fn writer_builds_typed_nested_values_and_rejects_invalid_grammar() {
 }
 
 #[test]
+fn serde_value_projection_and_jsonl_completion_match_current_bytes_and_order() {
+    let value = serde_json::json!({
+        "model": "fixture",
+        "messages": [{"role": "user", "content": "line\nvalue"}],
+        "stream": true,
+        "temperature": 0.25
+    });
+    let mut expected = serde_json::to_vec(&value).unwrap();
+    expected.push(b'\n');
+
+    let mut writer = JsonWriter::new(JsonBudget::start(&WRITER_POLICY, None).unwrap());
+    writer.serde_value(&value).unwrap();
+    assert_eq!(writer.finish_line().unwrap(), expected);
+}
+
+#[test]
 fn writer_charges_actual_encoding_work_before_retaining_output() {
     let mut writer = JsonWriter::new(JsonBudget::start(&ENCODE_WORK_POLICY, None).unwrap());
     let error = writer.string("abcd").unwrap_err();
