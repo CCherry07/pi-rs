@@ -21,7 +21,7 @@ use super::{
 };
 use crate::{
     AgentSession, AgentSessionInitialModelSource, AgentSessionInitialState, ForkPosition,
-    SessionError,
+    SessionError, SessionStore,
 };
 
 impl PiSession {
@@ -446,8 +446,40 @@ impl PiSession {
         &self,
         path: impl Into<PathBuf>,
     ) -> Result<AgentSessionReplacement, MultiSessionManagerError> {
-        self.replace(SessionReplacementRequest::Resume { path: path.into() })
-            .await
+        self.replace(SessionReplacementRequest::Resume {
+            path: path.into(),
+            store: None,
+            publication: None,
+        })
+        .await
+    }
+
+    pub(crate) async fn resume_prepared_session(
+        &self,
+        publication: Box<dyn pi_plugin::PreparedSessionSwitch>,
+    ) -> Result<AgentSessionReplacement, MultiSessionManagerError> {
+        let path = publication.path().to_path_buf();
+        let store = publication
+            .prepared_session_resource()
+            .downcast_ref::<SessionStore>()
+            .ok_or_else(|| {
+                SessionError::Runtime(
+                    "prepared session switch did not provide a SessionStore".to_string(),
+                )
+            })?
+            .clone();
+        if store.path() != path {
+            return Err(SessionError::Runtime(
+                "prepared session switch path does not match its SessionStore".to_string(),
+            )
+            .into());
+        }
+        self.replace(SessionReplacementRequest::Resume {
+            path,
+            store: Some(store),
+            publication: Some(publication),
+        })
+        .await
     }
 
     pub async fn fork_session(

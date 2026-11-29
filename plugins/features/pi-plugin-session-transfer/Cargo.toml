@@ -16,7 +16,6 @@ pulldown-cmark = "0.13"
 serde.workspace = true
 serde_json.workspace = true
 tempfile = "3.21.0"
-time = { version = "0.3", features = ["parsing"] }
 tokio.workspace = true
 uuid = { version = "1.18.1", features = ["v7"] }
 

@@ -311,6 +311,11 @@ pub enum AgentSessionReplacement {
     Cancelled,
 }
 
+struct SessionReplacementEvents {
+    start: SessionStartEvent,
+    shutdown: SessionShutdownEvent,
+}
+
 pub(crate) enum ResolvedSessionTransition {
     New {
         cwd: PathBuf,
@@ -320,6 +325,8 @@ pub(crate) enum ResolvedSessionTransition {
     },
     Resume {
         path: PathBuf,
+        store: Option<SessionStore>,
+        publication: Option<Box<dyn pi_plugin::PreparedSessionSwitch>>,
     },
     Fork {
         entry_id: String,
@@ -668,7 +675,7 @@ impl SessionSlot {
                 reason: SessionSwitchReason::New,
                 target_session_file: None,
             },
-            ResolvedSessionTransition::Resume { path } => SessionBeforeSwitchEvent {
+            ResolvedSessionTransition::Resume { path, .. } => SessionBeforeSwitchEvent {
                 reason: SessionSwitchReason::Resume,
                 target_session_file: Some(path.clone()),
             },
@@ -687,75 +694,87 @@ impl SessionSlot {
         }
 
         let previous_session_file = current.store().path().to_path_buf();
-        let (target, start_reason, shutdown_reason, target_session_file) = match transition {
-            ResolvedSessionTransition::New {
-                cwd,
-                path,
-                parent_session_id,
-                parent_reference,
-            } => {
-                let inherit_workspace = cwd == current.runtime().cwd();
-                let target = match parent_session_id {
-                    Some(parent) => SessionTarget::create_with_parent(cwd, &path, parent),
-                    None => SessionTarget::create(cwd, &path),
-                }
-                .with_in_memory(!current.store().is_persistent());
-                let mut target = if inherit_workspace {
-                    target.with_workspace(
-                        current.runtime().workspace().spec().clone(),
-                        current.store().header().metadata,
-                    )
-                } else {
-                    target
-                };
-                if let SessionTarget::Create { metadata, .. } = &mut target {
-                    let metadata = metadata.get_or_insert_default();
-                    metadata.remove("pi.coding-agent.parentSession");
-                    if let Some(reference) = parent_reference {
-                        metadata.insert(
-                            "pi.coding-agent.parentSession".into(),
-                            serde_json::Value::String(reference),
-                        );
+        let (target, start_reason, shutdown_reason, target_session_file, publication) =
+            match transition {
+                ResolvedSessionTransition::New {
+                    cwd,
+                    path,
+                    parent_session_id,
+                    parent_reference,
+                } => {
+                    let inherit_workspace = cwd == current.runtime().cwd();
+                    let target = match parent_session_id {
+                        Some(parent) => SessionTarget::create_with_parent(cwd, &path, parent),
+                        None => SessionTarget::create(cwd, &path),
                     }
+                    .with_in_memory(!current.store().is_persistent());
+                    let mut target = if inherit_workspace {
+                        target.with_workspace(
+                            current.runtime().workspace().spec().clone(),
+                            current.store().header().metadata,
+                        )
+                    } else {
+                        target
+                    };
+                    if let SessionTarget::Create { metadata, .. } = &mut target {
+                        let metadata = metadata.get_or_insert_default();
+                        metadata.remove("pi.coding-agent.parentSession");
+                        if let Some(reference) = parent_reference {
+                            metadata.insert(
+                                "pi.coding-agent.parentSession".into(),
+                                serde_json::Value::String(reference),
+                            );
+                        }
+                    }
+                    (
+                        target,
+                        SessionStartReason::New,
+                        SessionShutdownReason::New,
+                        Some(path),
+                        None,
+                    )
                 }
-                (
-                    target,
-                    SessionStartReason::New,
-                    SessionShutdownReason::New,
-                    Some(path),
-                )
-            }
-            ResolvedSessionTransition::Resume { path } => {
-                let target = if comparable_path(&previous_session_file) == comparable_path(&path) {
-                    SessionTarget::reuse_store(current.store().clone())
-                } else {
-                    SessionTarget::open(&path)
-                };
-                (
-                    target,
-                    SessionStartReason::Resume,
-                    SessionShutdownReason::Resume,
-                    Some(path),
-                )
-            }
-            ResolvedSessionTransition::Fork { .. }
-            | ResolvedSessionTransition::Reload
-            | ResolvedSessionTransition::Refresh => {
-                unreachable!("fork and reload have dedicated replacement transactions")
-            }
-        };
+                ResolvedSessionTransition::Resume {
+                    path,
+                    store,
+                    publication,
+                } => {
+                    let target = if let Some(store) = store {
+                        SessionTarget::reuse_store(store)
+                    } else if comparable_path(&previous_session_file) == comparable_path(&path) {
+                        SessionTarget::reuse_store(current.store().clone())
+                    } else {
+                        SessionTarget::open(&path)
+                    };
+                    (
+                        target,
+                        SessionStartReason::Resume,
+                        SessionShutdownReason::Resume,
+                        Some(path),
+                        publication,
+                    )
+                }
+                ResolvedSessionTransition::Fork { .. }
+                | ResolvedSessionTransition::Reload
+                | ResolvedSessionTransition::Refresh => {
+                    unreachable!("fork and reload have dedicated replacement transactions")
+                }
+            };
         self.replace_current(
             current,
             target,
-            SessionStartEvent {
-                reason: start_reason,
-                previous_session_file: Some(previous_session_file),
+            SessionReplacementEvents {
+                start: SessionStartEvent {
+                    reason: start_reason,
+                    previous_session_file: Some(previous_session_file),
+                },
+                shutdown: SessionShutdownEvent {
+                    reason: shutdown_reason,
+                    target_session_file,
+                },
             },
             None,
-            SessionShutdownEvent {
-                reason: shutdown_reason,
-                target_session_file,
-            },
+            publication,
             false,
         )
         .await?;
@@ -864,15 +883,18 @@ impl SessionSlot {
         self.replace_current(
             current,
             target,
-            SessionStartEvent {
-                reason: SessionStartReason::Reload,
-                previous_session_file: None,
+            SessionReplacementEvents {
+                start: SessionStartEvent {
+                    reason: SessionStartReason::Reload,
+                    previous_session_file: None,
+                },
+                shutdown: SessionShutdownEvent {
+                    reason: SessionShutdownReason::Reload,
+                    target_session_file: None,
+                },
             },
             None,
-            SessionShutdownEvent {
-                reason: SessionShutdownReason::Reload,
-                target_session_file: None,
-            },
+            None,
             idle_only,
         )
         .await?;
@@ -903,9 +925,9 @@ impl SessionSlot {
         &self,
         current: Arc<AgentSession>,
         target: SessionTarget,
-        start_event: SessionStartEvent,
+        events: SessionReplacementEvents,
         initial_state: Option<AgentSessionInitialState>,
-        shutdown_event: SessionShutdownEvent,
+        publication: Option<Box<dyn pi_plugin::PreparedSessionSwitch>>,
         idle_only: bool,
     ) -> Result<(), SessionError> {
         let _session_transition = if idle_only {
@@ -913,16 +935,16 @@ impl SessionSlot {
         } else {
             current.begin_replacement().await?
         };
-        let reload_registered_tools =
-            (start_event.reason == SessionStartReason::Reload).then(|| {
-                current
-                    .runtime()
-                    .tool_specs()
-                    .into_iter()
-                    .map(|tool| tool.name)
-                    .collect()
-            });
-        let runtime_scope = if start_event.reason == SessionStartReason::Reload {
+        let SessionReplacementEvents { start, shutdown } = events;
+        let reload_registered_tools = (start.reason == SessionStartReason::Reload).then(|| {
+            current
+                .runtime()
+                .tool_specs()
+                .into_iter()
+                .map(|tool| tool.name)
+                .collect()
+        });
+        let runtime_scope = if start.reason == SessionStartReason::Reload {
             self.runtime_scope()
         } else {
             LiveRuntimeScopeId::new()
@@ -930,16 +952,33 @@ impl SessionSlot {
         let prepared = Self::prepare_session(
             self.factory.as_ref(),
             target,
-            start_event.reason,
+            start.reason,
             self.generation_overlay.clone(),
             initial_state,
             reload_registered_tools,
             runtime_scope,
         )
         .await?;
-        current.shutdown_with(shutdown_event).await;
-        let next = prepared.activate(start_event).await;
+        if let Some(publication) = publication.as_deref() {
+            publication.validate_publication().map_err(|error| {
+                SessionError::Runtime(format!(
+                    "prepared session publication validation failed: {error}"
+                ))
+            })?;
+        }
+        // Validation is the last fallible step before lifecycle transition.
+        // Shutdown closes the current session, while activation commits the
+        // candidate generation and emits session_start. The lifecycle APIs
+        // expose only forward execution. Directory writers can still replace a
+        // validated pathname
+        // during those asynchronous hooks, which is the documented portable
+        // publication-identity residual.
+        current.shutdown_with(shutdown).await;
+        let next = prepared.activate(start).await;
         self.publish(next, runtime_scope);
+        if let Some(publication) = publication {
+            publication.commit();
+        }
         Ok(())
     }
 

@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll};
 
 use self::paths::comparable_path;
-use crate::{AgentSessionInitialState, ForkPosition, SessionError};
+use crate::{AgentSessionInitialState, ForkPosition, SessionError, SessionStore};
 use isolated::IsolatedSessionRegistry;
 use pi_core::{AbortHandle, AbortSignal};
 use replacement::{ReplacementCancellation, ResolvedSessionTransition, SessionSlot, SessionTarget};
@@ -91,6 +91,8 @@ enum SessionReplacementRequest {
     },
     Resume {
         path: PathBuf,
+        store: Option<SessionStore>,
+        publication: Option<Box<dyn pi_plugin::PreparedSessionSwitch>>,
     },
     Fork {
         entry_id: String,
@@ -124,9 +126,17 @@ impl SessionReplacementRequest {
                     parent_reference,
                 })
             }
-            Self::Resume { path } => {
+            Self::Resume {
+                path,
+                store,
+                publication,
+            } => {
                 manager.ensure_path_available(owner, &path)?;
-                Ok(ResolvedSessionTransition::Resume { path })
+                Ok(ResolvedSessionTransition::Resume {
+                    path,
+                    store,
+                    publication,
+                })
             }
             Self::Fork { entry_id, position } => {
                 Ok(ResolvedSessionTransition::Fork { entry_id, position })

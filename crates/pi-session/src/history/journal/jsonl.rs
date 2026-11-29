@@ -1,5 +1,5 @@
 use std::fs::OpenOptions;
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -10,7 +10,7 @@ use super::state::SessionState;
 use super::validation::{
     validate_mutation_payload, validate_new_lane_record, validate_provisioned_entry,
 };
-use super::writer::JournalWriter;
+use super::writer::{JournalWriter, PendingTailRepair};
 use crate::history::{
     AgentMessage, BranchQuery, EntryQuery, ForkOptions, HistoryError, JsonlSessionMetadata,
     LanePointer, LaneRecord, LaneRecordEntry, LogItem, MAIN_LANE, MessageEntry, NewLaneRecord,
@@ -131,19 +131,87 @@ impl SessionStore {
     /// metadata before constructing the runtime can retain this handle and
     /// hand it to the session manager, avoiding a second JSONL replay.
     pub fn open_handle(path: impl Into<PathBuf>) -> Result<Self, HistoryError> {
+        Self::open_handle_with_tail_policy(path.into(), false)
+    }
+
+    /// Validates the exact create-only staging handle and transfers that same
+    /// filesystem object into the shared writer without reopening its path.
+    pub(crate) fn open_created_handle_preserving_bytes(
+        path: impl Into<PathBuf>,
+        file: std::fs::File,
+        expected_identity: &same_file::Handle,
+    ) -> Result<Self, HistoryError> {
         let path = path.into();
+        let file_identity = same_file::Handle::from_file(file.try_clone()?)?;
+        if file_identity != *expected_identity
+            || same_file::Handle::from_path(&path)? != *expected_identity
+        {
+            return Err(HistoryError::Storage(
+                "staged session destination changed before validation".to_string(),
+            ));
+        }
+        let (header, state, repair) = load_file_from_handle(&file)?;
+        if same_file::Handle::from_path(&path)? != *expected_identity {
+            return Err(HistoryError::Storage(
+                "staged session destination changed during validation".to_string(),
+            ));
+        }
+        let pending = match repair {
+            TailRepair::None => PendingTailRepair::None,
+            TailRepair::AppendNewline => PendingTailRepair::AppendNewline,
+            TailRepair::TruncateTo(valid_len) => {
+                PendingTailRepair::TruncateTo(u64::try_from(valid_len).map_err(|_| {
+                    HistoryError::Storage(
+                        "session tail repair offset exceeds the platform file size".to_string(),
+                    )
+                })?)
+            }
+        };
+        let modified_at = metadata_modified_at(&file.metadata()?);
+        let writer =
+            JournalWriter::created_with_identity_and_tail_repair(file, expected_identity, pending)?;
+        writer.validate_staged_identity(&path, expected_identity)?;
+        Ok(Self::from_parts(
+            path,
+            header,
+            state,
+            modified_at,
+            SessionPersistence::Materialized(writer),
+        ))
+    }
+
+    fn open_handle_with_tail_policy(
+        path: PathBuf,
+        defer_tail_repair: bool,
+    ) -> Result<Self, HistoryError> {
         let (header, state, repair) = load_file(&path)?;
         let modified_at = file_modified_at(&path)?;
-        match repair {
-            TailRepair::None => {}
-            TailRepair::AppendNewline => {
-                let mut file = OpenOptions::new().append(true).open(&path)?;
-                file.write_all(b"\n")?;
-                file.sync_all()?;
+        let writer = if defer_tail_repair {
+            let pending = match repair {
+                TailRepair::None => PendingTailRepair::None,
+                TailRepair::AppendNewline => PendingTailRepair::AppendNewline,
+                TailRepair::TruncateTo(valid_len) => {
+                    PendingTailRepair::TruncateTo(u64::try_from(valid_len).map_err(|_| {
+                        HistoryError::Storage(
+                            "session tail repair offset exceeds the platform file size".to_string(),
+                        )
+                    })?)
+                }
+            };
+            JournalWriter::unopened_with_tail_repair(&path, pending)?
+        } else {
+            match repair {
+                TailRepair::None => {}
+                TailRepair::AppendNewline => {
+                    let mut file = OpenOptions::new().append(true).open(&path)?;
+                    file.write_all(b"\n")?;
+                    file.sync_all()?;
+                }
+                TailRepair::TruncateTo(valid_len) => repair_torn_tail(&path, valid_len)?,
             }
-            TailRepair::TruncateTo(valid_len) => repair_torn_tail(&path, valid_len)?,
-        }
-        let persistence = SessionPersistence::Materialized(JournalWriter::unopened(&path)?);
+            JournalWriter::unopened(&path)?
+        };
+        let persistence = SessionPersistence::Materialized(writer);
         Ok(Self::from_parts(
             path,
             header,
@@ -203,6 +271,39 @@ impl SessionStore {
 
     pub fn path(&self) -> &Path {
         &self.inner.path
+    }
+
+    /// Permanently retires the shared writer before an unpublished staged
+    /// file is removed. Every clone shares this terminal state, so rollback
+    /// both releases open descriptors and prevents a retained clone from
+    /// reopening the discarded pathname.
+    pub(crate) fn close_writer_for_staged_rollback(&self) {
+        let mut persistence = self
+            .inner
+            .persistence
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let SessionPersistence::Materialized(writer) = &mut *persistence {
+            writer.retire();
+        }
+    }
+
+    pub(crate) fn validate_staged_identity(
+        &self,
+        expected_identity: &same_file::Handle,
+    ) -> Result<(), HistoryError> {
+        let persistence = self
+            .inner
+            .persistence
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let SessionPersistence::Materialized(writer) = &*persistence else {
+            return Err(HistoryError::Storage(
+                "staged session writer is not materialized".to_string(),
+            ));
+        };
+        writer.validate_staged_identity(&self.inner.path, expected_identity)?;
+        Ok(())
     }
 
     pub fn id(&self) -> &str {
@@ -1105,7 +1206,23 @@ fn load_file_for(
     path: &Path,
     mode: ReadMode,
 ) -> Result<(SessionHeader, SessionState, TailRepair), HistoryError> {
-    let bytes = Arc::new(std::fs::read(path)?);
+    load_bytes(Arc::new(std::fs::read(path)?), mode)
+}
+
+fn load_file_from_handle(
+    file: &std::fs::File,
+) -> Result<(SessionHeader, SessionState, TailRepair), HistoryError> {
+    let mut reader = file.try_clone()?;
+    reader.seek(SeekFrom::Start(0))?;
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes)?;
+    load_bytes(Arc::new(bytes), ReadMode::Complete)
+}
+
+fn load_bytes(
+    bytes: Arc<Vec<u8>>,
+    mode: ReadMode,
+) -> Result<(SessionHeader, SessionState, TailRepair), HistoryError> {
     if bytes.is_empty() {
         return Err(HistoryError::MissingHeader);
     }
@@ -1383,11 +1500,15 @@ fn sibling_temporary_path(path: &Path) -> PathBuf {
 }
 
 fn file_modified_at(path: &Path) -> Result<f64, HistoryError> {
-    Ok(std::fs::metadata(path)?
+    Ok(metadata_modified_at(&std::fs::metadata(path)?))
+}
+
+fn metadata_modified_at(metadata: &std::fs::Metadata) -> f64 {
+    metadata
         .modified()
         .ok()
         .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0.0, |duration| duration.as_secs_f64() * 1_000.0))
+        .map_or(0.0, |duration| duration.as_secs_f64() * 1_000.0)
 }
 
 fn bind_checkpoint_timestamp(

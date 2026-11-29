@@ -12,6 +12,7 @@ use crate::{
     AgentSessionOptions, MultiSessionManager, MultiSessionManagerError, PluginError,
     SessionPluginContext,
 };
+use pi_plugin::PluginContextError;
 
 #[derive(Clone)]
 struct TestFactory {
@@ -139,6 +140,83 @@ struct BlockingReloadFactory {
     dropped: Arc<AtomicBool>,
 }
 
+#[derive(Clone)]
+struct BlockingResumeFactory {
+    inner: TestFactory,
+    started: Arc<tokio::sync::Notify>,
+}
+
+struct PreparedSwitchProbe {
+    path: PathBuf,
+    store: SessionStore,
+    committed: Arc<AtomicBool>,
+    rolled_back: Arc<AtomicBool>,
+    publication_error: Option<&'static str>,
+    armed: bool,
+}
+
+impl PreparedSwitchProbe {
+    fn new(path: PathBuf, committed: Arc<AtomicBool>, rolled_back: Arc<AtomicBool>) -> Self {
+        Self::with_publication_error(path, committed, rolled_back, None)
+    }
+
+    fn invalid(path: PathBuf, committed: Arc<AtomicBool>, rolled_back: Arc<AtomicBool>) -> Self {
+        Self::with_publication_error(
+            path,
+            committed,
+            rolled_back,
+            Some("injected publication identity mismatch"),
+        )
+    }
+
+    fn with_publication_error(
+        path: PathBuf,
+        committed: Arc<AtomicBool>,
+        rolled_back: Arc<AtomicBool>,
+        publication_error: Option<&'static str>,
+    ) -> Self {
+        let store = SessionStore::open_handle(&path).unwrap();
+        Self {
+            path,
+            store,
+            committed,
+            rolled_back,
+            publication_error,
+            armed: true,
+        }
+    }
+}
+
+impl pi_plugin::PreparedSessionSwitch for PreparedSwitchProbe {
+    fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    fn prepared_session_resource(&self) -> &(dyn std::any::Any + Send + Sync) {
+        &self.store
+    }
+
+    fn validate_publication(&self) -> Result<(), PluginContextError> {
+        match self.publication_error {
+            Some(message) => Err(PluginContextError::Failed(message.to_string())),
+            None => Ok(()),
+        }
+    }
+
+    fn commit(mut self: Box<Self>) {
+        self.committed.store(true, Ordering::Release);
+        self.armed = false;
+    }
+}
+
+impl Drop for PreparedSwitchProbe {
+    fn drop(&mut self) {
+        if self.armed {
+            self.rolled_back.store(true, Ordering::Release);
+        }
+    }
+}
+
 #[async_trait]
 impl SessionGenerationFactory for BlockingReloadFactory {
     async fn prepare_generation(
@@ -150,6 +228,21 @@ impl SessionGenerationFactory for BlockingReloadFactory {
             self.started.notify_one();
             std::future::pending::<()>().await;
             unreachable!("cancelled reload preparation must never complete")
+        }
+        self.inner.prepare_generation(request).await
+    }
+}
+
+#[async_trait]
+impl SessionGenerationFactory for BlockingResumeFactory {
+    async fn prepare_generation(
+        &self,
+        request: SessionGenerationRequest,
+    ) -> Result<PreparedSessionGeneration, SessionError> {
+        if request.reason == SessionStartReason::Resume {
+            self.started.notify_one();
+            std::future::pending::<()>().await;
+            unreachable!("cancelled resume preparation must never complete")
         }
         self.inner.prepare_generation(request).await
     }
@@ -742,6 +835,170 @@ async fn preparation_failure_keeps_current_session_active() {
     );
     factory.fail_prepare.store(false, Ordering::Release);
     manager.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn prepared_resume_rolls_back_publication_on_preparation_failure() {
+    let directory = tempfile::tempdir().unwrap();
+    let first_path = directory.path().join("first.jsonl");
+    let prepared_path = directory.path().join("prepared.jsonl");
+    SessionStore::create(
+        &prepared_path,
+        SessionHeader::new("prepared", directory.path()),
+    )
+    .unwrap();
+    let factory = TestFactory::new();
+    let manager = MultiSessionManager::new(factory.clone());
+    let session = manager
+        .create_session(pi_session::CreateSessionOptions::new(
+            directory.path(),
+            &first_path,
+        ))
+        .await
+        .unwrap();
+    let current = session.current();
+    let committed = Arc::new(AtomicBool::new(false));
+    let rolled_back = Arc::new(AtomicBool::new(false));
+    factory.fail_prepare.store(true, Ordering::Release);
+
+    let error = session
+        .resume_prepared_session(Box::new(PreparedSwitchProbe::new(
+            prepared_path,
+            Arc::clone(&committed),
+            Arc::clone(&rolled_back),
+        )))
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, MultiSessionManagerError::Session(_)));
+    assert!(!committed.load(Ordering::Acquire));
+    assert!(rolled_back.load(Ordering::Acquire));
+    assert!(Arc::ptr_eq(&current, &session.current()));
+    assert!(!current.is_closed());
+    factory.fail_prepare.store(false, Ordering::Release);
+    manager.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn prepared_resume_validation_failure_aborts_before_publication() {
+    let directory = tempfile::tempdir().unwrap();
+    let first_path = directory.path().join("first.jsonl");
+    let prepared_path = directory.path().join("prepared.jsonl");
+    SessionStore::create(
+        &prepared_path,
+        SessionHeader::new("prepared", directory.path()),
+    )
+    .unwrap();
+    let inner = TestFactory::new();
+    let generation_committed = Arc::new(AtomicBool::new(false));
+    let generation_rolled_back = Arc::new(AtomicBool::new(false));
+    let manager = MultiSessionManager::new(ActivationFactory {
+        inner: inner.clone(),
+        committed: Arc::clone(&generation_committed),
+        rolled_back: Arc::clone(&generation_rolled_back),
+    });
+    let session = manager
+        .create_session(pi_session::CreateSessionOptions::new(
+            directory.path(),
+            &first_path,
+        ))
+        .await
+        .unwrap();
+    let current = session.current();
+    let baseline_events = inner.events().len();
+    generation_committed.store(false, Ordering::Release);
+    generation_rolled_back.store(false, Ordering::Release);
+    let publication_committed = Arc::new(AtomicBool::new(false));
+    let publication_rolled_back = Arc::new(AtomicBool::new(false));
+
+    let error = session
+        .resume_prepared_session(Box::new(PreparedSwitchProbe::invalid(
+            prepared_path,
+            Arc::clone(&publication_committed),
+            Arc::clone(&publication_rolled_back),
+        )))
+        .await
+        .unwrap_err();
+
+    assert!(
+        error
+            .to_string()
+            .contains("injected publication identity mismatch")
+    );
+    assert!(!publication_committed.load(Ordering::Acquire));
+    assert!(publication_rolled_back.load(Ordering::Acquire));
+    assert!(!generation_committed.load(Ordering::Acquire));
+    assert!(generation_rolled_back.load(Ordering::Acquire));
+    assert!(Arc::ptr_eq(&current, &session.current()));
+    assert!(!current.is_closed());
+    current
+        .set_name(Some("still active".to_string()))
+        .await
+        .unwrap();
+    assert_eq!(
+        &inner.events()[baseline_events..],
+        ["before:Resume", "prepare:Resume"]
+    );
+    manager.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn close_cancels_prepared_resume_and_rolls_back_publication() {
+    let directory = tempfile::tempdir().unwrap();
+    let prepared_path = directory.path().join("prepared.jsonl");
+    SessionStore::create(
+        &prepared_path,
+        SessionHeader::new("prepared", directory.path()),
+    )
+    .unwrap();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let manager = MultiSessionManager::new(BlockingResumeFactory {
+        inner: TestFactory::new(),
+        started: Arc::clone(&started),
+    });
+    let session = manager
+        .create_session(pi_session::CreateSessionOptions::new(
+            directory.path(),
+            directory.path().join("first.jsonl"),
+        ))
+        .await
+        .unwrap();
+    let committed = Arc::new(AtomicBool::new(false));
+    let rolled_back = Arc::new(AtomicBool::new(false));
+    let replacement = tokio::spawn({
+        let session = session.clone();
+        let committed = Arc::clone(&committed);
+        let rolled_back = Arc::clone(&rolled_back);
+        async move {
+            session
+                .resume_prepared_session(Box::new(PreparedSwitchProbe::new(
+                    prepared_path,
+                    committed,
+                    rolled_back,
+                )))
+                .await
+        }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(1), started.notified())
+        .await
+        .expect("resume preparation started");
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        manager.close_session(&session),
+    )
+    .await
+    .expect("close must cancel resume preparation")
+    .unwrap();
+
+    assert!(matches!(
+        replacement.await.unwrap(),
+        Err(MultiSessionManagerError::Session(SessionError::Closed))
+    ));
+    assert!(!committed.load(Ordering::Acquire));
+    assert!(rolled_back.load(Ordering::Acquire));
+    assert!(session.current().is_closed());
+    assert!(manager.sessions().is_empty());
 }
 
 #[tokio::test]

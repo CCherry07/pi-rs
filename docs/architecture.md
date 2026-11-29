@@ -162,6 +162,19 @@ History lives in `crates/pi-session/src/history/`; it uses `pi-core` and `pi-uti
 importing Runtime, Management or plugin contracts. Its implementation modules are private, and
 `pi-session` re-exports its public values. This is an internal module seam within one crate;
 Cargo dependency checks apply to `pi-session` as a whole.
+
+Session History also owns the read-only coding-agent v1-v3 compatibility input codec. Its public
+inspection, staging, and import APIs return durable `HistoryError`; runtime-facing adapters perform
+the existing `SessionError` conversion only at their plugin or management boundary. The codec
+reserves a create-only, independently writable v4 destination behind `StagedSessionImport`;
+dropping an uncommitted stage permanently retires the shared journal writer and removes only the
+file identity created by that stage, while commit leaves it available to a completed replacement
+transaction. The source is never opened for writing. Explicit `/import` delegates to this codec
+rather than owning a second migration implementation. Its plugin adapter wraps both the stage and
+its exact prepared `SessionStore` as an erased `PreparedSessionSwitch`, so the managed
+complete-on-drop replacement uses `SessionTarget::Reuse` instead of reopening the pathname, owns
+rollback through preparation, and commits only after publication. `SessionStore` remains strict v4
+storage and never appends to or exports a legacy format.
 `SessionStore` is the mutable history owner, `SessionHistory` is its read-only view, and
 `SessionDocument` is a complete history snapshot. Rust callers use `pi_session::SessionStore` in
 place of `SessionLog` and pass prepared stores with `SessionSource::Store`. Direct storage operations
@@ -729,8 +742,9 @@ crate-private implementation details of the lower-level replacement transaction 
 `PiSession`; frontend adapters cannot bypass the managed Interface, and runtime failures use the
 shared public `SessionError` vocabulary.
 The internal History module owns shared mutation sequencing, validation, state projection, pure recovery
-reduction, JSONL persistence and repositories. The `pi-session` crate root re-exports its values
-and `SessionStore` for existing import paths. Legacy import remains in SessionTransferPlugin.
+reduction, JSONL persistence, repositories, and the read-only Legacy input codec. The `pi-session`
+crate root re-exports its values and `SessionStore` for existing import paths. SessionTransferPlugin
+retains only command policy and a thin compatibility adapter around that codec.
 The print, NDJSON and ACP run Adapters pin `PiSession::current()` for one invocation; TUI, RPC and
 Desktop use `PiSession::observe()` for managed events. This keeps generation changes behind one
 Interface while preventing a single in-flight submission from crossing generations.
@@ -4184,7 +4198,8 @@ discovery; live control remains with the owning session.
 Each `PiSession` has one replaceable current `AgentSession`. Its internal `SessionSlot`
 accepts one validated `ResolvedSessionTransition` under the manager lifecycle write guard, dispatches
 `session_before_switch` or `session_before_fork`, settles the active agent, prepares the complete
-next product generation, binds it to the target session log, emits old `session_shutdown`, emits
+next product generation, binds it to the target session log, completes any fallible publication
+validation, emits old `session_shutdown`, emits
 new `session_start`, and only then publishes the new session through a Tokio watch channel.
 Cancellation before the manager lifecycle gate is acquired performs no preparation. After
 acquisition, ordinary caller cancellation drops only the caller's result while the guarded
@@ -4195,35 +4210,58 @@ uses a slot-local signal with the same pre-gate ordering and cannot be bypassed 
 has just acquired the gate. Preparation failure leaves the current session open, while a successful replacement
 closes stale `AgentSession` handles so they reject later mutations. New,
 resume, reload, and fork use this transaction. Fork creates a Pi v4 branch copy before
-preparation and removes it if candidate preparation fails.
+preparation and removes it if candidate preparation fails. Publication validation is the last
+fallible step before lifecycle transition. `AgentSessionShutdownGuard` closes the current session
+when shutdown returns or is cancelled, while candidate activation commits generation-external
+state before awaiting `session_start`. The lifecycle APIs expose only forward execution for those
+effects. A validation error
+therefore drops the prepared candidate and its publication guard while the current session remains
+open. Successful replacement keeps the Pi order `old session_shutdown → new session_start → watch
+publication → publication commit`.
 
 Session History owns v4 storage and exposes `SessionStore::main_branch_snapshot`, a read-only projection
-of the active branch, lane pointer, name, and labels into consistently sequenced mutations. It has
-no import-specific manager method, transition variant, destination policy, or compatibility codec.
-The first-party `SessionTransferPlugin` owns `/export`, `/import`, and `/share`, including JSONL and
-safe self-contained HTML serialization, atomic destination writes, path expansion, and GitHub
-CLI/viewer-URL behavior. JSONL export omits abandoned branches and runtime records and clears
-parent-session provenance from the exported header without changing the source log.
+of the active branch, lane pointer, name, and labels into consistently sequenced mutations. It also
+owns session-file inspection and coding-agent v1/v2/v3 conversion. Native v4 files are copied as
+exact bytes into a create-only destination with destination-owned writable permissions, including a
+complete final line without a newline or an ignored torn tail. Validation records any required tail
+repair without changing the staged bytes; the shared writer applies that repair immediately before
+its first append. Torn-tail truncation uses a separately opened, identity-verified, truncate-capable
+handle before append access, including on Windows. Legacy files are converted into that same v4 boundary while preserving source
+files, tree IDs and parents, timestamps, custom messages, compaction context, and unknown
+agent-message extensions. v1 compaction indices become entry IDs, v2 hook messages become custom
+messages, and v3 retained tails are materialized explicitly. Legacy `parentSession` / `branchedFrom`
+paths remain only inside the opaque import `sourceHeader` metadata; they are not promoted into
+runtime parent-session ancestry. Rollback permanently retires the shared staged writer so retained
+`SessionStore` clones cannot reopen the discarded path. It atomically moves the destination to a
+transaction-unique same-directory quarantine name before comparing file identity; only the owned
+object is removed, while an object installed at the public path is left untouched and an unexpected
+moved object is restored with a genuine no-replace operation. The Windows implementation uses
+`MoveFileExW` without `MOVEFILE_REPLACE_EXISTING` through the safe `tempfile` abstraction; direct
+moves and quarantine restoration never clobber an existing destination.
 
-The transfer plugin also owns session-file inspection and coding-agent v1/v2/v3 conversion. Native
-v4 files are copied and validated; legacy files are converted into a new v4 destination while
-preserving source files, tree IDs and parents, timestamps, custom messages,
-compaction context, and unknown agent-message extensions. v1 compaction indices become entry IDs,
-v2 hook messages become custom messages, and v3 retained tails are materialized explicitly.
-Legacy `parentSession` / `branchedFrom` paths are retained only inside the opaque import
-`sourceHeader` metadata; they are not promoted into runtime parent-session ancestry.
-Import checks the source format, requests confirmation through semantic `UiContext`, stages a unique
-destination, then uses the existing command-session `switch` capability. A cancelled switch or
-failed conversion/preparation removes the staged file. Import uses Pi's resume lifecycle reasons;
-the generic session runtime knows only that it is opening an existing v4 log. The CLI renders the
-generic confirmation and never switches on transfer command names.
+The first-party `SessionTransferPlugin` owns `/export`, `/import`, and `/share` command policy,
+including safe self-contained HTML serialization, path expansion, confirmation, and GitHub
+CLI/viewer-URL behavior. JSONL export omits abandoned branches and runtime records and clears
+parent-session provenance from the exported header without changing the source log. `/import`
+uses Session History's `StagedSessionImport` rather than a duplicate codec. A thin plugin-owned
+`PreparedSessionSwitch` wrapper transfers the stage and its erased prepared-store resource into the
+managed replacement transaction. The transaction downcasts and validates that resource, reuses the
+exact shared `SessionStore`, retains the publication guard when caller cancellation detaches ongoing
+work, validates its owned identity after preparation and before the irreversible lifecycle sequence,
+drops it on switch cancellation, preparation failure, or validation failure, and commits it
+synchronously after the new session is published. That validation is the final portable pathname
+identity observation. An external writer with parent-directory mutation rights can replace the path
+during later lifecycle hooks because the operating systems provide no conditional pathname-to-watch
+publication primitive. The exact shared writer identity remains pinned, so later appends reject a
+mismatched public path without deleting its replacement. The generic session runtime still opens only validated v4 storage, and the CLI renders
+the generic confirmation without switching on transfer command names.
 
 This ownership is a deliberate Rust plugin-first decomposition of Pi's
 `core/session-export.ts` and `core/agent-session-runtime.ts::importFromJsonl`. It preserves the
 existing Rust v4 wire format, lazy session materialization, and resume event ordering. Rust callers
-use `pi_plugin_session_transfer::export::export_branch` and
-`pi_plugin_session_transfer::import::import_session_file` instead of the removed `pi-session`
-portability APIs; interactive imports remain `/import` commands.
+use `pi_session::{stage_session_import, import_session_file}` for the shared codec and
+`pi_plugin_session_transfer::export::export_branch` for transfer presentation; interactive imports
+remain `/import` commands.
 
 ## Scheduled tasks
 

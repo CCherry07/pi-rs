@@ -8,7 +8,7 @@ use std::process::Command as ProcessCommand;
 use std::sync::Arc;
 
 use self::export::{export_html_file, export_jsonl_file, resolve_user_path};
-use self::import::{import_session_file, validate_session_import};
+use self::import::{PreparedImport, stage_session_import, validate_session_import};
 use async_trait::async_trait;
 use pi_core::PluginId;
 use pi_plugin::{
@@ -20,9 +20,9 @@ const DEFAULT_SHARE_VIEWER_URL: &str = "https://pi.dev/session/";
 
 /// First-party session portability commands.
 ///
-/// The plugin owns portability codecs, file transactions, and command policy.
-/// V4 storage and session replacement remain in `pi-session`; confirmation rendering stays in
-/// the product frontend behind `UiContext`.
+/// The plugin owns command policy and presentation. Session History owns the
+/// portability codecs and staged file transaction; managed replacement owns
+/// publication. Confirmation rendering stays behind `UiContext`.
 pub struct SessionTransferPlugin {
     uploader: Arc<dyn GistUploader>,
 }
@@ -146,17 +146,19 @@ impl Command for ImportCommand {
         let destination = import_destination(&context.session.directory()?, &source);
         let staged_source = source.clone();
         let staged_destination = destination.clone();
-        let mut staged = tokio::task::spawn_blocking(move || {
-            import_session_file(&staged_source, &staged_destination)?;
-            Ok::<_, pi_session::SessionError>(StagedImport::new(staged_destination))
+        let staged = tokio::task::spawn_blocking(move || {
+            stage_session_import(&staged_source, &staged_destination)
         })
         .await
         .map_err(|error| CommandError::Execution(format!("session import task failed: {error}")))?
         .map_err(|error| CommandError::Execution(error.to_string()))?;
 
-        match context.session.switch(&destination).await {
+        match context
+            .session
+            .switch_prepared(Box::new(PreparedImport::new(staged)))
+            .await
+        {
             Ok(SessionReplacement::Replaced(replacement)) => {
-                staged.commit();
                 replacement.ui.notify(
                     NoticeLevel::Info,
                     format!("Session imported from: {}", source.display()),
@@ -265,32 +267,6 @@ fn import_destination(directory: &Path, source: &Path) -> PathBuf {
         .filter(|stem| !stem.is_empty())
         .unwrap_or("imported-session");
     directory.join(format!("{stem}.imported-{}.jsonl", uuid::Uuid::now_v7()))
-}
-
-struct StagedImport {
-    path: PathBuf,
-    committed: bool,
-}
-
-impl StagedImport {
-    fn new(path: PathBuf) -> Self {
-        Self {
-            path,
-            committed: false,
-        }
-    }
-
-    fn commit(&mut self) {
-        self.committed = true;
-    }
-}
-
-impl Drop for StagedImport {
-    fn drop(&mut self) {
-        if !self.committed {
-            let _ = std::fs::remove_file(&self.path);
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -485,6 +461,13 @@ mod tests {
         events: Mutex<Vec<String>>,
         cancel_switch: AtomicBool,
         fail_prepare: AtomicBool,
+        pause_prepare: AtomicBool,
+        pause_shutdown: AtomicBool,
+        prepare_entered: tokio::sync::Notify,
+        prepare_release: tokio::sync::Notify,
+        shutdown_entered: tokio::sync::Notify,
+        shutdown_release: tokio::sync::Notify,
+        prepared_candidate: Mutex<Option<Arc<pi_session::AgentSession>>>,
     }
 
     impl RecordingLifecycle {
@@ -527,6 +510,12 @@ mod tests {
             event: &SessionShutdownEvent,
         ) -> Result<(), pi_session::PluginError> {
             self.0.record(format!("shutdown:{:?}", event.reason));
+            if event.reason == pi_session::SessionShutdownReason::Resume
+                && self.0.pause_shutdown.load(Ordering::Acquire)
+            {
+                self.0.shutdown_entered.notify_one();
+                self.0.shutdown_release.notified().await;
+            }
             Ok(())
         }
     }
@@ -543,6 +532,14 @@ mod tests {
         ) -> Result<PreparedSessionGeneration, SessionError> {
             self.lifecycle
                 .record(format!("prepare:{:?}", request.reason));
+            let capture_prepared_candidate =
+                request.reason == pi_session::SessionStartReason::Resume;
+            if request.reason == pi_session::SessionStartReason::Resume
+                && self.lifecycle.pause_prepare.load(Ordering::Acquire)
+            {
+                self.lifecycle.prepare_entered.notify_one();
+                self.lifecycle.prepare_release.notified().await;
+            }
             if self.lifecycle.fail_prepare.load(Ordering::Acquire) {
                 return Err(SessionError::Runtime(
                     "fixture preparation failed".to_string(),
@@ -566,9 +563,16 @@ mod tests {
                 })
                 .system_prompt(SystemPrompt::Final("test".to_string()))
                 .build()?;
+            let lifecycle = Arc::clone(&self.lifecycle);
             Ok(
                 PreparedSessionGeneration::new(runtime, AgentSessionOptions::default())
-                    .bind_session(move |session| plugin_context.bind_generation_session(session)),
+                    .bind_session(move |session| {
+                        if capture_prepared_candidate {
+                            *lifecycle.prepared_candidate.lock().unwrap() =
+                                Some(Arc::clone(&session));
+                        }
+                        plugin_context.bind_generation_session(session);
+                    }),
             )
         }
     }
@@ -783,6 +787,289 @@ mod tests {
             assert_eq!(std::fs::read_dir(&session_directory).unwrap().count(), 0);
             sessions.shutdown().await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn dropped_import_command_keeps_the_stage_owned_until_detached_replacement_publishes() {
+        let directory = tempfile::tempdir().unwrap();
+        let session_directory = directory.path().join("sessions");
+        std::fs::create_dir(&session_directory).unwrap();
+        let source = directory.path().join("portable.jsonl");
+        pi_session::SessionStore::create(
+            &source,
+            pi_session::SessionHeader::new("portable", directory.path()),
+        )
+        .unwrap()
+        .append_message(Message::User(UserMessage::text("keep me", 1)))
+        .unwrap();
+
+        let lifecycle = Arc::new(RecordingLifecycle::default());
+        lifecycle.pause_prepare.store(true, Ordering::Release);
+        let sessions = MultiSessionManager::new(TestFactory {
+            binding: PluginContextBinding::new(),
+            ui: Arc::new(RecordingUi::default()),
+            uploader: Arc::new(RecordingUploader::default()),
+            lifecycle: lifecycle.clone(),
+        });
+        let handle = sessions
+            .create_session(pi_session::CreateSessionOptions::new(
+                directory.path(),
+                session_directory.join("current.jsonl"),
+            ))
+            .await
+            .unwrap();
+        let mut replacements = handle.subscribe();
+        let command = tokio::spawn({
+            let current = handle.current();
+            let source = source.clone();
+            async move {
+                current
+                    .prompt(format!("/import {}", source.display()))
+                    .await
+            }
+        });
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            lifecycle.prepare_entered.notified(),
+        )
+        .await
+        .expect("import did not pause during replacement preparation");
+        let staged_path = std::fs::read_dir(&session_directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == "jsonl")
+            })
+            .expect("import did not create a staged destination");
+
+        command.abort();
+        assert!(command.await.unwrap_err().is_cancelled());
+        assert!(
+            staged_path.exists(),
+            "the detached replacement must retain publication ownership"
+        );
+
+        lifecycle.prepare_release.notify_waiters();
+        tokio::time::timeout(std::time::Duration::from_secs(5), replacements.changed())
+            .await
+            .expect("detached replacement did not publish")
+            .unwrap();
+        assert_eq!(handle.path(), staged_path);
+        assert!(staged_path.exists());
+        pi_session::SessionStore::open_handle(&staged_path)
+            .unwrap()
+            .append_message(Message::User(UserMessage::text("still writable", 2)))
+            .unwrap();
+
+        sessions.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn prepared_import_preserves_no_final_lf_until_the_active_store_appends() {
+        let directory = tempfile::tempdir().unwrap();
+        let session_directory = directory.path().join("sessions");
+        std::fs::create_dir(&session_directory).unwrap();
+        let source = directory.path().join("portable.jsonl");
+        pi_session::SessionStore::create(
+            &source,
+            pi_session::SessionHeader::new("portable", directory.path()),
+        )
+        .unwrap()
+        .append_message(Message::User(UserMessage::text("keep me", 1)))
+        .unwrap();
+        let mut original = std::fs::read(&source).unwrap();
+        assert_eq!(original.pop(), Some(b'\n'));
+        std::fs::write(&source, &original).unwrap();
+
+        let lifecycle = Arc::new(RecordingLifecycle::default());
+        lifecycle.pause_prepare.store(true, Ordering::Release);
+        let sessions = MultiSessionManager::new(TestFactory {
+            binding: PluginContextBinding::new(),
+            ui: Arc::new(RecordingUi::default()),
+            uploader: Arc::new(RecordingUploader::default()),
+            lifecycle: lifecycle.clone(),
+        });
+        let handle = sessions
+            .create_session(pi_session::CreateSessionOptions::new(
+                directory.path(),
+                session_directory.join("current.jsonl"),
+            ))
+            .await
+            .unwrap();
+        let command = tokio::spawn({
+            let current = handle.current();
+            let source = source.clone();
+            async move {
+                current
+                    .prompt(format!("/import {}", source.display()))
+                    .await
+            }
+        });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            lifecycle.prepare_entered.notified(),
+        )
+        .await
+        .expect("import did not pause during replacement preparation");
+        let staged_path = std::fs::read_dir(&session_directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == "jsonl")
+            })
+            .expect("import did not create a staged destination");
+        assert_eq!(std::fs::read(&staged_path).unwrap(), original);
+
+        lifecycle.prepare_release.notify_waiters();
+        assert!(matches!(
+            command.await.unwrap().unwrap(),
+            PromptOutcome::Handled
+        ));
+        handle
+            .current()
+            .set_name(Some("continued".to_string()))
+            .await
+            .unwrap();
+        let mut expected_prefix = original;
+        expected_prefix.push(b'\n');
+        assert!(
+            std::fs::read(&staged_path)
+                .unwrap()
+                .starts_with(&expected_prefix)
+        );
+        let document = pi_session::SessionStore::read(&staged_path).unwrap();
+        assert_eq!(document.name.as_deref(), Some("continued"));
+        sessions.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn prepared_import_failure_removes_a_staged_v4_torn_tail() {
+        let directory = tempfile::tempdir().unwrap();
+        let session_directory = directory.path().join("sessions");
+        std::fs::create_dir(&session_directory).unwrap();
+        let source = directory.path().join("portable.jsonl");
+        pi_session::SessionStore::create(
+            &source,
+            pi_session::SessionHeader::new("portable", directory.path()),
+        )
+        .unwrap()
+        .append_message(Message::User(UserMessage::text("keep me", 1)))
+        .unwrap();
+        let mut original = std::fs::read(&source).unwrap();
+        original.extend_from_slice(b"{\"kind\":\"entry\"");
+        std::fs::write(&source, &original).unwrap();
+
+        let lifecycle = Arc::new(RecordingLifecycle::default());
+        let sessions = MultiSessionManager::new(TestFactory {
+            binding: PluginContextBinding::new(),
+            ui: Arc::new(RecordingUi::default()),
+            uploader: Arc::new(RecordingUploader::default()),
+            lifecycle: lifecycle.clone(),
+        });
+        let handle = sessions
+            .create_session(pi_session::CreateSessionOptions::new(
+                directory.path(),
+                session_directory.join("current.jsonl"),
+            ))
+            .await
+            .unwrap();
+        lifecycle.fail_prepare.store(true, Ordering::Release);
+
+        assert!(
+            handle
+                .current()
+                .prompt(format!("/import {}", source.display()))
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&source).unwrap(), original);
+        assert_eq!(std::fs::read_dir(&session_directory).unwrap().count(), 0);
+        sessions.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn prepared_import_rollback_retires_a_retained_candidate_store() {
+        let directory = tempfile::tempdir().unwrap();
+        let session_directory = directory.path().join("sessions");
+        std::fs::create_dir(&session_directory).unwrap();
+        let source = directory.path().join("portable.jsonl");
+        pi_session::SessionStore::create(
+            &source,
+            pi_session::SessionHeader::new("portable", directory.path()),
+        )
+        .unwrap()
+        .append_message(Message::User(UserMessage::text("keep me", 1)))
+        .unwrap();
+
+        let lifecycle = Arc::new(RecordingLifecycle::default());
+        lifecycle.pause_shutdown.store(true, Ordering::Release);
+        let sessions = MultiSessionManager::new(TestFactory {
+            binding: PluginContextBinding::new(),
+            ui: Arc::new(RecordingUi::default()),
+            uploader: Arc::new(RecordingUploader::default()),
+            lifecycle: lifecycle.clone(),
+        });
+        let handle = sessions
+            .create_session(pi_session::CreateSessionOptions::new(
+                directory.path(),
+                session_directory.join("current.jsonl"),
+            ))
+            .await
+            .unwrap();
+        let command = tokio::spawn({
+            let current = handle.current();
+            let source = source.clone();
+            async move {
+                current
+                    .prompt(format!("/import {}", source.display()))
+                    .await
+            }
+        });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            lifecycle.shutdown_entered.notified(),
+        )
+        .await
+        .expect("import did not pause during the old session shutdown");
+        let staged_path = std::fs::read_dir(&session_directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == "jsonl")
+            })
+            .expect("import did not create a staged destination");
+        let preserved_inode = directory.path().join("preserved-stage.jsonl");
+        std::fs::hard_link(&staged_path, &preserved_inode).unwrap();
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            sessions.close_session(&handle),
+        )
+        .await
+        .expect("close did not cancel the prepared import")
+        .unwrap();
+        assert!(!staged_path.exists());
+        std::fs::rename(&preserved_inode, &staged_path).unwrap();
+        let candidate = lifecycle
+            .prepared_candidate
+            .lock()
+            .unwrap()
+            .take()
+            .expect("resume candidate was not retained by the generation binding");
+        let error = candidate
+            .set_name(Some("must stay retired".to_string()))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, pi_session::SessionError::Io(error) if error.kind() == std::io::ErrorKind::BrokenPipe),
+            "restoring the prepared inode must not revive its retained candidate: {error:?}"
+        );
+        assert!(command.await.unwrap().is_err());
+        sessions.shutdown().await.unwrap();
     }
 
     #[tokio::test]

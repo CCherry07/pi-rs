@@ -1,5 +1,6 @@
 //! Session and generation-scoped capabilities exposed to plugins.
 
+use std::any::Any;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -631,6 +632,29 @@ impl SessionSnapshot {
     }
 }
 
+/// Publication-owned input for a session switch.
+///
+/// The product host retains this value across detached replacement work and
+/// calls [`Self::commit`] only after the replacement is published. Dropping it
+/// on cancellation or failure performs the implementation's rollback.
+#[doc(hidden)]
+pub trait PreparedSessionSwitch: Send {
+    fn path(&self) -> &Path;
+
+    /// Returns the host-owned prepared session resource that must be reused
+    /// during replacement instead of reopening [`Self::path`].
+    fn prepared_session_resource(&self) -> &(dyn Any + Send + Sync);
+
+    /// Synchronously validates publication-owned state immediately before the
+    /// prepared session becomes observable. Ordinary prepared switches have no
+    /// additional state to validate.
+    fn validate_publication(&self) -> PluginContextResult<()> {
+        Ok(())
+    }
+
+    fn commit(self: Box<Self>);
+}
+
 /// Session and generation access implemented by the owning product layer.
 #[doc(hidden)]
 #[async_trait]
@@ -955,6 +979,14 @@ pub trait SessionContextAccess: Send + Sync {
         unbound()
     }
 
+    async fn switch_prepared_session(
+        &self,
+        _scope: PluginContextScope,
+        _prepared: Box<dyn PreparedSessionSwitch>,
+    ) -> PluginContextResult<PluginContextReplacement> {
+        unbound()
+    }
+
     async fn reload(
         &self,
         _scope: PluginContextScope,
@@ -1245,6 +1277,22 @@ impl CommandSessionContext {
         let access = self.handle.access()?;
         let replacement = access
             .switch_session(self.handle.scope(), session_path.into())
+            .await?;
+        Self::replace(replacement)
+    }
+
+    /// Switches through a publication-owned prepared source.
+    ///
+    /// This is reserved for first-party adapters that stage durable state and
+    /// need the manager's complete-on-drop transaction to own its rollback.
+    #[doc(hidden)]
+    pub async fn switch_prepared(
+        &self,
+        prepared: Box<dyn PreparedSessionSwitch>,
+    ) -> PluginContextResult<SessionReplacement> {
+        let access = self.handle.access()?;
+        let replacement = access
+            .switch_prepared_session(self.handle.scope(), prepared)
             .await?;
         Self::replace(replacement)
     }

@@ -197,7 +197,13 @@ Contexts are generation-bound capabilities. A context retained after its runtime
 replaced returns `PluginContextError::Retired`; it never follows a stale native plugin into a
 new generation. A successful `new_session`, `fork`, or `switch_session` carries a
 `ReplacedSessionContext` bound to the replacement generation, while `reload` returns that fresh
-context directly. Use the returned value for every follow-up operation. UI access is semantic
+context directly. The hidden `switch_prepared` capability is reserved for first-party adapters
+that transfer an RAII publication guard and an erased host-owned prepared-session resource into the
+complete-on-drop replacement transaction. The host validates and reuses that exact resource rather
+than reopening its pathname; ordinary plugins continue to use `switch_session`. This additive
+capability-trait change is covered by the exact-build fingerprint, so native plugins must rebuild
+against the updated SDK. Use the returned
+value for every follow-up operation. UI access is semantic
 (`notify`) and never exposes terminal or Ratatui ownership to a plugin.
 
 The plugin macro derives the exact hook-interest set from the callback methods present in the impl.

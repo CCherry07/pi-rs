@@ -18,12 +18,14 @@ pi-shell.workspace = true
 pi-telemetry.workspace = true
 pi-utils.workspace = true
 regex = "1"
+same-file = "1.0.6"
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
+tempfile = "3.21.0"
 thiserror.workspace = true
+time = { version = "0.3", features = ["parsing"] }
 tokio.workspace = true
 uuid = { version = "1.18.1", features = ["v7"] }
 
 [dev-dependencies]
 pi-test-support.workspace = true
-tempfile = "3.21.0"

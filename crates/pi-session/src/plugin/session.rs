@@ -600,6 +600,20 @@ impl SessionContextAccess for PiPluginContext {
         Self::replacement(pi_session, scope, replacement)
     }
 
+    async fn switch_prepared_session(
+        &self,
+        scope: PluginContextScope,
+        prepared: Box<dyn pi_plugin::PreparedSessionSwitch>,
+    ) -> Result<PluginContextReplacement, PluginContextError> {
+        require_command(scope, "switchSession")?;
+        let pi_session = self.pi_session()?;
+        let replacement = pi_session
+            .resume_prepared_session(prepared)
+            .await
+            .map_err(context_failed)?;
+        Self::replacement(pi_session, scope, replacement)
+    }
+
     async fn reload(
         &self,
         scope: PluginContextScope,
