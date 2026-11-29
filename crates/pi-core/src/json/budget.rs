@@ -177,7 +177,9 @@ impl JsonBudget {
         Ok(())
     }
 
-    pub(crate) fn charge_work(&mut self, amount: u64) -> Result<(), JsonError> {
+    /// Charges deterministic work performed by the owning boundary outside the
+    /// foundation's built-in parser, cursor, editor, and writer operations.
+    pub fn charge_work(&mut self, amount: u64) -> Result<(), JsonError> {
         let next = self
             .work_used
             .checked_add(amount)
@@ -189,7 +191,10 @@ impl JsonBudget {
         Ok(())
     }
 
-    pub(crate) fn checkpoint(&self) -> Result<(), JsonError> {
+    /// Cooperatively checks the selected operation deadline.
+    ///
+    /// External proportional loops must call this at least once per 4 KiB of work.
+    pub fn checkpoint(&self) -> Result<(), JsonError> {
         if (self.clock)() >= self.deadline {
             Err(JsonError::new(
                 JsonErrorKind::DeadlineExceeded {

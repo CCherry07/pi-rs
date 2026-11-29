@@ -1,3 +1,5 @@
+use std::hash::{Hash, Hasher};
+
 use pi_core::json::{JsonDocument, JsonKind};
 
 use super::codec::McpProtocolError;
@@ -23,8 +25,43 @@ impl McpEnvelope {
 /// A JSON-RPC request identifier retaining its exact string or number token.
 #[derive(Clone, Debug)]
 pub(crate) enum McpRequestId {
-    String { value: String, raw: JsonDocument },
-    Number { value: i64, raw: JsonDocument },
+    String {
+        value: String,
+        numeric_value: Option<i64>,
+        raw: JsonDocument,
+    },
+    Number {
+        value: i64,
+        raw: JsonDocument,
+    },
+}
+
+impl PartialEq for McpRequestId {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::String { value: left, .. }, Self::String { value: right, .. }) => left == right,
+            (Self::Number { value: left, .. }, Self::Number { value: right, .. }) => left == right,
+            (Self::String { .. }, Self::Number { .. })
+            | (Self::Number { .. }, Self::String { .. }) => false,
+        }
+    }
+}
+
+impl Eq for McpRequestId {}
+
+impl Hash for McpRequestId {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match self {
+            Self::String { value, .. } => {
+                0_u8.hash(state);
+                value.hash(state);
+            }
+            Self::Number { value, .. } => {
+                1_u8.hash(state);
+                value.hash(state);
+            }
+        }
+    }
 }
 
 impl McpRequestId {
@@ -58,21 +95,17 @@ impl McpRequestId {
     /// Mirrors the current MCP SDK correlation rule: equal identifiers match,
     /// and a numeric request also accepts the same integer returned as a string.
     pub(crate) fn matches_response(&self, response: &Self) -> bool {
-        match (self, response) {
-            (Self::String { value: left, .. }, Self::String { value: right, .. }) => left == right,
-            (Self::Number { value: left, .. }, Self::Number { value: right, .. }) => left == right,
-            (
-                Self::Number { value, .. },
-                Self::String {
-                    value: response, ..
-                },
-            ) => {
-                // The formatted request ID is at most twenty bytes, so equality rejects an
-                // arbitrarily large untrusted response string without reparsing it.
-                response == &value.to_string()
-            }
-            (Self::String { .. }, Self::Number { .. }) => false,
-        }
+        self == response
+            || matches!(
+                (self, response),
+                (
+                    Self::Number { value, .. },
+                    Self::String {
+                        numeric_value: Some(response),
+                        ..
+                    }
+                ) if value == response
+            )
     }
 }
 

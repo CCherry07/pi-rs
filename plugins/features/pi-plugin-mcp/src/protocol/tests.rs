@@ -13,6 +13,13 @@ static TEST_POLICY: JsonPolicy = JsonPolicy::new(
 );
 static TINY_INPUT_POLICY: JsonPolicy =
     JsonPolicy::new("mcp.protocol.tiny-input", 64, 64, Duration::from_secs(30));
+static TINY_ID_SCAN_WORK_POLICY: JsonPolicy = JsonPolicy::new(
+    "mcp.protocol.tiny-id-scan-work",
+    0,
+    0,
+    Duration::from_secs(30),
+)
+.with_max_work_units(4 * 1024 - 1);
 
 fn codec() -> McpProtocolCodec {
     McpProtocolCodec::with_policies(McpProtocolPolicies::injected(&TEST_POLICY))
@@ -164,31 +171,78 @@ fn error_decodes_only_the_typed_head_and_keeps_data_and_error_object_raw() {
 
 #[test]
 fn request_id_forms_remain_exact_and_match_like_the_current_sdk() {
-    let numeric = codec()
-        .decode(br#"{"jsonrpc":"2.0","id":17,"method":"ping"}"#.to_vec())
-        .unwrap();
-    let text = codec()
-        .decode(br#"{"jsonrpc":"2.0","id":"17","result":{}}"#.to_vec())
-        .unwrap();
-    let escaped = codec()
-        .decode(br#"{"jsonrpc":"2.0","id":"1\u0037","result":{}}"#.to_vec())
-        .unwrap();
+    let request = |raw: &str| {
+        let source = format!(r#"{{"jsonrpc":"2.0","id":{raw},"method":"ping"}}"#);
+        let McpIncoming::Request { id, .. } = codec().decode(source.into_bytes()).unwrap() else {
+            panic!("request expected")
+        };
+        id
+    };
+    let response = |raw: &str| {
+        let source = format!(r#"{{"jsonrpc":"2.0","id":{raw},"result":{{}}}}"#);
+        let McpIncoming::Response { id, .. } = codec().decode(source.into_bytes()).unwrap() else {
+            panic!("response expected")
+        };
+        id
+    };
 
-    let McpIncoming::Request { id: numeric, .. } = numeric else {
-        panic!("request expected")
-    };
-    let McpIncoming::Response { id: text, .. } = text else {
-        panic!("response expected")
-    };
-    let McpIncoming::Response { id: escaped, .. } = escaped else {
-        panic!("response expected")
-    };
+    let numeric = request("17");
+    let zero = request("0");
+    let text = response(r#""17""#);
+    let escaped = response(r#""1\u0037""#);
+    let plus = response(r#""+17""#);
+    let leading_zero = response(r#""017""#);
+    let negative_zero = response(r#""-0""#);
+    let many_leading_zeros = response(&format!(r#""{}17""#, "0".repeat(8 * 1024)));
+    let overflow = response(r#""9223372036854775808""#);
+
     assert_eq!(numeric.as_bytes(), b"17");
     assert_eq!(text.as_bytes(), br#""17""#);
     assert_eq!(escaped.as_bytes(), br#""1\u0037""#);
-    assert!(numeric.matches_response(&text));
-    assert!(numeric.matches_response(&escaped));
+    for id in [&text, &escaped, &plus, &leading_zero, &many_leading_zeros] {
+        assert!(numeric.matches_response(id), "response ID: {id:?}");
+    }
+    assert!(zero.matches_response(&negative_zero));
+    assert!(!numeric.matches_response(&overflow));
     assert!(!text.matches_response(&numeric));
+}
+
+#[test]
+fn numeric_string_id_normalization_charges_its_proportional_scan() {
+    let mut budget = JsonBudget::start(&TINY_ID_SCAN_WORK_POLICY, None).unwrap();
+    let error = super::codec::decode_i64_string(&"0".repeat(4 * 1024), &mut budget)
+        .expect_err("the extra numeric-string scan must consume deterministic work");
+    assert!(matches!(
+        error,
+        McpProtocolError::Json(error)
+            if matches!(error.kind, JsonErrorKind::WorkLimitExceeded { .. })
+    ));
+}
+
+#[test]
+fn request_ids_are_semantic_hash_map_keys_without_raw_byte_identity() {
+    let decode = |raw: &str| {
+        let source = format!(r#"{{"jsonrpc":"2.0","id":{raw},"method":"ping"}}"#);
+        let McpIncoming::Request { id, .. } = codec().decode(source.into_bytes()).unwrap() else {
+            panic!("request expected")
+        };
+        id
+    };
+
+    let zero = decode("0");
+    let negative_zero = decode("-0");
+    let text = decode(r#""17""#);
+    let escaped = decode(r#""1\u0037""#);
+    let numeric = decode("17");
+
+    let mut pending = std::collections::HashMap::new();
+    pending.insert(zero, "zero");
+    pending.insert(text, "text");
+    pending.insert(numeric.clone(), "number");
+    assert_eq!(pending.remove(&negative_zero), Some("zero"));
+    assert_eq!(pending.remove(&escaped), Some("text"));
+    assert_eq!(pending.remove(&numeric), Some("number"));
+    assert!(pending.is_empty());
 }
 
 #[test]

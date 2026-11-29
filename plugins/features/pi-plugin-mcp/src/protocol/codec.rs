@@ -5,6 +5,7 @@ use pi_core::json::{JsonBudget, JsonDocument, JsonError, JsonKind, JsonPolicy};
 use super::model::{McpEnvelope, McpErrorData, McpIncoming, McpRequestId};
 
 const MIB: u64 = 1024 * 1024;
+const DEADLINE_CHECK_INTERVAL: usize = 4 * 1024;
 
 static MCP_PROTOCOL: JsonPolicy = JsonPolicy::new(
     "mcp.protocol.message",
@@ -95,7 +96,9 @@ impl McpProtocolCodec {
     pub(crate) fn decode(&self, bytes: Vec<u8>) -> Result<McpIncoming, McpProtocolError> {
         let mut budget = JsonBudget::start(self.policies.message, self.inherited_deadline)?;
         let document = JsonDocument::parse_owned(bytes, &mut budget)?;
-        self.decode_document(document, &mut budget, true)
+        let incoming = self.decode_document(document, &mut budget, true)?;
+        budget.checkpoint()?;
+        Ok(incoming)
     }
 
     fn decode_document(
@@ -263,10 +266,15 @@ fn decode_id(
     budget: &mut JsonBudget,
 ) -> Result<McpRequestId, McpProtocolError> {
     match document.root_kind() {
-        JsonKind::String => Ok(McpRequestId::String {
-            value: decode_string(document, budget, "id")?,
-            raw: document.clone(),
-        }),
+        JsonKind::String => {
+            let value = decode_string(document, budget, "id")?;
+            let numeric_value = decode_i64_string(&value, budget)?;
+            Ok(McpRequestId::String {
+                value,
+                numeric_value,
+                raw: document.clone(),
+            })
+        }
         JsonKind::Number => Ok(McpRequestId::Number {
             value: decode_i64(document, "id")?,
             raw: document.clone(),
@@ -354,6 +362,56 @@ fn decode_i64(document: &JsonDocument, field: &'static str) -> Result<i64, McpPr
         }
     } else {
         i64::try_from(magnitude).map_err(|_| McpProtocolError::InvalidField { field })
+    }
+}
+
+pub(super) fn decode_i64_string(
+    value: &str,
+    budget: &mut JsonBudget,
+) -> Result<Option<i64>, McpProtocolError> {
+    let bytes = value.as_bytes();
+    let mut negative = false;
+    let mut digit_count = 0_usize;
+    let mut magnitude = 0_u64;
+    let mut position = 0_usize;
+
+    budget.checkpoint()?;
+    for chunk in bytes.chunks(DEADLINE_CHECK_INTERVAL) {
+        budget
+            .charge_work(u64::try_from(chunk.len()).expect("MCP ID chunk length must fit u64"))?;
+        budget.checkpoint()?;
+        for &byte in chunk {
+            if position == 0 && matches!(byte, b'+' | b'-') {
+                negative = byte == b'-';
+                position += 1;
+                continue;
+            }
+            if !byte.is_ascii_digit() {
+                return Ok(None);
+            }
+            digit_count += 1;
+            magnitude = match magnitude
+                .checked_mul(10)
+                .and_then(|current| current.checked_add(u64::from(byte - b'0')))
+            {
+                Some(value) => value,
+                None => return Ok(None),
+            };
+            position += 1;
+        }
+    }
+    budget.checkpoint()?;
+    if digit_count == 0 {
+        return Ok(None);
+    }
+    if negative {
+        if magnitude == (i64::MAX as u64) + 1 {
+            Ok(Some(i64::MIN))
+        } else {
+            Ok(i64::try_from(magnitude).ok().and_then(i64::checked_neg))
+        }
+    } else {
+        Ok(i64::try_from(magnitude).ok())
     }
 }
 
