@@ -9,8 +9,14 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 ///
 /// Semantic raw-JSON equality uses this compatibility seam to retain serde's private
 /// positive-integer, negative-integer, and finite-float classes without exposing them publicly.
-pub(crate) fn parse_legacy_number(lexeme: &str) -> Result<serde_json::Number, serde_json::Error> {
-    serde_json::from_str(lexeme)
+pub(crate) fn parse_legacy_number<R>(reader: R) -> Result<serde_json::Number, serde_json::Error>
+where
+    R: std::io::Read,
+{
+    let mut deserializer = serde_json::Deserializer::from_reader(reader);
+    let number = serde_json::Number::deserialize(&mut deserializer)?;
+    deserializer.end()?;
+    Ok(number)
 }
 
 /// Decodes JSON after rejecting documents whose object/array nesting exceeds `max_depth`.

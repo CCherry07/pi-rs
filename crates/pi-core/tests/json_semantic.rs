@@ -1,4 +1,6 @@
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use pi_core::json::{
     JsonBudget, JsonDocument, JsonErrorKind, JsonPolicy, JsonSemanticPolicy, semantic_eq,
@@ -57,6 +59,24 @@ fn nested_arrays(depth: usize, scalar: &[u8]) -> Vec<u8> {
     bytes.extend_from_slice(scalar);
     bytes.resize(depth * 2 + scalar.len(), b']');
     bytes
+}
+
+fn repeated_array(element: &str, count: usize) -> Vec<u8> {
+    format!(
+        "[{}]",
+        std::iter::repeat_n(element, count)
+            .collect::<Vec<_>>()
+            .join(",")
+    )
+    .into_bytes()
+}
+
+fn array_with_first(first: &str, rest: &str, count: usize) -> Vec<u8> {
+    assert!(count > 0);
+    let mut elements = Vec::with_capacity(count);
+    elements.push(first);
+    elements.extend(std::iter::repeat_n(rest, count - 1));
+    format!("[{}]", elements.join(",")).into_bytes()
 }
 
 fn limited_policy(name: &'static str, max_work_units: u64) -> &'static JsonPolicy {
@@ -209,6 +229,24 @@ fn semantic_equality_normalizes_huge_decimal_lexemes() {
 }
 
 #[test]
+fn semantic_equality_uses_pairwise_fallback_when_exactly_one_number_is_outside() {
+    let accepted = "-0e9999999999999999999999999999999999999999";
+    let outside = format!("1e{}", "9".repeat(400));
+    assert!(serde_json::from_str::<Number>(accepted).is_ok());
+    assert!(serde_json::from_str::<Number>(&outside).is_err());
+    assert!(!raw_equal(accepted.as_bytes(), outside.as_bytes()));
+}
+
+#[test]
+fn semantic_equality_fallback_crosses_signed_exponent_zero() {
+    let left = format!("1{}e-1", "0".repeat(400));
+    let right = "1e399";
+    assert!(serde_json::from_str::<Number>(&left).is_err());
+    assert!(serde_json::from_str::<Number>(right).is_err());
+    assert!(raw_equal(left.as_bytes(), right.as_bytes()));
+}
+
+#[test]
 fn semantic_equality_charges_duplicate_index_and_numeric_work() {
     let duplicate_left = parse(br#"{"k":1,"k":2}"#);
     let duplicate_right = parse(br#"{"k":2}"#);
@@ -276,6 +314,162 @@ fn semantic_equality_charges_duplicate_index_and_numeric_work() {
             policy: "test.semantic-number-work",
             limit: numeric_work - 1,
         }
+    );
+}
+
+#[test]
+fn semantic_equality_charges_pending_index_materialization_work() {
+    let left = parse(repeated_array("null", 128));
+    let right = parse(repeated_array("null", 129));
+    let mut budget = JsonBudget::start(&SEMANTIC_POLICY, None).unwrap();
+
+    assert!(
+        !semantic_eq(
+            &left,
+            &right,
+            JsonSemanticPolicy::LegacySerdeValue,
+            &mut budget,
+        )
+        .unwrap()
+    );
+
+    let left_elements = 128_u64;
+    let right_elements = 129_u64;
+    let scan_work = (left.byte_len() + right.byte_len()) as u64;
+    let cursor_event_work = (left_elements + 2) + (right_elements + 2);
+    let pending_nodes = (left_elements + 1) + (right_elements + 1);
+    let expected_work = scan_work + cursor_event_work + 2 * pending_nodes + 1;
+    assert_eq!(
+        budget.work_used(),
+        expected_work,
+        "each pending node must charge allocation and materialization work before comparison",
+    );
+}
+
+#[test]
+fn semantic_equality_checks_deadline_during_pending_index_materialization() {
+    let element_count = 128_usize;
+    let left = parse(repeated_array("null", element_count));
+    let right = parse(repeated_array("null", element_count + 1));
+    let now = Instant::now();
+    let clock_calls = Arc::new(AtomicUsize::new(0));
+    let observed_calls = Arc::clone(&clock_calls);
+    // start + admission + scanner start/finish + one check per cursor event, then allow the
+    // materialization allocation checkpoint and expire at the materialization-loop checkpoint.
+    let allowed_clock_calls = element_count + 7;
+    let mut budget = JsonBudget::start_with_clock(&SEMANTIC_POLICY, None, move || {
+        if observed_calls.fetch_add(1, Ordering::SeqCst) < allowed_clock_calls {
+            now
+        } else {
+            now + Duration::from_secs(31)
+        }
+    })
+    .unwrap();
+
+    let error = semantic_eq(
+        &left,
+        &right,
+        JsonSemanticPolicy::LegacySerdeValue,
+        &mut budget,
+    )
+    .unwrap_err();
+    assert_eq!(
+        error.kind,
+        JsonErrorKind::DeadlineExceeded {
+            policy: "test.semantic",
+        }
+    );
+
+    let left_elements = element_count as u64;
+    let expected_work =
+        left.byte_len() as u64 + (left_elements + 2) + (left_elements + 1) + (left_elements + 1);
+    assert_eq!(
+        budget.work_used(),
+        expected_work,
+        "deadline must fire after actual pending-node materialization, before the right scan",
+    );
+}
+
+#[test]
+fn semantic_equality_charges_bulk_array_pair_stack_work() {
+    let element_count = 128_usize;
+    let left = parse(array_with_first("false", "null", element_count));
+    let right = parse(array_with_first("true", "null", element_count));
+    let mut budget = JsonBudget::start(&SEMANTIC_POLICY, None).unwrap();
+
+    assert!(
+        !semantic_eq(
+            &left,
+            &right,
+            JsonSemanticPolicy::LegacySerdeValue,
+            &mut budget,
+        )
+        .unwrap()
+    );
+
+    let elements = element_count as u64;
+    let scan_work = (left.byte_len() + right.byte_len()) as u64;
+    let cursor_event_work = 2 * (elements + 2);
+    let pending_materialization_work = 4 * (elements + 1);
+    let pair_stack_work = 2 * elements;
+    let expected_work =
+        scan_work + cursor_event_work + pending_materialization_work + 1 + pair_stack_work + 1;
+    assert_eq!(
+        budget.work_used(),
+        expected_work,
+        "array pair-stack allocation and every pushed transition must be charged",
+    );
+}
+
+#[test]
+fn semantic_equality_checks_deadline_during_bulk_array_pair_stack() {
+    let element_count = 5_000_usize;
+    let left = parse(array_with_first("false", "null", element_count));
+    let right = parse(array_with_first("true", "null", element_count));
+    let scan_checkpoints = |bytes: usize| bytes / (4 * 1024);
+    let materialization_checkpoints = (element_count + 1) / (4 * 1024);
+    let per_document_calls =
+        |bytes: usize| element_count + 6 + scan_checkpoints(bytes) + materialization_checkpoints;
+    let calls_before_pair_allocation =
+        3 + per_document_calls(left.byte_len()) + per_document_calls(right.byte_len());
+    let allowed_clock_calls = calls_before_pair_allocation + 1;
+    let now = Instant::now();
+    let clock_calls = Arc::new(AtomicUsize::new(0));
+    let observed_calls = Arc::clone(&clock_calls);
+    let mut budget = JsonBudget::start_with_clock(&SEMANTIC_POLICY, None, move || {
+        if observed_calls.fetch_add(1, Ordering::SeqCst) < allowed_clock_calls {
+            now
+        } else {
+            now + Duration::from_secs(31)
+        }
+    })
+    .unwrap();
+
+    let error = semantic_eq(
+        &left,
+        &right,
+        JsonSemanticPolicy::LegacySerdeValue,
+        &mut budget,
+    )
+    .unwrap_err();
+    assert_eq!(
+        error.kind,
+        JsonErrorKind::DeadlineExceeded {
+            policy: "test.semantic",
+        }
+    );
+
+    let elements = element_count as u64;
+    let expected_work = (left.byte_len() + right.byte_len()) as u64
+        + 2 * (elements + 2)
+        + 4 * (elements + 1)
+        + 1
+        + elements
+        + 4 * 1024;
+    assert_eq!(
+        budget.work_used(),
+        expected_work,
+        "deadline must interrupt actual pair pushes at the 4 KiB cadence",
     );
 }
 
