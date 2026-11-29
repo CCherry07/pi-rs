@@ -30,6 +30,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 time = "0.3"
 tokio = { workspace = true, features = ["io-util", "process"] }
+tokio-util.workspace = true
 
 [dev-dependencies]
 rmcp = { version = "=3.3.0", default-features = false, features = ["client", "macros", "server", "transport-child-process", "transport-streamable-http-server"] }

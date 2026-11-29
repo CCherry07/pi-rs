@@ -19,12 +19,18 @@ mod library;
 mod login;
 mod naming;
 mod output_schema;
+#[allow(dead_code)] // Prepared privately for the Task 11 pi-owned MCP cutover.
+mod peer;
 mod plugin;
 mod policy;
 #[allow(dead_code)] // Prepared privately for the Task 11 pi-owned MCP cutover.
 mod protocol;
 mod resources;
 mod result;
+#[allow(dead_code)] // Prepared privately for the Task 11 pi-owned MCP cutover.
+mod service;
+#[allow(dead_code)] // Prepared privately for the Task 11 pi-owned MCP cutover.
+mod subscription;
 
 mod supervisor;
 

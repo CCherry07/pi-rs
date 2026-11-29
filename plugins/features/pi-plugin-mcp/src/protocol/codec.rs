@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use pi_core::json::{JsonBudget, JsonDocument, JsonError, JsonKind, JsonPolicy};
+use pi_core::json::{JsonBudget, JsonDocument, JsonError, JsonKind, JsonPolicy, JsonWriter};
 
 use super::model::{McpEnvelope, McpErrorData, McpIncoming, McpRequestId};
 
@@ -99,6 +99,30 @@ impl McpProtocolCodec {
         let incoming = self.decode_document(document, &mut budget, true)?;
         budget.checkpoint()?;
         Ok(incoming)
+    }
+
+    /// Decodes one already validated request-ID value under the protocol policy.
+    pub(crate) fn decode_request_id(
+        &self,
+        document: &JsonDocument,
+    ) -> Result<McpRequestId, McpProtocolError> {
+        let mut budget = JsonBudget::start(self.policies.message, self.inherited_deadline)?;
+        let id = decode_id(document, &mut budget)?;
+        budget.checkpoint()?;
+        Ok(id)
+    }
+
+    /// Creates one canonical numeric request ID without a recursive JSON bridge.
+    pub(crate) fn numeric_request_id(&self, value: i64) -> Result<McpRequestId, McpProtocolError> {
+        let budget = JsonBudget::start(self.policies.message, self.inherited_deadline)?;
+        let mut writer = JsonWriter::new(budget);
+        writer.number_lexeme(&value.to_string())?;
+        let (document, budget) = writer.finish_with_budget()?;
+        budget.checkpoint()?;
+        Ok(McpRequestId::Number {
+            value,
+            raw: document,
+        })
     }
 
     fn decode_document(
