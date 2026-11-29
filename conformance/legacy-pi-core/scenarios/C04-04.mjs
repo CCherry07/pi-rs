@@ -36,11 +36,19 @@ function prepareLegacy(version) {
     const source = join(sandbox.cwd, `legacy-v${version}.jsonl`);
     await writeFile(source, legacyFixture(version, sandbox.cwd));
     return {
-      stdin: Buffer.from(`${JSON.stringify({
-        type: "switch_session",
-        id: `legacy-v${version}`,
-        sessionPath: source,
-      })}\n`),
+      arguments: ["--session-dir", sandbox.sessionDir],
+      stdin: Buffer.from([
+        JSON.stringify({
+          type: "switch_session",
+          id: `legacy-v${version}`,
+          sessionPath: source,
+        }),
+        JSON.stringify({
+          type: "get_state",
+          id: `state-v${version}`,
+        }),
+        "",
+      ].join("\n")),
     };
   };
 }

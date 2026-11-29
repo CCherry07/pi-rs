@@ -174,6 +174,13 @@ struct BlockingResumeFactory {
     started: Arc<tokio::sync::Notify>,
 }
 
+#[derive(Clone)]
+struct GatedResumeFactory {
+    inner: TestFactory,
+    started: Arc<tokio::sync::Notify>,
+    resume: Arc<tokio::sync::Notify>,
+}
+
 struct PreparedSwitchProbe {
     path: PathBuf,
     store: SessionStore,
@@ -271,6 +278,20 @@ impl SessionGenerationFactory for BlockingResumeFactory {
             self.started.notify_one();
             std::future::pending::<()>().await;
             unreachable!("cancelled resume preparation must never complete")
+        }
+        self.inner.prepare_generation(request).await
+    }
+}
+
+#[async_trait]
+impl SessionGenerationFactory for GatedResumeFactory {
+    async fn prepare_generation(
+        &self,
+        request: SessionGenerationRequest,
+    ) -> Result<PreparedSessionGeneration, SessionError> {
+        if request.reason == SessionStartReason::Resume {
+            self.started.notify_one();
+            self.resume.notified().await;
         }
         self.inner.prepare_generation(request).await
     }
@@ -883,6 +904,60 @@ async fn dropping_a_legacy_resume_transition_removes_the_stage_and_keeps_current
     assert_eq!(session.path(), current_path);
     assert_eq!(managed_jsonl_paths(&managed), Vec::<PathBuf>::new());
     assert_eq!(std::fs::read(&source).unwrap(), source_bytes);
+    manager.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn public_legacy_resume_completes_after_its_request_future_is_dropped() {
+    let root = tempfile::tempdir().unwrap();
+    let managed = root.path().join("managed");
+    let selected = root.path().join("selected");
+    std::fs::create_dir_all(&managed).unwrap();
+    std::fs::create_dir_all(&selected).unwrap();
+    let source = selected.join("legacy.jsonl");
+    let source_bytes = write_legacy_resume_fixture(&source, 3);
+    let current_path = managed.join("current.jsonl");
+    let started = Arc::new(tokio::sync::Notify::new());
+    let resume = Arc::new(tokio::sync::Notify::new());
+    let inner = TestFactory::new();
+    let manager = MultiSessionManager::new(GatedResumeFactory {
+        inner: inner.clone(),
+        started: Arc::clone(&started),
+        resume: Arc::clone(&resume),
+    });
+    let session = manager
+        .create_session(pi_session::CreateSessionOptions::new(
+            root.path(),
+            &current_path,
+        ))
+        .await
+        .unwrap();
+    let original = session.current();
+    let mut replacements = session.subscribe();
+    let request = tokio::spawn({
+        let session = session.clone();
+        let source = source.clone();
+        async move { session.resume_session(source).await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(1), started.notified())
+        .await
+        .expect("legacy resume preparation started");
+    assert_eq!(managed_jsonl_paths(&managed).len(), 1);
+
+    request.abort();
+    assert!(request.await.unwrap_err().is_cancelled());
+    resume.notify_one();
+
+    tokio::time::timeout(std::time::Duration::from_secs(1), replacements.changed())
+        .await
+        .expect("detached legacy resume published")
+        .unwrap();
+    assert!(original.is_closed());
+    assert_ne!(session.path(), current_path);
+    assert_ne!(session.path(), source);
+    assert!(session.path().exists());
+    assert_eq!(std::fs::read(&source).unwrap(), source_bytes);
+    assert_eq!(inner.notices().len(), 1);
     manager.shutdown().await.unwrap();
 }
 

@@ -363,7 +363,15 @@ impl AgentSession {
     /// The notice is delivered to active frontend subscribers and is not
     /// written into the session log.
     pub fn notify_plugin(&self, message: String, level: crate::NoticeLevel) {
-        self.events.publish_extension_notice(message, level);
+        self.publish_plugin_notice(message, level);
+    }
+
+    pub(crate) fn publish_plugin_notice(
+        &self,
+        message: String,
+        level: crate::NoticeLevel,
+    ) -> crate::RevisionedAgentSessionEvent {
+        self.events.publish_extension_notice(message, level)
     }
 
     pub(crate) fn plugin_driver(&self) -> &PluginDriver {

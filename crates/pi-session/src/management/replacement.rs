@@ -374,6 +374,13 @@ pub(super) struct SessionSlotState {
     submission_abort_epoch: Arc<AtomicU64>,
     pub(super) closed: AtomicBool,
     replacement: std::sync::Mutex<ReplacementCancellationState>,
+    pub(super) replacement_notice: std::sync::Mutex<Option<ReplacementNotice>>,
+}
+
+#[derive(Clone)]
+pub(super) struct ReplacementNotice {
+    pub(super) epoch: u64,
+    pub(super) event: crate::RevisionedAgentSessionEvent,
 }
 
 #[derive(Default)]
@@ -442,6 +449,7 @@ enum ResolvedSessionTarget {
 struct PreparedSessionCandidate {
     session: PreparedAgentSession,
     staged_import: Option<StagedSessionImport>,
+    activation_notice: Option<(NoticeLevel, String)>,
 }
 
 impl PreparedSessionCandidate {
@@ -450,9 +458,14 @@ impl PreparedSessionCandidate {
         let Self {
             session,
             staged_import,
+            activation_notice,
         } = self;
         debug_assert!(staged_import.is_none());
-        session.activate(event).await
+        let session = session.activate(event).await;
+        if let Some((level, message)) = activation_notice {
+            session.notify_plugin(message, level);
+        }
+        session
     }
 
     fn validate_publication(&self) -> Result<(), SessionError> {
@@ -631,12 +644,16 @@ impl SessionSlot {
         let PreparedSessionCandidate {
             session: prepared,
             staged_import,
+            activation_notice,
         } = candidate;
         if let Some(seed) = initial_context {
             prepared.session().initialize_isolated_context(seed)?;
         }
         let session = prepared.activate(start_event).await;
         let slot = Self::from_parts(session, factory, generation_overlay, runtime_scope);
+        if let Some((level, message)) = activation_notice {
+            slot.session().notify_plugin(message, level);
+        }
         if let Some(staged_import) = staged_import {
             staged_import.commit();
         }
@@ -716,11 +733,22 @@ impl SessionSlot {
         }
     }
 
-    fn publish(&self, next: Arc<AgentSession>, runtime_scope: LiveRuntimeScopeId) {
+    fn publish(
+        &self,
+        next: Arc<AgentSession>,
+        runtime_scope: LiveRuntimeScopeId,
+        activation_notice: Option<(NoticeLevel, String)>,
+    ) {
+        let mut replacement_notice = self
+            .state
+            .replacement_notice
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Bind before publication: observers may submit immediately.
         if let Some(owner) = self.session().generation_owner() {
             next.bind_generation_owner(owner);
         }
+        let mut epoch = 0;
         self.current.send_modify(|current| {
             // Replacement owns the manager's lifecycle gate. Publish the scope
             // only with the validated session, never while preparing its candidate.
@@ -729,7 +757,11 @@ impl SessionSlot {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = runtime_scope;
             *current = next;
-            self.state.epoch.fetch_add(1, Ordering::Release);
+            epoch = self.state.epoch.fetch_add(1, Ordering::Release) + 1;
+        });
+        *replacement_notice = activation_notice.map(|(level, message)| ReplacementNotice {
+            epoch,
+            event: self.session().publish_plugin_notice(message, level),
         });
     }
 
@@ -961,6 +993,7 @@ impl SessionSlot {
         let PreparedSessionCandidate {
             session: prepared,
             staged_import,
+            activation_notice,
         } = candidate;
         debug_assert!(staged_import.is_none());
         current
@@ -970,7 +1003,7 @@ impl SessionSlot {
             })
             .await;
         let next = prepared.activate(start_event).await;
-        self.publish(next, runtime_scope);
+        self.publish(next, runtime_scope, activation_notice);
         Ok(AgentSessionReplacement::Replaced)
     }
 
@@ -1083,10 +1116,11 @@ impl SessionSlot {
         let PreparedSessionCandidate {
             session: prepared,
             staged_import,
+            activation_notice,
         } = candidate;
         current.shutdown_with(shutdown).await;
         let next = prepared.activate(start).await;
-        self.publish(next, runtime_scope);
+        self.publish(next, runtime_scope, activation_notice);
         if let Some(staged_import) = staged_import {
             staged_import.commit();
         }
@@ -1176,10 +1210,6 @@ impl SessionSlot {
                 return Err(PreparedSessionGeneration::rollback(activations, error));
             }
         };
-        let mut prepared = prepared;
-        if let Some((level, message)) = activation_notice {
-            prepared = prepared.with_activation_notice(level, message);
-        }
         let session = prepared.session();
         for binding in session_bindings {
             binding(Arc::clone(&session));
@@ -1188,6 +1218,7 @@ impl SessionSlot {
             Ok(PreparedSessionCandidate {
                 session: prepared,
                 staged_import,
+                activation_notice,
             })
         } else {
             Ok(PreparedSessionCandidate {
@@ -1197,6 +1228,7 @@ impl SessionSlot {
                     }
                 }),
                 staged_import,
+                activation_notice,
             })
         }
     }

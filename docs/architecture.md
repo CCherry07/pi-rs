@@ -4203,7 +4203,9 @@ validation, emits old `session_shutdown`, emits
 new `session_start`, and only then publishes the new session through a Tokio watch channel.
 Cancellation before the manager lifecycle gate is acquired performs no preparation. After
 acquisition, ordinary caller cancellation drops only the caller's result while the guarded
-replacement finishes publication. Manager shutdown is different: its manager-wide signal cancels
+replacement finishes publication, including staged Legacy resume work. Direct internal transition
+futures retain ordinary cancellation semantics, so dropping one before publication releases its
+candidate and rolls back any owned stage. Manager shutdown is different: its manager-wide signal cancels
 and rolls back an unpublished replacement before shutdown waits for that same gate, preventing an
 active replacement-generation startup hook from deadlocking process exit. Explicit per-session close
 uses a slot-local signal with the same pre-gate ordering and cannot be bypassed by a replacement that
@@ -4261,7 +4263,15 @@ transition. A coding-agent v1-v3 source is staged through the same History impor
 a UUID-named v4 file beside the current managed journal, while startup open uses the selected
 source's directory. Generation preparation receives the staged store and path. The source stays
 unchanged, rollback removes the destination before publication, successful publication commits it,
-and activation emits a transient notice naming the source version, source, and v4 destination.
+and replacement publication emits a transient notice naming the source version, source, and v4
+destination. The exact order is `old session_shutdown → new session_start → watch publication →
+migration notice → stage commit`. The slot records the revisioned notice for that replacement epoch
+under the same publication gate used by `SessionObservation`: an observer crossing generations
+returns its replacement reset first, then receives that transient notice exactly once, while an
+observer created after publication starts from the current snapshot without replaying it. Candidate
+activation commit, `session_start`, and watch publication have no error return after validation.
+Per-session close or manager shutdown can still cancel and roll back the activated, unpublished
+candidate while `session_start` is pending.
 Current v4 resume continues to open the selected path directly without a migration notice.
 
 This ownership is a deliberate Rust plugin-first decomposition of Pi's

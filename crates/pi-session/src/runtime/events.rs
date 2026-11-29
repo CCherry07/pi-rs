@@ -506,8 +506,14 @@ impl AgentSessionEventHub {
         );
     }
 
-    pub(crate) fn publish_extension_notice(&self, message: String, level: NoticeLevel) {
-        self.publish(AgentSessionEvent::PluginNotice { message, level }, |_| {});
+    pub(crate) fn publish_extension_notice(
+        &self,
+        message: String,
+        level: NoticeLevel,
+    ) -> RevisionedAgentSessionEvent {
+        let event = AgentSessionEvent::PluginNotice { message, level };
+        let revision = self.publish(event.clone(), |_| {});
+        RevisionedAgentSessionEvent { revision, event }
     }
 
     pub(crate) fn publish_thinking(&self, level: ThinkingLevel, agent: AgentStateSnapshot) {
@@ -587,7 +593,11 @@ impl AgentSessionEventHub {
         );
     }
 
-    fn publish(&self, event: AgentSessionEvent, update: impl FnOnce(&mut AgentSessionSnapshot)) {
+    fn publish(
+        &self,
+        event: AgentSessionEvent,
+        update: impl FnOnce(&mut AgentSessionSnapshot),
+    ) -> u64 {
         let mut snapshot = self
             .snapshot
             .write()
@@ -596,16 +606,15 @@ impl AgentSessionEventHub {
         snapshot.revision = snapshot.revision.saturating_add(1);
         // Revision assignment and publication have the same order, including
         // concurrent queue, shell and plugin producers.
-        let event = RevisionedAgentSessionEvent {
-            revision: snapshot.revision,
-            event,
-        };
+        let revision = snapshot.revision;
+        let event = RevisionedAgentSessionEvent { revision, event };
         let dispatch = self.observers.enqueue(&event);
         let _ = self.sender.send(event);
         drop(snapshot);
         if dispatch {
             self.observers.dispatch();
         }
+        revision
     }
 }
 
