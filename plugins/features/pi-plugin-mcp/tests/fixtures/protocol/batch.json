@@ -1,0 +1,6 @@
+[
+  {"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"batch","progress":1,"_meta":{"index":0}}},
+  {"jsonrpc":"2.0","id":"batch-result","result":{"structuredContent":{"ordered":[3,2,1]},"_meta":{"index":1}}},
+  {"jsonrpc":"2.0","id":17,"method":"ping","x-unknown":{"spacing" : [ true , false ]}},
+  {"jsonrpc":"2.0","id":"batch-error","error":{"code":-32603,"message":"failed","data":{"index":3}}}
+]

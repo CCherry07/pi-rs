@@ -21,6 +21,8 @@ mod naming;
 mod output_schema;
 mod plugin;
 mod policy;
+#[allow(dead_code)] // Prepared privately for the Task 11 pi-owned MCP cutover.
+mod protocol;
 mod resources;
 mod result;
 
