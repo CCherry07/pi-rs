@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { access, lstat, open, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 
 import {
   ProcessCancelledError,
@@ -470,6 +471,46 @@ function copyInput(value) {
   fail("ERR_PRODUCT_INPUT", "Scenario stdin must be a string or Uint8Array");
 }
 
+function copyRpcSteps(value, { allowControls = false } = {}) {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value) || value.length === 0) {
+    fail("ERR_PRODUCT_INPUT", "Scenario rpcSteps must be a non-empty array");
+  }
+  let sends = 0;
+  const steps = value.map((step, index) => {
+    if (!isPlainObject(step)) {
+      fail("ERR_PRODUCT_INPUT", `Scenario rpcSteps[${index}] must be an object`);
+    }
+    const keys = Object.keys(step);
+    if (keys.length === 1 && keys[0] === "control") {
+      if (!allowControls || typeof step.control !== "function") {
+        fail("ERR_PRODUCT_INPUT", `Scenario rpcSteps[${index}].control is unavailable`);
+      }
+      return Object.freeze({ control: step.control });
+    }
+    if (keys.some((key) => key !== "send" && key !== "waitFor") || !Object.hasOwn(step, "waitFor")) {
+      fail("ERR_PRODUCT_INPUT", `Scenario rpcSteps[${index}] must use send and waitFor fields`);
+    }
+    const waitFor = copyJson(step.waitFor, `Scenario rpcSteps[${index}].waitFor`);
+    if (!isPlainObject(waitFor) || Object.keys(waitFor).length === 0) {
+      fail("ERR_PRODUCT_INPUT", `Scenario rpcSteps[${index}].waitFor must be a non-empty object`);
+    }
+    if (Object.values(waitFor).some((entry) => entry !== null && typeof entry === "object")) {
+      fail("ERR_PRODUCT_INPUT", `Scenario rpcSteps[${index}].waitFor values must be scalar`);
+    }
+    const send = step.send === undefined
+      ? undefined
+      : copyJson(step.send, `Scenario rpcSteps[${index}].send`);
+    if (send !== undefined && !isPlainObject(send)) {
+      fail("ERR_PRODUCT_INPUT", `Scenario rpcSteps[${index}].send must be an object`);
+    }
+    if (send !== undefined) sends += 1;
+    return Object.freeze({ ...(send === undefined ? {} : { send }), waitFor });
+  });
+  if (sends === 0) fail("ERR_PRODUCT_INPUT", "Scenario rpcSteps must send at least one command");
+  return Object.freeze(steps);
+}
+
 function copyLimit(value, label, defaultValue) {
   const selected = value ?? defaultValue;
   if (!Number.isSafeInteger(selected) || selected < 0) {
@@ -490,12 +531,21 @@ function scenarioSnapshot(scenario, sandboxEnvironment) {
   if (!isPlainObject(scenario)) fail("ERR_PRODUCT_INPUT", "Product scenario must be an object");
   const cell = copyCell(scenario.cell);
   if (!PRODUCT_MODES.has(scenario.mode)) fail("ERR_PRODUCT_MODE", "Product scenario mode is unsupported");
+  const stdin = copyInput(scenario.stdin);
+  const rpcSteps = copyRpcSteps(scenario.rpcSteps);
+  if (stdin !== undefined && rpcSteps !== undefined) {
+    fail("ERR_PRODUCT_INPUT", "Scenario stdin and rpcSteps are mutually exclusive");
+  }
+  if (rpcSteps !== undefined && scenario.mode !== "rpc") {
+    fail("ERR_PRODUCT_INPUT", "Scenario rpcSteps require RPC mode");
+  }
   return Object.freeze({
     cell,
     mode: scenario.mode,
     arguments: Object.freeze(copyArguments(scenario.arguments)),
     environment: Object.freeze(copyEnvironment(scenario.environment, sandboxEnvironment)),
-    stdin: copyInput(scenario.stdin),
+    stdin,
+    rpcSteps,
     timeoutMs: copyLimit(scenario.timeoutMs, "Scenario timeoutMs", 30_000),
     maxOutputBytes: copyLimit(scenario.maxOutputBytes, "Scenario maxOutputBytes", 1024 * 1024),
     signal: copySignal(scenario.signal),
@@ -509,14 +559,25 @@ function mergePrepared(snapshot, prepared, sandboxEnvironment) {
     arguments: Object.freeze(copyArguments(snapshot.arguments)),
     environment: Object.freeze(copyEnvironment(snapshot.environment, sandboxEnvironment)),
     stdin: copyInput(snapshot.stdin),
+    rpcSteps: copyRpcSteps(snapshot.rpcSteps, { allowControls: true }),
     signal: copySignal(snapshot.signal),
     prepare: undefined,
   };
   if (prepared === undefined) return Object.freeze(base);
   if (!isPlainObject(prepared)) fail("ERR_PRODUCT_INPUT", "Scenario prepare() must return an object");
-  const allowed = new Set(["arguments", "environment", "stdin", "timeoutMs", "maxOutputBytes", "signal"]);
+  const allowed = new Set(["arguments", "environment", "stdin", "rpcSteps", "timeoutMs", "maxOutputBytes", "signal"]);
   const extra = Object.keys(prepared).find((key) => !allowed.has(key));
   if (extra !== undefined) fail("ERR_PRODUCT_INPUT", "Scenario prepare() returned an unsupported field");
+  const stdin = prepared.stdin === undefined ? base.stdin : copyInput(prepared.stdin);
+  const rpcSteps = prepared.rpcSteps === undefined
+    ? base.rpcSteps
+    : copyRpcSteps(prepared.rpcSteps, { allowControls: true });
+  if (stdin !== undefined && rpcSteps !== undefined) {
+    fail("ERR_PRODUCT_INPUT", "Prepared stdin and rpcSteps are mutually exclusive");
+  }
+  if (rpcSteps !== undefined && base.mode !== "rpc") {
+    fail("ERR_PRODUCT_INPUT", "Prepared rpcSteps require RPC mode");
+  }
   return Object.freeze({
     ...base,
     arguments: prepared.arguments === undefined
@@ -529,7 +590,8 @@ function mergePrepared(snapshot, prepared, sandboxEnvironment) {
           base.environment,
           copyEnvironment(prepared.environment, sandboxEnvironment),
         )),
-    stdin: prepared.stdin === undefined ? base.stdin : copyInput(prepared.stdin),
+    stdin,
+    rpcSteps,
     timeoutMs: prepared.timeoutMs === undefined
       ? base.timeoutMs
       : copyLimit(prepared.timeoutMs, "Prepared timeoutMs", base.timeoutMs),
@@ -619,6 +681,7 @@ function resultFromBounded(details, snapshot, bounded, status, spawn) {
     argv: [...details.publicArgvPrefix, ...descriptor.flags, ...snapshot.arguments],
     cwd: "scenario-cwd",
     stdinBytes: snapshot.stdin === undefined ? 0 : Buffer.byteLength(snapshot.stdin),
+    rpcStepCount: snapshot.rpcSteps?.length ?? 0,
     outcome,
     stdout: bounded.stdout,
     stderr: bounded.stderr,
@@ -630,6 +693,84 @@ function resultFromBounded(details, snapshot, bounded, status, spawn) {
     ...(spawn === undefined ? {} : { spawn }),
   };
   return deepFreeze(result);
+}
+
+function matchesRecord(record, expected) {
+  return isPlainObject(record) && Object.entries(expected).every(
+    ([key, value]) => Object.is(record[key], value),
+  );
+}
+
+function createRpcSequenceDriver(steps) {
+  const decoder = new StringDecoder("utf8");
+  const records = [];
+  let buffered = "";
+  let parseError;
+  let waiter;
+
+  const publish = (record) => {
+    records.push(record);
+    if (waiter !== undefined && matchesRecord(record, waiter.expected)) {
+      const current = waiter;
+      waiter = undefined;
+      current.resolve(record);
+    }
+  };
+  const parseLines = (text) => {
+    buffered += text;
+    while (true) {
+      const newline = buffered.indexOf("\n");
+      if (newline < 0) return;
+      const line = buffered.slice(0, newline).replace(/\r$/u, "");
+      buffered = buffered.slice(newline + 1);
+      if (line.length === 0) continue;
+      try {
+        publish(JSON.parse(line));
+      } catch (error) {
+        parseError = error;
+        if (waiter !== undefined) {
+          const current = waiter;
+          waiter = undefined;
+          current.reject(error);
+        }
+      }
+    }
+  };
+  const waitFor = (expected) => {
+    if (parseError !== undefined) return Promise.reject(parseError);
+    const existing = records.find((record) => matchesRecord(record, expected));
+    if (existing !== undefined) return Promise.resolve(existing);
+    if (waiter !== undefined) throw new Error("RPC sequence cannot wait for two records concurrently");
+    const deferred = Promise.withResolvers();
+    waiter = { expected, ...deferred };
+    return deferred.promise;
+  };
+  const writeCommand = (child, command) => new Promise((resolve, reject) => {
+    child.stdin.write(`${JSON.stringify(command)}\n`, (error) => {
+      if (error) reject(error);
+      else resolve();
+    });
+  });
+
+  return {
+    onStdout(chunk) {
+      parseLines(decoder.write(chunk));
+    },
+    async drive(child) {
+      const closed = new Promise((_, reject) => {
+        child.once("close", () => reject(new Error("Product closed before the RPC sequence completed")));
+      });
+      for (const step of steps) {
+        if (step.control !== undefined) {
+          await step.control();
+          continue;
+        }
+        const observed = waitFor(step.waitFor);
+        if (step.send !== undefined) await writeCommand(child, step.send);
+        await Promise.race([observed, closed]);
+      }
+    },
+  };
 }
 
 export function getProductResultEvidence(result) {
@@ -684,6 +825,9 @@ export async function runPreparedProductScenario(driver, handle, sandbox, regist
   let spawn;
   const stdout = boundedBytes(snapshot.maxOutputBytes);
   const stderr = boundedBytes(snapshot.maxOutputBytes);
+  const rpcSequence = snapshot.rpcSteps === undefined
+    ? undefined
+    : createRpcSequenceDriver(snapshot.rpcSteps);
   try {
     // Portable pathname launch retains one inherent interval from this final identity check to spawn.
     const fresh = await reverifyDriver(details);
@@ -694,11 +838,15 @@ export async function runPreparedProductScenario(driver, handle, sandbox, regist
       cwd: sandbox.cwd,
       env: childEnvironment,
       input: snapshot.stdin,
+      drive: rpcSequence?.drive,
       timeoutMs: snapshot.timeoutMs,
       maxOutputBytes: snapshot.maxOutputBytes,
       signal: snapshot.signal,
       registry,
-      onStdout: (chunk) => stdout.append(chunk),
+      onStdout: (chunk) => {
+        stdout.append(chunk);
+        rpcSequence?.onStdout(chunk);
+      },
       onStderr: (chunk) => stderr.append(chunk),
     });
   } catch (error) {

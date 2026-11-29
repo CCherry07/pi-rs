@@ -147,37 +147,56 @@ async function runGit(root, arguments_) {
 function fakeProductSource(endpoint, direct = false) {
   const source = `
 import { writeFileSync } from "node:fs";
+import { createInterface } from "node:readline";
 
-const chunks = [];
-for await (const chunk of process.stdin) chunks.push(chunk);
-if (process.env.SPAWN_SENTINEL) writeFileSync(process.env.SPAWN_SENTINEL, ${JSON.stringify(endpoint)});
-const report = {
-  endpoint: ${JSON.stringify(endpoint)},
-  argv: process.argv.slice(2),
-  cwd: process.cwd(),
-  stdin: Buffer.concat(chunks).toString("base64"),
-  env: {
-    path: process.env.PATH ?? null,
-    marker: process.env.TEST_MARKER ?? null,
-    binding: process.env.PI_RS_NATIVE_BINDING ?? null,
-    fakeCredentialPresent: process.env.FAKE_API_KEY !== undefined,
-    semanticValue: process.env.SEMANTIC_VALUE ?? null,
-    volatileValue: process.env.VOLATILE_VALUE ?? null,
-  },
-};
 const behavior = process.env.FIXTURE_BEHAVIOR;
-if (behavior === "truncate") {
-  process.stdout.write("x".repeat(512));
-} else if (behavior === "invalid-utf8") {
-  process.stdout.write(Buffer.from([0xff, 0x00, 0x61]));
+if (behavior === "rpc-sequence") {
+  let firstCompleted = false;
+  const lines = createInterface({ input: process.stdin });
+  for await (const line of lines) {
+    const command = JSON.parse(line);
+    if (command.id === "first") {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      firstCompleted = true;
+    }
+    process.stdout.write(JSON.stringify({
+      type: "response",
+      id: command.id,
+      command: command.type,
+      success: command.id !== "second" || firstCompleted,
+    }) + "\\n");
+  }
 } else {
-  process.stdout.write(JSON.stringify(report) + "\\n");
+  const chunks = [];
+  for await (const chunk of process.stdin) chunks.push(chunk);
+  if (process.env.SPAWN_SENTINEL) writeFileSync(process.env.SPAWN_SENTINEL, ${JSON.stringify(endpoint)});
+  const report = {
+    endpoint: ${JSON.stringify(endpoint)},
+    argv: process.argv.slice(2),
+    cwd: process.cwd(),
+    stdin: Buffer.concat(chunks).toString("base64"),
+    env: {
+      path: process.env.PATH ?? null,
+      marker: process.env.TEST_MARKER ?? null,
+      binding: process.env.PI_RS_NATIVE_BINDING ?? null,
+      fakeCredentialPresent: process.env.FAKE_API_KEY !== undefined,
+      semanticValue: process.env.SEMANTIC_VALUE ?? null,
+      volatileValue: process.env.VOLATILE_VALUE ?? null,
+    },
+  };
+  if (behavior === "truncate") {
+    process.stdout.write("x".repeat(512));
+  } else if (behavior === "invalid-utf8") {
+    process.stdout.write(Buffer.from([0xff, 0x00, 0x61]));
+  } else {
+    process.stdout.write(JSON.stringify(report) + "\\n");
+  }
+  if (behavior === "nonzero") {
+    process.stderr.write("fixture nonzero\\n");
+    process.exitCode = 7;
+  }
+  if (behavior === "timeout") setInterval(() => {}, 60_000);
 }
-if (behavior === "nonzero") {
-  process.stderr.write("fixture nonzero\\n");
-  process.exitCode = 7;
-}
-if (behavior === "timeout") setInterval(() => {}, 60_000);
 `;
   if (!direct) return source;
   return `#!${process.execPath}\n${source}`;
@@ -1176,6 +1195,88 @@ test("concrete product drivers use explicit artifacts and preserve mode identity
     } finally {
       if (previousBinding === undefined) delete process.env.PI_RS_NATIVE_BINDING;
       else process.env.PI_RS_NATIVE_BINDING = previousBinding;
+    }
+  });
+});
+
+test("RPC step sequences wait for declared product records before sending the next command", async () => {
+  await withTemporaryProducts(async ({ root, drivers }) => {
+    const sandbox = await createScenarioSandbox({
+      root: join(root, "rpc-sequence-sandbox"),
+      cellKey: "rpc-sequence",
+    });
+    const registry = new ProcessRegistry();
+    try {
+      const scenario = scenarioFor(dualCell("rust-standalone"), {
+        mode: "rpc",
+        environment: { FIXTURE_BEHAVIOR: "rpc-sequence" },
+        stdin: undefined,
+        rpcSteps: [
+          {
+            send: { type: "first", id: "first" },
+            waitFor: { type: "response", id: "first", success: true },
+          },
+          {
+            send: { type: "second", id: "second" },
+            waitFor: { type: "response", id: "second", success: true },
+          },
+        ],
+      });
+      const result = await runProductScenario(
+        drivers["rust-standalone"],
+        scenario,
+        sandbox,
+        registry,
+      );
+      assert.deepEqual(
+        result.stdout.trim().split("\n").map((line) => JSON.parse(line).id),
+        ["first", "second"],
+      );
+    } finally {
+      await registry.closeAll("RPC sequence test complete");
+      await sandbox.dispose();
+    }
+  });
+});
+
+test("prepared RPC step sequences can release a deterministic fixture barrier", async () => {
+  await withTemporaryProducts(async ({ root, drivers }) => {
+    const sandbox = await createScenarioSandbox({
+      root: join(root, "rpc-control-sandbox"),
+      cellKey: "rpc-control",
+    });
+    const registry = new ProcessRegistry();
+    let released = false;
+    try {
+      const scenario = scenarioFor(dualCell("rust-standalone"), {
+        mode: "rpc",
+        environment: { FIXTURE_BEHAVIOR: "rpc-sequence" },
+        stdin: undefined,
+        prepare: async () => ({
+          rpcSteps: [
+            {
+              send: { type: "first", id: "first" },
+              waitFor: { type: "response", id: "first", success: true },
+            },
+            { control: async () => { released = true; } },
+            {
+              send: { type: "second", id: "second" },
+              waitFor: { type: "response", id: "second", success: true },
+            },
+          ],
+        }),
+      });
+      const result = await runProductScenario(
+        drivers["rust-standalone"],
+        scenario,
+        sandbox,
+        registry,
+      );
+      assert.equal(result.outcome.status, "exited");
+      assert.equal(released, true);
+    } finally {
+      await registry.closeAll("RPC control test complete");
+      await sandbox.dispose();
     }
   });
 });

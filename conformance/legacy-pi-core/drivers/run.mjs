@@ -290,6 +290,7 @@ function copyProductInput(value, cell) {
       ? Object.freeze(Object.assign(Object.create(null), value.environment))
       : value.environment,
     stdin: value.stdin instanceof Uint8Array ? Buffer.from(value.stdin) : value.stdin,
+    rpcSteps: value.rpcSteps,
     timeoutMs: value.timeoutMs,
     maxOutputBytes: value.maxOutputBytes,
     signal: value.signal,
@@ -381,6 +382,7 @@ function validateScenario(value, label) {
     "arguments",
     "environment",
     "stdin",
+    "rpcSteps",
     "timeoutMs",
     "maxOutputBytes",
     "signal",

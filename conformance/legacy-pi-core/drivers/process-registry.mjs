@@ -39,6 +39,16 @@ export class ProcessCancelledError extends Error {
   }
 }
 
+export class ProcessInputError extends Error {
+  constructor(message, { cause, result, cleanupErrors = [] } = {}) {
+    super(message, { cause });
+    this.name = "ProcessInputError";
+    this.code = "ERR_PROCESS_INPUT";
+    this.result = result;
+    this.cleanupErrors = Object.freeze([...cleanupErrors]);
+  }
+}
+
 function collectCleanupErrors(error) {
   return error instanceof AggregateError ? [...error.errors] : [error];
 }
@@ -52,6 +62,12 @@ function validateSpawnSpec(spec) {
   }
   if (spec.args !== undefined && !Array.isArray(spec.args)) {
     throw new TypeError("Process arguments must be an array");
+  }
+  if (spec.drive !== undefined && typeof spec.drive !== "function") {
+    throw new TypeError("Process input driver must be a function");
+  }
+  if (spec.drive !== undefined && spec.input !== undefined) {
+    throw new TypeError("Process input and input driver are mutually exclusive");
   }
 }
 
@@ -448,9 +464,6 @@ export async function runBounded(spec) {
     if (!didSpawn) spawnError = error;
   });
 
-  if (spec.input === undefined) child.stdin.end();
-  else child.stdin.end(spec.input);
-
   let completedOutcome;
   const completed = new Promise((resolve) => {
     child.once("close", (code, childSignal) => resolve({ exitCode: code, signal: childSignal }));
@@ -458,6 +471,18 @@ export async function runBounded(spec) {
     completedOutcome = outcome;
     return outcome;
   });
+  const inputFailed = spec.drive === undefined
+    ? new Promise(() => {})
+    : Promise.resolve()
+      .then(() => spec.drive(child))
+      .then(() => {
+        child.stdin.end();
+        return new Promise(() => {});
+      }, (error) => ({ inputError: error }));
+  if (spec.drive === undefined) {
+    if (spec.input === undefined) child.stdin.end();
+    else child.stdin.end(spec.input);
+  }
   let timeout;
   const deadline =
     spec.timeoutMs === undefined
@@ -475,16 +500,18 @@ export async function runBounded(spec) {
           if (spec.signal.aborted) abortListener();
           else spec.signal.addEventListener("abort", abortListener, { once: true });
         });
-  const firstOutcome = await Promise.race([completed, deadline, cancelled]);
+  const firstOutcome = await Promise.race([completed, deadline, cancelled, inputFailed]);
 
   if (timeout) clearTimeout(timeout);
   if (abortListener) spec.signal.removeEventListener("abort", abortListener);
 
   let cleanupErrors = [];
-  if (firstOutcome.timeout || firstOutcome.cancelled) {
+  if (firstOutcome.timeout || firstOutcome.cancelled || firstOutcome.inputError) {
     const reason = firstOutcome.timeout
       ? `timeout after ${spec.timeoutMs} ms`
-      : firstOutcome.reason;
+      : firstOutcome.cancelled
+        ? firstOutcome.reason
+        : firstOutcome.inputError;
     cleanupErrors = await collectRegistryCleanupErrors(reason);
   }
   if (spawnError) {
@@ -494,6 +521,13 @@ export async function runBounded(spec) {
     throw new ProcessSpawnError("Process could not be spawned", {
       cause: spawnError,
       result: buildResult(),
+      cleanupErrors,
+    });
+  }
+  if (firstOutcome.inputError) {
+    throw new ProcessInputError("Process input driver failed", {
+      cause: firstOutcome.inputError,
+      result: buildResult(child.exitCode, child.signalCode),
       cleanupErrors,
     });
   }
