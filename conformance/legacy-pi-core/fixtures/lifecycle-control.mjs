@@ -14,6 +14,7 @@ export const LIFECYCLE_BARRIER_NAMES = Object.freeze([
   "beforePublish",
   "descendantAcquiring",
   "mutationSubmitted",
+  "cleanupStarted",
 ]);
 
 export const LIFECYCLE_RESOURCE_KINDS = Object.freeze([
@@ -135,7 +136,12 @@ function isLockFile(name) {
 }
 
 function isPartialFile(name) {
-  return name.endsWith(".partial") || name.includes(".partial.") || name.startsWith(".partial-");
+  return (
+    name.endsWith(".partial") ||
+    name.includes(".partial.") ||
+    name.startsWith(".partial-") ||
+    name.endsWith(".tmp")
+  );
 }
 
 async function walkInventoryRoot(root, found) {
@@ -225,7 +231,9 @@ export async function createLifecycleControl({ registry, roots = [] } = {}) {
     phase: "pending",
     arrival: deferred(),
   }]));
+  const mutationResult = deferred();
   const resources = Object.fromEntries(LIFECYCLE_RESOURCE_KINDS.map((kind) => [kind, new Map()]));
+  let mutationResultReported = false;
   let closePromise;
 
   const transitionResource = (state, kind, id) => {
@@ -276,6 +284,7 @@ export async function createLifecycleControl({ registry, roots = [] } = {}) {
     for (const barrier of barriers.values()) {
       if (barrier.phase === "pending") barrier.arrival.reject(error);
     }
+    if (!mutationResultReported) mutationResult.reject(error);
   };
 
   const server = createServer((socket) => {
@@ -359,6 +368,31 @@ export async function createLifecycleControl({ registry, roots = [] } = {}) {
         }
         return;
       }
+      if (record.type === "mutationResult") {
+        try {
+          if (mutationResultReported) {
+            throw lifecycleError(
+              "ERR_LIFECYCLE_DUPLICATE_TRANSITION",
+              "Lifecycle mutation result was already reported",
+            );
+          }
+          if (record.outcome !== "accepted" && record.outcome !== "rejected") {
+            throw lifecycleError("ERR_LIFECYCLE_PROTOCOL", "Lifecycle mutation outcome is invalid");
+          }
+          if (record.outcome === "rejected" && (typeof record.message !== "string" || record.message.length === 0)) {
+            throw lifecycleError("ERR_LIFECYCLE_PROTOCOL", "Rejected lifecycle mutation requires a message");
+          }
+          const result = record.outcome === "accepted"
+            ? Object.freeze({ outcome: "accepted" })
+            : Object.freeze({ outcome: "rejected", message: record.message });
+          mutationResultReported = true;
+          mutationResult.resolve(result);
+          sendResponse({ type: "ack", requestId: record.requestId });
+        } catch (error) {
+          respondError(record.requestId, error);
+        }
+        return;
+      }
       respondError(
         record.requestId,
         lifecycleError("ERR_LIFECYCLE_PROTOCOL", `Unknown lifecycle control record: ${record.type}`),
@@ -403,6 +437,7 @@ export async function createLifecycleControl({ registry, roots = [] } = {}) {
   const control = {
     descriptor,
     environment: Object.freeze({ [CONTROL_ENVIRONMENT_KEY]: encodedDescriptor }),
+    mutationResult: mutationResult.promise,
     wait(name) {
       const barrier = barriers.get(name);
       if (barrier === undefined) {
@@ -552,6 +587,9 @@ export async function connectLifecycleControl(descriptorInput, { clientId = `cli
     },
     resource(state, kind, id) {
       return request({ type: "resource", state, kind, id }, "ack").then(() => undefined);
+    },
+    mutationResult(result) {
+      return request({ type: "mutationResult", ...result }, "ack").then(() => undefined);
     },
     close() {
       if (!closePromise) {

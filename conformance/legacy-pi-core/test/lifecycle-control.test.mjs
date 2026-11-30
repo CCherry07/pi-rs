@@ -6,6 +6,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { mkdtemp, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { createJiti } from "../../../packages/pi/node_modules/jiti/lib/jiti.mjs";
 
 import {
   LIFECYCLE_BARRIER_NAMES,
@@ -15,7 +16,14 @@ import {
 } from "../fixtures/lifecycle-control.mjs";
 import { ProcessRegistry } from "../drivers/process-registry.mjs";
 import { createScenarioSandbox } from "../drivers/sandbox.mjs";
-import { loadExtensions } from "../../../legacy/pi/packages/coding-agent/src/core/extensions/loader.ts";
+
+const jiti = createJiti(import.meta.url, { interopDefault: true });
+const { ExtensionHost } = await jiti.import(fileURLToPath(
+  new URL("../../../packages/pi/src/extension-host.ts", import.meta.url),
+));
+const { parseGenerationManifest } = await jiti.import(fileURLToPath(
+  new URL("../../../packages/pi/src/extension-protocol.ts", import.meta.url),
+));
 
 function setImmediatePromise() {
   return new Promise((resolve) => setImmediate(resolve));
@@ -186,8 +194,23 @@ test("resource snapshots preserve registered, closing, and closed inventories", 
   });
 });
 
-test("the lifecycle extension reaches runtime barriers without using product output", async (t) => {
-  await withControl(t, "extension", async ({ control }) => {
+test("session .tmp files remain partial resources through removal", async (t) => {
+  await withControl(t, "tmp-partial", async ({ control, sandbox }) => {
+    const sessionTempPath = join(sandbox.cwd, "session.json.tmp");
+    await writeFile(sessionTempPath, "partial session");
+
+    const present = await control.snapshot();
+    assert.deepEqual(present.registered.partialFiles, [sessionTempPath]);
+
+    await unlink(sessionTempPath);
+    const removed = await control.snapshot();
+    assert.deepEqual(removed.registered.partialFiles, []);
+    assert.deepEqual(removed.closed.partialFiles, [sessionTempPath]);
+  });
+});
+
+test("the current extension host exposes accepted mutation and retirement evidence", async (t) => {
+  await withControl(t, "extension-host", async ({ control }) => {
     const extensionPath = fileURLToPath(
       new URL("../fixtures/lifecycle-extension.ts", import.meta.url),
     );
@@ -198,45 +221,229 @@ test("the lifecycle extension reaches runtime barriers without using product out
       else process.env.PI_CONFORMANCE_LIFECYCLE_CONTROL = previous;
     });
 
-    const loading = loadExtensions([extensionPath], process.cwd());
+    const host = new ExtensionHost();
+    const preparing = host.dispatch(JSON.stringify({
+      type: "prepareGeneration",
+      request: {
+        projectTrusted: true,
+        extensionPaths: [extensionPath],
+        mode: "print",
+      },
+    }));
     await control.candidatePrepared;
     await control.release("candidatePrepared");
-    const loaded = await loading;
-    assert.deepEqual(loaded.errors, []);
-    assert.equal(loaded.extensions.length, 1);
-    const extension = loaded.extensions[0];
+    const manifest = parseGenerationManifest(await preparing);
+    t.after(() => host.dispatch(JSON.stringify({
+      type: "retireGeneration",
+      generationId: manifest.generationId,
+    })));
 
-    const starting = extension.handlers.get("session_start")[0](
-      { reason: "startup" },
-      { sessionManager: { getSessionId: () => "extension-session" } },
-    );
+    const sessionRegistrationIds = manifest.sessionPlugins.map((plugin) => plugin.id);
+    const callbackIds = [
+      ...manifest.agentPlugins.flatMap((plugin) => [
+        ...plugin.tools.flatMap((tool) => [tool.callbackId, tool.prepareCallbackId].filter(Boolean)),
+        ...plugin.commands.map((command) => command.callbackId),
+        ...plugin.hooks.map((hook) => hook.callbackId),
+      ]),
+      ...manifest.providerPlugins.flatMap((plugin) => plugin.hooks.map((hook) => hook.callbackId)),
+      ...manifest.sessionPlugins.flatMap((plugin) => plugin.hooks.map((hook) => hook.callbackId)),
+    ];
+    assert.equal(sessionRegistrationIds.length, 1);
+    assert.equal(callbackIds.length, 4);
+    for (const id of sessionRegistrationIds) {
+      await control.resource("registered", "sessionRegistrations", id);
+    }
+    for (const id of callbackIds) {
+      await control.resource("registered", "callbackIds", id);
+    }
+
+    const sessionHooks = manifest.sessionPlugins.flatMap((plugin) => plugin.hooks);
+    const startHook = sessionHooks.find((hook) => hook.name === "session_start");
+    const beforeForkHook = sessionHooks.find((hook) => hook.name === "session_before_fork");
+    const shutdownHook = sessionHooks.find((hook) => hook.name === "session_shutdown");
+    const mutationCommand = manifest.agentPlugins
+      .flatMap((plugin) => plugin.commands)
+      .find((command) => command.name === "lifecycle-mutation");
+    assert.ok(startHook);
+    assert.ok(beforeForkHook);
+    assert.ok(shutdownHook);
+    assert.ok(mutationCommand);
+
+    const starting = host.dispatch(JSON.stringify({
+      type: "invoke",
+      invocation: {
+        invocationId: "lifecycle-session-start",
+        generationId: manifest.generationId,
+        callbackId: startHook.callbackId,
+        kind: "sessionHook",
+        payload: { event: { type: "session_start", reason: "startup" }, context: {} },
+      },
+    }));
     await control.candidateActivated;
     await control.release("candidateActivated");
     await control.beforePublish;
     await control.release("beforePublish");
     await starting;
 
-    const acquiring = extension.handlers.get("session_before_fork")[0]();
+    const acquiring = host.dispatch(JSON.stringify({
+      type: "invoke",
+      invocation: {
+        invocationId: "lifecycle-before-fork",
+        generationId: manifest.generationId,
+        callbackId: beforeForkHook.callbackId,
+        kind: "sessionHook",
+        payload: { event: { type: "session_before_fork" }, context: {} },
+      },
+    }));
     await control.descendantAcquiring;
     await control.release("descendantAcquiring");
     await acquiring;
 
-    const mutation = extension.commands.get("lifecycle-mutation").handler();
+    const notifications = [];
+    const mutation = host.dispatch(JSON.stringify({
+      type: "invoke",
+      invocation: {
+        invocationId: "lifecycle-mutation",
+        generationId: manifest.generationId,
+        callbackId: mutationCommand.callbackId,
+        kind: "command",
+        payload: { arguments: "", context: {} },
+      },
+    }), {
+      query: () => "null",
+      notify: (operation) => notifications.push(JSON.parse(operation)),
+      request: async () => "null",
+    });
     await control.mutationSubmitted;
     await control.release("mutationSubmitted");
+    assert.deepEqual(await control.mutationResult, { outcome: "accepted" });
     await mutation;
+    assert.deepEqual(notifications, [{
+      type: "registerMcpServer",
+      extensionPath,
+      name: "lifecycle-fixture",
+      config: { command: "unused", enabled: false },
+    }]);
 
     const registered = await control.snapshot();
-    assert.deepEqual(registered.registered.sessionRegistrations, ["extension-session"]);
-    assert.equal(registered.registered.callbackIds.length >= 4, true);
+    assert.deepEqual(registered.registered.sessionRegistrations, sessionRegistrationIds);
+    assert.deepEqual(registered.registered.callbackIds, [...callbackIds].sort());
 
-    await extension.handlers.get("session_shutdown")[0]();
+    const shuttingDown = host.dispatch(JSON.stringify({
+      type: "invoke",
+      invocation: {
+        invocationId: "lifecycle-session-shutdown",
+        generationId: manifest.generationId,
+        callbackId: shutdownHook.callbackId,
+        kind: "sessionHook",
+        payload: { event: { type: "session_shutdown", reason: "quit" }, context: {} },
+      },
+    }));
+    await control.cleanupStarted;
+    for (const id of sessionRegistrationIds) {
+      await control.resource("closing", "sessionRegistrations", id);
+    }
+    for (const id of callbackIds) {
+      await control.resource("closing", "callbackIds", id);
+    }
+    const cleaning = await control.snapshot();
+    assert.deepEqual(cleaning.closing.sessionRegistrations, sessionRegistrationIds);
+    assert.deepEqual(cleaning.closing.callbackIds, [...callbackIds].sort());
+    await assertPending(shuttingDown, "session shutdown completed before cleanup inspection");
+    await control.release("cleanupStarted");
+    await shuttingDown;
+
+    const beforeRetirement = await control.snapshot();
+    assert.deepEqual(beforeRetirement.closing.sessionRegistrations, sessionRegistrationIds);
+    assert.deepEqual(beforeRetirement.closing.callbackIds, [...callbackIds].sort());
+    assert.deepEqual(beforeRetirement.closed.sessionRegistrations, []);
+    assert.deepEqual(beforeRetirement.closed.callbackIds, []);
+
+    await host.dispatch(JSON.stringify({
+      type: "retireGeneration",
+      generationId: manifest.generationId,
+    }));
+    await assert.rejects(host.dispatch(JSON.stringify({
+      type: "invoke",
+      invocation: {
+        invocationId: "lifecycle-after-retirement",
+        generationId: manifest.generationId,
+        callbackId: startHook.callbackId,
+        kind: "sessionHook",
+        payload: { event: { type: "session_start", reason: "reload" }, context: {} },
+      },
+    })), /retired/);
+    for (const id of sessionRegistrationIds) {
+      await control.resource("closed", "sessionRegistrations", id);
+    }
+    for (const id of callbackIds) {
+      await control.resource("closed", "callbackIds", id);
+    }
     const closed = await control.snapshot();
     assert.deepEqual(closed.registered.sessionRegistrations, []);
     assert.deepEqual(closed.closing.sessionRegistrations, []);
-    assert.deepEqual(closed.closed.sessionRegistrations, ["extension-session"]);
+    assert.deepEqual(closed.closed.sessionRegistrations, sessionRegistrationIds);
     assert.deepEqual(closed.registered.callbackIds, []);
     assert.deepEqual(closed.closing.callbackIds, []);
-    assert.equal(closed.closed.callbackIds.length >= 4, true);
+    assert.deepEqual(closed.closed.callbackIds, [...callbackIds].sort());
+  });
+});
+
+test("the current extension host exposes rejected mutation evidence", async (t) => {
+  await withControl(t, "extension-host-rejection", async ({ control }) => {
+    const extensionPath = fileURLToPath(
+      new URL("../fixtures/lifecycle-extension.ts", import.meta.url),
+    );
+    const previous = process.env.PI_CONFORMANCE_LIFECYCLE_CONTROL;
+    process.env.PI_CONFORMANCE_LIFECYCLE_CONTROL = control.environment.PI_CONFORMANCE_LIFECYCLE_CONTROL;
+    t.after(() => {
+      if (previous === undefined) delete process.env.PI_CONFORMANCE_LIFECYCLE_CONTROL;
+      else process.env.PI_CONFORMANCE_LIFECYCLE_CONTROL = previous;
+    });
+
+    const host = new ExtensionHost();
+    const preparing = host.dispatch(JSON.stringify({
+      type: "prepareGeneration",
+      request: {
+        projectTrusted: true,
+        extensionPaths: [extensionPath],
+        mode: "print",
+      },
+    }));
+    await control.candidatePrepared;
+    await control.release("candidatePrepared");
+    const manifest = parseGenerationManifest(await preparing);
+    t.after(() => host.dispatch(JSON.stringify({
+      type: "retireGeneration",
+      generationId: manifest.generationId,
+    })));
+    const mutationCommand = manifest.agentPlugins
+      .flatMap((plugin) => plugin.commands)
+      .find((command) => command.name === "lifecycle-mutation");
+    assert.ok(mutationCommand);
+
+    const mutation = host.dispatch(JSON.stringify({
+      type: "invoke",
+      invocation: {
+        invocationId: "lifecycle-mutation-rejected",
+        generationId: manifest.generationId,
+        callbackId: mutationCommand.callbackId,
+        kind: "command",
+        payload: { arguments: "", context: {} },
+      },
+    }), {
+      query: () => "null",
+      notify: () => {
+        throw new Error("owner rejected lifecycle mutation");
+      },
+      request: async () => "null",
+    });
+    await control.mutationSubmitted;
+    await control.release("mutationSubmitted");
+    assert.deepEqual(await control.mutationResult, {
+      outcome: "rejected",
+      message: "owner rejected lifecycle mutation",
+    });
+    await assert.rejects(mutation, /owner rejected lifecycle mutation/);
   });
 });

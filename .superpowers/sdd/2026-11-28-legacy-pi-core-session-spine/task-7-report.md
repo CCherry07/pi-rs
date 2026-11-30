@@ -140,3 +140,105 @@ workspace flows. Exact repository search found its definition and only caller in
 constants until those constants moved inside their owning tests. The critical graph warning remains
 recorded here. The focused lifecycle suite, the ProcessRegistry/sandbox suite, and both current
 extension-loader checks cover the executable boundaries introduced by this task.
+
+## Review fix round 1
+
+The lifecycle mutation command now waits at `mutationSubmitted` and then calls the current
+`pi.registerMcpServer()` API with a disabled fixture server. The authenticated control protocol
+publishes one immutable mutation result with an `accepted` or `rejected` outcome. Rejections retain
+the owner error message and still fail the command invocation. The Node host regression asserts the
+exact runtime notification for acceptance and the thrown owner decision for rejection.
+
+Session-registration and callback inventory comes from the current `ExtensionHost` generation
+manifest. The regression registers those observed IDs with the controller, invokes the real session
+hooks, and moves the IDs to `closing` only after the extension reaches `cleanupStarted`. Shutdown
+remains blocked while the closing snapshot is inspected. The IDs enter `closed` only after
+`retireGeneration` completes and a subsequent invocation confirms that the generation is retired.
+
+Filesystem inventory now classifies names ending in `.tmp` as partial session files. The focused
+regression observes a created `session.json.tmp` in `registered`, removes it, and then observes the
+same path in `closed`.
+
+### Fix-round TDD record
+
+The first fix-round run had four passing baseline cases and three expected failures.
+
+```text
+packages/pi/node_modules/.bin/tsx --test \
+  conformance/legacy-pi-core/test/lifecycle-control.test.mjs
+
+4 passed
+3 failed
+
+session .tmp files remain partial resources through removal
+expected session.json.tmp, received []
+
+the current extension host exposes accepted mutation and retirement evidence
+expected { outcome: "accepted" }, received undefined
+
+the current extension host exposes rejected mutation evidence
+expected { outcome: "rejected", ... }, received undefined
+```
+
+A cleanup-barrier mutation check changed the awaited barrier to a non-blocking request for one run.
+The owner closed the control socket before release and the regression failed with `EPIPE`. Restoring
+the awaited barrier returned the focused suite to green.
+
+### Fix-round verification
+
+Fresh checks on the final executable inputs passed.
+
+```text
+node --test conformance/legacy-pi-core/test/lifecycle-control.test.mjs
+7 passed
+
+node --test conformance/legacy-pi-core/test/sandbox-process.test.mjs
+22 passed
+
+packages/pi/node_modules/.bin/tsx --test \
+  packages/pi/test/extension-mcp.test.ts \
+  packages/pi/test/extension-host.test.ts
+41 passed
+
+legacy/pi/node_modules/.bin/vitest run \
+  packages/coding-agent/test/mcp-extension.test.ts \
+  packages/coding-agent/test/suite/regressions/9540-extension-loader-lazy.test.ts
+2 files passed, 30 tests passed
+
+packages/pi/node_modules/.bin/tsc --noEmit \
+  --target ES2022 --module NodeNext --moduleResolution NodeNext \
+  --skipLibCheck --types node \
+  ../../conformance/legacy-pi-core/fixtures/lifecycle-extension.ts
+passed
+
+Legacy Pi loadExtensions lifecycle mutation and cleanup check
+passed
+
+node --check conformance/legacy-pi-core/fixtures/lifecycle-control.mjs
+node --check conformance/legacy-pi-core/test/lifecycle-control.test.mjs
+passed
+```
+
+Validation used the harness-focused tier. The change affects JavaScript and TypeScript conformance
+fixtures and tests, so Rust workspace compilation, tests, and Clippy were not run.
+
+### Fix-round GitNexus analysis
+
+GitNexus was refreshed to `707dde9b` before editing. Fixture symbols returned `risk: UNKNOWN` because
+the graph did not index their definitions. Exact repository searches confirmed their definitions and
+focused callers. `ExtensionHost` context resolved its source, test importers, preparation, callback,
+MCP mutation, and retirement methods without an associated execution-flow record.
+
+Final code-level change detection completed without `partial` or `truncated` flags.
+
+```text
+Changes: 3 files, 1 symbol
+Affected processes: 601
+Risk level: critical
+Changed symbol: setImmediatePromise
+```
+
+The critical expansion is the same name-fallback collision recorded for the initial Task 7 change.
+Exact search finds `setImmediatePromise` only at its test-local definition and its single
+`assertPending` call. The focused lifecycle suite, both host implementations' MCP and loader tests,
+and the ProcessRegistry suite cover the executable boundaries changed in this round.
