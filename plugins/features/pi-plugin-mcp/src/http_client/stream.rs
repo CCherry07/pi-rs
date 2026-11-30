@@ -87,45 +87,40 @@ impl StreamRequest {
         token: Option<String>,
         dispatch: HttpDispatch,
     ) -> Result<StreamResponse, HttpError> {
-        let (request, _) = client.request(
-            Method::GET,
-            &self.uri,
-            dispatch.session.as_deref(),
-            self.cursor.as_deref(),
-            token.as_deref(),
-            dispatch.headers.clone(),
-        )?;
-        let response = request.send().await.map_err(network_error)?;
-        if response.status() == StatusCode::METHOD_NOT_ALLOWED {
-            return Err(StreamableHttpError::ServerDoesNotSupportSse);
-        }
-        check_status(
-            &response,
-            dispatch
-                .session
-                .as_deref()
-                .is_some_and(|session| !session.is_empty()),
-            RequestOrigin::Other,
-        )?;
-        let session = response
-            .headers()
-            .get(SESSION_HEADER)
-            .and_then(|value| value.to_str().ok())
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned);
-        if let (Some(observer), Some(session)) = (&self.session_observer, session.as_deref()) {
-            observer(session, dispatch.version.as_ref());
-        }
-        if content_type(&response).as_deref() != Some("text/event-stream") {
-            return Err(client_error(PiHttpClientError::protocol(
-                "Unsupported MCP GET response content type",
-            )));
-        }
+        let dispatched_session = dispatch.session.clone();
+        let version = dispatch.version.clone();
+        let observer = self.session_observer.clone().map(|observer| {
+            let version = version.clone();
+            Arc::new(move |metadata: &backend::HttpMetadata| {
+                if let Some(session) = metadata.session.as_deref() {
+                    observer(session, version.as_ref());
+                }
+            }) as Arc<dyn Fn(&backend::HttpMetadata) + Send + Sync>
+        });
+        let response = client
+            .backend()
+            .open_sse(&backend::ByteStreamRequest {
+                uri: self.uri.clone(),
+                session: dispatch.session,
+                cursor: self.cursor.clone(),
+                token,
+                headers: dispatch.headers,
+                max_event_bytes: self.max_event_bytes,
+                metadata_observer: observer,
+            })
+            .await
+            .map_err(|error| {
+                if error.status() == Some(StatusCode::METHOD_NOT_ALLOWED) {
+                    StreamableHttpError::ServerDoesNotSupportSse
+                } else {
+                    backend_error(error)
+                }
+            })?;
         Ok(StreamResponse {
-            body: sse::bounded(response, self.max_event_bytes),
-            session,
-            dispatched_session: dispatch.session,
-            version: dispatch.version,
+            body: compat_sse_stream(response.body),
+            session: response.metadata.session,
+            dispatched_session,
+            version,
         })
     }
 }

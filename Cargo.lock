@@ -3686,6 +3686,7 @@ dependencies = [
  "fs2",
  "futures",
  "http",
+ "indexmap 2.14.0",
  "oauth2",
  "pi-core",
  "pi-plugin",

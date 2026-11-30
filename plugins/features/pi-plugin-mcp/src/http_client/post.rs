@@ -124,61 +124,50 @@ impl PostRequest {
             },
             |dispatch| dispatch(),
         );
-        let (request, wire_session) = client.request(
-            Method::POST,
-            uri,
-            dispatch.session.as_deref(),
-            None,
-            auth_token.as_deref(),
-            dispatch.headers.clone(),
-        )?;
-        let origin = if discover && dispatch.session.is_none() && !wire_session {
-            RequestOrigin::DiscoverUnattached
-        } else {
-            RequestOrigin::Other
-        };
-        let request = request.json(message);
-        let response = request.send().await.map_err(network_error)?;
-        check_status(
-            &response,
-            dispatch
-                .session
-                .as_deref()
-                .is_some_and(|session| !session.is_empty()),
-            origin,
-        )?;
-        let session = response
-            .headers()
-            .get(SESSION_HEADER)
-            .and_then(|value| value.to_str().ok())
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned);
-        if let (Some(observer), Some(session)) = (session_observer, session.as_deref()) {
-            observer(session, dispatch.version.as_ref());
-        }
-        if !wants_reply {
-            // Frozen send captures successful headers before discarding a control body.
-            // Keep that metadata private; the public SDK Accepted type stays unchanged.
-            return Ok(PostResponse::Accepted(session));
-        }
-        if matches!(
-            response.status(),
-            StatusCode::ACCEPTED | StatusCode::NO_CONTENT
-        ) {
-            return Err(client_error(PiHttpClientError::missing_reply()));
-        }
-        match content_type(&response).as_deref() {
-            Some("application/json") => Ok(PostResponse::Json(
-                JsonMessages(json_body(response).await?),
-                session,
-            )),
-            Some("text/event-stream") => Ok(PostResponse::Sse(
-                sse::bounded(response, *max_sse_event_size),
-                session,
-            )),
-            _ => Err(client_error(PiHttpClientError::protocol(
-                "Unsupported MCP response content type",
-            ))),
-        }
+        let body = serde_json::to_vec(message)
+            .map_err(|_| client_error(PiHttpClientError::protocol("Invalid MCP JSON request")))?;
+        let discover_unattached =
+            discover && dispatch.session.is_none() && !has_session_header(&dispatch.headers);
+        let version = dispatch.version.clone();
+        let observer = session_observer.clone().map(|observer| {
+            Arc::new(move |metadata: &backend::HttpMetadata| {
+                if let Some(session) = metadata.session.as_deref() {
+                    observer(session, version.as_ref());
+                }
+            }) as Arc<dyn Fn(&backend::HttpMetadata) + Send + Sync>
+        });
+        let response = client
+            .backend()
+            .post_bytes(&backend::BytePostRequest {
+                uri: uri.clone(),
+                body: Arc::from(body),
+                session: dispatch.session,
+                token: auth_token,
+                headers: dispatch.headers,
+                max_event_bytes: *max_sse_event_size,
+                requires_reply: wants_reply,
+                discover_unattached,
+                metadata_observer: observer,
+            })
+            .await
+            .map_err(backend_error)?;
+        Ok(match response {
+            backend::BytePostResponse::Accepted(metadata) => {
+                PostResponse::Accepted(metadata.session)
+            }
+            backend::BytePostResponse::Json(body, metadata) => PostResponse::Json(
+                JsonMessages(compat_json_body(body.as_bytes())?),
+                metadata.session,
+            ),
+            backend::BytePostResponse::Sse(body, metadata) => {
+                PostResponse::Sse(compat_sse_stream(body), metadata.session)
+            }
+        })
     }
+}
+
+fn compat_json_body(bytes: &[u8]) -> Result<serde_json::Value, HttpError> {
+    let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
+    serde_json::from_str(&String::from_utf8_lossy(bytes))
+        .map_err(|_| client_error(PiHttpClientError::protocol("Invalid MCP JSON response")))
 }

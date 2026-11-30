@@ -10,7 +10,7 @@ use tokio::task::AbortHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::peer::{McpPeer, McpPeerChannels, McpPeerError, McpPeerHandler};
-use crate::protocol::McpIncoming;
+use crate::transport::{InboundAdmission, McpTransportIncoming};
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum McpServiceError {
@@ -42,7 +42,7 @@ impl McpService {
         driver: F,
     ) -> Self
     where
-        F: FnOnce(McpPeerChannels, mpsc::Sender<McpIncoming>, CancellationToken) -> Fut
+        F: FnOnce(McpPeerChannels, mpsc::Sender<McpTransportIncoming>, CancellationToken) -> Fut
             + Send
             + 'static,
         Fut: Future<Output = Result<(), McpPeerError>> + Send + 'static,
@@ -68,7 +68,7 @@ impl McpService {
                     incoming = inbound_rx.recv(), if inbound_open => {
                         match incoming {
                             Some(incoming) => {
-                                if let Err(error) = task_peer.route(incoming).await
+                                if let Err(error) = admit_incoming(&task_peer, incoming).await
                                     && dispatch_error.is_none()
                                 {
                                     dispatch_error = Some(error);
@@ -86,7 +86,7 @@ impl McpService {
 
             inbound_rx.close();
             while let Some(incoming) = inbound_rx.recv().await {
-                if let Err(error) = task_peer.route(incoming).await
+                if let Err(error) = admit_incoming(&task_peer, incoming).await
                     && dispatch_error.is_none()
                 {
                     dispatch_error = Some(error);
@@ -205,6 +205,46 @@ impl McpService {
     }
 }
 
+async fn admit_incoming(
+    peer: &Arc<McpPeer>,
+    incoming: McpTransportIncoming,
+) -> Result<(), McpPeerError> {
+    let McpTransportIncoming {
+        message,
+        associated_request,
+        authority,
+        admission,
+        origin,
+    } = incoming;
+    if authority
+        .as_ref()
+        .is_some_and(CancellationToken::is_cancelled)
+    {
+        if let Some(admission) = admission {
+            let _ = admission.send(Ok(InboundAdmission::Dropped));
+        }
+        return Ok(());
+    }
+    match peer
+        .route_transport(message, associated_request, origin)
+        .await
+    {
+        Ok(routed) => {
+            if let Some(admission) = admission {
+                let _ = admission.send(Ok(routed.disposition()));
+            }
+            routed.finish();
+            Ok(())
+        }
+        Err(error) => {
+            if let Some(admission) = admission {
+                let _ = admission.send(Err(error.clone()));
+            }
+            Err(error)
+        }
+    }
+}
+
 impl Drop for McpService {
     fn drop(&mut self) {
         self.peer.retire();
@@ -214,6 +254,7 @@ impl Drop for McpService {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroUsize;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -226,6 +267,7 @@ mod tests {
         McpServerRequest,
     };
     use crate::protocol::{McpIncoming, McpProtocolCodec};
+    use crate::subscription::McpSubscriptionFilter;
 
     static TEST_JSON: JsonPolicy = JsonPolicy::new(
         "mcp.service.test",
@@ -278,10 +320,13 @@ mod tests {
                                 r#"{"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{}}"#
                             };
                             inbound
-                                .send(incoming(format!(
-                                    r#"{{"jsonrpc":"2.0","id":{},"result":{result}}}"#,
-                                    std::str::from_utf8(id.as_bytes()).unwrap()
-                                )))
+                                .send(
+                                    incoming(format!(
+                                        r#"{{"jsonrpc":"2.0","id":{},"result":{result}}}"#,
+                                        std::str::from_utf8(id.as_bytes()).unwrap()
+                                    ))
+                                    .into(),
+                                )
                                 .await
                                 .unwrap();
                         }
@@ -378,10 +423,13 @@ mod tests {
                     panic!("expected request");
                 };
                 inbound
-                    .send(incoming(format!(
-                        r#"{{"jsonrpc":"2.0","id":{},"result":{{"tools":[]}}}}"#,
-                        std::str::from_utf8(id.as_bytes()).unwrap()
-                    )))
+                    .send(
+                        incoming(format!(
+                            r#"{{"jsonrpc":"2.0","id":{},"result":{{"tools":[]}}}}"#,
+                            std::str::from_utf8(id.as_bytes()).unwrap()
+                        ))
+                        .into(),
+                    )
                     .await
                     .unwrap();
                 Ok(())
@@ -391,6 +439,114 @@ mod tests {
 
         let result = request.wait().await.unwrap();
         assert_eq!(result.as_value_bytes(), br#"{"tools":[]}"#);
+        service.wait().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn response_stream_messages_keep_the_originating_request() {
+        let service = McpService::start(
+            Arc::new(Handler),
+            4,
+            4,
+            4,
+            |mut channels, inbound, cancellation| async move {
+                let Some(McpOutbound::Request { id, .. }) = channels.data_rx.recv().await else {
+                    panic!("expected subscription request");
+                };
+                let acknowledgment = format!(
+                    r#"{{"jsonrpc":"2.0","method":"notifications/subscriptions/acknowledged","params":{{"_meta":{{"io.modelcontextprotocol/subscriptionId":{}}},"notifications":{{"toolsListChanged":true}}}}}}"#,
+                    std::str::from_utf8(id.as_bytes()).unwrap()
+                );
+                inbound
+                    .send(McpTransportIncoming::associated(
+                        incoming(acknowledgment),
+                        id.clone(),
+                    ))
+                    .await
+                    .unwrap();
+                inbound
+                    .send(McpTransportIncoming::associated(
+                        incoming(format!(
+                            r#"{{"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{{"_meta":{{"io.modelcontextprotocol/subscriptionId":{}}}}}}}"#,
+                            std::str::from_utf8(id.as_bytes()).unwrap()
+                        )),
+                        id,
+                    ))
+                    .await
+                    .unwrap();
+                cancellation.cancelled().await;
+                Ok(())
+            },
+        );
+        let pending = service
+            .peer()
+            .begin_subscription(
+                McpSubscriptionFilter {
+                    tools_list_changed: Some(true),
+                    ..McpSubscriptionFilter::default()
+                },
+                NonZeroUsize::new(2).unwrap(),
+            )
+            .await
+            .unwrap();
+        let mut subscription = pending.establish(Duration::from_secs(1)).await.unwrap();
+
+        assert_eq!(
+            subscription.next().await.unwrap().unwrap().method(),
+            "notifications/tools/list_changed"
+        );
+        service.close(Duration::from_secs(1)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn inbound_admission_acknowledges_cancellation_before_and_completion_after_routing() {
+        let release_first = Arc::new(tokio::sync::Notify::new());
+        let (admissions_tx, mut admissions_rx) = tokio::sync::mpsc::unbounded_channel();
+        let service = McpService::start(Arc::new(Handler), 4, 4, 4, {
+            let release_first = release_first.clone();
+            move |mut channels, inbound, _cancellation| async move {
+                for ordinal in 0..2 {
+                    let Some(McpOutbound::Request { id, dispatch, .. }) =
+                        channels.data_rx.recv().await
+                    else {
+                        panic!("expected request")
+                    };
+                    if ordinal == 0 {
+                        release_first.notified().await;
+                    }
+                    let (incoming, admission) = McpTransportIncoming::authoritative(
+                        incoming(format!(
+                            r#"{{"jsonrpc":"2.0","id":{},"result":{{"ordinal":{ordinal}}}}}"#,
+                            std::str::from_utf8(id.as_bytes()).unwrap()
+                        )),
+                        Some(id),
+                        dispatch,
+                        None,
+                    );
+                    inbound.send(incoming).await.unwrap();
+                    admissions_tx.send(admission.await.unwrap()).unwrap();
+                }
+                Ok(())
+            }
+        });
+
+        let cancelled = service.peer().request("cancelled", None).await.unwrap();
+        drop(cancelled);
+        release_first.notify_one();
+        assert_eq!(
+            admissions_rx.recv().await.unwrap().unwrap(),
+            crate::transport::InboundAdmission::Dropped
+        );
+
+        let completed = service.peer().request("completed", None).await.unwrap();
+        assert_eq!(
+            completed.wait().await.unwrap().as_value_bytes(),
+            br#"{"ordinal":1}"#
+        );
+        assert_eq!(
+            admissions_rx.recv().await.unwrap().unwrap(),
+            crate::transport::InboundAdmission::CorrelatedCompletion
+        );
         service.wait().await.unwrap();
     }
 
@@ -495,7 +651,7 @@ mod tests {
                         .send(incoming(
                             r#"{"jsonrpc":"2.0","id":"roots","method":"roots/list","params":{}}"#
                                 .to_owned(),
-                        ))
+                        ).into())
                         .await
                         .unwrap();
                     cancellation.cancelled().await;
@@ -657,7 +813,7 @@ mod tests {
                 inbound
                     .send(incoming(
                         r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{"_meta":{"io.modelcontextprotocol/subscriptionId":99}}}"#.to_owned(),
-                    ))
+                    ).into())
                     .await
                     .unwrap();
                 cancellation.cancelled().await;

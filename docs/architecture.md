@@ -2295,8 +2295,10 @@ rotation/credential-wait timing, remaining resume/candidate
 races and bootstrap-Pong active/protocol propagation remain gaps; no additional state or private
 control channel is introduced.
 
-One private OAuth reaction coordinator retains rmcp AuthorizationManager/store as the wire/state
-owner. Plain 403 is terminal. Insufficient-scope 401/403 observes the challenge and requests sign-in
+One private OAuth reaction coordinator owns a versioned credential document, atomic revision checks,
+shared refresh flights and cleanup-token capture. The rmcp `AuthorizationManager` is confined to the
+token-exchange adapter. Normal transport settlement joins active refresh owners, and final owner drop
+aborts unfinished exchanges. Plain 403 is terminal. Insufficient-scope 401/403 observes the challenge and requests sign-in
 without refresh/replay. Other 401 can refresh once and replay after successful recovery even when
 the token text is unchanged. Failed proactive refresh falls back to the current stored token.
 Static/token-provider headers do not reactive-refresh. Host auth readiness uses the immutable effective
@@ -2369,8 +2371,8 @@ The current implementation retains the failed result for that epoch until reconn
 readiness and non-Ping recovery-time peer requests remain open acceptance work.
 No hidden SDK state, fabricated initialize/tool reply or extra HTTP worker is used. Coding disables this
 repair path in favor of its existing supervised replacement owner. A private configuration exposes
-only implemented settings, not an ignored SDK retry-policy option. Modern protocol header rules
-are validated and cached per transport session; legacy negotiated versions skip those rules.
+only implemented settings, not an ignored SDK retry-policy option. Protocol header rules apply after
+negotiation and use the raw tool-schema cache owned by that transport session.
 This implementation is under validation; the frozen ledger preserves prior failures and handoff gaps.
 
 Terminal session cleanup is a narrowly scoped freshness exception matching the frozen transport.

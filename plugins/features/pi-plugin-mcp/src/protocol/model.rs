@@ -71,6 +71,12 @@ impl McpRequestId {
         }
     }
 
+    pub(crate) fn raw(&self) -> &JsonDocument {
+        match self {
+            Self::String { raw, .. } | Self::Number { raw, .. } => raw,
+        }
+    }
+
     pub(crate) fn kind(&self) -> JsonKind {
         match self {
             Self::String { .. } => JsonKind::String,

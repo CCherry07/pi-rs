@@ -42,11 +42,64 @@ pub(crate) enum McpOutbound {
     Response {
         id: McpRequestId,
         result: JsonDocument,
+        origin: Option<McpResponseOrigin>,
     },
     Error {
         id: McpRequestId,
         error: McpHandlerError,
+        origin: Option<McpResponseOrigin>,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InboundAdmission {
+    Published,
+    CorrelatedCompletion,
+    Dropped,
+}
+
+pub(crate) struct McpRouteAdmission {
+    disposition: InboundAdmission,
+    completion_dispatch: Option<CancellationToken>,
+}
+
+impl McpRouteAdmission {
+    fn new(disposition: InboundAdmission, completion_dispatch: Option<CancellationToken>) -> Self {
+        Self {
+            disposition,
+            completion_dispatch,
+        }
+    }
+
+    pub(crate) fn disposition(&self) -> InboundAdmission {
+        self.disposition
+    }
+
+    pub(crate) fn finish(self) {
+        if let Some(dispatch) = self.completion_dispatch {
+            dispatch.cancel();
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct McpResponseOrigin {
+    session: Option<Arc<str>>,
+    protocol: Option<String>,
+}
+
+impl McpResponseOrigin {
+    pub(crate) fn new(session: Option<Arc<str>>, protocol: Option<String>) -> Self {
+        Self { session, protocol }
+    }
+
+    pub(crate) fn session(&self) -> Option<&Arc<str>> {
+        self.session.as_ref()
+    }
+
+    pub(crate) fn protocol(&self) -> Option<&str> {
+        self.protocol.as_deref()
+    }
 }
 
 /// The two independently bounded peer-to-transport lanes.
@@ -140,6 +193,7 @@ pub(crate) struct McpServerRequest {
     method: String,
     params: Option<JsonDocument>,
     cancellation: CancellationToken,
+    origin: Option<McpResponseOrigin>,
 }
 
 impl McpServerRequest {
@@ -157,6 +211,10 @@ impl McpServerRequest {
 
     pub(crate) fn cancellation(&self) -> &CancellationToken {
         &self.cancellation
+    }
+
+    pub(crate) fn origin(&self) -> Option<&McpResponseOrigin> {
+        self.origin.as_ref()
     }
 }
 
@@ -448,7 +506,8 @@ impl McpPeer {
     }
 
     pub(crate) async fn route(self: &Arc<Self>, incoming: McpIncoming) -> Result<(), McpPeerError> {
-        self.route_associated(incoming, None).await
+        self.route_transport(incoming, None, None).await?.finish();
+        Ok(())
     }
 
     pub(crate) async fn route_associated(
@@ -456,39 +515,73 @@ impl McpPeer {
         incoming: McpIncoming,
         associated_request: Option<McpRequestId>,
     ) -> Result<(), McpPeerError> {
+        self.route_transport(incoming, associated_request, None)
+            .await?
+            .finish();
+        Ok(())
+    }
+
+    pub(crate) async fn route_transport(
+        self: &Arc<Self>,
+        incoming: McpIncoming,
+        associated_request: Option<McpRequestId>,
+        origin: Option<McpResponseOrigin>,
+    ) -> Result<McpRouteAdmission, McpPeerError> {
         match incoming {
-            McpIncoming::Response { id, result, .. } => {
-                self.complete_response(&id, Ok(result));
-                Ok(())
-            }
+            McpIncoming::Response { id, result, .. } => Ok(
+                if let Some(dispatch) = self.complete_response(&id, Ok(result)) {
+                    McpRouteAdmission::new(InboundAdmission::CorrelatedCompletion, Some(dispatch))
+                } else {
+                    McpRouteAdmission::new(InboundAdmission::Dropped, None)
+                },
+            ),
             McpIncoming::Error {
                 id: Some(id),
                 error,
                 ..
-            } => {
-                self.complete_response(&id, Err(McpPeerError::Remote(Box::new(error))));
-                Ok(())
+            } => Ok(
+                if let Some(dispatch) =
+                    self.complete_response(&id, Err(McpPeerError::Remote(Box::new(error))))
+                {
+                    McpRouteAdmission::new(InboundAdmission::CorrelatedCompletion, Some(dispatch))
+                } else {
+                    McpRouteAdmission::new(InboundAdmission::Dropped, None)
+                },
+            ),
+            McpIncoming::Error { id: None, .. } => {
+                Ok(McpRouteAdmission::new(InboundAdmission::Dropped, None))
             }
-            McpIncoming::Error { id: None, .. } => Ok(()),
             McpIncoming::Notification { method, params, .. } => {
                 self.route_notification(method, params, associated_request.as_ref())
-                    .await
+                    .await?;
+                Ok(McpRouteAdmission::new(InboundAdmission::Published, None))
             }
             McpIncoming::Request {
                 id, method, params, ..
-            } => self.route_request(id, method, params),
+            } => {
+                self.route_request(id, method, params, origin)?;
+                Ok(McpRouteAdmission::new(InboundAdmission::Published, None))
+            }
             McpIncoming::Batch {
                 messages,
                 terminal_error,
                 ..
             } => {
                 for message in messages {
-                    Box::pin(self.route_associated(message, associated_request.clone())).await?;
+                    let admission = Box::pin(self.route_transport(
+                        message,
+                        associated_request.clone(),
+                        origin.clone(),
+                    ))
+                    .await?;
+                    if admission.disposition() == InboundAdmission::CorrelatedCompletion {
+                        return Ok(admission);
+                    }
                 }
                 if let Some(error) = terminal_error {
                     return Err(McpPeerError::Protocol(error.to_string()));
                 }
-                Ok(())
+                Ok(McpRouteAdmission::new(InboundAdmission::Published, None))
             }
         }
     }
@@ -528,6 +621,7 @@ impl McpPeer {
         id: McpRequestId,
         method: String,
         params: Option<JsonDocument>,
+        origin: Option<McpResponseOrigin>,
     ) -> Result<(), McpPeerError> {
         self.ensure_open()?;
         let cancellation = self.cancellation.child_token();
@@ -549,6 +643,7 @@ impl McpPeer {
                     method,
                     params,
                     cancellation,
+                    origin: origin.clone(),
                 })
                 .await;
             lock(&peer.inbound).remove(&id);
@@ -559,10 +654,12 @@ impl McpPeer {
                 Ok(result) => McpOutbound::Response {
                     id: id.clone(),
                     result,
+                    origin,
                 },
                 Err(error) => McpOutbound::Error {
                     id: id.clone(),
                     error,
+                    origin,
                 },
             };
             let _ = peer.control_tx.send(outbound).await;
@@ -695,7 +792,11 @@ impl McpPeer {
         self.timeout_request_nowait(id);
     }
 
-    fn complete_response(&self, id: &McpRequestId, result: PendingResult) {
+    fn complete_response(
+        &self,
+        id: &McpRequestId,
+        result: PendingResult,
+    ) -> Option<CancellationToken> {
         let pending = {
             let mut pending = lock(&self.pending);
             if let Some(pending) = pending.remove(id) {
@@ -714,8 +815,10 @@ impl McpPeer {
         };
         if let Some((request_id, pending)) = pending {
             self.unregister_subscription(&request_id);
-            pending.dispatch.cancel();
             let _ = pending.responder.send(result);
+            Some(pending.dispatch)
+        } else {
+            None
         }
     }
 
@@ -1314,7 +1417,7 @@ mod tests {
         .await
         .unwrap();
 
-        let McpOutbound::Response { id, result } =
+        let McpOutbound::Response { id, result, .. } =
             tokio::time::timeout(Duration::from_secs(1), channels.control_rx.recv())
                 .await
                 .unwrap()
@@ -1335,6 +1438,39 @@ mod tests {
             pending.wait().await,
             Err(McpPeerError::TransportClosed)
         ));
+    }
+
+    #[tokio::test]
+    async fn server_request_response_keeps_its_transport_origin() {
+        let handler = Arc::new(RecordingHandler::default());
+        let (peer, mut channels) = McpPeer::with_capacities(handler, 4, 4);
+        let origin = McpResponseOrigin::new(
+            Some(Arc::from("opening-session")),
+            Some("2025-03-26".to_owned()),
+        );
+
+        peer.route_transport(
+            incoming(r#"{"jsonrpc":"2.0","id":"roots","method":"roots/list","params":{}}"#),
+            None,
+            Some(origin.clone()),
+        )
+        .await
+        .unwrap();
+
+        let McpOutbound::Response {
+            id,
+            result,
+            origin: Some(response_origin),
+        } = tokio::time::timeout(Duration::from_secs(1), channels.control_rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected origin-pinned response")
+        };
+        assert_eq!(id.string_value(), Some("roots"));
+        assert_eq!(result.as_value_bytes(), br#"{"roots":[]}"#);
+        assert_eq!(response_origin, origin);
     }
 
     #[tokio::test]
@@ -1389,7 +1525,7 @@ mod tests {
         ))
         .await
         .unwrap();
-        let McpOutbound::Error { id, error } =
+        let McpOutbound::Error { id, error, .. } =
             tokio::time::timeout(Duration::from_secs(1), channels.control_rx.recv())
                 .await
                 .unwrap()

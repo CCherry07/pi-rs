@@ -31,6 +31,8 @@ mod result;
 mod service;
 #[allow(dead_code)] // Prepared privately for the Task 11 pi-owned MCP cutover.
 mod subscription;
+#[allow(dead_code)] // Prepared privately for the Task 11 pi-owned MCP cutover.
+mod transport;
 
 mod supervisor;
 

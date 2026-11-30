@@ -23,6 +23,7 @@ sse-stream = "0.2.4"
 # Match the existing provider transports; do not enable two competing rustls defaults.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 http = "1"
+indexmap.workspace = true
 oauth2 = { version = "5", default-features = false }
 url = "2"
 serde.workspace = true
