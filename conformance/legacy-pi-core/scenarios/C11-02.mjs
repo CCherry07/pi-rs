@@ -2,13 +2,19 @@ import { writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
-import { projectLifecycleCleanup } from "../fixtures/lifecycle-control.mjs";
-
 const normalizers = Object.freeze([
   "temp-paths",
   "generated-uuids",
   "timestamps",
   "loopback-ports",
+]);
+const lifecycleResourceKinds = Object.freeze([
+  "childPids",
+  "listeners",
+  "lockFiles",
+  "sessionRegistrations",
+  "callbackIds",
+  "partialFiles",
 ]);
 const runtimeEvidence = new Map();
 const regressionReferences = Object.freeze({
@@ -46,6 +52,23 @@ export function projectCloseEvidence(variant, controlSteps) {
     operation: variant,
     source: "conformance-driver",
     controlSteps: [...controlSteps],
+  };
+}
+
+function projectLifecycleCleanup(snapshots) {
+  const entries = Object.entries(snapshots ?? {});
+  const observedKinds = lifecycleResourceKinds.filter((kind) => entries.some(([, snapshot]) =>
+    ["registered", "closing", "closed"].some((state) =>
+      (snapshot?.[state]?.[kind] ?? []).length > 0)));
+  const remaining = Object.fromEntries(observedKinds.map((kind) => [
+    kind,
+    entries.flatMap(([generationId, snapshot]) => ["registered", "closing"].flatMap((state) =>
+      (snapshot?.[state]?.[kind] ?? []).map((value) => ({ generationId, state, value })))),
+  ]));
+  return {
+    complete: observedKinds.length > 0 && Object.values(remaining).every((values) => values.length === 0),
+    observedKinds,
+    remaining,
   };
 }
 

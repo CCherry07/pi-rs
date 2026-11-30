@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -97,6 +97,16 @@ test("C11 lifecycle scenarios expose the manifest variants", () => {
   assert.equal(typeof C11_01.createScenario, "function");
   assert.equal(typeof C11_02.createScenario, "function");
   assert.equal(typeof C11_03.createScenario, "function");
+});
+
+test("C11 scenario modules load from their verified bytes", async () => {
+  for (const scenarioId of ["C11-01", "C11-02", "C11-03"]) {
+    const source = await readFile(new URL(`../scenarios/${scenarioId}.mjs`, import.meta.url));
+    const namespace = await import(
+      `data:text/javascript;base64,${source.toString("base64")}#${scenarioId}`
+    );
+    assert.equal(typeof namespace[scenarioId.replaceAll("-", "_")]?.createScenario, "function");
+  }
 });
 
 test("C11-01 declares failed and concurrent replacement evidence", () => {
