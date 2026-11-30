@@ -402,10 +402,9 @@ export async function projectNavigation(result) {
     : response(records, variant, "transition") ?? response(records, variant, "resume");
   const header = await persistedHeader(after?.sessionFile);
   const parent = parentProvenance(header, before, variant);
-  const entryIds = entries.map((entry) => entry.id);
-  const sourceEntryIds = entryIds.filter((id) =>
-    ["root-user", "root-assistant"].includes(id)
-  );
+  const sourceEntryIds = entries
+    .filter((entry) => entry.type === "message")
+    .map((entry) => entry.id);
   const complete = variant !== null && completeSuccessfulResponses(records, variant);
   const transitionChanged = before !== undefined && after !== undefined
     ? before.sessionId !== after.sessionId || before.sessionFile !== after.sessionFile
@@ -421,10 +420,19 @@ export async function projectNavigation(result) {
       : variant === "session-naming"
         ? after?.sessionName === "release checkpoint"
         : variant === "fork-before-entry"
-          ? transitionChanged && sourceEntryIds.length === 0 && parent === "source-session"
+          ? transitionChanged &&
+            sourceEntryIds.length === 0 &&
+            activeLeaf === null &&
+            parent === "source-session"
           : variant === "fork-at-entry"
             ? transitionChanged &&
-              sourceEntryIds.join("\0") === ["root-user", "root-assistant"].join("\0") &&
+              sourceEntryIds.join("\0") === [
+                "root-user",
+                "root-assistant",
+                "branch-b-user",
+                "branch-b-assistant",
+              ].join("\0") &&
+              activeLeaf === "branch-b-assistant" &&
               parent === "source-session"
             : variant === "new-session"
               ? transitionChanged && parent === "parent.jsonl"

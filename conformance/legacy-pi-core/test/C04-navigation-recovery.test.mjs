@@ -255,11 +255,18 @@ test("C04-05 product scenarios expose transition path parent tree label and name
       if (variantId === "new-session") assert.equal(projected.transition.parent, "parent.jsonl");
       if (variantId === "fork-before-entry") {
         assert.deepEqual(projected.lane.sourceEntryIds, []);
+        assert.equal(projected.lane.activeLeaf, null);
         assert.equal(projected.transition.parent, "source-session");
         assert.equal(projected.transition.reason, "fork");
       }
       if (variantId === "fork-at-entry") {
-        assert.deepEqual(projected.lane.sourceEntryIds, ["root-user", "root-assistant"]);
+        assert.deepEqual(projected.lane.sourceEntryIds, [
+          "root-user",
+          "root-assistant",
+          "branch-b-user",
+          "branch-b-assistant",
+        ]);
+        assert.equal(projected.lane.activeLeaf, "branch-b-assistant");
         assert.equal(projected.transition.parent, "source-session");
         assert.equal(projected.transition.reason, "clone");
       }
@@ -274,6 +281,44 @@ test("C04-05 product scenarios expose transition path parent tree label and name
     } finally {
       await sandbox.dispose();
     }
+  }
+});
+
+test("C04-05 fork projection rejects extra copied messages and the wrong active leaf", async () => {
+  const variantId = "fork-at-entry";
+  const scenario = C04_05.createScenario({ cell: cell("C04-05", variantId) });
+  const { records, sandbox } = await runInteractiveScenario(
+    withPrepare(scenario, NavigationScenario),
+    "navigation-fork-at-extra-branch",
+  );
+  try {
+    const entriesResponse = response(records, "c04-05:fork-at-entry:entries");
+    entriesResponse.data.entries.push(
+      {
+        type: "message",
+        id: "unexpected-branch-user",
+        parentId: "root-assistant",
+        message: { role: "user", content: "unexpected branch" },
+      },
+      {
+        type: "message",
+        id: "unexpected-branch-assistant",
+        parentId: "unexpected-branch-user",
+        message: {
+          role: "assistant",
+          content: [{ type: "text", text: "unexpected answer" }],
+        },
+      },
+    );
+    entriesResponse.data.leafId = "unexpected-branch-assistant";
+    const projected = await projectNavigation({
+      endpoint: "rust-standalone",
+      outcome: { status: "exited", exitCode: 0 },
+      stdout: `${records.map(JSON.stringify).join("\n")}\n`,
+    });
+    assert.equal(projected.succeeded, false, JSON.stringify(projected));
+  } finally {
+    await sandbox.dispose();
   }
 });
 
