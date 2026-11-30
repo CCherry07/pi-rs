@@ -935,9 +935,15 @@ current_chunks_respect_logical_record_and_batch_limits
 current_format_supports_one_tombstone_key_larger_than_a_record
 current_replay_requires_one_final_commit_and_every_index
 current_replay_rejects_malformed_base64_and_length_mismatch
+current_replay_rejects_wrong_encoding_in_incomplete_prefix
+current_replay_rejects_malformed_base64_in_incomplete_prefix
+current_replay_rejects_wrong_encoded_length_in_incomplete_prefix
+current_replay_rejects_wrong_logical_length_in_incomplete_prefix
+current_replay_rejects_count_requiring_more_nonempty_quartets
 current_replay_rejects_duplicates_conflicts_and_post_commit_chunks
 branch_ending_before_commit_observes_no_transaction_writes
 selected_branch_replay_applies_only_current_committed_transactions
+delete_then_set_keeps_the_final_set
 ```
 
 - [ ] **Step 2: Run and verify RED**
@@ -952,7 +958,9 @@ Keep call/declaration heads typed and shallow. Capture arguments/replies as `Jso
 
 - [ ] **Step 4: Implement the private current store codec**
 
-Encode every write as one or more quartet-aligned base64 format-1 payload records, with ≤127 MiB payload data, ≤128 MiB complete records, and ≤704 MiB physical batch. Freeze each record as `{format:1,transactionId,index,count,encoding:"base64",payload,logicalBytes,encodedBytes,commit}`. Set `commit: true` exactly on the final payload record, including the sole record of a small transaction. Replay reads only format 1, applies complete transactions at the committed final record, tolerates an incomplete transaction only at the selected branch tip, and applies all deletes before all sets. Do not add a separate marker, previous-format reader, migration, or downgrade field.
+Encode every write as one or more quartet-aligned base64 format-1 payload records. Fields occur in the order `format`, `transactionId`, `index`, `count`, `encoding`, `payload`, `logicalBytes`, `encodedBytes`, `commit`. Require `format == 1`, `encoding == "base64"`, total record cardinality in `count`, contiguous indexes in `0..count`, and identical transaction-wide `logicalBytes` and `encodedBytes` on every record. Every payload is nonempty, at most 127 MiB of base64 text, and divisible by four. Non-final payloads contain no padding. Exactly the final index has `commit: true`, including index 0 of a one-record transaction. Require `encodedBytes` to equal the exact base64 expansion of `logicalBytes`. Require enough encoded bytes for one nonempty quartet per record and enough aggregate payload capacity for `encodedBytes`. Cap the logical transaction at 512 MiB and the physical transaction at 704 MiB.
+
+The 127 MiB limit covers payload text. The complete physical session record is capped at 128 MiB and includes the transaction data, custom-entry framing, generated IDs, parent, timestamp, and session framing. Reserve 1 MiB for those non-payload bytes. Replay reads only format 1, applies complete transactions at the committed final record, permits an incomplete transaction only at the selected branch tip, rejects reuse of a transaction ID after commit on the selected branch, and applies all deletes before all sets. Last write wins. Do not add a separate marker, previous-format reader, migration, or downgrade field.
 
 - [ ] **Step 5: Adapt the original regression fixture privately**
 
@@ -963,7 +971,20 @@ Prepare `raw_store_values_within_byte_budget_survive_selected_branch_reload_and_
 ```bash
 cargo test -p pi-plugin-codemode store::
 cargo test -p pi-plugin-codemode raw_bridge::
-cargo test -p pi-plugin-codemode current_
+cargo test -p pi-plugin-codemode current_writes_keep_one_record_transaction_shape
+cargo test -p pi-plugin-codemode current_chunks_respect_logical_record_and_batch_limits
+cargo test -p pi-plugin-codemode current_format_supports_one_tombstone_key_larger_than_a_record
+cargo test -p pi-plugin-codemode current_replay_requires_one_final_commit_and_every_index
+cargo test -p pi-plugin-codemode current_replay_rejects_malformed_base64_and_length_mismatch
+cargo test -p pi-plugin-codemode current_replay_rejects_wrong_encoding_in_incomplete_prefix
+cargo test -p pi-plugin-codemode current_replay_rejects_malformed_base64_in_incomplete_prefix
+cargo test -p pi-plugin-codemode current_replay_rejects_wrong_encoded_length_in_incomplete_prefix
+cargo test -p pi-plugin-codemode current_replay_rejects_wrong_logical_length_in_incomplete_prefix
+cargo test -p pi-plugin-codemode current_replay_rejects_count_requiring_more_nonempty_quartets
+cargo test -p pi-plugin-codemode current_replay_rejects_duplicates_conflicts_and_post_commit_chunks
+cargo test -p pi-plugin-codemode branch_ending_before_commit_observes_no_transaction_writes
+cargo test -p pi-plugin-codemode selected_branch_replay_applies_only_current_committed_transactions
+cargo test -p pi-plugin-codemode delete_then_set_keeps_the_final_set
 ```
 
 - [ ] **Step 6a: Install the pre-cutover arbitrary-JSON boundary audit**
@@ -972,11 +993,11 @@ Create a source audit with three modes:
 
 ```text
 --report   inventory every Value/raw/rmcp contract without gating the Stage 2 baseline
---abi37    reject arbitrary-JSON Value fields, generic raw→Value bridges, and rmcp model/peer/service/transport ownership in production MCP source
+--abi37    Task 11 completes this mode as the blocking current-contract source, dependency, session, MCP, OAuth, Codemode, and exact V37 symbol-set audit
 --final    additionally reject fixed-depth compatibility symbols, global JSON depth constants, production rmcp dependency, and unallowlisted Value uses
 ```
 
-The reviewed allowlist contains only trusted finite shallow schemas/tests; migration targets are never allowlisted. `--abi37` explicitly covers `ToolCall.arguments`, `ToolResult` open fields, sampling/compatibility metadata, model-operation metadata, custom-event payloads, session/custom/unknown fields, provider payloads/hooks, RPC/MCP frames, and codemode bridge/store values. Run the baseline inventory now:
+The reviewed allowlist contains only trusted finite shallow schemas and tests. Migration targets are never allowlisted. This historical task seeds the audit structure and baseline inventory. Task 11 Step 12 completes `--abi37` and makes every current contract blocking. Run the baseline inventory now.
 
 ```bash
 scripts/check-raw-json-boundaries.sh --report
@@ -1125,11 +1146,14 @@ impl PluginDriver {
 
 Individual plugin hook failures remain recorded/fail-open as today. Only host-side raw patch/frame budget or construction failures escape the driver. Add structured `Json`/closed-channel variants rather than matching formatted strings. Set `NATIVE_PLUGIN_ABI_VERSION` to 37 in the same uncommitted changeset. Rename the constructor aliases to `PluginCreateV37` and `ProviderPluginCreateV37`, and rename exported symbols to `pi_plugin_create_v37` and `pi_provider_plugin_create_v37`. Descriptor v1 remains current. Descriptor, ABI, and fingerprint rejection must occur before constructor resolution. Update `crates/pi-plugin/docs/native.md` in this step so it describes the ABI-37 names and current rejection order.
 
+Add `abi37_exports_exact_current_constructor_symbol_set`. It must prove that all four current names exist and that V26 names, every other versioned constructor alias/export, and every unsuffixed constructor alias/export are absent. Keep `PluginDescriptorFnV1` and `NativePluginDescriptorV1`. Add `rejects_mismatched_abi_before_resolving_v37_constructor` to prove rejection precedes symbol resolution.
+
 No-commit checkpoint:
 
 ```bash
 cargo check -p pi-plugin --all-targets
 cargo test -p pi-plugin --test tool_result_patch --test session_shared_values --test native_fingerprint_source
+cargo test -p pi-plugin abi37_exports_exact_current_constructor_symbol_set
 cargo test -p pi-plugin-manager rejects_mismatched_abi_before_resolving_v37_constructor
 ```
 
@@ -1189,12 +1213,40 @@ impl SessionContext {
 }
 ```
 
-Validate/encode/persist the whole batch, update state, then publish all events synchronously in record order. Preserve OPEN/SHUTTING_DOWN allowance and lazy materialization. Empty input is a no-op. Add `append_entries_returns_ids_in_record_order`, `append_entries_persists_the_complete_batch_before_the_first_event`, `failed_batch_sync_publishes_no_events_and_keeps_live_state_unchanged`, `empty_append_entries_is_a_no_op`, and `session_snapshot_preserves_the_canonical_record_handle` before connecting codemode.
+Validate and encode the complete batch before persistence. Append it under one journal/state critical section, make it durable, update live state, then publish every event synchronously in record order. Preserve OPEN/SHUTTING_DOWN allowance and lazy materialization. Empty input is a no-op. Add these named tests before connecting codemode.
+
+```text
+append_entries_injected_journal_failure_keeps_state_and_events_unchanged
+append_entries_partial_write_leaves_only_repairable_torn_tail
+failed_append_entries_publishes_no_state_or_events
+concurrent_append_entries_batches_do_not_interleave
+append_entries_is_durable_before_the_first_event
+append_entries_events_follow_record_order
+empty_append_entries_is_a_no_op
+append_entries_preserves_lazy_first_response_materialization
+append_entries_returns_ids_in_record_order
+append_entries_persists_the_complete_batch_before_the_first_event
+failed_batch_sync_publishes_no_events_and_keeps_live_state_unchanged
+session_snapshot_preserves_the_canonical_record_handle
+```
+
+The injected persistence failure and failed-sync cases must observe zero state changes and zero events. The partial-write case may leave only a tail repaired by the existing `syntax || eof` rule. The concurrency case proves whole-batch non-interleaving. The durability and event tests prove durable storage precedes the first event and event order equals record order.
 
 No-commit checkpoint:
 
 ```bash
-cargo test -p pi-session --test plugin_context
+cargo test -p pi-session --test plugin_context append_entries_injected_journal_failure_keeps_state_and_events_unchanged
+cargo test -p pi-session --test plugin_context append_entries_partial_write_leaves_only_repairable_torn_tail
+cargo test -p pi-session --test plugin_context failed_append_entries_publishes_no_state_or_events
+cargo test -p pi-session --test plugin_context concurrent_append_entries_batches_do_not_interleave
+cargo test -p pi-session --test plugin_context append_entries_is_durable_before_the_first_event
+cargo test -p pi-session --test plugin_context append_entries_events_follow_record_order
+cargo test -p pi-session --test plugin_context empty_append_entries_is_a_no_op
+cargo test -p pi-session --test plugin_context append_entries_preserves_lazy_first_response_materialization
+cargo test -p pi-session --test plugin_context append_entries_returns_ids_in_record_order
+cargo test -p pi-session --test plugin_context append_entries_persists_the_complete_batch_before_the_first_event
+cargo test -p pi-session --test plugin_context failed_batch_sync_publishes_no_events_and_keeps_live_state_unchanged
+cargo test -p pi-session --test plugin_context session_snapshot_preserves_the_canonical_record_handle
 cargo test -p pi-plugin --test session_shared_values
 ```
 
@@ -1213,20 +1265,60 @@ cargo test -p pi-plugin-openai --test responses_requests --test responses_histor
 
 - [ ] **Step 9: Switch MCP ownership to pi-owned runtime**
 
-Connect `McpConnection`/supervisor/discovery to Tasks 7–9. Implement only protocol `2026-07-28` and direct `server/discover`. Remove initialize/initialized fallback and older accepted protocol versions. Replace rmcp models/errors/service/peer/transports/subscriptions with pi-owned equivalents. Read and write only the private credential document version 1 and current `ServerAuthState` records from `auth/store.rs`. Remove `from_rmcp`/`into_rmcp` projections while preserving the 1 MiB cap, sibling lock, atomic replacement, revisions, secret redaction, vendor fields, pending authorization state, and shared refresh semantics. Preserve current HTTP recovery/cleanup behavior and stdio lifecycle. Keep rmcp only in differential fixtures until Task 12. Add `protocol_2026_07_28_is_the_only_accepted_version`, `server_discover_is_the_only_setup_lifecycle`, and `credential_document_version_one_round_trips_without_rmcp_projection`.
+Connect `McpConnection`/supervisor/discovery to Tasks 7–9. Implement only protocol `2026-07-28` and direct `server/discover`. Remove initialize/initialized fallback and older accepted protocol versions. Replace rmcp models/errors/service/peer/transports/subscriptions with pi-owned equivalents.
+
+Freeze discovery exactly. Params are an empty object. The request envelope `_meta` contains `io.modelcontextprotocol/protocolVersion`, `io.modelcontextprotocol/clientInfo`, and `io.modelcontextprotocol/clientCapabilities`, with protocol version and client capabilities required. Generic dispatch adds `progressToken` when applicable. Accept result fields `resultType`, `supportedVersions`, `capabilities`, optional `instructions`, `ttlMs`, `cacheScope`, and optional `_meta`. Read server implementation information from `_meta["io.modelcontextprotocol/serverInfo"]`. Accept only lowercase `public` or `private` cache scope. Require `supportedVersions` to contain `2026-07-28` and select only that version.
+
+Freeze transport behavior. Custom headers load first. POST overwrites `Accept` with `application/json, text/event-stream` and `Content-Type` with `application/json`. GET overwrites `Accept` with `text/event-stream`. Captured session, cursor, and OAuth state overwrite `MCP-Session-Id`, `Last-Event-Id`, and `Authorization`. Every protocol request and DELETE cleanup sends `MCP-Protocol-Version: 2026-07-28`. Per-call requests add `MCP-Method`, `MCP-Name`, and scalar `MCP-Param-*` headers. DELETE excludes per-call headers and uses only the last cached credential token. One auth rejection permits at most one coordinated refresh or sign-in replay. SSE response/common-stream replacement and its captured session/protocol metadata remain authoritative. Delayed headers cannot restore retired session state.
+
+Read and write only private credential document version 1 and current `ServerAuthState {credentials, pending}` records from `auth/store.rs`. Reject a missing version, a non-1 version, unknown fields, and unversioned or foreign document shapes. Remove `from_rmcp`/`into_rmcp` projections while preserving the 1 MiB cap, sibling lock, atomic replacement, revisions, secret redaction, ordered raw vendor token fields, pending PKCE/CSRF/issuer/scope state, and shared refresh semantics. Preserve current HTTP recovery/cleanup behavior and stdio lifecycle. Keep rmcp only in differential fixtures until Task 12.
+
+Add the following named tests.
+
+```text
+protocol_2026_07_28_is_the_only_accepted_version
+server_discover_is_the_only_setup_lifecycle
+discover_request_has_empty_params_and_required_2026_07_28_client_context_meta
+discover_response_accepts_current_fields_and_server_info_meta
+discover_rejects_missing_current_supported_version_and_invalid_cache_scope
+http_requests_apply_current_protocol_and_standard_header_precedence
+auth_rejection_replays_at_most_once_after_coordinated_refresh
+sse_replacement_preserves_authoritative_session_and_protocol_metadata
+delete_cleanup_uses_last_cached_token_and_only_cleanup_headers
+delayed_headers_cannot_restore_retired_session_state
+credential_document_rejects_missing_version
+credential_document_rejects_non_v1_version
+credential_document_rejects_unversioned_or_foreign_shapes
+credential_document_v1_golden_round_trip_preserves_vendor_fields_and_pending_state
+credential_document_version_one_round_trips_without_rmcp_projection
+credential_store_preserves_revisions_redaction_cap_lock_atomic_replace_and_shared_refresh
+```
 
 No-commit checkpoint:
 
 ```bash
 cargo check -p pi-plugin-mcp --all-targets
 cargo test -p pi-plugin-mcp
+cargo test -p pi-plugin-mcp discover_request_has_empty_params_and_required_2026_07_28_client_context_meta
+cargo test -p pi-plugin-mcp discover_response_accepts_current_fields_and_server_info_meta
+cargo test -p pi-plugin-mcp discover_rejects_missing_current_supported_version_and_invalid_cache_scope
+cargo test -p pi-plugin-mcp http_requests_apply_current_protocol_and_standard_header_precedence
+cargo test -p pi-plugin-mcp auth_rejection_replays_at_most_once_after_coordinated_refresh
+cargo test -p pi-plugin-mcp sse_replacement_preserves_authoritative_session_and_protocol_metadata
+cargo test -p pi-plugin-mcp delete_cleanup_uses_last_cached_token_and_only_cleanup_headers
+cargo test -p pi-plugin-mcp delayed_headers_cannot_restore_retired_session_state
+cargo test -p pi-plugin-mcp credential_document_rejects_missing_version
+cargo test -p pi-plugin-mcp credential_document_rejects_non_v1_version
+cargo test -p pi-plugin-mcp credential_document_rejects_unversioned_or_foreign_shapes
+cargo test -p pi-plugin-mcp credential_document_v1_golden_round_trip_preserves_vendor_fields_and_pending_state
+cargo test -p pi-plugin-mcp credential_store_preserves_revisions_redaction_cap_lock_atomic_replace_and_shared_refresh
 if rg -n 'rmcp::|RunningService|ServiceExt|StreamableHttpClientTransport|notifications/initialized|2025-03-26|2024-11-05' plugins/features/pi-plugin-mcp/src --glob '!**/tests.rs' --glob '!**/tests/**'; then exit 1; fi
 if rg -n 'from_rmcp|into_rmcp' plugins/features/pi-plugin-mcp/src/auth; then exit 1; fi
 ```
 
 - [ ] **Step 10: Switch codemode bridge and durable store**
 
-Use raw arguments/results/store values. Keep the outer Codemode result under the standard durable 128 MiB result policy. Encode every write as a format-1 transaction and append all payload records in one atomic batch. The final payload record commits the transaction. A small write is one committed record. Replay only format 1, apply complete transactions at their commit positions, and tolerate an incomplete transaction only at the selected branch tip. Enable the current selected-branch reload/reopen regression.
+Use raw arguments/results/store values. Keep the outer Codemode result under the standard durable 128 MiB result policy. Preserve every Task 10 format rule and named regression. The 127 MiB limit covers payload text within the transaction data record. The 128 MiB limit covers the complete physical session record, and the 1 MiB reserve covers every non-payload byte. Encode every write as a format-1 transaction and append all payload records in one atomic batch. The final payload record commits the transaction. A small write is one committed record. Replay only format 1, apply complete transactions at their commit positions, and tolerate an incomplete transaction only at the selected branch tip. Enable the current selected-branch reload/reopen regression.
 
 No-commit checkpoint:
 
@@ -1252,46 +1344,94 @@ scripts/check-raw-json-boundaries.sh --abi37
 
 - [ ] **Step 12: Run the blocking ABI-37 audit, atomic compile, and focused regression matrix**
 
+Complete `scripts/check-raw-json-boundaries.sh --abi37` here. This mode is the first complete current-contract audit and blocks the public cutover commit. It must prove all of the following in one non-partial run.
+
+- no arbitrary public, durable, or external contract uses `serde_json::Value`, and no generic raw-to-`Value` bridge exists
+- Pi v4 is the sole session wire path, with the current header, record, file, tail-repair, mutation-order, selected-branch, and lazy-materialization rules
+- the normal production dependency graph for `pi-plugin-mcp` has no rmcp dependency, while any temporary differential fixture is test-only and source-allowlisted
+- production MCP source has no rmcp model, credential, peer, service, transport, correlation, cancellation, subscription, or framing ownership
+- MCP accepts only `2026-07-28`, uses only direct `server/discover`, includes the exact discovery metadata/result fields, and implements the exact protocol/standard-header, auth replay, SSE replacement, and DELETE cleanup rules from Step 9
+- OAuth accepts only the private version-1 `{version, servers}` document, rejects missing/non-1/foreign shapes, has no `from_rmcp`/`into_rmcp` projection, and retains its golden vendor/pending-state representation
+- Codemode uses exactly the Task 10 format-1 field order, cardinality, index, length, base64, padding, commit, transaction-ID, 127 MiB payload-text, 128 MiB physical-record, 1 MiB framing-reserve, 512 MiB logical, and 704 MiB physical-transaction rules
+- the exact current native constructor set contains `PluginCreateV37`, `ProviderPluginCreateV37`, `pi_plugin_create_v37`, and `pi_provider_plugin_create_v37`, while V26 names, every other versioned alias/export, and every unsuffixed alias/export are absent
+- `PluginDescriptorFnV1` and `NativePluginDescriptorV1` remain current, and descriptor/ABI/fingerprint mismatch rejection precedes constructor symbol resolution
+
+The script must fail when any required positive assertion is missing. A zero-match negative scan alone is insufficient proof.
+
 ```bash
 scripts/check-raw-json-boundaries.sh --abi37
+cargo tree -p pi-core -e features -i struson
+if cargo tree -p pi-plugin-mcp -e normal --prefix none | grep -Eq '(^| )rmcp v'; then echo 'production rmcp dependency remains' >&2; exit 1; fi
 cargo check --workspace --all-targets
 cargo test -p pi-core
 cargo test -p pi-plugin --test tool_result_patch --test session_shared_values --test native_fingerprint_source
+cargo test -p pi-plugin abi37_exports_exact_current_constructor_symbol_set
 cargo test -p pi-agent
 cargo test -p pi-session --test shared_journal_ownership --test plugin_context --test transcript
+cargo test -p pi-session --test plugin_context append_entries_injected_journal_failure_keeps_state_and_events_unchanged
+cargo test -p pi-session --test plugin_context append_entries_partial_write_leaves_only_repairable_torn_tail
+cargo test -p pi-session --test plugin_context failed_append_entries_publishes_no_state_or_events
+cargo test -p pi-session --test plugin_context concurrent_append_entries_batches_do_not_interleave
+cargo test -p pi-session --test plugin_context append_entries_is_durable_before_the_first_event
+cargo test -p pi-session --test plugin_context append_entries_events_follow_record_order
+cargo test -p pi-session --test plugin_context empty_append_entries_is_a_no_op
+cargo test -p pi-session --test plugin_context append_entries_preserves_lazy_first_response_materialization
 cargo test -p pi-provider
 cargo test -p pi-rpc
 cargo test -p pi-plugin-mcp
-cargo test -p pi-plugin-mcp protocol_2026_07_28
-cargo test -p pi-plugin-mcp server_discover
-cargo test -p pi-plugin-mcp credential_document_version_one
+cargo test -p pi-plugin-mcp protocol_2026_07_28_is_the_only_accepted_version
+cargo test -p pi-plugin-mcp server_discover_is_the_only_setup_lifecycle
+cargo test -p pi-plugin-mcp discover_request_has_empty_params_and_required_2026_07_28_client_context_meta
+cargo test -p pi-plugin-mcp discover_response_accepts_current_fields_and_server_info_meta
+cargo test -p pi-plugin-mcp discover_rejects_missing_current_supported_version_and_invalid_cache_scope
+cargo test -p pi-plugin-mcp http_requests_apply_current_protocol_and_standard_header_precedence
+cargo test -p pi-plugin-mcp auth_rejection_replays_at_most_once_after_coordinated_refresh
+cargo test -p pi-plugin-mcp sse_replacement_preserves_authoritative_session_and_protocol_metadata
+cargo test -p pi-plugin-mcp delete_cleanup_uses_last_cached_token_and_only_cleanup_headers
+cargo test -p pi-plugin-mcp delayed_headers_cannot_restore_retired_session_state
+cargo test -p pi-plugin-mcp credential_document_rejects_missing_version
+cargo test -p pi-plugin-mcp credential_document_rejects_non_v1_version
+cargo test -p pi-plugin-mcp credential_document_rejects_unversioned_or_foreign_shapes
+cargo test -p pi-plugin-mcp credential_document_v1_golden_round_trip_preserves_vendor_fields_and_pending_state
+cargo test -p pi-plugin-mcp credential_document_version_one_round_trips_without_rmcp_projection
+cargo test -p pi-plugin-mcp credential_store_preserves_revisions_redaction_cap_lock_atomic_replace_and_shared_refresh
 cargo test -p pi-plugin-codemode
-cargo test -p pi-plugin-codemode current_
+cargo test -p pi-plugin-codemode current_writes_keep_one_record_transaction_shape
+cargo test -p pi-plugin-codemode current_chunks_respect_logical_record_and_batch_limits
+cargo test -p pi-plugin-codemode current_format_supports_one_tombstone_key_larger_than_a_record
+cargo test -p pi-plugin-codemode current_replay_requires_one_final_commit_and_every_index
+cargo test -p pi-plugin-codemode current_replay_rejects_malformed_base64_and_length_mismatch
+cargo test -p pi-plugin-codemode current_replay_rejects_wrong_encoding_in_incomplete_prefix
+cargo test -p pi-plugin-codemode current_replay_rejects_malformed_base64_in_incomplete_prefix
+cargo test -p pi-plugin-codemode current_replay_rejects_wrong_encoded_length_in_incomplete_prefix
+cargo test -p pi-plugin-codemode current_replay_rejects_wrong_logical_length_in_incomplete_prefix
+cargo test -p pi-plugin-codemode current_replay_rejects_count_requiring_more_nonempty_quartets
+cargo test -p pi-plugin-codemode current_replay_rejects_duplicates_conflicts_and_post_commit_chunks
+cargo test -p pi-plugin-codemode branch_ending_before_commit_observes_no_transaction_writes
+cargo test -p pi-plugin-codemode selected_branch_replay_applies_only_current_committed_transactions
+cargo test -p pi-plugin-codemode delete_then_set_keeps_the_final_set
 cargo test -p pi-coding --test integration codemode::raw_store_values_within_byte_budget_survive_selected_branch_reload_and_disk_resume
-cargo test -p pi-coding --test integration mcp_
+cargo test -p pi-coding --test integration
 cargo test -p pi-plugin-manager rejects_mismatched_abi_before_resolving_v37_constructor
 cd packages/pi && npm run check && npm test
 ```
 
-Expected outcome is an audit proving no arbitrary public/durable/external contract uses `serde_json::Value`, no generic raw→Value bridge exists, Pi v4 is the sole session wire path, and no production MCP source retains rmcp model/credential/peer/service/transport/correlation/cancellation/subscription/framing ownership. MCP tests assert only protocol `2026-07-28` with direct `server/discover`. Credential tests assert only document version 1. Codemode tests assert only format 1 with final-payload commit. Native tests assert V37 names and rejection before constructor resolution. All tests pass.
+Expected outcome is a complete current-contract audit plus the named regressions for every contract above. All commands pass.
 
 - [ ] **Step 13: Run full public-contract atom gates**
 
 ```bash
-cargo test -p pi-session pi_v4_
-cargo test -p pi-plugin-mcp protocol_2026_07_28
-cargo test -p pi-plugin-mcp server_discover
-cargo test -p pi-plugin-mcp credential_document_version_one
-cargo test -p pi-plugin-codemode current_
-cargo test -p pi-plugin-manager rejects_mismatched_abi_before_resolving_v37_constructor
+scripts/check-raw-json-boundaries.sh --abi37
 cargo fmt --all -- --check
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
+cd packages/pi && npm run check && npm test
+cd ../..
 git diff --check
 node .gitnexus/run.cjs detect-changes --scope all --repo .
 ```
 
-Any partial/truncated graph result or HIGH/CRITICAL impact outside the reviewed atom blocks commit.
+The workspace run includes every named Task 11 regression. Any partial/truncated graph result or HIGH/CRITICAL impact outside the reviewed atom blocks commit.
 
 - [ ] **Step 14: Commit the entire atom once**
 
@@ -1342,9 +1482,9 @@ rg -n 'clone_with_max_depth|to_value_with_max_depth|from_.*_with_max_depth|seman
 
 Deletion is blocked until the graph and text inventories both show only the compatibility implementation/tests targeted by this task.
 
-- [ ] **Step 1: Extend the audit with current-contract assertions**
+- [ ] **Step 1: Rerun and strengthen the complete current-contract audit**
 
-The `--final` mode must require the current contracts and reject production uses of:
+The `--final` mode first executes every positive and negative assertion from Task 11 `--abi37`. It then strengthens that complete current-contract audit by rejecting the production uses listed below.
 
 ```text
 clone_with_max_depth
@@ -1359,10 +1499,10 @@ MCP protocol versions other than 2026-07-28
 initialize/notifications/initialized MCP setup paths
 OAuth credential documents other than version 1 or rmcp credential projections
 Codemode transaction formats other than format 1 or separate commit-marker records
-native constructor aliases/exports other than V37
+V26, other versioned, or unsuffixed native constructor aliases/exports
 ```
 
-Maintain a reviewed path/symbol allowlist only for trusted shallow config/control schemas and tests.
+It must continue requiring all four exact V37 alias/export names, descriptor v1, and mismatch rejection before symbol resolution. Maintain a reviewed path/symbol allowlist only for trusted shallow config/control schemas and tests. `--final` fails if it omits or weakens any `--abi37` assertion.
 
 - [ ] **Step 2: Establish single ownership for every current contract**
 
@@ -1373,10 +1513,13 @@ Remove `serde_stacker` when no shallow typed route needs it. Remove obsolete `se
 ```bash
 scripts/check-raw-json-boundaries.sh --final
 cargo tree -p pi-core -e features -i struson
-if cargo tree --prefix none | grep -q '^rmcp '; then echo 'rmcp remains' >&2; exit 1; fi
+if cargo tree --workspace --all-features --prefix none | grep -Eq '(^| )rmcp v'; then echo 'rmcp remains' >&2; exit 1; fi
 rg -n 'serde_json::Value|\bValue\b' crates plugins apps domains bindings examples --glob '*.rs'
 if rg -n 'notifications/initialized|2025-03-26|2024-11-05|from_rmcp|into_rmcp' plugins/features/pi-plugin-mcp/src; then exit 1; fi
-if rg -n 'version: ?2|format: ?2|commit marker|PluginCreateV26|ProviderPluginCreateV26|create_v26' plugins/features/pi-plugin-codemode/src crates/pi-plugin/src crates/pi-plugin-manager/src; then exit 1; fi
+if rg -n 'version: ?2|format: ?2|commit marker' plugins/features/pi-plugin-codemode/src; then exit 1; fi
+if rg -n 'PluginCreateV26|ProviderPluginCreateV26|pi_plugin_create_v26|pi_provider_plugin_create_v26' crates/pi-plugin crates/pi-plugin-manager plugins examples; then exit 1; fi
+cargo test -p pi-plugin abi37_exports_exact_current_constructor_symbol_set
+cargo test -p pi-plugin-manager rejects_mismatched_abi_before_resolving_v37_constructor
 ```
 
 Expected outcome is that Struson has no adapter features, rmcp is absent, every remaining Value use is allowlisted and shallow, and the current session, MCP, credential, Codemode, and native contracts each have one implementation path.
@@ -1398,15 +1541,26 @@ Record benchmark output as evidence, not as a hard timing gate; correctness and 
 
 Refine the architecture/native/MCP documents for final dependency ownership, the audited shallow-Value allowlist, fuzz/benchmark evidence, Pi v4 session invariants, MCP protocol `2026-07-28` direct discovery, private OAuth credential document version 1, Codemode format-1 final-payload commit, and ABI-37 V37 symbols. The canonical raw ownership, resource policies, and product ordering were already documented inside Task 11’s atom. Historical documents may retain factual context when clearly historical.
 
-- [ ] **Step 6: Run final workspace verification**
+- [ ] **Step 6: Run complete final verification**
+
+First rerun the complete Task 11 Step 12 command block, including `--abi37`, dependency inspection, every named atomic-append, MCP discovery/header/auth/SSE/cleanup, OAuth rejection/golden-v1, Codemode format-1, and exact ABI-symbol regression. Then run all commands below. Do not replace a named regression with a broad substring filter.
 
 ```bash
-cargo test -p pi-session pi_v4_
-cargo test -p pi-plugin-mcp protocol_2026_07_28
-cargo test -p pi-plugin-mcp server_discover
-cargo test -p pi-plugin-mcp credential_document_version_one
-cargo test -p pi-plugin-codemode current_
-cargo test -p pi-plugin-manager rejects_mismatched_abi_before_resolving_v37_constructor
+scripts/check-raw-json-boundaries.sh --final
+cargo tree -p pi-core -e features -i struson
+if cargo tree --workspace --all-features --prefix none | grep -Eq '(^| )rmcp v'; then echo 'rmcp remains' >&2; exit 1; fi
+cargo fuzz run raw_json -- -runs=10000
+PI_BENCH_ITERATIONS=5 cargo bench -p pi-bench --bench raw_json
+rg -q 'Pi v4' docs/architecture.md
+rg -q '2026-07-28' docs/mcp-module-simplification.md
+rg -q 'server/discover' docs/mcp-module-simplification.md
+rg -q 'credential document version 1' docs/mcp-module-simplification.md
+rg -q 'format-1' docs/architecture.md
+rg -q 'ABI 37' crates/pi-plugin/docs/native.md
+rg -q 'PluginCreateV37' crates/pi-plugin/docs/native.md
+rg -q 'ProviderPluginCreateV37' crates/pi-plugin/docs/native.md
+rg -q 'pi_plugin_create_v37' crates/pi-plugin/docs/native.md
+rg -q 'pi_provider_plugin_create_v37' crates/pi-plugin/docs/native.md
 cargo fmt --all -- --check
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
@@ -1416,7 +1570,7 @@ git diff --check
 node .gitnexus/run.cjs detect-changes --scope all --repo .
 ```
 
-Expected: all commands pass; graph output is complete/non-truncated.
+The expected result is that both audit modes pass without weakened assertions, every named current-contract regression passes twice across Task 11 and Task 12, fuzz smoke and benchmark evidence are recorded, the three current-runtime documents contain every required contract, all workspace and Node gates pass, and graph output is complete and non-truncated. Inspect every HIGH/CRITICAL path. Treat UNKNOWN as unresolved and close it with exact text search before commit.
 
 - [ ] **Step 7: Commit cleanup**
 
@@ -1528,16 +1682,12 @@ cargo test -p pi-provider
 cargo test -p pi-rpc
 cargo test -p pi-plugin-mcp
 cargo test -p pi-plugin-codemode
-cargo test -p pi-plugin-mcp protocol_2026_07_28
-cargo test -p pi-plugin-mcp server_discover
-cargo test -p pi-plugin-mcp credential_document_version_one
-cargo test -p pi-plugin-codemode current_
 cargo test -p pi-coding --test integration raw_store_values_within_byte_budget_survive_selected_branch_reload_and_disk_resume
 cargo fuzz run raw_json -- -runs=10000
 PI_BENCH_ITERATIONS=5 cargo bench -p pi-bench --bench raw_json
 ```
 
-All correctness and allocation/byte-count assertions must pass. Benchmark timing is evidence rather than a hard threshold, but regressions in bytes copied or peak retained source bytes block the extraction.
+Rerun the complete Task 12 Step 6 audit and named-regression sequence after these package tests. All correctness and allocation/byte-count assertions must pass. Benchmark timing is evidence rather than a hard threshold, but regressions in bytes copied or peak retained source bytes block the extraction.
 
 - [ ] **Step 6: Run final gates for either decision**
 
