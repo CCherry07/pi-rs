@@ -36,4 +36,17 @@
 
 ## Next task
 
-- Task 7 adds deterministic lifecycle barriers and resource inventory snapshots for Task 8.
+## Task 7 review loop
+
+- Commit `707dde9` added authenticated loopback lifecycle barriers, named releases, and resource inventories.
+- Review round 1 found mutationSubmitted lacked a real mutation, cleanup evidence was fixture-authored, cleanup had no deterministic intermediate point, and `.tmp` files were absent.
+- Fix round 1/5 commit `5041fd0` added real MCP mutation evidence, cleanupStarted, retirement confirmation, and `.tmp` discovery. Three findings were addressed; owner cleanup evidence remained test-authored.
+- Fix round 2/5 commit `ad795e9` derived extension resources from host manifests and rejected manual closure while a generation remained active. Re-review found unowned process/listener/file states were still scriptable and cleanup was not generation-scoped.
+- Fix round 3/5 commit `dd2bcab` removed public state mutation, derives process/listener/file/extension state from owners and probes, scopes barriers and cleanup to generation identity, and proves cleanup of one generation preserves a second active generation.
+- Task 7 gates passed: lifecycle-control 8/8, sandbox 22/22, Node host 41/41, Legacy extension tests 30/30, TypeScript and syntax checks.
+- Task 7: complete (commits `93ab396..dd2bcab`, review clean).
+- Minor deferred to final branch review: confirm the final Task 8 integration exercises the Rust host lifecycle rather than relying only on direct Legacy handler calls.
+
+## Next task
+
+- Task 8 consumes Task 7 barriers for failed preparation, concurrent transitions, close trees, and provider/MCP mutation interleaving.
