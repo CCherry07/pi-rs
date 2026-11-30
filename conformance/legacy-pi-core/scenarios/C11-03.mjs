@@ -326,8 +326,10 @@ export async function prepareMutation({ sandbox, registry, cell, fixtures }) {
           evidence.mutation = await startup.mutationResult;
           if (evidence.mutation.outcome === "accepted") {
             evidence.mutationEvents.push("mcp-mutation-submitted");
-            evidence.transport = await waitForTransportMarker(transportMarker);
-            evidence.sequence.push("transport-started");
+            if (!rebuildsOnMutation) {
+              evidence.transport = await waitForTransportMarker(transportMarker);
+              evidence.sequence.push("transport-started");
+            }
           }
           evidence.sequence.push("mutation-settled");
           if (!rebuildsOnMutation) return;
@@ -348,6 +350,10 @@ export async function prepareMutation({ sandbox, registry, cell, fixtures }) {
           evidence.mutationEvents.push("mcp-candidate-prepared");
           evidence.sequence.push("mcp-candidate-prepared");
           await mcp.release("candidatePrepared");
+          if (evidence.mutation.outcome === "accepted") {
+            evidence.transport = await waitForTransportMarker(transportMarker);
+            evidence.sequence.push("transport-started");
+          }
           await provider.cleanupStarted;
           await provider.release("cleanupStarted");
           await mcp.candidateActivated;

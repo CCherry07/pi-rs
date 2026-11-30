@@ -40,7 +40,10 @@ function closedSnapshot(pid = 1234) {
   };
 }
 
-function fakeLifecycle({ mutationResult = { outcome: "accepted", mcpRegistered: true } } = {}) {
+function fakeLifecycle({
+  mutationResult = { outcome: "accepted", mcpRegistered: true },
+  onRelease = async () => {},
+} = {}) {
   const generations = new Map();
   const control = {
     roots: [],
@@ -57,7 +60,9 @@ function fakeLifecycle({ mutationResult = { outcome: "accepted", mcpRegistered: 
               mutationSubmitted: Promise.resolve(),
               mutationResult: Promise.resolve(mutationResult),
               cleanupStarted: Promise.resolve(),
-              async release() {},
+              async release(barrier) {
+                await onRelease(id, barrier);
+              },
             });
           }
           return generations.get(id);
@@ -604,17 +609,23 @@ test("C11-02 prepared variants emit their exact driver control contracts", async
 
 test("C11-03 projector returns controller-recorded mutation and publication events", async (t) => {
   await withSandbox(t, "c11-03-events", async (sandbox) => {
+    let markerPath;
     const prepared = await prepareMutation({
       sandbox,
       registry: {},
       cell: cell("C11-03", "dynamic-mutation-interleaving", "rust-node"),
-      fixtures: { "lifecycle-control": fakeLifecycle() },
+      fixtures: {
+        "lifecycle-control": fakeLifecycle({
+          async onRelease(generationId, barrier) {
+            if (generationId.endsWith(":mcp") && barrier === "candidatePrepared") {
+              await writeFile(markerPath, JSON.stringify({ pid: 999_999 }));
+            }
+          },
+        }),
+      },
     });
     assert.equal(typeof prepared.environment.PI_CONFORMANCE_MCP_MARKER, "string");
-    await writeFile(
-      prepared.environment.PI_CONFORMANCE_MCP_MARKER,
-      JSON.stringify({ pid: 999_999 }),
-    );
+    markerPath = prepared.environment.PI_CONFORMANCE_MCP_MARKER;
     await runControlSteps(prepared.rpcSteps);
     const records = [
       {
