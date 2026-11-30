@@ -6,6 +6,7 @@ import { resolve } from "node:path";
 const PROTOCOL_VERSION = 1;
 const MAX_CONTROL_BYTES = 64 * 1024;
 const CONTROL_ENVIRONMENT_KEY = "PI_CONFORMANCE_LIFECYCLE_CONTROL";
+const GENERATION_ENVIRONMENT_KEY = "PI_CONFORMANCE_LIFECYCLE_GENERATION";
 const RESOURCE_STATES = Object.freeze(["registered", "closing", "closed"]);
 
 export const LIFECYCLE_BARRIER_NAMES = Object.freeze([
@@ -88,6 +89,12 @@ function normalizeDescriptor(value) {
 function validateClientId(clientId) {
   if (typeof clientId !== "string" || clientId.length === 0 || clientId.length > 256) {
     throw lifecycleError("ERR_LIFECYCLE_CLIENT", "Lifecycle control clientId is invalid");
+  }
+}
+
+function validateGenerationId(generationId) {
+  if (typeof generationId !== "string" || generationId.length === 0 || generationId.length > 256) {
+    throw lifecycleError("ERR_LIFECYCLE_GENERATION", "Lifecycle control generationId is invalid");
   }
 }
 
@@ -219,51 +226,76 @@ export async function createLifecycleControl({ registry, roots = [] } = {}) {
   if (!registry || typeof registry.registerCloseable !== "function") {
     throw new TypeError("Lifecycle control requires a ProcessRegistry-compatible registry");
   }
-  if (!Array.isArray(roots) || roots.some((root) => typeof root !== "string" || root.length === 0)) {
-    throw new TypeError("Lifecycle inventory roots must be non-empty paths");
+  if (!Array.isArray(roots) || roots.some((root) => {
+    try {
+      validateGenerationId(root?.generationId);
+    } catch {
+      return true;
+    }
+    return typeof root?.path !== "string" || root.path.length === 0;
+  })) {
+    throw new TypeError("Lifecycle inventory roots must have generation IDs and non-empty paths");
   }
 
-  const canonicalRoots = roots.map((root) => resolve(root));
+  const canonicalRoots = new Map();
+  for (const root of roots) {
+    const paths = canonicalRoots.get(root.generationId) ?? [];
+    paths.push(resolve(root.path));
+    canonicalRoots.set(root.generationId, paths);
+  }
   const token = randomBytes(24).toString("base64url");
   const sockets = new Set();
-  const barriers = new Map(LIFECYCLE_BARRIER_NAMES.map((name) => [name, {
-    name,
-    phase: "pending",
-    arrival: deferred(),
-  }]));
-  const mutationResult = deferred();
-  const resources = Object.fromEntries(LIFECYCLE_RESOURCE_KINDS.map((kind) => [kind, new Map()]));
+  const generations = new Map();
   const ownerGenerations = new Map();
-  let mutationResultReported = false;
   let closePromise;
 
-  const transitionResource = (state, kind, id, { observed = false, ownerGenerationId } = {}) => {
+  const lifecycleGeneration = (generationId) => {
+    validateGenerationId(generationId);
+    let generation = generations.get(generationId);
+    if (generation === undefined) {
+      generation = {
+        generationId,
+        cleanupStarted: false,
+        barriers: new Map(LIFECYCLE_BARRIER_NAMES.map((name) => [name, {
+          name,
+          phase: "pending",
+          arrival: deferred(),
+        }])),
+        mutationResult: deferred(),
+        mutationResultReported: false,
+        resources: Object.fromEntries(
+          LIFECYCLE_RESOURCE_KINDS.map((kind) => [kind, new Map()]),
+        ),
+        view: undefined,
+      };
+      generations.set(generationId, generation);
+    }
+    return generation;
+  };
+  for (const generationId of canonicalRoots.keys()) lifecycleGeneration(generationId);
+
+  const transitionResource = (generationId, state, kind, id) => {
     if (!RESOURCE_STATE_SET.has(state)) {
       throw lifecycleError("ERR_LIFECYCLE_RESOURCE", `Unknown lifecycle resource state: ${state}`);
     }
     validateResource(kind, id);
+    const generation = lifecycleGeneration(generationId);
     const key = resourceKey(id);
-    const current = resources[kind].get(key);
+    const current = generation.resources[kind].get(key);
     if (state === "registered") {
       if (current !== undefined) {
         throw lifecycleError(
           "ERR_LIFECYCLE_DUPLICATE_TRANSITION",
-          `${kind} resource ${String(id)} was already registered`,
+          `${kind} resource ${String(id)} was already registered for generation ${generationId}`,
         );
       }
-      resources[kind].set(key, { id, state, ownerGenerationId });
+      generation.resources[kind].set(key, { id, state });
       return;
     }
     if (current === undefined) {
       throw lifecycleError(
         "ERR_LIFECYCLE_RESOURCE_TRANSITION",
-        `${kind} resource ${String(id)} was not registered`,
-      );
-    }
-    if (current.ownerGenerationId !== undefined && current.state !== "closed" && !observed) {
-      throw lifecycleError(
-        "ERR_LIFECYCLE_OWNER_ACTIVE",
-        `${kind} resource ${String(id)} remains owned by generation ${current.ownerGenerationId}`,
+        `${kind} resource ${String(id)} was not registered for generation ${generationId}`,
       );
     }
     if (current.state === "closed" || current.state === state) {
@@ -281,7 +313,8 @@ export async function createLifecycleControl({ registry, roots = [] } = {}) {
     current.state = state;
   };
 
-  const observePreparedGeneration = (manifest) => {
+  const observePreparedGeneration = (fixtureGenerationId, manifest) => {
+    const generation = lifecycleGeneration(fixtureGenerationId);
     if (!manifest || typeof manifest !== "object" || typeof manifest.generationId !== "string") {
       throw lifecycleError("ERR_LIFECYCLE_OWNER_OBSERVATION", "Extension host generation manifest is invalid");
     }
@@ -311,65 +344,86 @@ export async function createLifecycleControl({ registry, roots = [] } = {}) {
       ...sessionRegistrationIds.map((id) => ["sessionRegistrations", id]),
       ...callbackIds.map((id) => ["callbackIds", id]),
     ];
+    const observedKeys = new Set();
     for (const [kind, id] of observedResources) {
       validateResource(kind, id);
-      if (resources[kind].has(resourceKey(id))) {
+      const key = `${kind}:${resourceKey(id)}`;
+      if (observedKeys.has(key) || generation.resources[kind].has(resourceKey(id))) {
         throw lifecycleError(
           "ERR_LIFECYCLE_DUPLICATE_TRANSITION",
-          `${kind} resource ${String(id)} was already registered`,
+          `${kind} resource ${String(id)} was already registered for generation ${fixtureGenerationId}`,
         );
       }
+      observedKeys.add(key);
     }
 
     ownerGenerations.set(manifest.generationId, {
+      fixtureGenerationId,
       phase: "registered",
       sessionRegistrationIds,
       callbackIds,
     });
     for (const [kind, id] of observedResources) {
-      transitionResource("registered", kind, id, {
-        observed: true,
-        ownerGenerationId: manifest.generationId,
-      });
+      transitionResource(fixtureGenerationId, "registered", kind, id);
     }
   };
 
-  const transitionOwnerGeneration = (generationId, state) => {
-    const generation = ownerGenerations.get(generationId);
-    if (generation === undefined || generation.phase === state || generation.phase === "closed") return;
-    generation.phase = state;
-    for (const id of generation.sessionRegistrationIds) {
-      transitionResource(state, "sessionRegistrations", id, { observed: true });
+  const closeOwnerGeneration = (fixtureGenerationId, ownerGenerationId) => {
+    const ownerGeneration = ownerGenerations.get(ownerGenerationId);
+    if (ownerGeneration === undefined || ownerGeneration.phase === "closed") return;
+    if (ownerGeneration.fixtureGenerationId !== fixtureGenerationId) {
+      throw lifecycleError(
+        "ERR_LIFECYCLE_OWNER_OBSERVATION",
+        `Extension host generation ${ownerGenerationId} belongs to fixture generation ${ownerGeneration.fixtureGenerationId}`,
+      );
     }
-    for (const id of generation.callbackIds) {
-      transitionResource(state, "callbackIds", id, { observed: true });
+    ownerGeneration.phase = "closed";
+    for (const id of ownerGeneration.sessionRegistrationIds) {
+      closeResource(fixtureGenerationId, "sessionRegistrations", id);
+    }
+    for (const id of ownerGeneration.callbackIds) {
+      closeResource(fixtureGenerationId, "callbackIds", id);
     }
   };
 
-  const beginOwnerCleanup = () => {
-    for (const [generationId, generation] of ownerGenerations) {
-      if (generation.phase === "registered") transitionOwnerGeneration(generationId, "closing");
-    }
-  };
-
-  const closeResource = (kind, id) => {
-    const current = resources[kind].get(resourceKey(id));
+  const closeResource = (generationId, kind, id) => {
+    const current = lifecycleGeneration(generationId).resources[kind].get(resourceKey(id));
     if (current === undefined || current.state === "closed") return;
     current.state = "closed";
   };
 
-  const cancelPendingBarriers = (error) => {
-    for (const barrier of barriers.values()) {
+  const beginGenerationCleanup = (generationId) => {
+    const generation = lifecycleGeneration(generationId);
+    generation.cleanupStarted = true;
+    for (const kind of LIFECYCLE_RESOURCE_KINDS) {
+      for (const resource of generation.resources[kind].values()) {
+        if (resource.state === "registered") resource.state = "closing";
+      }
+    }
+  };
+
+  const cancelPendingGeneration = (generationId, error) => {
+    const generation = lifecycleGeneration(generationId);
+    for (const barrier of generation.barriers.values()) {
       if (barrier.phase === "pending") barrier.arrival.reject(error);
     }
-    if (!mutationResultReported) mutationResult.reject(error);
+    if (!generation.mutationResultReported) generation.mutationResult.reject(error);
+  };
+
+  const cancelPendingGenerations = (error) => {
+    for (const generationId of generations.keys()) cancelPendingGeneration(generationId, error);
   };
 
   const server = createServer((socket) => {
     sockets.add(socket);
     socket.setEncoding("utf8");
     socket.setNoDelay(true);
-    const state = { authenticated: false, buffer: "", clientId: undefined };
+    const state = {
+      authenticated: false,
+      buffer: "",
+      clientId: undefined,
+      generationId: undefined,
+    };
     const sendResponse = (record) => {
       void writeRecord(socket, record).catch(() => socket.destroy());
     };
@@ -398,21 +452,39 @@ export async function createLifecycleControl({ registry, roots = [] } = {}) {
         }
         try {
           validateClientId(record.clientId);
+          validateGenerationId(record.generationId);
         } catch (error) {
           failSocket(error);
           return;
         }
         state.authenticated = true;
         state.clientId = record.clientId;
-        sendResponse({ type: "ack", requestId: record.requestId });
+        state.generationId = record.generationId;
+        lifecycleGeneration(state.generationId);
+        sendResponse({
+          type: "ack",
+          requestId: record.requestId,
+          generationId: state.generationId,
+        });
         return;
       }
       if (!Number.isSafeInteger(record.requestId) || record.requestId < 1) {
         failSocket(lifecycleError("ERR_LIFECYCLE_PROTOCOL", "Lifecycle control requestId is invalid"));
         return;
       }
+      if (record.generationId !== state.generationId) {
+        respondError(
+          record.requestId,
+          lifecycleError(
+            "ERR_LIFECYCLE_GENERATION",
+            `Lifecycle control record generation ${String(record.generationId)} does not match ${state.generationId}`,
+          ),
+        );
+        return;
+      }
       if (record.type === "barrier") {
-        const barrier = barriers.get(record.name);
+        const generation = lifecycleGeneration(state.generationId);
+        const barrier = generation.barriers.get(record.name);
         if (barrier === undefined) {
           respondError(
             record.requestId,
@@ -434,25 +506,21 @@ export async function createLifecycleControl({ registry, roots = [] } = {}) {
         barrier.socket = socket;
         barrier.requestId = record.requestId;
         barrier.clientId = state.clientId;
-        if (barrier.name === "cleanupStarted") beginOwnerCleanup();
-        barrier.arrival.resolve(Object.freeze({ clientId: state.clientId, name: barrier.name }));
-        return;
-      }
-      if (record.type === "resource") {
-        try {
-          transitionResource(record.state, record.kind, record.id);
-          sendResponse({ type: "ack", requestId: record.requestId });
-        } catch (error) {
-          respondError(record.requestId, error);
-        }
+        if (barrier.name === "cleanupStarted") beginGenerationCleanup(state.generationId);
+        barrier.arrival.resolve(Object.freeze({
+          clientId: state.clientId,
+          generationId: state.generationId,
+          name: barrier.name,
+        }));
         return;
       }
       if (record.type === "mutationResult") {
         try {
-          if (mutationResultReported) {
+          const generation = lifecycleGeneration(state.generationId);
+          if (generation.mutationResultReported) {
             throw lifecycleError(
               "ERR_LIFECYCLE_DUPLICATE_TRANSITION",
-              "Lifecycle mutation result was already reported",
+              `Lifecycle mutation result was already reported for generation ${state.generationId}`,
             );
           }
           if (record.outcome !== "accepted" && record.outcome !== "rejected") {
@@ -464,9 +532,13 @@ export async function createLifecycleControl({ registry, roots = [] } = {}) {
           const result = record.outcome === "accepted"
             ? Object.freeze({ outcome: "accepted" })
             : Object.freeze({ outcome: "rejected", message: record.message });
-          mutationResultReported = true;
-          mutationResult.resolve(result);
-          sendResponse({ type: "ack", requestId: record.requestId });
+          generation.mutationResultReported = true;
+          generation.mutationResult.resolve(result);
+          sendResponse({
+            type: "ack",
+            requestId: record.requestId,
+            generationId: state.generationId,
+          });
         } catch (error) {
           respondError(record.requestId, error);
         }
@@ -493,81 +565,126 @@ export async function createLifecycleControl({ registry, roots = [] } = {}) {
 
   const close = () => {
     if (!closePromise) {
-      cancelPendingBarriers(lifecycleError("ERR_LIFECYCLE_CONTROL_CLOSED", "Lifecycle control closed"));
+      cancelPendingGenerations(lifecycleError(
+        "ERR_LIFECYCLE_CONTROL_CLOSED",
+        "Lifecycle control closed",
+      ));
       closePromise = closeServer(server, sockets);
     }
     return closePromise;
   };
   registry.registerCloseable(close);
 
-  const scanFiles = async () => {
+  const scanFiles = async (generationId) => {
+    const generation = lifecycleGeneration(generationId);
     const found = { lockFiles: new Set(), partialFiles: new Set() };
-    for (const root of canonicalRoots) await walkInventoryRoot(root, found);
+    for (const root of canonicalRoots.get(generationId) ?? []) {
+      await walkInventoryRoot(root, found);
+    }
     for (const kind of ["lockFiles", "partialFiles"]) {
       for (const id of found[kind]) {
-        if (!resources[kind].has(resourceKey(id))) transitionResource("registered", kind, id);
+        if (!generation.resources[kind].has(resourceKey(id))) {
+          transitionResource(
+            generationId,
+            generation.cleanupStarted ? "closing" : "registered",
+            kind,
+            id,
+          );
+        }
       }
-      for (const entry of resources[kind].values()) {
+      for (const entry of generation.resources[kind].values()) {
         if (entry.state !== "closed" && !found[kind].has(entry.id)) entry.state = "closed";
       }
     }
   };
 
+  const generationView = (generationId) => {
+    const generation = lifecycleGeneration(generationId);
+    if (generation.view !== undefined) return generation.view;
+    const view = {
+      generationId,
+      mutationResult: generation.mutationResult.promise,
+      wait(name) {
+        const barrier = generation.barriers.get(name);
+        if (barrier === undefined) {
+          return Promise.reject(lifecycleError(
+            "ERR_LIFECYCLE_UNKNOWN_BARRIER",
+            `Unknown lifecycle barrier: ${name}`,
+          ));
+        }
+        return barrier.arrival.promise;
+      },
+      async release(name) {
+        const barrier = generation.barriers.get(name);
+        if (barrier === undefined) {
+          throw lifecycleError("ERR_LIFECYCLE_UNKNOWN_BARRIER", `Unknown lifecycle barrier: ${name}`);
+        }
+        if (barrier.phase === "released") {
+          throw lifecycleError(
+            "ERR_LIFECYCLE_DUPLICATE_TRANSITION",
+            `Lifecycle barrier ${name} was already released for generation ${generationId}`,
+          );
+        }
+        if (barrier.phase !== "arrived") {
+          throw lifecycleError(
+            "ERR_LIFECYCLE_RELEASE_STATE",
+            `Lifecycle barrier ${name} has not arrived for generation ${generationId}`,
+          );
+        }
+        barrier.phase = "released";
+        await writeRecord(barrier.socket, {
+          type: "released",
+          requestId: barrier.requestId,
+          generationId,
+          name,
+        });
+      },
+    };
+    for (const name of LIFECYCLE_BARRIER_NAMES) {
+      Object.defineProperty(view, name, {
+        enumerable: true,
+        value: generation.barriers.get(name).arrival.promise,
+      });
+    }
+    generation.view = Object.freeze(view);
+    return generation.view;
+  };
+
   const control = {
     descriptor,
-    environment: Object.freeze({ [CONTROL_ENVIRONMENT_KEY]: encodedDescriptor }),
-    mutationResult: mutationResult.promise,
-    wait(name) {
-      const barrier = barriers.get(name);
-      if (barrier === undefined) {
-        return Promise.reject(lifecycleError("ERR_LIFECYCLE_UNKNOWN_BARRIER", `Unknown lifecycle barrier: ${name}`));
-      }
-      return barrier.arrival.promise;
-    },
-    async release(name) {
-      const barrier = barriers.get(name);
-      if (barrier === undefined) {
-        throw lifecycleError("ERR_LIFECYCLE_UNKNOWN_BARRIER", `Unknown lifecycle barrier: ${name}`);
-      }
-      if (barrier.phase === "released") {
-        throw lifecycleError(
-          "ERR_LIFECYCLE_DUPLICATE_TRANSITION",
-          `Lifecycle barrier ${name} was already released`,
-        );
-      }
-      if (barrier.phase !== "arrived") {
-        throw lifecycleError("ERR_LIFECYCLE_RELEASE_STATE", `Lifecycle barrier ${name} has not arrived`);
-      }
-      barrier.phase = "released";
-      await writeRecord(barrier.socket, {
-        type: "released",
-        requestId: barrier.requestId,
-        name,
+    environment(generationId) {
+      validateGenerationId(generationId);
+      return Object.freeze({
+        [CONTROL_ENVIRONMENT_KEY]: encodedDescriptor,
+        [GENERATION_ENVIRONMENT_KEY]: generationId,
       });
     },
-    trackProcess(child) {
+    generation(generationId) {
+      return generationView(generationId);
+    },
+    trackProcess(generationId, child) {
       if (!child || typeof child.once !== "function" || !Number.isSafeInteger(child.pid)) {
         throw new TypeError("Tracked lifecycle process must be a spawned child process");
       }
-      transitionResource("registered", "childPids", child.pid);
+      transitionResource(generationId, "registered", "childPids", child.pid);
       const onClose = () => {
-        closeResource("childPids", child.pid);
-        cancelPendingBarriers(lifecycleError(
+        closeResource(generationId, "childPids", child.pid);
+        cancelPendingGeneration(generationId, lifecycleError(
           "ERR_LIFECYCLE_PROCESS_EXIT",
-          `Tracked lifecycle process ${child.pid} exited before all barriers arrived`,
+          `Tracked lifecycle process ${child.pid} exited before all barriers arrived for generation ${generationId}`,
         ));
       };
       if (child.exitCode !== null || child.signalCode !== null) queueMicrotask(onClose);
       else child.once("close", onClose);
       return child;
     },
-    trackListener(listener, id) {
+    trackListener(generationId, listener, id) {
       if (!listener || typeof listener.once !== "function") {
         throw new TypeError("Tracked lifecycle listener must emit close");
       }
       validateResource("listeners", id);
-      transitionResource("registered", "listeners", id);
-      listener.once("close", () => closeResource("listeners", id));
+      transitionResource(generationId, "registered", "listeners", id);
+      listener.once("close", () => closeResource(generationId, "listeners", id));
       return listener;
     },
     trackExtensionHost(host) {
@@ -575,39 +692,53 @@ export async function createLifecycleControl({ registry, roots = [] } = {}) {
         throw new TypeError("Tracked lifecycle extension host must expose dispatch");
       }
       return Object.freeze({
-        async dispatch(rawOperation, nativeContext) {
-          const result = await host.dispatch(rawOperation, nativeContext);
-          const operation = JSON.parse(rawOperation);
-          if (operation.type === "prepareGeneration") {
-            observePreparedGeneration(JSON.parse(result));
-          } else if (operation.type === "retireGeneration") {
-            transitionOwnerGeneration(operation.generationId, "closed");
-          }
-          return result;
+        generation(fixtureGenerationId) {
+          lifecycleGeneration(fixtureGenerationId);
+          return Object.freeze({
+            async dispatch(rawOperation, nativeContext) {
+              const operation = JSON.parse(rawOperation);
+              const result = await host.dispatch(rawOperation, nativeContext);
+              if (operation.type === "prepareGeneration") {
+                observePreparedGeneration(fixtureGenerationId, JSON.parse(result));
+              } else if (operation.type === "retireGeneration") {
+                closeOwnerGeneration(fixtureGenerationId, operation.generationId);
+              }
+              return result;
+            },
+          });
         },
       });
     },
-    async resource(state, kind, id) {
-      transitionResource(state, kind, id);
+    async snapshot(generationId) {
+      await scanFiles(generationId);
+      return freezeSnapshot(lifecycleGeneration(generationId).resources);
     },
-    async snapshot() {
-      await scanFiles();
-      return freezeSnapshot(resources);
+    async assertResourceState(generationId, state, kind, id) {
+      if (!RESOURCE_STATE_SET.has(state)) {
+        throw lifecycleError("ERR_LIFECYCLE_RESOURCE", `Unknown lifecycle resource state: ${state}`);
+      }
+      validateResource(kind, id);
+      await scanFiles(generationId);
+      const resource = lifecycleGeneration(generationId).resources[kind].get(resourceKey(id));
+      if (resource?.state !== state) {
+        throw lifecycleError(
+          "ERR_LIFECYCLE_RESOURCE_STATE",
+          `${kind} resource ${String(id)} is ${resource?.state ?? "unobserved"} for generation ${generationId}, expected ${state}`,
+        );
+      }
     },
     close,
   };
-  for (const name of LIFECYCLE_BARRIER_NAMES) {
-    Object.defineProperty(control, name, {
-      enumerable: true,
-      value: barriers.get(name).arrival.promise,
-    });
-  }
   return Object.freeze(control);
 }
 
-export async function connectLifecycleControl(descriptorInput, { clientId = `client-${process.pid}` } = {}) {
+export async function connectLifecycleControl(
+  descriptorInput,
+  { clientId = `client-${process.pid}`, generationId } = {},
+) {
   const descriptor = normalizeDescriptor(descriptorInput);
   validateClientId(clientId);
+  validateGenerationId(generationId);
   const socket = createConnection({ host: descriptor.host, port: descriptor.port });
   socket.setEncoding("utf8");
   socket.setNoDelay(true);
@@ -660,7 +791,7 @@ export async function connectLifecycleControl(descriptorInput, { clientId = `cli
     const response = deferred();
     requests.set(requestId, { ...response, responseType });
     try {
-      await writeRecord(socket, { ...record, requestId });
+      await writeRecord(socket, { ...record, generationId, requestId });
     } catch (error) {
       requests.delete(requestId);
       response.reject(error);
@@ -678,11 +809,9 @@ export async function connectLifecycleControl(descriptorInput, { clientId = `cli
 
   return Object.freeze({
     clientId,
+    generationId,
     barrier(name) {
       return request({ type: "barrier", name }, "released").then(() => undefined);
-    },
-    resource(state, kind, id) {
-      return request({ type: "resource", state, kind, id }, "ack").then(() => undefined);
     },
     mutationResult(result) {
       return request({ type: "mutationResult", ...result }, "ack").then(() => undefined);

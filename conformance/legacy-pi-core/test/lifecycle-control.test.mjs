@@ -46,6 +46,20 @@ async function listenLoopback(server) {
   return server.address();
 }
 
+function useLifecycleEnvironment(t, control, generationId) {
+  const environment = control.environment(generationId);
+  const previous = Object.fromEntries(
+    Object.keys(environment).map((name) => [name, process.env[name]]),
+  );
+  Object.assign(process.env, environment);
+  t.after(() => {
+    for (const [name, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+}
+
 async function withControl(t, name, callback) {
   const parent = await mkdtemp(join(tmpdir(), "pi-lifecycle-control-"));
   const sandbox = await createScenarioSandbox({
@@ -58,24 +72,32 @@ async function withControl(t, name, callback) {
     await sandbox.dispose();
     await rm(parent, { force: true, recursive: true });
   });
-  const control = await createLifecycleControl({ registry, roots: [sandbox.cwd] });
-  return callback({ control, registry, sandbox });
+  const generationId = `test:${name}`;
+  const control = await createLifecycleControl({
+    registry,
+    roots: [{ generationId, path: sandbox.cwd }],
+  });
+  const generation = control.generation(generationId);
+  return callback({ control, generation, generationId, registry, sandbox });
 }
 
 test("lifecycle barriers wait for control messages and release exactly once", async (t) => {
-  await withControl(t, "barriers", async ({ control }) => {
-    const client = await connectLifecycleControl(control.descriptor, { clientId: "barrier-client" });
+  await withControl(t, "barriers", async ({ control, generation, generationId }) => {
+    const client = await connectLifecycleControl(control.descriptor, {
+      clientId: "barrier-client",
+      generationId,
+    });
     t.after(() => client.close());
 
     for (const name of LIFECYCLE_BARRIER_NAMES) {
-      await assertPending(control[name], `${name} resolved before the client reached it`);
+      await assertPending(generation[name], `${name} resolved before the client reached it`);
       const release = client.barrier(name);
-      assert.deepEqual(await control[name], { clientId: "barrier-client", name });
+      assert.deepEqual(await generation[name], { clientId: "barrier-client", generationId, name });
       await assertPending(release, `${name} released before the controller allowed it`);
-      await control.release(name);
+      await generation.release(name);
       await release;
       await assert.rejects(
-        control.release(name),
+        generation.release(name),
         (error) => error?.code === "ERR_LIFECYCLE_DUPLICATE_TRANSITION",
       );
     }
@@ -83,8 +105,11 @@ test("lifecycle barriers wait for control messages and release exactly once", as
 });
 
 test("lifecycle control rejects unknown and duplicate client transitions", async (t) => {
-  await withControl(t, "invalid-transitions", async ({ control }) => {
-    const client = await connectLifecycleControl(control.descriptor, { clientId: "invalid-client" });
+  await withControl(t, "invalid-transitions", async ({ control, generation, generationId }) => {
+    const client = await connectLifecycleControl(control.descriptor, {
+      clientId: "invalid-client",
+      generationId,
+    });
     t.after(() => client.close());
 
     await assert.rejects(
@@ -93,8 +118,8 @@ test("lifecycle control rejects unknown and duplicate client transitions", async
     );
 
     const first = client.barrier("candidatePrepared");
-    await control.candidatePrepared;
-    await control.release("candidatePrepared");
+    await generation.candidatePrepared;
+    await generation.release("candidatePrepared");
     await first;
     await assert.rejects(
       client.barrier("candidatePrepared"),
@@ -104,19 +129,19 @@ test("lifecycle control rejects unknown and duplicate client transitions", async
 });
 
 test("tracked process exit cancels every unresolved lifecycle waiter", { timeout: 10_000 }, async (t) => {
-  await withControl(t, "process-exit", async ({ control, registry, sandbox }) => {
+  await withControl(t, "process-exit", async ({ control, generation, generationId, registry, sandbox }) => {
     const child = registry.spawn({
       command: process.execPath,
       args: ["-e", "process.exit(0)"],
       cwd: sandbox.cwd,
       env: sandbox.env,
     });
-    control.trackProcess(child);
+    control.trackProcess(generationId, child);
     await once(child, "close");
 
     for (const name of LIFECYCLE_BARRIER_NAMES) {
       await assert.rejects(
-        control[name],
+        generation[name],
         (error) => error?.code === "ERR_LIFECYCLE_PROCESS_EXIT",
       );
     }
@@ -124,15 +149,18 @@ test("tracked process exit cancels every unresolved lifecycle waiter", { timeout
 });
 
 test("resource snapshots preserve registered, closing, and closed inventories", async (t) => {
-  await withControl(t, "inventory", async ({ control, registry, sandbox }) => {
+  await withControl(t, "inventory", async ({ control, generation, generationId, registry, sandbox }) => {
     const emptyInventory = Object.fromEntries(
       LIFECYCLE_RESOURCE_KINDS.map((kind) => [kind, []]),
     );
-    const client = await connectLifecycleControl(control.descriptor, { clientId: "inventory-client" });
+    const client = await connectLifecycleControl(control.descriptor, {
+      clientId: "inventory-client",
+      generationId,
+    });
     t.after(() => client.close());
     const listener = createServer();
     const address = await listenLoopback(listener);
-    control.trackListener(listener, `127.0.0.1:${address.port}`);
+    control.trackListener(generationId, listener, `127.0.0.1:${address.port}`);
 
     const child = registry.spawn({
       command: process.execPath,
@@ -140,22 +168,19 @@ test("resource snapshots preserve registered, closing, and closed inventories", 
       cwd: sandbox.cwd,
       env: sandbox.env,
     });
-    control.trackProcess(child);
+    control.trackProcess(generationId, child);
 
     const lockPath = join(sandbox.cwd, "candidate.publish.lock");
     const partialPath = join(sandbox.cwd, "candidate.json.partial");
     await writeFile(lockPath, "held");
     await writeFile(partialPath, "partial");
-    await client.resource("registered", "sessionRegistrations", "session-7");
-    await client.resource("registered", "callbackIds", "callback-7");
-
-    const registered = await control.snapshot();
+    const registered = await control.snapshot(generationId);
     assert.deepEqual(registered.registered, {
       childPids: [child.pid],
       listeners: [`127.0.0.1:${address.port}`],
       lockFiles: [lockPath],
-      sessionRegistrations: ["session-7"],
-      callbackIds: ["callback-7"],
+      sessionRegistrations: [],
+      callbackIds: [],
       partialFiles: [partialPath],
     });
     assert.deepEqual(registered.closing, emptyInventory);
@@ -165,15 +190,23 @@ test("resource snapshots preserve registered, closing, and closed inventories", 
       ["childPids", child.pid],
       ["listeners", `127.0.0.1:${address.port}`],
       ["lockFiles", lockPath],
-      ["sessionRegistrations", "session-7"],
-      ["callbackIds", "callback-7"],
       ["partialFiles", partialPath],
     ]) {
-      await control.resource("closing", kind, id);
+      await assert.rejects(
+        control.assertResourceState(generationId, "closed", kind, id),
+        (error) => error?.code === "ERR_LIFECYCLE_RESOURCE_STATE",
+      );
     }
-    const closing = await control.snapshot();
+    assert.equal(control.resource, undefined);
+    assert.equal(client.resource, undefined);
+
+    const cleanup = client.barrier("cleanupStarted");
+    await generation.cleanupStarted;
+    const closing = await control.snapshot(generationId);
     assert.deepEqual(closing.registered, emptyInventory);
     assert.deepEqual(closing.closing, registered.registered);
+    await generation.release("cleanupStarted");
+    await cleanup;
 
     child.kill("SIGTERM");
     await once(child, "close");
@@ -183,10 +216,8 @@ test("resource snapshots preserve registered, closing, and closed inventories", 
     }));
     await unlink(lockPath);
     await unlink(partialPath);
-    await control.resource("closed", "sessionRegistrations", "session-7");
-    await control.resource("closed", "callbackIds", "callback-7");
 
-    const closed = await control.snapshot();
+    const closed = await control.snapshot(generationId);
     assert.deepEqual(closed.registered, emptyInventory);
     assert.deepEqual(closed.closing, emptyInventory);
     assert.deepEqual(closed.closed, registered.registered);
@@ -195,33 +226,28 @@ test("resource snapshots preserve registered, closing, and closed inventories", 
 });
 
 test("session .tmp files remain partial resources through removal", async (t) => {
-  await withControl(t, "tmp-partial", async ({ control, sandbox }) => {
+  await withControl(t, "tmp-partial", async ({ control, generationId, sandbox }) => {
     const sessionTempPath = join(sandbox.cwd, "session.json.tmp");
     await writeFile(sessionTempPath, "partial session");
 
-    const present = await control.snapshot();
+    const present = await control.snapshot(generationId);
     assert.deepEqual(present.registered.partialFiles, [sessionTempPath]);
 
     await unlink(sessionTempPath);
-    const removed = await control.snapshot();
+    const removed = await control.snapshot(generationId);
     assert.deepEqual(removed.registered.partialFiles, []);
     assert.deepEqual(removed.closed.partialFiles, [sessionTempPath]);
   });
 });
 
 test("the current extension host exposes accepted mutation and retirement evidence", async (t) => {
-  await withControl(t, "extension-host", async ({ control }) => {
+  await withControl(t, "extension-host", async ({ control, generation, generationId }) => {
     const extensionPath = fileURLToPath(
       new URL("../fixtures/lifecycle-extension.ts", import.meta.url),
     );
-    const previous = process.env.PI_CONFORMANCE_LIFECYCLE_CONTROL;
-    process.env.PI_CONFORMANCE_LIFECYCLE_CONTROL = control.environment.PI_CONFORMANCE_LIFECYCLE_CONTROL;
-    t.after(() => {
-      if (previous === undefined) delete process.env.PI_CONFORMANCE_LIFECYCLE_CONTROL;
-      else process.env.PI_CONFORMANCE_LIFECYCLE_CONTROL = previous;
-    });
+    useLifecycleEnvironment(t, control, generationId);
 
-    const host = control.trackExtensionHost(new ExtensionHost());
+    const host = control.trackExtensionHost(new ExtensionHost()).generation(generationId);
     const preparing = host.dispatch(JSON.stringify({
       type: "prepareGeneration",
       request: {
@@ -230,8 +256,8 @@ test("the current extension host exposes accepted mutation and retirement eviden
         mode: "print",
       },
     }));
-    await control.candidatePrepared;
-    await control.release("candidatePrepared");
+    await generation.candidatePrepared;
+    await generation.release("candidatePrepared");
     const manifest = parseGenerationManifest(await preparing);
     t.after(() => host.dispatch(JSON.stringify({
       type: "retireGeneration",
@@ -273,10 +299,10 @@ test("the current extension host exposes accepted mutation and retirement eviden
         payload: { event: { type: "session_start", reason: "startup" }, context: {} },
       },
     }));
-    await control.candidateActivated;
-    await control.release("candidateActivated");
-    await control.beforePublish;
-    await control.release("beforePublish");
+    await generation.candidateActivated;
+    await generation.release("candidateActivated");
+    await generation.beforePublish;
+    await generation.release("beforePublish");
     await starting;
 
     const acquiring = host.dispatch(JSON.stringify({
@@ -289,8 +315,8 @@ test("the current extension host exposes accepted mutation and retirement eviden
         payload: { event: { type: "session_before_fork" }, context: {} },
       },
     }));
-    await control.descendantAcquiring;
-    await control.release("descendantAcquiring");
+    await generation.descendantAcquiring;
+    await generation.release("descendantAcquiring");
     await acquiring;
 
     const notifications = [];
@@ -308,9 +334,9 @@ test("the current extension host exposes accepted mutation and retirement eviden
       notify: (operation) => notifications.push(JSON.parse(operation)),
       request: async () => "null",
     });
-    await control.mutationSubmitted;
-    await control.release("mutationSubmitted");
-    assert.deepEqual(await control.mutationResult, { outcome: "accepted" });
+    await generation.mutationSubmitted;
+    await generation.release("mutationSubmitted");
+    assert.deepEqual(await generation.mutationResult, { outcome: "accepted" });
     await mutation;
     assert.deepEqual(notifications, [{
       type: "registerMcpServer",
@@ -319,14 +345,17 @@ test("the current extension host exposes accepted mutation and retirement eviden
       config: { command: "unused", enabled: false },
     }]);
 
-    const registered = await control.snapshot();
+    const registered = await control.snapshot(generationId);
     assert.deepEqual(registered.registered.sessionRegistrations, sessionRegistrationIds);
     assert.deepEqual(registered.registered.callbackIds, [...callbackIds].sort());
     await assert.rejects(
-      control.resource("closed", "callbackIds", callbackIds[0]),
-      (error) => error?.code === "ERR_LIFECYCLE_OWNER_ACTIVE",
+      control.assertResourceState(generationId, "closed", "callbackIds", callbackIds[0]),
+      (error) => error?.code === "ERR_LIFECYCLE_RESOURCE_STATE",
     );
-    assert.deepEqual((await control.snapshot()).registered.callbackIds, [...callbackIds].sort());
+    assert.deepEqual(
+      (await control.snapshot(generationId)).registered.callbackIds,
+      [...callbackIds].sort(),
+    );
 
     const shuttingDown = host.dispatch(JSON.stringify({
       type: "invoke",
@@ -338,15 +367,15 @@ test("the current extension host exposes accepted mutation and retirement eviden
         payload: { event: { type: "session_shutdown", reason: "quit" }, context: {} },
       },
     }));
-    await control.cleanupStarted;
-    const cleaning = await control.snapshot();
+    await generation.cleanupStarted;
+    const cleaning = await control.snapshot(generationId);
     assert.deepEqual(cleaning.closing.sessionRegistrations, sessionRegistrationIds);
     assert.deepEqual(cleaning.closing.callbackIds, [...callbackIds].sort());
     await assertPending(shuttingDown, "session shutdown completed before cleanup inspection");
-    await control.release("cleanupStarted");
+    await generation.release("cleanupStarted");
     await shuttingDown;
 
-    const beforeRetirement = await control.snapshot();
+    const beforeRetirement = await control.snapshot(generationId);
     assert.deepEqual(beforeRetirement.closing.sessionRegistrations, sessionRegistrationIds);
     assert.deepEqual(beforeRetirement.closing.callbackIds, [...callbackIds].sort());
     assert.deepEqual(beforeRetirement.closed.sessionRegistrations, []);
@@ -366,7 +395,7 @@ test("the current extension host exposes accepted mutation and retirement eviden
         payload: { event: { type: "session_start", reason: "reload" }, context: {} },
       },
     })), /retired/);
-    const closed = await control.snapshot();
+    const closed = await control.snapshot(generationId);
     assert.deepEqual(closed.registered.sessionRegistrations, []);
     assert.deepEqual(closed.closing.sessionRegistrations, []);
     assert.deepEqual(closed.closed.sessionRegistrations, sessionRegistrationIds);
@@ -376,17 +405,99 @@ test("the current extension host exposes accepted mutation and retirement eviden
   });
 });
 
-test("the current extension host exposes rejected mutation evidence", async (t) => {
-  await withControl(t, "extension-host-rejection", async ({ control }) => {
+test("cleanup remains isolated across simultaneous extension generations", async (t) => {
+  await withControl(t, "generation-isolation", async ({ control, generation, generationId }) => {
     const extensionPath = fileURLToPath(
       new URL("../fixtures/lifecycle-extension.ts", import.meta.url),
     );
-    const previous = process.env.PI_CONFORMANCE_LIFECYCLE_CONTROL;
-    process.env.PI_CONFORMANCE_LIFECYCLE_CONTROL = control.environment.PI_CONFORMANCE_LIFECYCLE_CONTROL;
-    t.after(() => {
-      if (previous === undefined) delete process.env.PI_CONFORMANCE_LIFECYCLE_CONTROL;
-      else process.env.PI_CONFORMANCE_LIFECYCLE_CONTROL = previous;
-    });
+    const candidateGenerationId = `${generationId}:candidate`;
+    const candidateGeneration = control.generation(candidateGenerationId);
+    const observedHost = control.trackExtensionHost(new ExtensionHost());
+
+    const prepare = async (fixtureGenerationId, fixtureGeneration) => {
+      useLifecycleEnvironment(t, control, fixtureGenerationId);
+      const host = observedHost.generation(fixtureGenerationId);
+      const preparing = host.dispatch(JSON.stringify({
+        type: "prepareGeneration",
+        request: {
+          projectTrusted: true,
+          extensionPaths: [extensionPath],
+          mode: "print",
+        },
+      }));
+      await fixtureGeneration.candidatePrepared;
+      await fixtureGeneration.release("candidatePrepared");
+      const manifest = parseGenerationManifest(await preparing);
+      t.after(() => host.dispatch(JSON.stringify({
+        type: "retireGeneration",
+        generationId: manifest.generationId,
+      })));
+      const shutdownHook = manifest.sessionPlugins
+        .flatMap((plugin) => plugin.hooks)
+        .find((hook) => hook.name === "session_shutdown");
+      assert.ok(shutdownHook);
+      return { fixtureGeneration, host, manifest, shutdownHook };
+    };
+
+    const active = await prepare(generationId, generation);
+    const candidate = await prepare(candidateGenerationId, candidateGeneration);
+    const activeRegistered = await control.snapshot(generationId);
+    const candidateRegistered = await control.snapshot(candidateGenerationId);
+    assert.equal(activeRegistered.registered.callbackIds.length, 4);
+    assert.equal(candidateRegistered.registered.callbackIds.length, 4);
+
+    const shuttingDown = active.host.dispatch(JSON.stringify({
+      type: "invoke",
+      invocation: {
+        invocationId: "isolated-active-shutdown",
+        generationId: active.manifest.generationId,
+        callbackId: active.shutdownHook.callbackId,
+        kind: "sessionHook",
+        payload: { event: { type: "session_shutdown", reason: "reload" }, context: {} },
+      },
+    }));
+    await generation.cleanupStarted;
+    const activeClosing = await control.snapshot(generationId);
+    const candidateStillRegistered = await control.snapshot(candidateGenerationId);
+    assert.deepEqual(activeClosing.registered.callbackIds, []);
+    assert.equal(activeClosing.closing.callbackIds.length, 4);
+    assert.equal(candidateStillRegistered.registered.callbackIds.length, 4);
+    assert.deepEqual(candidateStillRegistered.closing.callbackIds, []);
+    await generation.release("cleanupStarted");
+    await shuttingDown;
+    await active.host.dispatch(JSON.stringify({
+      type: "retireGeneration",
+      generationId: active.manifest.generationId,
+    }));
+    assert.equal((await control.snapshot(generationId)).closed.callbackIds.length, 4);
+    assert.equal((await control.snapshot(candidateGenerationId)).registered.callbackIds.length, 4);
+
+    const candidateShutdown = candidate.host.dispatch(JSON.stringify({
+      type: "invoke",
+      invocation: {
+        invocationId: "isolated-candidate-shutdown",
+        generationId: candidate.manifest.generationId,
+        callbackId: candidate.shutdownHook.callbackId,
+        kind: "sessionHook",
+        payload: { event: { type: "session_shutdown", reason: "quit" }, context: {} },
+      },
+    }));
+    await candidateGeneration.cleanupStarted;
+    await candidateGeneration.release("cleanupStarted");
+    await candidateShutdown;
+    await candidate.host.dispatch(JSON.stringify({
+      type: "retireGeneration",
+      generationId: candidate.manifest.generationId,
+    }));
+  });
+});
+
+test("the current extension host exposes rejected mutation evidence", async (t) => {
+  await withControl(t, "extension-host-rejection", async ({ control, generation, generationId }) => {
+    const extensionPath = fileURLToPath(
+      new URL("../fixtures/lifecycle-extension.ts", import.meta.url),
+    );
+    useLifecycleEnvironment(t, control, generationId);
 
     const host = new ExtensionHost();
     const preparing = host.dispatch(JSON.stringify({
@@ -397,8 +508,8 @@ test("the current extension host exposes rejected mutation evidence", async (t) 
         mode: "print",
       },
     }));
-    await control.candidatePrepared;
-    await control.release("candidatePrepared");
+    await generation.candidatePrepared;
+    await generation.release("candidatePrepared");
     const manifest = parseGenerationManifest(await preparing);
     t.after(() => host.dispatch(JSON.stringify({
       type: "retireGeneration",
@@ -425,9 +536,9 @@ test("the current extension host exposes rejected mutation evidence", async (t) 
       },
       request: async () => "null",
     });
-    await control.mutationSubmitted;
-    await control.release("mutationSubmitted");
-    assert.deepEqual(await control.mutationResult, {
+    await generation.mutationSubmitted;
+    await generation.release("mutationSubmitted");
+    assert.deepEqual(await generation.mutationResult, {
       outcome: "rejected",
       message: "owner rejected lifecycle mutation",
     });

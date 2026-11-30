@@ -1,6 +1,7 @@
 import { connectLifecycleControl } from "./lifecycle-control.mjs";
 
 const CONTROL_ENVIRONMENT_KEY = "PI_CONFORMANCE_LIFECYCLE_CONTROL";
+const GENERATION_ENVIRONMENT_KEY = "PI_CONFORMANCE_LIFECYCLE_GENERATION";
 
 type LifecycleExtensionApi = {
   on(event: "session_start" | "session_before_fork" | "session_shutdown", handler: () => Promise<void>): () => void;
@@ -20,9 +21,13 @@ export default async function lifecycleExtension(pi: LifecycleExtensionApi) {
   if (!encodedDescriptor) {
     throw new Error(`${CONTROL_ENVIRONMENT_KEY} is required by the lifecycle conformance fixture`);
   }
+  const generationId = process.env[GENERATION_ENVIRONMENT_KEY];
+  if (!generationId) {
+    throw new Error(`${GENERATION_ENVIRONMENT_KEY} is required by the lifecycle conformance fixture`);
+  }
 
-  const clientId = `${process.pid}:lifecycle-extension`;
-  const control = await connectLifecycleControl(encodedDescriptor, { clientId });
+  const clientId = `${process.pid}:${generationId}`;
+  const control = await connectLifecycleControl(encodedDescriptor, { clientId, generationId });
 
   pi.on("session_start", async () => {
     await control.barrier("candidateActivated");

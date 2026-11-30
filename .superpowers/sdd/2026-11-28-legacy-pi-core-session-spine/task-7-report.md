@@ -326,3 +326,94 @@ Code-level change detection completed without `partial` or `truncated` flags. It
 files and reported that neither hunk overlapped an indexed symbol. The focused lifecycle regression,
 the host MCP and retirement suites, the Legacy loader and MCP suites, and the ProcessRegistry suite
 provide the executable evidence for this unindexed fixture boundary.
+
+## Review fix round 3
+
+The lifecycle controller now owns independent barriers, mutation results, inventories, cleanup
+signals, and filesystem roots for each fixture generation. The generation ID crosses the extension
+environment and every authenticated client record. Snapshots, process and listener probes, host
+observations, and resource assertions all require the same explicit fixture generation ID.
+
+Resource state now comes from controller observations. Process and listener close events record
+closure, filesystem scans record file appearance and removal, a generation's `cleanupStarted`
+arrival advances only that generation's live inventory to `closing`, and successful host retirement
+closes only the manifest resources bound to that fixture generation. The controller and client no
+longer expose the manual `resource()` transition API. `assertResourceState()` reads the observed
+inventory and returns `ERR_LIFECYCLE_RESOURCE_STATE` when a live resource is claimed as closed.
+
+The host regression prepares two live extension generations through one `ExtensionHost`. Cleanup
+and retirement of the active fixture generation leave the candidate generation's callback inventory
+registered until its own cleanup and retirement sequence runs.
+
+### Round 3 TDD record
+
+The generation-scoped test API first failed against the prior root contract.
+
+```text
+node --test conformance/legacy-pi-core/test/lifecycle-control.test.mjs
+
+8 failed
+Lifecycle inventory roots must be non-empty paths
+```
+
+After the controller, protocol, and extension environment adopted fixture generation IDs, the same
+focused suite passed all eight cases.
+
+### Round 3 verification
+
+Fresh checks on the final executable inputs passed.
+
+```text
+node --test conformance/legacy-pi-core/test/lifecycle-control.test.mjs
+8 passed
+
+node --test conformance/legacy-pi-core/test/sandbox-process.test.mjs
+22 passed
+
+packages/pi/node_modules/.bin/tsx --test \
+  packages/pi/test/extension-mcp.test.ts \
+  packages/pi/test/extension-host.test.ts
+41 passed
+
+legacy/pi/node_modules/.bin/vitest run \
+  packages/coding-agent/test/mcp-extension.test.ts \
+  packages/coding-agent/test/suite/regressions/9540-extension-loader-lazy.test.ts
+2 files passed, 30 tests passed
+
+packages/pi/node_modules/.bin/tsc --noEmit \
+  --target ES2022 --module NodeNext --moduleResolution NodeNext \
+  --skipLibCheck --types node \
+  ../../conformance/legacy-pi-core/fixtures/lifecycle-extension.ts
+passed
+
+node --check conformance/legacy-pi-core/fixtures/lifecycle-control.mjs
+node --check conformance/legacy-pi-core/test/lifecycle-control.test.mjs
+git diff --check
+passed
+```
+
+Validation used the harness-focused tier. The executable changes remain within JavaScript and
+TypeScript conformance fixtures and tests, so Rust workspace compilation, tests, and Clippy were not
+run.
+
+### Round 3 GitNexus analysis
+
+GitNexus was refreshed to `ad795e9f` before editing. Impact queries for
+`createLifecycleControl`, `freezeSnapshot`, `transitionResource`, `lifecycleExtension`,
+`connectLifecycleControl`, and `LIFECYCLE_BARRIER_NAMES` returned `risk: UNKNOWN` because these
+fixture symbols were outside the resolvable indexed caller graph. Exact repository searches
+confirmed their definitions and callers within the lifecycle fixture, extension, and focused test.
+
+Final working-tree change detection completed without `partial` or `truncated` flags.
+
+```text
+Changes: 3 files, 1 symbol
+Affected processes: 587
+Risk level: critical
+Changed symbol: withControl
+```
+
+GitNexus expanded the test-local `withControl` helper by name into 587 unrelated workspace flows.
+Exact repository search found the helper definition and its eight calls only in
+`lifecycle-control.test.mjs`. The critical graph warning remains recorded with focused coverage of
+the lifecycle controller, process registry, Node extension host, and Legacy extension loader.
