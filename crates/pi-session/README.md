@@ -113,8 +113,7 @@ previous projection.
 
 Edits persist in the v4 JSONL journal and survive resume. Compaction snapshots carry optional
 `retainedEntryIds`, so later edits can address retained original entries even after repeated
-compaction. Older v4 snapshots use an ordered message-match fallback. Importing Pi v1-v3 sessions
-also preserves context edits and retain-none compactions.
+compaction. Older v4 snapshots use an ordered message-match fallback.
 
 ## Request another response before settlement
 

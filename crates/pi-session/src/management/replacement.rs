@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use pi_core::{AbortHandle, AbortSignal, ModelSelection};
-use pi_plugin::{NoticeLevel, Plugin};
+use pi_plugin::Plugin;
 use pi_runtime::{PiRuntime, PiRuntimeBuilder};
 use tokio::sync::watch;
 
@@ -15,9 +15,8 @@ use crate::runtime::{RestoredSessionConfiguration, SessionRecoveryPlan};
 use crate::{
     AgentSession, AgentSessionInitialState, AgentSessionOptions, ForkOptions, ForkPosition,
     PiSession, PreparedAgentSession, SessionBeforeForkEvent, SessionBeforeSwitchEvent,
-    SessionError, SessionFileFormat, SessionHeader, SessionShutdownEvent, SessionShutdownReason,
-    SessionStartEvent, SessionStartReason, SessionStore, SessionSwitchReason, StagedSessionImport,
-    inspect_session_file, stage_session_import,
+    SessionError, SessionHeader, SessionShutdownEvent, SessionShutdownReason, SessionStartEvent,
+    SessionStartReason, SessionStore, SessionSwitchReason,
 };
 
 #[derive(Debug, Clone)]
@@ -32,7 +31,6 @@ pub(crate) enum SessionTarget {
     },
     Open {
         source: PathBuf,
-        destination: PathBuf,
     },
     Reuse {
         store: SessionStore,
@@ -84,18 +82,8 @@ impl SessionTarget {
     }
 
     pub(crate) fn open(path: impl Into<PathBuf>) -> Self {
-        let source = path.into();
-        let managed_directory = source
-            .parent()
-            .unwrap_or_else(|| std::path::Path::new("."))
-            .to_path_buf();
-        Self::open_in(source, &managed_directory)
-    }
-
-    fn open_in(path: impl Into<PathBuf>, managed_directory: &std::path::Path) -> Self {
         Self::Open {
             source: path.into(),
-            destination: managed_directory.join(format!("{}.jsonl", uuid::Uuid::now_v7())),
         }
     }
 
@@ -374,13 +362,6 @@ pub(super) struct SessionSlotState {
     submission_abort_epoch: Arc<AtomicU64>,
     pub(super) closed: AtomicBool,
     replacement: std::sync::Mutex<ReplacementCancellationState>,
-    pub(super) replacement_notice: std::sync::Mutex<Option<ReplacementNotice>>,
-}
-
-#[derive(Clone)]
-pub(super) struct ReplacementNotice {
-    pub(super) epoch: u64,
-    pub(super) event: crate::RevisionedAgentSessionEvent,
 }
 
 #[derive(Default)]
@@ -441,39 +422,17 @@ enum ResolvedSessionTarget {
     Existing {
         store: SessionStore,
         recovery: SessionRecoveryPlan,
-        staged_import: Option<StagedSessionImport>,
-        activation_notice: Option<(NoticeLevel, String)>,
     },
 }
 
 struct PreparedSessionCandidate {
     session: PreparedAgentSession,
-    staged_import: Option<StagedSessionImport>,
-    activation_notice: Option<(NoticeLevel, String)>,
 }
 
 impl PreparedSessionCandidate {
     #[cfg(test)]
     async fn activate(self, event: SessionStartEvent) -> Arc<AgentSession> {
-        let Self {
-            session,
-            staged_import,
-            activation_notice,
-        } = self;
-        debug_assert!(staged_import.is_none());
-        let session = session.activate(event).await;
-        if let Some((level, message)) = activation_notice {
-            session.notify_plugin(message, level);
-        }
-        session
-    }
-
-    fn validate_publication(&self) -> Result<(), SessionError> {
-        self.staged_import
-            .as_ref()
-            .map(StagedSessionImport::validate_publication)
-            .transpose()?;
-        Ok(())
+        self.session.activate(event).await
     }
 }
 
@@ -522,37 +481,12 @@ impl ResolvedSessionTarget {
                     request,
                 ))
             }
-            SessionTarget::Open {
-                source,
-                destination,
-            } => match inspect_session_file(&source)? {
-                SessionFileFormat::V4 => {
-                    let store = SessionStore::open_handle(&source)?;
-                    Self::resolve_existing(
-                        store,
-                        reason,
-                        generation_overlay,
-                        runtime_scope,
-                        None,
-                        None,
-                    )
-                }
-                SessionFileFormat::Legacy { version } => {
-                    let staged_import = stage_session_import(&source, &destination)?;
-                    let store = staged_import.store().clone();
-                    let notice = legacy_resume_notice(version, &source, &destination);
-                    Self::resolve_existing(
-                        store,
-                        reason,
-                        generation_overlay,
-                        runtime_scope,
-                        Some(staged_import),
-                        Some((NoticeLevel::Info, notice)),
-                    )
-                }
-            },
+            SessionTarget::Open { source } => {
+                let store = SessionStore::open_handle(&source)?;
+                Self::resolve_existing(store, reason, generation_overlay, runtime_scope)
+            }
             SessionTarget::Reuse { store } => {
-                Self::resolve_existing(store, reason, generation_overlay, runtime_scope, None, None)
+                Self::resolve_existing(store, reason, generation_overlay, runtime_scope)
             }
         }
     }
@@ -562,8 +496,6 @@ impl ResolvedSessionTarget {
         reason: SessionStartReason,
         generation_overlay: SessionGenerationOverlay,
         runtime_scope: LiveRuntimeScopeId,
-        staged_import: Option<StagedSessionImport>,
-        activation_notice: Option<(NoticeLevel, String)>,
     ) -> Result<(Self, SessionGenerationRequest), SessionError> {
         let reload_model = reload_model(&store, reason)?;
         let recovery = SessionRecoveryPlan::prepare(&store)?;
@@ -580,28 +512,8 @@ impl ResolvedSessionTarget {
             reload_registered_tools: None,
             restored_configuration,
         };
-        Ok((
-            Self::Existing {
-                store,
-                recovery,
-                staged_import,
-                activation_notice,
-            },
-            request,
-        ))
+        Ok((Self::Existing { store, recovery }, request))
     }
-}
-
-fn legacy_resume_notice(
-    version: u32,
-    source: &std::path::Path,
-    destination: &std::path::Path,
-) -> String {
-    format!(
-        "Resumed Legacy Pi v{version} session from {}. The source remains unchanged; the active v4 copy is {}.",
-        source.display(),
-        destination.display()
-    )
 }
 
 fn reload_model(
@@ -640,23 +552,12 @@ impl SessionSlot {
             runtime_scope,
         )
         .await?;
-        candidate.validate_publication()?;
-        let PreparedSessionCandidate {
-            session: prepared,
-            staged_import,
-            activation_notice,
-        } = candidate;
+        let PreparedSessionCandidate { session: prepared } = candidate;
         if let Some(seed) = initial_context {
             prepared.session().initialize_isolated_context(seed)?;
         }
         let session = prepared.activate(start_event).await;
         let slot = Self::from_parts(session, factory, generation_overlay, runtime_scope);
-        if let Some((level, message)) = activation_notice {
-            slot.session().notify_plugin(message, level);
-        }
-        if let Some(staged_import) = staged_import {
-            staged_import.commit();
-        }
         Ok(slot)
     }
 
@@ -733,22 +634,11 @@ impl SessionSlot {
         }
     }
 
-    fn publish(
-        &self,
-        next: Arc<AgentSession>,
-        runtime_scope: LiveRuntimeScopeId,
-        activation_notice: Option<(NoticeLevel, String)>,
-    ) {
-        let mut replacement_notice = self
-            .state
-            .replacement_notice
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    fn publish(&self, next: Arc<AgentSession>, runtime_scope: LiveRuntimeScopeId) {
         // Bind before publication: observers may submit immediately.
         if let Some(owner) = self.session().generation_owner() {
             next.bind_generation_owner(owner);
         }
-        let mut epoch = 0;
         self.current.send_modify(|current| {
             // Replacement owns the manager's lifecycle gate. Publish the scope
             // only with the validated session, never while preparing its candidate.
@@ -757,11 +647,7 @@ impl SessionSlot {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = runtime_scope;
             *current = next;
-            epoch = self.state.epoch.fetch_add(1, Ordering::Release) + 1;
-        });
-        *replacement_notice = activation_notice.map(|(level, message)| ReplacementNotice {
-            epoch,
-            event: self.session().publish_plugin_notice(message, level),
+            self.state.epoch.fetch_add(1, Ordering::Release);
         });
     }
 
@@ -869,14 +755,7 @@ impl SessionSlot {
                     } else if comparable_path(&previous_session_file) == comparable_path(&path) {
                         SessionTarget::reuse_store(current.store().clone())
                     } else {
-                        SessionTarget::open_in(
-                            &path,
-                            current
-                                .store()
-                                .path()
-                                .parent()
-                                .unwrap_or_else(|| std::path::Path::new(".")),
-                        )
+                        SessionTarget::open(&path)
                     };
                     (
                         target,
@@ -989,13 +868,7 @@ impl SessionSlot {
                 return Err(error);
             }
         };
-        candidate.validate_publication()?;
-        let PreparedSessionCandidate {
-            session: prepared,
-            staged_import,
-            activation_notice,
-        } = candidate;
-        debug_assert!(staged_import.is_none());
+        let PreparedSessionCandidate { session: prepared } = candidate;
         current
             .shutdown_with(SessionShutdownEvent {
                 reason: SessionShutdownReason::Fork,
@@ -1003,7 +876,7 @@ impl SessionSlot {
             })
             .await;
         let next = prepared.activate(start_event).await;
-        self.publish(next, runtime_scope, activation_notice);
+        self.publish(next, runtime_scope);
         Ok(AgentSessionReplacement::Replaced)
     }
 
@@ -1098,7 +971,6 @@ impl SessionSlot {
             runtime_scope,
         )
         .await?;
-        candidate.validate_publication()?;
         if let Some(publication) = publication.as_deref() {
             publication.validate_publication().map_err(|error| {
                 SessionError::Runtime(format!(
@@ -1113,17 +985,10 @@ impl SessionSlot {
         // validated pathname
         // during those asynchronous hooks, which is the documented portable
         // publication-identity residual.
-        let PreparedSessionCandidate {
-            session: prepared,
-            staged_import,
-            activation_notice,
-        } = candidate;
+        let PreparedSessionCandidate { session: prepared } = candidate;
         current.shutdown_with(shutdown).await;
         let next = prepared.activate(start).await;
-        self.publish(next, runtime_scope, activation_notice);
-        if let Some(staged_import) = staged_import {
-            staged_import.commit();
-        }
+        self.publish(next, runtime_scope);
         if let Some(publication) = publication {
             publication.commit();
         }
@@ -1171,7 +1036,7 @@ impl SessionSlot {
             return Err(PreparedSessionGeneration::rollback(activations, error));
         }
 
-        let (prepared, staged_import, activation_notice) = match target {
+        let prepared = match target {
             ResolvedSessionTarget::Create {
                 path,
                 in_memory,
@@ -1183,25 +1048,12 @@ impl SessionSlot {
                 options.in_memory = in_memory;
                 options.session_id = session_id;
                 options.header_metadata = metadata;
-                (
-                    AgentSession::prepare_create(runtime, path, options),
-                    None,
-                    None,
-                )
+                AgentSession::prepare_create(runtime, path, options)
             }
-            ResolvedSessionTarget::Existing {
-                store,
-                recovery,
-                staged_import,
-                activation_notice,
-            } => {
+            ResolvedSessionTarget::Existing { store, recovery } => {
                 options.parent_session_id = None;
                 options.session_id = None;
-                (
-                    AgentSession::prepare_reuse_with_recovery(runtime, store, options, recovery),
-                    staged_import,
-                    activation_notice,
-                )
+                AgentSession::prepare_reuse_with_recovery(runtime, store, options, recovery)
             }
         };
         let prepared = match prepared {
@@ -1215,11 +1067,7 @@ impl SessionSlot {
             binding(Arc::clone(&session));
         }
         if activations.is_empty() {
-            Ok(PreparedSessionCandidate {
-                session: prepared,
-                staged_import,
-                activation_notice,
-            })
+            Ok(PreparedSessionCandidate { session: prepared })
         } else {
             Ok(PreparedSessionCandidate {
                 session: prepared.with_activation_commit(move || {
@@ -1227,8 +1075,6 @@ impl SessionSlot {
                         activation.commit();
                     }
                 }),
-                staged_import,
-                activation_notice,
             })
         }
     }

@@ -734,7 +734,6 @@ mod tests {
             std::fs::create_dir(&session_directory).unwrap();
             let source = directory.path().join("portable.jsonl");
             if invalid_source {
-                // The header passes inspection, but the legacy file cannot be converted.
                 std::fs::write(
                     &source,
                     "{\"type\":\"session\",\"version\":3,\"id\":\"legacy\"}\n",

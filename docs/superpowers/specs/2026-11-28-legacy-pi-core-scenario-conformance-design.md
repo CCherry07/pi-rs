@@ -151,8 +151,7 @@ registration, dispatch, persistence, and follow-up-provider handoff.
 
 - lazy materialization: no file before the first completed assistant response;
 - complete assistant/tool pairs and no dangling tool call after interruption;
-- reopen current-format history and transparently resume reviewed Legacy v1/v2/v3 fixtures through
-  a non-destructive staged v4 copy as specified below;
+- reopen native v4 history directly and import native v4 history through the prepared switch transaction;
 - new session, resume, fork before/at an entry, tree navigation, labels, and session naming;
 - manual and automatic compaction, branch summaries, context edits, and context usage;
 - queues, steer/follow-up ordering, abort with retained queued work, retry, and recovery reduction;
@@ -268,7 +267,7 @@ when the user-visible symptom appears in another scenario.
 
 ## Required scenario set v1
 
-The first acceptance manifest contains exactly the 48 scenario definitions below. Every semicolon-
+The first acceptance manifest contains exactly the 47 scenario definitions below. Every semicolon-
 separated variant named in a row is mandatory. The implementation plan may split one definition
 into multiple fixture files or parameterized cases, but it may not omit a named variant or add a
 new required scenario without a reviewed design amendment.
@@ -278,7 +277,7 @@ new required scenario without a reviewed design amendment.
 | C01-01…04 | clean isolated launch; trusted-project precedence and remembered trust; rejected/untrusted project isolation; disable/offline/malformed-optional-config variants |
 | C02-01…04 | text stream and terminal metadata; serial/parallel tool continuation; transient/permanent provider failure and bounded retry; pre-header/mid-stream cancellation and context overflow |
 | C03-01…04 | filesystem mutation plus all supported path forms; search ordering/context/truncation; shell stream/exit/timeout/cancel/descendant cleanup; image input and tool-result normalization |
-| C04-01…06 | lazy materialization; interrupted assistant/tool-pair repair; native v4 reopen; reviewed Legacy v1/v2/v3 migration fixtures; new/resume/fork/tree/label/name transitions; compaction/branch-summary/queue/abort/retry recovery |
+| C04-01…03, 05…06 | lazy materialization; interrupted assistant/tool-pair repair; native v4 reopen; new/resume/fork/tree/label/name transitions; compaction/branch-summary/queue/abort/retry recovery |
 | C05-01…04 | initial model priority; models.json custom routing and fake credentials; model/thinking/tool selection persistence; fake OAuth plus representative request/header/SSE projection for each supported protocol family |
 | C06-01…03 | default/restricted/custom/appended/forced prompt; context precedence and trust; skill/template discovery/collision/invocation/reload rerendering |
 | C07-01…05 | extension load plus tool/command/agent/session hooks; patches/custom entries/provider registration; Node-hosted UI dialog/widget behavior; reload success/rollback/stale-context retirement; RPC EOF/process-exit callback cleanup and secret-safe diagnostics |
@@ -308,20 +307,13 @@ are additional required evidence for platform-sensitive behavior, not permission
 Windows or macOS behavior from Linux. Manifest rows declare the exact endpoint/platform cells and
 refuse an undeclared skip.
 
-## Legacy session migration decision
+## Current-format session boundary
 
-C04-04 covers reviewed v1, v2, and v3 Legacy fixtures through transparent, non-destructive resume.
-When a resume target is a supported Legacy file, the product uses the existing import codec to
-validate and stage a new v4 destination in the managed session directory. The source is never opened
-for writing and remains byte-identical. The destination retains import provenance in its v4 header.
-Only after destination validation and complete generation preparation succeed may the managed handle
-publish the replacement; cancellation or failure removes the staged destination and preserves the
-current session. The product reports that it resumed a compatible copy and identifies the unchanged
-source. Direct v4 resume keeps its existing path and does not pass through migration.
-
-The explicit `/import` command remains available. Transparent resume and explicit import share the
-same codec, validation, staging, rollback, and provenance implementation rather than maintaining two
-migration algorithms. No v1/v2/v3 file is upgraded in place.
+Normal resume opens the selected native v4 journal directly. Explicit `/import` validates a native
+v4 source, stages an exclusive exact-byte copy, publishes it through the prepared-session switch
+transaction, and removes the staged destination on cancellation or failure before publication. The
+source remains unchanged. Current navigation, compaction, queue, retry, context-edit, and unknown
+extension behavior remains covered by C04-03, C04-05, and C04-06.
 
 ## Harness architecture
 

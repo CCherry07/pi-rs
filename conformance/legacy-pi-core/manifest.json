@@ -773,57 +773,6 @@
       ]
     },
     {
-      "id": "C04-04",
-      "group": "C04",
-      "contract": "Reviewed Legacy v1, v2, and v3 migration fixtures.",
-      "variants": [
-        {
-          "id": "legacy-v1-migration",
-          "contract": "Legacy V1 Migration"
-        },
-        {
-          "id": "legacy-v2-migration",
-          "contract": "Legacy V2 Migration"
-        },
-        {
-          "id": "legacy-v3-migration",
-          "contract": "Legacy V3 Migration"
-        }
-      ],
-      "cells": [
-        {
-          "variants": [
-            "legacy-v1-migration",
-            "legacy-v2-migration",
-            "legacy-v3-migration"
-          ],
-          "endpoints": [
-            "legacy-node",
-            "rust-standalone",
-            "rust-node"
-          ],
-          "platforms": [
-            "linux",
-            "macos"
-          ],
-          "acceptanceKind": "dual",
-          "evidenceState": "D"
-        }
-      ],
-      "fixtures": [
-        "session-history"
-      ],
-      "driver": "product",
-      "normalizers": [
-        "temp-paths",
-        "generated-uuids",
-        "timestamps"
-      ],
-      "owningTests": [
-        "conformance/legacy-pi-core/test/C04-legacy-resume.test.mjs"
-      ]
-    },
-    {
       "id": "C04-05",
       "group": "C04",
       "contract": "New, resume, fork, tree, label, and naming transitions.",

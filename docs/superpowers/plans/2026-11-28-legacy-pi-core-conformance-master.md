@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Build and execute a release-grade, 48-definition conformance program that compares pinned Legacy Pi with the applicable standalone Rust, Node/NAPI Rust, ACP, RPC, and PTY products without replacing intentional Rust architecture.
+**Goal:** Build and execute a release-grade, 47-definition conformance program that compares pinned Legacy Pi with the applicable standalone Rust, Node/NAPI Rust, ACP, RPC, and PTY products without replacing intentional Rust architecture.
 
 **Architecture:** A Node orchestrator owns the manifest, artifact verification, isolated fixture processes, semantic normalization, comparison, and receipts. Seven independently reviewable tranches establish the harness, then add the session spine, composition, extension, MCP, frontend, and release gates; product fixes occur at the deepest owning seam and retain focused red/green evidence. Checked-in Legacy captures support routine Rust CI, while only a same-run pinned Legacy plus Rust execution can issue fresh `D` evidence.
 
@@ -13,12 +13,12 @@
 ## Global Constraints
 
 - New vertical scenarios use exactly `legacy/pi@2126569de40d5595dd3f41f7af126001f04c1de0`; existing Prompt, Tool, RPC, and MCP captures retain their historical oracle revisions.
-- The v1 manifest contains exactly 48 required definitions, C01-01 through C12-02; every named variant needs its own cell receipt.
+- The v1 manifest contains exactly 47 required definitions, C01-01 through C12-02; every named variant needs its own cell receipt.
 - Formal `D` evidence requires pinned Legacy and every applicable Rust product to execute under one manifest hash, fixture hash set, platform cell, and run index.
 - A Rust match against a checked-in capture is regression evidence only; it must not be relabeled as fresh `D`.
 - `ACP` has no Legacy counterpart and therefore records a Rust-only `P` gate, never false dual-product evidence.
 - JavaScript extension UI scenarios run through the Node/NAPI Rust interactive product; standalone Rust covers native-plugin UI and actionable general-JavaScript rejection only.
-- Legacy v1/v2/v3 resume creates a staged v4 copy, leaves the source byte-identical, publishes only after full preparation, and shares the explicit import codec and rollback path.
+- Native v4 import stages an exact-byte copy, leaves the source unchanged, and publishes only after full preparation and identity validation.
 - Fixture execution uses fake credentials and only loopback servers/local subprocesses; it must not depend on live providers, paid requests, user home data, or installed global packages.
 - Generated receipts live under ignored `.eval/project-checks/legacy-pi-core/<run-id>/`; only reviewed deterministic baselines are committed.
 - Normalizers may replace declared volatile values but may not drop/reorder records, convert failures to success, or erase Rust-native wire extensions.
@@ -34,7 +34,7 @@
 
 - **Manifest completeness versus apparent green output:** validation must fail if one required definition, named variant, endpoint, or platform cell is absent even when every emitted receipt passed. Pinned in Foundation Tasks 1 and 6.
 - **Cancellation after side effects begin:** cancellation must retain admitted durable work, remove only staged/unpublished artifacts, and leave no descendant processes or transports. Pinned in Session Spine Tasks 2, 6, and 8 and MCP Tasks 3 and 7.
-- **Cross-process file races and crashes:** session migration and OAuth storage must preserve source files, use atomic replacement, recover stale work, and avoid lost updates. Pinned in Session Spine Task 5 and MCP Tasks 4–5.
+- **Cross-process file races and crashes:** session import and OAuth storage must preserve source files, use atomic replacement, recover stale work, and avoid lost updates. Pinned in Session Spine Task 5 and MCP Tasks 4–5.
 - **Stale or wrong product artifact:** formal runs must reject global binaries, stale NAPI bindings, dirty commits, mixed shard commits, and an unpinned Legacy checkout before launching a scenario. Pinned in Foundation Tasks 2 and 6 and Release Task 1.
 - **Over-normalization and secret leakage:** semantic comparison must retain record order and error class, while raw/semantic receipts and diagnostics must contain no credential markers. Pinned in Foundation Tasks 4–5, MCP Task 6, and Release Task 5.
 
@@ -46,8 +46,8 @@ Execute the plans in this exact order. A tranche may be reviewed and merged inde
 
 | Tranche | Plan | Required deliverable | Acceptance boundary |
 | --- | --- | --- | --- |
-| 1 | `2026-11-28-legacy-pi-core-foundation.md` | Manifest, schemas, artifacts, sandbox/process control, receipt/normalizer engine, C02-01 smoke | 48 definitions validate; routine baseline and formal same-run modes cannot be confused |
-| 2 | `2026-11-28-legacy-pi-core-session-spine.md` | C02–C04, C03 tools, C11 lifecycle, transparent Legacy session resume | Session persistence/replacement and process cleanup are reliable enough for later groups |
+| 1 | `2026-11-28-legacy-pi-core-foundation.md` | Manifest, schemas, artifacts, sandbox/process control, receipt/normalizer engine, C02-01 smoke | 47 definitions validate; routine baseline and formal same-run modes cannot be confused |
+| 2 | `2026-11-28-legacy-pi-core-session-spine.md` | C02–C04, C03 tools, C11 lifecycle, native v4 resume/import transactions | Session persistence/replacement and process cleanup are reliable enough for later groups |
 | 3 | `2026-11-28-legacy-pi-core-composition.md` | C01, C05, C06 | Configuration/trust, provider/auth protocol families, prompts/context/skills are evidenced |
 | 4 | `2026-11-28-legacy-pi-core-extensions.md` | C07 | Node/NAPI extension lifecycle and standalone rejection are evidenced |
 | 5 | `2026-11-28-legacy-pi-core-mcp.md` | C08 and OAuth-store interoperability | Static/dynamic MCP, HTTP recovery, auth, and cleanup are evidenced |

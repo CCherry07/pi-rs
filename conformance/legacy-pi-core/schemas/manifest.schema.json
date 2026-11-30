@@ -27,8 +27,8 @@
     },
     "scenarios": {
       "type": "array",
-      "minItems": 48,
-      "maxItems": 48,
+      "minItems": 47,
+      "maxItems": 47,
       "prefixItems": [
         {
           "$ref": "#/$defs/scenarioDefinition",
@@ -1235,90 +1235,6 @@
                 {
                   "variants": [
                     "native-v4-reopen"
-                  ],
-                  "endpoints": [
-                    "legacy-node",
-                    "rust-standalone",
-                    "rust-node"
-                  ],
-                  "platforms": [
-                    "linux",
-                    "macos"
-                  ],
-                  "acceptanceKind": "dual",
-                  "evidenceState": "D"
-                }
-              ]
-            }
-          },
-          "required": [
-            "id",
-            "group",
-            "contract",
-            "variants",
-            "cells"
-          ]
-        },
-        {
-          "$ref": "#/$defs/scenarioDefinition",
-          "properties": {
-            "id": {
-              "const": "C04-04"
-            },
-            "group": {
-              "const": "C04"
-            },
-            "contract": {
-              "const": "Reviewed Legacy v1, v2, and v3 migration fixtures."
-            },
-            "variants": {
-              "type": "array",
-              "minItems": 3,
-              "maxItems": 3,
-              "prefixItems": [
-                {
-                  "$ref": "#/$defs/variantDefinition",
-                  "properties": {
-                    "id": {
-                      "const": "legacy-v1-migration"
-                    }
-                  },
-                  "required": [
-                    "id"
-                  ]
-                },
-                {
-                  "$ref": "#/$defs/variantDefinition",
-                  "properties": {
-                    "id": {
-                      "const": "legacy-v2-migration"
-                    }
-                  },
-                  "required": [
-                    "id"
-                  ]
-                },
-                {
-                  "$ref": "#/$defs/variantDefinition",
-                  "properties": {
-                    "id": {
-                      "const": "legacy-v3-migration"
-                    }
-                  },
-                  "required": [
-                    "id"
-                  ]
-                }
-              ],
-              "items": false
-            },
-            "cells": {
-              "const": [
-                {
-                  "variants": [
-                    "legacy-v1-migration",
-                    "legacy-v2-migration",
-                    "legacy-v3-migration"
                   ],
                   "endpoints": [
                     "legacy-node",
@@ -5672,36 +5588,6 @@
         {
           "variants": [
             "native-v4-reopen"
-          ],
-          "endpoints": [
-            "legacy-node",
-            "rust-standalone",
-            "rust-node"
-          ],
-          "platforms": [
-            "linux",
-            "macos"
-          ],
-          "acceptanceKind": "dual",
-          "evidenceState": "D"
-        }
-      ]
-    },
-    {
-      "id": "C04-04",
-      "group": "C04",
-      "contract": "Reviewed Legacy v1, v2, and v3 migration fixtures.",
-      "variants": [
-        "legacy-v1-migration",
-        "legacy-v2-migration",
-        "legacy-v3-migration"
-      ],
-      "cells": [
-        {
-          "variants": [
-            "legacy-v1-migration",
-            "legacy-v2-migration",
-            "legacy-v3-migration"
           ],
           "endpoints": [
             "legacy-node",

@@ -34,7 +34,7 @@ Proof chain:
 | Decoder | legacy uses its own `loadEntriesFromFile`, **628 onward**, through `SessionManager.open` | `crates/pi-session/src/history/journal/jsonl.rs` **133–136**, **1032–1034**, **1057–1087** read bytes and immediately validate the header |
 | Rejection | v3 header is the current native format | same Rust file **1185–1194** requires `kind == "header"` and native schema; `crates/pi-session/src/history/types.rs` **12** sets schema to 4. The legacy `type: "session"` header fails before entry decoding |
 
-**Automatic-import exclusion:** the complete RPC-to-decoder path above contains no format detection/conversion. Import is a separate `/import` feature: `plugins/features/pi-plugin-session-transfer/src/lib.rs` **105–159** parses an import command, requests confirmation, stages `import_session_file`, and only then switches to the converted destination. The decomposition is documented at `docs/architecture.md` **3361–3371**; native v4 storage is explicitly deliberate at **2422–2430**.
+**Import boundary:** the complete RPC-to-decoder path opens the selected native journal directly. `/import` is a separate native-v4 feature: `plugins/features/pi-plugin-session-transfer/src/lib.rs` parses an import command, requests confirmation, stages an exact validated copy with `stage_session_import`, and publishes it through the prepared switch transaction.
 
 **Impact:** swapping the CLI implementation under a client that stores and reopens existing Pi `sessionFile` paths does not work transparently. This is a known architectural/storage boundary, not a missing command name. A separate import flow can mitigate it, but cannot establish identical `switch_session` semantics.
 

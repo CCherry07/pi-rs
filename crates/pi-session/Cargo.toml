@@ -23,7 +23,6 @@ serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 tempfile = "3.21.0"
 thiserror.workspace = true
-time = { version = "0.3", features = ["parsing"] }
 tokio.workspace = true
 uuid = { version = "1.18.1", features = ["v7"] }
 

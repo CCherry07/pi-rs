@@ -163,18 +163,13 @@ importing Runtime, Management or plugin contracts. Its implementation modules ar
 `pi-session` re-exports its public values. This is an internal module seam within one crate;
 Cargo dependency checks apply to `pi-session` as a whole.
 
-Session History also owns the read-only coding-agent v1-v3 compatibility input codec. Its public
-inspection, staging, and import APIs return durable `HistoryError`; runtime-facing adapters perform
-the existing `SessionError` conversion only at their plugin or management boundary. The codec
-reserves a create-only, independently writable v4 destination behind `StagedSessionImport`;
-dropping an uncommitted stage permanently retires the shared journal writer and removes only the
-file identity created by that stage, while commit leaves it available to a completed replacement
-transaction. The source is never opened for writing. Explicit `/import` delegates to this codec
-rather than owning a second migration implementation. Its plugin adapter wraps both the stage and
-its exact prepared `SessionStore` as an erased `PreparedSessionSwitch`, so the managed
-complete-on-drop replacement uses `SessionTarget::Reuse` instead of reopening the pathname, owns
-rollback through preparation, and commits only after publication. `SessionStore` remains strict v4
-storage and never appends to or exports a legacy format.
+Session History also owns native v4 import staging. `stage_session_import` creates an exclusive
+destination, copies the source byte-for-byte, validates the created handle as v4 storage, and returns
+a `StagedSessionImport` rollback owner. The source is opened read-only. Dropping an uncommitted
+stage retires the shared journal writer and removes only the filesystem identity created by that
+stage. The session-transfer plugin wraps the stage and its prepared `SessionStore` as an erased
+`PreparedSessionSwitch`, so managed replacement reuses the exact validated store, performs the last
+fallible identity check before lifecycle transition, publishes, and commits afterward.
 `SessionStore` is the mutable history owner, `SessionHistory` is its read-only view, and
 `SessionDocument` is a complete history snapshot. Rust callers use `pi_session::SessionStore` in
 place of `SessionLog` and pass prepared stores with `SessionSource::Store`. Direct storage operations
@@ -2939,12 +2934,11 @@ and unknown wire fields remain durable. Compaction snapshots have an optional `r
 field so edits after compaction resolve original message identities without changing plugin
 `details`. An optional `firstKeptEntryId` separately preserves the exact source cut, including
 invisible metadata or an omitted recovery attempt; it is validated against the selected ancestor
-path. Imported retain-none checkpoints may use their own ID, as Pi does. RPC/export prefers this
-explicit boundary while older snapshots retain the ordered message-match fallback. When an explicit
+path. Retain-none checkpoints may use their own ID. RPC/export prefers this explicit boundary while
+older v4 snapshots retain the ordered message-match fallback. When an explicit
 boundary and ordered, resolvable source IDs prove the retained range, projection also preserves its
 zero-message source records for later cut decisions without changing the authoritative snapshot
-messages or re-running custom projectors. Unproven/reordered hook tails keep the prior fallback. The v1-v3 import bridge
-converts edits and compactions once in journal order, including retain-none checkpoints.
+messages or re-running custom projectors. Unproven/reordered hook tails keep the prior fallback.
 
 `pi-plugin` owns `BoundaryResult`, draft and preview contracts plus ordered callback dispatch.
 The session supplies preview validation and one atomic journal commit. Each native or JavaScript
@@ -3178,10 +3172,9 @@ extended value layout under the existing exact-build fingerprint.
 
 ## Session persistence and restore
 
-Session History preserves the existing Rust v4 storage contract. The current local behavior
-oracle, `legacy/pi/packages/coding-agent/src/core/session-manager.ts`, uses schema version 3;
-it is a reference for product behavior and legacy import, not evidence of a current upstream v4
-implementation. A Rust v4 JSONL file starts with its versioned header and is followed by four
+Session History preserves the existing Rust v4 storage contract. The current local behavior oracle, `legacy/pi/packages/coding-agent/src/core/session-manager.ts`,
+is a reference for current product capabilities and semantics. Native pi-rs persistence and import
+accept only the Rust v4 session format. A Rust v4 JSONL file starts with its versioned header and is followed by four
 mutation kinds: tree entries, lane records, lane pointers, and global facts. Every
 mutation consumes one shared, consecutive `seq`. Entry and record IDs share one namespace.
 New sessions preserve their initial tool selection in the optional header metadata
@@ -4203,7 +4196,7 @@ validation, emits old `session_shutdown`, emits
 new `session_start`, and only then publishes the new session through a Tokio watch channel.
 Cancellation before the manager lifecycle gate is acquired performs no preparation. After
 acquisition, ordinary caller cancellation drops only the caller's result while the guarded
-replacement finishes publication, including staged Legacy resume work. Direct internal transition
+replacement finishes publication, including prepared import publication. Direct internal transition
 futures retain ordinary cancellation semantics, so dropping one before publication releases its
 candidate and rolls back any owned stage. Manager shutdown is different: its manager-wide signal cancels
 and rolls back an unpublished replacement before shutdown waits for that same gate, preventing an
@@ -4222,24 +4215,14 @@ open. Successful replacement keeps the Pi order `old session_shutdown → new se
 publication → publication commit`.
 
 Session History owns v4 storage and exposes `SessionStore::main_branch_snapshot`, a read-only projection
-of the active branch, lane pointer, name, and labels into consistently sequenced mutations. It also
-owns session-file inspection and coding-agent v1/v2/v3 conversion. Native v4 files are copied as
-exact bytes into a create-only destination with destination-owned writable permissions, including a
-complete final line without a newline or an ignored torn tail. Validation records any required tail
-repair without changing the staged bytes; the shared writer applies that repair immediately before
-its first append. Torn-tail truncation uses a separately opened, identity-verified, truncate-capable
-handle before append access, including on Windows. Legacy files are converted into that same v4 boundary while preserving source
-files, tree IDs and parents, timestamps, custom messages, compaction context, and unknown
-agent-message extensions. v1 compaction indices become entry IDs, v2 hook messages become custom
-messages, and v3 retained tails are materialized explicitly. Legacy `parentSession` / `branchedFrom`
-paths remain only inside the opaque import `sourceHeader` metadata; they are not promoted into
-runtime parent-session ancestry. Rollback permanently retires the shared staged writer so retained
-`SessionStore` clones cannot reopen the discarded path. It atomically moves the destination to a
-transaction-unique same-directory quarantine name before comparing file identity; only the owned
-object is removed, while an object installed at the public path is left untouched and an unexpected
-moved object is restored with a genuine no-replace operation. The Windows implementation uses
-`MoveFileExW` without `MOVEFILE_REPLACE_EXISTING` through the safe `tempfile` abstraction; direct
-moves and quarantine restoration never clobber an existing destination.
+of the active branch, lane pointer, name, and labels into consistently sequenced mutations. Its native
+v4 import stage copies exact bytes into a create-only destination with destination-owned writable
+permissions, including a complete final line without a newline or an ignored torn tail. Validation
+records required tail repair without changing staged bytes, and the shared writer applies that repair
+immediately before its first append. Rollback permanently retires the staged writer so retained
+`SessionStore` clones cannot reopen a discarded path. Cleanup moves the destination to a
+transaction-unique same-directory quarantine name before comparing file identity, removes only the
+owned object, and preserves an object installed at the public path.
 
 The first-party `SessionTransferPlugin` owns `/export`, `/import`, and `/share` command policy,
 including safe self-contained HTML serialization, path expansion, confirmation, and GitHub
@@ -4258,31 +4241,18 @@ publication primitive. The exact shared writer identity remains pinned, so later
 mismatched public path without deleting its replacement. The generic session runtime still opens only validated v4 storage, and the CLI renders
 the generic confirmation without switching on transfer command names.
 
-Ordinary managed resume inspects a selected path only after `session_before_switch` permits the
-transition. A coding-agent v1-v3 source is staged through the same History import transaction into
-a UUID-named v4 file beside the current managed journal, while startup open uses the selected
-source's directory. Generation preparation receives the staged store and path. The source stays
-unchanged, rollback removes the destination before publication, successful publication commits it,
-and replacement publication emits a transient notice naming the source version, source, and v4
-destination. The exact order is `old session_shutdown → new session_start → watch publication →
-migration notice → stage commit`. The slot records the revisioned notice for that replacement epoch
-under the same publication gate used by `SessionObservation`: an observer crossing generations
-returns its replacement reset first, then receives that transient notice exactly once. The
-observer's post-reset cursor is the authoritative notice revision, taking the greater of the
-retained event revision and the replacement snapshot revision so one epoch never moves backward.
-An observer created after publication starts from the current snapshot without replaying the notice. Candidate
-activation commit, `session_start`, and watch publication have no error return after validation.
-Per-session close or manager shutdown can still cancel and roll back the activated, unpublished
-candidate while `session_start` is pending. Direct transition cancellation has the same rollback
-boundary. Deterministic lifecycle barriers cover Legacy stages that have completed preparation and
-activation but remain blocked before watch publication, including destination removal, unchanged
-source bytes, and retention of the current managed handle and path.
-Current v4 resume continues to open the selected path directly without a migration notice.
+Ordinary managed resume opens the selected native v4 path directly after `session_before_switch`
+permits the transition. It does not create a derived destination or replacement-specific notice.
+Explicit `/import` validates and stages a native v4 source, retains the publication guard when caller
+cancellation detaches ongoing work, validates the owned identity after preparation, and commits only
+after the new session is published. Close, shutdown, cancellation, preparation failure, and
+publication validation failure discard the unpublished destination while leaving the source unchanged.
+
 
 This ownership is a deliberate Rust plugin-first decomposition of Pi's
 `core/session-export.ts` and `core/agent-session-runtime.ts::importFromJsonl`. It preserves the
 existing Rust v4 wire format, lazy session materialization, and resume event ordering. Rust callers
-use `pi_session::{stage_session_import, import_session_file}` for the shared codec and
+use `pi_session::stage_session_import` for the shared staging transaction and
 `pi_plugin_session_transfer::export::export_branch` for transfer presentation; interactive imports
 remain `/import` commands.
 

@@ -12,10 +12,7 @@ mod types;
 /// Finite depth for complete v4 JSONL documents. This deliberately leaves ample envelope
 /// headroom around deep extension values while keeping generic session replay resource-bounded.
 pub(crate) const SESSION_JSON_MAX_DEPTH: usize = 1024;
-pub use import::{
-    LegacySessionImportReport, SessionFileFormat, StagedSessionImport, import_session_file,
-    inspect_session_file, stage_session_import,
-};
+pub use import::{StagedSessionImport, stage_session_import};
 pub use journal::{
     EffectiveLaneConfiguration, ExactSessionIdResolution, JsonlSessionRepo, LaneOperationState,
     LaneReductionInput, LaneReductionResult, LaneState, LaneStepState, NewSessionTarget,

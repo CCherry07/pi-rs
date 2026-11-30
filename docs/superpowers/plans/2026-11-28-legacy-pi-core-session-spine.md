@@ -2,9 +2,9 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Add C02–C04 and C11 acceptance, including coding tools and a transparent non-destructive v1/v2/v3-to-v4 resume path, so later product scenarios can rely on deterministic persistence, replacement, cancellation, and cleanup.
+**Goal:** Add C02–C04 and C11 acceptance, including coding tools and native v4 resume/import transactions, so later product scenarios can rely on deterministic persistence, replacement, cancellation, and cleanup.
 
-**Architecture:** Extend the Foundation scenario/fixture library with scripted provider states, filesystem/process probes, and deterministic lifecycle barriers. Move the existing Legacy session import codec into the session-storage owner, expose one staged RAII import transaction to explicit import and transparent resume, and publish the compatible copy only after generation preparation succeeds. Vertical failures trigger focused regressions in `pi-agent`, tool plugins, `pi-session`, or `MultiSessionManager`; scenario-specific workarounds are forbidden.
+**Architecture:** Extend the Foundation scenario/fixture library with scripted provider states, filesystem/process probes, and deterministic lifecycle barriers. Session History owns one staged native v4 import transaction, explicit import publishes it through prepared replacement, and normal resume opens the selected native v4 path directly. Vertical failures trigger focused regressions in `pi-agent`, tool plugins, `pi-session`, or `MultiSessionManager`; scenario-specific workarounds are forbidden.
 
 **Tech Stack:** Rust 2024, Tokio, `pi-agent`, `pi-session`, coding tool plugins, Node conformance drivers, local scripted providers and child processes.
 
@@ -15,8 +15,8 @@
 - Inherit the master plan and Foundation interfaces unchanged.
 - Preserve Pi v4 JSONL, mutation sequence, lanes, provider projection, lazy materialization, and unknown wire extensions.
 - Never replay an external side effect merely to recover context.
-- Legacy source files are opened read-only and remain byte-identical; a staged destination is removed on validation, preparation, cancellation, or activation failure.
-- Current-format v4 resume keeps the selected path and bypasses migration.
+- Import source files are opened read-only and remain byte-identical; a staged destination is removed on validation, preparation, cancellation, or activation failure.
+- Current-format v4 resume keeps the selected path.
 - Every race uses fixture barriers or observable states, never sleep-based ordering.
 - C11 Rust-only isolated-tree behavior is recorded as `P` plus a real-product regression, not Legacy `D`.
 
@@ -158,108 +158,50 @@ Expected: PASS before formal C04-01…03 comparison.
 
 Commit scenario/tests/reviewed captures as `test(conformance): cover native session persistence`.
 
-## Task 4: Move the Legacy import codec into the session-storage owner
+## Task 4: Own native v4 import staging in Session History
 
 **Files:**
 - Create: `crates/pi-session/src/history/import.rs`
-- Create: `crates/pi-session/tests/legacy_import.rs`
+- Create: `crates/pi-session/tests/current_import.rs`
 - Modify: `crates/pi-session/src/history/mod.rs`
-- Modify: `crates/pi-session/src/lib.rs`
-- Modify: `crates/pi-session/Cargo.toml`
 - Modify: `plugins/features/pi-plugin-session-transfer/src/import.rs`
 - Modify: `plugins/features/pi-plugin-session-transfer/src/lib.rs`
-- Modify: `plugins/features/pi-plugin-session-transfer/Cargo.toml`
 - Modify: `docs/architecture.md`
 
 **Interfaces:**
-- Produces in `pi_session::history::import`:
-  - `SessionFileFormat::{V4, Legacy { version: u32 }}`
-  - `inspect_session_file(path: &Path) -> Result<SessionFileFormat, SessionError>`
-  - `stage_session_import(source: &Path, destination: &Path) -> Result<StagedSessionImport, SessionError>`
-  - `StagedSessionImport::store(&self) -> &SessionStore`
-  - `StagedSessionImport::report(&self) -> &LegacySessionImportReport`
-  - `StagedSessionImport::commit(self) -> LegacySessionImportReport`
-- The existing `import_session_file` remains as a compatibility wrapper that stages then commits.
+- `stage_session_import(source: &Path, destination: &Path) -> Result<StagedSessionImport, HistoryError>`
+- `StagedSessionImport::{path, store, validate_publication, commit}`
 
-- [ ] **Step 1: Run GitNexus impact before moving symbols**
+The stage creates the destination exclusively, copies the native v4 source byte-for-byte, validates
+the created handle without reopening its path, and owns rollback until publication commits. Tests
+cover exact bytes, source preservation, strict v4 rejection, tail repair deferral, permissions, file
+identity, retained-writer retirement, and retryable cleanup.
 
-Run upstream impact for `import_session_file`, `inspect_session_file`, and `SessionStore::open`; record callers/processes/risk. If UNKNOWN, confirm callers with text search before editing.
-
-- [ ] **Step 2: Write failing `pi-session` codec/RAII tests**
-
-Move/copy reviewed v1/v2/v3/v4 cases into `legacy_import.rs`. Assert successful conversion/provenance/unknown data; source hash/mode unchanged; destination validation; existing destination refusal; malformed/unsupported inputs; destination deletion when a staged guard drops; and persistence only after `commit`.
-
-- [ ] **Step 3: Verify desired-red**
-
-Run: `cargo test --locked -p pi-session --test legacy_import`
-
-Expected: compile failure because `pi_session::history::import` and `StagedSessionImport` do not exist.
-
-- [ ] **Step 4: Move the codec without changing conversion semantics**
-
-Move the conversion implementation from the feature plugin into `pi-session`; add the existing `time` parsing dependency at the owning crate; make the plugin module a thin re-export/wrapper. `Drop` removes an uncommitted destination. Preserve `IMPORT_METADATA_KEY = "piCodingAgentImport"` and source version/header provenance.
-
-- [ ] **Step 5: Verify both owners**
+Verify with:
 
 ```bash
-cargo test --locked -p pi-session --test legacy_import
+cargo test --locked -p pi-session --test current_import
 cargo test --locked -p pi-plugin-session-transfer
 cargo clippy --locked -p pi-session -p pi-plugin-session-transfer --all-targets -- -D warnings
 ```
 
-Expected: all prior explicit `/import` behavior passes plus RAII rollback tests.
-
-- [ ] **Step 6: Commit**
-
-After full-workspace format/diff checks and complete GitNexus change analysis, commit as `refactor(session): centralize legacy import codec`.
-
-## Task 5: Implement transparent non-destructive Legacy resume
+## Task 5: Preserve direct v4 resume and prepared import publication
 
 **Files:**
 - Modify: `crates/pi-session/src/management/replacement.rs`
-- Modify: `crates/pi-session/src/runtime/lifecycle.rs`
+- Modify: `crates/pi-session/src/management/observation.rs`
 - Modify: `crates/pi-session/src/management/replacement/tests.rs`
-- Create: `crates/pi-session/tests/legacy_resume.rs`
-- Create: `conformance/legacy-pi-core/scenarios/C04-04.mjs`
-- Create: `conformance/legacy-pi-core/test/C04-legacy-resume.test.mjs`
-- Modify: `crates/pi-rpc/tests/commands.rs`
+- Modify: `crates/pi-session/tests/observation.rs`
+- Modify: `plugins/features/pi-plugin-session-transfer/src/lib.rs`
 
-**Interfaces:**
-- `SessionTarget::Open` carries both selected source and a generated destination in the managed session directory.
-- `PreparedAgentSession::with_activation_notice(level, message)` publishes a transient frontend/RPC notice only after activation.
-- Existing public `PiSession::resume_session(&Path)` signature remains unchanged.
+Normal resume opens the selected v4 path with `SessionStore::open_handle`. Explicit `/import` passes
+the staged store through `PreparedSessionSwitch`, performs the final identity validation before the
+irreversible lifecycle sequence, publishes the replacement, then commits the stage. Cancellation,
+preparation failure, validation failure, close, and shutdown remove only the unpublished destination.
+Ordinary plugin notices continue through the semantic event stream without replacement-specific
+retention state.
 
-- [ ] **Step 1: Run GitNexus impact**
-
-Analyze upstream impact for `SessionTarget`, `ResolvedSessionTarget::resolve`, `PreparedAgentSession::activate`, and `PiSession::resume_session`; warn before any HIGH/CRITICAL edit.
-
-- [ ] **Step 2: Write failing replacement tests**
-
-For each v1/v2/v3 fixture assert: a unique staged v4 path under the current managed session directory; source byte hash unchanged; generation request points at destination; activation commits destination and replaces current; notice states source version/source unchanged/destination; preparation failure, before-switch cancellation, dropped future, and manager shutdown remove destination and preserve current session/path; v4 resume uses source directly and emits no migration notice.
-
-- [ ] **Step 3: Verify desired-red**
-
-Run: `cargo test --locked -p pi-session legacy_resume -- --nocapture`
-
-Expected: existing resume rejects Legacy schema or lacks staging/notice semantics.
-
-- [ ] **Step 4: Implement staged resume**
-
-Inspect only after `session_before_switch` permits the transition. For Legacy input, create a UUID destination in the current store's parent, call `stage_session_import`, prepare generation from its store, attach commit and activation notice, and publish only after activation succeeds. Direct startup open uses the selected source directory as managed destination root. Do not add a second converter.
-
-- [ ] **Step 5: Add product/RPC evidence**
-
-C04-04 drives real `/resume` or corresponding RPC command for v1/v2/v3. Assert transcript/RPC notice, new v4 path/provenance, byte-identical source, and no partial file after injected failure/cancel.
-
-- [ ] **Step 6: Verify green and commit**
-
-```bash
-cargo test --locked -p pi-session legacy_resume -- --nocapture
-cargo test --locked -p pi-rpc --test commands legacy_resume -- --nocapture
-node --test conformance/legacy-pi-core/test/C04-legacy-resume.test.mjs
-```
-
-Run the full workspace gate because session storage/replacement contracts changed, then commit as `feat(session): resume legacy history through staged copy`.
+Verify focused resume, replacement, observation, and session-transfer tests before the tranche gate.
 
 ## Task 6: Implement C04 navigation, compaction, queue, abort, retry, and recovery
 
@@ -377,7 +319,7 @@ Shard C02/C03 and C04/C11 baseline comparisons after required artifacts build. P
 - [ ] **Step 2: Run tranche verification**
 
 ```bash
-node --test conformance/legacy-pi-core/test/{C02-agent-turn,C03-tools,C04-persistence,C04-legacy-resume,C04-navigation-recovery,C11-lifecycle}.test.mjs
+node --test conformance/legacy-pi-core/test/{C02-agent-turn,C03-tools,C04-persistence,C04-navigation-recovery,C11-lifecycle}.test.mjs
 cargo test --locked -p pi-agent -p pi-session -p pi-plugin-session-transfer
 cargo clippy --locked -p pi-agent -p pi-session -p pi-plugin-session-transfer --all-targets -- -D warnings
 cargo fmt --all -- --check

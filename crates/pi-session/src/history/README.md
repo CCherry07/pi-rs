@@ -13,8 +13,9 @@ Its public values are exported through the `pi-session` crate root.
 `SessionStore` retains the Rust v4 header, four mutation kinds and shared sequence, lazy materialization
 support, torn-tail repair, unknown message extensions, and tree/lane semantics. New product sessions
 are still materialized by Session Runtime only after the first assistant `message_end`.
-The current local TypeScript session manager uses v3; v1-v3 import belongs to the session-transfer
-plugin, and this module does not import legacy formats or product policy.
+Native import accepts only Rust v4 journals. Session History owns exact-copy staging, validation,
+file-identity checks, and rollback ownership while product confirmation and presentation remain in
+the session-transfer plugin.
 
 ```rust,ignore
 use pi_session::{HistoryError, SessionStore};

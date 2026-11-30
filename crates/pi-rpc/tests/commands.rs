@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 use pi_agent::AgentOptions;
 use pi_core::{ModelSpec, PluginId, ThinkingLevel};
 use pi_plugin::{
-    Command, CommandContext, CommandError, CommandOutcome, CommandSpec, NoticeLevel, Plugin,
-    ProviderPlugin, ProviderRegisterContext, RegisterContext,
+    Command, CommandContext, CommandError, CommandOutcome, CommandSpec, Plugin, ProviderPlugin,
+    ProviderRegisterContext, RegisterContext,
 };
 use pi_plugin_prompts::{PromptTemplateLoaderOptions, PromptTemplatesPlugin};
 use pi_plugin_skills::{SkillLoaderOptions, SkillsPlugin};
@@ -16,9 +16,8 @@ use pi_runtime::PiRuntime;
 use pi_session::{
     AgentMessage, AgentSession, AgentSessionOptions, CompactionSettings, CreateSessionOptions,
     ModelSwitchPolicy, MultiSessionManager, OpenSessionOptions, PiSession,
-    PreparedSessionGeneration, RevisionedAgentSessionEvent, SessionEntry, SessionEventObserver,
-    SessionEventObserverGuard, SessionGenerationRequest, SessionHeader, SessionSetting,
-    SessionSettingsWriter, SessionStore,
+    PreparedSessionGeneration, SessionEntry, SessionGenerationRequest, SessionHeader,
+    SessionSetting, SessionSettingsWriter, SessionStore,
 };
 use pi_test_support::ScriptedProviderPlugin;
 use serde_json::{Value, json};
@@ -363,111 +362,6 @@ async fn session_cancellation_and_manual_compaction_match_rpc_responses() {
         }
         manager.shutdown().await.unwrap();
     }
-}
-
-struct RpcNoticeObserver {
-    notices: Arc<Mutex<Vec<(String, NoticeLevel)>>>,
-}
-
-#[async_trait::async_trait]
-impl SessionEventObserver for RpcNoticeObserver {
-    fn on_event(&self, event: &RevisionedAgentSessionEvent) -> Result<(), String> {
-        if let pi_session::AgentSessionEvent::PluginNotice { message, level } = &event.event {
-            self.notices.lock().unwrap().push((message.clone(), *level));
-        }
-        Ok(())
-    }
-}
-
-#[tokio::test]
-async fn legacy_resume_rpc_command_publishes_the_migration_notice() {
-    let directory = tempfile::tempdir().unwrap();
-    let managed = directory.path().join("managed");
-    let selected = directory.path().join("selected");
-    std::fs::create_dir_all(&managed).unwrap();
-    std::fs::create_dir_all(&selected).unwrap();
-    let source = selected.join("legacy-v3.jsonl");
-    let source_bytes = format!(
-        "{}\n{}\n",
-        json!({
-            "type":"session", "version":3, "id":"rpc-legacy",
-            "timestamp":"2025-01-01T00:00:00Z", "cwd":directory.path()
-        }),
-        json!({
-            "type":"message", "id":"legacy-message", "parentId":null,
-            "timestamp":"2025-01-01T00:00:01Z",
-            "message":{"role":"user", "content":"legacy rpc", "timestamp":1}
-        })
-    )
-    .into_bytes();
-    std::fs::write(&source, &source_bytes).unwrap();
-    let notices = Arc::new(Mutex::new(Vec::new()));
-    let guards = Arc::new(Mutex::new(Vec::<SessionEventObserverGuard>::new()));
-    let manager = MultiSessionManager::new({
-        let notices = Arc::clone(&notices);
-        let guards = Arc::clone(&guards);
-        move |request: SessionGenerationRequest| {
-            let notices = Arc::clone(&notices);
-            let guards = Arc::clone(&guards);
-            async move {
-                let runtime = PiRuntime::builder()
-                    .provider_plugin(ScriptedProviderPlugin::scripted([]))
-                    .provider_plugin(Models(models(&["a"])))
-                    .agent_options(AgentOptions {
-                        cwd: request.cwd,
-                        provider_id: "scripted".into(),
-                        model_id: "a".into(),
-                        ..AgentOptions::default()
-                    })
-                    .build()?;
-                Ok(
-                    PreparedSessionGeneration::new(runtime, AgentSessionOptions::default())
-                        .bind_session(move |session| {
-                            let guard =
-                                session.observe_events(Arc::new(RpcNoticeObserver { notices }));
-                            guards.lock().unwrap().push(guard);
-                        }),
-                )
-            }
-        }
-    });
-    let session = manager
-        .create_session(CreateSessionOptions::new(
-            directory.path(),
-            managed.join("current.jsonl"),
-        ))
-        .await
-        .unwrap();
-
-    let result = success(
-        &session,
-        json!({"type":"switch_session", "sessionPath":source}),
-    )
-    .await;
-
-    assert_eq!(result, json!({"cancelled":false}));
-    let destination = session.path();
-    assert_eq!(destination.parent(), Some(managed.as_path()));
-    assert_ne!(destination, source);
-    assert_eq!(std::fs::read(&source).unwrap(), source_bytes);
-    {
-        let notices = notices.lock().unwrap();
-        assert_eq!(notices.len(), 1);
-        assert_eq!(notices[0].1, NoticeLevel::Info);
-        assert!(notices[0].0.contains("Legacy Pi v3"));
-        assert!(
-            notices[0]
-                .0
-                .contains(&source.to_string_lossy().into_owned())
-        );
-        assert!(notices[0].0.contains("unchanged"));
-        assert!(
-            notices[0]
-                .0
-                .contains(&destination.to_string_lossy().into_owned())
-        );
-    }
-    manager.shutdown().await.unwrap();
 }
 
 fn export_html(_: &AgentSession, output: Option<&str>) -> Result<PathBuf, String> {

@@ -14,7 +14,7 @@
 
 - Inherit every constraint from `2026-11-28-legacy-pi-core-conformance-master.md`.
 - Pin `legacy/pi@2126569de40d5595dd3f41f7af126001f04c1de0` in one exported constant and in `manifest.json`.
-- The committed manifest contains exactly 48 definitions and all variants named in the design; adding/removing a definition requires a design amendment.
+- The committed manifest contains exactly 47 definitions and all variants named in the design; adding/removing a definition requires a design amendment.
 - Harness code may use only Node built-ins in this tranche.
 - No command updates a checked-in baseline implicitly.
 - C02-01 uses a scripted loopback provider and explicit product paths; it does not call a live model.
@@ -36,7 +36,7 @@ Create these focused files:
 ```text
 conformance/legacy-pi-core/
   README.md                         # operator contract and evidence semantics
-  manifest.json                     # all 48 definitions and required cells
+  manifest.json                     # all 47 definitions and required cells
   schemas/manifest.schema.json      # committed interchange contract
   schemas/receipt.schema.json       # cell/run receipt contract
   drivers/manifest.mjs              # validation and required-cell expansion
@@ -59,7 +59,7 @@ conformance/legacy-pi-core/
 scripts/check-legacy-pi-core.mjs     # stable repository entry point
 ```
 
-## Task 1: Freeze and validate the 48-definition manifest
+## Task 1: Freeze and validate the 47-definition manifest
 
 **Files:**
 - Create: `conformance/legacy-pi-core/manifest.json`
@@ -76,10 +76,10 @@ scripts/check-legacy-pi-core.mjs     # stable repository entry point
 Add tests named:
 
 ```js
-test("v1 manifest pins the oracle and exactly 48 definitions", async () => {
+test("v1 manifest pins the oracle and exactly 47 definitions", async () => {
   const manifest = await loadManifest(manifestPath);
   assert.equal(manifest.legacy.commit, "2126569de40d5595dd3f41f7af126001f04c1de0");
-  assert.equal(manifest.scenarios.length, 48);
+  assert.equal(manifest.scenarios.length, 47);
   assert.deepEqual(manifest.scenarios.map(({ id }) => id), expectedIdsC01ThroughC12);
 });
 
@@ -113,7 +113,7 @@ Transcribe C01-01…C12-02 and every semicolon-separated mandatory variant from 
 
 Run: `node --test conformance/legacy-pi-core/test/manifest.test.mjs`
 
-Expected: PASS with exactly 48 definitions and no duplicate/missing required cells.
+Expected: PASS with exactly 47 definitions and no duplicate/missing required cells.
 
 - [ ] **Step 5: Commit**
 

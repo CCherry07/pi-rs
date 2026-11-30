@@ -6,10 +6,7 @@ use std::sync::atomic::Ordering;
 use tokio::sync::{broadcast, watch};
 
 use super::replacement::SessionSlotState;
-use crate::{
-    AgentSession, AgentSessionEvent, AgentSessionSnapshot, AgentSessionSubscription,
-    RevisionedAgentSessionEvent,
-};
+use crate::{AgentSession, AgentSessionEvent, AgentSessionSnapshot, AgentSessionSubscription};
 
 /// A cursor belongs to a managed handle. Revisions are comparable only within an epoch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,7 +50,6 @@ pub struct SessionObservation {
     state: Arc<SessionSlotState>,
     current: Arc<AgentSession>,
     subscription: AgentSessionSubscription,
-    pending_replacement_notice: Option<RevisionedAgentSessionEvent>,
     version: SessionVersion,
     closed: bool,
 }
@@ -82,7 +78,6 @@ impl SessionObservation {
             state,
             current,
             subscription,
-            pending_replacement_notice: None,
             version,
             closed,
         }
@@ -109,17 +104,6 @@ impl SessionObservation {
         loop {
             if let Some(reset) = self.synchronize() {
                 return Some(reset);
-            }
-            if let Some(event) = self.pending_replacement_notice.take() {
-                // The observer cursor is authoritative once the replacement
-                // snapshot has been returned. A retained transient may have
-                // been published before that snapshot advanced, so expose it
-                // at the later cursor revision instead of moving backward.
-                self.version.revision = self.version.revision.max(event.revision);
-                return Some(SessionUpdate::Event {
-                    version: self.version,
-                    event: event.event,
-                });
             }
             let event = if self.closed {
                 match self.subscription.events.try_recv() {
@@ -184,21 +168,7 @@ impl SessionObservation {
     }
 
     fn reset(&mut self, reason: SessionResetReason) -> SessionUpdate {
-        if reason == SessionResetReason::Replacement {
-            let replacement_notice = self
-                .state
-                .replacement_notice
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            self.subscription = self.current.subscribe();
-            self.pending_replacement_notice = replacement_notice
-                .as_ref()
-                .filter(|notice| notice.epoch == self.version.epoch)
-                .map(|notice| notice.event.clone());
-        } else {
-            self.subscription = self.current.subscribe();
-            self.pending_replacement_notice = None;
-        }
+        self.subscription = self.current.subscribe();
         self.version.revision = self.subscription.snapshot.revision;
         SessionUpdate::Reset {
             version: self.version,

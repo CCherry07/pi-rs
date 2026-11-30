@@ -1,4 +1,3 @@
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -14,7 +13,6 @@ use pi_session::{
     SessionObservation, SessionResetReason, SessionStartEvent, SessionStartReason, SessionUpdate,
 };
 use pi_test_support::ScriptedProviderPlugin;
-use serde_json::json;
 use tokio::sync::Notify;
 
 #[derive(Default)]
@@ -89,155 +87,6 @@ async fn next(observation: &mut SessionObservation) -> SessionUpdate {
         .await
         .unwrap()
         .unwrap()
-}
-
-fn write_legacy_session(path: &Path, cwd: &Path) {
-    let bytes = format!(
-        "{}\n{}\n",
-        json!({
-            "type": "session",
-            "version": 3,
-            "id": "observed-legacy-resume",
-            "timestamp": "2025-01-01T00:00:00Z",
-            "cwd": cwd,
-        }),
-        json!({
-            "type": "message",
-            "id": "legacy-message",
-            "parentId": null,
-            "timestamp": "2025-01-01T00:00:01Z",
-            "message": {"role": "user", "content": "legacy", "timestamp": 1},
-        })
-    );
-    std::fs::write(path, bytes).unwrap();
-}
-
-#[tokio::test]
-async fn legacy_resume_notice_follows_replacement_reset_exactly_once() {
-    let directory = tempfile::tempdir().unwrap();
-    let managed = directory.path().join("managed");
-    let selected = directory.path().join("selected");
-    std::fs::create_dir_all(&managed).unwrap();
-    std::fs::create_dir_all(&selected).unwrap();
-    let source = selected.join("legacy.jsonl");
-    write_legacy_session(&source, directory.path());
-    let manager = MultiSessionManager::new(Factory(Arc::default()));
-    let handle = manager
-        .create_session(CreateSessionOptions::new(
-            directory.path(),
-            managed.join("current.jsonl"),
-        ))
-        .await
-        .unwrap();
-    let mut observation = handle.observe();
-
-    handle.resume_session(&source).await.unwrap();
-
-    assert!(matches!(
-        next(&mut observation).await,
-        SessionUpdate::Reset {
-            reason: SessionResetReason::Replacement,
-            ..
-        }
-    ));
-    assert!(matches!(
-        next(&mut observation).await,
-        SessionUpdate::Event {
-            event: AgentSessionEvent::PluginNotice { message, level: NoticeLevel::Info },
-            ..
-        } if message.contains("Resumed Legacy Pi v3")
-    ));
-    let mut late_observation = handle.observe();
-    handle
-        .current()
-        .notify_plugin("post-migration boundary".into(), NoticeLevel::Info);
-    assert!(matches!(
-        next(&mut observation).await,
-        SessionUpdate::Event {
-            event: AgentSessionEvent::PluginNotice { message, level: NoticeLevel::Info },
-            ..
-        } if message == "post-migration boundary"
-    ));
-    assert!(matches!(
-        next(&mut late_observation).await,
-        SessionUpdate::Event {
-            event: AgentSessionEvent::PluginNotice { message, level: NoticeLevel::Info },
-            ..
-        } if message == "post-migration boundary"
-    ));
-    manager.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn retained_legacy_notice_never_regresses_the_replacement_revision() {
-    let directory = tempfile::tempdir().unwrap();
-    let managed = directory.path().join("managed");
-    let selected = directory.path().join("selected");
-    std::fs::create_dir_all(&managed).unwrap();
-    std::fs::create_dir_all(&selected).unwrap();
-    let source = selected.join("legacy.jsonl");
-    write_legacy_session(&source, directory.path());
-    let manager = MultiSessionManager::new(Factory(Arc::default()));
-    let handle = manager
-        .create_session(CreateSessionOptions::new(
-            directory.path(),
-            managed.join("current.jsonl"),
-        ))
-        .await
-        .unwrap();
-    let mut observation = handle.observe();
-
-    handle.resume_session(&source).await.unwrap();
-    handle
-        .current()
-        .set_name(Some("advanced before replacement subscription".into()))
-        .await
-        .unwrap();
-
-    let SessionUpdate::Reset {
-        version: reset_version,
-        reason: SessionResetReason::Replacement,
-        snapshot,
-    } = next(&mut observation).await
-    else {
-        panic!("replacement reset must precede the retained migration notice")
-    };
-    assert_eq!(reset_version.revision, snapshot.revision);
-    assert_eq!(
-        snapshot.name.as_deref(),
-        Some("advanced before replacement subscription")
-    );
-    let SessionUpdate::Event {
-        version: notice_version,
-        event:
-            AgentSessionEvent::PluginNotice {
-                message,
-                level: NoticeLevel::Info,
-            },
-    } = next(&mut observation).await
-    else {
-        panic!("retained migration notice must follow the replacement reset")
-    };
-    assert!(message.contains("Resumed Legacy Pi v3"));
-    assert_eq!(notice_version.epoch, reset_version.epoch);
-    assert!(notice_version.revision >= reset_version.revision);
-
-    handle
-        .current()
-        .notify_plugin("after retained notice".into(), NoticeLevel::Info);
-    let SessionUpdate::Event {
-        version: next_version,
-        event,
-    } = next(&mut observation).await
-    else {
-        panic!("known subsequent event must remain observable")
-    };
-    assert!(next_version.revision >= notice_version.revision);
-    assert!(matches!(
-        event,
-        AgentSessionEvent::PluginNotice { message, .. } if message == "after retained notice"
-    ));
-    manager.shutdown().await.unwrap();
 }
 
 #[tokio::test]

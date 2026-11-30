@@ -32,7 +32,6 @@ const expectedIdsC01ThroughC12 = [
   "C04-01",
   "C04-02",
   "C04-03",
-  "C04-04",
   "C04-05",
   "C04-06",
   "C05-01",
@@ -102,7 +101,6 @@ const expectedVariants = {
   "C04-01": ["lazy-materialization"],
   "C04-02": ["interrupted-assistant-repair", "interrupted-tool-pair-repair"],
   "C04-03": ["native-v4-reopen"],
-  "C04-04": ["legacy-v1-migration", "legacy-v2-migration", "legacy-v3-migration"],
   "C04-05": [
     "new-session",
     "resume-session",
@@ -237,7 +235,7 @@ const expectedCoverage = Object.fromEntries(
   ]),
 );
 
-for (const scenarioId of ["C01-01", "C01-02", "C01-03", "C01-04", "C03-01", "C03-02", "C03-03", "C03-04", "C04-01", "C04-02", "C04-03", "C04-04", "C04-05", "C04-06"]) {
+for (const scenarioId of ["C01-01", "C01-02", "C01-03", "C01-04", "C03-01", "C03-02", "C03-03", "C03-04", "C04-01", "C04-02", "C04-03", "C04-05", "C04-06"]) {
   expectedCoverage[scenarioId][0].platforms.push("macos");
 }
 
@@ -393,7 +391,7 @@ async function loadedManifest() {
   return loadManifest(manifestPath);
 }
 
-test("v1 manifest pins the oracle and exactly 48 definitions", async () => {
+test("v1 manifest pins the oracle and exactly 47 definitions", async () => {
   const manifest = await loadedManifest();
   assert.equal(LEGACY_ORACLE_COMMIT, "2126569de40d5595dd3f41f7af126001f04c1de0");
   assert.equal(manifest.legacy.commit, "2126569de40d5595dd3f41f7af126001f04c1de0");
@@ -403,7 +401,7 @@ test("v1 manifest pins the oracle and exactly 48 definitions", async () => {
     "timestamps",
     "loopback-ports",
   ]);
-  assert.equal(manifest.scenarios.length, 48);
+  assert.equal(manifest.scenarios.length, 47);
   assert.deepEqual(manifest.scenarios.map(({ id }) => id), expectedIdsC01ThroughC12);
 });
 
@@ -481,9 +479,9 @@ test("committed JSON Schema describes the same public manifest contract", async 
     "loopback-ports",
   ]);
   assert.equal(schema.properties.scenarios.items, false);
-  assert.equal(schema.properties.scenarios.prefixItems.length, 48);
+  assert.equal(schema.properties.scenarios.prefixItems.length, 47);
   assert.equal(standardSchemaAssertsMatrix(schema, await loadedManifest()), true);
-  assert.equal(schema["x-requiredScenarioMatrix"].length, 48);
+  assert.equal(schema["x-requiredScenarioMatrix"].length, 47);
 });
 
 test("standard schema assertions and runtime reject the same matrix mutations", async () => {

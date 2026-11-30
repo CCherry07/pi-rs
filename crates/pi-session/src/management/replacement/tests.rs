@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use pi_agent::AgentOptions;
 use pi_core::{Message, ModelId, PluginId, ProviderId, UserMessage};
-use pi_plugin::{NoticeLevel, Plugin, RegisterContext};
+use pi_plugin::{Plugin, RegisterContext};
 use pi_runtime::PiRuntime;
 use pi_test_support::ScriptedProviderPlugin;
 
@@ -17,8 +17,6 @@ use pi_plugin::PluginContextError;
 #[derive(Clone)]
 struct TestFactory {
     events: Arc<StdMutex<Vec<String>>>,
-    notices: Arc<StdMutex<Vec<(String, NoticeLevel)>>>,
-    notice_guards: Arc<StdMutex<Vec<crate::SessionEventObserverGuard>>>,
     requests: Arc<StdMutex<Vec<GenerationRequestSnapshot>>>,
     cancel_switch: Arc<AtomicBool>,
     fail_prepare: Arc<AtomicBool>,
@@ -39,8 +37,6 @@ impl TestFactory {
     fn new() -> Self {
         Self {
             events: Arc::new(StdMutex::new(Vec::new())),
-            notices: Arc::new(StdMutex::new(Vec::new())),
-            notice_guards: Arc::new(StdMutex::new(Vec::new())),
             requests: Arc::new(StdMutex::new(Vec::new())),
             cancel_switch: Arc::new(AtomicBool::new(false)),
             fail_prepare: Arc::new(AtomicBool::new(false)),
@@ -63,13 +59,6 @@ impl TestFactory {
             .push(event.into());
     }
 
-    fn notices(&self) -> Vec<(String, NoticeLevel)> {
-        self.notices
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-
     fn requests(&self) -> Vec<GenerationRequestSnapshot> {
         self.requests
             .lock()
@@ -81,23 +70,6 @@ impl TestFactory {
 struct LifecyclePlugin {
     events: Arc<StdMutex<Vec<String>>>,
     cancel_switch: Arc<AtomicBool>,
-}
-
-struct NoticeObserver {
-    notices: Arc<StdMutex<Vec<(String, NoticeLevel)>>>,
-}
-
-#[async_trait]
-impl crate::SessionEventObserver for NoticeObserver {
-    fn on_event(&self, event: &crate::RevisionedAgentSessionEvent) -> Result<(), String> {
-        if let crate::AgentSessionEvent::PluginNotice { message, level } = &event.event {
-            self.notices
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push((message.clone(), *level));
-        }
-        Ok(())
-    }
 }
 
 struct OverlayPlugin;
@@ -173,21 +145,6 @@ struct BlockingResumeFactory {
     inner: TestFactory,
     started: Arc<tokio::sync::Notify>,
 }
-
-#[derive(Clone)]
-struct GatedResumeFactory {
-    inner: TestFactory,
-    started: Arc<tokio::sync::Notify>,
-    resume: Arc<tokio::sync::Notify>,
-}
-
-#[derive(Clone, Default)]
-struct ResumeStartBarrier {
-    entered: Arc<tokio::sync::Notify>,
-    release: Arc<tokio::sync::Notify>,
-}
-
-struct ResumeStartGate(ResumeStartBarrier);
 
 struct PreparedSwitchProbe {
     path: PathBuf,
@@ -292,20 +249,6 @@ impl SessionGenerationFactory for BlockingResumeFactory {
 }
 
 #[async_trait]
-impl SessionGenerationFactory for GatedResumeFactory {
-    async fn prepare_generation(
-        &self,
-        request: SessionGenerationRequest,
-    ) -> Result<PreparedSessionGeneration, SessionError> {
-        if request.reason == SessionStartReason::Resume {
-            self.started.notify_one();
-            self.resume.notified().await;
-        }
-        self.inner.prepare_generation(request).await
-    }
-}
-
-#[async_trait]
 impl SessionGenerationFactory for ActivationFactory {
     async fn prepare_generation(
         &self,
@@ -336,25 +279,6 @@ impl Plugin for OverlayPlugin {
     }
 
     fn register(&self, _context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
-        Ok(())
-    }
-}
-
-#[pi_plugin::plugin]
-impl Plugin for ResumeStartGate {
-    fn id(&self) -> PluginId {
-        PluginId::new("resume-start-gate")
-    }
-
-    async fn session_start(
-        &self,
-        _context: &SessionPluginContext,
-        event: &SessionStartEvent,
-    ) -> Result<(), PluginError> {
-        if event.reason == SessionStartReason::Resume {
-            self.0.entered.notify_one();
-            self.0.release.notified().await;
-        }
         Ok(())
     }
 }
@@ -452,77 +376,11 @@ impl SessionGenerationFactory for TestFactory {
                 }) as Arc<dyn Plugin>)
             })
             .build()?;
-        let notices = Arc::clone(&self.notices);
-        let notice_guards = Arc::clone(&self.notice_guards);
-        Ok(
-            PreparedSessionGeneration::new(runtime, AgentSessionOptions::default()).bind_session(
-                move |session| {
-                    let guard = session.observe_events(Arc::new(NoticeObserver { notices }));
-                    notice_guards
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .push(guard);
-                },
-            ),
-        )
+        Ok(PreparedSessionGeneration::new(
+            runtime,
+            AgentSessionOptions::default(),
+        ))
     }
-}
-
-fn write_legacy_resume_fixture(path: &std::path::Path, version: u32) -> Vec<u8> {
-    let mut header = serde_json::json!({
-        "type": "session",
-        "id": format!("legacy-resume-v{version}"),
-        "timestamp": "2025-01-01T00:00:00Z",
-        "cwd": "/legacy/workspace"
-    });
-    if version != 1 {
-        header["version"] = serde_json::json!(version);
-    }
-    let entries = if version == 1 {
-        vec![
-            header,
-            serde_json::json!({
-                "type": "message",
-                "timestamp": "2025-01-01T00:00:01Z",
-                "message": {"role": "user", "content": "resume", "timestamp": 1}
-            }),
-        ]
-    } else {
-        vec![
-            header,
-            serde_json::json!({
-                "type": "message",
-                "id": "legacy-message",
-                "parentId": null,
-                "timestamp": "2025-01-01T00:00:01Z",
-                "message": {"role": "user", "content": "resume", "timestamp": 1}
-            }),
-        ]
-    };
-    let bytes = format!(
-        "{}\n",
-        entries
-            .iter()
-            .map(|entry| serde_json::to_string(entry).unwrap())
-            .collect::<Vec<_>>()
-            .join("\n")
-    )
-    .into_bytes();
-    std::fs::write(path, &bytes).unwrap();
-    bytes
-}
-
-fn managed_jsonl_paths(directory: &std::path::Path) -> Vec<PathBuf> {
-    let mut paths = std::fs::read_dir(directory)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| {
-            path.extension()
-                .is_some_and(|extension| extension == "jsonl")
-        })
-        .collect::<Vec<_>>();
-    paths.sort();
-    paths
 }
 
 #[tokio::test]
@@ -758,387 +616,7 @@ async fn new_and_resume_publish_only_after_ordered_lifecycle_transition() {
 }
 
 #[tokio::test]
-async fn legacy_resume_stages_v1_v2_and_v3_in_the_managed_directory() {
-    for version in 1..=3 {
-        let root = tempfile::tempdir().unwrap();
-        let managed = root.path().join("managed");
-        let selected = root.path().join("selected");
-        std::fs::create_dir_all(&managed).unwrap();
-        std::fs::create_dir_all(&selected).unwrap();
-        let source = selected.join(format!("legacy-v{version}.jsonl"));
-        let source_bytes = write_legacy_resume_fixture(&source, version);
-        let current_path = managed.join("current.jsonl");
-        let factory = TestFactory::new();
-        let manager = MultiSessionManager::new(factory.clone());
-        let session = manager
-            .create_session(pi_session::CreateSessionOptions::new(
-                root.path(),
-                &current_path,
-            ))
-            .await
-            .unwrap();
-        let previous = session.current();
-
-        let outcome = session.resume_session(&source).await.unwrap();
-
-        assert_eq!(outcome, AgentSessionReplacement::Replaced);
-        assert!(previous.is_closed());
-        let destination = session.path();
-        assert_eq!(destination.parent(), Some(managed.as_path()));
-        assert_ne!(destination, source);
-        assert!(destination.exists());
-        let generated = destination.file_stem().unwrap().to_str().unwrap();
-        uuid::Uuid::parse_str(generated).expect("staged resume path uses a UUID filename");
-        assert_eq!(std::fs::read(&source).unwrap(), source_bytes);
-        assert_eq!(factory.requests()[1].session_path, destination);
-        let imported = SessionStore::read(&destination).unwrap();
-        assert_eq!(imported.header.version, crate::SESSION_SCHEMA_VERSION);
-        assert_eq!(
-            imported.header.metadata.as_ref().unwrap()["piCodingAgentImport"]["sourceVersion"],
-            version
-        );
-        let notices = factory.notices();
-        assert_eq!(notices.len(), 1);
-        assert_eq!(notices[0].1, NoticeLevel::Info);
-        assert!(notices[0].0.contains(&format!("Legacy Pi v{version}")));
-        assert!(
-            notices[0]
-                .0
-                .contains(&source.to_string_lossy().into_owned())
-        );
-        assert!(notices[0].0.contains("unchanged"));
-        assert!(
-            notices[0]
-                .0
-                .contains(&destination.to_string_lossy().into_owned())
-        );
-        manager.shutdown().await.unwrap();
-    }
-}
-
-#[tokio::test]
-async fn legacy_resume_preparation_failure_removes_the_stage_and_keeps_current() {
-    let root = tempfile::tempdir().unwrap();
-    let managed = root.path().join("managed");
-    let selected = root.path().join("selected");
-    std::fs::create_dir_all(&managed).unwrap();
-    std::fs::create_dir_all(&selected).unwrap();
-    let source = selected.join("legacy.jsonl");
-    let source_bytes = write_legacy_resume_fixture(&source, 3);
-    let current_path = managed.join("current.jsonl");
-    let factory = TestFactory::new();
-    let manager = MultiSessionManager::new(factory.clone());
-    let session = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            root.path(),
-            &current_path,
-        ))
-        .await
-        .unwrap();
-    let current = session.current();
-    factory.fail_prepare.store(true, Ordering::Release);
-
-    let error = session.resume_session(&source).await.unwrap_err();
-
-    assert!(matches!(error, MultiSessionManagerError::Session(_)));
-    assert!(Arc::ptr_eq(&current, &session.current()));
-    assert!(!current.is_closed());
-    assert_eq!(session.path(), current_path);
-    assert_eq!(managed_jsonl_paths(&managed), Vec::<PathBuf>::new());
-    assert_eq!(std::fs::read(&source).unwrap(), source_bytes);
-    factory.fail_prepare.store(false, Ordering::Release);
-    manager.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn legacy_resume_cancelled_before_switch_creates_no_stage() {
-    let root = tempfile::tempdir().unwrap();
-    let managed = root.path().join("managed");
-    let selected = root.path().join("selected");
-    std::fs::create_dir_all(&managed).unwrap();
-    std::fs::create_dir_all(&selected).unwrap();
-    let source = selected.join("legacy.jsonl");
-    let source_bytes = write_legacy_resume_fixture(&source, 2);
-    let current_path = managed.join("current.jsonl");
-    let factory = TestFactory::new();
-    let manager = MultiSessionManager::new(factory.clone());
-    let session = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            root.path(),
-            &current_path,
-        ))
-        .await
-        .unwrap();
-    let current = session.current();
-    factory.cancel_switch.store(true, Ordering::Release);
-
-    let outcome = session.resume_session(&source).await.unwrap();
-
-    assert_eq!(outcome, AgentSessionReplacement::Cancelled);
-    assert!(Arc::ptr_eq(&current, &session.current()));
-    assert_eq!(session.path(), current_path);
-    assert_eq!(managed_jsonl_paths(&managed), Vec::<PathBuf>::new());
-    assert_eq!(std::fs::read(&source).unwrap(), source_bytes);
-    assert_eq!(factory.prepare_count.load(Ordering::Acquire), 1);
-    manager.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn dropping_a_legacy_resume_transition_removes_the_stage_and_keeps_current() {
-    let root = tempfile::tempdir().unwrap();
-    let managed = root.path().join("managed");
-    let selected = root.path().join("selected");
-    std::fs::create_dir_all(&managed).unwrap();
-    std::fs::create_dir_all(&selected).unwrap();
-    let source = selected.join("legacy.jsonl");
-    let source_bytes = write_legacy_resume_fixture(&source, 1);
-    let current_path = managed.join("current.jsonl");
-    let started = Arc::new(tokio::sync::Notify::new());
-    let manager = MultiSessionManager::new(BlockingResumeFactory {
-        inner: TestFactory::new(),
-        started: Arc::clone(&started),
-    });
-    let session = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            root.path(),
-            &current_path,
-        ))
-        .await
-        .unwrap();
-    let current = session.current();
-    let transition = tokio::spawn({
-        let slot = session.slot.clone();
-        let source = source.clone();
-        async move {
-            slot.transition(ResolvedSessionTransition::Resume {
-                path: source,
-                store: None,
-                publication: None,
-            })
-            .await
-        }
-    });
-    tokio::time::timeout(std::time::Duration::from_secs(1), started.notified())
-        .await
-        .expect("legacy resume preparation started");
-    assert_eq!(managed_jsonl_paths(&managed).len(), 1);
-
-    transition.abort();
-    assert!(transition.await.unwrap_err().is_cancelled());
-
-    assert!(Arc::ptr_eq(&current, &session.current()));
-    assert!(!current.is_closed());
-    assert_eq!(session.path(), current_path);
-    assert_eq!(managed_jsonl_paths(&managed), Vec::<PathBuf>::new());
-    assert_eq!(std::fs::read(&source).unwrap(), source_bytes);
-    manager.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn cancelling_direct_legacy_resume_during_session_start_rolls_back_before_publication() {
-    let root = tempfile::tempdir().unwrap();
-    let managed = root.path().join("managed");
-    let selected = root.path().join("selected");
-    std::fs::create_dir_all(&managed).unwrap();
-    std::fs::create_dir_all(&selected).unwrap();
-    let source = selected.join("legacy.jsonl");
-    let source_bytes = write_legacy_resume_fixture(&source, 3);
-    let current_path = managed.join("current.jsonl");
-    let barrier = ResumeStartBarrier::default();
-    let plugin_barrier = barrier.clone();
-    let overlay = SessionGenerationOverlay::new()
-        .with_plugin(move || Arc::new(ResumeStartGate(plugin_barrier.clone())));
-    let factory = TestFactory::new();
-    let manager = MultiSessionManager::new(factory.clone());
-    let session = manager
-        .create_session(pi_session::CreateSessionOptions {
-            generation_overlay: overlay,
-            ..pi_session::CreateSessionOptions::new(root.path(), &current_path)
-        })
-        .await
-        .unwrap();
-    let original = session.current();
-    let replacements = session.subscribe();
-    let transition = tokio::spawn({
-        let slot = session.slot.clone();
-        let source = source.clone();
-        async move {
-            slot.transition(ResolvedSessionTransition::Resume {
-                path: source,
-                store: None,
-                publication: None,
-            })
-            .await
-        }
-    });
-
-    barrier.entered.notified().await;
-    let destination = factory.requests()[1].session_path.clone();
-    assert!(destination.exists());
-    assert!(Arc::ptr_eq(&original, &session.current()));
-    assert_eq!(session.path(), current_path);
-    assert!(!replacements.has_changed().unwrap());
-
-    transition.abort();
-    assert!(transition.await.unwrap_err().is_cancelled());
-
-    assert!(!destination.exists());
-    assert_eq!(std::fs::read(&source).unwrap(), source_bytes);
-    assert!(Arc::ptr_eq(&original, &session.current()));
-    assert_eq!(session.path(), current_path);
-    assert!(!replacements.has_changed().unwrap());
-    manager.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn closing_legacy_resume_during_session_start_rolls_back_before_publication() {
-    let root = tempfile::tempdir().unwrap();
-    let managed = root.path().join("managed");
-    let selected = root.path().join("selected");
-    std::fs::create_dir_all(&managed).unwrap();
-    std::fs::create_dir_all(&selected).unwrap();
-    let source = selected.join("legacy.jsonl");
-    let source_bytes = write_legacy_resume_fixture(&source, 3);
-    let current_path = managed.join("current.jsonl");
-    let barrier = ResumeStartBarrier::default();
-    let plugin_barrier = barrier.clone();
-    let overlay = SessionGenerationOverlay::new()
-        .with_plugin(move || Arc::new(ResumeStartGate(plugin_barrier.clone())));
-    let factory = TestFactory::new();
-    let manager = MultiSessionManager::new(factory.clone());
-    let session = manager
-        .create_session(pi_session::CreateSessionOptions {
-            generation_overlay: overlay,
-            ..pi_session::CreateSessionOptions::new(root.path(), &current_path)
-        })
-        .await
-        .unwrap();
-    let original = session.current();
-    let replacement = tokio::spawn({
-        let session = session.clone();
-        let source = source.clone();
-        async move { session.resume_session(source).await }
-    });
-
-    barrier.entered.notified().await;
-    let destination = factory.requests()[1].session_path.clone();
-    assert!(destination.exists());
-    assert!(Arc::ptr_eq(&original, &session.current()));
-    assert_eq!(session.path(), current_path);
-
-    manager.close_session(&session).await.unwrap();
-
-    assert!(matches!(
-        replacement.await.unwrap(),
-        Err(MultiSessionManagerError::Session(SessionError::Closed))
-    ));
-    assert!(!destination.exists());
-    assert_eq!(std::fs::read(&source).unwrap(), source_bytes);
-    assert!(Arc::ptr_eq(&original, &session.current()));
-    assert_eq!(session.path(), current_path);
-    assert!(session.current().is_closed());
-    assert!(manager.sessions().is_empty());
-}
-
-#[tokio::test]
-async fn public_legacy_resume_completes_after_its_request_future_is_dropped() {
-    let root = tempfile::tempdir().unwrap();
-    let managed = root.path().join("managed");
-    let selected = root.path().join("selected");
-    std::fs::create_dir_all(&managed).unwrap();
-    std::fs::create_dir_all(&selected).unwrap();
-    let source = selected.join("legacy.jsonl");
-    let source_bytes = write_legacy_resume_fixture(&source, 3);
-    let current_path = managed.join("current.jsonl");
-    let started = Arc::new(tokio::sync::Notify::new());
-    let resume = Arc::new(tokio::sync::Notify::new());
-    let inner = TestFactory::new();
-    let manager = MultiSessionManager::new(GatedResumeFactory {
-        inner: inner.clone(),
-        started: Arc::clone(&started),
-        resume: Arc::clone(&resume),
-    });
-    let session = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            root.path(),
-            &current_path,
-        ))
-        .await
-        .unwrap();
-    let original = session.current();
-    let mut replacements = session.subscribe();
-    let request = tokio::spawn({
-        let session = session.clone();
-        let source = source.clone();
-        async move { session.resume_session(source).await }
-    });
-    tokio::time::timeout(std::time::Duration::from_secs(1), started.notified())
-        .await
-        .expect("legacy resume preparation started");
-    assert_eq!(managed_jsonl_paths(&managed).len(), 1);
-
-    request.abort();
-    assert!(request.await.unwrap_err().is_cancelled());
-    resume.notify_one();
-
-    tokio::time::timeout(std::time::Duration::from_secs(1), replacements.changed())
-        .await
-        .expect("detached legacy resume published")
-        .unwrap();
-    assert!(original.is_closed());
-    assert_ne!(session.path(), current_path);
-    assert_ne!(session.path(), source);
-    assert!(session.path().exists());
-    assert_eq!(std::fs::read(&source).unwrap(), source_bytes);
-    assert_eq!(inner.notices().len(), 1);
-    manager.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn manager_shutdown_during_legacy_resume_removes_the_stage() {
-    let root = tempfile::tempdir().unwrap();
-    let managed = root.path().join("managed");
-    let selected = root.path().join("selected");
-    std::fs::create_dir_all(&managed).unwrap();
-    std::fs::create_dir_all(&selected).unwrap();
-    let source = selected.join("legacy.jsonl");
-    let source_bytes = write_legacy_resume_fixture(&source, 3);
-    let current_path = managed.join("current.jsonl");
-    let started = Arc::new(tokio::sync::Notify::new());
-    let manager = MultiSessionManager::new(BlockingResumeFactory {
-        inner: TestFactory::new(),
-        started: Arc::clone(&started),
-    });
-    let session = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            root.path(),
-            &current_path,
-        ))
-        .await
-        .unwrap();
-    let replacement = tokio::spawn({
-        let session = session.clone();
-        let source = source.clone();
-        async move { session.resume_session(source).await }
-    });
-    tokio::time::timeout(std::time::Duration::from_secs(1), started.notified())
-        .await
-        .expect("legacy resume preparation started");
-    assert_eq!(managed_jsonl_paths(&managed).len(), 1);
-
-    manager.shutdown().await.unwrap();
-
-    assert!(matches!(
-        replacement.await.unwrap(),
-        Err(MultiSessionManagerError::Closed)
-    ));
-    assert_eq!(session.path(), current_path);
-    assert_eq!(managed_jsonl_paths(&managed), Vec::<PathBuf>::new());
-    assert_eq!(std::fs::read(&source).unwrap(), source_bytes);
-}
-
-#[tokio::test]
-async fn v4_legacy_resume_filter_uses_the_selected_source_without_a_notice() {
+async fn current_resume_uses_the_selected_source_directly() {
     let root = tempfile::tempdir().unwrap();
     let managed = root.path().join("managed");
     let selected = root.path().join("selected");
@@ -1166,8 +644,6 @@ async fn v4_legacy_resume_filter_uses_the_selected_source_without_a_notice() {
     assert_eq!(outcome, AgentSessionReplacement::Replaced);
     assert_eq!(session.path(), source);
     assert_eq!(factory.requests()[1].session_path, source);
-    assert!(factory.notices().is_empty());
-    assert_eq!(managed_jsonl_paths(&managed), Vec::<PathBuf>::new());
     manager.shutdown().await.unwrap();
 }
 

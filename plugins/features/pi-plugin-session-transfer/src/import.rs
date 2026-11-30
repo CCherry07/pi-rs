@@ -1,18 +1,14 @@
-//! Compatibility re-exports for the session-history import owner.
+//! Current-format re-exports for the session-history import owner.
 //!
-//! The first-party `/import` command remains in this plugin, while format
-//! inspection, v1-v3 migration, staged ownership, and v4 validation live in
-//! `pi-session` so normal resume and explicit import share one codec.
+//! The first-party `/import` command remains in this plugin, while validation,
+//! exact-copy staging, and rollback ownership live in `pi-session`.
 
 use std::path::Path;
 
-pub use pi_session::{
-    LegacySessionImportReport, SessionFileFormat, StagedSessionImport, import_session_file,
-    inspect_session_file, stage_session_import,
-};
+pub use pi_session::{StagedSessionImport, stage_session_import};
 
 pub fn validate_session_import(path: &Path) -> Result<(), String> {
-    inspect_session_file(path)
+    pi_session::SessionStore::read(path)
         .map(|_| ())
         .map_err(|error| format!("unsupported session format in {}: {error}", path.display()))
 }
@@ -27,7 +23,7 @@ impl PreparedImport {
 
 impl pi_plugin::PreparedSessionSwitch for PreparedImport {
     fn path(&self) -> &Path {
-        &self.0.report().destination
+        self.0.path()
     }
 
     fn prepared_session_resource(&self) -> &(dyn std::any::Any + Send + Sync) {
