@@ -70,6 +70,21 @@ append_matches() {
   rm -f "$temporary"
 }
 
+append_multiline_matches() {
+  local destination=$1
+  local label=$2
+  local pattern=$3
+  shift 3
+  local temporary
+  temporary=$(mktemp)
+  rg -n -U --pcre2 --no-heading "$pattern" "$@" >"$temporary" || true
+  if [[ -s "$temporary" ]]; then
+    printf '## %s\n' "$label" >>"$destination"
+    cat "$temporary" >>"$destination"
+  fi
+  rm -f "$temporary"
+}
+
 abi37_findings() {
   local destination=$1
   : >"$destination"
@@ -98,8 +113,8 @@ abi37_findings() {
   append_matches "$destination" 'Codemode bridge and store values' \
     'serde_json::Value|(^|[^[:alnum:]_])Value([^[:alnum:]_]|$)' \
     plugins/features/pi-plugin-codemode/src
-  append_matches "$destination" 'generic raw-to-Value bridges' \
-    'from_(str|slice)::<Value>|from_(str|slice)[^(]*\([^;]*(JsonDocument|as_value_bytes|raw_)|JsonDocument[^;]*(serde_json::Value|Value)|to_value_with_max_depth' \
+  append_multiline_matches "$destination" 'generic raw-to-Value bridges' \
+    'from_(?:str|slice)::<Value>|serde_json::from_(?:str|slice)(?:::[^;{}]{0,128})?\([^;{}]{0,1024}(?:JsonDocument|as_value_bytes|raw_[[:alnum:]_]*)|JsonDocument[^;{}]{0,1024}(?:serde_json::Value|Value)|to_value_with_max_depth' \
     "${production_globs[@]}" "${production_roots[@]}"
   append_matches "$destination" 'rmcp model peer service or transport ownership' \
     'rmcp::(model|service|transport)|use rmcp[^;]*(model|service|transport)|(^|[^[:alnum:]_])(Peer|RunningService|ServiceExt)([^[:alnum:]_]|$)' \

@@ -244,6 +244,13 @@ impl PendingTransaction {
                 "codemode transaction commit must be on the final index",
             ));
         }
+        let payload_bytes = u64::try_from(record.payload.len())
+            .map_err(|_| StoreError::new("codemode transaction encoded length overflow"))?;
+        if payload_bytes > record.encoded_bytes {
+            return Err(StoreError::new(
+                "codemode transaction payload exceeds encoded length",
+            ));
+        }
         Ok(Self {
             transaction_id: record.transaction_id,
             count: record.count,
@@ -293,6 +300,18 @@ impl PendingTransaction {
             .ok_or_else(|| StoreError::new("codemode transaction batch length overflow"))?;
         if self.batch_bytes > policy.max_batch_bytes {
             return Err(StoreError::new("codemode transaction batch is too large"));
+        }
+        let payload_bytes = u64::try_from(self.payload.len())
+            .map_err(|_| StoreError::new("codemode transaction encoded length overflow"))?
+            .checked_add(
+                u64::try_from(record.payload.len())
+                    .map_err(|_| StoreError::new("codemode transaction encoded length overflow"))?,
+            )
+            .ok_or_else(|| StoreError::new("codemode transaction encoded length overflow"))?;
+        if payload_bytes > self.encoded_bytes {
+            return Err(StoreError::new(
+                "codemode transaction payload exceeds encoded length",
+            ));
         }
         self.payload.push_str(&record.payload);
         self.next_index += 1;
@@ -348,17 +367,52 @@ fn validate_record_limits(
     {
         return Err(StoreError::new("codemode transaction record is too large"));
     }
-    if u64::try_from(record.payload.len())
-        .ok()
-        .is_none_or(|length| length > policy.max_payload_bytes || length % 4 != 0)
-    {
+    let payload_bytes = u64::try_from(record.payload.len())
+        .map_err(|_| StoreError::new("codemode transaction payload chunk is invalid"))?;
+    if payload_bytes == 0 || payload_bytes > policy.max_payload_bytes || payload_bytes % 4 != 0 {
         return Err(StoreError::new(
             "codemode transaction payload chunk is invalid",
         ));
     }
-    if record.index >= record.count || record.logical_bytes > policy.max_logical_bytes {
+    if record.encoding != "base64" {
+        return Err(StoreError::new(
+            "codemode transaction encoding must be base64",
+        ));
+    }
+    STANDARD
+        .decode(&record.payload)
+        .map_err(|_| StoreError::new("codemode transaction payload is not valid base64"))?;
+    if !record.commit && record.payload.contains('=') {
+        return Err(StoreError::new(
+            "codemode transaction non-final payload contains base64 padding",
+        ));
+    }
+    if record.index >= record.count
+        || record.logical_bytes < 22
+        || record.logical_bytes > policy.max_logical_bytes
+    {
         return Err(StoreError::new(
             "codemode transaction metadata is out of range",
+        ));
+    }
+    let encoded_bytes = record
+        .logical_bytes
+        .checked_add(2)
+        .and_then(|length| length.checked_div(3))
+        .and_then(|quartets| quartets.checked_mul(4))
+        .ok_or_else(|| StoreError::new("codemode transaction encoded length overflow"))?;
+    if record.encoded_bytes != encoded_bytes {
+        return Err(StoreError::new(
+            "codemode transaction encoded length does not match logical length",
+        ));
+    }
+    let payload_capacity = record
+        .count
+        .checked_mul(policy.max_payload_bytes)
+        .ok_or_else(|| StoreError::new("codemode transaction payload capacity overflow"))?;
+    if payload_capacity < record.encoded_bytes {
+        return Err(StoreError::new(
+            "codemode transaction record count cannot contain encoded payload",
         ));
     }
     Ok(())
@@ -496,6 +550,8 @@ mod tests {
 
     use base64::Engine;
     use pi_core::json::{JsonBudget, JsonDocument, JsonPolicy};
+
+    use crate::store::codec::CurrentRecord;
 
     use super::{
         CodemodeStore, STANDARD, StoreWrites, TransactionPolicy, encode_transaction,
@@ -660,6 +716,59 @@ mod tests {
             "\"transactionId\":\"bad\",\"format\":1",
         ))];
         assert!(replay_transactions(&out_of_order, policy).is_err());
+    }
+
+    fn incomplete_prefix_fixture() -> (TransactionPolicy, CurrentRecord, String) {
+        let policy = reduced_policy();
+        let records = encode_transaction(
+            "prefix-validation",
+            &writes(&[("value", &format!("\"{}\"", "x".repeat(96)))], &[]),
+            policy,
+        )
+        .unwrap();
+        let first = crate::store::codec::decode_current_record(&records[0]).unwrap();
+        assert!(!first.commit);
+        let raw = String::from_utf8(records[0].as_value_bytes().to_vec()).unwrap();
+        (policy, first, raw)
+    }
+
+    #[test]
+    fn current_replay_rejects_wrong_encoding_in_incomplete_prefix() {
+        let (policy, _, raw) = incomplete_prefix_fixture();
+        let wrong_encoding = vec![document(
+            raw.replace("\"encoding\":\"base64\"", "\"encoding\":\"gzip\""),
+        )];
+        assert!(replay_transactions(&wrong_encoding, policy).is_err());
+    }
+
+    #[test]
+    fn current_replay_rejects_malformed_base64_in_incomplete_prefix() {
+        let (policy, first, raw) = incomplete_prefix_fixture();
+        let malformed_base64 = vec![document(raw.replace(
+            &format!("\"payload\":\"{}\"", first.payload),
+            "\"payload\":\"!!!!\"",
+        ))];
+        assert!(replay_transactions(&malformed_base64, policy).is_err());
+    }
+
+    #[test]
+    fn current_replay_rejects_wrong_encoded_length_in_incomplete_prefix() {
+        let (policy, first, raw) = incomplete_prefix_fixture();
+        let wrong_encoded_length = vec![document(raw.replace(
+            &format!("\"encodedBytes\":{}", first.encoded_bytes),
+            &format!("\"encodedBytes\":{}", first.encoded_bytes + 4),
+        ))];
+        assert!(replay_transactions(&wrong_encoded_length, policy).is_err());
+    }
+
+    #[test]
+    fn current_replay_rejects_wrong_logical_length_in_incomplete_prefix() {
+        let (policy, first, raw) = incomplete_prefix_fixture();
+        let wrong_logical_length = vec![document(raw.replace(
+            &format!("\"logicalBytes\":{}", first.logical_bytes),
+            "\"logicalBytes\":0",
+        ))];
+        assert!(replay_transactions(&wrong_logical_length, policy).is_err());
     }
 
     #[test]
