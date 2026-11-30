@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 
-import { C11_01, projectRollback } from "../scenarios/C11-01.mjs";
-import { C11_02 } from "../scenarios/C11-02.mjs";
-import { C11_03, projectMutation } from "../scenarios/C11-03.mjs";
+import { C11_01, prepareRollback, projectRollback } from "../scenarios/C11-01.mjs";
+import { C11_02, prepareClose, projectClose } from "../scenarios/C11-02.mjs";
+import { C11_03, prepareMutation, projectMutation } from "../scenarios/C11-03.mjs";
 import { classifyProductDivergence } from "../drivers/run.mjs";
 
 const platform = process.platform === "darwin"
@@ -14,6 +17,80 @@ const platform = process.platform === "darwin"
 
 function cell(scenarioId, variantId, endpoint = "rust-standalone", acceptanceKind = "dual") {
   return { scenarioId, variantId, endpoint, platform, acceptanceKind };
+}
+
+async function withSandbox(t, name, callback) {
+  const root = await mkdtemp(join(tmpdir(), `${name}-`));
+  const sandbox = {
+    root,
+    cwd: join(root, "cwd"),
+    agentDir: join(root, "agent"),
+    sessionDir: join(root, "sessions"),
+  };
+  await Promise.all(Object.values(sandbox).slice(1).map((path) => mkdir(path, { recursive: true })));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  return callback(sandbox);
+}
+
+function closedSnapshot(pid = 1234) {
+  return {
+    registered: { childPids: [] },
+    closing: { childPids: [] },
+    closed: { childPids: [pid] },
+  };
+}
+
+function fakeLifecycle({ mutationResult = { outcome: "accepted", mcpRegistered: true } } = {}) {
+  const generations = new Map();
+  const control = {
+    roots: [],
+    async createLifecycleControl({ roots }) {
+      control.roots = roots;
+      return {
+        generation(id) {
+          if (!generations.has(id)) {
+            generations.set(id, {
+              candidatePrepared: Promise.resolve(),
+              candidateActivated: Promise.resolve(),
+              beforePublish: Promise.resolve(),
+              descendantAcquiring: Promise.resolve(),
+              mutationSubmitted: Promise.resolve(),
+              mutationResult: Promise.resolve(mutationResult),
+              cleanupStarted: Promise.resolve(),
+              async release() {},
+            });
+          }
+          return generations.get(id);
+        },
+        environment() {
+          return {};
+        },
+        trackProcess() {},
+        async snapshot() {
+          return closedSnapshot();
+        },
+      };
+    },
+  };
+  return control;
+}
+
+async function runControlSteps(steps) {
+  const writes = [];
+  const child = {
+    pid: 1234,
+    once() {},
+    stdin: {
+      write(value) {
+        writes.push(JSON.parse(value));
+      },
+      end() {},
+    },
+  };
+  for (const step of steps) {
+    if (typeof step.control === "function") await step.control(child);
+  }
+  return writes;
 }
 
 test("C11 lifecycle scenarios expose the manifest variants", () => {
@@ -156,4 +233,478 @@ test("formal product-divergence lifecycle cells terminate as P", () => {
     }),
     { state: "Failed", reason: "The Rust product did not produce complete successful semantic evidence" },
   );
+});
+
+test("C11-01 reports candidate identity exposed before publication", async () => {
+  const module = await import("../scenarios/C11-01.mjs");
+  assert.equal(typeof module.projectConcurrentPublication, "function");
+
+  const projected = module.projectConcurrentPublication({
+    endpoint: "legacy-node",
+    phases: [{
+      phase: "new",
+      publishedBefore: "/tmp/current.jsonl",
+      held: {
+        cleanup: "/tmp/current.jsonl",
+        prepared: "/tmp/current.jsonl",
+        activated: "/tmp/candidate.jsonl",
+        "before-publish": "/tmp/candidate.jsonl",
+      },
+      publishedAfter: "/tmp/candidate.jsonl",
+    }],
+  });
+
+  assert.equal(projected.complete, true);
+  assert.equal(projected.partialPublication, true);
+  assert.deepEqual(projected.exposed, [
+    { phase: "new", stage: "activated", sessionFile: "/tmp/candidate.jsonl" },
+    { phase: "new", stage: "before-publish", sessionFile: "/tmp/candidate.jsonl" },
+  ]);
+});
+
+test("C11-01 requires restart before reload, new, resume, and fork", async () => {
+  const module = await import("../scenarios/C11-01.mjs");
+  assert.equal(typeof module.projectConcurrentPublication, "function");
+
+  const projected = module.projectConcurrentPublication({
+    endpoint: "rust-node",
+    phases: [
+      {
+        phase: "restart",
+        publishedBefore: null,
+        held: { prepared: "/tmp/restart.jsonl" },
+        publishedAfter: "/tmp/restart.jsonl",
+      },
+      {
+        phase: "reload",
+        publishedBefore: "/tmp/restart.jsonl",
+        held: {
+          cleanup: "/tmp/restart.jsonl",
+          prepared: "/tmp/restart.jsonl",
+          activated: "/tmp/restart.jsonl",
+          "before-publish": "/tmp/restart.jsonl",
+        },
+        publishedAfter: "/tmp/restart.jsonl",
+      },
+      {
+        phase: "new",
+        publishedBefore: "/tmp/restart.jsonl",
+        held: {
+          cleanup: "/tmp/restart.jsonl",
+          prepared: "/tmp/restart.jsonl",
+          activated: "/tmp/restart.jsonl",
+          "before-publish": "/tmp/restart.jsonl",
+        },
+        publishedAfter: "/tmp/new.jsonl",
+      },
+      {
+        phase: "resume",
+        publishedBefore: "/tmp/new.jsonl",
+        held: {
+          cleanup: "/tmp/new.jsonl",
+          prepared: "/tmp/new.jsonl",
+          activated: "/tmp/new.jsonl",
+          "before-publish": "/tmp/new.jsonl",
+        },
+        publishedAfter: "/tmp/resume.jsonl",
+      },
+      {
+        phase: "fork",
+        publishedBefore: "/tmp/resume.jsonl",
+        held: {
+          cleanup: "/tmp/resume.jsonl",
+          prepared: "/tmp/resume.jsonl",
+          activated: "/tmp/resume.jsonl",
+          "before-publish": "/tmp/resume.jsonl",
+        },
+        publishedAfter: "/tmp/fork.jsonl",
+      },
+    ],
+  });
+
+  assert.deepEqual(projected.order, ["restart", "reload", "new", "resume", "fork"]);
+  assert.equal(projected.complete, true);
+});
+
+test("C11-01 failed preparation requires an observed candidate barrier", async () => {
+  const module = await import("../scenarios/C11-01.mjs");
+  assert.equal(typeof module.projectFailedPreparation, "function");
+
+  const withoutPreparation = module.projectFailedPreparation({
+    events: ["transition-rejected", "current-reused"],
+    failedTransition: true,
+    currentUsable: true,
+    sameSession: true,
+  });
+  assert.equal(withoutPreparation.complete, false);
+
+  const afterPreparation = module.projectFailedPreparation({
+    events: ["candidate-prepared", "transition-rejected", "current-reused"],
+    failedTransition: true,
+    currentUsable: true,
+    sameSession: true,
+  });
+  assert.equal(afterPreparation.complete, true);
+});
+
+test("C11-02 projects variant-specific close evidence", async () => {
+  const module = await import("../scenarios/C11-02.mjs");
+  assert.equal(typeof module.projectCloseEvidence, "function");
+
+  const cases = {
+    "manager-close": ["active", "manager-close-requested", "closed"],
+    "slot-close": ["active", "slot-close-requested", "slot-close-requested", "closed"],
+    "tree-close": ["active", "descendant-registered", "owner-close-requested", "descendant-closed", "closed"],
+    "in-flight-close": ["active", "acquisition-started", "owner-close-requested", "acquisition-registered", "descendant-closed", "closed"],
+    "activated-unpublished-candidate": ["active", "candidate-activated", "owner-close-requested", "candidate-cancelled", "closed"],
+  };
+
+  for (const [variant, events] of Object.entries(cases)) {
+    assert.deepEqual(module.projectCloseEvidence(variant, events), {
+      complete: true,
+      operation: variant,
+      source: "conformance-driver",
+      controlSteps: events,
+    });
+  }
+  assert.equal(
+    module.projectCloseEvidence("tree-close", cases["manager-close"]).complete,
+    false,
+  );
+});
+
+test("C11 cleanup only succeeds for owner-observed resources", async () => {
+  const lifecycle = await import("../fixtures/lifecycle-control.mjs");
+  assert.equal(typeof lifecycle.projectLifecycleCleanup, "function");
+
+  assert.deepEqual(lifecycle.projectLifecycleCleanup({}), {
+    complete: false,
+    observedKinds: [],
+    remaining: {},
+  });
+  assert.deepEqual(lifecycle.projectLifecycleCleanup({
+    generation: {
+      registered: { childPids: [], callbackIds: [] },
+      closing: { childPids: [], callbackIds: [] },
+      closed: { childPids: [1234], callbackIds: ["callback-1"] },
+    },
+  }), {
+    complete: true,
+    observedKinds: ["childPids", "callbackIds"],
+    remaining: { childPids: [], callbackIds: [] },
+  });
+});
+
+test("C11-03 derives mutation transactionality from recorded overlap events", async () => {
+  const module = await import("../scenarios/C11-03.mjs");
+  assert.equal(typeof module.projectMutationEvidence, "function");
+
+  const finalStateOnly = module.projectMutationEvidence({
+    outcome: "accepted",
+    providerApplied: true,
+    mcpApplied: true,
+    responseSucceeded: true,
+    events: [],
+  });
+  assert.equal(finalStateOnly.transactional, false);
+  assert.deepEqual(finalStateOnly.sequence, []);
+
+  const events = [
+    "provider-mutation-submitted",
+    "provider-candidate-prepared",
+    "mcp-mutation-submitted",
+    "provider-candidate-activated",
+    "provider-before-publish",
+    "provider-published",
+    "mcp-candidate-prepared",
+    "mcp-candidate-activated",
+    "mcp-before-publish",
+    "mcp-published",
+  ];
+  const projected = module.projectMutationEvidence({
+    outcome: "accepted",
+    providerApplied: true,
+    mcpApplied: true,
+    responseSucceeded: true,
+    events,
+  });
+  assert.equal(projected.transactional, true);
+  assert.deepEqual(projected.sequence, events);
+});
+
+test("C11-01 projector retains restart and Legacy early-publication evidence", async (t) => {
+  await withSandbox(t, "c11-01-projector", async (sandbox) => {
+    const lifecycle = fakeLifecycle();
+    await prepareRollback({
+      sandbox,
+      registry: {},
+      cell: cell("C11-01", "concurrent-transition-rollback", "legacy-node"),
+      fixtures: {
+        "lifecycle-control": lifecycle,
+        "session-history": {
+          async materializeSessionHistory({ path }) {
+            await writeFile(path, "fixture history\n");
+          },
+        },
+      },
+    });
+    const resumePath = join(sandbox.cwd, "concurrent-resume-source.jsonl");
+    const restartPath = join(sandbox.cwd, "concurrent-restart-source.jsonl");
+    const phaseFiles = {
+      reload: restartPath,
+      new: join(sandbox.sessionDir, "new.jsonl"),
+      resume: resumePath,
+      fork: join(sandbox.sessionDir, "fork.jsonl"),
+    };
+    const previousFiles = {
+      reload: restartPath,
+      new: restartPath,
+      resume: phaseFiles.new,
+      fork: phaseFiles.resume,
+    };
+    const records = [{
+      type: "response",
+      id: "c11-01:concurrent-transition-rollback:before",
+      command: "get_state",
+      success: true,
+      data: { sessionFile: restartPath },
+    }];
+    const commands = { reload: "prompt", new: "new_session", resume: "switch_session", fork: "fork" };
+    for (const phase of ["reload", "new", "resume", "fork"]) {
+      for (const stage of ["cleanup", "prepared", "activated", "before-publish"]) {
+        const candidateVisible = phase !== "reload" && ["activated", "before-publish"].includes(stage);
+        records.push({
+          type: "response",
+          id: `c11-01:concurrent-transition-rollback:${phase}-${stage}`,
+          command: "get_state",
+          success: true,
+          data: { sessionFile: candidateVisible ? phaseFiles[phase] : previousFiles[phase] },
+        });
+      }
+      records.push(
+        {
+          type: "response",
+          id: `c11-01:concurrent-transition-rollback:${phase}`,
+          command: commands[phase],
+          success: true,
+        },
+        {
+          type: "response",
+          id: `c11-01:concurrent-transition-rollback:${phase}-after`,
+          command: "get_state",
+          success: true,
+          data: { sessionFile: phaseFiles[phase] },
+        },
+      );
+    }
+
+    const projected = await projectRollback({
+      endpoint: "legacy-node",
+      stdout: records.map(JSON.stringify).join("\n"),
+      outcome: { status: "exited", exitCode: 0 },
+    });
+    assert.deepEqual(projected.transition.order, ["restart", "reload", "new", "resume", "fork"]);
+    assert.equal(projected.rollback.partialPublication, true);
+    assert.equal(projected.succeeded, true);
+  });
+});
+
+test("C11-01 failed replacement reaches candidate preparation before rejection", async (t) => {
+  await withSandbox(t, "c11-01-failed", async (sandbox) => {
+    const lifecycle = fakeLifecycle();
+    const prepared = await prepareRollback({
+      sandbox,
+      registry: {},
+      cell: cell("C11-01", "failed-preparation-rollback", "rust-node"),
+      fixtures: { "lifecycle-control": lifecycle },
+    });
+    await runControlSteps(prepared.rpcSteps);
+    const before = { sessionId: "active", sessionFile: "/tmp/active.jsonl" };
+    const records = [
+      {
+        type: "response",
+        id: "c11-01:failed-preparation-rollback:before",
+        command: "get_state",
+        success: true,
+        data: before,
+      },
+      {
+        type: "response",
+        id: "c11-01:failed-preparation-rollback:transition",
+        command: "prompt",
+        success: false,
+      },
+      {
+        type: "response",
+        id: "c11-01:failed-preparation-rollback:usable",
+        command: "set_session_name",
+        success: true,
+      },
+      {
+        type: "response",
+        id: "c11-01:failed-preparation-rollback:after",
+        command: "get_state",
+        success: true,
+        data: { ...before, sessionName: "c11-old-generation-usable" },
+      },
+    ];
+    const projected = await projectRollback({
+      endpoint: "rust-node",
+      stdout: records.map(JSON.stringify).join("\n"),
+      outcome: { status: "exited", exitCode: 0 },
+    });
+    assert.equal(projected.transition.preparationObserved, true);
+    assert.equal(projected.succeeded, true);
+  });
+});
+
+test("C11-02 prepared variants emit their exact driver control contracts", async (t) => {
+  await withSandbox(t, "c11-02-events", async (sandbox) => {
+    const expected = {
+      "manager-close": ["active", "manager-close-requested", "closed"],
+      "slot-close": ["active", "slot-close-requested", "slot-close-requested", "closed"],
+      "tree-close": ["active", "descendant-registered", "owner-close-requested", "descendant-closed", "closed"],
+      "in-flight-close": ["active", "acquisition-started", "owner-close-requested", "acquisition-registered", "descendant-closed", "closed"],
+      "activated-unpublished-candidate": ["active", "candidate-activated", "owner-close-requested", "candidate-cancelled", "closed"],
+    };
+    for (const [variant, events] of Object.entries(expected)) {
+      const prepared = await prepareClose({
+        sandbox,
+        registry: {},
+        cell: cell("C11-02", variant, "rust-standalone", "product-divergence"),
+        fixtures: { "lifecycle-control": fakeLifecycle() },
+      });
+      await runControlSteps(prepared.rpcSteps);
+      const projected = await projectClose({
+        endpoint: "rust-standalone",
+        stdout: JSON.stringify({
+          type: "response",
+          id: `c11-02:${variant}:active`,
+          command: "get_state",
+          success: true,
+        }),
+        outcome: { status: "exited", exitCode: 0 },
+      });
+      assert.equal(projected.close.source, "conformance-driver");
+      assert.deepEqual(projected.close.controlSteps, events);
+      assert.equal(projected.succeeded, true);
+    }
+  });
+});
+
+test("C11-03 projector returns controller-recorded mutation and publication events", async (t) => {
+  await withSandbox(t, "c11-03-events", async (sandbox) => {
+    const prepared = await prepareMutation({
+      sandbox,
+      registry: {},
+      cell: cell("C11-03", "dynamic-mutation-interleaving", "rust-node"),
+      fixtures: { "lifecycle-control": fakeLifecycle() },
+    });
+    assert.equal(typeof prepared.environment.PI_CONFORMANCE_MCP_MARKER, "string");
+    await writeFile(
+      prepared.environment.PI_CONFORMANCE_MCP_MARKER,
+      JSON.stringify({ pid: 999_999 }),
+    );
+    await runControlSteps(prepared.rpcSteps);
+    const records = [
+      {
+        type: "response",
+        id: "c11-03:dynamic-mutation-interleaving:probe",
+        command: "get_state",
+        success: true,
+      },
+      {
+        type: "response",
+        id: "c11-03:dynamic-mutation-interleaving:mutation",
+        command: "prompt",
+        success: true,
+      },
+      {
+        type: "response",
+        id: "c11-03:dynamic-mutation-interleaving:models",
+        command: "get_available_models",
+        success: true,
+        data: { models: [{ provider: "lifecycle-provider", id: "lifecycle-model" }] },
+      },
+      {
+        type: "response",
+        id: "c11-03:dynamic-mutation-interleaving:settled",
+        command: "get_state",
+        success: true,
+        data: { sessionName: JSON.stringify({ providerApplied: true, mcpApplied: true }) },
+      },
+    ];
+    const projected = await projectMutation({
+      endpoint: "rust-node",
+      stdout: records.map(JSON.stringify).join("\n"),
+      outcome: { status: "exited", exitCode: 0 },
+    });
+    assert.deepEqual(projected.mutation.sequence, [
+      "provider-mutation-submitted",
+      "provider-candidate-prepared",
+      "mcp-mutation-submitted",
+      "provider-candidate-activated",
+      "provider-before-publish",
+      "provider-published",
+      "mcp-candidate-prepared",
+      "mcp-candidate-activated",
+      "mcp-before-publish",
+      "mcp-published",
+    ]);
+    assert.equal(projected.mutation.transactional, true);
+    assert.deepEqual(projected.transport, { started: true, closed: true, pid: 999_999 });
+    assert.equal(projected.succeeded, true);
+  });
+});
+
+test("C11-03 cleanup projection omits endpoint-specific mutation ordering", async (t) => {
+  await withSandbox(t, "c11-03-cleanup-projection", async (sandbox) => {
+    const prepared = await prepareMutation({
+      sandbox,
+      registry: {},
+      cell: cell("C11-03", "complete-resource-cleanup", "rust-node"),
+      fixtures: { "lifecycle-control": fakeLifecycle() },
+    });
+    await writeFile(
+      prepared.environment.PI_CONFORMANCE_MCP_MARKER,
+      JSON.stringify({ pid: 999_999 }),
+    );
+    await runControlSteps(prepared.rpcSteps);
+    const records = [
+      {
+        type: "response",
+        id: "c11-03:complete-resource-cleanup:probe",
+        command: "get_state",
+        success: true,
+      },
+      {
+        type: "response",
+        id: "c11-03:complete-resource-cleanup:mutation",
+        command: "prompt",
+        success: true,
+      },
+      {
+        type: "response",
+        id: "c11-03:complete-resource-cleanup:models",
+        command: "get_available_models",
+        success: true,
+        data: { models: [{ provider: "lifecycle-provider", id: "lifecycle-model" }] },
+      },
+      {
+        type: "response",
+        id: "c11-03:complete-resource-cleanup:settled",
+        command: "get_state",
+        success: true,
+        data: { sessionName: JSON.stringify({ providerApplied: true, mcpApplied: true }) },
+      },
+    ];
+    const projected = await projectMutation({
+      endpoint: "rust-node",
+      stdout: records.map(JSON.stringify).join("\n"),
+      outcome: { status: "exited", exitCode: 0 },
+    });
+    assert.equal(Object.hasOwn(projected.mutation, "sequence"), false);
+    assert.equal(projected.cleanup.complete, true);
+    assert.equal(projected.succeeded, true);
+  });
 });

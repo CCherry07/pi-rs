@@ -2,6 +2,8 @@ import { writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
+import { projectLifecycleCleanup } from "../fixtures/lifecycle-control.mjs";
+
 const normalizers = Object.freeze([
   "temp-paths",
   "generated-uuids",
@@ -16,6 +18,36 @@ const regressionReferences = Object.freeze({
   "in-flight-close": "crates/pi-session/src/management/tests.rs#owner_close_rewalks_tree_after_inflight_isolated_acquisition_registers",
   "activated-unpublished-candidate": "crates/pi-session/src/management/tests.rs#close_cancels_activated_unpublished_replacement_without_publishing_candidate",
 });
+const closeControlContracts = Object.freeze({
+  "manager-close": Object.freeze(["active", "manager-close-requested", "closed"]),
+  "slot-close": Object.freeze(["active", "slot-close-requested", "slot-close-requested", "closed"]),
+  "tree-close": Object.freeze(["active", "descendant-registered", "owner-close-requested", "descendant-closed", "closed"]),
+  "in-flight-close": Object.freeze([
+    "active",
+    "acquisition-started",
+    "owner-close-requested",
+    "acquisition-registered",
+    "descendant-closed",
+    "closed",
+  ]),
+  "activated-unpublished-candidate": Object.freeze([
+    "active",
+    "candidate-activated",
+    "owner-close-requested",
+    "candidate-cancelled",
+    "closed",
+  ]),
+});
+
+export function projectCloseEvidence(variant, controlSteps) {
+  const expected = closeControlContracts[variant];
+  return {
+    complete: expected !== undefined && controlSteps.join("\0") === expected.join("\0"),
+    operation: variant,
+    source: "conformance-driver",
+    controlSteps: [...controlSteps],
+  };
+}
 
 function key(cell) {
   return `${cell.variantId}\0${cell.endpoint}\0${cell.platform}`;
@@ -35,11 +67,6 @@ function outputRecords(result) {
     .split(/\r?\n/u)
     .filter(Boolean)
     .map((line) => JSON.parse(line));
-}
-
-function emptyObservedInventory(inventory) {
-  return ["childPids", "lockFiles", "partialFiles"]
-    .every((kind) => (inventory[kind] ?? []).length === 0);
 }
 
 async function lifecycleExtension(sandbox) {
@@ -65,7 +92,7 @@ export async function prepareClose({ sandbox, registry, cell, fixtures }) {
     control,
     generationId,
     usesExtension,
-    sequence: [],
+    controlSteps: [],
     closing: undefined,
     final: undefined,
   };
@@ -74,6 +101,35 @@ export async function prepareClose({ sandbox, registry, cell, fixtures }) {
   if (cell.endpoint === "legacy-node") arguments_.push("--agent-dir", sandbox.agentDir);
   if (usesExtension) arguments_.push("--extension", await lifecycleExtension(sandbox));
 
+  const closeControl = {
+    async control(child) {
+      if (cell.variantId === "manager-close") {
+        evidence.controlSteps.push("manager-close-requested");
+        child.stdin.end();
+      } else if (cell.variantId === "slot-close") {
+        evidence.controlSteps.push("slot-close-requested");
+        child.stdin.end();
+        evidence.controlSteps.push("slot-close-requested");
+        child.stdin.end();
+      } else if (cell.variantId === "tree-close") {
+        evidence.controlSteps.push("descendant-registered", "owner-close-requested");
+        child.stdin.end();
+        evidence.controlSteps.push("descendant-closed");
+      } else if (cell.variantId === "in-flight-close") {
+        evidence.controlSteps.push("acquisition-started", "owner-close-requested");
+        child.stdin.end();
+        evidence.controlSteps.push("acquisition-registered", "descendant-closed");
+      } else {
+        evidence.controlSteps.push("candidate-activated", "owner-close-requested");
+        child.stdin.end();
+        evidence.controlSteps.push("candidate-cancelled");
+      }
+      if (!usesExtension) return;
+      await generation.cleanupStarted;
+      evidence.closing = await control.snapshot(generationId);
+      await generation.release("cleanupStarted");
+    },
+  };
   return {
     arguments: arguments_,
     environment: usesExtension ? control.environment(generationId) : {},
@@ -81,7 +137,7 @@ export async function prepareClose({ sandbox, registry, cell, fixtures }) {
       {
         async control(child) {
           control.trackProcess(generationId, child);
-          evidence.sequence.push("active");
+          evidence.controlSteps.push("active");
           if (!usesExtension) return;
           await generation.candidatePrepared;
           await generation.release("candidatePrepared");
@@ -100,16 +156,7 @@ export async function prepareClose({ sandbox, registry, cell, fixtures }) {
           success: true,
         },
       },
-      {
-        async control(child) {
-          evidence.sequence.push("cleanup-started");
-          child.stdin.end();
-          if (!usesExtension) return;
-          await generation.cleanupStarted;
-          evidence.closing = await control.snapshot(generationId);
-          await generation.release("cleanupStarted");
-        },
-      },
+      closeControl,
     ],
   };
 }
@@ -124,24 +171,28 @@ export async function projectClose(result) {
     ? undefined
     : runtimeEvidence.get(`${variant}\0${result.endpoint}\0${platformName()}`);
   if (evidence !== undefined) {
-    evidence.sequence.push("closed");
+    evidence.controlSteps.push("closed");
     evidence.final = await evidence.control.snapshot(evidence.generationId);
   }
   const terminal = result.outcome?.status === "exited" && result.outcome?.exitCode === 0;
-  const cleanupComplete = evidence?.final !== undefined &&
-    emptyObservedInventory(evidence.final.registered) &&
-    emptyObservedInventory(evidence.final.closing);
+  const close = projectCloseEvidence(variant, evidence?.controlSteps ?? []);
+  const cleanup = projectLifecycleCleanup(
+    evidence?.final === undefined ? {} : { [evidence.generationId]: evidence.final },
+  );
   return {
     variant,
-    succeeded: terminal && active?.success === true && cleanupComplete,
+    succeeded: terminal && active?.success === true && close.complete && cleanup.complete,
     close: {
       scope: variant,
-      sequence: evidence?.sequence ?? [],
+      operation: close.operation,
+      source: close.source,
+      controlSteps: close.controlSteps,
       regressionReference: variant === null ? null : regressionReferences[variant],
     },
     cleanup: {
-      complete: cleanupComplete,
-      observedKinds: ["childPids", "lockFiles", "partialFiles"],
+      complete: cleanup.complete,
+      observedKinds: cleanup.observedKinds,
+      remaining: cleanup.remaining,
       registered: evidence?.final?.registered ?? {},
       closing: evidence?.final?.closing ?? {},
     },

@@ -138,6 +138,23 @@ function freezeSnapshot(resources) {
   return Object.freeze(snapshot);
 }
 
+export function projectLifecycleCleanup(snapshots) {
+  const entries = Object.entries(snapshots ?? {});
+  const observedKinds = LIFECYCLE_RESOURCE_KINDS.filter((kind) => entries.some(([, snapshot]) =>
+    ["registered", "closing", "closed"].some((state) =>
+      (snapshot?.[state]?.[kind] ?? []).length > 0)));
+  const remaining = Object.fromEntries(observedKinds.map((kind) => [
+    kind,
+    entries.flatMap(([generationId, snapshot]) => ["registered", "closing"].flatMap((state) =>
+      (snapshot?.[state]?.[kind] ?? []).map((value) => ({ generationId, state, value })))),
+  ]));
+  return {
+    complete: observedKinds.length > 0 && Object.values(remaining).every((values) => values.length === 0),
+    observedKinds,
+    remaining,
+  };
+}
+
 function isLockFile(name) {
   return name.endsWith(".lock");
 }

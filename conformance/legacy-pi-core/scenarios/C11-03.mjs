@@ -1,20 +1,15 @@
-import { writeFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { watch } from "node:fs";
+import { readFile, writeFile } from "node:fs/promises";
+import { basename, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+
+import { projectLifecycleCleanup } from "../fixtures/lifecycle-control.mjs";
 
 const normalizers = Object.freeze([
   "temp-paths",
   "generated-uuids",
   "timestamps",
   "loopback-ports",
-]);
-const inventoryKinds = Object.freeze([
-  "childPids",
-  "listeners",
-  "lockFiles",
-  "sessionRegistrations",
-  "callbackIds",
-  "partialFiles",
 ]);
 const runtimeEvidence = new Map();
 const regressionReferences = Object.freeze({
@@ -23,6 +18,96 @@ const regressionReferences = Object.freeze({
   "complete-resource-cleanup":
     "domains/coding/tests/integration/mcp_lifecycle.rs#reload_reuses_transport_but_new_same_path_resume_and_fork_replace_it",
 });
+
+async function readTransportMarker(path) {
+  try {
+    const marker = JSON.parse(await readFile(path, "utf8"));
+    return Number.isSafeInteger(marker?.pid) && marker.pid > 0 ? { pid: marker.pid } : undefined;
+  } catch (error) {
+    if (error?.code === "ENOENT" || error instanceof SyntaxError) return undefined;
+    throw error;
+  }
+}
+
+async function waitForTransportMarker(path, timeoutMs = 5_000) {
+  const existing = await readTransportMarker(path);
+  if (existing !== undefined) return existing;
+  return new Promise((resolvePromise, rejectPromise) => {
+    const watcher = watch(dirname(path));
+    const timeout = setTimeout(() => {
+      watcher.close();
+      rejectPromise(new Error("Enabled lifecycle MCP transport did not start"));
+    }, timeoutMs);
+    const settle = async (name) => {
+      if (name !== null && name !== basename(path)) return;
+      const marker = await readTransportMarker(path);
+      if (marker === undefined) return;
+      clearTimeout(timeout);
+      watcher.close();
+      resolvePromise(marker);
+    };
+    watcher.on("change", (_event, name) => void settle(name).catch(rejectPromise));
+    watcher.once("error", (error) => {
+      clearTimeout(timeout);
+      watcher.close();
+      rejectPromise(error);
+    });
+    void settle(basename(path)).catch(rejectPromise);
+  });
+}
+
+function processIsAlive(pid) {
+  if (!Number.isSafeInteger(pid) || pid < 1) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    if (error?.code === "ESRCH") return false;
+    if (error?.code === "EPERM") return true;
+    throw error;
+  }
+}
+
+export function projectMutationEvidence({
+  outcome,
+  providerApplied,
+  mcpApplied,
+  responseSucceeded,
+  events,
+}) {
+  const providerSubmitted = events.indexOf("provider-mutation-submitted");
+  const providerPrepared = events.indexOf("provider-candidate-prepared");
+  const mcpSubmitted = events.indexOf("mcp-mutation-submitted");
+  const providerActivated = events.indexOf("provider-candidate-activated");
+  const providerBeforePublish = events.indexOf("provider-before-publish");
+  const providerPublished = events.indexOf("provider-published");
+  const mcpPrepared = events.indexOf("mcp-candidate-prepared");
+  const mcpActivated = events.indexOf("mcp-candidate-activated");
+  const mcpBeforePublish = events.indexOf("mcp-before-publish");
+  const mcpPublished = events.indexOf("mcp-published");
+  const overlappedOnePreparation = providerSubmitted >= 0 &&
+    providerPrepared > providerSubmitted &&
+    mcpSubmitted > providerPrepared &&
+    providerActivated > mcpSubmitted &&
+    providerBeforePublish > providerActivated &&
+    providerPublished > providerBeforePublish;
+  const publishedBoth = mcpPrepared > providerPublished &&
+    mcpActivated > mcpPrepared &&
+    mcpBeforePublish > mcpActivated &&
+    mcpPublished > mcpBeforePublish;
+  return {
+    outcome,
+    provider: providerApplied ? "applied" : "absent",
+    mcp: mcpApplied ? "applied" : "absent",
+    transactional: outcome === "accepted" &&
+      providerApplied === true &&
+      mcpApplied === true &&
+      responseSucceeded === true &&
+      overlappedOnePreparation &&
+      publishedBoth,
+    sequence: [...events],
+  };
+}
 
 function key(cell) {
   return `${cell.variantId}\0${cell.endpoint}\0${cell.platform}`;
@@ -69,18 +154,6 @@ function findVariant(records) {
   return record?.id.split(":", 3)[1] ?? null;
 }
 
-function emptyObservedInventory(inventory) {
-  return inventoryKinds.every((kind) => (inventory[kind] ?? []).length === 0);
-}
-
-function remainingInventory(final) {
-  return Object.fromEntries(inventoryKinds.map((kind) => [kind, Object.entries(final ?? {}).flatMap(
-    ([generationId, snapshot]) => ["registered", "closing"].flatMap((state) =>
-      (snapshot?.[state]?.[kind] ?? []).map((value) => ({ generationId, state, value })),
-    ),
-  )]));
-}
-
 async function lifecycleExtension(sandbox, generationIds) {
   const source = resolve(process.cwd(), "conformance/legacy-pi-core/fixtures/lifecycle-extension.ts");
   const path = join(sandbox.cwd, "c11-mutation-extension.ts");
@@ -109,6 +182,10 @@ export default async function c11MutationExtension(pi) {
     pi.on("session_shutdown", async () => {
       await control.barrier("cleanupStarted");
       await control.close();
+    });
+    pi.on("session_start", async () => {
+      await control.barrier("candidateActivated");
+      await control.barrier("beforePublish");
     });
     pi.registerCommand("lifecycle-inspect", {
       description: "Record settled provider and MCP mutation state",
@@ -141,6 +218,7 @@ export async function prepareMutation({ sandbox, registry, cell, fixtures }) {
     throw new Error("C11-03 requires the lifecycle control fixture");
   }
   const generationId = `c11-03-${cell.variantId}-${cell.endpoint}`;
+  const transportMarker = join(sandbox.cwd, "c11-lifecycle-mcp-transport.json");
   const startupGenerationId = `${generationId}:startup`;
   const providerGenerationId = `${generationId}:provider`;
   const mcpGenerationId = `${generationId}:mcp`;
@@ -167,6 +245,8 @@ export async function prepareMutation({ sandbox, registry, cell, fixtures }) {
     extensionGenerationIds,
     mutation: undefined,
     sequence: [],
+    mutationEvents: [],
+    transport: undefined,
     final: undefined,
   };
   runtimeEvidence.set(key(cell), evidence);
@@ -211,27 +291,49 @@ export async function prepareMutation({ sandbox, registry, cell, fixtures }) {
       },
       {
         async control() {
+          await startup.mutationSubmitted;
+          evidence.mutationEvents.push("provider-mutation-submitted");
           if (rebuildsOnMutation) {
             await provider.candidatePrepared;
+            evidence.mutationEvents.push("provider-candidate-prepared");
             evidence.sequence.push("provider-candidate-prepared");
           }
-          await startup.mutationSubmitted;
           evidence.sequence.push("mutation-submitted");
           await startup.release("mutationSubmitted");
           evidence.mutation = await startup.mutationResult;
+          if (evidence.mutation.outcome === "accepted") {
+            evidence.mutationEvents.push("mcp-mutation-submitted");
+            evidence.transport = await waitForTransportMarker(transportMarker);
+            evidence.sequence.push("transport-started");
+          }
           evidence.sequence.push("mutation-settled");
           if (!rebuildsOnMutation) return;
 
           await provider.release("candidatePrepared");
           await startup.cleanupStarted;
           await startup.release("cleanupStarted");
+          await provider.candidateActivated;
+          evidence.mutationEvents.push("provider-candidate-activated");
+          await provider.release("candidateActivated");
+          await provider.beforePublish;
+          evidence.mutationEvents.push("provider-before-publish");
+          await provider.release("beforePublish");
+          evidence.mutationEvents.push("provider-published");
           evidence.sequence.push("provider-published", "startup-retired");
 
           await mcp.candidatePrepared;
+          evidence.mutationEvents.push("mcp-candidate-prepared");
           evidence.sequence.push("mcp-candidate-prepared");
           await mcp.release("candidatePrepared");
           await provider.cleanupStarted;
           await provider.release("cleanupStarted");
+          await mcp.candidateActivated;
+          evidence.mutationEvents.push("mcp-candidate-activated");
+          await mcp.release("candidateActivated");
+          await mcp.beforePublish;
+          evidence.mutationEvents.push("mcp-before-publish");
+          await mcp.release("beforePublish");
+          evidence.mutationEvents.push("mcp-published");
           evidence.sequence.push("mcp-published", "provider-retired");
         },
       },
@@ -272,7 +374,10 @@ export async function prepareMutation({ sandbox, registry, cell, fixtures }) {
   });
   return {
     arguments: arguments_,
-    environment: usesExtension ? control.environment(startupGenerationId) : {},
+    environment: usesExtension ? {
+      ...control.environment(startupGenerationId),
+      PI_CONFORMANCE_MCP_MARKER: transportMarker,
+    } : {},
     rpcSteps: steps,
   };
 }
@@ -299,10 +404,8 @@ export async function projectMutation(result) {
   const mutation = variant === null ? undefined : response(records, variant, "mutation");
   const models = variant === null ? undefined : response(records, variant, "models");
   const settled = variant === null ? undefined : response(records, variant, "settled");
-  const cleanupSnapshots = Object.values(evidence?.final ?? {});
-  const cleanupComplete = cleanupSnapshots.length > 0 && cleanupSnapshots.every((snapshot) =>
-    emptyObservedInventory(snapshot.registered) && emptyObservedInventory(snapshot.closing));
-  const remaining = remainingInventory(evidence?.final);
+  const cleanup = projectLifecycleCleanup(evidence?.final ?? {});
+  const cleanupComplete = cleanup.complete;
   const accepted = evidence?.mutation?.outcome === "accepted";
   let inspected = {};
   try {
@@ -317,6 +420,20 @@ export async function projectMutation(result) {
   const replacementSettled = evidence?.rebuildsOnMutation
     ? evidence.sequence.includes("provider-published") && evidence.sequence.includes("mcp-published")
     : true;
+  const mutationEvidence = projectMutationEvidence({
+    outcome: evidence?.mutation?.outcome ?? null,
+    providerApplied: providerRegistered,
+    mcpApplied: mcpRegistered,
+    responseSucceeded: mutation?.success === true,
+    events: evidence?.mutationEvents ?? [],
+  });
+  const transport = evidence?.transport === undefined
+    ? { started: false, closed: false, pid: null }
+    : {
+        started: true,
+        closed: !processIsAlive(evidence.transport.pid),
+        pid: evidence.transport.pid,
+      };
   const productDivergence = result.endpoint === "rust-standalone";
   const succeeded = productDivergence
     ? terminal && probe?.success === true && standalone?.success === true && cleanupComplete
@@ -327,6 +444,8 @@ export async function projectMutation(result) {
       providerRegistered &&
       mcpRegistered &&
       replacementSettled &&
+      transport.started &&
+      transport.closed &&
       cleanupComplete;
   return {
     variant,
@@ -338,17 +457,18 @@ export async function projectMutation(result) {
       outcome: accepted && providerRegistered && mcpRegistered && replacementSettled
         ? "applied"
         : evidence?.mutation?.outcome ?? null,
-      provider: providerRegistered ? "applied" : "absent",
-      mcp: mcpRegistered ? "applied" : "absent",
-      transactional: accepted && providerRegistered && mcpRegistered && replacementSettled && mutation?.success === true,
-      sequence: ["mutation-submitted", "mutation-settled", "provider-applied", "mcp-applied"],
+      provider: mutationEvidence.provider,
+      mcp: mutationEvidence.mcp,
+      transactional: mutationEvidence.transactional,
+      ...(variant === "dynamic-mutation-interleaving"
+        ? { sequence: mutationEvidence.sequence }
+        : {}),
     },
+    transport,
     cleanup: {
       complete: cleanupComplete,
-      observedKinds: [
-        ...inventoryKinds,
-      ],
-      remaining,
+      observedKinds: cleanup.observedKinds,
+      remaining: cleanup.remaining,
     },
   };
 }

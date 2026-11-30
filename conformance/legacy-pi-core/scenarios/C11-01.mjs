@@ -2,19 +2,13 @@ import { writeFile } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
+import { projectLifecycleCleanup } from "../fixtures/lifecycle-control.mjs";
+
 const normalizers = Object.freeze([
   "temp-paths",
   "generated-uuids",
   "timestamps",
   "loopback-ports",
-]);
-const inventoryKinds = Object.freeze([
-  "childPids",
-  "listeners",
-  "lockFiles",
-  "sessionRegistrations",
-  "callbackIds",
-  "partialFiles",
 ]);
 const runtimeEvidence = new Map();
 const regressionReferences = Object.freeze({
@@ -23,6 +17,47 @@ const regressionReferences = Object.freeze({
   "concurrent-transition-rollback":
     "domains/coding/tests/integration/mcp_lifecycle.rs#reload_reuses_transport_but_new_same_path_resume_and_fork_replace_it",
 });
+const concurrentPhases = Object.freeze(["restart", "reload", "new", "resume", "fork"]);
+const heldPublicationStages = Object.freeze(["cleanup", "prepared", "activated", "before-publish"]);
+
+export function projectConcurrentPublication({ endpoint, phases }) {
+  const order = phases.map(({ phase }) => phase);
+  const complete = phases.length > 0 && phases.every(({ phase, held }) => phase === "restart"
+    ? typeof held?.prepared === "string"
+    : heldPublicationStages.every((stage) => typeof held?.[stage] === "string"));
+  const exposed = phases.flatMap(({ phase, publishedBefore, publishedAfter, held }) => {
+    if (phase === "restart") return [];
+    return heldPublicationStages.flatMap((stage) => {
+      const sessionFile = held?.[stage];
+      return sessionFile !== undefined && sessionFile !== publishedBefore && sessionFile === publishedAfter
+        ? [{ phase, stage, sessionFile }]
+        : [];
+    });
+  });
+  return {
+    endpoint,
+    order,
+    complete,
+    coversRequiredOrder: order.join("\0") === concurrentPhases.join("\0"),
+    partialPublication: exposed.length > 0,
+    exposed,
+  };
+}
+
+export function projectFailedPreparation({ events, failedTransition, currentUsable, sameSession }) {
+  const prepared = events.indexOf("candidate-prepared");
+  const rejected = events.indexOf("transition-rejected");
+  const reused = events.indexOf("current-reused");
+  return {
+    complete: failedTransition === true &&
+      currentUsable === true &&
+      sameSession === true &&
+      prepared >= 0 &&
+      rejected > prepared &&
+      reused > rejected,
+    events: [...events],
+  };
+}
 
 function key(cell) {
   return `${cell.variantId}\0${cell.endpoint}\0${cell.platform}`;
@@ -87,18 +122,6 @@ function findVariant(records) {
   return record?.id.split(":", 3)[1] ?? null;
 }
 
-function emptyObservedInventory(inventory) {
-  return inventoryKinds.every((kind) => (inventory[kind] ?? []).length === 0);
-}
-
-function remainingInventory(final) {
-  return Object.fromEntries(inventoryKinds.map((kind) => [kind, Object.entries(final ?? {}).flatMap(
-    ([generationId, snapshot]) => ["registered", "closing"].flatMap((state) =>
-      (snapshot?.[state]?.[kind] ?? []).map((value) => ({ generationId, state, value })),
-    ),
-  )]));
-}
-
 async function writeProductConfiguration(sandbox) {
   await writeFile(join(sandbox.agentDir, "models.json"), JSON.stringify({
     providers: {
@@ -161,11 +184,68 @@ export default async function c11TransitionExtension(pi) {
   return path;
 }
 
+async function failedPreparationExtension(sandbox, generationIds) {
+  const controlSource = resolve(
+    process.cwd(),
+    "conformance/legacy-pi-core/fixtures/lifecycle-control.mjs",
+  );
+  const path = join(sandbox.cwd, "c11-failed-preparation-extension.ts");
+  const counter = join(sandbox.cwd, "c11-failed-preparation-extension.count");
+  await writeFile(path, `
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { connectLifecycleControl } from ${JSON.stringify(pathToFileURL(controlSource).href)};
+
+const generationIds = ${JSON.stringify(generationIds)};
+
+export default async function c11FailedPreparationExtension(pi) {
+  const count = existsSync(${JSON.stringify(counter)})
+    ? Number.parseInt(readFileSync(${JSON.stringify(counter)}, "utf8"), 10)
+    : 0;
+  const generationId = generationIds[count];
+  writeFileSync(${JSON.stringify(counter)}, String(count + 1));
+  if (!generationId) return;
+  const control = await connectLifecycleControl(
+    process.env.PI_CONFORMANCE_LIFECYCLE_CONTROL,
+    { clientId: process.pid + ":" + generationId, generationId },
+  );
+  if (count > 0) {
+    await control.barrier("candidatePrepared");
+    await control.close();
+    throw new Error("C11 candidate preparation failed after the preparation barrier");
+  }
+  pi.registerCommand("lifecycle-fail-preparation", {
+    description: "Reload a candidate that rejects after preparation",
+    async handler(_arguments, context) {
+      await context.reload();
+    },
+  });
+  pi.on("session_shutdown", async () => {
+    await control.barrier("cleanupStarted");
+    await control.close();
+  });
+  pi.on("session_start", async () => {
+    await control.barrier("candidateActivated");
+    await control.barrier("beforePublish");
+  });
+  await control.barrier("candidatePrepared");
+}
+`);
+  return path;
+}
+
 async function prepareConcurrent({ sandbox, registry, cell, lifecycle, history }) {
   if (typeof history?.materializeSessionHistory !== "function") {
     throw new Error("C11-01 concurrent transition requires current-format session history");
   }
-  const source = join(sandbox.cwd, "concurrent-source.jsonl");
+  const restartSource = join(sandbox.cwd, "concurrent-restart-source.jsonl");
+  const source = join(sandbox.cwd, "concurrent-resume-source.jsonl");
+  await history.materializeSessionHistory({
+    endpoint: cell.endpoint,
+    scenarioId: "C04-05",
+    variant: "resume-session",
+    cwd: sandbox.cwd,
+    path: restartSource,
+  });
   await history.materializeSessionHistory({
     endpoint: cell.endpoint,
     scenarioId: "C04-05",
@@ -179,7 +259,7 @@ async function prepareConcurrent({ sandbox, registry, cell, lifecycle, history }
   const usesExtension = cell.endpoint !== "rust-standalone";
   const legacyLifecycle = cell.endpoint === "legacy-node";
   const generationIds = usesExtension
-    ? ["startup", "reload", "new", "resume", "fork"].map((phase) => `${generationId}:${phase}`)
+    ? concurrentPhases.map((phase) => `${generationId}:${phase}`)
     : [generationId];
   const control = await lifecycle.createLifecycleControl({
     registry,
@@ -191,7 +271,9 @@ async function prepareConcurrent({ sandbox, registry, cell, lifecycle, history }
     generationId,
     generationIds,
     usesExtension,
+    restartSource,
     source,
+    events: [],
     final: undefined,
   };
   runtimeEvidence.set(key(cell), evidence);
@@ -203,6 +285,8 @@ async function prepareConcurrent({ sandbox, registry, cell, lifecycle, history }
     "fixture",
     "--model",
     "fixture-model",
+    "--session",
+    restartSource,
   ];
   if (cell.endpoint === "legacy-node") arguments_.push("--agent-dir", sandbox.agentDir);
   if (usesExtension) {
@@ -241,6 +325,7 @@ async function prepareConcurrent({ sandbox, registry, cell, lifecycle, history }
       if (!usesExtension) return;
       const startup = generations[generationIds[0]];
       await startup.candidatePrepared;
+      evidence.events.push("restart-prepared");
       await startup.release("candidatePrepared");
       await startup.candidateActivated;
       await startup.release("candidateActivated");
@@ -389,15 +474,20 @@ export async function prepareRollback({ sandbox, registry, cell, fixtures }) {
   }
 
   const generationId = `c11-01-${cell.variantId}-${cell.endpoint}`;
+  const usesExtension = cell.endpoint !== "rust-standalone";
+  const generationIds = usesExtension
+    ? [`${generationId}:startup`, `${generationId}:failed`]
+    : [generationId];
   const control = await lifecycle.createLifecycleControl({
     registry,
-    roots: [{ generationId, path: sandbox.cwd }],
+    roots: generationIds.map((id) => ({ generationId: id, path: sandbox.cwd })),
   });
   const evidence = {
     control,
     generationId,
-    generationIds: [generationId],
-    usesExtension: false,
+    generationIds,
+    usesExtension,
+    events: [],
     final: undefined,
   };
   runtimeEvidence.set(key(cell), evidence);
@@ -417,10 +507,79 @@ export async function prepareRollback({ sandbox, registry, cell, fixtures }) {
       },
     },
   }));
+  const arguments_ = ["--session-dir", sandbox.sessionDir];
+  if (cell.endpoint === "legacy-node") arguments_.push("--agent-dir", sandbox.agentDir);
+  if (usesExtension) {
+    arguments_.push("--extension", await failedPreparationExtension(sandbox, generationIds));
+  } else {
+    arguments_.push("--no-extensions");
+  }
+  if (usesExtension) {
+    const startup = control.generation(generationIds[0]);
+    const failed = control.generation(generationIds[1]);
+    const transition = {
+      type: "prompt",
+      id: commandId(cell.variantId, "transition"),
+      message: "/lifecycle-fail-preparation",
+    };
+    return {
+      arguments: arguments_,
+      environment: control.environment(generationIds[0]),
+      rpcSteps: [
+        {
+          async control(child) {
+            control.trackProcess(generationIds[0], child);
+            await startup.candidatePrepared;
+            await startup.release("candidatePrepared");
+            await startup.candidateActivated;
+            await startup.release("candidateActivated");
+            await startup.beforePublish;
+            await startup.release("beforePublish");
+          },
+        },
+        responseStep({ type: "get_state", id: commandId(cell.variantId, "before") }),
+        {
+          control(child) {
+            child.stdin.write(`${JSON.stringify(transition)}\n`);
+          },
+        },
+        {
+          async control() {
+            await failed.candidatePrepared;
+            evidence.events.push("candidate-prepared");
+            await failed.release("candidatePrepared");
+          },
+        },
+        waitResponseStep(transition, false),
+        {
+          control() {
+            evidence.events.push("transition-rejected");
+          },
+        },
+        responseStep({
+          type: "set_session_name",
+          id: commandId(cell.variantId, "usable"),
+          name: "c11-old-generation-usable",
+        }),
+        {
+          control() {
+            evidence.events.push("current-reused");
+          },
+        },
+        responseStep({ type: "get_state", id: commandId(cell.variantId, "after") }),
+        {
+          async control(child) {
+            child.stdin.end();
+            await startup.cleanupStarted;
+            await startup.release("cleanupStarted");
+          },
+        },
+      ],
+    };
+  }
+
   const invalidPath = join(sandbox.cwd, "invalid-current-session.jsonl");
   await writeFile(invalidPath, "{not-current-jsonl\n");
-  const arguments_ = ["--session-dir", sandbox.sessionDir, "--no-extensions"];
-  if (cell.endpoint === "legacy-node") arguments_.push("--agent-dir", sandbox.agentDir);
   return {
     arguments: arguments_,
     rpcSteps: [
@@ -466,29 +625,39 @@ export async function projectRollback(result) {
   const fresh = variant === null ? undefined : response(records, variant, "new");
   const resume = variant === null ? undefined : response(records, variant, "resume");
   const fork = variant === null ? undefined : response(records, variant, "fork");
-  const remaining = remainingInventory(evidence?.final);
   const completeSnapshotSet = evidence !== undefined &&
     evidence.generationIds.length > 0 &&
     evidence.generationIds.every((generationId) => evidence.final?.[generationId] !== undefined) &&
     Object.keys(evidence.final ?? {}).length === evidence.generationIds.length;
-  const cleanupComplete = completeSnapshotSet && Object.values(evidence.final).every(
-    (snapshot) => emptyObservedInventory(snapshot.registered) && emptyObservedInventory(snapshot.closing),
-  );
+  const cleanup = projectLifecycleCleanup(completeSnapshotSet ? evidence.final : {});
+  const cleanupComplete = cleanup.complete;
 
   let rollbackHeld;
+  let partialPublication = null;
   let order;
   let final;
+  let preparationObserved;
   if (variant === "failed-preparation-rollback") {
-    rollbackHeld = failedTransition?.success === false &&
-      usable?.success === true &&
-      before?.sessionId === after?.sessionId &&
-      before?.sessionFile === after?.sessionFile &&
+    const currentUsable = usable?.success === true &&
       after?.sessionName === "c11-old-generation-usable";
+    const sameSession = before?.sessionId === after?.sessionId &&
+      before?.sessionFile === after?.sessionFile;
+    const failure = projectFailedPreparation({
+      events: evidence?.events ?? [],
+      failedTransition: failedTransition?.success === false,
+      currentUsable,
+      sameSession,
+    });
+    preparationObserved = failure.events.includes("candidate-prepared");
+    rollbackHeld = (evidence?.usesExtension ? failure.complete : failedTransition?.success === false) &&
+      usable?.success === true &&
+      sameSession &&
+      currentUsable;
+    partialPublication = rollbackHeld ? false : null;
     order = ["prepare", "reject", "reuse-current"];
     final = "current-generation";
   } else if (evidence?.usesExtension) {
     const phases = ["reload", "new", "resume", "fork"];
-    const heldStages = ["cleanup", "prepared", "activated", "before-publish"];
     const phaseAfter = Object.fromEntries(phases.map((phase) => [
       phase,
       response(records, variant, `${phase}-after`)?.data,
@@ -499,16 +668,23 @@ export async function projectRollback(result) {
       phaseAfter.new,
       phaseAfter.resume,
     ];
-    const heldStateVisible = phases.every((phase, index) => heldStages.every((stage) => {
-      const visibleFile = response(records, variant, `${phase}-${stage}`)?.data?.sessionFile;
-      // Legacy installs the replacement session before session_start handlers return.
-      // Rust keeps the previous session published through those same handlers.
-      const expectedFile = result.endpoint === "legacy-node" &&
-        (stage === "activated" || stage === "before-publish")
-        ? phaseAfter[phase]?.sessionFile
-        : publishedBefore[index]?.sessionFile;
-      return visibleFile === expectedFile;
-    }));
+    const publication = projectConcurrentPublication({
+      endpoint: result.endpoint,
+      phases: [{
+        phase: "restart",
+        publishedBefore: null,
+        held: { prepared: evidence.restartSource },
+        publishedAfter: before?.sessionFile,
+      }, ...phases.map((phase, index) => ({
+        phase,
+        publishedBefore: publishedBefore[index]?.sessionFile,
+        held: Object.fromEntries(heldPublicationStages.map((stage) => [
+          stage,
+          response(records, variant, `${phase}-${stage}`)?.data?.sessionFile,
+        ])),
+        publishedAfter: phaseAfter[phase]?.sessionFile,
+      }))],
+    });
     const responseOrder = records
       .filter((record) => record.type === "response" && [reload?.id, fresh?.id, resume?.id, fork?.id].includes(record.id))
       .map((record) => record.command);
@@ -517,12 +693,15 @@ export async function projectRollback(result) {
       resume?.success === true &&
       fork?.success === true &&
       responseOrder.join("\0") === ["prompt", "new_session", "switch_session", "fork"].join("\0") &&
-      heldStateVisible &&
+      publication.complete &&
+      publication.coversRequiredOrder &&
+      basename(before?.sessionFile ?? "") === basename(evidence.restartSource) &&
       phaseAfter.reload?.sessionFile === before?.sessionFile &&
       phaseAfter.new?.sessionFile !== phaseAfter.reload?.sessionFile &&
       basename(phaseAfter.resume?.sessionFile ?? "") === basename(evidence.source) &&
       phaseAfter.fork?.sessionFile !== phaseAfter.resume?.sessionFile;
-    order = ["reload", "new", "resume", "fork"];
+    partialPublication = publication.partialPublication;
+    order = publication.order;
     final = "forked-resume-source";
   } else {
     const newAfter = response(records, variant, "new-after")?.data;
@@ -538,7 +717,8 @@ export async function projectRollback(result) {
       newAfter?.sessionFile !== before?.sessionFile &&
       basename(resumeAfter?.sessionFile ?? "") === basename(evidence.source) &&
       forkAfter?.sessionFile !== resumeAfter?.sessionFile;
-    order = ["new", "resume", "fork"];
+    partialPublication = rollbackHeld ? false : null;
+    order = ["restart", "new", "resume", "fork"];
     final = "covered-by-rust-regression";
   }
 
@@ -547,15 +727,13 @@ export async function projectRollback(result) {
     succeeded: terminal && rollbackHeld && cleanupComplete,
     rollback: {
       oldGenerationUsable: rollbackHeld,
-      partialPublication: rollbackHeld ? false : null,
+      partialPublication,
     },
-    transition: { order, final },
+    transition: { order, final, preparationObserved },
     cleanup: {
       complete: cleanupComplete,
-      observedKinds: [
-        ...inventoryKinds,
-      ],
-      remaining,
+      observedKinds: cleanup.observedKinds,
+      remaining: cleanup.remaining,
     },
   };
 }

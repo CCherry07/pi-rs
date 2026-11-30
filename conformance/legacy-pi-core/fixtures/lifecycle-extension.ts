@@ -1,3 +1,5 @@
+import { fileURLToPath } from "node:url";
+
 import { connectLifecycleControl } from "./lifecycle-control.mjs";
 
 const CONTROL_ENVIRONMENT_KEY = "PI_CONFORMANCE_LIFECYCLE_CONTROL";
@@ -23,7 +25,12 @@ type LifecycleExtensionApi = {
       maxTokens: number;
     }>;
   }): void;
-  registerMcpServer(name: string, config: { command: string; enabled: boolean }): void;
+  registerMcpServer(name: string, config: {
+    command: string;
+    args?: string[];
+    enabled: boolean;
+    env?: Record<string, string>;
+  }): void;
   getMcpServers(): Array<{ name: string }>;
   setSessionName(name: string): void;
 };
@@ -75,7 +82,13 @@ export default async function lifecycleExtension(pi: LifecycleExtensionApi) {
       });
       await control.barrier("mutationSubmitted");
       try {
-        pi.registerMcpServer("lifecycle-fixture", { command: "unused", enabled: false });
+        const marker = process.env.PI_CONFORMANCE_MCP_MARKER;
+        pi.registerMcpServer("lifecycle-fixture", {
+          command: process.execPath,
+          args: [fileURLToPath(new URL("./lifecycle-mcp-server.mjs", import.meta.url))],
+          enabled: true,
+          ...(marker ? { env: { PI_CONFORMANCE_MCP_MARKER: marker } } : {}),
+        });
       } catch (error) {
         await control.mutationResult({ outcome: "rejected", message: errorMessage(error) });
         throw error;

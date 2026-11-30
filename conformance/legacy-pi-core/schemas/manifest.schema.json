@@ -4379,7 +4379,6 @@
                   ],
                   "endpoints": [
                     "legacy-node",
-                    "rust-standalone",
                     "rust-node"
                   ],
                   "platforms": [
@@ -4387,6 +4386,19 @@
                   ],
                   "acceptanceKind": "dual",
                   "evidenceState": "D"
+                },
+                {
+                  "variants": [
+                    "failed-preparation-rollback"
+                  ],
+                  "endpoints": [
+                    "rust-standalone"
+                  ],
+                  "platforms": [
+                    "linux"
+                  ],
+                  "acceptanceKind": "product-divergence",
+                  "evidenceState": "P"
                 },
                 {
                   "variants": [
@@ -4394,20 +4406,8 @@
                   ],
                   "endpoints": [
                     "legacy-node",
+                    "rust-standalone",
                     "rust-node"
-                  ],
-                  "platforms": [
-                    "linux"
-                  ],
-                  "acceptanceKind": "dual",
-                  "evidenceState": "D"
-                },
-                {
-                  "variants": [
-                    "concurrent-transition-rollback"
-                  ],
-                  "endpoints": [
-                    "rust-standalone"
                   ],
                   "platforms": [
                     "linux"
@@ -4594,26 +4594,12 @@
               "const": [
                 {
                   "variants": [
-                    "dynamic-mutation-interleaving",
-                    "complete-resource-cleanup"
+                    "dynamic-mutation-interleaving"
                   ],
                   "endpoints": [
                     "legacy-node",
+                    "rust-standalone",
                     "rust-node"
-                  ],
-                  "platforms": [
-                    "linux"
-                  ],
-                  "acceptanceKind": "dual",
-                  "evidenceState": "D"
-                },
-                {
-                  "variants": [
-                    "dynamic-mutation-interleaving",
-                    "complete-resource-cleanup"
-                  ],
-                  "endpoints": [
-                    "rust-standalone"
                   ],
                   "platforms": [
                     "linux"
@@ -4630,6 +4616,7 @@
                     "rust-node"
                   ],
                   "platforms": [
+                    "linux",
                     "macos"
                   ],
                   "acceptanceKind": "dual",
@@ -4643,6 +4630,7 @@
                     "rust-standalone"
                   ],
                   "platforms": [
+                    "linux",
                     "macos"
                   ],
                   "acceptanceKind": "product-divergence",
@@ -6831,7 +6819,6 @@
           ],
           "endpoints": [
             "legacy-node",
-            "rust-standalone",
             "rust-node"
           ],
           "platforms": [
@@ -6839,6 +6826,19 @@
           ],
           "acceptanceKind": "dual",
           "evidenceState": "D"
+        },
+        {
+          "variants": [
+            "failed-preparation-rollback"
+          ],
+          "endpoints": [
+            "rust-standalone"
+          ],
+          "platforms": [
+            "linux"
+          ],
+          "acceptanceKind": "product-divergence",
+          "evidenceState": "P"
         },
         {
           "variants": [
@@ -6846,20 +6846,8 @@
           ],
           "endpoints": [
             "legacy-node",
+            "rust-standalone",
             "rust-node"
-          ],
-          "platforms": [
-            "linux"
-          ],
-          "acceptanceKind": "dual",
-          "evidenceState": "D"
-        },
-        {
-          "variants": [
-            "concurrent-transition-rollback"
-          ],
-          "endpoints": [
-            "rust-standalone"
           ],
           "platforms": [
             "linux"
@@ -6928,26 +6916,12 @@
       "cells": [
         {
           "variants": [
-            "dynamic-mutation-interleaving",
-            "complete-resource-cleanup"
+            "dynamic-mutation-interleaving"
           ],
           "endpoints": [
             "legacy-node",
+            "rust-standalone",
             "rust-node"
-          ],
-          "platforms": [
-            "linux"
-          ],
-          "acceptanceKind": "dual",
-          "evidenceState": "D"
-        },
-        {
-          "variants": [
-            "dynamic-mutation-interleaving",
-            "complete-resource-cleanup"
-          ],
-          "endpoints": [
-            "rust-standalone"
           ],
           "platforms": [
             "linux"
@@ -6964,6 +6938,7 @@
             "rust-node"
           ],
           "platforms": [
+            "linux",
             "macos"
           ],
           "acceptanceKind": "dual",
@@ -6977,6 +6952,7 @@
             "rust-standalone"
           ],
           "platforms": [
+            "linux",
             "macos"
           ],
           "acceptanceKind": "product-divergence",

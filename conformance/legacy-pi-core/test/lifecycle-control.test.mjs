@@ -245,6 +245,9 @@ test("the current extension host exposes accepted mutation and retirement eviden
     const extensionPath = fileURLToPath(
       new URL("../fixtures/lifecycle-extension.ts", import.meta.url),
     );
+    const mcpServerPath = fileURLToPath(
+      new URL("../fixtures/lifecycle-mcp-server.mjs", import.meta.url),
+    );
     useLifecycleEnvironment(t, control, generationId);
 
     const host = control.trackExtensionHost(new ExtensionHost()).generation(generationId);
@@ -362,7 +365,7 @@ test("the current extension host exposes accepted mutation and retirement eviden
         type: "registerMcpServer",
         extensionPath,
         name: "lifecycle-fixture",
-        config: { command: "unused", enabled: false },
+        config: { command: process.execPath, args: [mcpServerPath], enabled: true },
       },
     ]);
 

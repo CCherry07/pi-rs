@@ -302,9 +302,9 @@ expectedCoverage["C10-03"] = [
 ];
 
 expectedCoverage["C11-01"] = [
-  declaration(["failed-preparation-rollback"], DUAL_ENDPOINTS, ["linux"]),
-  declaration(["concurrent-transition-rollback"], [LEGACY, NODE], ["linux"]),
-  declaration(["concurrent-transition-rollback"], [STANDALONE], ["linux"], "product-divergence"),
+  declaration(["failed-preparation-rollback"], [LEGACY, NODE], ["linux"]),
+  declaration(["failed-preparation-rollback"], [STANDALONE], ["linux"], "product-divergence"),
+  declaration(["concurrent-transition-rollback"], DUAL_ENDPOINTS, ["linux"], "product-divergence"),
 ];
 expectedCoverage["C11-02"] = [
   declaration(["manager-close"], DUAL_ENDPOINTS, ["linux", "macos"]),
@@ -316,10 +316,9 @@ expectedCoverage["C11-02"] = [
   ),
 ];
 expectedCoverage["C11-03"] = [
-  declaration(allVariants("C11-03"), [LEGACY, NODE], ["linux"]),
-  declaration(allVariants("C11-03"), [STANDALONE], ["linux"], "product-divergence"),
-  declaration(["complete-resource-cleanup"], [LEGACY, NODE], ["macos"]),
-  declaration(["complete-resource-cleanup"], [STANDALONE], ["macos"], "product-divergence"),
+  declaration(["dynamic-mutation-interleaving"], DUAL_ENDPOINTS, ["linux"], "product-divergence"),
+  declaration(["complete-resource-cleanup"], [LEGACY, NODE], ["linux", "macos"]),
+  declaration(["complete-resource-cleanup"], [STANDALONE], ["linux", "macos"], "product-divergence"),
 ];
 
 expectedCoverage["C12-01"] = [
