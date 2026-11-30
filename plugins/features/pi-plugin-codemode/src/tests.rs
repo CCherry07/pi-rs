@@ -141,7 +141,7 @@ fn enforces_quickjs_heap_limit() {
         )
         .unwrap(),
         catalog: Arc::new(Catalog::new(&[]).unwrap()),
-        store: json!({}),
+        store: Default::default(),
         signal: signal.clone(),
         parent_signal: signal,
         output: Arc::new(Mutex::new(Output::default())),
@@ -682,7 +682,7 @@ async fn with_context_and_workers(
         ToolCallId::new("queue-test"),
         Source::parse(code).unwrap(),
         catalog,
-        json!({}),
+        Default::default(),
         ToolUpdateSink::channel().0,
         RunOptions {
             models: false,
@@ -937,4 +937,69 @@ async fn bridge_decode_and_overlimit_failures_settle_and_release_the_worker() {
     )
     .await;
     assert!(!result.is_error, "{}", text_of(&result));
+}
+
+#[test]
+fn raw_store_values_within_byte_budget_survive_selected_branch_reload_and_disk_resume() {
+    let bridge = raw_bridge::RawBridge::current();
+    let policy = store::transaction::TransactionPolicy::injected(64 * 1024, 256, 512, 128 * 1024);
+    let value = |leaf: &str| {
+        let mut raw = serde_json::to_string(leaf).unwrap();
+        for _ in 0..1024 {
+            raw = format!(r#"{{"next":{raw}}}"#);
+        }
+        raw
+    };
+    let transaction = |id: &str, leaf: &str| {
+        let raw = value(leaf);
+        let writes = store::transaction::StoreWrites::from_parts(
+            [("deep".to_owned(), bridge.capture_store_value(&raw).unwrap())]
+                .into_iter()
+                .collect(),
+            Default::default(),
+        );
+        (
+            raw,
+            store::transaction::encode_transaction(id, &writes, policy).unwrap(),
+        )
+    };
+
+    let (base_raw, base_branch) = transaction("base", "base");
+    let (side_raw, side_transaction) = transaction("side", "side");
+    let mut side_branch = base_branch.clone();
+    side_branch.extend(side_transaction);
+
+    let reloaded_base = base_branch.clone();
+    let base_store = store::transaction::replay_transactions(&reloaded_base, policy).unwrap();
+    assert_eq!(base_store["deep"].as_value_bytes(), base_raw.as_bytes());
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("codemode-current-transactions.jsonl");
+    let write_branch = |branch: &[pi_core::json::JsonDocument]| {
+        let mut bytes = Vec::new();
+        for record in branch {
+            bytes.extend_from_slice(record.as_value_bytes());
+            bytes.push(b'\n');
+        }
+        std::fs::write(&path, bytes).unwrap();
+    };
+    let reopen = || {
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|line| bridge.capture_value(line).unwrap())
+            .collect::<Vec<_>>()
+    };
+
+    write_branch(&base_branch);
+    let reopened_base = store::transaction::replay_transactions(&reopen(), policy).unwrap();
+    assert_eq!(reopened_base["deep"].as_value_bytes(), base_raw.as_bytes());
+
+    let reloaded_side = side_branch.clone();
+    let side_store = store::transaction::replay_transactions(&reloaded_side, policy).unwrap();
+    assert_eq!(side_store["deep"].as_value_bytes(), side_raw.as_bytes());
+
+    write_branch(&side_branch);
+    let reopened_side = store::transaction::replay_transactions(&reopen(), policy).unwrap();
+    assert_eq!(reopened_side["deep"].as_value_bytes(), side_raw.as_bytes());
 }

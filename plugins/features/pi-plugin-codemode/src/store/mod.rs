@@ -1,6 +1,11 @@
 use pi_plugin::{PluginContextError, ToolContext, ToolError};
 use serde_json::{Map, Value};
 
+#[allow(dead_code)]
+mod codec;
+#[allow(dead_code)]
+pub(crate) mod transaction;
+
 pub(crate) const STORE_ENTRY_TYPE: &str = "codemode-store";
 
 pub(crate) fn read(context: &ToolContext) -> Result<Map<String, Value>, ToolError> {

@@ -8,6 +8,8 @@ mod declarations;
 mod models;
 mod output;
 mod prompt;
+#[allow(dead_code)]
+mod raw_bridge;
 mod source;
 mod store;
 mod vm;
@@ -33,7 +35,9 @@ use serde_json::{Value, json};
 use catalog::Catalog;
 use models::{ModelCalls, ModelRequest};
 use output::{Output, preview};
+use raw_bridge::RawBridge;
 use source::Source;
+use store::transaction::CodemodeStore;
 use vm::{Outcome, Reply, VmInput};
 
 pub const CODEMODE_TOOL_NAME: &str = "codemode";
@@ -148,7 +152,9 @@ impl Tool for CodemodeTool {
     ) -> Result<ToolResult, ToolError> {
         let source = parse_input(&input)?;
         let catalog = Arc::new(Catalog::new(context.nested_tools()).map_err(ToolError::Execution)?);
-        let store = Value::Object(store::read(&context)?);
+        let store = RawBridge::current()
+            .capture_compat_store(&store::read(&context)?)
+            .map_err(|error| ToolError::Execution(error.to_string()))?;
         run(
             context,
             id,
@@ -195,7 +201,7 @@ async fn run(
     id: ToolCallId,
     mut source: Source,
     catalog: Arc<Catalog>,
-    store: Value,
+    store: CodemodeStore,
     updates: ToolUpdateSink,
     options: RunOptions,
 ) -> Result<ToolResult, ToolError> {
@@ -284,12 +290,14 @@ async fn run(
             Ok(worker) => worker.join().unwrap_or_else(|_| Outcome {
                 error: Some("Script sandbox failed: Script worker panicked".into()),
                 writes: None,
+                raw_writes: None,
             }),
             Err(error) => Outcome {
                 error: Some(format!(
                     "Script sandbox failed: Script worker failed: {error}"
                 )),
                 writes: None,
+                raw_writes: None,
             },
         }
     });
@@ -303,13 +311,14 @@ async fn run(
     let mut outcome = loop {
         tokio::select! {
             biased;
-            _ = context.signal().wait() => break Outcome { error: Some("Script aborted: Execution aborted".into()), writes: None },
-            _ = wait_until(deadline) => break Outcome { error: Some(vm::timeout_error(timeout)), writes: None },
+            _ = context.signal().wait() => break Outcome { error: Some("Script aborted: Execution aborted".into()), writes: None, raw_writes: None },
+            _ = wait_until(deadline) => break Outcome { error: Some(vm::timeout_error(timeout)), writes: None, raw_writes: None },
             Some(request) = requests.recv() => {
                 if request.discovery {
                     let result = catalog.query(&request.name, request.arguments_json.as_deref().unwrap_or("[]"))
                         .and_then(|json| serde_json::from_str::<Value>(&json).map_err(|error| error.to_string()))
                         .map(|envelope| (envelope["found"] == true).then(|| envelope["value"].to_string()));
+                    let result = capture_reply_result(request.id, result);
                     let _ = replies_tx.send(Reply { id: request.id, result });
                     continue;
                 }
@@ -367,9 +376,10 @@ async fn run(
                     calls[index]["error"] = json!(preview(error,500));
                 }
                 publish(&updates, &calls);
+                let result = capture_reply_result(request_id, result);
                 let _ = replies_tx.send(Reply { id: request_id, result });
             }
-            finished = &mut worker => break finished.unwrap_or_else(|error| Outcome { error: Some(format!("Script sandbox failed: Script worker failed: {error}")), writes: None }),
+            finished = &mut worker => break finished.unwrap_or_else(|error| Outcome { error: Some(format!("Script sandbox failed: Script worker failed: {error}")), writes: None, raw_writes: None }),
         }
     };
     // The select drains queued requests and polls their pipelines before VM
@@ -539,6 +549,18 @@ fn text_of(result: &ToolResult) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn capture_reply_result(
+    id: u32,
+    result: Result<Option<String>, String>,
+) -> Result<Option<pi_core::json::JsonDocument>, String> {
+    result.and_then(|value| {
+        RawBridge::current()
+            .capture_reply(id, value.as_deref())
+            .map(|reply| reply.value)
+            .map_err(|error| error.to_string())
+    })
 }
 
 fn project(nested: Result<NestedToolResult, ToolError>) -> Result<String, String> {

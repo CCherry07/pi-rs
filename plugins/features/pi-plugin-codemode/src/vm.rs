@@ -5,12 +5,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use pi_core::AbortSignal;
+use pi_core::{AbortSignal, json::JsonDocument};
 use rquickjs::{Context, Ctx, Exception, Function, Object, Runtime, context::EvalOptions};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::{catalog::Catalog, models::ModelOperation, output::Output, source::Source};
+use crate::{
+    catalog::Catalog,
+    models::ModelOperation,
+    output::Output,
+    raw_bridge::RawBridge,
+    source::Source,
+    store::transaction::{CodemodeStore, StoreWrites},
+};
 
 pub(crate) const MEMORY_LIMIT: usize = 256 * 1024 * 1024;
 /// QuickJS's finite native-stack guard. The VM runs on an explicitly larger OS thread stack.
@@ -26,6 +33,8 @@ pub(crate) struct Request {
     pub id: u32,
     pub name: String,
     pub arguments: Value,
+    #[allow(dead_code)]
+    pub raw_arguments: JsonDocument,
     pub arguments_json: Option<String>,
     pub model_operation: Option<ModelOperation>,
     pub discovery: bool,
@@ -34,7 +43,7 @@ pub(crate) struct Request {
 pub(crate) struct Reply {
     pub id: u32,
     /// None represents JavaScript undefined, distinct from JSON null.
-    pub result: Result<Option<String>, String>,
+    pub result: Result<Option<JsonDocument>, String>,
 }
 
 #[derive(Default)]
@@ -42,6 +51,8 @@ pub(crate) struct Outcome {
     /// Already formatted script/timeout/sandbox error, without the call summary.
     pub error: Option<String>,
     pub writes: Option<Value>,
+    #[allow(dead_code)]
+    pub raw_writes: Option<StoreWrites>,
 }
 
 struct State {
@@ -52,7 +63,7 @@ struct State {
 pub(crate) struct VmInput {
     pub source: Source,
     pub catalog: Arc<Catalog>,
-    pub store: Value,
+    pub store: CodemodeStore,
     pub signal: AbortSignal,
     pub parent_signal: AbortSignal,
     pub output: Arc<Mutex<Output>>,
@@ -81,6 +92,7 @@ pub(crate) fn execute(input: VmInput) -> Outcome {
                 },
             ),
             writes: None,
+            raw_writes: None,
         },
     }
 }
@@ -103,9 +115,12 @@ fn optional_string(value: &rquickjs::Value<'_>) -> rquickjs::Result<Option<Strin
         .map(Some)
 }
 
-fn parse_writes(raw: &str) -> Result<Value, String> {
+fn parse_writes(raw: &str) -> Result<(Value, StoreWrites), String> {
     // The writes envelope is shallow. Each JSON-text value receives the complete logical value
     // budget independently, so bridge and session wrappers cannot reduce the accepted depth.
+    let raw_writes = RawBridge::current()
+        .capture_store_writes(raw)
+        .map_err(|error| error.to_string())?;
     let entries: Vec<Vec<String>> = serde_json::from_str(raw).map_err(|error| error.to_string())?;
     let mut set = serde_json::Map::new();
     let mut delete = Vec::new();
@@ -122,7 +137,7 @@ fn parse_writes(raw: &str) -> Result<Value, String> {
             _ => return Err("Invalid store writes".into()),
         }
     }
-    Ok(json!({"set":set,"delete":delete}))
+    Ok((json!({"set":set,"delete":delete}), raw_writes))
 }
 
 fn script_error(raw: &str) -> String {
@@ -142,6 +157,7 @@ fn script_error(raw: &str) -> String {
 }
 
 fn execute_inner(input: &VmInput) -> Result<Outcome, String> {
+    let raw_bridge = RawBridge::current();
     let runtime = Runtime::new().map_err(|e| e.to_string())?;
     runtime.set_memory_limit(input.memory_limit);
     runtime.set_max_stack_size(STACK_LIMIT);
@@ -189,6 +205,12 @@ fn execute_inner(input: &VmInput) -> Result<Outcome, String> {
                             let name = optional_string(&b)?
                                 .ok_or_else(|| host_error("Missing call name"))?;
                             let arguments_json = optional_string(&c)?;
+                            let raw_arguments = raw_bridge
+                                .capture_call(id, name.clone(), arguments_json.as_deref())
+                                .map_err(|error| {
+                                    host_error(&format!("Invalid tool arguments: {error}"))
+                                })?
+                                .arguments;
                             let arguments = arguments_json
                                 .as_deref()
                                 .map(|json| {
@@ -217,6 +239,7 @@ fn execute_inner(input: &VmInput) -> Result<Outcome, String> {
                                     id,
                                     name,
                                     arguments,
+                                    raw_arguments,
                                     arguments_json,
                                     model_operation,
                                     discovery,
@@ -235,13 +258,13 @@ fn execute_inner(input: &VmInput) -> Result<Outcome, String> {
                         "done" => {
                             let ok = a.as_bool().unwrap_or(false);
                             let payload = optional_string(&b)?;
-                            let writes = if ok {
-                                Some(
+                            let (writes, raw_writes) = if ok {
+                                let (writes, raw_writes) =
                                     parse_writes(&optional_string(&c)?.unwrap_or_default())
-                                        .map_err(|error| host_error(&error))?,
-                                )
+                                        .map_err(|error| host_error(&error))?;
+                                (Some(writes), Some(raw_writes))
                             } else {
-                                None
+                                (None, None)
                             };
                             if ok && let Some(payload) = payload.as_deref() {
                                 // Returned values cross JSON first, unlike text(). JSON strings
@@ -264,6 +287,7 @@ fn execute_inner(input: &VmInput) -> Result<Outcome, String> {
                                 error: (!ok)
                                     .then(|| script_error(payload.as_deref().unwrap_or("{}"))),
                                 writes,
+                                raw_writes,
                             });
                             complete.store(true, Ordering::Relaxed);
                         }
@@ -283,6 +307,7 @@ fn execute_inner(input: &VmInput) -> Result<Outcome, String> {
                             describe_error(&ctx, error)
                         )),
                         writes: None,
+                        raw_writes: None,
                     });
                     complete.store(true, Ordering::Relaxed);
                 }
@@ -308,12 +333,10 @@ fn execute_inner(input: &VmInput) -> Result<Outcome, String> {
         .collect();
         let store: serde_json::Map<String, Value> = input
             .store
-            .as_object()
-            .into_iter()
-            .flatten()
+            .iter()
             .map(|(key, value)| {
-                pi_core::json::to_string_with_max_depth(value, MAX_BRIDGE_VALUE_DEPTH)
-                    .map(|json| (key.clone(), Value::String(json)))
+                std::str::from_utf8(value.as_value_bytes())
+                    .map(|json| (key.clone(), Value::String(json.to_owned())))
                     .map_err(|error| Exception::throw_message(&ctx, &error.to_string()))
             })
             .collect::<Result<_, _>>()?;
@@ -391,7 +414,13 @@ fn execute_inner(input: &VmInput) -> Result<Outcome, String> {
                         let api = api.clone().restore(&ctx)?;
                         let settle: Function = api.get("settle")?;
                         let (ok, payload) = match reply.result {
-                            Ok(value) => (true, value),
+                            Ok(value) => (
+                                true,
+                                value.map(|value| {
+                                    String::from_utf8(value.as_value_bytes().to_vec())
+                                        .expect("validated JSON is UTF-8")
+                                }),
+                            ),
                             Err(error) => (false, Some(error)),
                         };
                         settle.call::<_, ()>((reply.id, ok, payload))

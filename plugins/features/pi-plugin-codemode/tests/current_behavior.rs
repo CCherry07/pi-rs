@@ -1,6 +1,6 @@
-//! Differential fixture from the actual legacy coding-agent codemode executor.
-//! Regenerate with scripts/sync-codemode-conformance.mjs; ordinary Cargo tests
-//! require neither Node nor the legacy checkout. Only elapsed time, owned output
+//! Differential fixture from the current local Pi coding-agent codemode executor.
+//! Regenerate with scripts/sync-codemode-current-behavior.mjs; ordinary Cargo tests
+//! require neither Node nor the local Pi checkout. Only elapsed time, owned output
 //! paths and explicitly opted-in engine stack frames are normalized.
 
 use std::collections::HashMap;
@@ -286,9 +286,9 @@ fn normalize_result(result: ToolResult, case: &Case) -> Value {
 }
 
 #[tokio::test]
-async fn current_legacy_codemode_contract() {
+async fn current_codemode_behavior() {
     let fixture: Fixture = pi_core::json::from_str_with_max_depth(
-        include_str!("fixtures/legacy-conformance.json"),
+        include_str!("fixtures/current-behavior.json"),
         1024,
     )
     .unwrap();
