@@ -221,7 +221,7 @@ test("the current extension host exposes accepted mutation and retirement eviden
       else process.env.PI_CONFORMANCE_LIFECYCLE_CONTROL = previous;
     });
 
-    const host = new ExtensionHost();
+    const host = control.trackExtensionHost(new ExtensionHost());
     const preparing = host.dispatch(JSON.stringify({
       type: "prepareGeneration",
       request: {
@@ -250,12 +250,6 @@ test("the current extension host exposes accepted mutation and retirement eviden
     ];
     assert.equal(sessionRegistrationIds.length, 1);
     assert.equal(callbackIds.length, 4);
-    for (const id of sessionRegistrationIds) {
-      await control.resource("registered", "sessionRegistrations", id);
-    }
-    for (const id of callbackIds) {
-      await control.resource("registered", "callbackIds", id);
-    }
 
     const sessionHooks = manifest.sessionPlugins.flatMap((plugin) => plugin.hooks);
     const startHook = sessionHooks.find((hook) => hook.name === "session_start");
@@ -328,6 +322,11 @@ test("the current extension host exposes accepted mutation and retirement eviden
     const registered = await control.snapshot();
     assert.deepEqual(registered.registered.sessionRegistrations, sessionRegistrationIds);
     assert.deepEqual(registered.registered.callbackIds, [...callbackIds].sort());
+    await assert.rejects(
+      control.resource("closed", "callbackIds", callbackIds[0]),
+      (error) => error?.code === "ERR_LIFECYCLE_OWNER_ACTIVE",
+    );
+    assert.deepEqual((await control.snapshot()).registered.callbackIds, [...callbackIds].sort());
 
     const shuttingDown = host.dispatch(JSON.stringify({
       type: "invoke",
@@ -340,12 +339,6 @@ test("the current extension host exposes accepted mutation and retirement eviden
       },
     }));
     await control.cleanupStarted;
-    for (const id of sessionRegistrationIds) {
-      await control.resource("closing", "sessionRegistrations", id);
-    }
-    for (const id of callbackIds) {
-      await control.resource("closing", "callbackIds", id);
-    }
     const cleaning = await control.snapshot();
     assert.deepEqual(cleaning.closing.sessionRegistrations, sessionRegistrationIds);
     assert.deepEqual(cleaning.closing.callbackIds, [...callbackIds].sort());
@@ -373,12 +366,6 @@ test("the current extension host exposes accepted mutation and retirement eviden
         payload: { event: { type: "session_start", reason: "reload" }, context: {} },
       },
     })), /retired/);
-    for (const id of sessionRegistrationIds) {
-      await control.resource("closed", "sessionRegistrations", id);
-    }
-    for (const id of callbackIds) {
-      await control.resource("closed", "callbackIds", id);
-    }
     const closed = await control.snapshot();
     assert.deepEqual(closed.registered.sessionRegistrations, []);
     assert.deepEqual(closed.closing.sessionRegistrations, []);

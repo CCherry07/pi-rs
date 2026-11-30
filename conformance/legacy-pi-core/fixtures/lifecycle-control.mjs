@@ -233,10 +233,11 @@ export async function createLifecycleControl({ registry, roots = [] } = {}) {
   }]));
   const mutationResult = deferred();
   const resources = Object.fromEntries(LIFECYCLE_RESOURCE_KINDS.map((kind) => [kind, new Map()]));
+  const ownerGenerations = new Map();
   let mutationResultReported = false;
   let closePromise;
 
-  const transitionResource = (state, kind, id) => {
+  const transitionResource = (state, kind, id, { observed = false, ownerGenerationId } = {}) => {
     if (!RESOURCE_STATE_SET.has(state)) {
       throw lifecycleError("ERR_LIFECYCLE_RESOURCE", `Unknown lifecycle resource state: ${state}`);
     }
@@ -250,13 +251,19 @@ export async function createLifecycleControl({ registry, roots = [] } = {}) {
           `${kind} resource ${String(id)} was already registered`,
         );
       }
-      resources[kind].set(key, { id, state });
+      resources[kind].set(key, { id, state, ownerGenerationId });
       return;
     }
     if (current === undefined) {
       throw lifecycleError(
         "ERR_LIFECYCLE_RESOURCE_TRANSITION",
         `${kind} resource ${String(id)} was not registered`,
+      );
+    }
+    if (current.ownerGenerationId !== undefined && current.state !== "closed" && !observed) {
+      throw lifecycleError(
+        "ERR_LIFECYCLE_OWNER_ACTIVE",
+        `${kind} resource ${String(id)} remains owned by generation ${current.ownerGenerationId}`,
       );
     }
     if (current.state === "closed" || current.state === state) {
@@ -272,6 +279,77 @@ export async function createLifecycleControl({ registry, roots = [] } = {}) {
       );
     }
     current.state = state;
+  };
+
+  const observePreparedGeneration = (manifest) => {
+    if (!manifest || typeof manifest !== "object" || typeof manifest.generationId !== "string") {
+      throw lifecycleError("ERR_LIFECYCLE_OWNER_OBSERVATION", "Extension host generation manifest is invalid");
+    }
+    if (!Array.isArray(manifest.agentPlugins) ||
+      !Array.isArray(manifest.providerPlugins) ||
+      !Array.isArray(manifest.sessionPlugins)) {
+      throw lifecycleError("ERR_LIFECYCLE_OWNER_OBSERVATION", "Extension host generation plugins are invalid");
+    }
+    if (ownerGenerations.has(manifest.generationId)) {
+      throw lifecycleError(
+        "ERR_LIFECYCLE_DUPLICATE_TRANSITION",
+        `Extension host generation ${manifest.generationId} was already observed`,
+      );
+    }
+
+    const sessionRegistrationIds = manifest.sessionPlugins.map((plugin) => plugin.id);
+    const callbackIds = [
+      ...manifest.agentPlugins.flatMap((plugin) => [
+        ...plugin.tools.flatMap((tool) => [tool.callbackId, tool.prepareCallbackId].filter(Boolean)),
+        ...plugin.commands.map((command) => command.callbackId),
+        ...plugin.hooks.map((hook) => hook.callbackId),
+      ]),
+      ...manifest.providerPlugins.flatMap((plugin) => plugin.hooks.map((hook) => hook.callbackId)),
+      ...manifest.sessionPlugins.flatMap((plugin) => plugin.hooks.map((hook) => hook.callbackId)),
+    ];
+    const observedResources = [
+      ...sessionRegistrationIds.map((id) => ["sessionRegistrations", id]),
+      ...callbackIds.map((id) => ["callbackIds", id]),
+    ];
+    for (const [kind, id] of observedResources) {
+      validateResource(kind, id);
+      if (resources[kind].has(resourceKey(id))) {
+        throw lifecycleError(
+          "ERR_LIFECYCLE_DUPLICATE_TRANSITION",
+          `${kind} resource ${String(id)} was already registered`,
+        );
+      }
+    }
+
+    ownerGenerations.set(manifest.generationId, {
+      phase: "registered",
+      sessionRegistrationIds,
+      callbackIds,
+    });
+    for (const [kind, id] of observedResources) {
+      transitionResource("registered", kind, id, {
+        observed: true,
+        ownerGenerationId: manifest.generationId,
+      });
+    }
+  };
+
+  const transitionOwnerGeneration = (generationId, state) => {
+    const generation = ownerGenerations.get(generationId);
+    if (generation === undefined || generation.phase === state || generation.phase === "closed") return;
+    generation.phase = state;
+    for (const id of generation.sessionRegistrationIds) {
+      transitionResource(state, "sessionRegistrations", id, { observed: true });
+    }
+    for (const id of generation.callbackIds) {
+      transitionResource(state, "callbackIds", id, { observed: true });
+    }
+  };
+
+  const beginOwnerCleanup = () => {
+    for (const [generationId, generation] of ownerGenerations) {
+      if (generation.phase === "registered") transitionOwnerGeneration(generationId, "closing");
+    }
   };
 
   const closeResource = (kind, id) => {
@@ -356,6 +434,7 @@ export async function createLifecycleControl({ registry, roots = [] } = {}) {
         barrier.socket = socket;
         barrier.requestId = record.requestId;
         barrier.clientId = state.clientId;
+        if (barrier.name === "cleanupStarted") beginOwnerCleanup();
         barrier.arrival.resolve(Object.freeze({ clientId: state.clientId, name: barrier.name }));
         return;
       }
@@ -490,6 +569,23 @@ export async function createLifecycleControl({ registry, roots = [] } = {}) {
       transitionResource("registered", "listeners", id);
       listener.once("close", () => closeResource("listeners", id));
       return listener;
+    },
+    trackExtensionHost(host) {
+      if (!host || typeof host.dispatch !== "function") {
+        throw new TypeError("Tracked lifecycle extension host must expose dispatch");
+      }
+      return Object.freeze({
+        async dispatch(rawOperation, nativeContext) {
+          const result = await host.dispatch(rawOperation, nativeContext);
+          const operation = JSON.parse(rawOperation);
+          if (operation.type === "prepareGeneration") {
+            observePreparedGeneration(JSON.parse(result));
+          } else if (operation.type === "retireGeneration") {
+            transitionOwnerGeneration(operation.generationId, "closed");
+          }
+          return result;
+        },
+      });
     },
     async resource(state, kind, id) {
       transitionResource(state, kind, id);

@@ -242,3 +242,87 @@ The critical expansion is the same name-fallback collision recorded for the init
 Exact search finds `setImmediatePromise` only at its test-local definition and its single
 `assertPending` call. The focused lifecycle suite, both host implementations' MCP and loader tests,
 and the ProcessRegistry suite cover the executable boundaries changed in this round.
+
+## Review fix round 2
+
+The lifecycle controller now wraps the real `ExtensionHost.dispatch` boundary through
+`trackExtensionHost()`. A successful `prepareGeneration` response supplies the generation manifest,
+session-plugin registrations, and callback IDs. The controller records those owner-observed
+resources as `registered` without test-authored resource transitions.
+
+Arrival at the real `cleanupStarted` barrier advances the observed generation inventory to
+`closing`. A successful `retireGeneration` dispatch advances the same inventory to `closed`. The
+regression also invokes a retired callback and confirms that the owner no longer exposes the
+generation before inspecting the closed snapshot.
+
+Direct resource transitions cannot close an observed resource while its generation remains active.
+The controller returns `ERR_LIFECYCLE_OWNER_ACTIVE`, and a follow-up snapshot retains the callback in
+`registered`.
+
+### Round 2 TDD record
+
+The desired owner-observation API first failed at its entry point.
+
+```text
+node --test --test-name-pattern='accepted mutation and retirement evidence' \
+  conformance/legacy-pi-core/test/lifecycle-control.test.mjs
+
+control.trackExtensionHost is not a function
+1 failed
+```
+
+After the dispatch wrapper began ingesting manifests, the negative regression still failed because
+the recorded callbacks did not yet retain owner identity.
+
+```text
+Missing expected rejection.
+1 failed
+```
+
+Attaching the observed generation ID to each owner resource made manual closure reject and preserved
+the owner-derived state sequence.
+
+### Round 2 verification
+
+Fresh checks on the final executable inputs passed.
+
+```text
+node --test conformance/legacy-pi-core/test/lifecycle-control.test.mjs
+7 passed
+
+node --test conformance/legacy-pi-core/test/sandbox-process.test.mjs
+22 passed
+
+packages/pi/node_modules/.bin/tsx --test \
+  packages/pi/test/extension-mcp.test.ts \
+  packages/pi/test/extension-host.test.ts
+41 passed
+
+legacy/pi/node_modules/.bin/vitest run \
+  packages/coding-agent/test/mcp-extension.test.ts \
+  packages/coding-agent/test/suite/regressions/9540-extension-loader-lazy.test.ts
+2 files passed, 30 tests passed
+
+Legacy Pi loadExtensions lifecycle mutation and cleanup check
+passed
+
+node --check conformance/legacy-pi-core/fixtures/lifecycle-control.mjs
+node --check conformance/legacy-pi-core/test/lifecycle-control.test.mjs
+git diff --check
+passed
+```
+
+Validation used the harness-focused tier. The executable changes remain within JavaScript
+conformance fixtures and tests, so Rust workspace compilation, tests, and Clippy were not run.
+
+### Round 2 GitNexus analysis
+
+GitNexus was refreshed to `5041fd00` before editing. Impact queries for
+`createLifecycleControl`, `freezeSnapshot`, and its local `transitionResource` helper returned
+`risk: UNKNOWN` because the fixture definitions are outside the indexed symbol set. Exact repository
+searches found their definitions and focused callers in the lifecycle fixture and test.
+
+Code-level change detection completed without `partial` or `truncated` flags. It saw both changed
+files and reported that neither hunk overlapped an indexed symbol. The focused lifecycle regression,
+the host MCP and retirement suites, the Legacy loader and MCP suites, and the ProcessRegistry suite
+provide the executable evidence for this unindexed fixture boundary.
