@@ -457,11 +457,10 @@ export async function projectMutation(result) {
     events: evidence?.mutationEvents ?? [],
   });
   const transport = evidence?.transport === undefined
-    ? { started: false, closed: false, pid: null }
+    ? { started: false, closed: false }
     : {
         started: true,
         closed: !processIsAlive(evidence.transport.pid),
-        pid: evidence.transport.pid,
       };
   const productDivergence = result.endpoint === "rust-standalone";
   const succeeded = productDivergence
@@ -488,9 +487,11 @@ export async function projectMutation(result) {
         : evidence?.mutation?.outcome ?? null,
       provider: mutationEvidence.provider,
       mcp: mutationEvidence.mcp,
-      transactional: mutationEvidence.transactional,
       ...(variant === "dynamic-mutation-interleaving"
-        ? { sequence: mutationEvidence.sequence }
+        ? {
+            transactional: mutationEvidence.transactional,
+            sequence: mutationEvidence.sequence,
+          }
         : {}),
     },
     transport,

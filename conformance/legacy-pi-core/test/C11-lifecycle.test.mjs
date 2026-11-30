@@ -673,7 +673,7 @@ test("C11-03 projector returns controller-recorded mutation and publication even
       "mcp-published",
     ]);
     assert.equal(projected.mutation.transactional, true);
-    assert.deepEqual(projected.transport, { started: true, closed: true, pid: 999_999 });
+    assert.deepEqual(projected.transport, { started: true, closed: true });
     assert.equal(projected.succeeded, true);
   });
 });
@@ -725,6 +725,8 @@ test("C11-03 cleanup projection omits endpoint-specific mutation ordering", asyn
       outcome: { status: "exited", exitCode: 0 },
     });
     assert.equal(Object.hasOwn(projected.mutation, "sequence"), false);
+    assert.equal(Object.hasOwn(projected.mutation, "transactional"), false);
+    assert.deepEqual(projected.transport, { started: true, closed: true });
     assert.equal(projected.cleanup.complete, true);
     assert.equal(projected.succeeded, true);
   });
