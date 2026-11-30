@@ -7,12 +7,6 @@ use std::path::Path;
 
 pub use pi_session::{StagedSessionImport, stage_session_import};
 
-pub fn validate_session_import(path: &Path) -> Result<(), String> {
-    pi_session::SessionStore::read(path)
-        .map(|_| ())
-        .map_err(|error| format!("unsupported session format in {}: {error}", path.display()))
-}
-
 pub(crate) struct PreparedImport(StagedSessionImport);
 
 impl PreparedImport {

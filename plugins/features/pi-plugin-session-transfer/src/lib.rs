@@ -8,7 +8,7 @@ use std::process::Command as ProcessCommand;
 use std::sync::Arc;
 
 use self::export::{export_html_file, export_jsonl_file, resolve_user_path};
-use self::import::{PreparedImport, stage_session_import, validate_session_import};
+use self::import::{PreparedImport, stage_session_import};
 use async_trait::async_trait;
 use pi_core::PluginId;
 use pi_plugin::{
@@ -123,7 +123,6 @@ impl Command for ImportCommand {
         let requested = parse_path_argument(&arguments, "import")?
             .ok_or_else(|| CommandError::InvalidArguments("usage: /import <path.jsonl>".into()))?;
         let source = resolve_user_path(context.cwd(), &requested);
-        validate_session_import(&source).map_err(CommandError::Execution)?;
 
         let confirmed = context
             .ui
@@ -1072,26 +1071,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejected_import_does_not_stage_or_replace_a_session() {
+    async fn rejected_import_reaches_confirmation_without_synchronous_validation() {
         let directory = tempfile::tempdir().unwrap();
         let workspace = directory.path().join("workspace");
         let session_directory = directory.path().join("sessions");
         std::fs::create_dir_all(&workspace).unwrap();
         std::fs::create_dir_all(&session_directory).unwrap();
         let source = directory.path().join("source.jsonl");
-        let source_log = pi_session::SessionStore::create(
-            &source,
-            pi_session::SessionHeader::new("source", &workspace),
-        )
-        .unwrap();
-        source_log
-            .append_message(Message::User(UserMessage::text("keep me", 1)))
-            .unwrap();
+        let source_bytes = b"{\"type\":\"session\",\"version\":3,\"id\":\"legacy\"}\n";
+        std::fs::write(&source, source_bytes).unwrap();
 
         let binding = PluginContextBinding::new();
+        let ui = Arc::new(RecordingUi::rejecting());
         let sessions = MultiSessionManager::new(TestFactory {
             binding,
-            ui: Arc::new(RecordingUi::rejecting()),
+            ui: ui.clone(),
             uploader: Arc::new(RecordingUploader::default()),
             lifecycle: Arc::new(RecordingLifecycle::default()),
         });
@@ -1113,6 +1107,7 @@ mod tests {
             PromptOutcome::Handled
         ));
         assert_eq!(handle.path(), original);
+        assert_eq!(std::fs::read(&source).unwrap(), source_bytes);
         assert_eq!(
             std::fs::read_dir(&session_directory)
                 .unwrap()
@@ -1121,6 +1116,11 @@ mod tests {
                 .count(),
             0
         );
+        {
+            let requests = ui.requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].0, "Import session?");
+        }
 
         sessions.shutdown().await.unwrap();
     }

@@ -39,3 +39,18 @@ GitNexus impact analysis was run before production symbol edits. Common-name hig
 ## Scope integrity
 
 The pre-existing `progress.md` modification is excluded from the commit. The commit contains the current-v4 correction, its focused tests, conformance manifest and documentation updates, and this report.
+
+## Review fix round 1
+
+The `/import` command now requests confirmation before reading or validating the source journal. Confirmed imports perform their only full validation during `stage_session_import` inside `tokio::task::spawn_blocking`, so a large journal cannot synchronously replay on the interactive async caller. Rejected imports leave even an unsupported source unread, unchanged, and unstaged.
+
+GitNexus was refreshed to commit `e70f134d` before the production edit. Impact lookup for `validate_session_import` and `ImportCommand.execute` remained `UNKNOWN`, and exact `rg` searches established that the validation helper had one production caller in `ImportCommand::execute`.
+
+- The focused regression failed before the production change with exit 101 because the v3 source returned an unsupported-format error before confirmation.
+- `cargo test -p pi-plugin-session-transfer tests::rejected_import_reaches_confirmation_without_synchronous_validation -- --exact` passed after the change.
+- `cargo test -p pi-plugin-session-transfer` passed all 14 unit tests and documentation tests.
+- `cargo clippy -p pi-plugin-session-transfer --all-targets -- -D warnings` passed.
+- `cargo fmt --all -- --check` passed.
+- `git diff --check` passed.
+
+Final GitNexus change detection completed without partial or truncated output and reported `critical` risk with hundreds of affected flows. Its changed production helpers were not indexed as symbols. The result instead attached the unique new test function and the generic `tests` module to unrelated UI, MCP, tool-scheduler, and TypeScript flows. An exact repository search found the test name only at its definition and found no remaining `validate_session_import` reference. The critical graph result remains recorded alongside the focused executable evidence.
