@@ -2,9 +2,9 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Replace recursive arbitrary-JSON ownership with shared validated raw documents across session, tool, plugin, provider, RPC, MCP, and codemode paths while preserving Pi v4 wire behavior, lifecycle ordering, unknown-field fidelity, and bounded resource use.
+**Goal:** Replace recursive arbitrary-JSON ownership with shared validated raw documents across session, tool, plugin, provider, RPC, MCP, and Codemode paths while implementing only the current Pi v4, MCP `2026-07-28`, OAuth credential version 1, Codemode format 1, and native ABI 37 contracts.
 
-**Architecture:** Through the compatibility migration and cleanup, `pi-core` owns a private-Struson `JsonDocument` foundation over shared flat bytes, iterative cursors/writers/editors, semantic equality, JSONL framing, and named byte/work/deadline policies. Private vertical codecs land and gain differential coverage before one workspace-compiling ABI-37 atom changes public raw contracts, migrates all callers, switches MCP to pi-owned lifecycle/transports, and enables codemode’s atomic chunked store. Cleanup removes fixed-depth compatibility and obsolete third-party ownership; a final evidence gate then retains that deep module or extracts it into `pi-json` only if the package boundary is measurably deeper and cycle-free.
+**Architecture:** `pi-core` owns a private-Struson `JsonDocument` foundation over shared flat bytes, iterative cursors/writers/editors, semantic equality, JSONL framing, and named byte/work/deadline policies. Private vertical codecs land before one workspace-compiling ABI-37 atom changes public raw contracts, migrates all callers, switches MCP to direct `server/discover` on protocol `2026-07-28` with its private credential document, and enables Codemode’s atomic format-1 transactions. Task 12 finalizes current runtime ownership, and Task 13 retains that deep module or extracts it into `pi-json` only if the package boundary is measurably deeper and cycle-free.
 
 **Tech Stack:** Rust 2024, exact `struson = 0.8.0` without default/Serde/simple features, Tokio, QuickJS/rquickjs, NAPI byte buffers, reqwest/SSE/OAuth, Pi v4 JSONL, deterministic loopback fixtures.
 
@@ -22,14 +22,17 @@
 - `serde_json::Value` and typed Serde remain only for trusted, explicitly shallow schemas listed by the final audit.
 - Preserve tool ordering exactly: prepare arbitrary valid JSON, validate the prepared value, run ordered `tool_call` hooks, execute a hook replacement without revalidation, run result hooks, persist, then publish.
 - Preserve Pi v4 schema, mutation sequence, lane/tree behavior, lazy materialization, unknown extensions, torn-tail `syntax || eof` final-record predicate, synchronous observer acknowledgement, and persistence/state-before-event ordering.
+- Pi v4 JSONL is the sole current session wire format. Preserve selected-branch behavior and remove residual readers, writers, or state paths for other session formats.
 - Preserve semantic equality: object order ignored, array order significant, last duplicate wins, existing `serde_json::Number` classes unchanged, and newly accepted huge numbers compared through budgeted decimal normalization.
 - Keep standard tool policies at 64 MiB argument/value and 128 MiB result envelope. Codemode uses 512 MiB values, 528 MiB single-input frames, and 1,040 MiB result-hook frames.
 - Keep session header at 1 MiB, physical JSONL record at 128 MiB, and streamed replay/export at 4 GiB.
-- Keep MCP config/OAuth credential files at 1 MiB, MCP JSON-RPC/SSE messages at 16 MiB, RPC input at 64 MiB, RPC output at 512 MiB, provider raw item at 128 MiB, and provider aggregate body at 512 MiB.
-- Keep codemode’s existing 786,432-byte/262,144-UTF-16-character per-value limit, 1,048,576 UTF-16 key+JSON retained-state limit, 256 MiB QuickJS heap, native-stack, timeout, output, delete-before-set, and last-write-wins behavior. Pending writes remain 512 MiB logical, 704 MiB physical v2 batch, and 128 MiB per record.
+- Keep MCP config/OAuth credential files at 1 MiB, MCP JSON-RPC/SSE messages at 16 MiB, RPC input at 64 MiB, RPC output at 512 MiB, provider raw item at 128 MiB, and provider aggregate body at 512 MiB. MCP accepts only protocol `2026-07-28` and uses direct `server/discover`, with no initialize/initialized fallback or older accepted protocol version.
+- OAuth reads and writes only the private `{version: 1, servers: BTreeMap<String, ServerAuthState>}` document in `plugins/features/pi-plugin-mcp/src/auth/store.rs`. Preserve its sibling lock, atomic replacement, revisions, redaction, vendor fields, pending authorization state, and shared refresh semantics. Remove rmcp projections without adding format migration.
+- Keep Codemode’s existing 786,432-byte/262,144-UTF-16-character per-value limit, 1,048,576 UTF-16 key+JSON retained-state limit, 256 MiB QuickJS heap, native-stack, timeout, output, delete-before-set, and last-write-wins behavior. Every write uses format 1, the final payload record commits it, and a small write is one committed record. Pending writes remain 512 MiB logical, 704 MiB physical, and 128 MiB per record.
 - Resource failures occur before persistence, publication, dispatch, queue insertion, destination rename, or partial JSON output.
-- Public raw-contract changes and `NATIVE_PLUGIN_ABI_VERSION` 36 → 37 occur in one workspace-compiling compatibility atom. ABI-36 libraries reject before constructor resolution.
+- Public raw-contract changes and native ABI 37 occur in one workspace-compiling public-contract atom. Rename constructor aliases and exported symbols to V37. Descriptor v1 remains current, and every ABI mismatch rejects before constructor resolution.
 - No canonical migration path may round-trip arbitrary JSON through `serde_json::Value`, `rmcp::Value`, or a recursive compatibility adapter.
+- `legacy/pi` is a local oracle for current behavior and capability only. Do not add migration, dual reader/writer, downgrade fields, lifecycle fallback, or byte-compatibility requirements for previous formats.
 - Do not restore `stash@{0}` (`superseded-task5-before-raw-json-redesign`). Preserve unrelated worktree and T3-managed files.
 
 ## Risk Warning
@@ -41,9 +44,11 @@ GitNexus currently marks `Tool` and provider `HttpTransport` as **CRITICAL** ups
 - A valid 100,000-level document must validate, traverse, copy, edit shallowly, clone handles, and drop its final owner on a small native stack; Task 1 and Task 2 own these tests.
 - No-op transport and wire paths must preserve whitespace, duplicate members, escapes, ordering, and number lexemes exactly; Tasks 2, 4, 6, and 7 own byte-golden fixtures.
 - Torn-tail repair must accept only final-record syntax/EOF parser categories, including newline-terminated final records, while resource/shape/header/non-final failures remain fatal; Task 4 owns the differential predicate test.
-- Composite budgets must include framing: codemode 528/1,040 MiB invocation frames and 512-logical/704-physical store transactions must reject before publication without production-sized test allocation; Tasks 5 and 10 own reduced-policy arithmetic tests.
+- Composite budgets include Codemode 528/1,040 MiB invocation frames and 512-logical/704-physical format-1 transactions. They reject before publication without production-sized test allocation, with reduced-policy arithmetic tests in Tasks 5 and 10.
 - MCP exactly-once correlation/subscription cancellation and RPC publication barriers must survive the ownership change; Tasks 8, 9, and 11 own lifecycle and ordering tests.
 - A final crate extraction must make the dependency/parser boundary measurably deeper without changing JSON semantics, wire/ABI behavior, or resource policy; Task 13 owns the GO/NO-GO evidence and, on GO, full migration tests.
+
+Tasks 1–10 are historical preparation records for work already landed through `420bbf2`. Their side-by-side fixtures describe the state in which each private seam was developed. The Global Constraints and Tasks 11–13 define the active current-contract target when historical staging language differs.
 
 ---
 
@@ -889,6 +894,8 @@ Reject partial/truncated output and review every reported HIGH/CRITICAL path bef
 
 ### Task 10: Build Private Codemode Raw Bridge and Store Transactions
 
+> Historical implementation record: Task 10 completed at `420bbf2`. It established the private current transaction codec described below. Production persistence remains on its existing path until Task 11 connects atomic session append.
+
 **Files:**
 - Create: `plugins/features/pi-plugin-codemode/src/raw_bridge.rs`
 - Create: `plugins/features/pi-plugin-codemode/src/store/codec.rs`
@@ -902,7 +909,7 @@ Reject partial/truncated output and review every reported HIGH/CRITICAL path bef
 
 **Interfaces:**
 - Consumes: QuickJS JSON strings, raw frame policies, and fixture session entries.
-- Produces: private `CodemodeStore`, `StoreWrites`, legacy single-entry encoder, v2 base64 chunks/commit marker, and two-pass selected-branch replay. Production persistence remains on the old path until Task 11.
+- Produces: private `CodemodeStore`, `StoreWrites`, format-1 base64 payload records, final-payload commit, and current selected-branch replay. Every write is a transaction, including a one-record committed transaction for small writes. Production persistence remains on its existing path until Task 11.
 
 - [ ] **Step 0: Reconfirm codemode bridge/store impact**
 
@@ -914,23 +921,23 @@ rg -n 'persist\(|load_store|StoreWrites|CodemodeTool' plugins/features/pi-plugin
 
 Treat an UNKNOWN `persist` result as unresolved because the symbol name is generic; use the text inventory before editing.
 
-- [ ] **Step 0a: Re-read the Pi codemode oracle**
+- [ ] **Step 0a: Re-read the current Pi Codemode oracle**
 
-Inspect `legacy/pi/packages/coding-agent/src/extensions/codemode/{tool,execute,worker}.ts` and existing Rust conformance tests. Record the UTF-16 limits, VM/output/deadline behavior, delete-before-set, last-write-wins, and selected-branch behavior before adding v2 persistence.
+Inspect `legacy/pi/packages/coding-agent/src/extensions/codemode/{tool,execute,worker}.ts` and existing Rust current-behavior tests. Record the UTF-16 limits, VM/output/deadline behavior, delete-before-set, last-write-wins, and selected-branch behavior before adding format-1 persistence.
 
 - [ ] **Step 1: Write reduced-policy transaction tests**
 
 Add:
 
 ```rust
-legacy_writes_keep_one_record_shape
-v2_chunks_respect_logical_record_and_batch_limits
-v2_supports_one_tombstone_key_larger_than_a_record
-v2_replay_requires_one_commit_and_every_index
-v2_replay_rejects_malformed_base64_and_length_mismatch
-v2_replay_rejects_duplicates_conflicts_and_post_commit_chunks
+current_writes_keep_one_record_transaction_shape
+current_chunks_respect_logical_record_and_batch_limits
+current_format_supports_one_tombstone_key_larger_than_a_record
+current_replay_requires_one_final_commit_and_every_index
+current_replay_rejects_malformed_base64_and_length_mismatch
+current_replay_rejects_duplicates_conflicts_and_post_commit_chunks
 branch_ending_before_commit_observes_no_transaction_writes
-legacy_reader_treats_v2_records_as_no_ops
+selected_branch_replay_applies_only_current_committed_transactions
 ```
 
 - [ ] **Step 2: Run and verify RED**
@@ -943,9 +950,9 @@ cargo test -p pi-plugin-codemode store::transaction
 
 Keep call/declaration heads typed and shallow. Capture arguments/replies as `JsonDocument`; remove no depth constants yet. Use injected reduced policies to verify 512/528/1,040 frame arithmetic.
 
-- [ ] **Step 4: Implement legacy/v2 store codecs privately**
+- [ ] **Step 4: Implement the private current store codec**
 
-Preserve ordinary one-record `{set,delete}` bytes. For oversized logical writes, stream quartet-aligned base64 into ≤127 MiB chunk data, ≤128 MiB complete records, ≤704 MiB physical batch. Freeze the v2 records as `{version:2,transactionId,index,count,encoding:"base64",payload,set:{},delete:[]}` and the final marker as `{version:2,transactionId,count,logicalBytes,encodedBytes,commit:true,set:{},delete:[]}`. Replay validates the entire selected branch in pass one and applies valid commits in pass two, all deletes before all sets.
+Encode every write as one or more quartet-aligned base64 format-1 payload records, with ≤127 MiB payload data, ≤128 MiB complete records, and ≤704 MiB physical batch. Freeze each record as `{format:1,transactionId,index,count,encoding:"base64",payload,logicalBytes,encodedBytes,commit}`. Set `commit: true` exactly on the final payload record, including the sole record of a small transaction. Replay reads only format 1, applies complete transactions at the committed final record, tolerates an incomplete transaction only at the selected branch tip, and applies all deletes before all sets. Do not add a separate marker, previous-format reader, migration, or downgrade field.
 
 - [ ] **Step 5: Adapt the original regression fixture privately**
 
@@ -956,7 +963,7 @@ Prepare `raw_store_values_within_byte_budget_survive_selected_branch_reload_and_
 ```bash
 cargo test -p pi-plugin-codemode store::
 cargo test -p pi-plugin-codemode raw_bridge::
-cargo test -p pi-plugin-codemode --test legacy_conformance
+cargo test -p pi-plugin-codemode current_
 ```
 
 - [ ] **Step 6a: Install the pre-cutover arbitrary-JSON boundary audit**
@@ -993,7 +1000,7 @@ Reject partial/truncated output and review every reported HIGH/CRITICAL path bef
 
 ### Task 11: Perform the Atomic ABI-37 Workspace Cutover
 
-> This task is intentionally one compatibility atom. Do not commit, publish a review checkpoint, or hand off a partially migrated ABI. All substeps remain uncommitted until the whole workspace compiles and the listed gates pass.
+> This task is intentionally one public-contract atom. Do not commit, publish a review checkpoint, or hand off a partially migrated ABI. All substeps remain uncommitted until the whole workspace compiles and the listed gates pass.
 
 **Files:**
 - Modify public raw layouts in:
@@ -1068,7 +1075,7 @@ Reject partial/truncated output and review every reported HIGH/CRITICAL path bef
 
 **Interfaces:**
 - Consumes: every private codec/runtime from Tasks 1–10.
-- Produces: canonical public raw contracts, ABI 37, production raw session/provider/RPC/MCP/codemode paths, and a compiling workspace with no arbitrary-JSON DOM bridge.
+- Produces: canonical public raw contracts, Pi v4-only session paths, ABI 37 with V37 constructor names, MCP protocol `2026-07-28` direct discovery and private credential document version 1, Codemode format-1 transactions, production raw provider/RPC paths, and a compiling workspace with no arbitrary-JSON DOM bridge.
 
 - [ ] **Step 0: Freeze the complete ABI-37 migration inventory before changing layouts**
 
@@ -1101,7 +1108,7 @@ cargo check -p pi-core --all-targets
 cargo test -p pi-core
 ```
 
-- [ ] **Step 3: Change Tool/Plugin contracts and bump ABI 36 → 37 immediately**
+- [ ] **Step 3: Change Tool/Plugin contracts and publish the ABI-37 symbol set**
 
 Add `ToolJsonBudgetClass`, `ToolInvocationJsonPolicy`, raw Tool/NestedToolExecutor/event/patch signatures, and freeze the host-error contracts:
 
@@ -1116,14 +1123,14 @@ impl PluginDriver {
 }
 ```
 
-Individual plugin hook failures remain recorded/fail-open as today; only host-side raw patch/frame budget or construction failures escape the driver. Add structured `Json`/closed-channel variants rather than matching formatted strings. Bump `NATIVE_PLUGIN_ABI_VERSION` in the same uncommitted changeset. Keep constructor symbol names; descriptor/ABI/fingerprint rejection must occur before symbol lookup. Update `crates/pi-plugin/docs/native.md` in this step so the public ABI documentation never describes ABI 36 alongside the new layouts.
+Individual plugin hook failures remain recorded/fail-open as today. Only host-side raw patch/frame budget or construction failures escape the driver. Add structured `Json`/closed-channel variants rather than matching formatted strings. Set `NATIVE_PLUGIN_ABI_VERSION` to 37 in the same uncommitted changeset. Rename the constructor aliases to `PluginCreateV37` and `ProviderPluginCreateV37`, and rename exported symbols to `pi_plugin_create_v37` and `pi_provider_plugin_create_v37`. Descriptor v1 remains current. Descriptor, ABI, and fingerprint rejection must occur before constructor resolution. Update `crates/pi-plugin/docs/native.md` in this step so it describes the ABI-37 names and current rejection order.
 
 No-commit checkpoint:
 
 ```bash
 cargo check -p pi-plugin --all-targets
 cargo test -p pi-plugin --test tool_result_patch --test session_shared_values --test native_fingerprint_source
-cargo test -p pi-plugin-manager rejects_older_abis_before_loading_a_constructor
+cargo test -p pi-plugin-manager rejects_mismatched_abi_before_resolving_v37_constructor
 ```
 
 - [ ] **Step 4: Preserve scheduler ordering while propagating invocation policy**
@@ -1151,9 +1158,9 @@ cd packages/pi && npm run check && npm test
 cd ../..
 ```
 
-- [ ] **Step 6: Switch session JSONL and shared identity paths**
+- [ ] **Step 6: Switch the Pi v4 session JSONL and shared identity paths**
 
-Use streamed 1 MiB header, 128 MiB record, and 4 GiB file policies. Pre-encode/budget a new header before opening its destination; include the header plus staged mutations in materialization accounting; bound repository/transfer first-line inspection; validate v4 import while copying instead of copying first; stream-copy the accepted prefix during tail repair; and preflight every recovery/batch record plus its complete aggregate before the first append. Retain raw outer records and unknown fields. Add deterministic `unknown_extensions_survive_resume_fork_context_edit_compaction_export_import_and_provider_projection` coverage. Preserve `syntax || eof` final-tail repair exactly. Stream fork/import/export. Replace reducer equality with one shared budget per reduction. Ensure snapshots consume `SharedSessionRecord` rather than rebuilding detached values.
+Use streamed 1 MiB header, 128 MiB record, and 4 GiB file policies for Pi v4, the sole current session format. Pre-encode and budget a new header before opening its destination. Include the header plus staged mutations in materialization accounting. Bound repository and transfer first-line inspection. Validate v4 import while copying, stream-copy the accepted prefix during tail repair, and preflight every recovery or batch record plus its complete aggregate before the first append. Retain raw outer records and unknown fields. Add deterministic `pi_v4_unknown_extensions_survive_resume_fork_context_edit_compaction_export_import_and_provider_projection` coverage. Preserve current mutation ordering, tree/lane semantics, selected-branch behavior, lazy materialization, persistence/state-before-event order, and `syntax || eof` final-tail repair exactly. Stream fork/import/export. Replace reducer equality with one shared budget per reduction. Ensure snapshots consume `SharedSessionRecord` rather than rebuilding detached values. Remove any residual session implementation path for another wire format.
 
 No-commit checkpoint:
 
@@ -1206,19 +1213,20 @@ cargo test -p pi-plugin-openai --test responses_requests --test responses_histor
 
 - [ ] **Step 9: Switch MCP ownership to pi-owned runtime**
 
-Connect `McpConnection`/supervisor/discovery to Tasks 7–9. Replace rmcp models/errors/auth state/service/peer/transports/subscriptions with pi-owned equivalents. Preserve HTTP/auth/recovery/cleanup behavior and stdio lifecycle. Keep rmcp only in differential fixtures until Task 12.
+Connect `McpConnection`/supervisor/discovery to Tasks 7–9. Implement only protocol `2026-07-28` and direct `server/discover`. Remove initialize/initialized fallback and older accepted protocol versions. Replace rmcp models/errors/service/peer/transports/subscriptions with pi-owned equivalents. Read and write only the private credential document version 1 and current `ServerAuthState` records from `auth/store.rs`. Remove `from_rmcp`/`into_rmcp` projections while preserving the 1 MiB cap, sibling lock, atomic replacement, revisions, secret redaction, vendor fields, pending authorization state, and shared refresh semantics. Preserve current HTTP recovery/cleanup behavior and stdio lifecycle. Keep rmcp only in differential fixtures until Task 12. Add `protocol_2026_07_28_is_the_only_accepted_version`, `server_discover_is_the_only_setup_lifecycle`, and `credential_document_version_one_round_trips_without_rmcp_projection`.
 
 No-commit checkpoint:
 
 ```bash
 cargo check -p pi-plugin-mcp --all-targets
 cargo test -p pi-plugin-mcp
-if rg -n 'rmcp::|RunningService|ServiceExt|StreamableHttpClientTransport' plugins/features/pi-plugin-mcp/src --glob '!**/tests.rs' --glob '!**/tests/**'; then exit 1; fi
+if rg -n 'rmcp::|RunningService|ServiceExt|StreamableHttpClientTransport|notifications/initialized|2025-03-26|2024-11-05' plugins/features/pi-plugin-mcp/src --glob '!**/tests.rs' --glob '!**/tests/**'; then exit 1; fi
+if rg -n 'from_rmcp|into_rmcp' plugins/features/pi-plugin-mcp/src/auth; then exit 1; fi
 ```
 
 - [ ] **Step 10: Switch codemode bridge and durable store**
 
-Use raw arguments/results/store values. Keep outer codemode result under the standard durable 128 MiB result policy. Use the legacy one-entry fast path when it fits; otherwise append all v2 base64 chunks plus commit marker in one atomic batch. Enable two-pass selected-branch replay and the renamed deep reload/reopen regression.
+Use raw arguments/results/store values. Keep the outer Codemode result under the standard durable 128 MiB result policy. Encode every write as a format-1 transaction and append all payload records in one atomic batch. The final payload record commits the transaction. A small write is one committed record. Replay only format 1, apply complete transactions at their commit positions, and tolerate an incomplete transaction only at the selected branch tip. Enable the current selected-branch reload/reopen regression.
 
 No-commit checkpoint:
 
@@ -1230,7 +1238,7 @@ cargo test -p pi-coding --test integration codemode::raw_store_values_within_byt
 
 - [ ] **Step 11: Migrate all first-party callers and test implementations**
 
-Use explicit shallow decoders for known tool schemas and arguments; use raw insertion for open-ended fields. Provide an ergonomic validated raw-literal helper for static first-party schemas. Do not add generic raw→Value conversion. Re-run the `rg -l` manifests until every implementation compiles. Update `docs/architecture.md` now with the canonical raw ownership, policies, shared journal identity, ABI 37, pi-owned MCP lifecycle, and preserved product ordering; Task 12 only documents final dependency/compatibility cleanup.
+Use explicit shallow decoders for known tool schemas and arguments, and use raw insertion for open-ended fields. Provide an ergonomic validated raw-literal helper for static first-party schemas. Do not add generic raw→Value conversion. Re-run the `rg -l` manifests until every implementation compiles. Update `docs/architecture.md` now with canonical raw ownership, policies, Pi v4-only journal identity and ordering, ABI 37/V37 symbols, MCP `2026-07-28` direct discovery and credential document version 1, Codemode format 1, and preserved product ordering. Task 12 records final current-runtime ownership and dependency state.
 
 No-commit checkpoint:
 
@@ -1254,18 +1262,28 @@ cargo test -p pi-session --test shared_journal_ownership --test plugin_context -
 cargo test -p pi-provider
 cargo test -p pi-rpc
 cargo test -p pi-plugin-mcp
+cargo test -p pi-plugin-mcp protocol_2026_07_28
+cargo test -p pi-plugin-mcp server_discover
+cargo test -p pi-plugin-mcp credential_document_version_one
 cargo test -p pi-plugin-codemode
+cargo test -p pi-plugin-codemode current_
 cargo test -p pi-coding --test integration codemode::raw_store_values_within_byte_budget_survive_selected_branch_reload_and_disk_resume
 cargo test -p pi-coding --test integration mcp_
-cargo test -p pi-plugin-manager rejects_older_abis_before_loading_a_constructor
+cargo test -p pi-plugin-manager rejects_mismatched_abi_before_resolving_v37_constructor
 cd packages/pi && npm run check && npm test
 ```
 
-Expected: the audit proves no arbitrary public/durable/external contract uses `serde_json::Value`, no generic raw→Value bridge exists, and no production MCP source retains rmcp model/peer/service/transport/correlation/cancellation/subscription/framing ownership. All tests pass, and no ABI-36 fixture reaches a constructor.
+Expected outcome is an audit proving no arbitrary public/durable/external contract uses `serde_json::Value`, no generic raw→Value bridge exists, Pi v4 is the sole session wire path, and no production MCP source retains rmcp model/credential/peer/service/transport/correlation/cancellation/subscription/framing ownership. MCP tests assert only protocol `2026-07-28` with direct `server/discover`. Credential tests assert only document version 1. Codemode tests assert only format 1 with final-payload commit. Native tests assert V37 names and rejection before constructor resolution. All tests pass.
 
-- [ ] **Step 13: Run full compatibility-atom gates**
+- [ ] **Step 13: Run full public-contract atom gates**
 
 ```bash
+cargo test -p pi-session pi_v4_
+cargo test -p pi-plugin-mcp protocol_2026_07_28
+cargo test -p pi-plugin-mcp server_discover
+cargo test -p pi-plugin-mcp credential_document_version_one
+cargo test -p pi-plugin-codemode current_
+cargo test -p pi-plugin-manager rejects_mismatched_abi_before_resolving_v37_constructor
 cargo fmt --all -- --check
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
@@ -1284,12 +1302,20 @@ git commit -m "refactor: adopt depth-independent raw JSON contracts"
 
 ---
 
-### Task 12: Remove Fixed-Depth and Third-Party Compatibility Paths
+### Task 12: Finalize the Current Raw JSON Runtime
 
 **Files:**
-- Remove compatibility code from: `crates/pi-core/src/json/compat.rs`
+- Modify and retire obsolete contents in: `crates/pi-core/src/json/compat.rs`
 - Modify: `Cargo.toml`, `Cargo.lock`, `crates/pi-core/Cargo.toml`
 - Modify: `plugins/features/pi-plugin-mcp/Cargo.toml`
+- Modify: `plugins/features/pi-plugin-mcp/src/{client,service,http_client}.rs`
+- Modify: `plugins/features/pi-plugin-mcp/src/auth/{store,refresh}.rs`
+- Modify: `plugins/features/pi-plugin-mcp/src/transport/**`
+- Modify: `plugins/features/pi-plugin-codemode/src/store/{codec,transaction}.rs`
+- Modify: `crates/pi-session/src/history/journal/**`
+- Modify: `plugins/features/pi-plugin-session-transfer/src/{export,import}.rs`
+- Modify: `crates/pi-plugin/src/native.rs`
+- Modify: `crates/pi-plugin-manager/src/loader/mod.rs`
 - Modify: `crates/pi-provider/Cargo.toml`
 - Modify: `scripts/check-raw-json-boundaries.sh`
 - Modify: `scripts/raw-json-value-allowlist.txt`
@@ -1304,9 +1330,9 @@ git commit -m "refactor: adopt depth-independent raw JSON contracts"
 
 **Interfaces:**
 - Consumes: green ABI-37 workspace from Task 11.
-- Produces: no fixed-depth arbitrary JSON helpers, no production rmcp ownership, no Struson adapter features, and an explicit allowlist of trusted shallow `serde_json::Value` uses.
+- Produces: one current runtime with Pi v4 session storage, raw arbitrary JSON, MCP protocol `2026-07-28` direct discovery, OAuth credential document version 1, Codemode transaction format 1, ABI-37 V37 native symbols, private Struson features, and an explicit allowlist of trusted shallow `serde_json::Value` uses.
 
-- [ ] **Step 0: Reconfirm callers before deleting compatibility symbols**
+- [ ] **Step 0: Prove the canonical raw interfaces own all callers**
 
 ```bash
 node .gitnexus/run.cjs impact clone_with_max_depth --direction upstream --repo .
@@ -1316,9 +1342,9 @@ rg -n 'clone_with_max_depth|to_value_with_max_depth|from_.*_with_max_depth|seman
 
 Deletion is blocked until the graph and text inventories both show only the compatibility implementation/tests targeted by this task.
 
-- [ ] **Step 1: Extend the existing audit to its failing final mode**
+- [ ] **Step 1: Extend the audit with current-contract assertions**
 
-The `--final` mode must reject production uses of:
+The `--final` mode must require the current contracts and reject production uses of:
 
 ```text
 clone_with_max_depth
@@ -1328,13 +1354,19 @@ semantically_equal_with_max_depth
 *_JSON_MAX_DEPTH
 rmcp (under pi-plugin-mcp production src/Cargo dependencies)
 serde_json::Value at declared arbitrary-JSON contract fields
+session wire versions other than Pi v4
+MCP protocol versions other than 2026-07-28
+initialize/notifications/initialized MCP setup paths
+OAuth credential documents other than version 1 or rmcp credential projections
+Codemode transaction formats other than format 1 or separate commit-marker records
+native constructor aliases/exports other than V37
 ```
 
 Maintain a reviewed path/symbol allowlist only for trusted shallow config/control schemas and tests.
 
-- [ ] **Step 2: Remove compatibility helpers and dependencies**
+- [ ] **Step 2: Establish single ownership for every current contract**
 
-Remove `serde_stacker` when no shallow typed route needs it. Remove obsolete `serde_json` depth features. Remove rmcp production/dev dependencies after converting fixtures to the shared raw loopback server. Remove now-unreachable lock packages. Remove reqwest `json` features where byte bodies replaced `.json()`.
+Remove `serde_stacker` when no shallow typed route needs it. Remove obsolete `serde_json` depth features. Remove rmcp production/dev dependencies after converting fixtures to the shared raw loopback server. Remove residual non-v4 session paths, non-`2026-07-28` MCP negotiation/fallback, rmcp credential projections, non-format-1 Codemode persistence, and pre-V37 native constructor paths. Remove now-unreachable lock packages. Remove reqwest `json` features where byte bodies replaced `.json()`.
 
 - [ ] **Step 3: Run dependency and source audits**
 
@@ -1343,9 +1375,11 @@ scripts/check-raw-json-boundaries.sh --final
 cargo tree -p pi-core -e features -i struson
 if cargo tree --prefix none | grep -q '^rmcp '; then echo 'rmcp remains' >&2; exit 1; fi
 rg -n 'serde_json::Value|\bValue\b' crates plugins apps domains bindings examples --glob '*.rs'
+if rg -n 'notifications/initialized|2025-03-26|2024-11-05|from_rmcp|into_rmcp' plugins/features/pi-plugin-mcp/src; then exit 1; fi
+if rg -n 'version: ?2|format: ?2|commit marker|PluginCreateV26|ProviderPluginCreateV26|create_v26' plugins/features/pi-plugin-codemode/src crates/pi-plugin/src crates/pi-plugin-manager/src; then exit 1; fi
 ```
 
-Expected: Struson has no adapter features; rmcp is absent; every remaining Value use is allowlisted and shallow.
+Expected outcome is that Struson has no adapter features, rmcp is absent, every remaining Value use is allowlisted and shallow, and the current session, MCP, credential, Codemode, and native contracts each have one implementation path.
 
 - [ ] **Step 4: Add adversarial fuzz and benchmark coverage**
 
@@ -1360,13 +1394,19 @@ PI_BENCH_ITERATIONS=5 cargo bench -p pi-bench --bench raw_json
 
 Record benchmark output as evidence, not as a hard timing gate; correctness and allocation/byte-count assertions remain tests.
 
-- [ ] **Step 5: Update architecture and migration documentation**
+- [ ] **Step 5: Document the current runtime contracts**
 
-Refine the architecture/native/MCP documents only for final dependency removal, the audited shallow-Value allowlist, fuzz/benchmark evidence, and deliberate older-reader v2 no-op behavior. The canonical raw ownership, resource policies, ordering, ABI 37, and pi-owned MCP lifecycle were already documented inside Task 11’s atom. Mark superseded fixed-depth and rmcp-retention claims historical rather than deleting them.
+Refine the architecture/native/MCP documents for final dependency ownership, the audited shallow-Value allowlist, fuzz/benchmark evidence, Pi v4 session invariants, MCP protocol `2026-07-28` direct discovery, private OAuth credential document version 1, Codemode format-1 final-payload commit, and ABI-37 V37 symbols. The canonical raw ownership, resource policies, and product ordering were already documented inside Task 11’s atom. Historical documents may retain factual context when clearly historical.
 
 - [ ] **Step 6: Run final workspace verification**
 
 ```bash
+cargo test -p pi-session pi_v4_
+cargo test -p pi-plugin-mcp protocol_2026_07_28
+cargo test -p pi-plugin-mcp server_discover
+cargo test -p pi-plugin-mcp credential_document_version_one
+cargo test -p pi-plugin-codemode current_
+cargo test -p pi-plugin-manager rejects_mismatched_abi_before_resolving_v37_constructor
 cargo fmt --all -- --check
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
@@ -1382,7 +1422,7 @@ Expected: all commands pass; graph output is complete/non-truncated.
 
 ```bash
 git add Cargo.toml Cargo.lock crates plugins apps domains bindings packages examples scripts docs
-git commit -m "chore: remove recursive JSON compatibility paths"
+git commit -m "chore: finalize current raw JSON runtime"
 ```
 
 ---
@@ -1408,8 +1448,8 @@ This is an autonomous architecture gate. Do not ask for an additional product de
 - Modify: `scripts/check-raw-json-boundaries.sh`
 
 **Interfaces:**
-- Consumes: the green, compatibility-clean raw JSON implementation from Task 12.
-- Produces on GO: a domain-neutral `pi-json` deep module that exclusively owns `JsonDocument`, fragments/cursors, budgets/errors, writer/editor/JSONL/equality, and the private Struson backend. `pi-core` may retain a deliberate source-compatibility re-export, but must not retain implementation or parser-policy ownership.
+- Consumes: the green current-contract raw JSON implementation from Task 12, with Pi v4-only session storage, MCP `2026-07-28` direct discovery, credential document version 1, Codemode format 1, and ABI-37 V37 symbols.
+- Produces on GO: a domain-neutral `pi-json` deep module that exclusively owns `JsonDocument`, fragments/cursors, budgets/errors, writer/editor/JSONL/equality, and the private Struson backend. `pi-core` may retain a deliberate namespace re-export when the evaluation shows it keeps dependency edges smaller, but must not retain implementation or parser-policy ownership.
 - Produces on NO-GO: a committed evaluation explaining why `pi-core::json` remains the deeper and more stable boundary; no crate scaffolding or speculative dependency churn.
 
 - [ ] **Step 0: Measure the current boundary before choosing**
@@ -1438,8 +1478,8 @@ Write `docs/research/pi-json-crate-evaluation.md` with all evidence and both con
 3. one cohesive public surface owns validation, traversal, editing, equality, writing, JSONL framing, stable errors, and resource budgets—no parser-specific type or generic raw→`Value` bridge escapes;
 4. Struson and arbitrary-JSON policy become more isolated, with exactly one implementation owner rather than duplicated wrappers;
 5. at least three independently reusable workspace boundaries consume the abstraction, and at least one direct dependency edge or feature set becomes materially narrower;
-6. migration preserves exact bytes, resource/deadline accounting, 64 KiB-stack deep behavior, Pi v4 wire/lifecycle ordering, ABI 37, and all Task 12 audits without a semantic depth cap;
-7. the extraction does not require a second authoritative representation, a permanent compatibility implementation, or public API growth unrelated to raw JSON.
+6. extraction preserves exact bytes, resource/deadline accounting, 64 KiB-stack deep behavior, Pi v4 wire/lifecycle ordering, MCP `2026-07-28` direct discovery, credential document version 1, Codemode format 1, ABI-37 V37 symbols, and all Task 12 audits without a semantic depth cap
+7. the extraction does not require a second authoritative representation, duplicate implementation, or public API growth unrelated to raw JSON.
 
 Choose **NO-GO** if any criterion fails. State the failed criterion, why a crate would be shallower or merely organizational, and what measurable future change would justify reevaluation. Do not create `crates/pi-json` on NO-GO.
 
@@ -1461,7 +1501,7 @@ Capture genuine RED before moving implementation.
 
 Use `git mv` for implementation and foundational tests so history remains traceable. Make `pi-json` the sole implementation owner. Preserve existing symbol names and semantics; this task is a package-boundary extraction, not a parser, policy, wire, ABI, or lifecycle redesign.
 
-If source compatibility is required, keep only a documented `pi-core::json` re-export of `pi_json`; no implementation files, backend dependencies, duplicate tests, policy constants, or compatibility conversions may remain in `pi-core`. Migrate consumers directly only when doing so removes an otherwise-unneeded `pi-core` dependency or materially narrows enabled features. Do not churn imports solely to advertise the new crate.
+If the scorecard justifies a `pi-core::json` namespace re-export, keep only that documented re-export of `pi_json`. No implementation files, backend dependencies, duplicate tests, policy constants, or conversions may remain in `pi-core`. Migrate consumers directly only when doing so removes an otherwise-unneeded `pi-core` dependency or materially narrows enabled features. Do not churn imports solely to advertise the new crate.
 
 - [ ] **Step 4: On GO, re-home tooling and prove dependency isolation**
 
@@ -1488,6 +1528,10 @@ cargo test -p pi-provider
 cargo test -p pi-rpc
 cargo test -p pi-plugin-mcp
 cargo test -p pi-plugin-codemode
+cargo test -p pi-plugin-mcp protocol_2026_07_28
+cargo test -p pi-plugin-mcp server_discover
+cargo test -p pi-plugin-mcp credential_document_version_one
+cargo test -p pi-plugin-codemode current_
 cargo test -p pi-coding --test integration raw_store_values_within_byte_budget_survive_selected_branch_reload_and_disk_resume
 cargo fuzz run raw_json -- -runs=10000
 PI_BENCH_ITERATIONS=5 cargo bench -p pi-bench --bench raw_json

@@ -12,7 +12,7 @@ Any syntactically valid JSON document that fits the owning boundary's explicit r
 
 The change is immediate and supersedes the unfinished external-adapter phase of the shared-journal plan. It does not discard the useful ownership work already completed: immutable shared session entries, records, messages, snapshots, mutations, queries, forks, and events remain shared. The representation carried by those shared handles changes from recursive JSON trees to validated raw documents.
 
-This is a deliberate Rust architecture change. Pi v4 JSONL, plugin, RPC, provider, MCP, codemode, and tool wire behavior remain compatible unless this document explicitly identifies a Rust source/ABI change required to remove a recursive JSON seam.
+This is a deliberate Rust architecture change governed by current contracts only. `legacy/pi` is a local oracle for current behavior and capability. The implementation targets the current Pi v4 JSONL schema, MCP protocol `2026-07-28` with `server/discover`, private OAuth credential document version 1, Codemode transaction format 1, native ABI 37, and the current plugin, RPC, provider, and tool behavior. Previous formats and protocols do not impose migration, dual-read/write, downgrade, fallback-lifecycle, or byte-compatibility requirements.
 
 ## Why the current approach is insufficient
 
@@ -46,6 +46,7 @@ The product should instead make arbitrary JSON opaque by default and materialize
 - Hide pre-1.0 parser/writer dependencies behind a small foundational interface.
 - Make input bytes, output bytes, work, and deadline policy explicit at every untrusted ingress.
 - Keep tool- or protocol-specific semantic validation distinct from transport syntax acceptance.
+- Remove obsolete format, protocol, credential, lifecycle, and native-ABI implementation paths once the current contracts are live.
 
 ## Non-goals
 
@@ -57,6 +58,7 @@ The product should instead make arbitrary JSON opaque by default and materialize
 - Guaranteeing byte-for-byte preservation for a container that is semantically rewritten. Unchanged transferred fragments remain byte-identical.
 - Making QuickJS, provider SDKs, external MCP servers, or tool-specific typed decoders accept arbitrary nesting. Their failures are separate semantic/runtime boundaries.
 - Exposing Struson or `serde_json::RawValue` as product interfaces.
+- Reading, writing, migrating, or downgrading formats that are outside the current contracts named above.
 
 ## Anti-goals
 
@@ -79,8 +81,12 @@ The migration is considered a failure if it:
 - `pi-plugin` owns tool/provider/plugin contracts, not JSON parser policy.
 - Terminal presentation remains in `apps/pi-cli`.
 - Native plugins are exact-build/version-locked; the contract change must bump native compatibility rather than add a recursive compatibility shim.
+- Native ABI 37 and descriptor v1 are the only current native contracts. Constructor type aliases and exported symbols use V37 names, and a mismatch is rejected before constructor resolution.
 - Unknown agent-message wire extensions must survive replay, fork, export, import, context edit, provider projection, and disk reopen.
 - The MCP migration is incomplete while arbitrary schemas, arguments, results, or `error.data` are retained as `rmcp`/`serde_json::Value`.
+- MCP accepts only protocol `2026-07-28` and uses `server/discover` as its setup/discovery lifecycle. It has no `initialize`/`notifications/initialized` fallback or older accepted protocol version.
+- MCP OAuth reads and writes only the private versioned document in `plugins/features/pi-plugin-mcp/src/auth/store.rs`: `{version: 1, servers: ...}` with current `ServerAuthState` records. It keeps the 1 MiB cap, sibling lock, atomic replacement, credential revisions, secret redaction, and shared refresh semantics.
+- Codemode persists every write as a format-1 transaction. The final payload record commits the transaction, including a one-record transaction for small writes.
 - Existing explicit byte caps remain unchanged unless a narrower protocol rule already applies.
 - Previously uncapped generic JSON seams gain named byte/work policies; they do not gain a fixed nesting policy.
 - Resource exhaustion must be reported before persistence, publication, transport dispatch, or partial JSON output.
@@ -238,11 +244,11 @@ There is no `Default` for untrusted boundaries. Every ingress names its policy. 
 
 Deadlines are cooperative and checked at least every 4 KiB, scalar, parser event, and output operation. Byte/work limits bound the longest non-preemptible scan. Hard wall-clock or allocator isolation requires a worker process.
 
-The initial compatibility policies are frozen here; lowering them is a later product change:
+The current resource policies are frozen here. Lowering them is a later product change.
 
-| Boundary | Input | Output / aggregate | Max elapsed | Compatibility note |
+| Boundary | Input | Output / aggregate | Max elapsed | Current contract note |
 | --- | ---: | ---: | ---: | --- |
-| MCP config and OAuth credential file | 1 MiB | 1 MiB | 2 s | Existing cap |
+| MCP config and OAuth credential document version 1 | 1 MiB | 1 MiB | 2 s | Existing cap, sibling lock, atomic replacement, revisions, redaction, and shared refresh semantics |
 | MCP JSON-RPC request, response, or SSE event | 16 MiB | 16 MiB | earlier of 30 s or existing operation timeout | Existing HTTP response cap; request/event cap becomes symmetric |
 | Standard provider/model-issued tool argument | 64 MiB | 64 MiB | earlier of 10 s or tool deadline | Standard ingress policy; scheduler does not re-admit an already accepted document |
 | Standard tool result `details` or `structured_content` | 64 MiB each | 128 MiB combined tool-result envelope | earlier of 10 s or tool deadline | Text/image limits remain separate |
@@ -255,14 +261,14 @@ The initial compatibility policies are frozen here; lowering them is a later pro
 | RPC input line | 64 MiB | 512 MiB output frame | 30 s | Large `get_state` output remains bounded |
 | Codemode stored value | 786,432 UTF-8 bytes **and** existing 262,144 UTF-16 JSON characters | 512 MiB logical pending-write envelope | VM deadline, at most 10 s for host JSON work | Per-value character contract is unchanged; pending deletes are not charged to stored characters |
 | Codemode persisted store total | existing 1,048,576 UTF-16 key+JSON characters | 512 MiB logical pending-write envelope | VM deadline, at most 10 s for host JSON work | Character accounting remains authoritative for retained state, not the pending-write map |
-| Codemode store v2 transaction | 512 MiB logical pending writes | 704 MiB physical base64 mutation batch; 128 MiB per record | VM deadline, at most 10 s for host JSON work | `ceil(input / 3) × 4` base64 expansion plus bounded transaction/session framing |
+| Codemode store format-1 transaction | 512 MiB logical pending writes | 704 MiB physical base64 mutation batch, 128 MiB per record | VM deadline, at most 10 s for host JSON work | Every write is a transaction. `ceil(input / 3) × 4` base64 expansion plus bounded transaction/session framing |
 | Codemode-nested tool arguments, hook values, replies, and generic bridge JSON | 512 MiB | 512 MiB | VM deadline, at most 10 s for host JSON work | Host-owned invocation override spans ingress through reply; ceiling is derived from `2 ×` the 256 MiB VM memory limit, not from output limits |
 
 Codemode deletion tombstones accumulate as unique keys in the pending `writes` map without increasing `storedChars`; therefore no small envelope bound is inferred from the 1 Mi-character retained-store limit. The 512 MiB bridge ceiling is a host-transfer safety bound: QuickJS must first materialize the bridge string inside its 256 MiB runtime, and conversion of any successful one-byte/two-byte QuickJS string to UTF-8 is bounded by twice that memory ceiling. Adversarial tests cover unique deletion keys, escaped keys, maximum-width Unicode, large call arguments, and large replies. If the runtime accounting proof or tests show a successfully materialized QuickJS string can exceed 512 MiB in UTF-8, the ceiling is raised rather than narrowing existing script semantics.
 
 A codemode result envelope includes `content`, `structuredContent`, `details`, usage, added-tool names, flags, and their framing; those fields are not independently allowed to sum beyond 512 MiB. Single-input JS/native prepare, execute, and `tool_call` frames have a 528 MiB aggregate policy: at most 512 MiB input plus 16 MiB bounded context/framing. The `tool_result` frame additionally contains the whole result envelope and therefore has a separate 1,040 MiB aggregate policy: at most 512 MiB input + 512 MiB result envelope + the same 16 MiB reserve. Tool-call IDs, tool names, cwd/workspace data, and plugin-context metadata receive explicit sub-limits within that reserve. These are serialization-frame limits, not promises that a 256 MiB JS VM can materialize every accepted native frame; a JS allocation failure retains the existing prepare/tool/hook failure behavior.
 
-No policy infers a nesting cap from its byte cap. Aggregate limits are charged before publishing an envelope, and per-value limits are charged before retaining a value. Resource failures are compatibility-visible errors rather than partial state.
+No policy infers a nesting cap from its byte cap. Aggregate limits are charged before publishing an envelope, and per-value limits are charged before retaining a value. Resource failures are contract-visible errors rather than partial state.
 
 ### Iterative inspection
 
@@ -545,6 +551,8 @@ A tool may reject syntactically valid deeply nested arguments because its declar
 
 ## Session and JSONL
 
+Pi v4 JSONL is the sole current session wire format. The raw representation change preserves its current schema, unknown-extension fidelity, shared mutation sequence, tree/lane semantics, selected-branch behavior, lazy first-response materialization, and persistence/state-before-event order. No previous session format reader, writer, migration, or byte-compatibility path is part of this design.
+
 ### Retained shared ownership
 
 Keep:
@@ -568,7 +576,7 @@ A shallow session codec identifies mutation kind and known scalar metadata throu
 
 Unknown record and message fields are retained raw. Unchanged records may be written verbatim. Rebuilt shallow envelopes insert deep fields through `JsonWriter::raw_value`.
 
-Torn-tail recovery preserves the current predicate exactly: on the final physical record only, any low-level parser error mapped to Serde's current `is_syntax() || is_eof()` class truncates to the previous accepted offset, whether or not the file ended with a newline. Header errors, wire/shape/semantic errors, input-byte/work/deadline failures, I/O failures, and errors on non-final records are never repairable torn tails. Golden tests enumerate the old and new parser error-category mapping before the parser swap.
+Torn-tail recovery preserves the current predicate exactly: on the final physical record only, any low-level parser error mapped to Serde's current `is_syntax() || is_eof()` class truncates to the previous accepted offset, whether or not the file ended with a newline. Header errors, wire/shape/semantic errors, input-byte/work/deadline failures, I/O failures, and errors on non-final records are never repairable torn tails. Golden tests enumerate the current parser error-category mapping before and after the parser swap.
 
 Session headers, fork/export/import, compaction, context edits, recovery, and reducers preserve current schema and ordering. Fixed `SESSION_JSON_MAX_DEPTH` disappears from opaque transport acceptance.
 
@@ -592,7 +600,7 @@ async fn before_provider_request(
 
 Built-in mutators use the iterative editor or writer. Hook registration order and replacement chaining remain unchanged.
 
-Native plugin descriptors and exact-build fingerprints must change in the same migration. Old native libraries fail compatibility cleanly; no `Value` compatibility adapter is kept in canonical product paths.
+Native plugin descriptors and exact-build fingerprints change in the same cutover. ABI 37 is the only current native ABI, descriptor v1 remains current, and constructor aliases and exports are renamed to `PluginCreateV37`, `ProviderPluginCreateV37`, `pi_plugin_create_v37`, and `pi_provider_plugin_create_v37`. Descriptor, ABI, and fingerprint mismatches fail before constructor resolution. No `Value` adapter remains in canonical product paths.
 
 JavaScript plugin adapters exchange JSON bytes/text with the Node/JS host. JavaScript may parse into its own runtime model; Rust must not first create a DOM. `undefined` remains absence and JSON `null` remains a present raw document.
 
@@ -629,12 +637,16 @@ Current `rmcp` model types retain tool schemas, call arguments, structured resul
 
 The selected design is:
 
-- retain existing MCP configuration, authentication, supervision, retry, session capture, lifecycle, diagnostics, and HTTP/SSE policy as behavior, not as `rmcp` service objects;
-- introduce a pi-owned shallow JSON-RPC codec using `McpEnvelope` and raw params/result/error-data fragments;
-- introduce `McpPeer`, `McpService`, and a pi-owned transport contract rather than claiming that `rmcp` correlation/lifecycle can remain unchanged;
-- replace `rmcp` peer, running service, correlation, cancellation, inbound handler dispatch, stdio framing, and HTTP worker message channels in the production client path;
-- retain `rmcp` only for leaf constants or control types that contain no arbitrary JSON and own no peer/service lifecycle, then remove it if the remaining dependency provides insufficient leverage;
-- do not fork `rmcp` merely to rename `Value`; a fork is considered only if upstream accepts a raw-value contract and the maintenance surface is smaller than the pi-owned peer.
+- implement only protocol `2026-07-28` and its `server/discover` lifecycle
+- retain current MCP configuration, authentication, supervision, retry, session capture, discovery, diagnostics, and HTTP/SSE policy as behavior, rather than as `rmcp` service objects
+- introduce a pi-owned shallow JSON-RPC codec using `McpEnvelope` and raw params/result/error-data fragments
+- introduce `McpPeer`, `McpService`, and a pi-owned transport contract
+- replace `rmcp` peer, running service, correlation, cancellation, inbound handler dispatch, stdio framing, and HTTP worker message channels in the production client path
+- read and write only the private OAuth credential document `{version: 1, servers: BTreeMap<String, ServerAuthState>}` already implemented in `plugins/features/pi-plugin-mcp/src/auth/store.rs`
+- keep the credential file's 1 MiB cap, sibling lock, atomic replacement, credential revisions, secret redaction, vendor-field fidelity, pending authorization state, and shared refresh ownership
+- remove rmcp credential projections and production rmcp ownership during the cutover.
+
+The current lifecycle sends `server/discover` directly. It neither negotiates through `initialize`/`notifications/initialized` nor accepts an older protocol version. A discovery rejection is a discovery failure governed by the current retry and diagnostic policy, not a trigger for another lifecycle.
 
 The pi-owned runtime has these explicit seams:
 
@@ -660,7 +672,7 @@ trait McpTransport: Send + 'static {
 }
 ```
 
-`McpPeer` owns request-id allocation, pending-response correlation, cancellation notifications, server request/notification dispatch, progress, initialization/shutdown, subscription lifecycle, and exactly-once pending completion. `McpService` owns the transport task and close/cancel lifecycle. The HTTP implementation ports the current separate control/data admission, POST completion responder, session/version/header capture, common SSE replacement, bounded concurrency, token/replay behavior, and cached-credentials-only DELETE. The stdio implementation ports process lifetime, framed writes, bounded line reads, stderr handling, and shutdown. Neither transport performs correlation.
+`McpPeer` owns request-id allocation, pending-response correlation, cancellation notifications, server request/notification dispatch, progress, discovery/shutdown, subscription lifecycle, and exactly-once pending completion. `McpService` owns the transport task and close/cancel lifecycle. The HTTP implementation ports the current separate control/data admission, POST completion responder, session/version/header capture, common SSE replacement, bounded concurrency, token/replay behavior, and cached-credentials-only DELETE. The stdio implementation ports process lifetime, framed writes, bounded line reads, stderr handling, and shutdown. Neither transport performs correlation.
 
 A pi-owned `McpSubscription`/`PendingMcpSubscription` reproduces current `Peer::listen` behavior:
 
@@ -674,7 +686,7 @@ A pi-owned `McpSubscription`/`PendingMcpSubscription` reproduces current `Peer::
 - send bounded cancellation when establishment times out, the pending request is dropped, the active handle is dropped, the consumer lags, an invalid notification arrives, or discovery is cancelled;
 - preserve `DiscoveryControl` revision/error publication and retain the last discovered inventory when the subscription ends.
 
-The codec covers single messages, batches where supported, requests, notifications, responses, errors, tool discovery schemas, tool-call arguments, structured results, resources, prompts, roots, progress/logging notifications, subscription acknowledgments/final results/cancellations, OAuth metadata bodies, and extension fields. Migration tests freeze `McpConnection::{cancel,close,is_closed}`, `Peer::listen` acknowledgment and filter rules, dedicated routing, all subscription terminal states, lag behavior, establishment/drop/timeout cancellation, dispatch gates, discovery revisions, notification ordering, and the authoritative completion-error precedence from Slice 1.
+The codec covers single messages, batches where supported, requests, notifications, responses, errors, `server/discover` schemas, tool-call arguments, structured results, resources, prompts, roots, progress/logging notifications, subscription acknowledgments/final results/cancellations, OAuth metadata bodies, and extension fields. Current-contract tests freeze protocol `2026-07-28`, direct discovery, `McpConnection::{cancel,close,is_closed}`, `Peer::listen` acknowledgment and filter rules, dedicated routing, all subscription terminal states, lag behavior, establishment/drop/timeout cancellation, dispatch gates, discovery revisions, notification ordering, and the authoritative completion-error precedence from Slice 1.
 
 Existing 16 MiB HTTP JSON response cap, auth/replay budgets, SSE framing, observer behavior, provider mapping, caller authentication, and cached-credentials-only cleanup remain unchanged.
 
@@ -697,9 +709,9 @@ The existing retained-state JavaScript limits remain authoritative: one value is
 
 That 512 MiB policy is not merely a VM bridge allowance followed by a smaller generic tool cap. The codemode-owned nested executor stamps `CodemodeNested` before capturing the argument and preserves it through scheduler preparation/validation, tool-call hooks, execution, result hooks, nested-result projection, reply serialization, and QuickJS materialization. The host rejects over-budget input before tool dispatch and over-budget output before bridge settlement. VM memory, wall time, output characters, and QuickJS native stack remain separate existing limits. A QuickJS materialization failure becomes a codemode error; it does not force Rust persistence to reject a syntactically valid document by nesting depth.
 
-Pending writes retain the 512 MiB logical bridge ceiling without weakening the 128 MiB physical-session-record policy. If the canonical encoded `codemode-store` entry fits the record budget, persistence keeps today's one-entry wire shape. Larger envelopes use a byte-fragmented `codemode-store` v2 transaction so even one deletion key larger than a record can be represented.
+Pending writes retain the 512 MiB logical bridge ceiling without weakening the 128 MiB physical-session-record policy. Every write uses the current `codemode-store` transaction format. Small writes produce one committed record. Larger envelopes produce multiple ordered payload records so even one deletion key larger than a record can be represented.
 
-The host iteratively base64-encodes the canonical pending-write JSON bytes into ordered chunks. Each chunk remains the same custom type and carries `{version: 2, transactionId, index, count, encoding: "base64", payload, set: {}, delete: []}`; a final small entry carries `{version: 2, transactionId, count, logicalBytes, encodedBytes, commit: true, set: {}, delete: []}`. Empty `set`/`delete` fields make every v2 record a safe no-op to an older codemode reader. The host-owned format reserves 1 MiB per record for the bounded generated ID/parent/timestamp/custom-entry/JSON framing and therefore caps each complete chunk `data` document at 127 MiB. A 512 MiB logical envelope expands to at most 682⅔ MiB of base64, requiring at most six data chunks plus the commit marker; the remaining physical-batch headroom covers all seven per-record reserves and transaction fields. The complete physical transaction is capped at 704 MiB. These packing constants are host API constants used by codemode before it calls `append_entries`; encoding is streaming and rejects before session append if any per-record or aggregate output budget would be exceeded.
+The host iteratively base64-encodes the canonical pending-write JSON bytes into ordered format-1 records. Every record carries `{format: 1, transactionId, index, count, encoding: "base64", payload, logicalBytes, encodedBytes, commit}`. The final payload record alone has `commit: true`. The host-owned format reserves 1 MiB per record for the bounded generated ID/parent/timestamp/custom-entry/JSON framing and therefore caps each complete record `data` document at 127 MiB. A 512 MiB logical envelope expands to at most 682⅔ MiB of base64, requiring at most six records. The remaining physical-batch headroom covers all per-record reserves and transaction fields. The complete physical transaction is capped at 704 MiB. These packing constants are host API constants used by codemode before it calls `append_entries`. Encoding is streaming and rejects before session append if any per-record or aggregate output budget would be exceeded.
 
 The plugin session capability gains an atomic ordered custom-entry batch operation during the ABI-37 cutover:
 
@@ -717,11 +729,11 @@ impl SessionContext {
 }
 ```
 
-The host enforces 128 MiB on every fully encoded physical record and 704 MiB on the fully encoded v2 batch; callers cannot supply or relax those policies. Codemode prebuilds and validates every chunk and the commit marker, then submits the complete vector once. The session store validates and encodes the complete mutation batch, appends it under one state/persistence critical section, updates live state only after persistence succeeds, and publishes entry events synchronously in record order only after the batch is durable. A short write may leave physical tail bytes, as for existing journal batches, but cannot create a logically committed store transaction without the final marker.
+The host enforces 128 MiB on every fully encoded physical record and 704 MiB on the fully encoded format-1 batch. Callers cannot supply or relax those policies. Codemode prebuilds and validates every payload record, then submits the complete vector once. The session store validates and encodes the complete mutation batch, appends it under one state/persistence critical section, updates live state only after persistence succeeds, and publishes entry events synchronously in record order only after the batch is durable. A short write may leave physical tail bytes, as for existing journal batches, but cannot create a logically committed store transaction without the final committed payload record.
 
-Replay accepts both formats. A legacy entry without `version: 2` applies immediately. V2 replay is two-pass and iterative: the first pass indexes transaction metadata/ranges and validates the complete selected branch without applying store changes; the second pass applies legacy entries and valid v2 transactions at their commit positions. A transaction is valid only when one commit marker and exactly one valid base64 chunk for every index `0..count` are present, ordered before that marker, with no duplicate/conflicting/post-commit records, with decoded bytes inside the 512 MiB logical policy, encoded mutation-batch bytes inside the 704 MiB physical policy, and lengths matching the marker.
+Replay reads only format 1 and is iterative. It validates the selected branch while collecting one contiguous transaction at a time and applies a transaction at its final committed payload record. A transaction is valid only when exactly one valid payload record exists for every index `0..count`, the records are contiguous and consistently described, `commit` is true exactly on the final index, no record follows a committed transaction with the same ID, decoded bytes stay inside the 512 MiB logical policy, encoded transaction bytes stay inside the 704 MiB physical policy, and declared lengths match the payload.
 
-At the commit position, replay iteratively decodes the chunks into one bounded raw document, validates the canonical pending-write schema, reconstructs the transaction, applies **all deletes first and then all sets**, and only then exposes the new store state. Invalid or incomplete transactions never apply partially. A branch ending between chunks therefore sees none of that script's writes. Older readers safely treat all v2 records as empty store updates and preserve their unknown fields during session replay/fork/export; downgrade does not materialize v2 state, but cannot apply a partial or incorrect transaction. Backward materialization is retained for the ordinary legacy one-record fast path.
+At the commit position, replay iteratively decodes the payload records into one bounded raw document, validates the canonical pending-write schema, reconstructs the transaction, applies **all deletes first and then all sets**, and only then exposes the new store state. Invalid transactions fail. An incomplete transaction is tolerated only at the selected branch tip and never applies partially. A branch ending between payload records therefore sees none of that script's writes.
 
 Delete-before-set, last-write-wins, persistence-before-event, selected-branch, and lazy-session-materialization semantics remain unchanged. The selected-branch reload and disk-resume regression becomes resource-budget based rather than 512/513-depth based.
 
@@ -734,13 +746,13 @@ The representation migration must not reorder:
 - observer revision assignment and synchronous acknowledgement;
 - RPC publication barrier and output enqueue;
 - provider hook chaining, authentication, dispatch, completion, retry, and cleanup;
-- MCP initialization, notification/request dispatch, capture, recovery, and shutdown;
+- MCP discovery, notification/request dispatch, capture, recovery, and shutdown
 - compaction preview/commit normalization;
 - queue/deferred mutation and cancellation fences.
 
 Resource failure occurs before the owning operation's side-effect cut point. Errors map into existing product categories with structured sources, not formatted string matching.
 
-## Migration strategy
+## Current-contract implementation strategy
 
 Every stage must compile and must not introduce a second persistent canonical representation.
 
@@ -764,26 +776,27 @@ Every stage must compile and must not introduce a second persistent canonical re
 - Do not store both a DOM and raw document in durable state; these codecs operate on fixtures/current bytes until cutover.
 - Keep the workspace compiling and all public types unchanged.
 
-### Stage 3 — atomic workspace contract/ABI cutover
+### Stage 3 — atomic workspace contract/ABI-37 cutover
 
-This is one compatibility atom and is not split into separately published ABI-36 artifacts:
+This is one public-contract atom and is not split into separately published intermediate artifacts:
 
 - bump `NATIVE_PLUGIN_ABI_VERSION` from 36 to 37 first in the same changeset as the first changed `pi-core`/`pi-plugin` public layout;
 - change tool arguments, schemas, structured content, details, diagnostics, deferred data, custom messages, unknown extensions, and provider payloads to raw documents;
 - change `Tool`, `NestedToolExecutor`, scheduler, hooks, updates, results, events, transcripts, session/plugin views, boundary proposals, provider hooks, and sampling contracts;
 - replace session parsing/reduction/context edits while retaining Tasks 1–4 Arc identity and fork rules;
 - convert every first-party tool, plugin, provider, JS/native adapter, RPC/transfer/frontend, ACP, SDK, subagent, memory, evaluation, and benchmark caller needed for a workspace build;
-- cut MCP over to the pi-owned peer/service/HTTP/stdin-stdout transports in the same atom so no canonical raw path round-trips through `rmcp::Value`;
-- cut codemode bridge/store over while preserving its UTF-16 limits, add the atomic custom-entry batch capability and v2 store-chunk replay, and propagate the host-owned `CodemodeNested` policy through the complete nested-tool execution spine;
-- verify older native libraries reject before constructor resolution and no ABI-36 artifact can contain the new layouts.
+- cut MCP over to the pi-owned peer/service/HTTP/stdin-stdout transports, protocol `2026-07-28`, direct `server/discover`, and private credential document version 1 in the same atom so no canonical raw path round-trips through `rmcp::Value`
+- cut codemode bridge/store over while preserving its UTF-16 limits, add the atomic custom-entry batch capability and format-1 transaction replay, and propagate the host-owned `CodemodeNested` policy through the complete nested-tool execution spine
+- rename native constructor types and exported symbols to V37 and verify any non-37 descriptor rejects before constructor resolution.
 
 The branch may be temporarily uncompilable inside this atom, but no commit or review checkpoint is. A temporary generic raw-to-`Value` bridge is forbidden.
 
-### Stage 4 — remove fixed-depth compatibility and dead third-party paths
+### Stage 4 — finalize current runtime ownership
 
 - Remove arbitrary-payload uses of `clone_with_max_depth`, `to_value_with_max_depth`, `from_*_with_max_depth`, `semantically_equal_with_max_depth`, and global `*_JSON_MAX_DEPTH` constants.
 - Remove `serde_stacker` if no intentionally shallow typed compatibility route still requires it.
 - Audit remaining `serde_json::Value` uses and allowlist only trusted shallow schemas/tests.
+- Remove residual non-v4 session, rmcp lifecycle/model/credential, non-`2026-07-28` MCP, fixed-depth, non-format-1 Codemode, and pre-V37 native implementation paths.
 - Update architecture documentation and dependency/license notices.
 
 ## Test strategy
@@ -872,7 +885,7 @@ Verify native plugin ABI mismatch and JS `undefined` versus JSON `null`.
 
 Cover adversarially deep:
 
-- initialize and capability documents;
+- protocol `2026-07-28` `server/discover` requests, responses, and capability documents
 - tool input/output schemas;
 - call arguments;
 - structured results and error data;
@@ -880,6 +893,7 @@ Cover adversarially deep:
 - single and batch JSON-RPC messages;
 - stdio, HTTP JSON, and SSE;
 - OAuth refresh/replay and session recovery;
+- private credential document version 1, including the 1 MiB cap, sibling lock, atomic replacement, revisions, redaction, and shared refresh ownership
 - notification/request interleaving and cleanup.
 
 ### Codemode
@@ -887,13 +901,13 @@ Cover adversarially deep:
 - Store and load very-deep values under byte budget.
 - Preserve exact JSON across selected-branch reload and disk resume.
 - Keep delete-before-set and last-write-wins.
-- Keep ordinary writes in the legacy one-record shape; cover v2 base64 multi-record transactions, a single over-record tombstone key, incomplete-tail and missing-marker rejection, malformed base64, length mismatch, duplicate/conflicting/post-commit invalidation, branch-before-commit invisibility, exact chunk-count checks, old-reader safe no-op/unknown-field retention, batch persistence-before-event ordering, and lazy materialization.
+- Cover format-1 one-record and multi-record transactions, a single over-record tombstone key, incomplete selected-branch tips, malformed base64, length mismatch, metadata changes, noncontiguous indexes, post-commit records, branch-before-commit invisibility, exact record-count checks, final-payload commit, batch persistence-before-event ordering, and lazy materialization.
 - Distinguish Rust syntax/budget errors from QuickJS materialization/resource errors.
 - Retain VM memory, stack, timeout, and output limits.
 
 ### Differential and static checks
 
-- Differential-test shallow semantic behavior against legacy `serde_json::Value` and Pi fixtures.
+- Differential-test shallow semantic behavior against the current `serde_json::Value` implementation and current Pi fixtures.
 - Fuzz validation, cursor traversal, edits, duplicate-member occurrences, and malformed deep input.
 - Add source/API audits rejecting generic `Value` in session/message/tool/plugin/provider/RPC/MCP/codemode contracts.
 - Check cargo features to forbid Struson Serde/simple adapters.
@@ -915,7 +929,7 @@ Before every edit, run GitNexus upstream impact for the owning symbols and warn 
 
 Real-provider credentials are not required; deterministic wire fixtures and local transports remain the default. A targeted opt-in interoperability check may be run separately.
 
-## Documentation and compatibility
+## Documentation and current contracts
 
 Update `docs/architecture.md` to record:
 
@@ -924,7 +938,8 @@ Update `docs/architecture.md` to record:
 - raw source/range sharing and detachment;
 - shared journal identities retained from Tasks 1–4;
 - tool/plugin/provider/native ABI changes;
-- pi-owned MCP raw JSON-RPC codec;
+- pi-owned MCP raw JSON-RPC codec, protocol `2026-07-28`, direct `server/discover`, and private credential document version 1
+- Codemode format-1 transactions committed by their final payload record
 - exact Pi v4 and product-ordering invariants;
 - the allowlisted role of `serde_json::Value` for trusted shallow schemas only.
 
