@@ -23,6 +23,7 @@ import {
 } from "../drivers/sandbox.mjs";
 import {
   ProcessCancelledError,
+  ProcessInputError,
   ProcessRegistry,
   ProcessSpawnError,
   ProcessTimeoutError,
@@ -832,4 +833,41 @@ test("runBounded preserves typed timeout reporting when another resource cleanup
   assert.equal(failedCloseCalls, 2);
   assert.equal(successfulCloseCalls, 1);
   assert.deepEqual(registry.snapshot(), { children: 0, closeables: 1 });
+});
+
+test("runBounded rejects a child that closes before its input driver completes", async (t) => {
+  const parent = await mkdtemp(join(tmpdir(), "pi-process-input-close-"));
+  t.after(() => rm(parent, { force: true, recursive: true }));
+
+  await assert.rejects(
+    runBounded({
+      command: process.execPath,
+      args: ["--input-type=module", "--eval", "process.exit(0);"],
+      cwd: parent,
+      env: {},
+      timeoutMs: 1_000,
+      drive: () => new Promise(() => {}),
+    }),
+    (error) =>
+      error instanceof ProcessInputError &&
+      /closed before the input driver completed/u.test(error.cause?.message ?? ""),
+  );
+});
+
+test("runBounded keeps an input completion that settles from child close", async (t) => {
+  const parent = await mkdtemp(join(tmpdir(), "pi-process-input-close-complete-"));
+  t.after(() => rm(parent, { force: true, recursive: true }));
+
+  const result = await runBounded({
+    command: process.execPath,
+    args: ["--input-type=module", "--eval", "process.exit(0);"],
+    cwd: parent,
+    env: {},
+    timeoutMs: 1_000,
+    drive: (child) => new Promise((resolve) => child.once("close", resolve)),
+  });
+  assert.deepEqual(
+    { exitCode: result.exitCode, signal: result.signal },
+    { exitCode: 0, signal: null },
+  );
 });

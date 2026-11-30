@@ -150,22 +150,77 @@ import { writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 
 const behavior = process.env.FIXTURE_BEHAVIOR;
-if (behavior === "rpc-sequence") {
+if (behavior?.startsWith("rpc-")) {
   let firstCompleted = false;
+  let releaseFirst;
+  const firstBarrier = new Promise((resolve) => { releaseFirst = resolve; });
   const lines = createInterface({ input: process.stdin });
-  for await (const line of lines) {
-    const command = JSON.parse(line);
-    if (command.id === "first") {
-      await new Promise((resolve) => setTimeout(resolve, 25));
-      firstCompleted = true;
-    }
+  const pending = new Set();
+  const respond = (command, success = true) => {
     process.stdout.write(JSON.stringify({
       type: "response",
       id: command.id,
       command: command.type,
-      success: command.id !== "second" || firstCompleted,
+      success,
     }) + "\\n");
-  }
+  };
+  const handle = async (command) => {
+    if (behavior === "rpc-sequence" && command.id === "first") {
+      process.stdout.write(JSON.stringify({ type: "barrier", state: "first-blocked" }) + "\\n");
+      await firstBarrier;
+      firstCompleted = true;
+      respond(command);
+      return;
+    }
+    if (behavior === "rpc-sequence" && command.id === "release-first") {
+      releaseFirst();
+      return;
+    }
+    if (behavior === "rpc-sequence" && command.id === "second") {
+      respond(command, firstCompleted);
+      if (!firstCompleted) releaseFirst();
+      return;
+    }
+    if (behavior === "rpc-single-tick") {
+      respond(command);
+      process.stdout.write(JSON.stringify({ type: "tick" }) + "\\n");
+      return;
+    }
+    if (behavior === "rpc-flood") {
+      for (let index = 0; index < 64; index += 1) {
+        process.stdout.write(JSON.stringify({ type: "noise", index, payload: "x".repeat(64) }) + "\\n");
+      }
+      respond(command);
+      return;
+    }
+    if (behavior === "rpc-trailing-invalid") {
+      respond(command);
+      process.stdout.write("{invalid\\n");
+      return;
+    }
+    if (behavior === "rpc-trailing-partial") {
+      respond(command);
+      process.stdout.write('{"type":"partial"');
+      return;
+    }
+    if (behavior === "rpc-trailing-flood") {
+      respond(command);
+      for (let index = 0; index < 64; index += 1) {
+        process.stdout.write(JSON.stringify({ type: "trailing-noise", index, payload: "x".repeat(64) }) + "\\n");
+      }
+      return;
+    }
+    respond(command);
+  };
+  await new Promise((resolve, reject) => {
+    lines.on("line", (line) => {
+      const task = handle(JSON.parse(line)).finally(() => pending.delete(task));
+      pending.add(task);
+    });
+    lines.once("close", resolve);
+    lines.once("error", reject);
+  });
+  await Promise.all(pending);
 } else {
   const chunks = [];
   for await (const chunk of process.stdin) chunks.push(chunk);
@@ -1214,6 +1269,10 @@ test("RPC step sequences wait for declared product records before sending the ne
         rpcSteps: [
           {
             send: { type: "first", id: "first" },
+            waitFor: { type: "barrier", state: "first-blocked" },
+          },
+          {
+            send: { type: "release", id: "release-first" },
             waitFor: { type: "response", id: "first", success: true },
           },
           {
@@ -1229,12 +1288,148 @@ test("RPC step sequences wait for declared product records before sending the ne
         registry,
       );
       assert.deepEqual(
-        result.stdout.trim().split("\n").map((line) => JSON.parse(line).id),
-        ["first", "second"],
+        result.stdout.trim().split("\n").map((line) => JSON.parse(line).type),
+        ["barrier", "response", "response"],
       );
     } finally {
       await registry.closeAll("RPC sequence test complete");
       await sandbox.dispose();
+    }
+  });
+});
+
+test("batched RPC stdin crosses the declared causal barrier", async () => {
+  await withTemporaryProducts(async ({ root, drivers }) => {
+    const sandbox = await createScenarioSandbox({
+      root: join(root, "rpc-batch-sandbox"),
+      cellKey: "rpc-batch",
+    });
+    const registry = new ProcessRegistry();
+    try {
+      const result = await runProductScenario(
+        drivers["rust-standalone"],
+        scenarioFor(dualCell("rust-standalone"), {
+          mode: "rpc",
+          environment: { FIXTURE_BEHAVIOR: "rpc-sequence" },
+          stdin: [
+            JSON.stringify({ type: "first", id: "first" }),
+            JSON.stringify({ type: "second", id: "second" }),
+            "",
+          ].join("\n"),
+        }),
+        sandbox,
+        registry,
+      );
+      const responses = result.stdout.trim().split("\n").map((line) => JSON.parse(line));
+      assert.equal(responses.find(({ id }) => id === "second").success, false);
+    } finally {
+      await registry.closeAll("RPC batch test complete");
+      await sandbox.dispose();
+    }
+  });
+});
+
+test("RPC step sequences consume matched records before repeated selectors", async () => {
+  await withTemporaryProducts(async ({ root, drivers }) => {
+    const sandbox = await createScenarioSandbox({
+      root: join(root, "rpc-repeated-selector-sandbox"),
+      cellKey: "rpc-repeated-selector",
+    });
+    const registry = new ProcessRegistry();
+    try {
+      const result = await runProductScenario(
+          drivers["rust-standalone"],
+          scenarioFor(dualCell("rust-standalone"), {
+            mode: "rpc",
+            environment: { FIXTURE_BEHAVIOR: "rpc-single-tick" },
+            stdin: undefined,
+            timeoutMs: 250,
+            rpcSteps: [
+              {
+                send: { type: "first", id: "first" },
+                waitFor: { type: "response", id: "first", success: true },
+              },
+              { waitFor: { type: "tick" } },
+              { waitFor: { type: "tick" } },
+            ],
+          }),
+          sandbox,
+          registry,
+        );
+      assert.equal(result.outcome.status, "timeout");
+    } finally {
+      await registry.closeAll("RPC repeated selector test complete").catch(() => {});
+      await sandbox.dispose();
+    }
+  });
+});
+
+test("RPC step sequences bound unmatched records and partial buffered text", async () => {
+  await withTemporaryProducts(async ({ root, drivers }) => {
+    for (const behavior of ["rpc-flood", "rpc-trailing-partial"]) {
+      const sandbox = await createScenarioSandbox({
+        root: join(root, `rpc-bound-${behavior}`),
+        cellKey: behavior,
+      });
+      const registry = new ProcessRegistry();
+      try {
+        await assert.rejects(
+          runProductScenario(
+            drivers["rust-standalone"],
+            scenarioFor(dualCell("rust-standalone"), {
+              mode: "rpc",
+              environment: { FIXTURE_BEHAVIOR: behavior },
+              stdin: undefined,
+              maxOutputBytes: 512,
+              rpcSteps: [{
+                send: { type: "first", id: "first" },
+                waitFor: { type: "response", id: "first", success: true },
+              }],
+            }),
+            sandbox,
+            registry,
+          ),
+          (error) => /RPC sequence/u.test(error?.cause?.message ?? error?.message ?? ""),
+        );
+      } finally {
+        await registry.closeAll("RPC bound test complete").catch(() => {});
+        await sandbox.dispose();
+      }
+    }
+  });
+});
+
+test("RPC step sequences fail on invalid or flooding output after the final match", async () => {
+  await withTemporaryProducts(async ({ root, drivers }) => {
+    for (const behavior of ["rpc-trailing-invalid", "rpc-trailing-flood"]) {
+      const sandbox = await createScenarioSandbox({
+        root: join(root, `rpc-trailing-${behavior}`),
+        cellKey: behavior,
+      });
+      const registry = new ProcessRegistry();
+      try {
+        await assert.rejects(
+          runProductScenario(
+            drivers["rust-standalone"],
+            scenarioFor(dualCell("rust-standalone"), {
+              mode: "rpc",
+              environment: { FIXTURE_BEHAVIOR: behavior },
+              stdin: undefined,
+              maxOutputBytes: 512,
+              rpcSteps: [{
+                send: { type: "first", id: "first" },
+                waitFor: { type: "response", id: "first", success: true },
+              }],
+            }),
+            sandbox,
+            registry,
+          ),
+          (error) => /RPC sequence|JSON/u.test(error?.cause?.message ?? error?.message ?? ""),
+        );
+      } finally {
+        await registry.closeAll("RPC trailing output test complete").catch(() => {});
+        await sandbox.dispose();
+      }
     }
   });
 });
@@ -1250,7 +1445,7 @@ test("prepared RPC step sequences can release a deterministic fixture barrier", 
     try {
       const scenario = scenarioFor(dualCell("rust-standalone"), {
         mode: "rpc",
-        environment: { FIXTURE_BEHAVIOR: "rpc-sequence" },
+        environment: { FIXTURE_BEHAVIOR: "rpc-echo" },
         stdin: undefined,
         prepare: async () => ({
           rpcSteps: [

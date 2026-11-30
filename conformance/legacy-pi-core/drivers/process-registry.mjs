@@ -465,20 +465,40 @@ export async function runBounded(spec) {
   });
 
   let completedOutcome;
-  const completed = new Promise((resolve) => {
-    child.once("close", (code, childSignal) => resolve({ exitCode: code, signal: childSignal }));
-  }).then((outcome) => {
-    completedOutcome = outcome;
-    return outcome;
-  });
-  const inputFailed = spec.drive === undefined
-    ? new Promise(() => {})
+  let inputState = spec.drive === undefined
+    ? { status: "absent" }
+    : { status: "pending" };
+  const inputCompleted = spec.drive === undefined
+    ? undefined
     : Promise.resolve()
       .then(() => spec.drive(child))
-      .then(() => {
-        child.stdin.end();
-        return new Promise(() => {});
-      }, (error) => ({ inputError: error }));
+      .then(
+        () => {
+          inputState = { status: "fulfilled" };
+          if (!child.stdin.destroyed) child.stdin.end();
+          return inputState;
+        },
+        (error) => {
+          inputState = { status: "rejected", error };
+          return { inputError: error };
+        },
+      );
+  const inputFailed = inputCompleted === undefined
+    ? new Promise(() => {})
+    : inputCompleted.then((outcome) =>
+        outcome.inputError === undefined ? new Promise(() => {}) : outcome);
+  const completed = new Promise((resolve) => {
+    child.once("close", (code, childSignal) => resolve({ exitCode: code, signal: childSignal }));
+  }).then(async (outcome) => {
+    completedOutcome = outcome;
+    if (spec.drive === undefined) return outcome;
+    await new Promise((resolve) => setImmediate(resolve));
+    if (inputState.status === "fulfilled") return outcome;
+    if (inputState.status === "rejected") return { inputError: inputState.error };
+    return {
+      inputError: new Error("Process closed before the input driver completed"),
+    };
+  });
   if (spec.drive === undefined) {
     if (spec.input === undefined) child.stdin.end();
     else child.stdin.end(spec.input);

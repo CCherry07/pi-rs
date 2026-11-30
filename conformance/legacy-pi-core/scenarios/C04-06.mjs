@@ -1,5 +1,5 @@
 import { createServer } from "node:http";
-import { writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 const normalizers = Object.freeze([
@@ -19,97 +19,6 @@ const prepareNames = Object.freeze({
 
 function commandId(variant, operation) {
   return `c04-06:${variant}:${operation}`;
-}
-
-function assistantMessage(text, timestamp, totalTokens = 2) {
-  return {
-    role: "assistant",
-    content: [{ type: "text", text }],
-    api: "openai-completions",
-    provider: "fixture",
-    model: "fixture-model",
-    usage: {
-      input: totalTokens,
-      output: 0,
-      cacheRead: 0,
-      cacheWrite: 0,
-      totalTokens,
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-    },
-    stopReason: "stop",
-    timestamp,
-    futureField: { keep: true },
-  };
-}
-
-function entry(type, id, parentId, second, payload) {
-  return {
-    type,
-    id,
-    parentId,
-    timestamp: `2025-01-01T00:00:0${second}.000Z`,
-    ...payload,
-  };
-}
-
-function recoveryFixture(cwd, variant) {
-  const entries = [
-    entry("message", "context-user", null, 1, {
-      message: { role: "user", content: "original request", timestamp: 1 },
-    }),
-    entry("message", "context-assistant", "context-user", 2, {
-      message: assistantMessage("original context", 2),
-    }),
-    entry("context_edit", "context-edit", "context-assistant", 3, {
-      targetId: "context-assistant",
-      replacement: { content: [{ type: "text", text: "edited context" }] },
-    }),
-    entry("usage", "usage-adjustment", "context-edit", 4, {
-      kind: "recovery-fixture",
-      provider: "fixture",
-      model: "fixture-model",
-      usage: {
-        input: 3,
-        output: 2,
-        cacheRead: 1,
-        cacheWrite: 1,
-        totalTokens: 7,
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-      },
-    }),
-    entry("message", "second-user", "usage-adjustment", 5, {
-      message: { role: "user", content: "second request", timestamp: 5 },
-    }),
-    entry("message", "second-assistant", "second-user", 6, {
-      message: assistantMessage("second answer", 6, 0),
-    }),
-  ];
-  if (variant === "branch-summary") {
-    entries.push(entry("branch_summary", "branch-summary-entry", "second-assistant", 7, {
-      fromId: "context-user",
-      summary: "branch checkpoint",
-      details: { source: "fixture" },
-      usage: {
-        input: 1,
-        output: 1,
-        cacheRead: 0,
-        cacheWrite: 0,
-        totalTokens: 2,
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-      },
-    }));
-  }
-  return [
-    JSON.stringify({
-      type: "session",
-      version: 3,
-      id: `c04-06-${variant}`,
-      timestamp: "2025-01-01T00:00:00.000Z",
-      cwd,
-    }),
-    ...entries.map(JSON.stringify),
-    "",
-  ].join("\n");
 }
 
 function responseStep(command) {
@@ -236,11 +145,19 @@ async function startProvider(variant, registry) {
         return;
       }
       if (variant === "automatic-compaction") {
-        sendCompletion(response, requestCount === 1 ? "threshold answer" : "automatic summary", requestCount === 1 ? 75 : 4);
+        sendCompletion(
+          response,
+          requestCount === 1 ? "threshold answer" : "automatic summary",
+          requestCount === 1 ? 75 : 4,
+        );
         return;
       }
       if (variant === "manual-compaction") {
         sendCompletion(response, "manual summary", 4);
+        return;
+      }
+      if (variant === "branch-summary") {
+        sendCompletion(response, "generated branch checkpoint", 4);
         return;
       }
       if (variant === "retry-recovery") {
@@ -270,7 +187,8 @@ async function startProvider(variant, registry) {
   };
 }
 
-async function writeProviderConfiguration(sandbox, baseUrl, variant) {
+async function writeProviderConfiguration(sandbox, baseUrl, variant, endpoint) {
+  const contextWindow = variant === "branch-summary" ? 32_000 : 80;
   await writeFile(join(sandbox.agentDir, "models.json"), JSON.stringify({
     providers: {
       fixture: {
@@ -280,8 +198,8 @@ async function writeProviderConfiguration(sandbox, baseUrl, variant) {
         models: [{
           id: "fixture-model",
           name: "Fixture Model",
-          contextWindow: 80,
-          maxTokens: 16,
+          contextWindow,
+          maxTokens: 128,
         }],
       },
     },
@@ -294,10 +212,30 @@ async function writeProviderConfiguration(sandbox, baseUrl, variant) {
       keepRecentTokens: 1,
     },
   }));
+  if (endpoint !== "legacy-node") return undefined;
+  const extensions = join(sandbox.agentDir, "extensions");
+  await mkdir(extensions, { recursive: true });
+  const extensionPath = join(extensions, "c04-recovery.mjs");
+  await writeFile(extensionPath, `
+export default function recoveryConformance(pi) {
+  pi.registerCommand("c04-summary", {
+    async handler(args, context) {
+      const targetId = args.trim();
+      if (targetId.length === 0) throw new Error("c04-summary requires an entry ID");
+      const result = await context.navigateTree(targetId, {
+        summarize: true,
+        customInstructions: "Return the durable branch checkpoint.",
+      });
+      if (result.cancelled) throw new Error("c04-summary navigation was cancelled");
+    },
+  });
+}
+`);
+  return extensionPath;
 }
 
-function providerArguments(sandbox) {
-  return [
+function providerArguments(sandbox, extensionPath) {
+  const arguments_ = [
     "--session-dir",
     sandbox.sessionDir,
     "--provider",
@@ -305,37 +243,71 @@ function providerArguments(sandbox) {
     "--model",
     "fixture-model",
   ];
+  if (extensionPath !== undefined) arguments_.push("--extension", extensionPath);
+  return arguments_;
+}
+
+async function sessionHistoryFixture(fixtures) {
+  const supplied = fixtures?.["session-history"];
+  if (typeof supplied?.materializeSessionHistory === "function") return supplied;
+  return import(new URL("../fixtures/session-history.mjs", import.meta.url));
 }
 
 function prepareRecovery(variant) {
-  return async ({ sandbox, registry }) => {
+  return async ({ sandbox, registry, cell, fixtures }) => {
     const provider = await startProvider(variant, registry);
-    await writeProviderConfiguration(sandbox, provider.baseUrl, variant);
-    const arguments_ = providerArguments(sandbox);
+    const extensionPath = await writeProviderConfiguration(
+      sandbox,
+      provider.baseUrl,
+      variant,
+      cell.endpoint,
+    );
+    const arguments_ = providerArguments(sandbox, extensionPath);
+    if (cell.endpoint === "legacy-node") arguments_.push("--agent-dir", sandbox.agentDir);
     if (["manual-compaction", "branch-summary"].includes(variant)) {
       const source = join(sandbox.cwd, `${variant}.jsonl`);
-      await writeFile(source, recoveryFixture(sandbox.cwd, variant));
-      const commands = [
-        {
-          type: "switch_session",
-          id: commandId(variant, "resume"),
-          sessionPath: source,
-        },
-      ];
+      const fixture = await sessionHistoryFixture(fixtures);
+      await fixture.materializeSessionHistory({
+        endpoint: cell.endpoint,
+        scenarioId: "C04-06",
+        variant,
+        cwd: sandbox.cwd,
+        path: source,
+      });
+      const commands = [{
+        type: "switch_session",
+        id: commandId(variant, "resume"),
+        sessionPath: source,
+      }];
       if (variant === "manual-compaction") {
         commands.push(
           { type: "get_messages", id: commandId(variant, "messages") },
           { type: "get_session_stats", id: commandId(variant, "stats") },
+          {
+            type: "compact",
+            id: commandId(variant, "compact"),
+            customInstructions: "preserve the recovery checkpoint",
+          },
+          { type: "get_entries", id: commandId(variant, "entries") },
         );
-        commands.push({
-          type: "compact",
-          id: commandId(variant, "compact"),
-          customInstructions: "preserve the recovery checkpoint",
-        });
-      }
-      commands.push({ type: "get_entries", id: commandId(variant, "entries") });
-      if (variant === "branch-summary") {
+      } else {
         commands.push(
+          { type: "get_entries", id: commandId(variant, "entries-before") },
+          { type: "get_session_stats", id: commandId(variant, "stats-before") },
+          cell.endpoint === "legacy-node"
+            ? {
+                type: "prompt",
+                id: commandId(variant, "navigate"),
+                message: "/c04-summary context-edit",
+              }
+            : {
+                type: "navigate_tree",
+                id: commandId(variant, "navigate"),
+                entryId: "context-edit",
+                summarize: true,
+                customInstructions: "Return the durable branch checkpoint.",
+              },
+          { type: "get_entries", id: commandId(variant, "entries") },
           { type: "get_messages", id: commandId(variant, "messages") },
           { type: "get_session_stats", id: commandId(variant, "stats") },
         );
@@ -370,6 +342,7 @@ function prepareRecovery(variant) {
           eventStep({ type: "agent_settled", aborted: false }),
           responseStep({ type: "get_entries", id: commandId(variant, "entries") }),
           responseStep({ type: "get_messages", id: commandId(variant, "messages") }),
+          responseStep({ type: "get_state", id: commandId(variant, "state") }),
         );
       } else {
         steps.push(
@@ -427,8 +400,16 @@ function response(records, variant, operation) {
 const requiredOperations = Object.freeze({
   "manual-compaction": ["resume", "messages", "stats", "compact", "entries"],
   "automatic-compaction": ["prompt", "entries"],
-  "branch-summary": ["resume", "entries", "messages", "stats"],
-  "queue-ordering": ["prompt", "steer", "follow", "entries", "messages"],
+  "branch-summary": [
+    "resume",
+    "entries-before",
+    "stats-before",
+    "navigate",
+    "entries",
+    "messages",
+    "stats",
+  ],
+  "queue-ordering": ["prompt", "steer", "follow", "entries", "messages", "state"],
   "abort-retains-queued-work": ["prompt", "steer", "follow", "abort", "state"],
   "retry-recovery": ["prompt", "messages"],
 });
@@ -452,6 +433,10 @@ function messageText(message) {
     .join("");
 }
 
+function totalTokens(stats) {
+  return stats?.tokens?.total ?? stats?.totalTokens ?? null;
+}
+
 export function projectRecovery(result) {
   const records = outputRecords(result);
   const variant = findVariant(records);
@@ -459,10 +444,14 @@ export function projectRecovery(result) {
   const entries = variant === null
     ? []
     : response(records, variant, "entries")?.data?.entries ?? [];
+  const entriesBefore = variant === null
+    ? []
+    : response(records, variant, "entries-before")?.data?.entries ?? [];
   const messages = variant === null
     ? []
     : response(records, variant, "messages")?.data?.messages ?? [];
   const stats = variant === null ? undefined : response(records, variant, "stats")?.data;
+  const statsBefore = variant === null ? undefined : response(records, variant, "stats-before")?.data;
   const state = variant === null ? undefined : response(records, variant, "state")?.data;
   const compact = variant === null ? undefined : response(records, variant, "compact")?.data;
   const compactionEnd = records.find(
@@ -485,33 +474,43 @@ export function projectRecovery(result) {
     (entry) => queuedTexts.includes(messageText(entry.message)),
   );
   const consumedQueueOrder = consumedQueueEntries.map((entry) => messageText(entry.message));
-  const operationIds = variant === null
+  const accepted = variant === null
     ? []
     : ["steer", "follow"]
       .map((operation) => response(records, variant, operation))
       .filter((record) => record?.success === true)
-      .map((record) => record.id);
+      .map((record) => record.command === "follow_up" ? "follow-up" : record.command);
   const summaryPresent = compact?.summary !== undefined ||
     summaryEntry !== undefined ||
     compactionEnd?.result?.summary !== undefined;
   const automaticSummary = compactionEnd?.reason === "threshold" || compactionEnd?.reason === "overflow";
   const aborted = records.some((record) => record.type === "agent_settled" && record.aborted === true);
-  const retained = [...(latestQueue?.steering ?? []), ...(latestQueue?.followUp ?? [])].length > 0;
+  const retained = retainedQueueOrder.length > 0;
   const retryRecovered = retryEnd?.success === true &&
     messages.some((message) => messageText(message) === "recovered answer");
+  const tokensAfter = totalTokens(stats);
+  const tokensBefore = totalTokens(statsBefore);
+  const summaryGenerated = !entriesBefore.some((entry) => entry.type === "branch_summary") &&
+    summaryEntry?.type === "branch_summary" &&
+    summaryEntry.summary?.endsWith("generated branch checkpoint") &&
+    Number.isFinite(tokensBefore) &&
+    Number.isFinite(tokensAfter) &&
+    tokensAfter > tokensBefore;
   const complete = variant !== null && completeSuccessfulResponses(records, variant);
   const queueExactOnce = consumedQueueOrder.length === queuedTexts.length &&
-    consumedQueueOrder.every((text, index) => text === queuedTexts[index]);
+    consumedQueueOrder.every((text, index) => text === queuedTexts[index]) &&
+    queuedTexts.every((text) => consumedQueueOrder.filter((candidate) => candidate === text).length === 1);
   const semanticComplete = variant === "manual-compaction"
-    ? summaryPresent && edited !== undefined && (stats?.tokens?.total ?? stats?.totalTokens) === 9
+    ? summaryPresent && edited !== undefined && tokensAfter === 9
     : variant === "branch-summary"
-      ? summaryPresent && edited !== undefined && (stats?.tokens?.total ?? stats?.totalTokens) === 11
+      ? summaryPresent && summaryGenerated && edited !== undefined
       : variant === "automatic-compaction"
         ? summaryPresent && automaticSummary
         : variant === "queue-ordering"
-          ? queueExactOnce && operationIds.length === 2
+          ? queueExactOnce && accepted.join("\0") === ["steer", "follow-up"].join("\0")
           : variant === "abort-retains-queued-work"
-            ? aborted && retained && state?.pendingMessageCount === 2 && operationIds.length === 2
+            ? aborted && retained && state?.pendingMessageCount === 2 &&
+              accepted.join("\0") === ["steer", "follow-up"].join("\0")
             : variant === "retry-recovery"
               ? retryStarts.length === 1 && retryRecovered
               : false;
@@ -525,17 +524,24 @@ export function projectRecovery(result) {
     summary: {
       present: summaryPresent,
       automatic: automaticSummary,
+      generated: summaryGenerated,
       text: compact?.summary ?? summaryEntry?.summary ?? compactionEnd?.result?.summary ?? null,
     },
     context: {
       unknownExtensionRetained: edited !== undefined,
       editedText: messageText(edited),
-      totalTokens: stats?.tokens?.total ?? stats?.totalTokens ?? null,
+      totalTokens: tokensAfter,
+      tokensBeforeSummary: tokensBefore,
     },
     queue: {
       order: variant === "queue-ordering" ? consumedQueueOrder : retainedQueueOrder,
-      operationIds,
-      exactOnce: queueExactOnce,
+      accepted,
+      disposition: variant === "queue-ordering"
+        ? "delivered"
+        : variant === "abort-retains-queued-work"
+          ? "retained"
+          : null,
+      exactlyOnce: variant === "queue-ordering" && queueExactOnce,
     },
     abort: {
       aborted,

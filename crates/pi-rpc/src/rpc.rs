@@ -148,6 +148,21 @@ enum RpcCommand {
     GetTree {
         id: Option<String>,
     },
+    NavigateTree {
+        id: Option<String>,
+        entry_id: String,
+        #[serde(default)]
+        summarize: bool,
+        custom_instructions: Option<String>,
+        #[serde(default)]
+        replace_instructions: bool,
+        label: Option<String>,
+    },
+    SetLabel {
+        id: Option<String>,
+        entry_id: String,
+        label: Option<String>,
+    },
     GetLastAssistantText {
         id: Option<String>,
     },
@@ -222,6 +237,8 @@ impl RpcCommand {
             | Self::GetForkMessages { id }
             | Self::GetEntries { id, .. }
             | Self::GetTree { id }
+            | Self::NavigateTree { id, .. }
+            | Self::SetLabel { id, .. }
             | Self::GetLastAssistantText { id }
             | Self::SetSessionName { id, .. }
             | Self::GetMessages { id }
@@ -261,6 +278,8 @@ impl RpcCommand {
             Self::GetForkMessages { .. } => "get_fork_messages",
             Self::GetEntries { .. } => "get_entries",
             Self::GetTree { .. } => "get_tree",
+            Self::NavigateTree { .. } => "navigate_tree",
+            Self::SetLabel { .. } => "set_label",
             Self::GetLastAssistantText { .. } => "get_last_assistant_text",
             Self::SetSessionName { .. } => "set_session_name",
             Self::GetMessages { .. } => "get_messages",
@@ -794,6 +813,47 @@ async fn handle_command(
                 "tree":tree_json(&document)?,
                 "leafId":document.leaf_id(pi_session::MAIN_LANE).map_err(|error| error.to_string())?,
             })))
+        }
+        RpcCommand::NavigateTree {
+            entry_id,
+            summarize,
+            custom_instructions,
+            replace_instructions,
+            label,
+            ..
+        } => {
+            let current = session.current();
+            if summarize {
+                current
+                    .summarize_branch_and_checkout(
+                        &entry_id,
+                        custom_instructions,
+                        replace_instructions,
+                        label,
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?;
+            } else {
+                current
+                    .checkout(Some(&entry_id))
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if let Some(label) = label {
+                    current
+                        .set_label(&entry_id, Some(label))
+                        .map_err(|error| error.to_string())?;
+                }
+            }
+            Ok(Some(json!({"cancelled":false})))
+        }
+        RpcCommand::SetLabel {
+            entry_id, label, ..
+        } => {
+            session
+                .current()
+                .set_label(&entry_id, label)
+                .map_err(|error| error.to_string())?;
+            Ok(None)
         }
         RpcCommand::GetLastAssistantText { .. } => Ok(Some(omit_null_fields(json!({
             "text":last_assistant_text(&session.current()),

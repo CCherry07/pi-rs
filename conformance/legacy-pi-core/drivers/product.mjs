@@ -635,15 +635,23 @@ function validateSandboxAndRegistry(sandbox, registry) {
   }
 }
 
-export async function prepareProductScenarioSnapshot(handle, sandbox, registry) {
+export async function prepareProductScenarioSnapshot(handle, sandbox, registry, prepareContext = {}) {
   validateSandboxAndRegistry(sandbox, registry);
+  if (!isPlainObject(prepareContext)) {
+    fail("ERR_PRODUCT_INPUT", "Scenario prepare context must be an object");
+  }
   const snapshot = snapshotDetails(handle);
   if (snapshot.prepare !== undefined && typeof snapshot.prepare !== "function") {
     fail("ERR_PRODUCT_INPUT", "Scenario prepare must be a function");
   }
   const prepared = snapshot.prepare === undefined
     ? undefined
-    : await snapshot.prepare(Object.freeze({ sandbox, registry }));
+    : await snapshot.prepare(Object.freeze({
+        ...prepareContext,
+        sandbox,
+        registry,
+        cell: snapshot.cell,
+      }));
   return opaqueScenarioSnapshot(mergePrepared(snapshot, prepared, sandbox.env));
 }
 
@@ -701,45 +709,73 @@ function matchesRecord(record, expected) {
   );
 }
 
-function createRpcSequenceDriver(steps) {
+function createRpcSequenceDriver(steps, maxBufferedBytes) {
   const decoder = new StringDecoder("utf8");
   const records = [];
   let buffered = "";
-  let parseError;
+  let queuedBytes = 0;
+  let driverError;
   let waiter;
 
-  const publish = (record) => {
-    records.push(record);
+  const rejectDriver = (error) => {
+    driverError ??= error;
+    buffered = "";
+    records.length = 0;
+    queuedBytes = 0;
+    if (waiter !== undefined) {
+      const current = waiter;
+      waiter = undefined;
+      current.reject(driverError);
+    }
+  };
+  const enforceBound = () => {
+    if (queuedBytes + Buffer.byteLength(buffered) > maxBufferedBytes) {
+      rejectDriver(new Error(`RPC sequence buffered output exceeded ${maxBufferedBytes} bytes`));
+      return false;
+    }
+    return true;
+  };
+  const publish = (record, bytes) => {
     if (waiter !== undefined && matchesRecord(record, waiter.expected)) {
       const current = waiter;
       waiter = undefined;
       current.resolve(record);
+      return;
     }
+    records.push({ record, bytes });
+    queuedBytes += bytes;
+    enforceBound();
   };
   const parseLines = (text) => {
+    if (driverError !== undefined) return;
     buffered += text;
     while (true) {
       const newline = buffered.indexOf("\n");
-      if (newline < 0) return;
+      if (newline < 0) {
+        enforceBound();
+        return;
+      }
       const line = buffered.slice(0, newline).replace(/\r$/u, "");
+      const bytes = Buffer.byteLength(buffered.slice(0, newline + 1));
       buffered = buffered.slice(newline + 1);
       if (line.length === 0) continue;
       try {
-        publish(JSON.parse(line));
+        publish(JSON.parse(line), bytes);
       } catch (error) {
-        parseError = error;
-        if (waiter !== undefined) {
-          const current = waiter;
-          waiter = undefined;
-          current.reject(error);
-        }
+        rejectDriver(error);
+        return;
       }
+      if (driverError !== undefined) return;
     }
   };
   const waitFor = (expected) => {
-    if (parseError !== undefined) return Promise.reject(parseError);
-    const existing = records.find((record) => matchesRecord(record, expected));
-    if (existing !== undefined) return Promise.resolve(existing);
+    if (driverError !== undefined) return Promise.reject(driverError);
+    const existingIndex = records.findIndex(({ record }) => matchesRecord(record, expected));
+    if (existingIndex >= 0) {
+      const [existing] = records.splice(existingIndex, 1);
+      queuedBytes -= existing.bytes;
+      return Promise.resolve(existing.record);
+    }
     if (waiter !== undefined) throw new Error("RPC sequence cannot wait for two records concurrently");
     const deferred = Promise.withResolvers();
     waiter = { expected, ...deferred };
@@ -756,13 +792,20 @@ function createRpcSequenceDriver(steps) {
     onStdout(chunk) {
       parseLines(decoder.write(chunk));
     },
+    finish() {
+      parseLines(decoder.end());
+      if (driverError !== undefined) throw driverError;
+      if (buffered.length > 0) {
+        throw new Error("RPC sequence ended with a partial JSON record");
+      }
+    },
     async drive(child) {
       const closed = new Promise((_, reject) => {
         child.once("close", () => reject(new Error("Product closed before the RPC sequence completed")));
       });
       for (const step of steps) {
         if (step.control !== undefined) {
-          await step.control();
+          await step.control(child);
           continue;
         }
         const observed = waitFor(step.waitFor);
@@ -827,7 +870,7 @@ export async function runPreparedProductScenario(driver, handle, sandbox, regist
   const stderr = boundedBytes(snapshot.maxOutputBytes);
   const rpcSequence = snapshot.rpcSteps === undefined
     ? undefined
-    : createRpcSequenceDriver(snapshot.rpcSteps);
+    : createRpcSequenceDriver(snapshot.rpcSteps, snapshot.maxOutputBytes);
   try {
     // Portable pathname launch retains one inherent interval from this final identity check to spawn.
     const fresh = await reverifyDriver(details);
@@ -849,6 +892,7 @@ export async function runPreparedProductScenario(driver, handle, sandbox, regist
       },
       onStderr: (chunk) => stderr.append(chunk),
     });
+    rpcSequence?.finish();
   } catch (error) {
     if (error instanceof ProcessTimeoutError) {
       bounded = error.result;

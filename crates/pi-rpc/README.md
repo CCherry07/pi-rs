@@ -21,7 +21,7 @@ extension logging to stderr so stdout contains protocol records.
 | Compaction | `compact`, `set_auto_compaction` |
 | Retry | `set_auto_retry`, `abort_retry` |
 | Shell | `bash`, `abort_bash` |
-| History | `new_session`, `switch_session`, `fork`, `clone`, `get_fork_messages`, `get_entries`, `get_tree`, `get_last_assistant_text`, `set_session_name`, `get_session_stats`, `export_html` |
+| History | `new_session`, `switch_session`, `fork`, `clone`, `get_fork_messages`, `get_entries`, `get_tree`, `navigate_tree`, `set_label`, `get_last_assistant_text`, `set_session_name`, `get_session_stats`, `export_html` |
 
 Prompt responses acknowledge preparation with `started`, `queued` or `handled`. A handled input
 has no associated agent run. Clients consume `agent_settled` for final settlement and its
@@ -47,6 +47,11 @@ signal after EOF preserves that cleanup, while a repeated signal exits immediate
 Native persistence retains the v4 journal and lazy first-assistant materialization. History
 queries project the Pi entry format through `json_wire`; clients should use RPC commands to
 inspect and manipulate the session.
+
+The Rust product adds `navigate_tree` and `set_label` for headless current-format session control.
+`navigate_tree` accepts `entryId`, optional summary instructions, replacement mode and a label,
+then delegates to the session runtime's checkout or summarized-checkout operation. `set_label`
+sets or clears the durable label for an entry. Standalone and Node hosts share these commands.
 
 ## Validation
 

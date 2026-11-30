@@ -891,6 +891,13 @@ narrow injected HTML-export callback. A `toolcall_end` update serializes the tag
 content block, including `type: "toolCall"` and its optional metadata, rather than erasing the tag
 by serializing only the inner `ToolCall` value.
 
+Rust RPC also exposes `navigate_tree` and `set_label` as deliberate product commands for headless
+session management. They delegate to `AgentSession` checkout, summarized checkout and label
+mutation, preserving the existing operation gate, plugin hooks, v4 journal writes and product
+events. Current-format conformance drives the Legacy product through its extension command context
+and both Rust frontends through these native commands. Each endpoint opens and mutates its own
+current session format.
+
 The RPC adapter reports the intended persistent `sessionFile` before lazy materialization so a
 client can retain one stable resume path. In-memory sessions omit it. Session Runtime's
 `prompt_with_receipt` reports successful preparation as `Started`, `Queued` or `Handled`;

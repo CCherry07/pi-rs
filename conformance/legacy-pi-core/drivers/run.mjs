@@ -636,6 +636,23 @@ async function loadVerifiedScenarioModule(repositoryRoot, reference, expectedSha
   return record;
 }
 
+async function loadVerifiedFixtureModules(options) {
+  const expectedHashes = new Map(options.fixtureHashes.map(({ name, sha256 }) => [name, sha256]));
+  const modules = new Map();
+  for (const case_ of options.cases) {
+    for (const name of case_.definition.fixtures) {
+      if (modules.has(name)) continue;
+      const reference = `conformance/legacy-pi-core/fixtures/${name}.mjs`;
+      modules.set(name, await loadVerifiedScenarioModule(
+        options.artifacts.repositoryRoot,
+        reference,
+        expectedHashes.get(reference),
+      ));
+    }
+  }
+  options.fixtureModules = modules;
+}
+
 function selectedModuleExport(record, name, label) {
   let value;
   try {
@@ -984,6 +1001,9 @@ async function refreshRunIdentity(options) {
   await verifyProvenance(options);
   await verifyDrivers(options);
   await refreshScenarioModules(options);
+  for (const record of options.fixtureModules?.values() ?? []) {
+    await refreshVerifiedScenarioModule(options.artifacts.repositoryRoot, record);
+  }
 }
 
 async function prospectiveCanonicalPath(path) {
@@ -1631,6 +1651,9 @@ async function prepareScenarios(options) {
   try {
     for (const case_ of options.cases) {
       const items = [];
+      const fixtures = Object.freeze(Object.fromEntries(
+        case_.definition.fixtures.map((name) => [name, options.fixtureModules.get(name).namespace]),
+      ));
       for (const scenario of case_.scenarios) {
         const runtime = scenarioRuntime.get(scenario);
         if (runtime === undefined) fail("ERR_RUN_PROVENANCE", "Scenario callbacks were not verified by this harness");
@@ -1645,6 +1668,7 @@ async function prepareScenarios(options) {
           runtime.productSnapshot,
           sandbox,
           registry,
+          { fixtures },
         );
         items.push(item);
       }
@@ -1761,6 +1785,7 @@ async function prepareRun(mode, rawOptions) {
     validateDrivers(options);
     await refreshRunIdentity(options);
     await resolveScenarioCallbacks(options);
+    await loadVerifiedFixtureModules(options);
     await refreshRunIdentity(options);
     let oracle;
     if (mode === "baseline") {

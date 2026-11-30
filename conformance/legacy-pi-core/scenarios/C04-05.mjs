@@ -1,5 +1,6 @@
-import { writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { createServer } from "node:http";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { basename, join } from "node:path";
 
 const normalizers = Object.freeze([
   "temp-paths",
@@ -21,89 +22,8 @@ function commandId(variant, operation) {
   return `c04-05:${variant}:${operation}`;
 }
 
-function userMessage(text, timestamp) {
-  return { role: "user", content: text, timestamp };
-}
-
-function assistantMessage(text, timestamp) {
+function responseStep(command) {
   return {
-    role: "assistant",
-    content: [{ type: "text", text }],
-    api: "openai-completions",
-    provider: "fixture",
-    model: "fixture-model",
-    usage: {
-      input: 1,
-      output: 1,
-      cacheRead: 0,
-      cacheWrite: 0,
-      totalTokens: 2,
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-    },
-    stopReason: "stop",
-    timestamp,
-  };
-}
-
-function entry(type, id, parentId, second, payload) {
-  return {
-    type,
-    id,
-    parentId,
-    timestamp: `2025-01-01T00:00:0${second}.000Z`,
-    ...payload,
-  };
-}
-
-function navigationFixture(cwd, variant) {
-  const entries = [
-    entry("message", "root-user", null, 1, { message: userMessage("root question", 1) }),
-    entry("message", "root-assistant", "root-user", 2, {
-      message: assistantMessage("root answer", 2),
-    }),
-  ];
-  if (variant === "tree-navigation") {
-    entries.push(
-      entry("message", "branch-a-user", "root-assistant", 3, {
-        message: userMessage("branch a", 3),
-      }),
-      entry("message", "branch-a-assistant", "branch-a-user", 4, {
-        message: assistantMessage("branch a answer", 4),
-      }),
-      entry("message", "branch-b-user", "root-assistant", 5, {
-        message: userMessage("branch b", 5),
-      }),
-      entry("message", "branch-b-assistant", "branch-b-user", 6, {
-        message: assistantMessage("branch b answer", 6),
-      }),
-    );
-  }
-  if (variant === "labels") {
-    entries.push(entry("label", "label-entry", "root-assistant", 3, {
-      targetId: "root-assistant",
-      label: "bookmark",
-    }));
-  }
-  if (variant === "session-naming") {
-    entries.push(entry("session_info", "session-name", "root-assistant", 3, {
-      name: "initial checkpoint",
-    }));
-  }
-  return [
-    JSON.stringify({
-      type: "session",
-      version: 3,
-      id: `c04-05-${variant}`,
-      timestamp: "2025-01-01T00:00:00.000Z",
-      cwd,
-    }),
-    ...entries.map(JSON.stringify),
-    "",
-  ].join("\n");
-}
-
-function rpcSteps(commands) {
-  return commands.map((command) => ({
     send: command,
     waitFor: {
       type: "response",
@@ -111,25 +31,105 @@ function rpcSteps(commands) {
       command: command.type,
       success: true,
     },
-  }));
+  };
 }
 
-async function writeModelConfiguration(sandbox) {
+function eventStep(waitFor) {
+  return { waitFor };
+}
+
+const navigationExtension = `
+export default function navigationConformance(pi) {
+  pi.registerCommand("c04-tree", {
+    async handler(args, context) {
+      const targetId = args.trim();
+      if (targetId.length === 0) throw new Error("c04-tree requires an entry ID");
+      const result = await context.navigateTree(targetId, { summarize: false });
+      if (result.cancelled) throw new Error("c04-tree navigation was cancelled");
+    },
+  });
+  pi.registerCommand("c04-label", {
+    handler(args) {
+      const separator = args.indexOf(" ");
+      if (separator < 1) throw new Error("c04-label requires an entry ID and label");
+      const entryId = args.slice(0, separator);
+      const label = args.slice(separator + 1).trim();
+      if (label.length === 0) throw new Error("c04-label requires a label");
+      pi.setLabel(entryId, label);
+    },
+  });
+}
+`;
+
+async function startProvider(registry) {
+  const server = createServer(async (request, response) => {
+    try {
+      for await (const _chunk of request) {
+        // Drain the deterministic provider request before responding.
+      }
+      const chunk = {
+        id: "c04-navigation-fixture",
+        object: "chat.completion.chunk",
+        model: "fixture-model",
+        choices: [{ index: 0, delta: { role: "assistant", content: "materialized" }, finish_reason: null }],
+      };
+      const end = {
+        id: "c04-navigation-fixture",
+        object: "chat.completion.chunk",
+        model: "fixture-model",
+        choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+        usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+      };
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      response.end(`data: ${JSON.stringify(chunk)}\n\ndata: ${JSON.stringify(end)}\n\ndata: [DONE]\n\n`);
+    } catch (error) {
+      if (!response.headersSent) response.writeHead(500, { "content-type": "text/plain" });
+      response.end(error instanceof Error ? error.message : String(error));
+    }
+  });
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  registry.registerCloseable(server);
+  const address = server.address();
+  return `http://127.0.0.1:${address.port}/v1`;
+}
+
+async function writeProductConfiguration(sandbox, baseUrl, endpoint) {
   await writeFile(join(sandbox.agentDir, "models.json"), JSON.stringify({
     providers: {
       fixture: {
-        baseUrl: "http://127.0.0.1:1/v1",
+        baseUrl,
         api: "openai-completions",
         apiKey: "fixture-key",
-        models: [{ id: "fixture-model", name: "Fixture Model" }],
+        models: [{
+          id: "fixture-model",
+          name: "Fixture Model",
+          contextWindow: 128,
+          maxTokens: 16,
+        }],
       },
     },
   }));
+  if (endpoint !== "legacy-node") return undefined;
+  const extensions = join(sandbox.agentDir, "extensions");
+  await mkdir(extensions, { recursive: true });
+  const extensionPath = join(extensions, "c04-navigation.mjs");
+  await writeFile(extensionPath, navigationExtension);
+  return extensionPath;
+}
+
+async function sessionHistoryFixture(fixtures) {
+  const supplied = fixtures?.["session-history"];
+  if (typeof supplied?.materializeSessionHistory === "function") return supplied;
+  return import(new URL("../fixtures/session-history.mjs", import.meta.url));
 }
 
 function prepareNavigation(variant) {
-  return async ({ sandbox }) => {
-    await writeModelConfiguration(sandbox);
+  return async ({ sandbox, registry, cell, fixtures }) => {
+    const baseUrl = await startProvider(registry);
+    const extensionPath = await writeProductConfiguration(sandbox, baseUrl, cell.endpoint);
     const arguments_ = [
       "--session-dir",
       sandbox.sessionDir,
@@ -138,23 +138,38 @@ function prepareNavigation(variant) {
       "--model",
       "fixture-model",
     ];
+    if (cell.endpoint === "legacy-node") arguments_.push("--agent-dir", sandbox.agentDir);
+    if (extensionPath !== undefined) arguments_.push("--extension", extensionPath);
     if (variant === "new-session") {
       return {
         arguments: arguments_,
-        rpcSteps: rpcSteps([
-          { type: "get_state", id: commandId(variant, "before") },
-          {
+        rpcSteps: [
+          responseStep({ type: "get_state", id: commandId(variant, "before") }),
+          responseStep({
             type: "new_session",
             id: commandId(variant, "transition"),
             parentSession: "parent.jsonl",
-          },
-          { type: "get_state", id: commandId(variant, "after") },
-        ]),
+          }),
+          responseStep({ type: "get_state", id: commandId(variant, "after") }),
+          responseStep({
+            type: "prompt",
+            id: commandId(variant, "materialize"),
+            message: "materialize the parent reference",
+          }),
+          eventStep({ type: "agent_settled", aborted: false }),
+        ],
       };
     }
 
     const source = join(sandbox.cwd, `${variant}.jsonl`);
-    await writeFile(source, navigationFixture(sandbox.cwd, variant));
+    const fixture = await sessionHistoryFixture(fixtures);
+    await fixture.materializeSessionHistory({
+      endpoint: cell.endpoint,
+      scenarioId: "C04-05",
+      variant,
+      cwd: sandbox.cwd,
+      path: source,
+    });
     const commands = [];
     if (variant === "resume-session") {
       commands.push({ type: "get_state", id: commandId(variant, "before") });
@@ -179,19 +194,69 @@ function prepareNavigation(variant) {
     if (["resume-session", "fork-before-entry", "fork-at-entry"].includes(variant)) {
       commands.push({ type: "get_state", id: commandId(variant, "after") });
     }
-    if (["tree-navigation", "labels"].includes(variant)) {
-      commands.push({ type: "get_tree", id: commandId(variant, "tree") });
+    if (["fork-before-entry", "fork-at-entry"].includes(variant)) {
       commands.push({ type: "get_entries", id: commandId(variant, "entries") });
     }
-    if (variant === "session-naming") {
+    if (variant === "fork-before-entry") {
       commands.push({
-        type: "set_session_name",
-        id: commandId(variant, "name"),
-        name: "  release checkpoint  ",
+        type: "prompt",
+        id: commandId(variant, "materialize"),
+        message: "materialize the fork parent reference",
       });
-      commands.push({ type: "get_state", id: commandId(variant, "after") });
     }
-    return { arguments: arguments_, rpcSteps: rpcSteps(commands) };
+    if (variant === "tree-navigation") {
+      commands.push(
+        { type: "get_tree", id: commandId(variant, "tree-before") },
+        cell.endpoint === "legacy-node"
+          ? {
+              type: "prompt",
+              id: commandId(variant, "navigate"),
+              message: "/c04-tree branch-a-assistant",
+            }
+          : {
+              type: "navigate_tree",
+              id: commandId(variant, "navigate"),
+              entryId: "branch-a-assistant",
+              summarize: false,
+            },
+        { type: "get_tree", id: commandId(variant, "tree") },
+        { type: "get_entries", id: commandId(variant, "entries") },
+      );
+    }
+    if (variant === "labels") {
+      commands.push(
+        { type: "get_tree", id: commandId(variant, "tree-before") },
+        cell.endpoint === "legacy-node"
+          ? {
+              type: "prompt",
+              id: commandId(variant, "label"),
+              message: "/c04-label root-assistant bookmark",
+            }
+          : {
+              type: "set_label",
+              id: commandId(variant, "label"),
+              entryId: "root-assistant",
+              label: "bookmark",
+            },
+        { type: "get_tree", id: commandId(variant, "tree") },
+        { type: "get_entries", id: commandId(variant, "entries") },
+      );
+    }
+    if (variant === "session-naming") {
+      commands.push(
+        {
+          type: "set_session_name",
+          id: commandId(variant, "name"),
+          name: "  release checkpoint  ",
+        },
+        { type: "get_state", id: commandId(variant, "after") },
+      );
+    }
+    const steps = commands.map(responseStep);
+    if (variant === "fork-before-entry") {
+      steps.push(eventStep({ type: "agent_settled", aborted: false }));
+    }
+    return { arguments: arguments_, rpcSteps: steps };
   };
 }
 
@@ -224,12 +289,12 @@ function response(records, variant, operation) {
 }
 
 const requiredOperations = Object.freeze({
-  "new-session": ["before", "transition", "after"],
+  "new-session": ["before", "transition", "after", "materialize"],
   "resume-session": ["before", "resume", "after"],
-  "fork-before-entry": ["resume", "before", "transition", "after"],
-  "fork-at-entry": ["resume", "before", "transition", "after"],
-  "tree-navigation": ["resume", "tree", "entries"],
-  labels: ["resume", "tree", "entries"],
+  "fork-before-entry": ["resume", "before", "transition", "after", "entries", "materialize"],
+  "fork-at-entry": ["resume", "before", "transition", "after", "entries"],
+  "tree-navigation": ["resume", "tree-before", "navigate", "tree", "entries"],
+  labels: ["resume", "tree-before", "label", "tree", "entries"],
   "session-naming": ["resume", "name", "after"],
 });
 
@@ -256,6 +321,15 @@ function flattenTree(nodes, flattened = []) {
   return flattened;
 }
 
+function semanticLeafId(entries, leafId) {
+  const byId = new Map(entries.map((entry) => [entry?.id, entry]));
+  let entry = byId.get(leafId);
+  while (entry !== undefined && entry.type !== "message") {
+    entry = byId.get(entry.parentId);
+  }
+  return entry?.id ?? null;
+}
+
 function messageText(entry) {
   const content = entry?.message?.content;
   if (typeof content === "string") return content;
@@ -266,14 +340,59 @@ function messageText(entry) {
     .join("");
 }
 
-export function projectNavigation(result) {
+async function persistedHeader(path) {
+  if (typeof path !== "string" || path.length === 0) return undefined;
+  try {
+    const line = (await readFile(path, "utf8")).split(/\r?\n/u).find(Boolean);
+    return line === undefined ? undefined : JSON.parse(line);
+  } catch {
+    return undefined;
+  }
+}
+
+function parentReference(header) {
+  return header?.parentSession ??
+    header?.metadata?.["pi.coding-agent.parentSession"] ??
+    null;
+}
+
+function parentProvenance(header, before, variant) {
+  const reference = parentReference(header);
+  if (variant === "new-session") return reference;
+  if (
+    reference === before?.sessionFile ||
+    header?.parentSessionId === before?.sessionId
+  ) {
+    return "source-session";
+  }
+  return null;
+}
+
+export async function projectNavigation(result) {
   const records = outputRecords(result);
   const variant = findVariant(records);
   const responses = variant === null ? [] : commandResponses(records, variant);
   const before = variant === null ? undefined : response(records, variant, "before")?.data;
   const after = variant === null ? undefined : response(records, variant, "after")?.data;
+  const entriesData = variant === null ? undefined : response(records, variant, "entries")?.data;
+  const entries = entriesData?.entries ?? [];
+  const treeBefore = variant === null
+    ? []
+    : response(records, variant, "tree-before")?.data?.tree ?? [];
+  const reportedLeafBefore = variant === null
+    ? null
+    : response(records, variant, "tree-before")?.data?.leafId ?? null;
   const tree = variant === null ? [] : response(records, variant, "tree")?.data?.tree ?? [];
+  const reportedActiveLeaf = variant === null
+    ? null
+    : response(records, variant, "tree")?.data?.leafId ?? entriesData?.leafId ?? null;
+  const nodesBefore = flattenTree(treeBefore);
   const nodes = flattenTree(tree);
+  const leafBefore = semanticLeafId(nodesBefore.map((node) => node.entry), reportedLeafBefore);
+  const activeLeaf = semanticLeafId(
+    [...nodes.map((node) => node.entry), ...entries],
+    reportedActiveLeaf,
+  );
   const branchRoot = nodes.find((node) => node.entry?.id === "root-assistant");
   const leafText = nodes
     .map((node) => messageText(node.entry))
@@ -281,17 +400,40 @@ export function projectNavigation(result) {
   const transitionResponse = variant === null
     ? undefined
     : response(records, variant, "transition") ?? response(records, variant, "resume");
+  const header = await persistedHeader(after?.sessionFile);
+  const parent = parentProvenance(header, before, variant);
+  const entryIds = entries.map((entry) => entry.id);
+  const sourceEntryIds = entryIds.filter((id) =>
+    ["root-user", "root-assistant"].includes(id)
+  );
   const complete = variant !== null && completeSuccessfulResponses(records, variant);
   const transitionChanged = before !== undefined && after !== undefined
     ? before.sessionId !== after.sessionId || before.sessionFile !== after.sessionFile
     : transitionResponse?.success === true;
   const semanticComplete = variant === "tree-navigation"
-    ? branchRoot?.children?.length === 2 && leafText === "branch b answer"
+    ? leafBefore === "branch-b-assistant" &&
+      activeLeaf === "branch-a-assistant" &&
+      branchRoot?.children?.length === 2 &&
+      leafText === "branch b answer"
     : variant === "labels"
-      ? nodes.some((node) => node.label === "bookmark")
+      ? !nodesBefore.some((node) => node.label === "bookmark") &&
+        nodes.some((node) => node.entry?.id === "root-assistant" && node.label === "bookmark")
       : variant === "session-naming"
         ? after?.sessionName === "release checkpoint"
-        : transitionChanged && typeof after?.sessionFile === "string";
+        : variant === "fork-before-entry"
+          ? transitionChanged && sourceEntryIds.length === 0 && parent === "source-session"
+          : variant === "fork-at-entry"
+            ? transitionChanged &&
+              sourceEntryIds.join("\0") === ["root-user", "root-assistant"].join("\0") &&
+              parent === "source-session"
+            : variant === "new-session"
+              ? transitionChanged && parent === "parent.jsonl"
+              : transitionChanged && typeof after?.sessionFile === "string";
+  const sessionPath = typeof after?.sessionFile !== "string"
+    ? null
+    : ["new-session", "fork-before-entry", "fork-at-entry"].includes(variant)
+      ? "<generated-session>.jsonl"
+      : basename(after.sessionFile);
   return {
     variant,
     succeeded: result.outcome?.status === "exited" &&
@@ -300,13 +442,18 @@ export function projectNavigation(result) {
       responses.length === requiredOperations[variant]?.length &&
       semanticComplete,
     transition: {
-      reason: complete ? variant : null,
+      reason: complete ? transitionResponse?.command ?? null : null,
       changed: complete && transitionChanged,
-      path: after?.sessionFile ?? null,
-      parent: complete && variant === "new-session" ? "parent.jsonl" : null,
+      path: sessionPath,
+      parent: complete ? parent : null,
       text: transitionResponse?.data?.text ?? null,
     },
+    lane: {
+      sourceEntryIds,
+      activeLeaf,
+    },
     tree: {
+      previousLeaf: leafBefore,
       branchCount: branchRoot?.children?.length ?? 0,
       leafText,
     },

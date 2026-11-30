@@ -152,6 +152,37 @@ struct SessionControls {
     cancel: bool,
 }
 
+struct TreeSummary;
+
+#[pi_plugin::plugin]
+impl Plugin for TreeSummary {
+    fn id(&self) -> PluginId {
+        PluginId::new("rpc-tree-summary")
+    }
+
+    async fn session_before_tree(
+        &self,
+        _: &pi_plugin::SessionPluginContext,
+        event: &pi_plugin::SessionBeforeTreeEvent,
+    ) -> Result<Option<pi_plugin::SessionBeforeTreeResult>, pi_plugin::PluginError> {
+        if !event.preparation.user_wants_summary {
+            return Ok(None);
+        }
+        assert_eq!(
+            event.preparation.custom_instructions.as_deref(),
+            Some("Return the durable branch checkpoint.")
+        );
+        Ok(Some(pi_plugin::SessionBeforeTreeResult {
+            summary: Some(pi_plugin::SessionTreeSummary {
+                summary: "generated branch checkpoint".into(),
+                details: Some(json!({"source":"rpc-test"})),
+                usage: None,
+            }),
+            ..Default::default()
+        }))
+    }
+}
+
 struct NameObserver {
     started: Arc<tokio::sync::Notify>,
     release: Arc<tokio::sync::Notify>,
@@ -589,6 +620,93 @@ async fn session_metadata_has_stable_entry_identity_and_label_timestamp() {
             .iter()
             .any(|record| record.id == label_entry["id"].as_str().unwrap())
     );
+    manager.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn native_tree_navigation_and_labels_use_public_rpc_commands() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("tree.jsonl");
+    let store =
+        SessionStore::create(&path, SessionHeader::new("rpc-tree", directory.path())).unwrap();
+    append(
+        &store,
+        json!({"role":"user","content":"root question","timestamp":1}),
+    );
+    let root = append(&store, assistant("root answer", "stop"));
+    append(
+        &store,
+        json!({"role":"user","content":"branch work","timestamp":3}),
+    );
+    let branch = append(&store, assistant("branch answer", "stop"));
+    let manager = manager_with_plugin(
+        models(&["a"]),
+        ModelSwitchPolicy::default(),
+        Arc::default(),
+        Some(Arc::new(TreeSummary)),
+    );
+    let session = manager
+        .open_session(
+            pi_session::SessionSource::Store(store),
+            OpenSessionOptions::default(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        success(
+            &session,
+            json!({"type":"navigate_tree","entryId":root,"summarize":false})
+        )
+        .await,
+        json!({"cancelled":false})
+    );
+    let checked_out = success(&session, json!({"type":"get_tree"})).await;
+    assert_eq!(checked_out["leafId"], root);
+    assert_eq!(
+        success(
+            &session,
+            json!({"type":"set_label","entryId":root,"label":"bookmark"})
+        )
+        .await,
+        Value::Null
+    );
+    let labelled = success(&session, json!({"type":"get_tree"})).await;
+    assert!(labelled["tree"].to_string().contains("bookmark"));
+
+    success(
+        &session,
+        json!({"type":"navigate_tree","entryId":branch,"summarize":false}),
+    )
+    .await;
+    assert_eq!(
+        success(
+            &session,
+            json!({
+                "type":"navigate_tree",
+                "entryId":root,
+                "summarize":true,
+                "customInstructions":"Return the durable branch checkpoint.",
+                "label":"summary bookmark"
+            })
+        )
+        .await,
+        json!({"cancelled":false})
+    );
+    let entries = success(&session, json!({"type":"get_entries"})).await;
+    assert!(entries["entries"].as_array().unwrap().iter().any(|entry| {
+        entry["type"] == "branch_summary"
+            && entry["summary"] == "generated branch checkpoint"
+            && entry["parentId"] == root
+    }));
+    assert!(
+        entries["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| { entry["type"] == "label" && entry["label"] == "summary bookmark" })
+    );
+
     manager.shutdown().await.unwrap();
 }
 

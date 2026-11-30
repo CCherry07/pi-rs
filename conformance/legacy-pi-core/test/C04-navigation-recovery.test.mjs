@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { readFile, realpath, writeFile } from "node:fs/promises";
+import { readFile, realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 import { sha256File } from "../drivers/artifacts.mjs";
+import { materializeInterruptedHistory } from "../fixtures/session-history.mjs";
 import { runProductScenario } from "../drivers/product.mjs";
 import { ProcessRegistry } from "../drivers/process-registry.mjs";
 import { createRustStandaloneDriver } from "../drivers/rust-standalone.mjs";
@@ -108,57 +109,17 @@ async function runInteractiveScenario(scenario, key) {
     return { records, sandbox };
   } catch (error) {
     await sandbox.dispose();
+    if (error instanceof Error) {
+      const cause = error.cause instanceof Error ? `: ${error.cause.message}` : "";
+      const output = error.result === undefined
+        ? ""
+        : `: ${JSON.stringify({ stdout: error.result.stdout, stderr: error.result.stderr })}`;
+      error.message = `${key}: ${error.message}${cause}${output}`;
+    }
     throw error;
   } finally {
     await registry.closeAll("C04 navigation/recovery scenario complete").catch(() => {});
   }
-}
-
-function interruptedV4Fixture(cwd) {
-  const user = {
-    role: "user",
-    content: "recover interrupted work",
-    timestamp: 1,
-    futureField: { keep: true },
-  };
-  return [
-    {
-      kind: "header",
-      version: 4,
-      id: "interrupted-product-session",
-      createdAt: 1_735_689_600_000,
-      cwd,
-    },
-    {
-      kind: "record",
-      type: "operation_started",
-      id: "interrupted-run",
-      seq: 1,
-      lane: "main",
-      timestamp: "2025-01-01T00:00:01.000Z",
-      sourceLeafId: null,
-      intent: {
-        kind: "run",
-        originalPrompt: [user],
-        initialMessages: [{ id: "initial-user", type: "message", message: user }],
-      },
-    },
-    {
-      kind: "record",
-      type: "write_deferred",
-      id: "accepted-write",
-      seq: 2,
-      lane: "main",
-      timestamp: "2025-01-01T00:00:02.000Z",
-      runId: "interrupted-run",
-      target: {
-        id: "accepted-entry",
-        type: "custom",
-        customType: "accepted",
-        data: { value: true },
-      },
-    },
-  ].map(JSON.stringify).join("\n") + "\n";
 }
 
 test("C04-05 declares every navigation variant through RPC product surfaces", () => {
@@ -173,6 +134,84 @@ test("C04-05 declares every navigation variant through RPC product surfaces", ()
       "timestamps",
     ]);
     assert.match(scenario.prepareExport, /^prepare/u);
+  }
+});
+
+test("C04-05 passes the sandbox agent directory to the legacy CLI", async () => {
+  const sandbox = await createScenarioSandbox({
+    root: join(tmpdir(), "pi-c04-native-history"),
+    cellKey: "legacy-agent-dir",
+  });
+  const registry = new ProcessRegistry();
+  try {
+    const prepared = await NavigationScenario.prepareTreeNavigation({
+      sandbox,
+      registry,
+      cell: cell("C04-05", "tree-navigation", "legacy-node"),
+    });
+    const agentDirIndex = prepared.arguments.indexOf("--agent-dir");
+    assert.notEqual(agentDirIndex, -1);
+    assert.equal(prepared.arguments[agentDirIndex + 1], sandbox.agentDir);
+  } finally {
+    await registry.closeAll("C04 legacy preparation complete").catch(() => {});
+    await sandbox.dispose();
+  }
+});
+
+test("C04-06 passes the sandbox agent directory to the legacy CLI", async () => {
+  const sandbox = await createScenarioSandbox({
+    root: join(tmpdir(), "pi-c04-native-history"),
+    cellKey: "legacy-recovery-agent-dir",
+  });
+  const registry = new ProcessRegistry();
+  try {
+    const prepared = await RecoveryScenario.prepareManualCompaction({
+      sandbox,
+      registry,
+      cell: cell("C04-06", "manual-compaction", "legacy-node"),
+    });
+    const agentDirIndex = prepared.arguments.indexOf("--agent-dir");
+    assert.notEqual(agentDirIndex, -1);
+    assert.equal(prepared.arguments[agentDirIndex + 1], sandbox.agentDir);
+  } finally {
+    await registry.closeAll("C04 legacy recovery preparation complete").catch(() => {});
+    await sandbox.dispose();
+  }
+});
+
+test("session-history materializes each endpoint's current native format", async () => {
+  const fixture = await import("../fixtures/session-history.mjs");
+  const sandbox = await createScenarioSandbox({
+    root: join(tmpdir(), "pi-c04-native-history"),
+    cellKey: "native-formats",
+  });
+  try {
+    for (const endpoint of ["legacy-node", "rust-standalone", "rust-node"]) {
+      const path = join(sandbox.cwd, `${endpoint}.jsonl`);
+      const materialized = await fixture.materializeSessionHistory({
+        endpoint,
+        scenarioId: "C04-05",
+        variant: "tree-navigation",
+        cwd: sandbox.cwd,
+        path,
+      });
+      const lines = (await readFile(path, "utf8")).trim().split("\n").map(JSON.parse);
+      assert.equal(materialized.format, endpoint === "legacy-node" ? "coding-agent-v3" : "pi-rs-v4");
+      if (endpoint === "legacy-node") {
+        assert.deepEqual(
+          { type: lines[0].type, version: lines[0].version },
+          { type: "session", version: 3 },
+        );
+      } else {
+        assert.deepEqual(
+          { kind: lines[0].kind, version: lines[0].version },
+          { kind: "header", version: 4 },
+        );
+        assert.equal(lines.some((line) => line.type === "session"), false);
+      }
+    }
+  } finally {
+    await sandbox.dispose();
   }
 });
 
@@ -199,7 +238,8 @@ test("C04-05 product scenarios expose transition path parent tree label and name
       `navigation-${variantId}`,
     );
     try {
-      const projected = projectNavigation({
+      const projected = await projectNavigation({
+        endpoint: "rust-standalone",
         outcome: { status: "exited", exitCode: 0 },
         stdout: `${records.map(JSON.stringify).join("\n")}\n`,
       });
@@ -207,10 +247,25 @@ test("C04-05 product scenarios expose transition path parent tree label and name
       assert.equal(projected.succeeded, true, JSON.stringify(records));
       if (["new-session", "resume-session", "fork-before-entry", "fork-at-entry"].includes(variantId)) {
         assert.equal(projected.transition.changed, true, JSON.stringify(projected));
-        assert.equal(typeof projected.transition.path, "string");
+        const expectedPath = ["new-session", "fork-before-entry", "fork-at-entry"].includes(variantId)
+          ? "<generated-session>.jsonl"
+          : `${variantId}.jsonl`;
+        assert.equal(projected.transition.path, expectedPath);
       }
       if (variantId === "new-session") assert.equal(projected.transition.parent, "parent.jsonl");
+      if (variantId === "fork-before-entry") {
+        assert.deepEqual(projected.lane.sourceEntryIds, []);
+        assert.equal(projected.transition.parent, "source-session");
+        assert.equal(projected.transition.reason, "fork");
+      }
+      if (variantId === "fork-at-entry") {
+        assert.deepEqual(projected.lane.sourceEntryIds, ["root-user", "root-assistant"]);
+        assert.equal(projected.transition.parent, "source-session");
+        assert.equal(projected.transition.reason, "clone");
+      }
       if (variantId === "tree-navigation") {
+        assert.equal(projected.tree.previousLeaf, "branch-b-assistant");
+        assert.equal(projected.lane.activeLeaf, "branch-a-assistant");
         assert.equal(projected.tree.branchCount, 2);
         assert.equal(projected.tree.leafText, "branch b answer");
       }
@@ -222,7 +277,7 @@ test("C04-05 product scenarios expose transition path parent tree label and name
   }
 });
 
-test("C04-06 manual compaction and stored branch summaries use the real RPC endpoint", async () => {
+test("C04-06 manual compaction and generated branch summaries use the real RPC endpoint", async () => {
   for (const variantId of ["manual-compaction", "branch-summary"]) {
     const scenario = C04_06.createScenario({ cell: cell("C04-06", variantId) });
     const { records, sandbox } = await runInteractiveScenario(
@@ -230,7 +285,8 @@ test("C04-06 manual compaction and stored branch summaries use the real RPC endp
       `recovery-${variantId}`,
     );
     try {
-      const projected = projectRecovery({
+      const projected = await projectRecovery({
+        endpoint: "rust-standalone",
         outcome: { status: "exited", exitCode: 0 },
         stdout: `${records.map(JSON.stringify).join("\n")}\n`,
       });
@@ -239,7 +295,11 @@ test("C04-06 manual compaction and stored branch summaries use the real RPC endp
       assert.equal(projected.summary.present, true, JSON.stringify(projected));
       assert.equal(projected.context.unknownExtensionRetained, true);
       assert.equal(projected.context.editedText, "edited context");
-      assert.equal(projected.context.totalTokens, variantId === "branch-summary" ? 11 : 9);
+      if (variantId === "manual-compaction") assert.equal(projected.context.totalTokens, 9);
+      else {
+        assert.equal(projected.summary.generated, true);
+        assert.ok(projected.context.totalTokens > projected.context.tokensBeforeSummary);
+      }
     } finally {
       await sandbox.dispose();
     }
@@ -254,7 +314,8 @@ test("C04-06 queue order and abort keep durable queued work", async () => {
       `queue-${variantId}`,
     );
     try {
-      const projected = projectRecovery({
+      const projected = await projectRecovery({
+        endpoint: "rust-standalone",
         outcome: { status: "exited", exitCode: 0 },
         stdout: `${records.map(JSON.stringify).join("\n")}\n`,
       });
@@ -264,10 +325,9 @@ test("C04-06 queue order and abort keep durable queued work", async () => {
         ["steer second", "follow third"],
         JSON.stringify(records),
       );
-      assert.deepEqual(projected.queue.operationIds, [
-        `c04-06:${variantId}:steer`,
-        `c04-06:${variantId}:follow`,
-      ]);
+      assert.deepEqual(projected.queue.accepted, ["steer", "follow-up"]);
+      assert.equal(projected.queue.disposition, variantId === "queue-ordering" ? "delivered" : "retained");
+      assert.equal(projected.queue.exactlyOnce, variantId === "queue-ordering");
       if (variantId === "abort-retains-queued-work") {
         assert.equal(projected.abort.aborted, true);
         assert.equal(projected.abort.retained, true);
@@ -318,6 +378,18 @@ test("C04-06 abort-retained queue reopens with distinct durable identities", asy
     );
     assert.equal(pendingRecords.every((record) => record.target.id.length > 0), true);
     assert.equal(new Set(pendingRecords.map((record) => record.target.id)).size, 2);
+    const originalRecords = stored.filter(
+      (record) => record.type === "queue_enqueued" && ["steer", "followUp"].includes(record.queue),
+    );
+    assert.equal(originalRecords.length, 2);
+    assert.deepEqual(
+      originalRecords.map((record) => cancelledIds.has(record.target.id)),
+      [true, true],
+    );
+    assert.equal(
+      pendingRecords.every((record) => !cancelledIds.has(record.target.id) && !materializedIds.has(record.target.id)),
+      true,
+    );
 
     const registry = new ProcessRegistry();
     try {
@@ -402,7 +474,8 @@ test("C04-06 automatic compaction and retry recover through the provider-facing 
       `provider-${variantId}`,
     );
     try {
-      const projected = projectRecovery({
+      const projected = await projectRecovery({
+        endpoint: "rust-standalone",
         outcome: { status: "exited", exitCode: 0 },
         stdout: `${records.map(JSON.stringify).join("\n")}\n`,
       });
@@ -427,7 +500,7 @@ test("C04-06 startup reduces an interrupted v4 operation through the real produc
     environment: {},
     prepare: async ({ sandbox }) => {
       sessionPath = join(sandbox.sessionDir, "interrupted.jsonl");
-      await writeFile(sessionPath, interruptedV4Fixture(sandbox.cwd));
+      await materializeInterruptedHistory({ cwd: sandbox.cwd, path: sessionPath });
       return {
         arguments: ["--session", sessionPath],
         stdin: [
@@ -462,7 +535,79 @@ test("C04-06 startup reduces an interrupted v4 operation through the real produc
   }
 });
 
-test("C04 projectors reject response-only evidence without terminal product outcome", () => {
+test("C04-05 projects legacy metadata leaves through their message parents", async () => {
+  const messageNode = (id, text, children = []) => ({
+    entry: {
+      type: "message",
+      id,
+      parentId: null,
+      message: { role: "assistant", content: [{ type: "text", text }] },
+    },
+    children,
+  });
+  const branchA = messageNode("branch-a-user", "branch a", [
+    messageNode("branch-a-assistant", "branch a answer"),
+  ]);
+  const branchB = messageNode("branch-b-user", "branch b", [{
+    ...messageNode("branch-b-assistant", "branch b answer"),
+    children: [{
+      entry: {
+        type: "thinking_level_change",
+        id: "legacy-thinking",
+        parentId: "branch-b-assistant",
+      },
+      children: [],
+    }],
+  }]);
+  const tree = [messageNode("root-user", "root question", [{
+    ...messageNode("root-assistant", "root answer"),
+    children: [branchA, branchB],
+  }])];
+  const records = [
+    { type: "response", id: "c04-05:tree-navigation:resume", command: "switch_session", success: true },
+    {
+      type: "response",
+      id: "c04-05:tree-navigation:tree-before",
+      command: "get_tree",
+      success: true,
+      data: { tree, leafId: "legacy-thinking" },
+    },
+    { type: "response", id: "c04-05:tree-navigation:navigate", command: "prompt", success: true },
+    {
+      type: "response",
+      id: "c04-05:tree-navigation:tree",
+      command: "get_tree",
+      success: true,
+      data: { tree, leafId: "branch-a-assistant" },
+    },
+    {
+      type: "response",
+      id: "c04-05:tree-navigation:entries",
+      command: "get_entries",
+      success: true,
+      data: {
+        entries: [
+          tree[0].entry,
+          tree[0].children[0].entry,
+          branchA.entry,
+          branchA.children[0].entry,
+          branchB.entry,
+          branchB.children[0].entry,
+        ],
+        leafId: "branch-a-assistant",
+      },
+    },
+  ];
+  const projected = await projectNavigation({
+    outcome: { status: "exited", exitCode: 0 },
+    stdout: `${records.map(JSON.stringify).join("\n")}\n`,
+  });
+  assert.equal(projected.succeeded, true);
+  assert.equal(projected.tree.previousLeaf, "branch-b-assistant");
+  assert.equal(projected.lane.activeLeaf, "branch-a-assistant");
+});
+
+test("C04 projectors reject response-only evidence without terminal product outcome", async () => {
   const stdout = `${JSON.stringify({
     type: "response",
     id: "state",
@@ -470,10 +615,10 @@ test("C04 projectors reject response-only evidence without terminal product outc
     success: true,
     data: { sessionId: "session", sessionFile: "/session.jsonl" },
   })}\n`;
-  assert.equal(projectNavigation({ outcome: { status: "timeout" }, stdout }).succeeded, false);
-  assert.equal(projectRecovery({ outcome: { status: "timeout" }, stdout }).succeeded, false);
-  assert.equal(projectNavigation({ outcome: { status: "exited", exitCode: 0 }, stdout }).succeeded, false);
-  assert.equal(projectRecovery({ outcome: { status: "exited", exitCode: 0 }, stdout }).succeeded, false);
+  assert.equal((await projectNavigation({ outcome: { status: "timeout" }, stdout })).succeeded, false);
+  assert.equal((await projectRecovery({ outcome: { status: "timeout" }, stdout })).succeeded, false);
+  assert.equal((await projectNavigation({ outcome: { status: "exited", exitCode: 0 }, stdout })).succeeded, false);
+  assert.equal((await projectRecovery({ outcome: { status: "exited", exitCode: 0 }, stdout })).succeeded, false);
   const incompleteNavigation = `${JSON.stringify({
     type: "response",
     id: "c04-05:new-session:before",
@@ -488,14 +633,14 @@ test("C04 projectors reject response-only evidence without terminal product outc
     success: true,
     data: { cancelled: false },
   })}\n`;
-  assert.equal(projectNavigation({
+  assert.equal((await projectNavigation({
     outcome: { status: "exited", exitCode: 0 },
     stdout: incompleteNavigation,
-  }).succeeded, false);
-  assert.equal(projectRecovery({
+  })).succeeded, false);
+  assert.equal((await projectRecovery({
     outcome: { status: "exited", exitCode: 0 },
     stdout: incompleteRecovery,
-  }).succeeded, false);
+  })).succeeded, false);
   assert.equal(responseForCommand(JSON.parse(`[${stdout.trim()}]`), "get_state").success, true);
   assert.equal(response([], "missing"), undefined);
 });
