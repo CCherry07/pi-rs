@@ -1,0 +1,142 @@
+# Task 7 report
+
+## Outcome
+
+The conformance harness now provides deterministic, one-shot lifecycle barriers for
+`candidatePrepared`, `candidateActivated`, `beforePublish`, `descendantAcquiring`, and
+`mutationSubmitted`. A controller waits for explicit protocol arrivals and `release(name)` sends the
+only corresponding release. Unknown barriers, early releases, repeated arrivals, repeated releases,
+and invalid resource transitions return typed lifecycle-control errors.
+
+The control plane uses an authenticated loopback socket carried through
+`PI_CONFORMANCE_LIFECYCLE_CONTROL`. Product stdout and stderr remain dedicated to product protocol
+and presentation evidence. The controller listener is registered through the existing
+`ProcessRegistry` closeable surface, and tracked product processes cancel unresolved barrier waiters
+when they close.
+
+Resource snapshots expose `registered`, `closing`, and `closed` inventories for child PIDs,
+listeners, lock files, session registrations, callback IDs, and partial files. Process and listener
+state follows close events. Lock and partial-file state follows recursive snapshots of declared
+sandbox roots. Session and callback state arrives through the same authenticated control protocol.
+
+The TypeScript extension maps the current extension contract onto the lifecycle barriers. Extension
+factory preparation reaches `candidatePrepared`. `session_start` reaches `candidateActivated` and
+`beforePublish`. `session_before_fork` reaches `descendantAcquiring`. The
+`lifecycle-mutation` command reaches `mutationSubmitted`. `session_shutdown` moves its session and
+callback inventory through closing to closed before releasing the control client.
+
+## TDD record
+
+The initial focused run contained only the contract test and failed because the controller fixture
+was absent.
+
+```text
+node --test conformance/legacy-pi-core/test/lifecycle-control.test.mjs
+ERR_MODULE_NOT_FOUND
+Cannot find module 'conformance/legacy-pi-core/fixtures/lifecycle-control.mjs'
+1 failed
+```
+
+The implemented fixture then passed all five focused cases.
+
+```text
+node --test conformance/legacy-pi-core/test/lifecycle-control.test.mjs
+5 passed
+```
+
+The focused cases prove explicit arrival and release, one release per barrier, unknown and duplicate
+transition rejection, process-exit cancellation, complete resource-state inventories, filesystem
+cleanup observation, and extension lifecycle integration over the control socket.
+
+## Runtime compatibility
+
+The lifecycle extension prepared successfully through both current JavaScript extension loaders.
+
+```text
+Legacy Pi loadExtensions
+1 extension, 0 loader errors
+
+packages/pi ExtensionHost prepareGeneration
+1 agent plugin, 1 session plugin
+```
+
+Both checks held `candidatePrepared` inside the real async extension factory until the controller
+released it.
+
+## ProcessRegistry and GitNexus
+
+GitNexus was refreshed from the Task 6 HEAD before implementation. The upstream impact query for
+`ProcessRegistry` reported critical risk with 201 impacted symbols and 159 affected processes. The
+implementation therefore consumes its existing `spawn`, `registerCloseable`, and `snapshot`
+contracts through the new fixture boundary.
+
+The new lifecycle symbols were absent from the indexed HEAD and returned `risk: UNKNOWN`. Exact
+searches confirmed their definitions and local focused-test callers while the files were
+uncommitted. Final task-level change detection is recorded below after the completed working-tree
+analysis.
+
+## Verification
+
+Fresh checks on the final source inputs passed.
+
+```text
+node --test conformance/legacy-pi-core/test/lifecycle-control.test.mjs
+5 passed
+
+node --test conformance/legacy-pi-core/test/sandbox-process.test.mjs
+22 passed
+
+packages/pi/node_modules/.bin/tsc --noEmit \
+  --target ES2022 --module NodeNext --moduleResolution NodeNext \
+  --skipLibCheck --types node \
+  conformance/legacy-pi-core/fixtures/lifecycle-extension.ts
+passed
+
+Legacy Pi loadExtensions lifecycle preparation check
+passed
+
+packages/pi ExtensionHost lifecycle preparation check
+passed
+
+node --check conformance/legacy-pi-core/fixtures/lifecycle-control.mjs
+node --check conformance/legacy-pi-core/test/lifecycle-control.test.mjs
+git diff --check
+passed
+```
+
+Validation used the harness-focused tier. Cargo workspace tests and Clippy were omitted because the
+change adds conformance JavaScript/TypeScript fixtures and tests without Rust executable changes.
+
+## Design decisions
+
+The brief allowed an inherited pipe or loopback control socket. The implementation uses a loopback
+socket so Legacy Pi and the Node-hosted Rust extension runtime consume the same fixture without a
+shared product-driver change. A random per-controller token authenticates every client before any
+barrier or resource transition.
+
+Each controller instance owns one arrival and one release for every named barrier. Scenarios that
+need repeated lifecycle generations create a controller for each observed candidate. Resource
+history remains available after cleanup so Task 8 can distinguish activated resources that entered
+closing and closed states before publication.
+
+Filesystem inventory classifies names ending in `.lock` as lock files. It classifies `.partial`,
+`.partial.*`, and `.partial-*` names as partial files. Task 8 can also use explicit resource
+transitions when a product uses a different temporary-file convention.
+
+## GitNexus final analysis
+
+The final working-tree analysis completed without `partial` or `truncated` change-detection flags.
+
+```text
+Changes: 4 files, 1 symbol
+Affected processes: 587
+Risk level: critical
+Changed symbol: setImmediatePromise
+```
+
+GitNexus name-fallback expansion associated the test-local pending-promise helper with 587 unrelated
+workspace flows. Exact repository search found its definition and only caller in
+`lifecycle-control.test.mjs`. Earlier iterations produced the same expansion for other test-local
+constants until those constants moved inside their owning tests. The critical graph warning remains
+recorded here. The focused lifecycle suite, the ProcessRegistry/sandbox suite, and both current
+extension-loader checks cover the executable boundaries introduced by this task.
