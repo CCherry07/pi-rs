@@ -406,6 +406,15 @@ fn validate_record_limits(
             "codemode transaction encoded length does not match logical length",
         ));
     }
+    let minimum_payload_bytes = record
+        .count
+        .checked_mul(4)
+        .ok_or_else(|| StoreError::new("codemode transaction payload minimum overflow"))?;
+    if minimum_payload_bytes > record.encoded_bytes {
+        return Err(StoreError::new(
+            "codemode transaction record count exceeds encoded payload quartets",
+        ));
+    }
     let payload_capacity = record
         .count
         .checked_mul(policy.max_payload_bytes)
@@ -769,6 +778,33 @@ mod tests {
             "\"logicalBytes\":0",
         ))];
         assert!(replay_transactions(&wrong_logical_length, policy).is_err());
+    }
+
+    #[test]
+    fn current_replay_rejects_count_requiring_more_nonempty_quartets() {
+        let (policy, first, raw) = incomplete_prefix_fixture();
+        let exact_quartet_count = first.encoded_bytes / 4;
+        assert!(exact_quartet_count > first.count);
+        let minimal_payload = raw.replace(
+            &format!("\"payload\":\"{}\"", first.payload),
+            "\"payload\":\"eyJz\"",
+        );
+
+        let exact_minimum = vec![document(minimal_payload.replace(
+            &format!("\"count\":{}", first.count),
+            &format!("\"count\":{exact_quartet_count}"),
+        ))];
+        assert!(
+            replay_transactions(&exact_minimum, policy)
+                .unwrap()
+                .is_empty()
+        );
+
+        let one_quartet_short = vec![document(minimal_payload.replace(
+            &format!("\"count\":{}", first.count),
+            &format!("\"count\":{}", exact_quartet_count + 1),
+        ))];
+        assert!(replay_transactions(&one_quartet_short, policy).is_err());
     }
 
     #[test]
