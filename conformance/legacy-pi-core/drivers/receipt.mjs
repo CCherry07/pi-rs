@@ -1033,6 +1033,7 @@ function validateStateRules({ mode, cell, state, provenance, evidence }, require
               required.scenarioId === cell.scenarioId &&
               required.variantId === cell.variantId &&
               required.platform === cell.platform &&
+              required.acceptanceKind === "dual" &&
               (required.endpoint === "legacy-node" ||
                 (required.endpoint.startsWith("rust-") && required.endpoint !== "rust-acp")),
           )

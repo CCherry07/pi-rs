@@ -70,6 +70,9 @@ const TEST_NORMALIZERS = Object.freeze([
 ]);
 const TEST_FIXTURE_PATH = "conformance/legacy-pi-core/fixtures/provider-protocols.mjs";
 const TEST_PROJECTOR_PATH = `conformance/legacy-pi-core/scenarios/${TEST_SCENARIO_ID}.mjs`;
+const TEST_DIVERGENCE_FIXTURE_PATH = "conformance/legacy-pi-core/fixtures/release-artifacts.mjs";
+const TEST_DIVERGENCE_DRIVER_PATH = "conformance/legacy-pi-core/drivers/release.mjs";
+const TEST_DIVERGENCE_PROJECTOR_PATH = "conformance/legacy-pi-core/scenarios/C12-01.mjs";
 const TEST_DRIVER_PATHS = Object.freeze([
   "conformance/legacy-pi-core/drivers/legacy.mjs",
   "conformance/legacy-pi-core/drivers/product.mjs",
@@ -406,6 +409,29 @@ export const C05_02 = {
     join(repositoryRoot, ...TEST_FIXTURE_PATH.split("/")),
     "export const fixture = 'provider-protocols';\n",
   );
+  await writeFile(
+    join(repositoryRoot, ...TEST_DIVERGENCE_FIXTURE_PATH.split("/")),
+    "export const fixture = 'release-artifacts';\n",
+  );
+  await writeFile(
+    join(repositoryRoot, ...TEST_DIVERGENCE_DRIVER_PATH.split("/")),
+    "export const driver = 'release';\n",
+  );
+  await writeFile(
+    join(repositoryRoot, ...TEST_DIVERGENCE_PROJECTOR_PATH.split("/")),
+    `
+export function productDivergenceProjector(result) {
+  const parsed = JSON.parse(result.stdout.trim());
+  if (parsed.env.semanticValue === "missing-success") {
+    return { endpoint: result.endpoint };
+  }
+  return {
+    succeeded: parsed.env.semanticValue !== "semantic-failure",
+    endpoint: result.endpoint,
+  };
+}
+`,
+  );
   await mkdir(join(repositoryRoot, "packages", "pi"), { recursive: true });
   await writeFile(join(repositoryRoot, "packages", "pi", ".gitkeep"), "");
   await execFileAsync("git", ["init", "--initial-branch=main", repositoryRoot], { encoding: "utf8" });
@@ -504,6 +530,17 @@ function dualCell(endpoint, overrides = {}) {
   };
 }
 
+function productDivergenceCell(overrides = {}) {
+  return {
+    scenarioId: "C12-01",
+    variantId: "standalone-host-selection",
+    endpoint: "rust-standalone",
+    platform: CURRENT_PLATFORM,
+    acceptanceKind: "product-divergence",
+    ...overrides,
+  };
+}
+
 function scenarioFor(cell, overrides = {}) {
   const environment = {
     TEST_MARKER: "scenario-marker",
@@ -528,6 +565,40 @@ function scenarioFor(cell, overrides = {}) {
     ...overrides,
     environment,
   };
+}
+
+function productDivergenceScenario(overrides = {}) {
+  return {
+    cell: productDivergenceCell(),
+    mode: "json",
+    arguments: [],
+    environment: {
+      SEMANTIC_VALUE: "complete",
+      ...overrides.environment,
+    },
+    stdin: Buffer.alloc(0),
+    timeoutMs: 1_000,
+    maxOutputBytes: 64 * 1024,
+    normalizers: ["temp-paths", "timestamps"],
+    normalizerContext: {},
+    comparisonContract: { contract: "standalone product divergence execution" },
+    regressionReference: "conformance/legacy-pi-core/test/product-driver.test.mjs",
+    divergenceReference: "docs/superpowers/specs/2026-11-28-legacy-pi-core-scenario-conformance-design.md#c12-packaging-and-host-selection",
+    projectorReference: TEST_DIVERGENCE_PROJECTOR_PATH,
+    projectorExport: "productDivergenceProjector",
+    ...overrides,
+    environment: {
+      SEMANTIC_VALUE: "complete",
+      ...overrides.environment,
+    },
+  };
+}
+
+async function hashesFor(repositoryRoot, names) {
+  return Promise.all([...names].sort().map(async (name) => ({
+    name,
+    sha256: await sha256File(join(repositoryRoot, ...name.split("/"))),
+  })));
 }
 
 function declarativeScenarioFor(cell, overrides = {}) {
@@ -2789,6 +2860,78 @@ test("formal mismatch writes only Failed receipts and preserves current-run diff
     assert.equal(index.counts.byState.D, 0);
     assert.equal(index.counts.byState.Failed, 3);
     for (const receipt of index.receipts) assert.equal(receipt.state, "Failed");
+  });
+});
+
+test("formal product-divergence cohorts publish P only for complete successful semantic evidence", async (t) => {
+  await withTemporaryProducts(async ({ root, repositoryRoot, ...tree }) => {
+    const fixtureHashes = await hashesFor(repositoryRoot, [TEST_DIVERGENCE_FIXTURE_PATH]);
+    const driverHashes = await hashesFor(repositoryRoot, [
+      "conformance/legacy-pi-core/drivers/product.mjs",
+      "conformance/legacy-pi-core/drivers/release.mjs",
+      "conformance/legacy-pi-core/drivers/run.mjs",
+      "conformance/legacy-pi-core/drivers/rust-standalone.mjs",
+      TEST_DIVERGENCE_PROJECTOR_PATH,
+    ]);
+
+    async function runCase(name, overrides = {}) {
+      const scenario = productDivergenceScenario(overrides);
+      const options = {
+        ...runOptions({
+          root,
+          tree: { ...tree, repositoryRoot },
+          runName: name,
+          cases: [{ scenarios: [scenario] }],
+          requiredCells: [scenario.cell],
+        }),
+        fixtureHashes,
+        driverHashes,
+      };
+      return runFormal(options);
+    }
+
+    await t.test("P", async () => {
+      const result = await runCase("formal-product-divergence-p");
+      assert.deepEqual(result.cells.map(({ state }) => state), ["P"]);
+      assert.deepEqual(result.cells[0].disposition, {
+        kind: "product-divergence",
+        divergenceReference: "docs/superpowers/specs/2026-11-28-legacy-pi-core-scenario-conformance-design.md#c12-packaging-and-host-selection",
+      });
+      assert.equal(result.index.counts.byState.P, 1);
+    });
+
+    await t.test("semantic failure", async () => {
+      const result = await runCase("formal-product-divergence-semantic-failure", {
+        environment: { SEMANTIC_VALUE: "semantic-failure" },
+      });
+      assert.deepEqual(result.cells.map(({ state }) => state), ["Failed"]);
+      assert.equal(result.index.counts.byState.Failed, 1);
+    });
+
+    await t.test("missing explicit success", async () => {
+      const result = await runCase("formal-product-divergence-missing-success", {
+        environment: { SEMANTIC_VALUE: "missing-success" },
+      });
+      assert.deepEqual(result.cells.map(({ state }) => state), ["Failed"]);
+      assert.equal(result.index.counts.byState.Failed, 1);
+    });
+
+    await t.test("process failure", async () => {
+      const result = await runCase("formal-product-divergence-process-failure", {
+        environment: { FIXTURE_BEHAVIOR: "nonzero" },
+      });
+      assert.deepEqual(result.cells.map(({ state }) => state), ["Failed"]);
+      assert.equal(result.index.counts.byState.Failed, 1);
+    });
+
+    await t.test("blocked process", async () => {
+      const result = await runCase("formal-product-divergence-blocked", {
+        environment: { FIXTURE_BEHAVIOR: "timeout" },
+        timeoutMs: 50,
+      });
+      assert.deepEqual(result.cells.map(({ state }) => state), ["Blocked"]);
+      assert.equal(result.index.counts.byState.Blocked, 1);
+    });
   });
 });
 

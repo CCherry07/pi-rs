@@ -7,9 +7,25 @@ type LifecycleExtensionApi = {
   on(event: "session_start" | "session_before_fork" | "session_shutdown", handler: () => Promise<void>): () => void;
   registerCommand(name: string, command: {
     description: string;
-    handler: () => Promise<void>;
+    handler: (
+      arguments_: string,
+      context: { modelRegistry: { find(provider: string, modelId: string): unknown } },
+    ) => Promise<void> | void;
+  }): void;
+  registerProvider(name: string, config: {
+    baseUrl: string;
+    api: string;
+    apiKey: string;
+    models: Array<{
+      id: string;
+      name: string;
+      contextWindow: number;
+      maxTokens: number;
+    }>;
   }): void;
   registerMcpServer(name: string, config: { command: string; enabled: boolean }): void;
+  getMcpServers(): Array<{ name: string }>;
+  setSessionName(name: string): void;
 };
 
 function errorMessage(error: unknown) {
@@ -44,8 +60,19 @@ export default async function lifecycleExtension(pi: LifecycleExtensionApi) {
   });
 
   pi.registerCommand("lifecycle-mutation", {
-    description: "Hold a lifecycle mutation at the conformance control barrier",
+    description: "Submit provider and MCP mutations across held lifecycle preparation",
     async handler() {
+      pi.registerProvider("lifecycle-provider", {
+        baseUrl: "http://127.0.0.1:1/v1",
+        api: "openai-completions",
+        apiKey: "lifecycle-fixture-key",
+        models: [{
+          id: "lifecycle-model",
+          name: "Lifecycle Model",
+          contextWindow: 128,
+          maxTokens: 16,
+        }],
+      });
       await control.barrier("mutationSubmitted");
       try {
         pi.registerMcpServer("lifecycle-fixture", { command: "unused", enabled: false });
@@ -53,7 +80,20 @@ export default async function lifecycleExtension(pi: LifecycleExtensionApi) {
         await control.mutationResult({ outcome: "rejected", message: errorMessage(error) });
         throw error;
       }
-      await control.mutationResult({ outcome: "accepted" });
+      await control.mutationResult({
+        outcome: "accepted",
+        mcpRegistered: pi.getMcpServers().some(({ name }) => name === "lifecycle-fixture"),
+      });
+    },
+  });
+
+  pi.registerCommand("lifecycle-inspect", {
+    description: "Record settled provider and MCP mutation state",
+    handler(_arguments, context) {
+      pi.setSessionName(JSON.stringify({
+        providerApplied: context.modelRegistry.find("lifecycle-provider", "lifecycle-model") !== undefined,
+        mcpApplied: pi.getMcpServers().some(({ name }) => name === "lifecycle-fixture"),
+      }));
     },
   });
 

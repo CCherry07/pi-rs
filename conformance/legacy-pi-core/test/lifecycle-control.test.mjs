@@ -275,7 +275,7 @@ test("the current extension host exposes accepted mutation and retirement eviden
       ...manifest.sessionPlugins.flatMap((plugin) => plugin.hooks.map((hook) => hook.callbackId)),
     ];
     assert.equal(sessionRegistrationIds.length, 1);
-    assert.equal(callbackIds.length, 4);
+    assert.equal(callbackIds.length, 5);
 
     const sessionHooks = manifest.sessionPlugins.flatMap((plugin) => plugin.hooks);
     const startHook = sessionHooks.find((hook) => hook.name === "session_start");
@@ -284,10 +284,14 @@ test("the current extension host exposes accepted mutation and retirement eviden
     const mutationCommand = manifest.agentPlugins
       .flatMap((plugin) => plugin.commands)
       .find((command) => command.name === "lifecycle-mutation");
+    const inspectCommand = manifest.agentPlugins
+      .flatMap((plugin) => plugin.commands)
+      .find((command) => command.name === "lifecycle-inspect");
     assert.ok(startHook);
     assert.ok(beforeForkHook);
     assert.ok(shutdownHook);
     assert.ok(mutationCommand);
+    assert.ok(inspectCommand);
 
     const starting = host.dispatch(JSON.stringify({
       type: "invoke",
@@ -336,14 +340,31 @@ test("the current extension host exposes accepted mutation and retirement eviden
     });
     await generation.mutationSubmitted;
     await generation.release("mutationSubmitted");
-    assert.deepEqual(await generation.mutationResult, { outcome: "accepted" });
+    assert.deepEqual(await generation.mutationResult, { outcome: "accepted", mcpRegistered: true });
     await mutation;
-    assert.deepEqual(notifications, [{
-      type: "registerMcpServer",
-      extensionPath,
-      name: "lifecycle-fixture",
-      config: { command: "unused", enabled: false },
-    }]);
+    assert.deepEqual(notifications, [
+      {
+        type: "registerProvider",
+        name: "lifecycle-provider",
+        config: {
+          baseUrl: "http://127.0.0.1:1/v1",
+          api: "openai-completions",
+          apiKey: "lifecycle-fixture-key",
+          models: [{
+            id: "lifecycle-model",
+            name: "Lifecycle Model",
+            contextWindow: 128,
+            maxTokens: 16,
+          }],
+        },
+      },
+      {
+        type: "registerMcpServer",
+        extensionPath,
+        name: "lifecycle-fixture",
+        config: { command: "unused", enabled: false },
+      },
+    ]);
 
     const registered = await control.snapshot(generationId);
     assert.deepEqual(registered.registered.sessionRegistrations, sessionRegistrationIds);
@@ -443,8 +464,8 @@ test("cleanup remains isolated across simultaneous extension generations", async
     const candidate = await prepare(candidateGenerationId, candidateGeneration);
     const activeRegistered = await control.snapshot(generationId);
     const candidateRegistered = await control.snapshot(candidateGenerationId);
-    assert.equal(activeRegistered.registered.callbackIds.length, 4);
-    assert.equal(candidateRegistered.registered.callbackIds.length, 4);
+    assert.equal(activeRegistered.registered.callbackIds.length, 5);
+    assert.equal(candidateRegistered.registered.callbackIds.length, 5);
 
     const shuttingDown = active.host.dispatch(JSON.stringify({
       type: "invoke",
@@ -460,8 +481,8 @@ test("cleanup remains isolated across simultaneous extension generations", async
     const activeClosing = await control.snapshot(generationId);
     const candidateStillRegistered = await control.snapshot(candidateGenerationId);
     assert.deepEqual(activeClosing.registered.callbackIds, []);
-    assert.equal(activeClosing.closing.callbackIds.length, 4);
-    assert.equal(candidateStillRegistered.registered.callbackIds.length, 4);
+    assert.equal(activeClosing.closing.callbackIds.length, 5);
+    assert.equal(candidateStillRegistered.registered.callbackIds.length, 5);
     assert.deepEqual(candidateStillRegistered.closing.callbackIds, []);
     await generation.release("cleanupStarted");
     await shuttingDown;
@@ -469,8 +490,8 @@ test("cleanup remains isolated across simultaneous extension generations", async
       type: "retireGeneration",
       generationId: active.manifest.generationId,
     }));
-    assert.equal((await control.snapshot(generationId)).closed.callbackIds.length, 4);
-    assert.equal((await control.snapshot(candidateGenerationId)).registered.callbackIds.length, 4);
+    assert.equal((await control.snapshot(generationId)).closed.callbackIds.length, 5);
+    assert.equal((await control.snapshot(candidateGenerationId)).registered.callbackIds.length, 5);
 
     const candidateShutdown = candidate.host.dispatch(JSON.stringify({
       type: "invoke",
@@ -531,8 +552,10 @@ test("the current extension host exposes rejected mutation evidence", async (t) 
       },
     }), {
       query: () => "null",
-      notify: () => {
-        throw new Error("owner rejected lifecycle mutation");
+      notify: (operation) => {
+        if (JSON.parse(operation).type === "registerMcpServer") {
+          throw new Error("owner rejected lifecycle mutation");
+        }
       },
       request: async () => "null",
     });

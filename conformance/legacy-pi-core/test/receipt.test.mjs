@@ -1410,6 +1410,37 @@ test("formal D requires run-local raw evidence for Legacy and every applicable R
     });
   });
 
+  await t.test("product-divergence endpoints are validated by their own P receipt", async () => {
+    await withTemporaryRun(async ({ root, runDirectory }) => {
+      const shared = {
+        scenarioId: "C11-03",
+        variantId: "complete-resource-cleanup",
+        platform: "linux",
+      };
+      const dualCells = [
+        dualCell({ ...shared, endpoint: "legacy-node" }),
+        dualCell({ ...shared, endpoint: "rust-node" }),
+      ];
+      const requiredCells = [
+        ...dualCells,
+        productDivergenceCell({ ...shared, endpoint: "rust-standalone" }),
+      ];
+      const evidence = await evidenceForEndpoints(runDirectory, dualCells, "mixed-acceptance");
+      const result = await writeCellReceipt({
+        runDirectory,
+        requiredCells,
+        artifacts: artifactSet(root),
+        receipt: receiptDraft({
+          cell: dualCells[1],
+          state: "D",
+          mode: "formal",
+          evidence,
+        }),
+      });
+      assert.equal((await readCellReceipt({ runDirectory, path: result.path })).state, "D");
+    });
+  });
+
   await t.test("required cells cannot assert a Legacy-only dual run", async () => {
     await withTemporaryRun(async ({ root, runDirectory }) => {
       const cell = dualCell({ endpoint: "legacy-node" });

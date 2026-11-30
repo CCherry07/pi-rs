@@ -4375,8 +4375,7 @@
               "const": [
                 {
                   "variants": [
-                    "failed-preparation-rollback",
-                    "concurrent-transition-rollback"
+                    "failed-preparation-rollback"
                   ],
                   "endpoints": [
                     "legacy-node",
@@ -4388,6 +4387,33 @@
                   ],
                   "acceptanceKind": "dual",
                   "evidenceState": "D"
+                },
+                {
+                  "variants": [
+                    "concurrent-transition-rollback"
+                  ],
+                  "endpoints": [
+                    "legacy-node",
+                    "rust-node"
+                  ],
+                  "platforms": [
+                    "linux"
+                  ],
+                  "acceptanceKind": "dual",
+                  "evidenceState": "D"
+                },
+                {
+                  "variants": [
+                    "concurrent-transition-rollback"
+                  ],
+                  "endpoints": [
+                    "rust-standalone"
+                  ],
+                  "platforms": [
+                    "linux"
+                  ],
+                  "acceptanceKind": "product-divergence",
+                  "evidenceState": "P"
                 }
               ]
             }
@@ -4573,7 +4599,6 @@
                   ],
                   "endpoints": [
                     "legacy-node",
-                    "rust-standalone",
                     "rust-node"
                   ],
                   "platforms": [
@@ -4584,11 +4609,24 @@
                 },
                 {
                   "variants": [
+                    "dynamic-mutation-interleaving",
+                    "complete-resource-cleanup"
+                  ],
+                  "endpoints": [
+                    "rust-standalone"
+                  ],
+                  "platforms": [
+                    "linux"
+                  ],
+                  "acceptanceKind": "product-divergence",
+                  "evidenceState": "P"
+                },
+                {
+                  "variants": [
                     "complete-resource-cleanup"
                   ],
                   "endpoints": [
                     "legacy-node",
-                    "rust-standalone",
                     "rust-node"
                   ],
                   "platforms": [
@@ -4596,6 +4634,19 @@
                   ],
                   "acceptanceKind": "dual",
                   "evidenceState": "D"
+                },
+                {
+                  "variants": [
+                    "complete-resource-cleanup"
+                  ],
+                  "endpoints": [
+                    "rust-standalone"
+                  ],
+                  "platforms": [
+                    "macos"
+                  ],
+                  "acceptanceKind": "product-divergence",
+                  "evidenceState": "P"
                 }
               ]
             }
@@ -6776,8 +6827,7 @@
       "cells": [
         {
           "variants": [
-            "failed-preparation-rollback",
-            "concurrent-transition-rollback"
+            "failed-preparation-rollback"
           ],
           "endpoints": [
             "legacy-node",
@@ -6789,6 +6839,33 @@
           ],
           "acceptanceKind": "dual",
           "evidenceState": "D"
+        },
+        {
+          "variants": [
+            "concurrent-transition-rollback"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        },
+        {
+          "variants": [
+            "concurrent-transition-rollback"
+          ],
+          "endpoints": [
+            "rust-standalone"
+          ],
+          "platforms": [
+            "linux"
+          ],
+          "acceptanceKind": "product-divergence",
+          "evidenceState": "P"
         }
       ]
     },
@@ -6856,7 +6933,6 @@
           ],
           "endpoints": [
             "legacy-node",
-            "rust-standalone",
             "rust-node"
           ],
           "platforms": [
@@ -6867,11 +6943,24 @@
         },
         {
           "variants": [
+            "dynamic-mutation-interleaving",
+            "complete-resource-cleanup"
+          ],
+          "endpoints": [
+            "rust-standalone"
+          ],
+          "platforms": [
+            "linux"
+          ],
+          "acceptanceKind": "product-divergence",
+          "evidenceState": "P"
+        },
+        {
+          "variants": [
             "complete-resource-cleanup"
           ],
           "endpoints": [
             "legacy-node",
-            "rust-standalone",
             "rust-node"
           ],
           "platforms": [
@@ -6879,6 +6968,19 @@
           ],
           "acceptanceKind": "dual",
           "evidenceState": "D"
+        },
+        {
+          "variants": [
+            "complete-resource-cleanup"
+          ],
+          "endpoints": [
+            "rust-standalone"
+          ],
+          "platforms": [
+            "macos"
+          ],
+          "acceptanceKind": "product-divergence",
+          "evidenceState": "P"
         }
       ]
     },

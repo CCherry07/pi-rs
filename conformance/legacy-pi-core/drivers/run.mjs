@@ -391,6 +391,7 @@ function validateScenario(value, label) {
     "normalizerContext",
     "comparisonContract",
     "regressionReference",
+    "divergenceReference",
     "projectorExport",
     "projectorReference",
   ]);
@@ -418,6 +419,9 @@ function validateScenario(value, label) {
   const regressionReference = value.regressionReference === undefined
     ? undefined
     : validateRegressionReference(value.regressionReference, `${label}.regressionReference`);
+  const divergenceReference = value.divergenceReference === undefined
+    ? undefined
+    : validateRegressionReference(value.divergenceReference, `${label}.divergenceReference`);
   const productInput = copyProductInput(value, cell);
   return Object.freeze({
     cell,
@@ -426,6 +430,7 @@ function validateScenario(value, label) {
     normalizerContext,
     comparisonContract,
     regressionReference,
+    divergenceReference,
     projectorExport,
     prepareExport,
     projectorReference,
@@ -732,12 +737,12 @@ async function readStableManifest(options) {
 }
 
 function selectModeCells(mode, cells) {
-  const applicable = cells.filter(
+  const dual = cells.filter(
     (cell) => cell.acceptanceKind === "dual" && cell.endpoint !== "rust-acp",
   );
-  if (mode === "baseline") return applicable.filter(({ endpoint }) => endpoint !== "legacy-node");
-  if (mode === "capture") return applicable.filter(({ endpoint }) => endpoint === "legacy-node");
-  return applicable;
+  if (mode === "baseline") return dual.filter(({ endpoint }) => endpoint !== "legacy-node");
+  if (mode === "capture") return dual.filter(({ endpoint }) => endpoint === "legacy-node");
+  return cells.filter(({ endpoint }) => endpoint !== "rust-acp");
 }
 
 function sameCell(left, right) {
@@ -823,7 +828,6 @@ function expectedProvenanceNames(options) {
       .filter(
         (cell) =>
           cohortKey(cell) === cohortKey(case_.scenarios[0].cell) &&
-          cell.acceptanceKind === "dual" &&
           cell.endpoint !== "rust-acp",
       )
       .map(({ endpoint }) => endpoint);
@@ -1705,12 +1709,35 @@ function disposition(state, scenario, reason) {
     return { kind: "rust-regression", regressionReference: scenario.regressionReference };
   }
   if (state === "D") return { kind: "dual-product" };
+  if (state === "P") {
+    return { kind: "product-divergence", divergenceReference: scenario.divergenceReference };
+  }
   if (state === "Failed") return { kind: "failed", reason: reason ?? "semantic output differs" };
   return {
     kind: "blocked",
     reason: reason ?? "complete product output could not be observed",
     unblockAction: "rerun the exact cell with an available bounded product transport",
   };
+}
+
+function explicitScenarioSuccess(normalized) {
+  return isPlainObject(normalized) && normalized.succeeded === true;
+}
+
+export function classifyProductDivergence({ healthy, blocked, observationFailed, semanticSucceeded = true }) {
+  if (blocked || observationFailed) {
+    return {
+      state: "Blocked",
+      reason: "The Rust product output could not be observed completely",
+    };
+  }
+  if (!healthy || !semanticSucceeded) {
+    return {
+      state: "Failed",
+      reason: "The Rust product did not produce complete successful semantic evidence",
+    };
+  }
+  return { state: "P", reason: undefined };
 }
 
 async function publishReceipts(options, cells) {
@@ -2021,15 +2048,39 @@ export async function runFormal(rawOptions) {
     for (const case_ of options.preparedCases) {
       const executions = [];
       for (const prepared of case_.scenarios) executions.push(await executeScenario(options, prepared));
-      const legacy = executions.find(({ scenario }) => scenario.cell.endpoint === "legacy-node");
-      const rust = executions.filter(({ scenario }) => scenario.cell.endpoint !== "legacy-node");
+      const divergenceExecutions = executions.filter(
+        ({ scenario }) => scenario.cell.acceptanceKind === "product-divergence",
+      );
+      for (const execution of divergenceExecutions) {
+        const outcome = classifyProductDivergence({
+          healthy: healthyResult(execution.result),
+          blocked: blockedResult(execution.result),
+          observationFailed: execution.observationFailure !== undefined,
+          semanticSucceeded: explicitScenarioSuccess(execution.normalized),
+        });
+        cells.push({
+          cell: execution.scenario.cell,
+          scenario: execution.scenario,
+          state: outcome.state,
+          disposition: disposition(outcome.state, execution.scenario, outcome.reason),
+          evidence: execution.evidence,
+        });
+      }
+      const dualExecutions = executions.filter(({ scenario }) => scenario.cell.acceptanceKind === "dual");
+      if (dualExecutions.length === 0) continue;
+      const legacy = dualExecutions.find(({ scenario }) => scenario.cell.endpoint === "legacy-node");
+      const rust = dualExecutions.filter(({ scenario }) => scenario.cell.endpoint !== "legacy-node");
       const evidence = {
-        raw: executions.flatMap((execution) => execution.evidence.raw),
-        semantic: executions.flatMap((execution) => execution.evidence.semantic),
+        raw: dualExecutions.flatMap((execution) => execution.evidence.raw),
+        semantic: dualExecutions.flatMap((execution) => execution.evidence.semantic),
       };
-      const hasObservationFailure = executions.some(({ observationFailure }) => observationFailure !== undefined);
-      const hasBlocked = executions.some(({ result }) => blockedResult(result));
-      const hasFailedProcess = executions.some(({ result }) => !healthyResult(result) && !blockedResult(result));
+      const hasObservationFailure = dualExecutions.some(
+        ({ observationFailure }) => observationFailure !== undefined,
+      );
+      const hasBlocked = dualExecutions.some(({ result }) => blockedResult(result));
+      const hasFailedProcess = dualExecutions.some(
+        ({ result }) => !healthyResult(result) && !blockedResult(result),
+      );
       const comparisons = new Map();
       let comparisonFailed = false;
       let allEqual = !hasObservationFailure && !hasBlocked && !hasFailedProcess;
@@ -2064,7 +2115,7 @@ export async function runFormal(rawOptions) {
           : allEqual
             ? undefined
             : "Fresh Legacy and Rust semantic output differ";
-      for (const execution of executions) {
+      for (const execution of dualExecutions) {
         cells.push({
           cell: execution.scenario.cell,
           scenario: execution.scenario,
@@ -2189,6 +2240,9 @@ async function cliMain(arguments_) {
   const scenarioValues = await Promise.all(selectedCells.map(async (cell) => ({
     ...await definition.createScenario({ cell: { ...cell }, mode }),
     cell: { ...cell },
+    ...(cell.acceptanceKind === "product-divergence"
+      ? { divergenceReference: scenarioDefinition.divergence }
+      : {}),
     projectorReference,
   })));
   await refreshVerifiedScenarioModule(repositoryRoot, scenarioModule);

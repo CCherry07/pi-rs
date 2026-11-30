@@ -529,8 +529,14 @@ export async function createLifecycleControl({ registry, roots = [] } = {}) {
           if (record.outcome === "rejected" && (typeof record.message !== "string" || record.message.length === 0)) {
             throw lifecycleError("ERR_LIFECYCLE_PROTOCOL", "Rejected lifecycle mutation requires a message");
           }
+          if (record.outcome === "accepted" && typeof record.mcpRegistered !== "boolean") {
+            throw lifecycleError(
+              "ERR_LIFECYCLE_PROTOCOL",
+              "Accepted lifecycle mutation requires MCP registration evidence",
+            );
+          }
           const result = record.outcome === "accepted"
-            ? Object.freeze({ outcome: "accepted" })
+            ? Object.freeze({ outcome: "accepted", mcpRegistered: record.mcpRegistered })
             : Object.freeze({ outcome: "rejected", message: record.message });
           generation.mutationResultReported = true;
           generation.mutationResult.resolve(result);

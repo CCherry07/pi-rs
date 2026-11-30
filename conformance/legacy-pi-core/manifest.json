@@ -1474,7 +1474,7 @@
       "owningTests": [
         "conformance/legacy-pi-core/test/C07-load-hooks.test.mjs"
       ],
-      "divergence": "design:C07-standalone-js-host-boundary"
+      "divergence": "docs/superpowers/specs/2026-11-28-legacy-pi-core-scenario-conformance-design.md#c07-javascript-extension-lifecycle"
     },
     {
       "id": "C07-02",
@@ -2372,7 +2372,7 @@
       "owningTests": [
         "conformance/legacy-pi-core/test/C09-rpc.test.mjs"
       ],
-      "divergence": "design:C09-acp-additive-gate"
+      "divergence": "docs/superpowers/specs/2026-11-28-legacy-pi-core-scenario-conformance-design.md#c09-noninteractive-frontends"
     },
     {
       "id": "C10-01",
@@ -2633,7 +2633,7 @@
       "owningTests": [
         "conformance/legacy-pi-core/test/C10_tui_test.py"
       ],
-      "divergence": "design:C10-product-ui-boundaries"
+      "divergence": "docs/superpowers/specs/2026-11-28-legacy-pi-core-scenario-conformance-design.md#c10-interactive-tui-and-pty-behavior"
     },
     {
       "id": "C11-01",
@@ -2652,8 +2652,7 @@
       "cells": [
         {
           "variants": [
-            "failed-preparation-rollback",
-            "concurrent-transition-rollback"
+            "failed-preparation-rollback"
           ],
           "endpoints": [
             "legacy-node",
@@ -2665,12 +2664,40 @@
           ],
           "acceptanceKind": "dual",
           "evidenceState": "D"
+        },
+        {
+          "variants": [
+            "concurrent-transition-rollback"
+          ],
+          "endpoints": [
+            "legacy-node",
+            "rust-node"
+          ],
+          "platforms": [
+            "linux"
+          ],
+          "acceptanceKind": "dual",
+          "evidenceState": "D"
+        },
+        {
+          "variants": [
+            "concurrent-transition-rollback"
+          ],
+          "endpoints": [
+            "rust-standalone"
+          ],
+          "platforms": [
+            "linux"
+          ],
+          "acceptanceKind": "product-divergence",
+          "evidenceState": "P"
         }
       ],
       "fixtures": [
-        "lifecycle-barriers"
+        "lifecycle-control",
+        "session-history"
       ],
-      "driver": "lifecycle",
+      "driver": "product",
       "normalizers": [
         "temp-paths",
         "generated-uuids",
@@ -2679,7 +2706,8 @@
       ],
       "owningTests": [
         "conformance/legacy-pi-core/test/C11-lifecycle.test.mjs"
-      ]
+      ],
+      "divergence": "docs/superpowers/specs/2026-11-28-legacy-pi-core-scenario-conformance-design.md#c11-replacement-concurrency-and-cleanup"
     },
     {
       "id": "C11-02",
@@ -2744,9 +2772,9 @@
         }
       ],
       "fixtures": [
-        "lifecycle-barriers"
+        "lifecycle-control"
       ],
-      "driver": "lifecycle",
+      "driver": "product",
       "normalizers": [
         "temp-paths",
         "generated-uuids",
@@ -2756,7 +2784,7 @@
       "owningTests": [
         "conformance/legacy-pi-core/test/C11-lifecycle.test.mjs"
       ],
-      "divergence": "design:C11-rust-isolated-tree-lifecycle"
+      "divergence": "docs/superpowers/specs/2026-11-28-legacy-pi-core-scenario-conformance-design.md#c11-replacement-concurrency-and-cleanup"
     },
     {
       "id": "C11-03",
@@ -2780,7 +2808,6 @@
           ],
           "endpoints": [
             "legacy-node",
-            "rust-standalone",
             "rust-node"
           ],
           "platforms": [
@@ -2791,11 +2818,24 @@
         },
         {
           "variants": [
+            "dynamic-mutation-interleaving",
+            "complete-resource-cleanup"
+          ],
+          "endpoints": [
+            "rust-standalone"
+          ],
+          "platforms": [
+            "linux"
+          ],
+          "acceptanceKind": "product-divergence",
+          "evidenceState": "P"
+        },
+        {
+          "variants": [
             "complete-resource-cleanup"
           ],
           "endpoints": [
             "legacy-node",
-            "rust-standalone",
             "rust-node"
           ],
           "platforms": [
@@ -2803,12 +2843,25 @@
           ],
           "acceptanceKind": "dual",
           "evidenceState": "D"
+        },
+        {
+          "variants": [
+            "complete-resource-cleanup"
+          ],
+          "endpoints": [
+            "rust-standalone"
+          ],
+          "platforms": [
+            "macos"
+          ],
+          "acceptanceKind": "product-divergence",
+          "evidenceState": "P"
         }
       ],
       "fixtures": [
-        "lifecycle-barriers"
+        "lifecycle-control"
       ],
-      "driver": "lifecycle",
+      "driver": "product",
       "normalizers": [
         "temp-paths",
         "generated-uuids",
@@ -2817,7 +2870,8 @@
       ],
       "owningTests": [
         "conformance/legacy-pi-core/test/C11-lifecycle.test.mjs"
-      ]
+      ],
+      "divergence": "docs/superpowers/specs/2026-11-28-legacy-pi-core-scenario-conformance-design.md#c11-replacement-concurrency-and-cleanup"
     },
     {
       "id": "C12-01",
@@ -2901,7 +2955,7 @@
       "owningTests": [
         "conformance/legacy-pi-core/test/C12-host-selection.test.mjs"
       ],
-      "divergence": "design:C12-rust-host-selection"
+      "divergence": "docs/superpowers/specs/2026-11-28-legacy-pi-core-scenario-conformance-design.md#c12-packaging-and-host-selection"
     },
     {
       "id": "C12-02",
@@ -2977,7 +3031,7 @@
       "owningTests": [
         "conformance/legacy-pi-core/test/C12-release.test.mjs"
       ],
-      "divergence": "design:C12-rust-release-products"
+      "divergence": "docs/superpowers/specs/2026-11-28-legacy-pi-core-scenario-conformance-design.md#c12-packaging-and-host-selection"
     }
   ]
 }
