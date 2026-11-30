@@ -3,7 +3,7 @@
 ## Recovery state
 
 - Branch: `feat/legacy-pi-core-conformance`
-- Current HEAD: `3adecaf635b6be2b62b0b7b184e67776d8c013a3`
+- Current HEAD: `dc7205b218c252b205b332d06c9dcbf35114a28e`
 - Ruling: implement only each product's current format, protocol, and behavior. Legacy Pi remains the current behavior and capability oracle. Rust session import and resume accept native v4 only; Legacy formal cells use coding-agent's current v3 only for the Legacy endpoint. Cost if wrong: historical files require external conversion before use.
 - Ruling: Tasks 1–3 remain deferred while the session spine proceeds through Tasks 4–9. Cost if wrong: their provider/tool acceptance arrives after the lifecycle tranche.
 
@@ -50,3 +50,17 @@
 ## Next task
 
 - Task 8 consumes Task 7 barriers for failed preparation, concurrent transitions, close trees, and provider/MCP mutation interleaving.
+
+## Task 8 lifecycle conformance
+
+- Commit `dc7205b` adds C11-01, C11-02, and C11-03 product scenarios, formal product-divergence receipts, lifecycle mutation evidence, manifest/schema coverage, and focused regressions.
+- Clean-HEAD macOS formal C11-02 produced 3 `D` and 8 `P` receipts. C11-03 produced 2 `D` and 1 `P` receipt. Both runs had zero Failed and zero Blocked cells.
+- C11-01 remains Linux-only in the canonical manifest. Its isolated clean macOS probe produced 5 `D` and 1 `P` receipt with zero Failed and zero Blocked cells.
+- Final gates passed for lifecycle control, C11, manifest, receipt, product driver, sandbox process handling, both extension hosts, TypeScript compilation, pi-session, focused MCP regressions, workspace tests with the documented codemode stack-overflow case skipped, workspace Clippy, formatting, and diff checks.
+- The first skipped-workspace run observed one MCP startup-bound timeout. Its exact rerun and the complete workspace command passed.
+- GitNexus change detection completed without partial or truncated output and reported critical risk from generic harness symbol expansion into unrelated flows. Exact searches confirmed the changed named functions remain inside the conformance runner, scenarios, and focused tests.
+- Task 8: complete. No Rust product change was required.
+
+## Next task
+
+- Task 9 consumes the terminal C11 receipts and platform applicability in the CI gate.
