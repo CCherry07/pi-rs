@@ -1165,7 +1165,8 @@
         }
       ],
       "fixtures": [
-        "provider-protocols"
+        "provider-families",
+        "model-catalog"
       ],
       "driver": "product",
       "normalizers": [
