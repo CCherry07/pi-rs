@@ -461,12 +461,21 @@ impl Provider for ModelsJsonProvider {
             .or(self.configured.api.as_deref());
         Self::apply_model_defaults(api, model, &mut request);
         let cost = model.map(|model| model.spec.cost.clone());
+        let base_url = model
+            .and_then(|model| model.spec.base_url.as_deref())
+            .or(self.configured.base_url.as_deref());
+        let fallback_supports_api = api.is_some_and(|api| self.fallback_apis.contains(api));
+        let will_delegate_to_fallback = self.fallback.is_some()
+            && (base_url.is_none()
+                || (fallback_supports_api
+                    && self.configured.runtime_api_key.is_none()
+                    && self.configured.api_key.is_none()));
         let resolved = self
             .resolve_request_config(
                 &request.model,
                 model,
                 model_override,
-                self.fallback.is_none(),
+                !will_delegate_to_fallback,
                 &signal,
             )
             .await?;
@@ -476,10 +485,6 @@ impl Provider for ModelsJsonProvider {
             insert_header(&mut request.headers, name, value);
         }
 
-        let base_url = model
-            .and_then(|model| model.spec.base_url.as_deref())
-            .or(self.configured.base_url.as_deref());
-        let fallback_supports_api = api.is_some_and(|api| self.fallback_apis.contains(api));
         if let Some(fallback) = &self.fallback
             && (base_url.is_none() || (fallback_supports_api && resolved.api_key.is_none()))
         {
@@ -1379,5 +1384,89 @@ mod tests {
         assert_eq!(usage.cost.cache_read, 0.000_04);
         assert_eq!(usage.cost.cache_write, 0.000_612_5);
         assert_eq!(usage.cost.total, 0.001_272_5);
+    }
+
+    #[tokio::test]
+    async fn direct_base_url_dispatch_resolves_credential_source_even_with_empty_fallback() {
+        let transport = Arc::new(CapturingTransport::default());
+        let configured = PreparedProvider {
+            id: ProviderId::new("fixture"),
+            name: None,
+            api: Some("openai-completions".to_string()),
+            base_url: Some("https://fixture.invalid/v1".to_string()),
+            compat: None,
+            api_key: None,
+            runtime_api_key: None,
+            headers: BTreeMap::new(),
+            auth_header: None,
+            models: vec![PreparedModel {
+                kind: pi_core::ModelType::Chat,
+                output: vec![pi_core::ModelInput::Text],
+                id: ModelId::new("routed-model"),
+                spec: pi_core::ModelSpec {
+                    id: ModelId::new("routed-model"),
+                    name: "Routed".to_string(),
+                    api: "openai-completions".to_string(),
+                    provider: ProviderId::new("fixture"),
+                    base_url: Some("https://fixture.invalid/v1".to_string()),
+                    reasoning: false,
+                    input: vec![pi_core::ModelInput::Text],
+                    cost: ModelCost::default(),
+                    context_window: 32_000,
+                    max_tokens: 1_024,
+                    compat: None,
+                    input_limits: None,
+                    prompt_cache: None,
+                    thinking_level_map: BTreeMap::new(),
+                    sampling_params: BTreeMap::new(),
+                    sampling_params_by_thinking_level: None,
+                },
+                headers: BTreeMap::new(),
+                catalog_headers: BTreeMap::new(),
+            }],
+            model_overrides: BTreeMap::new(),
+            replace_models: true,
+        };
+        let provider = ModelsJsonProvider::with_transport(
+            configured,
+            Some(Arc::new(UsageProvider)),
+            HashSet::new(),
+            Arc::new(ConfigValueResolver::default()),
+            transport.clone(),
+        )
+        .with_credentials(Some(crate::ModelCredentialSource {
+            source: Arc::new(FixtureCredential),
+            available: true,
+        }));
+        let (_, signal) = AbortHandle::new();
+        let _ = provider
+            .stream(
+                ProviderRequest {
+                    model: ModelId::new("routed-model"),
+                    model_spec: None,
+                    system_prompt: String::new(),
+                    messages: Vec::new(),
+                    tools: Vec::new(),
+                    thinking_level: ThinkingLevel::Off,
+                    thinking_budgets: None,
+                    max_output_tokens: None,
+                    cache_retention: None,
+                    headers: BTreeMap::new(),
+                    sampling_params: BTreeMap::new(),
+                    session_id: None,
+                },
+                ProviderCallContext::without_plugins(
+                    "/project",
+                    ProviderId::new("fixture"),
+                    ModelId::new("routed-model"),
+                ),
+                signal,
+            )
+            .await;
+        let captured = transport.request.lock().unwrap();
+        assert_eq!(
+            captured.headers.get("Authorization").map(String::as_str),
+            Some("Bearer chatgpt-access-token")
+        );
     }
 }
