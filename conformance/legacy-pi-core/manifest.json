@@ -459,7 +459,8 @@
         }
       ],
       "fixtures": [
-        "coding-tools"
+        "coding-tools",
+        "provider-script"
       ],
       "driver": "product",
       "normalizers": [
@@ -509,7 +510,8 @@
         }
       ],
       "fixtures": [
-        "coding-tools"
+        "coding-tools",
+        "provider-script"
       ],
       "driver": "product",
       "normalizers": [
@@ -588,7 +590,9 @@
         }
       ],
       "fixtures": [
-        "coding-tools"
+        "coding-tools",
+        "provider-script",
+        "shell-tree"
       ],
       "driver": "product",
       "normalizers": [
@@ -633,7 +637,8 @@
         }
       ],
       "fixtures": [
-        "coding-tools"
+        "coding-tools",
+        "provider-script"
       ],
       "driver": "product",
       "normalizers": [

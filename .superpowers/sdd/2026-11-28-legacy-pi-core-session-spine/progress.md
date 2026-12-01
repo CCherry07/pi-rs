@@ -78,3 +78,20 @@
 - `conformance/legacy-pi-core/README.md` records the current-format boundary, routine commands, artifact identity inputs, and the implemented C04/C11 product scenarios.
 - Stage 9A gates passed with 309 Node harness tests, 8 focused history import tests, 11 `current_import` integration tests, and `git diff --check`.
 - Product baseline shards remain the next Task 9 stage. They consume the stable group CLI and reviewed hash-bound captures for each declared platform cohort.
+
+## Deferred Task 1 completion
+
+- Commit `87df5e11` adds C02-02 through C02-04, the standalone scripted provider fixture, raw provider request and RPC event evidence, FIFO-barrier parallel tool ordering, retry classification, cancellation, and context-overflow coverage.
+- Fresh gates passed with C02 11/11, including all eight variants through the real Rust RPC product, manifest 19/19, product-driver callback and barrier coverage 10/10, syntax checks, and diff checks.
+- Baseline and formal C02 capture remain in Task 9B with the other reviewed hash-bound product shards.
+- Task 1: complete.
+
+## Deferred Task 2 completion
+
+- C03-01 implements filesystem mutation plus relative, parent-relative, home-relative, and absolute path journeys. All five variants pass through the real Rust CLI and preserve exact bytes, SHA-256, mode, tool order, and result-before-continuation evidence.
+- C03-02 implements `ls`, `find`, and `grep` ordering, context, and long-line truncation journeys. All three variants pass through the real Rust CLI with raw tool results and provider requests retained.
+- C03-03 implements shell streaming, exit, timeout, cancellation, descendant cleanup, and the Windows PowerShell declaration. Observable ready files prevent empty startup updates from advancing cancellation, and cancelled output retains the final streamed text beside the abort result.
+- C03-04 uses a deterministic 2400×4800 PNG to exercise startup `@image` processing and raw MCP tool-result normalization. Both paths retain the original SHA-256 and prove the normalized MIME, 1000×2000 dimensions, coordinate hint, content order, and provider handoff.
+- Fresh gates passed with C03 16/16 through the real Rust product, manifest 19/19, syntax and diff checks, plus the complete planned tool and media package test set.
+- Baseline and formal C03 capture remain in Task 9B with the other reviewed hash-bound product shards.
+- Task 2: complete.
