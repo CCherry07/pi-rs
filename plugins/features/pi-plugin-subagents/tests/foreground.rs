@@ -15,7 +15,7 @@ use pi_session::{
     AgentSessionOptions, MultiSessionManager, PiPluginContext, PluginContextBinding,
     PreparedSessionGeneration, SessionError, SessionGenerationFactory, SessionGenerationRequest,
 };
-use pi_test_support::{ScriptedProvider, ScriptedProviderPlugin, ScriptedTurn};
+use pi_test_support::{ScriptedProvider, ScriptedProviderPlugin, ScriptedTurn, raw_json_value};
 use serde_json::{Value, json};
 
 type RecordedRuntimes = Arc<Mutex<std::collections::HashMap<String, PiRuntime>>>;
@@ -212,7 +212,7 @@ async fn invoke(root: &TestSession, name: &str, input: Value) -> pi_core::ToolRe
         tool.execute(
             context,
             ToolCallId::new(format!("test-{name}")),
-            input,
+            raw_json_value(&input),
             pi_plugin::ToolUpdateSink::channel().0,
         ),
     )
@@ -231,6 +231,10 @@ fn tool_text(result: &ToolResult) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn tool_details(result: &ToolResult) -> Value {
+    serde_json::from_str(result.details.as_ref().unwrap().get()).unwrap()
 }
 
 async fn root(
@@ -292,7 +296,7 @@ async fn wait_for_agent_state(root: &TestSession, agent_id: &str, expected: &str
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
     loop {
         let snapshot = invoke(root, "list_agents", json!({})).await;
-        if let Some(agent) = snapshot.details.as_ref().unwrap()["agents"]
+        if let Some(agent) = tool_details(&snapshot)["agents"]
             .as_array()
             .unwrap()
             .iter()
@@ -327,12 +331,12 @@ async fn native_commands_preserve_agent_control_without_desktop_state() {
         json!({"agent":"reviewer","task":"review task"}),
     )
     .await;
-    let id = spawn.details.as_ref().unwrap()["agentId"].as_str().unwrap();
-    let started = wait_for_agent_state(&root, id, "running").await;
-    assert_eq!(
-        started["childSessionId"],
-        spawn.details.as_ref().unwrap()["sessionId"]
-    );
+    let id = tool_details(&spawn)["agentId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let started = wait_for_agent_state(&root, &id, "running").await;
+    assert_eq!(started["childSessionId"], tool_details(&spawn)["sessionId"]);
 
     let stopped = root
         .current()
@@ -349,7 +353,7 @@ async fn native_commands_preserve_agent_control_without_desktop_state() {
         json!({"targets":[id],"timeoutMs":2000}),
     )
     .await;
-    wait_for_agent_state(&root, id, "interrupted").await;
+    wait_for_agent_state(&root, &id, "interrupted").await;
 
     let followed_up = root
         .current()
@@ -366,7 +370,7 @@ async fn native_commands_preserve_agent_control_without_desktop_state() {
         json!({"targets":[id],"timeoutMs":2000}),
     )
     .await;
-    let completed = wait_for_agent_state(&root, id, "idle").await;
+    let completed = wait_for_agent_state(&root, &id, "idle").await;
     assert_eq!(completed["childSessionId"], started["childSessionId"]);
     assert_no_desktop_widgets(&root);
     manager.shutdown().await.unwrap();
@@ -386,7 +390,10 @@ async fn native_commands_reject_foreign_agents_and_reload_restores_ownership() {
         json!({"agent":"reviewer","task":"wait"}),
     )
     .await;
-    let id = spawn.details.as_ref().unwrap()["agentId"].as_str().unwrap();
+    let id = tool_details(&spawn)["agentId"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let other = manager
         .create_session(pi_session::CreateSessionOptions::new(
             directory.path(),
@@ -404,7 +411,7 @@ async fn native_commands_reject_foreign_agents_and_reload_restores_ownership() {
         .unwrap_err();
     assert!(error.to_string().contains("not a direct child"));
     root.reload().await.unwrap();
-    let restored = wait_for_agent_state(&root, id, "interrupted").await;
+    let restored = wait_for_agent_state(&root, &id, "interrupted").await;
     assert_eq!(restored["id"], id);
     root.current()
         .prompt(pi_session::SessionInput::new(format!(
@@ -414,7 +421,7 @@ async fn native_commands_reject_foreign_agents_and_reload_restores_ownership() {
         .await
         .unwrap();
     invoke(&root, "interrupt_agent", json!({"target":id})).await;
-    wait_for_agent_state(&root, id, "interrupted").await;
+    wait_for_agent_state(&root, &id, "interrupted").await;
     assert_no_desktop_widgets(&root);
     manager.shutdown().await.unwrap();
 }
@@ -435,7 +442,7 @@ async fn spawn_wait_message_and_followup_reuse_one_agent_session() {
         json!({"agent":"reviewer","task":"review once"}),
     )
     .await;
-    let details = spawn.details.as_ref().unwrap();
+    let details = tool_details(&spawn);
     let agent_id = details["agentId"].as_str().unwrap().to_string();
     let isolated_session_id = details["isolatedSessionId"].as_str().unwrap().to_string();
     let spawned_session_id = details["sessionId"].as_str().unwrap().to_string();
@@ -451,16 +458,13 @@ async fn spawn_wait_message_and_followup_reuse_one_agent_session() {
         json!({"targets":[agent_id],"mode":"all","timeoutMs":2000}),
     )
     .await;
+    assert_eq!(tool_details(&first)["agents"][0]["state"], "idle");
     assert_eq!(
-        first.details.as_ref().unwrap()["agents"][0]["state"],
-        "idle"
-    );
-    assert_eq!(
-        first.details.as_ref().unwrap()["agents"][0]["lastReport"]["summary"],
+        tool_details(&first)["agents"][0]["lastReport"]["summary"],
         "first review"
     );
     assert_eq!(
-        first.details.as_ref().unwrap()["agents"][0]["lastReport"]["outcome"],
+        tool_details(&first)["agents"][0]["lastReport"]["outcome"],
         "succeeded"
     );
     let first_text = tool_text(&first);
@@ -469,7 +473,7 @@ async fn spawn_wait_message_and_followup_reuse_one_agent_session() {
     assert!(first_text.contains("State: idle"));
     assert!(first_text.contains("Outcome: succeeded"));
     assert!(first_text.contains("Summary: first review"));
-    let child_session_id = first.details.as_ref().unwrap()["agents"][0]["childSessionId"]
+    let child_session_id = tool_details(&first)["agents"][0]["childSessionId"]
         .as_str()
         .unwrap()
         .to_string();
@@ -481,7 +485,7 @@ async fn spawn_wait_message_and_followup_reuse_one_agent_session() {
         json!({"target":agent_id,"message":"preserve this context"}),
     )
     .await;
-    assert_eq!(sent.details.as_ref().unwrap()["acceptedAs"], "mailbox");
+    assert_eq!(tool_details(&sent)["acceptedAs"], "mailbox");
     let sent_text = tool_text(&sent);
     assert!(sent_text.contains(&format!("Target: {agent_id}")));
     assert!(sent_text.contains("Delivery: mailbox"));
@@ -491,7 +495,7 @@ async fn spawn_wait_message_and_followup_reuse_one_agent_session() {
         json!({"target":agent_id,"task":"review again"}),
     )
     .await;
-    assert_eq!(follow.details.as_ref().unwrap()["started"], true);
+    assert_eq!(tool_details(&follow)["started"], true);
     let follow_text = tool_text(&follow);
     assert!(follow_text.contains(&format!("Agent ID: {agent_id}")));
     assert!(follow_text.contains("Follow-up started a new turn"));
@@ -502,11 +506,11 @@ async fn spawn_wait_message_and_followup_reuse_one_agent_session() {
     )
     .await;
     assert_eq!(
-        second.details.as_ref().unwrap()["agents"][0]["lastReport"]["summary"],
+        tool_details(&second)["agents"][0]["lastReport"]["summary"],
         "second review"
     );
     assert_eq!(
-        second.details.as_ref().unwrap()["agents"][0]["childSessionId"],
+        tool_details(&second)["agents"][0]["childSessionId"],
         child_session_id
     );
     let child_provider = providers
@@ -523,13 +527,7 @@ async fn spawn_wait_message_and_followup_reuse_one_agent_session() {
     );
 
     let list = invoke(&root, "list_agents", json!({})).await;
-    assert_eq!(
-        list.details.as_ref().unwrap()["agents"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
+    assert_eq!(tool_details(&list)["agents"].as_array().unwrap().len(), 1);
     let list_text = tool_text(&list);
     assert!(list_text.contains(&format!("Agent ID: {agent_id}")));
     assert!(list_text.contains(&format!("Child session ID: {child_session_id}")));
@@ -569,13 +567,14 @@ async fn child_message_sent_before_parent_wait_is_not_lost() {
         json!({"agent":"reviewer","task":"hold child open","detached":true}),
     )
     .await;
-    let agent_id = spawn.details.as_ref().unwrap()["agentId"]
+    let agent_id = tool_details(&spawn)["agentId"]
         .as_str()
         .unwrap()
         .to_string();
-    let child_session_id = spawn.details.as_ref().unwrap()["sessionId"]
+    let child_session_id = tool_details(&spawn)["sessionId"]
         .as_str()
-        .unwrap();
+        .unwrap()
+        .to_string();
     let child = manager
         .sessions()
         .into_iter()
@@ -591,13 +590,11 @@ async fn child_message_sent_before_parent_wait_is_not_lost() {
         json!({"target":"parent","message":"CHILD_READY"}),
     )
     .await;
-    let event_id = sent.details.as_ref().unwrap()["eventRecordId"]
+    let event_id = tool_details(&sent)["eventRecordId"]
         .as_str()
         .unwrap()
         .to_string();
-    let event_seq = sent.details.as_ref().unwrap()["eventRecordSeq"]
-        .as_u64()
-        .unwrap();
+    let event_seq = tool_details(&sent)["eventRecordSeq"].as_u64().unwrap();
 
     // This deliberately begins after send_message has returned. The old
     // process-local waiter split routed the message away from wait_agent and
@@ -608,7 +605,7 @@ async fn child_message_sent_before_parent_wait_is_not_lost() {
         json!({"targets":[agent_id],"mode":"any","timeoutMs":200}),
     )
     .await;
-    let details = waited.details.as_ref().unwrap();
+    let details = tool_details(&waited);
     assert!(format!("{:?}", waited.content).contains("CHILD_READY"));
     assert_eq!(details["state"], "ready");
     assert_eq!(details["messages"][0]["id"], event_id);
@@ -621,7 +618,7 @@ async fn child_message_sent_before_parent_wait_is_not_lost() {
         json!({"targets":[agent_id],"mode":"any","timeoutMs":0}),
     )
     .await;
-    assert_eq!(repeated.details.as_ref().unwrap()["timedOut"], true);
+    assert_eq!(tool_details(&repeated)["timedOut"], true);
 
     let record = root
         .current()
@@ -656,13 +653,14 @@ async fn child_message_to_an_idle_parent_is_durable_before_projection() {
         json!({"agent":"reviewer","task":"hold child open","detached":true}),
     )
     .await;
-    let agent_id = spawn.details.as_ref().unwrap()["agentId"]
+    let agent_id = tool_details(&spawn)["agentId"]
         .as_str()
         .unwrap()
         .to_string();
-    let child_session_id = spawn.details.as_ref().unwrap()["sessionId"]
+    let child_session_id = tool_details(&spawn)["sessionId"]
         .as_str()
-        .unwrap();
+        .unwrap()
+        .to_string();
     let child = manager
         .sessions()
         .into_iter()
@@ -679,9 +677,10 @@ async fn child_message_to_an_idle_parent_is_durable_before_projection() {
         json!({"target":"parent","message":"WAKE_IDLE_PARENT"}),
     )
     .await;
-    let event_id = sent.details.as_ref().unwrap()["eventRecordId"]
+    let event_id = tool_details(&sent)["eventRecordId"]
         .as_str()
-        .unwrap();
+        .unwrap()
+        .to_string();
     assert!(
         root.current()
             .history()
@@ -707,13 +706,14 @@ async fn parent_message_sent_before_child_wait_is_not_lost() {
         json!({"agent":"reviewer","task":"hold child open","detached":true}),
     )
     .await;
-    let agent_id = spawn.details.as_ref().unwrap()["agentId"]
+    let agent_id = tool_details(&spawn)["agentId"]
         .as_str()
         .unwrap()
         .to_string();
-    let child_session_id = spawn.details.as_ref().unwrap()["sessionId"]
+    let child_session_id = tool_details(&spawn)["sessionId"]
         .as_str()
-        .unwrap();
+        .unwrap()
+        .to_string();
     let child = manager
         .sessions()
         .into_iter()
@@ -726,9 +726,10 @@ async fn parent_message_sent_before_child_wait_is_not_lost() {
         json!({"target":agent_id,"message":"PARENT_READY"}),
     )
     .await;
-    let event_id = sent.details.as_ref().unwrap()["eventRecordId"]
+    let event_id = tool_details(&sent)["eventRecordId"]
         .as_str()
-        .unwrap();
+        .unwrap()
+        .to_string();
 
     let waited = invoke(
         &TestSession {
@@ -739,7 +740,7 @@ async fn parent_message_sent_before_child_wait_is_not_lost() {
         json!({"targets":["parent"],"mode":"any","timeoutMs":200}),
     )
     .await;
-    let details = waited.details.as_ref().unwrap();
+    let details = tool_details(&waited);
     assert!(format!("{:?}", waited.content).contains("PARENT_READY"));
     assert_eq!(details["state"], "ready");
     assert_eq!(details["messages"][0]["id"], event_id);
@@ -765,7 +766,7 @@ async fn interrupt_stops_only_the_active_turn_and_agent_remains_reusable() {
         json!({"agent":"reviewer","task":"wait"}),
     )
     .await;
-    let agent_id = spawn.details.as_ref().unwrap()["agentId"]
+    let agent_id = tool_details(&spawn)["agentId"]
         .as_str()
         .unwrap()
         .to_string();
@@ -776,7 +777,7 @@ async fn interrupt_stops_only_the_active_turn_and_agent_remains_reusable() {
         json!({"target":agent_id,"message":"steer while active"}),
     )
     .await;
-    assert_eq!(sent.details.as_ref().unwrap()["acceptedAs"], "steer");
+    assert_eq!(tool_details(&sent)["acceptedAs"], "steer");
     let cancellation = invoke(&root, "interrupt_agent", json!({"target":agent_id})).await;
     assert!(tool_text(&cancellation).contains(&format!("Agent ID: {agent_id}")));
     let interrupted = invoke(
@@ -786,7 +787,7 @@ async fn interrupt_stops_only_the_active_turn_and_agent_remains_reusable() {
     )
     .await;
     assert_eq!(
-        interrupted.details.as_ref().unwrap()["agents"][0]["state"],
+        tool_details(&interrupted)["agents"][0]["state"],
         "interrupted"
     );
     assert!(tool_text(&interrupted).contains("State: interrupted"));
@@ -797,17 +798,14 @@ async fn interrupt_stops_only_the_active_turn_and_agent_remains_reusable() {
         json!({"target":agent_id,"task":"continue"}),
     )
     .await;
-    assert_eq!(follow.details.as_ref().unwrap()["started"], true);
+    assert_eq!(tool_details(&follow)["started"], true);
     let followup_message = invoke(
         &root,
         "send_message",
         json!({"target":agent_id,"message":"steer the follow-up"}),
     )
     .await;
-    assert_eq!(
-        followup_message.details.as_ref().unwrap()["acceptedAs"],
-        "steer"
-    );
+    assert_eq!(tool_details(&followup_message)["acceptedAs"], "steer");
     invoke(&root, "interrupt_agent", json!({"target":agent_id})).await;
     let second_interrupted = invoke(
         &root,
@@ -816,7 +814,7 @@ async fn interrupt_stops_only_the_active_turn_and_agent_remains_reusable() {
     )
     .await;
     assert_eq!(
-        second_interrupted.details.as_ref().unwrap()["agents"][0]["state"],
+        tool_details(&second_interrupted)["agents"][0]["state"],
         "interrupted"
     );
     let final_follow = invoke(
@@ -825,19 +823,16 @@ async fn interrupt_stops_only_the_active_turn_and_agent_remains_reusable() {
         json!({"target":agent_id,"task":"finish"}),
     )
     .await;
-    assert_eq!(final_follow.details.as_ref().unwrap()["started"], true);
+    assert_eq!(tool_details(&final_follow)["started"], true);
     let recovered = invoke(
         &root,
         "wait_agent",
         json!({"targets":[agent_id],"timeoutMs":2000}),
     )
     .await;
+    assert_eq!(tool_details(&recovered)["agents"][0]["state"], "idle");
     assert_eq!(
-        recovered.details.as_ref().unwrap()["agents"][0]["state"],
-        "idle"
-    );
-    assert_eq!(
-        recovered.details.as_ref().unwrap()["agents"][0]["lastReport"]["summary"],
+        tool_details(&recovered)["agents"][0]["lastReport"]["summary"],
         "recovered follow-up"
     );
     manager.shutdown().await.unwrap();
@@ -859,11 +854,8 @@ async fn wait_any_is_a_race_and_wait_all_is_a_barrier() {
             json!({"agent":"reviewer","task":"right"}),
         )
     );
-    let left_id = left.details.as_ref().unwrap()["agentId"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let right_id = right.details.as_ref().unwrap()["agentId"]
+    let left_id = tool_details(&left)["agentId"].as_str().unwrap().to_string();
+    let right_id = tool_details(&right)["agentId"]
         .as_str()
         .unwrap()
         .to_string();
@@ -875,15 +867,15 @@ async fn wait_any_is_a_race_and_wait_all_is_a_barrier() {
         json!({"targets":[left_id,right_id],"mode":"any","timeoutMs":2000}),
     )
     .await;
-    assert_eq!(raced.details.as_ref().unwrap()["state"], "ready");
-    let states = raced.details.as_ref().unwrap()["agents"]
+    assert_eq!(tool_details(&raced)["state"], "ready");
+    let states = tool_details(&raced)["agents"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|agent| agent["state"].as_str().unwrap())
+        .map(|agent| agent["state"].as_str().unwrap().to_string())
         .collect::<Vec<_>>();
-    assert!(states.contains(&"interrupted"));
-    assert!(states.contains(&"running"));
+    assert!(states.iter().any(|state| state == "interrupted"));
+    assert!(states.iter().any(|state| state == "running"));
 
     invoke(&root, "interrupt_agent", json!({"target":right_id})).await;
     let barrier = invoke(
@@ -892,9 +884,9 @@ async fn wait_any_is_a_race_and_wait_all_is_a_barrier() {
         json!({"targets":[left_id,right_id],"mode":"all","timeoutMs":2000}),
     )
     .await;
-    assert_eq!(barrier.details.as_ref().unwrap()["state"], "ready");
+    assert_eq!(tool_details(&barrier)["state"], "ready");
     assert!(
-        barrier.details.as_ref().unwrap()["agents"]
+        tool_details(&barrier)["agents"]
             .as_array()
             .unwrap()
             .iter()
@@ -918,7 +910,7 @@ async fn completed_reports_are_bounded_before_entering_the_parent_context() {
         json!({"agent":"reviewer","task":"return a large report"}),
     )
     .await;
-    let agent_id = spawn.details.as_ref().unwrap()["agentId"]
+    let agent_id = tool_details(&spawn)["agentId"]
         .as_str()
         .unwrap()
         .to_string();
@@ -929,7 +921,7 @@ async fn completed_reports_are_bounded_before_entering_the_parent_context() {
         json!({"targets":[agent_id],"mode":"all","timeoutMs":2000}),
     )
     .await;
-    let report = &completed.details.as_ref().unwrap()["agents"][0]["lastReport"];
+    let report = &tool_details(&completed)["agents"][0]["lastReport"];
     let summary = report["summary"].as_str().unwrap();
     assert_eq!(report["truncated"], true);
     assert!(summary.ends_with('…'));
@@ -961,9 +953,10 @@ async fn profile_without_model_or_thinking_inherits_the_parent_selection() {
         }),
     )
     .await;
-    let child_session_id = spawn.details.as_ref().unwrap()["sessionId"]
+    let child_session_id = tool_details(&spawn)["sessionId"]
         .as_str()
-        .unwrap();
+        .unwrap()
+        .to_string();
     let child = manager
         .sessions()
         .into_iter()
@@ -1004,8 +997,11 @@ async fn spawn_fork_turns_keeps_only_the_requested_recent_parent_turns() {
         }),
     )
     .await;
-    let id = spawn.details.as_ref().unwrap()["agentId"].as_str().unwrap();
-    wait_for_agent_state(&root, id, "idle").await;
+    let id = tool_details(&spawn)["agentId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    wait_for_agent_state(&root, &id, "idle").await;
 
     let child_request = providers
         .lock()
@@ -1042,9 +1038,10 @@ async fn completed_reports_join_the_parent_context_unless_detached() {
         json!({"agent":"reviewer","task":"join this result"}),
     )
     .await;
-    let joined_id = joined.details.as_ref().unwrap()["agentId"]
+    let joined_id = tool_details(&joined)["agentId"]
         .as_str()
-        .unwrap();
+        .unwrap()
+        .to_string();
 
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
     loop {
@@ -1069,14 +1066,15 @@ async fn completed_reports_join_the_parent_context_unless_detached() {
         json!({"agent":"reviewer","task":"do not join this result","detached":true}),
     )
     .await;
-    let detached_id = detached.details.as_ref().unwrap()["agentId"]
+    let detached_id = tool_details(&detached)["agentId"]
         .as_str()
         .unwrap()
         .to_string();
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
     loop {
         let snapshot = invoke(&root, "list_agents", json!({})).await;
-        let detached = snapshot.details.as_ref().unwrap()["agents"]
+        let snapshot_details = tool_details(&snapshot);
+        let detached = snapshot_details["agents"]
             .as_array()
             .unwrap()
             .iter()
@@ -1110,21 +1108,15 @@ async fn launches_over_the_root_concurrency_limit_queue_and_start_fifo() {
         )
         .await;
         ids.push(
-            spawn.details.as_ref().unwrap()["agentId"]
+            tool_details(&spawn)["agentId"]
                 .as_str()
                 .unwrap()
                 .to_string(),
         );
     }
     let snapshot = invoke(&root, "list_agents", json!({})).await;
-    assert_eq!(
-        snapshot.details.as_ref().unwrap()["agents"][8]["state"],
-        "queued"
-    );
-    assert_eq!(
-        snapshot.details.as_ref().unwrap()["agents"][9]["state"],
-        "queued"
-    );
+    assert_eq!(tool_details(&snapshot)["agents"][8]["state"], "queued");
+    assert_eq!(tool_details(&snapshot)["agents"][9]["state"], "queued");
 
     invoke(&root, "interrupt_agent", json!({"target":ids[0]})).await;
     invoke(
@@ -1137,8 +1129,8 @@ async fn launches_over_the_root_concurrency_limit_queue_and_start_fifo() {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
     loop {
         let snapshot = invoke(&root, "list_agents", json!({})).await;
-        if snapshot.details.as_ref().unwrap()["agents"][8]["state"] == "running"
-            && snapshot.details.as_ref().unwrap()["agents"][9]["state"] == "queued"
+        if tool_details(&snapshot)["agents"][8]["state"] == "running"
+            && tool_details(&snapshot)["agents"][9]["state"] == "queued"
         {
             break;
         }
@@ -1159,7 +1151,7 @@ async fn launches_over_the_root_concurrency_limit_queue_and_start_fifo() {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
     loop {
         let snapshot = invoke(&root, "list_agents", json!({})).await;
-        if snapshot.details.as_ref().unwrap()["agents"][9]["state"] == "running" {
+        if tool_details(&snapshot)["agents"][9]["state"] == "running" {
             break;
         }
         assert!(
@@ -1194,11 +1186,11 @@ async fn process_restart_reattaches_completed_agent_for_a_new_turn() {
         json!({"agent":"reviewer","task":"finish once","detached":true}),
     )
     .await;
-    let agent_id = spawn.details.as_ref().unwrap()["agentId"]
+    let agent_id = tool_details(&spawn)["agentId"]
         .as_str()
         .unwrap()
         .to_string();
-    let child_session_id = spawn.details.as_ref().unwrap()["sessionId"]
+    let child_session_id = tool_details(&spawn)["sessionId"]
         .as_str()
         .unwrap()
         .to_string();
@@ -1209,7 +1201,7 @@ async fn process_restart_reattaches_completed_agent_for_a_new_turn() {
     )
     .await;
     assert_eq!(
-        first.details.as_ref().unwrap()["agents"][0]["lastReport"]["summary"],
+        tool_details(&first)["agents"][0]["lastReport"]["summary"],
         "before restart"
     );
     manager.shutdown().await.unwrap();
@@ -1271,21 +1263,15 @@ async fn process_restart_interrupts_running_turn_but_replays_queued_launches_onl
         )
         .await;
         ids.push(
-            spawn.details.as_ref().unwrap()["agentId"]
+            tool_details(&spawn)["agentId"]
                 .as_str()
                 .unwrap()
                 .to_string(),
         );
     }
     let before = invoke(&root, "list_agents", json!({})).await;
-    assert_eq!(
-        before.details.as_ref().unwrap()["agents"][0]["state"],
-        "running"
-    );
-    assert_eq!(
-        before.details.as_ref().unwrap()["agents"][8]["state"],
-        "queued"
-    );
+    assert_eq!(tool_details(&before)["agents"][0]["state"], "running");
+    assert_eq!(tool_details(&before)["agents"][8]["state"], "queued");
 
     // Drop without lifecycle shutdown to leave the last durable running/queued
     // checkpoints exactly as a terminated process would.

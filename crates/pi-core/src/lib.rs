@@ -9,6 +9,7 @@ pub mod json;
 mod message;
 mod model;
 mod model_operations;
+mod serde_support;
 pub mod session;
 mod stream;
 mod tool;

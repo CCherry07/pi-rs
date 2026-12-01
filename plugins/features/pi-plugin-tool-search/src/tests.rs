@@ -10,7 +10,7 @@ fn spec(name: &str, description: &str, parameters: Value) -> ToolSpec {
         name: name.into(),
         label: name.into(),
         description: description.into(),
-        parameters,
+        parameters: raw_json(parameters),
         execution_mode: ToolExecutionMode::Parallel,
         prompt_snippet: None,
         prompt_guidelines: Vec::new(),
@@ -48,8 +48,15 @@ fn context(candidates: Vec<ToolInfo>) -> ToolContext {
 async fn execute(context: ToolContext, input: Value) -> Result<ToolResult, ToolError> {
     let (updates, _) = ToolUpdateSink::channel();
     tool_search_tool()
-        .execute(context, ToolCallId::new("search"), input, updates)
+        .execute(context, ToolCallId::new("search"), raw_json(input), updates)
         .await
+}
+
+fn details(result: &ToolResult) -> Option<Value> {
+    result
+        .details
+        .as_ref()
+        .map(|value| serde_json::from_str(value.get()).unwrap())
 }
 
 fn text(result: &ToolResult) -> String {
@@ -314,7 +321,7 @@ async fn search_requests_ranked_additions_without_session_capabilities() {
         "Loaded 1 tool. They are available from your next call:\n- mcp__docs__search: Search the docs."
     );
     assert_eq!(
-        result.details,
+        details(&result),
         Some(json!({"loaded":["mcp__docs__search"]}))
     );
     assert_eq!(
@@ -342,7 +349,7 @@ async fn search_uses_default_limit_and_does_not_expand_an_empty_catalog() {
         .await
         .unwrap();
     assert_eq!(text(&result), "No matching tools found.");
-    assert_eq!(result.details, Some(json!({"loaded":[]})));
+    assert_eq!(details(&result), Some(json!({"loaded":[]})));
     assert_eq!(result.added_tool_names, Some(Vec::new()));
 }
 
@@ -360,9 +367,10 @@ async fn search_rejects_bad_input_and_accepts_large_integral_limits() {
         json!({"query":"x","limit":"8"}),
         json!({"query":"x","limit":null}),
     ] {
+        let raw = raw_json(input.clone());
         assert!(
             matches!(
-                tool_search_tool().validate_arguments(&input),
+                tool_search_tool().validate_arguments(&raw),
                 Err(ToolError::InvalidArguments(_))
             ),
             "{input}"

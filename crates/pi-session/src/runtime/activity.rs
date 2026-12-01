@@ -8,9 +8,9 @@ use super::PromptOutcome;
 use super::selection_intent::ToolSelection;
 use crate::runtime::events::AgentSessionEventHub;
 use crate::{
-    AgentMessage, LaneRecord, LaneRecordEntry, MAIN_LANE, NewLaneRecord, OperationError,
-    OperationIntent, OperationOutcome, SessionEntry, SessionRecord, SessionStore, next_unique_id,
-    now_ms,
+    AgentMessage, LaneRecordEntry, MAIN_LANE, NewLaneRecord, OperationError, OperationIntent,
+    OperationOutcome, SessionEntry, SessionStore, SharedLaneRecord, SharedSessionEntry,
+    SharedSessionRecord, next_unique_id, now_ms,
 };
 use pi_runtime::QueuedTextOutcome;
 use tokio::sync::watch;
@@ -19,7 +19,7 @@ mod queue;
 
 use crate::{ProvisionedEntry, QueueKind, QueueSnapshot, SessionError};
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct PendingSessionMessage {
     kind: Option<QueueKind>,
     run_id: Option<String>,
@@ -33,6 +33,20 @@ struct PendingSessionMessage {
     /// Delivery has started, so hide it from the editable queue. Keep its
     /// provisioned identity pending until the final hook-patched message commits.
     started: bool,
+}
+
+impl PendingSessionMessage {
+    fn try_clone(&self) -> Result<Self, SessionError> {
+        Ok(Self {
+            kind: self.kind,
+            run_id: self.run_id.clone(),
+            display_text: self.display_text.clone(),
+            message: clone_message(&self.message)?,
+            target: self.target.clone(),
+            deliver_on_prompt: self.deliver_on_prompt,
+            started: self.started,
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -170,9 +184,9 @@ impl SessionActivity {
     ) -> Result<String, SessionError> {
         let message = Message::User(user_message);
         let wire = if display == text {
-            AgentMessage::from(message.clone())
+            agent_message(clone_message(&message)?)?
         } else {
-            AgentMessage::with_display_text(message.clone(), display)?
+            AgentMessage::with_display_text(clone_message(&message)?, display)?
         };
         self.begin_run(generation, vec![(message, wire, display.to_owned())])
     }
@@ -192,13 +206,13 @@ impl SessionActivity {
             messages
                 .iter()
                 .map(|message| {
-                    (
-                        message.clone(),
-                        AgentMessage::from(message.clone()),
+                    Ok((
+                        clone_message(message)?,
+                        agent_message(clone_message(message)?)?,
                         message_display_text(message),
-                    )
+                    ))
                 })
-                .collect(),
+                .collect::<Result<Vec<_>, SessionError>>()?,
         )
     }
 
@@ -222,7 +236,7 @@ impl SessionActivity {
                 message,
                 target: ProvisionedEntry {
                     id: next_unique_id("entry"),
-                    entry: SessionEntry::message(wire),
+                    entry: Arc::new(SessionEntry::message(wire)),
                 },
                 deliver_on_prompt: false,
                 started: false,
@@ -231,7 +245,7 @@ impl SessionActivity {
         self.store.append_record(NewLaneRecord {
             id: run_id.clone(),
             lane: MAIN_LANE.to_string(),
-            record: LaneRecordEntry::OperationStarted {
+            record: Arc::new(LaneRecordEntry::OperationStarted {
                 source_leaf_id: self.store.leaf_id(),
                 intent: OperationIntent::Run {
                     original_prompt,
@@ -239,7 +253,7 @@ impl SessionActivity {
                     system_prompt_override: None,
                     resume_data: None,
                 },
-            },
+            }),
         })?;
         state.active_run = Some(ActiveSessionRun {
             id: run_id.clone(),
@@ -257,10 +271,7 @@ impl SessionActivity {
         kind: QueueKind,
     ) -> Result<PromptOutcome, SessionError> {
         let display_text = message_display_text(&message);
-        let entry = match &message {
-            Message::Custom(custom) => SessionEntry::custom_message(custom),
-            _ => SessionEntry::message(message.clone()),
-        };
+        let entry = shared_entry_for_message(&message)?;
         self.enqueue(
             agent,
             None,
@@ -297,9 +308,9 @@ impl SessionActivity {
         }
         let message = Message::User(input_user_message(&text, &images, now_ms()));
         let wire = if display_text == text {
-            AgentMessage::from(message.clone())
+            agent_message(clone_message(&message)?)?
         } else {
-            AgentMessage::with_display_text(message.clone(), &display_text)?
+            AgentMessage::with_display_text(clone_message(&message)?, &display_text)?
         };
         self.enqueue(
             agent,
@@ -308,7 +319,7 @@ impl SessionActivity {
                 kind,
                 display_text,
                 message,
-                entry: SessionEntry::message(wire),
+                entry: Arc::new(SessionEntry::message(wire)),
             },
         )
     }
@@ -353,7 +364,7 @@ impl SessionActivity {
             kind: Some(input.kind),
             run_id,
             display_text: input.display_text,
-            message: input.message.clone(),
+            message: clone_message(&input.message)?,
             target,
             deliver_on_prompt: input.kind != QueueKind::NextRun,
             started: false,
@@ -401,22 +412,22 @@ impl SessionActivity {
             entries.push(NewLaneRecord {
                 id: next_unique_id("queue-cancel"),
                 lane: MAIN_LANE.into(),
-                record: LaneRecordEntry::QueueCancelled {
+                record: Arc::new(LaneRecordEntry::QueueCancelled {
                     run_id: None,
                     entry_id: item.target.id.clone(),
-                },
+                }),
             });
-            let mut item = item.clone();
+            let mut item = item.try_clone()?;
             item.target.id = next_unique_id("entry");
             item.run_id = Some(run_id.clone());
             entries.push(NewLaneRecord {
                 id: next_unique_id("queue"),
                 lane: MAIN_LANE.into(),
-                record: LaneRecordEntry::QueueEnqueued {
+                record: Arc::new(LaneRecordEntry::QueueEnqueued {
                     queue: item.kind.expect("idle input has a queue"),
                     run_id: Some(run_id.clone()),
                     target: item.target.clone(),
-                },
+                }),
             });
             pending.push(item);
         }
@@ -425,12 +436,16 @@ impl SessionActivity {
         }
         self.store.append_records_batch(entries)?;
         state.recovered_queue.retain(|item| !item.deliver_on_prompt);
+        let retained = pending
+            .iter()
+            .map(PendingSessionMessage::try_clone)
+            .collect::<Result<Vec<_>, _>>()?;
         state
             .active_run
             .as_mut()
             .expect("admitted run")
             .pending
-            .extend(pending.clone());
+            .extend(retained);
         // Only the journal identities/run association changed; the ordered
         // steering/follow-up lists are still the same pending input.
         self.events
@@ -537,18 +552,15 @@ impl SessionActivity {
             let pending = &run.pending[index];
             let mut target = pending.target.clone();
             if !pending_message_equivalent(pending, message) {
-                target.entry = match message {
-                    Message::Custom(custom) => SessionEntry::custom_message(custom),
-                    message => SessionEntry::message(message.clone()),
-                };
+                target.entry = shared_entry_for_message(message)?;
                 {
                     self.store.append_record(NewLaneRecord {
                         id: next_unique_id("message-replacement"),
                         lane: MAIN_LANE.to_string(),
-                        record: LaneRecordEntry::WriteDeferred {
+                        record: Arc::new(LaneRecordEntry::WriteDeferred {
                             run_id: run.id.clone(),
                             target: target.clone(),
-                        },
+                        }),
                     })?;
                 }
             }
@@ -559,19 +571,18 @@ impl SessionActivity {
                 (pending.kind.is_some() && !pending.started).then(|| state.queue_snapshot()),
             )
         } else {
-            let entry = match message {
-                Message::Custom(custom) => SessionEntry::custom_message(custom),
-                message => SessionEntry::message(message.clone()),
-            };
+            let entry = shared_entry_for_message(message)?;
             if let Some(selection) = selection {
                 // The tool result and loadout share the normal journal batch.
                 // A resumed or branched session restores the selection record,
                 // never an inferred union of historical tool-result metadata.
-                let mut records = self.store.append_batch_records(vec![entry, selection])?;
+                let mut records = self
+                    .store
+                    .append_shared_batch_records([entry, Arc::new(selection)])?;
                 configuration = records.pop();
                 (records.pop().expect("message batch has a result"), None)
             } else {
-                (self.store.append_session_record(entry)?, None)
+                (self.store.append_shared_session_record(entry)?, None)
             }
         };
         if let Message::Assistant(message) = message {
@@ -616,10 +627,10 @@ impl SessionActivity {
             .map(|item| NewLaneRecord {
                 id: next_unique_id("queue-cancel"),
                 lane: MAIN_LANE.to_string(),
-                record: LaneRecordEntry::QueueCancelled {
+                record: Arc::new(LaneRecordEntry::QueueCancelled {
                     run_id: item.run_id.clone(),
                     entry_id: item.target.id.clone(),
-                },
+                }),
             });
         let ids = |kind| {
             activity
@@ -737,11 +748,11 @@ impl SessionActivity {
         self.store.append_record(NewLaneRecord {
             id: next_unique_id("run-finish"),
             lane: MAIN_LANE.to_string(),
-            record: LaneRecordEntry::OperationFinished {
+            record: Arc::new(LaneRecordEntry::OperationFinished {
                 run_id: run_id.to_string(),
                 outcome,
                 error,
-            },
+            }),
         })?;
         Ok(())
     }
@@ -984,7 +995,7 @@ struct QueuedInput {
     kind: QueueKind,
     display_text: String,
     message: Message,
-    entry: SessionEntry,
+    entry: SharedSessionEntry,
 }
 
 /// Opaque identity captured before async input preprocessing.
@@ -1004,10 +1015,10 @@ impl RecoveredQueue {
 
     pub(super) fn recover(
         store: &SessionStore,
-        records: &[LaneRecord],
+        records: &[SharedLaneRecord],
         missing: Vec<ProvisionedEntry>,
     ) -> Result<Self, SessionError> {
-        let mut recovered = recover_pending_queue(store, records);
+        let mut recovered = recover_pending_queue(store, records)?;
         for item in &mut recovered {
             if item.run_id.is_some() {
                 requeue_for_next_run(store, item)?;
@@ -1018,7 +1029,7 @@ impl RecoveredQueue {
                 continue;
             }
             append_queue_enqueued(store, QueueKind::NextRun, None, &target)?;
-            if let Some(item) = pending_session_message(QueueKind::NextRun, None, target, None) {
+            if let Some(item) = pending_session_message(QueueKind::NextRun, None, target, None)? {
                 recovered.push(item);
             }
         }
@@ -1027,9 +1038,30 @@ impl RecoveredQueue {
 }
 
 pub(super) struct MessageCommit {
-    pub(super) entry: SessionRecord,
+    pub(super) entry: SharedSessionRecord,
     pub(super) queue: Option<QueueSnapshot>,
-    pub(super) configuration: Option<SessionRecord>,
+    pub(super) configuration: Option<SharedSessionRecord>,
+}
+
+fn clone_message(message: &Message) -> Result<Message, SessionError> {
+    match message {
+        Message::Assistant(message) => Ok(Message::Assistant(Arc::clone(message))),
+        Message::ToolResult(message) => Ok(Message::ToolResult(Arc::clone(message))),
+        Message::Custom(message) => Ok(Message::Custom(Arc::clone(message))),
+        Message::System(_) | Message::User(_) => Ok(message.clone()),
+    }
+}
+
+fn agent_message(message: Message) -> Result<AgentMessage, SessionError> {
+    AgentMessage::from_message(message).map_err(Into::into)
+}
+
+fn shared_entry_for_message(message: &Message) -> Result<SharedSessionEntry, SessionError> {
+    let entry = match message {
+        Message::Custom(custom) => SessionEntry::clone_custom_message(custom.as_ref()),
+        message => SessionEntry::message(agent_message(clone_message(message)?)?),
+    };
+    Ok(Arc::new(entry))
 }
 
 fn input_user_message(text: &str, images: &[ImageContent], timestamp_ms: i64) -> UserMessage {
@@ -1062,24 +1094,43 @@ fn message_display_text(message: &Message) -> String {
         .join("\n")
 }
 
+fn admitted_semantic_eq<T: PartialEq>(left: &T, right: &T) -> bool {
+    left == right
+}
+
 fn pending_message_matches(pending: &PendingSessionMessage, message: &Message) -> bool {
     match (&pending.message, message) {
         (Message::User(_), Message::User(_)) => true,
         // Tool fields on a caller-supplied pending system message are normalized
         // by the Agent. Retain its identity while committing the normalized value.
         (Message::System(expected), Message::System(actual)) => {
-            expected.content == actual.content
+            admitted_semantic_eq(&expected.content, &actual.content)
                 && expected.sections == actual.sections
                 && expected.timestamp_ms == actual.timestamp_ms
         }
-        _ => pending.message == *message,
+        (Message::Assistant(expected), Message::Assistant(actual)) => Arc::ptr_eq(expected, actual),
+        (Message::ToolResult(expected), Message::ToolResult(actual)) => {
+            Arc::ptr_eq(expected, actual)
+        }
+        (Message::Custom(expected), Message::Custom(actual)) => Arc::ptr_eq(expected, actual),
+        _ => false,
     }
 }
 
 fn pending_message_equivalent(pending: &PendingSessionMessage, message: &Message) -> bool {
     match (&pending.message, message) {
-        (Message::User(expected), Message::User(actual)) => expected.content == actual.content,
-        _ => pending.message == *message,
+        (Message::User(expected), Message::User(actual)) => {
+            admitted_semantic_eq(&expected.content, &actual.content)
+        }
+        (Message::System(expected), Message::System(actual)) => {
+            admitted_semantic_eq(expected, actual)
+        }
+        (Message::Assistant(expected), Message::Assistant(actual)) => Arc::ptr_eq(expected, actual),
+        (Message::ToolResult(expected), Message::ToolResult(actual)) => {
+            Arc::ptr_eq(expected, actual)
+        }
+        (Message::Custom(expected), Message::Custom(actual)) => Arc::ptr_eq(expected, actual),
+        _ => false,
     }
 }
 
@@ -1092,11 +1143,11 @@ fn append_queue_enqueued(
     store.append_record(NewLaneRecord {
         id: next_unique_id("queue"),
         lane: MAIN_LANE.to_string(),
-        record: LaneRecordEntry::QueueEnqueued {
+        record: Arc::new(LaneRecordEntry::QueueEnqueued {
             queue: kind,
             run_id,
             target: target.clone(),
-        },
+        }),
     })?;
     Ok(())
 }
@@ -1108,10 +1159,10 @@ fn requeue_for_next_run(
     store.append_record(NewLaneRecord {
         id: next_unique_id("queue-cancel"),
         lane: MAIN_LANE.to_string(),
-        record: LaneRecordEntry::QueueCancelled {
+        record: Arc::new(LaneRecordEntry::QueueCancelled {
             run_id: item.run_id.clone(),
             entry_id: item.target.id.clone(),
-        },
+        }),
     })?;
     item.target.id = next_unique_id("entry");
     item.run_id = None;
@@ -1123,12 +1174,14 @@ fn pending_session_message(
     run_id: Option<String>,
     target: ProvisionedEntry,
     timestamp_ms: Option<i64>,
-) -> Option<PendingSessionMessage> {
-    let (message, display_text) = match &target.entry {
+) -> Result<Option<PendingSessionMessage>, SessionError> {
+    let (message, display_text) = match target.entry.as_ref() {
         SessionEntry::Message(message_entry) => {
-            let message = message_entry.message.as_standard()?.clone();
+            let Some(message) = message_entry.message.as_standard().cloned() else {
+                return Ok(None);
+            };
             if !matches!(message, Message::User(_)) {
-                return None;
+                return Ok(None);
             }
             let display_text = message_entry
                 .message
@@ -1142,9 +1195,9 @@ fn pending_session_message(
             let display_text = message_display_text(&message);
             (message, display_text)
         }
-        _ => return None,
+        _ => return Ok(None),
     };
-    Some(PendingSessionMessage {
+    Ok(Some(PendingSessionMessage {
         kind: Some(kind),
         run_id,
         display_text,
@@ -1152,16 +1205,16 @@ fn pending_session_message(
         target,
         deliver_on_prompt: false,
         started: false,
-    })
+    }))
 }
 
 fn recover_pending_queue(
     store: &SessionStore,
-    records: &[LaneRecord],
-) -> Vec<PendingSessionMessage> {
+    records: &[SharedLaneRecord],
+) -> Result<Vec<PendingSessionMessage>, SessionError> {
     let cancelled = records
         .iter()
-        .filter_map(|record| match &record.record {
+        .filter_map(|record| match record.record.as_ref() {
             LaneRecordEntry::QueueCancelled { entry_id, .. } => Some(entry_id.as_str()),
             _ => None,
         })
@@ -1173,7 +1226,7 @@ fn recover_pending_queue(
                 queue,
                 run_id,
                 target,
-            } = &record.record
+            } = record.record.as_ref()
             else {
                 return None;
             };
@@ -1186,6 +1239,7 @@ fn recover_pending_queue(
                 target.clone(),
                 Some(record.timestamp_ms),
             )
+            .transpose()
         })
         .collect()
 }

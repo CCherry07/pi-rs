@@ -1,7 +1,7 @@
 //! Autonomous skill writes have provenance and read-before-write checks.
 use crate::curator::metadata::{self, Metadata};
 use crate::execution::HermesRunKind;
-use crate::{execution::ReviewObservations, store::HermesMemoryStore};
+use crate::{execution::ReviewObservations, parse_json, raw_json, store::HermesMemoryStore};
 use pi_core::ToolResult;
 use pi_plugin::{ToolContext, ToolError};
 use pi_utils::frontmatter::{FrontmatterStatus, parse_frontmatter};
@@ -14,7 +14,7 @@ use std::path::{Component, Path};
 fn error(message: impl Into<String>) -> ToolResult {
     let details = json!({"success":false,"error":message.into()});
     let mut result = ToolResult::error(details.to_string());
-    result.details = Some(details);
+    result.details = Some(raw_json(&details));
     result
 }
 
@@ -164,6 +164,8 @@ pub(crate) fn execute(
         if action == "create" {
             if let Some(path) = result
                 .details
+                .as_deref()
+                .and_then(|details| parse_json::<Value>(details).ok())
                 .as_ref()
                 .and_then(|v| v.get("path"))
                 .and_then(Value::as_str)
@@ -252,7 +254,7 @@ fn execute_inner(
             .collect::<Vec<_>>();
         let details = json!({"success":true,"skills":skills});
         let mut result = ToolResult::text(details.to_string());
-        result.details = Some(details);
+        result.details = Some(raw_json(&details));
         return Ok(result);
     }
     // Hermes accepts a complete SKILL.md. Adapt its frontmatter to Pi's owned document.
@@ -393,9 +395,12 @@ fn execute_inner(
                     .archive_locked(&document.name, "consolidation", Some(absorbed))
                     .map_err(io)?;
                 let mut result = changed("Skill archived after consolidation");
-                if let Some(details) = &mut result.details {
+                if let Some(details) = result.details.as_deref() {
+                    let mut details: Value = parse_json(details)
+                        .map_err(|error| ToolError::Execution(error.to_string()))?;
                     details["archiveId"] = json!(archive_id);
                     details["absorbedInto"] = json!(absorbed);
+                    result.details = Some(raw_json(&details));
                 }
                 return Ok(result);
             }
@@ -432,9 +437,12 @@ fn execute_inner(
     let mut result = normal(&input)?;
     if !result.is_error
         && action != "view"
-        && let Some(details) = &mut result.details
+        && let Some(details) = result.details.as_deref()
     {
+        let mut details: Value =
+            parse_json(details).map_err(|error| ToolError::Execution(error.to_string()))?;
         details["_change"] = json!(format!("Skill {action}"));
+        result.details = Some(raw_json(&details));
     }
     Ok(result)
 }
@@ -513,7 +521,7 @@ fn has_read(
 fn changed(label: &str) -> ToolResult {
     let details = json!({"success":true,"_change":label});
     let mut result = ToolResult::text(details.to_string());
-    result.details = Some(details);
+    result.details = Some(raw_json(&details));
     result
 }
 

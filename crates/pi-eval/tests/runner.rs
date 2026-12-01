@@ -18,7 +18,7 @@ use pi_sdk::{
     WorkspaceSnapshot,
 };
 use pi_session::MultiSessionManager;
-use pi_test_support::{ScriptedProvider, ScriptedProviderPlugin, ScriptedTurn};
+use pi_test_support::{ScriptedProvider, ScriptedProviderPlugin, ScriptedTurn, raw_json_value};
 use serde_json::{Value, json};
 
 #[derive(Clone)]
@@ -57,11 +57,11 @@ impl Tool for ReserveOrder {
             name: "reserve_order".into(),
             label: "Reserve an order".into(),
             description: "Reserves an order and records the reservation receipt.".into(),
-            parameters: json!({
+            parameters: raw_json_value(&json!({
                 "type": "object",
                 "properties": {"orderId": {"type": "string"}},
                 "required": ["orderId"]
-            }),
+            })),
             execution_mode: ToolExecutionMode::Sequential,
             prompt_snippet: None,
             prompt_guidelines: Vec::new(),
@@ -72,15 +72,17 @@ impl Tool for ReserveOrder {
         &self,
         context: ToolContext,
         _id: ToolCallId,
-        input: Value,
+        input: Arc<serde_json::value::RawValue>,
         _updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
+        let input: Value = serde_json::from_str(input.get())
+            .map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
         let receipt = json!({"orderId": input["orderId"], "status": "reserved"});
         std::fs::write(context.cwd().join("receipt.json"), receipt.to_string())
             .map_err(|error| ToolError::Execution(error.to_string()))?;
         Ok(ToolResult {
             structured_content: None,
-            details: Some(receipt.clone()),
+            details: Some(raw_json_value(&receipt)),
             ..ToolResult::text(receipt.to_string())
         })
     }
@@ -168,7 +170,7 @@ async fn domain_target_continues_after_tools_reloads_factories_and_persists_arti
                                     ScriptedTurn::ToolCalls(vec![ToolCall::new(
                                         "reserve-42",
                                         "reserve_order",
-                                        json!({"orderId": "ORD-42"}),
+                                        raw_json_value(&json!({"orderId": "ORD-42"})),
                                     )]),
                                     ScriptedTurn::Text("Reserved order ORD-42.".into()),
                                 ]
@@ -459,7 +461,7 @@ impl Tool for BlockingOrder {
         &self,
         context: ToolContext,
         _id: ToolCallId,
-        _input: Value,
+        _input: Arc<serde_json::value::RawValue>,
         _updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
         struct Cleanup {
@@ -513,7 +515,7 @@ async fn caller_cancellation_drains_blocked_tools_and_preserves_inflight_shutdow
                         ScriptedTurn::ToolCalls(vec![ToolCall::new(
                             "blocked-order",
                             "reserve_order",
-                            json!({"orderId": "ORD-42"}),
+                            raw_json_value(&json!({"orderId": "ORD-42"})),
                         )])
                     } else {
                         ScriptedTurn::Text("ready".into())

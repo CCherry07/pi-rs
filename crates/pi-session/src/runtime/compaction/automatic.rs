@@ -8,7 +8,7 @@ use super::{
     should_compact,
 };
 use crate::{
-    CompactionReason, SessionCompactFailedEvent, SessionEntry, SessionError, SessionRecord,
+    CompactionReason, SessionCompactFailedEvent, SessionEntry, SessionError, SharedSessionRecord,
 };
 
 #[derive(Clone, Copy)]
@@ -30,11 +30,11 @@ impl OverflowKind {
     }
 }
 
-fn predates_compaction(message: &AssistantMessage, entries: &[SessionRecord]) -> bool {
+fn predates_compaction(message: &AssistantMessage, entries: &[SharedSessionRecord]) -> bool {
     entries
         .iter()
         .rev()
-        .find(|record| matches!(record.entry, SessionEntry::Compaction(_)))
+        .find(|record| matches!(record.entry.as_ref(), SessionEntry::Compaction(_)))
         .is_some_and(|record| message.timestamp_ms <= record.timestamp_ms)
 }
 
@@ -57,7 +57,7 @@ impl AgentSession {
         if predates_compaction(message, &branch) {
             return Ok(None);
         }
-        let projection = crate::project_session_entries(&branch, self.context_updates.options());
+        let projection = crate::project_session_entries(&branch, self.context_updates.options())?;
         let projected_source = projection
             .iter()
             .rev()
@@ -72,7 +72,7 @@ impl AgentSession {
             .and_then(|id| branch.iter().position(|entry| entry.id == *id))
             .or_else(|| {
                 branch.iter().rposition(|record| {
-                    matches!(&record.entry,
+                    matches!(record.entry.as_ref(),
                 SessionEntry::Message(entry) if matches!(entry.message.as_standard(),
                     Some(Message::Assistant(value)) if value.as_ref() == message))
                 })
@@ -88,19 +88,23 @@ impl AgentSession {
                             matches!(message.as_standard(), Some(Message::Assistant(_)))
                         })
                 });
-                let latest_edit = after.iter().rev().find_map(|record| match &record.entry {
-                    SessionEntry::ContextEdit(edit) if edit.target_id == *id => Some(edit),
-                    _ => None,
-                });
+                let latest_edit =
+                    after
+                        .iter()
+                        .rev()
+                        .find_map(|record| match record.entry.as_ref() {
+                            SessionEntry::ContextEdit(edit) if edit.target_id == *id => Some(edit),
+                            _ => None,
+                        });
                 (
                     projected,
                     projected
-                        && !after
-                            .iter()
-                            .any(|record| matches!(record.entry, SessionEntry::ContextEdit(_))),
+                        && !after.iter().any(|record| {
+                            matches!(record.entry.as_ref(), SessionEntry::ContextEdit(_))
+                        }),
                     !after
                         .iter()
-                        .any(|record| matches!(record.entry, SessionEntry::Compaction(_)))
+                        .any(|record| matches!(record.entry.as_ref(), SessionEntry::Compaction(_)))
                         && !latest_edit.is_some_and(|edit| edit.replacement.is_none()),
                 )
             }
@@ -197,12 +201,14 @@ impl AgentSession {
         let (context, projection) = crate::history::build_session_context_and_entries(
             &entries,
             self.context_updates.options(),
-        );
+        )?;
         let direct = calculate_context_tokens(&message.usage);
-        let tokens = if projection
-            .iter()
-            .any(|entry| matches!(entry.source_entry.entry, SessionEntry::ContextEdit(_)))
-        {
+        let tokens = if projection.iter().any(|entry| {
+            matches!(
+                entry.source_entry.entry.as_ref(),
+                SessionEntry::ContextEdit(_)
+            )
+        }) {
             estimate_projected_context_tokens(&entries, &context.messages, &projection).tokens
         } else if message.stop_reason == StopReason::Error || direct == 0 {
             let estimate = estimate_context_tokens(&context.messages);

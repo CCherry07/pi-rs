@@ -12,10 +12,10 @@ use pi_core::{Message, ModelId, PluginId, ProviderId, UserMessage};
 use pi_plugin::{AgentPluginContext, BoundaryResult, Plugin, PluginError, TurnEndEvent};
 use pi_runtime::PiRuntime;
 use pi_session::{
-    ActiveToolsEntry, AgentSession, AgentSessionOptions, BranchQuery, CompactionSettings,
-    EntryQuery, ExactSessionIdResolution, ForkOptions, ForkPosition, JsonlSessionRepo,
-    ModelChangeEntry, QueueKind, SessionEntry, SessionHeader, SessionMutation, SessionRecord,
-    SessionStore, ThinkingLevelEntry,
+    ActiveToolsEntry, AgentMessage, AgentSession, AgentSessionOptions, BranchQuery,
+    CompactionSettings, EntryQuery, ExactSessionIdResolution, ForkOptions, ForkPosition,
+    JsonlSessionRepo, ModelChangeEntry, QueueKind, SessionEntry, SessionHeader, SessionMutation,
+    SessionRecord, SessionStore, ThinkingLevelEntry,
 };
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 use tempfile::TempDir;
@@ -245,7 +245,10 @@ fn message(index: usize) -> Message {
 }
 
 fn message_entry(index: usize) -> SessionEntry {
-    SessionEntry::message(message(index))
+    SessionEntry::message(
+        AgentMessage::from_message(message(index))
+            .expect("benchmark standard message must be valid"),
+    )
 }
 
 struct Seed(Vec<u8>);
@@ -274,13 +277,14 @@ impl Seed {
         for (index, (id, entry)) in entries.enumerate() {
             let mutation = SessionMutation::Entry {
                 lane: Some("main".into()),
-                record: SessionRecord {
+                record: Arc::new(SessionRecord {
                     id: id.clone(),
                     seq: index as u64 + 1,
                     parent_id,
                     timestamp_ms: TIMESTAMP_MS,
-                    entry,
-                },
+                    entry: Arc::new(entry),
+                    raw: None,
+                }),
             };
             serde_json::to_writer(&mut bytes, &mutation)?;
             bytes.push(b'\n');

@@ -38,6 +38,9 @@ use pi_session::{
     SessionBeforeCompactEvent, SessionPluginContext, SessionShutdownEvent, SessionShutdownReason,
     SessionStartEvent,
 };
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::value::RawValue;
 
 use crate::config::HermesMemoryConfig;
 use crate::execution::{HermesRunLease, HermesRunState, HermesRuns};
@@ -46,6 +49,18 @@ use crate::store::HermesMemoryStore;
 pub use preparation::HermesMemoryOptions;
 
 pub const HERMES_MEMORY_PLUGIN_ID: &str = "memory-hermes";
+
+fn parse_json<T: DeserializeOwned>(raw: &RawValue) -> serde_json::Result<T> {
+    let mut deserializer = serde_json::Deserializer::from_str(raw.get());
+    deserializer.disable_recursion_limit();
+    let value = T::deserialize(&mut deserializer)?;
+    deserializer.end()?;
+    Ok(value)
+}
+
+fn raw_json<T: Serialize>(value: &T) -> Arc<RawValue> {
+    Arc::from(serde_json::value::to_raw_value(value).expect("JSON values serialize as raw JSON"))
+}
 
 pub struct HermesMemoryPlugin {
     store: Arc<HermesMemoryStore>,
@@ -281,10 +296,11 @@ impl Plugin for HermesMemoryPlugin {
         context: AgentPluginContext,
         event: pi_plugin::ToolResultEvent,
     ) -> Result<pi_plugin::ToolResultPatch, PluginError> {
+        let validated_args = parse_json::<serde_json::Value>(&event.validated_args)
+            .map_err(|error| PluginError::Failure(error.to_string()))?;
         if !event.result.is_error
             && matches!(event.tool_call.name.as_str(), "read" | "read_file")
-            && let Some(path) = event
-                .validated_args
+            && let Some(path) = validated_args
                 .get("path")
                 .and_then(serde_json::Value::as_str)
             && let Ok(path) = pi_tool_support::resolve_read_path(context.cwd(), path)
@@ -464,9 +480,10 @@ impl Plugin for HermesMemoryPlugin {
                     .branch()
                     .iter()
                     .filter(|entry| {
-                        entry
-                            .raw()
-                            .get("message")
+                        parse_json::<serde_json::Value>(entry.raw())
+                            .ok()
+                            .as_ref()
+                            .and_then(|entry| entry.get("message"))
                             .and_then(|m| m.get("role"))
                             .and_then(serde_json::Value::as_str)
                             == Some("user")

@@ -164,11 +164,11 @@ impl BedrockConfig {
         let environment = credential_environment(credential);
         let prefer_profile = credential
             .and_then(|credential| credential.metadata.get("preferProfile"))
-            .and_then(serde_json::Value::as_bool)
+            .and_then(|value| serde_json::from_str::<bool>(value.get()).ok())
             .unwrap_or_else(|| environment.contains_key("AWS_PROFILE"));
         let allow_default_files = credential
             .and_then(|credential| credential.metadata.get("allowDefaultFiles"))
-            .and_then(serde_json::Value::as_bool)
+            .and_then(|value| serde_json::from_str::<bool>(value.get()).ok())
             .unwrap_or(false);
         let bearer_token = credential
             .map(|credential| credential.secret.trim())
@@ -301,15 +301,13 @@ fn with_ambient_bedrock_credential(
         environment.extend(stored);
         credential
             .metadata
-            .insert("env".to_string(), serde_json::json!(environment));
-        credential.metadata.insert(
-            "preferProfile".to_string(),
-            serde_json::Value::Bool(prefer_profile),
-        );
-        credential.metadata.insert(
-            "allowDefaultFiles".to_string(),
-            serde_json::Value::Bool(true),
-        );
+            .insert("env".to_string(), raw_json(&environment));
+        credential
+            .metadata
+            .insert("preferProfile".to_string(), raw_json(&prefer_profile));
+        credential
+            .metadata
+            .insert("allowDefaultFiles".to_string(), raw_json(&true));
         return Some(credential);
     }
     let settings = AwsCredentialSettings::from_values_with_defaults(ambient.clone(), false, true);
@@ -321,12 +319,9 @@ fn with_ambient_bedrock_credential(
         secret: token.unwrap_or_default(),
         kind: pi_provider::CredentialKind::ApiKey,
         metadata: BTreeMap::from([
-            ("env".to_string(), serde_json::json!(ambient)),
-            ("preferProfile".to_string(), serde_json::Value::Bool(false)),
-            (
-                "allowDefaultFiles".to_string(),
-                serde_json::Value::Bool(true),
-            ),
+            ("env".to_string(), raw_json(&ambient)),
+            ("preferProfile".to_string(), raw_json(&false)),
+            ("allowDefaultFiles".to_string(), raw_json(&true)),
         ]),
     })
 }
@@ -336,7 +331,7 @@ fn credential_environment(
 ) -> BTreeMap<String, String> {
     credential
         .and_then(|credential| credential.metadata.get("env"))
-        .and_then(|environment| serde_json::from_value(environment.clone()).ok())
+        .and_then(|environment| serde_json::from_str(environment.get()).ok())
         .unwrap_or_default()
 }
 
@@ -456,12 +451,13 @@ impl Provider for AmazonBedrockProvider {
         let mut diagnostic = None;
         let response = loop {
             let body = request_body(&request)?;
-            let payload = context
-                .before_provider_request(&signal, body.clone())
-                .await?;
-            let encoded = serde_json::to_vec(&payload).map_err(|error| {
-                ProviderError::Failure(format!("failed to encode Bedrock request: {error}"))
-            })?;
+            let payload = wire::raw_payload_adapter::build_request(
+                serde_json::to_vec(&body).map_err(|error| {
+                    ProviderError::Failure(format!("failed to encode Bedrock request: {error}"))
+                })?,
+            )?;
+            let payload = context.before_provider_request(&signal, payload).await?;
+            let encoded = payload.get().as_bytes();
             let mut headers = self.config.headers.clone();
             insert_header(&mut headers, "Content-Type", "application/json");
             insert_header(
@@ -484,7 +480,7 @@ impl Provider for AmazonBedrockProvider {
                     sign_request(
                         &mut headers,
                         &endpoint,
-                        &encoded,
+                        encoded,
                         &region,
                         &credentials,
                         OffsetDateTime::now_utc(),
@@ -550,12 +546,13 @@ impl Provider for AmazonBedrockProvider {
             disabled = true;
             pi_provider::mark_strict_tool_limits_exceeded(request.session_id.as_deref());
             pi_provider::disable_preferred_strict_tools(&mut request.tools);
-            diagnostic = Some(serde_json::json!({
+            let diagnostic_value = serde_json::json!({
                 "type": "bedrock_strict_tools_fallback",
                 "timestamp": pi_utils::time::unix_timestamp_ms(),
                 "error": {"message": message},
                 "details": {"reason": "strict_tool_limits_exceeded"}
-            }));
+            });
+            diagnostic = Some(raw_json(&diagnostic_value));
         };
         if !response.content_type.as_deref().is_some_and(|value| {
             value
@@ -583,6 +580,13 @@ impl Provider for AmazonBedrockProvider {
             diagnostic,
         ))
     }
+}
+
+fn raw_json(value: &impl serde::Serialize) -> Arc<serde_json::value::RawValue> {
+    pi_core::json::parse_raw_value(
+        &serde_json::to_vec(value).expect("provider metadata always serializes"),
+    )
+    .expect("serialized provider metadata is valid JSON")
 }
 
 fn validate_base_url(base_url: &str) -> Result<(), ProviderError> {
@@ -714,7 +718,7 @@ mod tests {
             &self,
             _: &str,
             _: &BTreeMap<String, String>,
-            _: &Value,
+            _: &std::sync::Arc<serde_json::value::RawValue>,
             _: AbortSignal,
         ) -> Result<HttpResponse, TransportError> {
             self.0.fetch_add(1, Ordering::SeqCst);
@@ -737,13 +741,13 @@ mod tests {
             &self,
             url: &str,
             headers: &BTreeMap<String, String>,
-            body: &Value,
+            body: &std::sync::Arc<serde_json::value::RawValue>,
             _signal: AbortSignal,
         ) -> Result<HttpResponse, TransportError> {
             *self.0.lock().unwrap() = Capture {
                 url: url.to_string(),
                 headers: headers.clone(),
-                body: body.clone(),
+                body: serde_json::from_slice(body.get().as_bytes()).unwrap(),
             };
             let frames = [
                 event_frame("messageStart", json!({"role":"assistant"})),
@@ -780,11 +784,11 @@ mod tests {
             &self,
             _: &str,
             _: &BTreeMap<String, String>,
-            body: &Value,
+            body: &std::sync::Arc<serde_json::value::RawValue>,
             _: AbortSignal,
         ) -> Result<HttpResponse, TransportError> {
             let mut requests = self.0.lock().unwrap();
-            requests.push(body.clone());
+            requests.push(serde_json::from_slice(body.get().as_bytes()).unwrap());
             let rejected = requests.len() == 1;
             let body = if rejected {
                 json!({"message":"The compiled grammar is too large"})
@@ -830,11 +834,11 @@ mod tests {
             kind: CredentialKind::ApiKey,
             metadata: BTreeMap::from([(
                 "env".into(),
-                serde_json::json!({
+                raw_json(&serde_json::json!({
                     "AWS_ACCESS_KEY_ID": "access",
                     "AWS_SECRET_ACCESS_KEY": "secret",
                     "AWS_REGION": "us-east-1",
-                }),
+                })),
             )]),
         };
 
@@ -867,7 +871,8 @@ mod tests {
         )
         .unwrap();
         let mut request = empty_request("us.anthropic.claude-sonnet-4-6");
-        request.model_spec.as_mut().unwrap().compat = Some(json!({"supportsStrictMode":true}));
+        request.model_spec.as_mut().unwrap().compat =
+            Some(raw_json(&json!({"supportsStrictMode":true})));
         request.tools = [Prefer, Require]
             .into_iter()
             .enumerate()
@@ -875,7 +880,9 @@ mod tests {
                 name: format!("tool_{index}"),
                 label: String::new(),
                 description: String::new(),
-                parameters: json!({"type":"object","properties":{"optional":{"type":"string"}}}),
+                parameters: raw_json(
+                    &json!({"type":"object","properties":{"optional":{"type":"string"}}}),
+                ),
                 output_schema: None,
                 constrained_sampling: Some(pi_core::ConstrainedSampling::JsonSchema { strict }),
                 execution_mode: pi_core::ToolExecutionMode::Parallel,
@@ -893,10 +900,9 @@ mod tests {
         let pi_core::StreamEvent::Start { metadata } = stream.next().await.unwrap().unwrap() else {
             panic!("missing start")
         };
-        assert_eq!(
-            metadata.diagnostics.unwrap()[0]["type"],
-            "bedrock_strict_tools_fallback"
-        );
+        let diagnostics = metadata.diagnostics.unwrap();
+        let diagnostic: Value = serde_json::from_str(diagnostics[0].get()).unwrap();
+        assert_eq!(diagnostic["type"], "bedrock_strict_tools_fallback");
         let bodies = transport.0.lock().unwrap();
         assert_eq!(bodies.len(), 2);
         assert_eq!(

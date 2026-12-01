@@ -34,13 +34,14 @@ impl HttpTransport for Transport {
         &self,
         url: &str,
         headers: &BTreeMap<String, String>,
-        body: &Value,
+        body: &std::sync::Arc<serde_json::value::RawValue>,
         _: AbortSignal,
     ) -> Result<HttpResponse, TransportError> {
-        self.calls
-            .lock()
-            .unwrap()
-            .push((url.into(), headers.clone(), body.clone()));
+        self.calls.lock().unwrap().push((
+            url.into(),
+            headers.clone(),
+            serde_json::from_slice(body.get().as_bytes()).unwrap(),
+        ));
         let body = json!({"answers":{},"usage":{"input_tokens":100,"output_tokens":20}})
             .to_string()
             .into_bytes();
@@ -171,10 +172,11 @@ impl HttpTransport for LlamaTransport {
         &self,
         url: &str,
         headers: &BTreeMap<String, String>,
-        body: &Value,
+        body: &std::sync::Arc<serde_json::value::RawValue>,
         _: AbortSignal,
     ) -> Result<HttpResponse, TransportError> {
         self.headers.lock().unwrap().push(headers.clone());
+        let body: Value = serde_json::from_slice(body.get().as_bytes()).unwrap();
         let response = if url.ends_with("/tokenize") {
             json!({"tokens":body["content"].as_str().unwrap().chars().map(|c| c as u32).collect::<Vec<_>>()})
         } else if url.ends_with("/apply-template") {

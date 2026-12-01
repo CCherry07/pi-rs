@@ -218,14 +218,14 @@ signals stop pending tools. Native operations that do not poll interrupts can de
 the worker permit remains held until cleanup completes. The heap quota covers the VM, with
 the prelude limits retained output; it is not a process-wide RSS limit.
 
-Conformance targets coding-agent codemode and `packages/codemode` at legacy Pi revision
+Current-behavior conformance targets coding-agent codemode and `packages/codemode` at Pi revision
 `0ab23c37b074252d04e31f5cfb99491f0613fb80`. Session-store persistence, disk reopen/resume and
 selected-branch replay are covered through the native session runtime; the standalone JavaScript
 package's separate durable sandbox API is not implemented. The script prelude,
 source options, output/results and discovery contracts follow that oracle. The implementation
 deliberately uses native QuickJS, not QuickJS-WASM: engine versions, available language intrinsics,
 engine-generated diagnostics/stack formatting, native-operation interruption and host timezone
-are not an engine-equivalence guarantee. `tests/legacy_conformance.rs` compares executable-oracle
+are not an engine-equivalence guarantee. `tests/current_behavior.rs` compares executable-oracle
 fixtures, normalizing only elapsed time, owned output paths and explicitly marked engine stack frames.
 The native JSON bridge requires Unicode scalar strings and checks an explicit structural depth
 before enabling stack-growing decoding. Lone UTF-16 surrogates and over-limit arguments/store
@@ -241,19 +241,19 @@ facade fixtures use identical deterministic model capabilities, not real-provide
 cannot be called recursively from scripts. Generic runtime generations, session persistence and
 nested-tool cancellation remain owned by the Rust host rather than a second JavaScript runtime.
 
-## Executable conformance checks
+## Executable current-behavior checks
 
 From the repository root:
 
 ```sh
-cargo test -p pi-plugin-codemode --test legacy_conformance
+cargo test -p pi-plugin-codemode --test current_behavior
 python3 scripts/sync-specialized-model-catalog.py --check
-node --import ./legacy/pi/packages/coding-agent/src/experimental/source-resolver.ts scripts/sync-codemode-conformance.mjs --check
+node --import ./legacy/pi/packages/coding-agent/src/experimental/source-resolver.ts scripts/sync-codemode-current-behavior.mjs --check
 ```
 
-Omit `--check` to regenerate from a clean local legacy checkout. The generator executes the actual
+Omit `--check` to regenerate from a clean local Pi checkout. The generator executes the actual
 coding-agent tool with fake tools/models, verifies temporary image/spill files, and records the
-oracle revision. Cargo consumes the checked-in fixture without Node or the legacy checkout.
+oracle revision. Cargo consumes the checked-in fixture without Node or the local Pi checkout.
 Documentation paths are configured identically in both hosts rather than rewriting error messages.
 The tests preserve error names/messages, call statuses and side-effect summaries; only elapsed
 time, generated paths and explicitly selected engine stack frames are normalized.

@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use pi_session::{
     CompactionEntry, CustomEntry, ProvisionedEntry, SessionEntry, SessionHeader, SessionStore,
 };
@@ -82,7 +84,7 @@ fn old_checkpoint_omission_and_imported_retain_none_self_identity_are_lossless()
         .append_entry(
             ProvisionedEntry {
                 id: "self".into(),
-                entry: SessionEntry::Compaction(checkpoint(Some("self"))),
+                entry: Arc::new(SessionEntry::Compaction(checkpoint(Some("self")))),
             },
             pi_session::MAIN_LANE,
         )
@@ -93,9 +95,12 @@ fn old_checkpoint_omission_and_imported_retain_none_self_identity_are_lossless()
     );
     let mut invalid = checkpoint(Some("invalid-self"));
     invalid.retained_tail.push(
-        pi_session::AgentMessage::custom(json!({
-            "role":"user", "content":"retained", "timestamp":1,
-        }))
+        pi_session::AgentMessage::custom(Arc::from(
+            serde_json::value::to_raw_value(&json!({
+                "role":"user", "content":"retained", "timestamp":1,
+            }))
+            .unwrap(),
+        ))
         .unwrap(),
     );
     assert!(
@@ -103,7 +108,7 @@ fn old_checkpoint_omission_and_imported_retain_none_self_identity_are_lossless()
             .append_entry(
                 ProvisionedEntry {
                     id: "invalid-self".into(),
-                    entry: SessionEntry::Compaction(invalid),
+                    entry: Arc::new(SessionEntry::Compaction(invalid)),
                 },
                 pi_session::MAIN_LANE
             )

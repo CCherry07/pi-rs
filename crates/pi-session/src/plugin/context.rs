@@ -5,15 +5,34 @@ use pi_plugin::{
     PresentationMode, UiDialogRequest, UiDialogResponse, UiNotification,
 };
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::value::RawValue;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use tokio::sync::watch;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub enum PluginProviderMutation {
-    Register { name: String, config: Value },
+    Register { name: String, config: Arc<RawValue> },
     Unregister { name: String },
+}
+
+impl PartialEq for PluginProviderMutation {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Register {
+                    name: left_name,
+                    config: left_config,
+                },
+                Self::Register {
+                    name: right_name,
+                    config: right_config,
+                },
+            ) => left_name == right_name && documents_equal(left_config, right_config),
+            (Self::Unregister { name: left }, Self::Unregister { name: right }) => left == right,
+            _ => false,
+        }
+    }
 }
 
 /// Generation-external staging seam for provider mutations requested by a plugin.
@@ -23,17 +42,51 @@ pub trait PluginProviderMutationAccess: Send + Sync {
     fn has_pending(&self) -> bool;
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 pub enum PluginMcpMutation {
     Register {
         extension_path: String,
         name: String,
-        config: Value,
+        config: Arc<RawValue>,
     },
     Unregister {
         extension_path: String,
         name: String,
     },
+}
+
+impl PartialEq for PluginMcpMutation {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Register {
+                    extension_path: left_path,
+                    name: left_name,
+                    config: left_config,
+                },
+                Self::Register {
+                    extension_path: right_path,
+                    name: right_name,
+                    config: right_config,
+                },
+            ) => {
+                left_path == right_path
+                    && left_name == right_name
+                    && documents_equal(left_config, right_config)
+            }
+            (
+                Self::Unregister {
+                    extension_path: left_path,
+                    name: left_name,
+                },
+                Self::Unregister {
+                    extension_path: right_path,
+                    name: right_name,
+                },
+            ) => left_path == right_path && left_name == right_name,
+            _ => false,
+        }
+    }
 }
 
 impl std::fmt::Debug for PluginMcpMutation {
@@ -446,16 +499,20 @@ pub(super) fn context_failed(error: impl std::fmt::Display) -> PluginContextErro
     PluginContextError::Failed(error.to_string())
 }
 
-pub(super) fn value<T: Serialize>(value: T) -> Result<Value, PluginContextError> {
-    pi_core::json::to_value_with_max_depth(&value, crate::history::SESSION_JSON_MAX_DEPTH)
+pub(super) fn value<T: Serialize>(value: T) -> Result<Arc<RawValue>, PluginContextError> {
+    serde_json::value::to_raw_value(&value)
+        .map(Arc::from)
         .map_err(context_failed)
 }
 
-pub(super) fn values<T: Serialize>(items: T) -> Result<Vec<Value>, PluginContextError> {
-    match value(items)? {
-        Value::Array(values) => Ok(values),
-        _ => Err(PluginContextError::Failed(
-            "context value did not serialize as an array".to_string(),
-        )),
-    }
+pub(super) fn values<I, T>(items: I) -> Result<Vec<Arc<RawValue>>, PluginContextError>
+where
+    I: IntoIterator<Item = T>,
+    T: Serialize,
+{
+    items.into_iter().map(value).collect()
+}
+
+fn documents_equal(left: &RawValue, right: &RawValue) -> bool {
+    left.get() == right.get()
 }

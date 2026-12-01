@@ -7,9 +7,10 @@ use pi_core::{PluginId, ToolCallId, ToolResult, ToolSpec};
 use pi_plugin::{Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
 use pi_tool_support::with_prompt;
 use pi_tool_support::{
-    execution, invalid, require_str, resolve_to_cwd, spec, with_file_mutation_queue,
+    execution, invalid, json_value, raw_json, require_str, resolve_to_cwd, spec,
+    with_file_mutation_queue,
 };
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 use similar::ChangeTag;
 mod replacement;
 use replacement::{
@@ -61,10 +62,11 @@ impl Tool for EditTool {
     async fn prepare_arguments(
         &self,
         _context: &ToolContext,
-        mut input: Value,
-    ) -> Result<Value, ToolError> {
+        input: Arc<RawValue>,
+    ) -> Result<Arc<RawValue>, ToolError> {
+        let mut input = json_value(&input)?;
         let Some(object) = input.as_object_mut() else {
-            return Ok(input);
+            return Ok(raw_json(input));
         };
         let single = |value: &Value| {
             value.get("oldText").is_some_and(Value::is_string)
@@ -94,17 +96,18 @@ impl Tool for EditTool {
             edits.push(json!({"oldText":old,"newText":new}));
             object.insert("edits".into(), Value::Array(edits));
         }
-        Ok(input)
+        Ok(raw_json(input))
     }
 
     async fn execute(
         &self,
         context: ToolContext,
         _id: ToolCallId,
-        input: Value,
+        input: Arc<RawValue>,
         _updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
         let input = self.prepare_arguments(&context, input).await?;
+        let input = json_value(&input)?;
         let requested = require_str(&input, "path")?.to_string();
         let edits: Vec<EditInput> = input
             .get("edits")
@@ -162,11 +165,11 @@ impl Tool for EditTool {
                 "Successfully replaced {} block(s) in {requested}.",
                 edits.len()
             ));
-            result.details = Some(json!({
+            result.details = Some(raw_json(json!({
                 "diff": edit_diff.diff,
                 "patch": edit_diff.patch,
                 "firstChangedLine": edit_diff.first_changed_line
-            }));
+            })));
             Ok(result)
         })
         .await
@@ -596,7 +599,7 @@ mod tests {
             .execute(
                 ToolContext::standalone(path.parent().unwrap().into(), signal),
                 ToolCallId::new("1"),
-                input,
+                raw_json(input),
                 updates,
             )
             .await
@@ -608,18 +611,18 @@ mod tests {
         let prepared = EditTool
             .prepare_arguments(
                 &ToolContext::standalone(std::path::PathBuf::from("."), signal),
-                json!({
+                raw_json(json!({
                     "path": "a",
                     "edits": [{"oldText": "one", "newText": "ONE"}],
                     "oldText": "",
                     "newText": ""
-                }),
+                })),
             )
             .await
             .unwrap();
 
         assert_eq!(
-            prepared,
+            json_value(&prepared).unwrap(),
             json!({
                 "path": "a",
                 "edits": [{"oldText": "one", "newText": "ONE"}, {"oldText":"", "newText":""}]
@@ -633,13 +636,13 @@ mod tests {
         let prepared = EditTool
             .prepare_arguments(
                 &ToolContext::standalone(std::path::PathBuf::from("."), signal),
-                json!({"path": "a", "oldText": "one", "newText": "ONE"}),
+                raw_json(json!({"path": "a", "oldText": "one", "newText": "ONE"})),
             )
             .await
             .unwrap();
 
         assert_eq!(
-            prepared,
+            json_value(&prepared).unwrap(),
             json!({
                 "path": "a",
                 "edits": [{"oldText": "one", "newText": "ONE"}]
@@ -649,7 +652,7 @@ mod tests {
 
     #[test]
     fn schema_exposes_only_the_current_edits_shape() {
-        let parameters = EditTool.spec().parameters;
+        let parameters = json_value(&EditTool.spec().parameters).unwrap();
         assert_eq!(parameters["required"], json!(["path", "edits"]));
         assert!(parameters.pointer("/properties/edits").is_some());
         assert!(parameters.pointer("/properties/oldText").is_none());
@@ -704,12 +707,8 @@ mod tests {
         std::fs::write(&p, "one\ntwo\nthree\n").unwrap();
         let result=run(&p,json!({"path":"a","edits":[{"oldText":"one","newText":"ONE"},{"oldText":"three","newText":"THREE"}]})).await.unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "ONE\ntwo\nTHREE\n");
-        assert!(
-            result.details.unwrap()["patch"]
-                .as_str()
-                .unwrap()
-                .contains("--- a")
-        );
+        let details = json_value(&result.details.unwrap()).unwrap();
+        assert!(details["patch"].as_str().unwrap().contains("--- a"));
     }
     #[tokio::test]
     async fn fuzzy_fallback_preserves_bom_and_crlf() {

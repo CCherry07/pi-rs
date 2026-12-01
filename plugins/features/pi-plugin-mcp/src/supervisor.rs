@@ -8,12 +8,12 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use futures::FutureExt;
-use rmcp::model::Tool as RemoteTool;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
 use crate::McpError;
 use crate::client::McpConnection;
+use crate::wire::RemoteTool;
 
 /// Opaque live-session owner. This contains no tools, plugin/command closures or generation policy.
 #[derive(Clone, Default)]

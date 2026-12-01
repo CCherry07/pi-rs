@@ -2,10 +2,11 @@ mod file_mutation;
 pub use file_mutation::with_file_mutation_queue;
 
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use pi_core::{ToolExecutionMode, ToolSpec};
 use pi_plugin::ToolError;
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 use unicode_normalization::UnicodeNormalization as _;
 
 pub const MAX_OUTPUT_BYTES: usize = 1_000_000;
@@ -13,6 +14,10 @@ pub const MAX_OUTPUT_LINES: usize = 2000;
 pub const MAX_WRITE_BYTES: usize = 10 * 1024 * 1024;
 
 pub fn spec(name: &str, description: &str, parameters: Value) -> ToolSpec {
+    let parameters = pi_core::json::parse_raw_value(
+        &serde_json::to_vec(&parameters).expect("tool parameters are valid JSON"),
+    )
+    .expect("serialized tool parameters are valid JSON");
     ToolSpec {
         name: name.to_string(),
         label: name.to_string(),
@@ -419,6 +424,29 @@ pub fn invalid(message: impl Into<String>) -> ToolError {
 
 pub fn execution(message: impl Into<String>) -> ToolError {
     ToolError::Execution(message.into())
+}
+
+pub fn json_value(raw: &RawValue) -> Result<Value, ToolError> {
+    serde_json::from_str(raw.get()).map_err(|error| invalid(error.to_string()))
+}
+
+pub fn raw_json(value: Value) -> Arc<RawValue> {
+    Arc::from(serde_json::value::to_raw_value(&value).expect("JSON values serialize as raw JSON"))
+}
+
+#[cfg(test)]
+mod raw_json_tests {
+    use super::*;
+
+    #[test]
+    fn tool_json_adapters_round_trip_generated_values() {
+        let raw = raw_json(json!({"path":"src/lib.rs", "limit":12}));
+
+        assert_eq!(
+            json_value(&raw).unwrap(),
+            json!({"path":"src/lib.rs", "limit":12})
+        );
+    }
 }
 
 #[cfg(test)]

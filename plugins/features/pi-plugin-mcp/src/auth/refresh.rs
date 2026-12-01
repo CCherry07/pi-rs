@@ -1,27 +1,147 @@
 //! One refresh coordinator for all OAuth clients, including Explicit and late local secrets.
 //! Only token/rejection coordination lives here; rmcp still constructs and exchanges OAuth requests.
 use super::*;
+#[cfg(test)]
 use crate::client::operation::RequestControl;
 use oauth2::TokenResponse;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::{
+    collections::HashMap,
+    sync::atomic::{AtomicU64, Ordering},
+};
 use tokio::sync::{Mutex as AsyncMutex, watch};
+use tokio::task::AbortHandle;
 
 pub(crate) type OAuthHttpClient = LocalOAuthClient;
 
 #[derive(Clone)]
 pub(crate) struct LocalOAuthClient {
+    #[cfg(test)]
     http: PiHttpClient,
     state: Arc<RefreshState>,
+    owners: Arc<RefreshOwners>,
+    #[cfg(test)]
     mode: ConnectionMode,
 }
 
+#[derive(Clone)]
+pub(crate) struct OAuthTransportOpening {
+    token: Option<String>,
+    observed: u64,
+}
+
+impl OAuthTransportOpening {
+    pub(crate) fn token(&self) -> Option<&str> {
+        self.token.as_deref()
+    }
+}
+
 struct RefreshState {
-    manager: AsyncMutex<AuthorizationManager>,
+    exchange: RmcpRefreshExchange,
     store: ServerStore,
     settings: RefreshSettings,
     completed: AtomicU64,
     flight: AsyncMutex<Option<Flight>>,
     last_token: Mutex<Option<String>>,
+    owners: std::sync::Weak<RefreshOwners>,
+}
+
+#[derive(Default)]
+pub(super) struct RefreshOwners {
+    tasks: Mutex<Vec<RefreshTask>>,
+}
+
+struct RefreshTask {
+    abort: AbortHandle,
+    settled: watch::Receiver<bool>,
+}
+
+struct RefreshTaskCompletion(watch::Sender<bool>);
+
+impl Drop for RefreshTaskCompletion {
+    fn drop(&mut self) {
+        self.0.send_replace(true);
+    }
+}
+
+#[derive(Default)]
+pub(super) struct RefreshOwnerRegistry {
+    servers: Mutex<HashMap<String, Arc<RefreshOwners>>>,
+}
+
+impl RefreshOwnerRegistry {
+    pub(super) fn for_server(&self, key: String) -> Arc<RefreshOwners> {
+        self.servers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .entry(key)
+            .or_default()
+            .clone()
+    }
+}
+
+impl Drop for RefreshOwnerRegistry {
+    fn drop(&mut self) {
+        let servers = self
+            .servers
+            .get_mut()
+            .unwrap_or_else(|error| error.into_inner());
+        for owners in servers.values() {
+            owners.abort();
+        }
+    }
+}
+
+impl RefreshOwners {
+    fn spawn(self: &Arc<Self>, owner: impl Future<Output = ()> + Send + 'static) {
+        let lifetime = self.clone();
+        let (settled_tx, settled) = watch::channel(false);
+        let completion = RefreshTaskCompletion(settled_tx);
+        let task = tokio::spawn(async move {
+            let _lifetime = lifetime;
+            let _completion = completion;
+            owner.await;
+        });
+        let mut tasks = self.tasks.lock().unwrap_or_else(|error| error.into_inner());
+        tasks.retain(|task| !*task.settled.borrow());
+        tasks.push(RefreshTask {
+            abort: task.abort_handle(),
+            settled,
+        });
+    }
+
+    fn abort(&self) {
+        let mut tasks = self.tasks.lock().unwrap_or_else(|error| error.into_inner());
+        for task in tasks.drain(..) {
+            task.abort.abort();
+        }
+    }
+
+    async fn settle(&self) {
+        loop {
+            let pending = {
+                let mut tasks = self.tasks.lock().unwrap_or_else(|error| error.into_inner());
+                tasks.retain(|task| !*task.settled.borrow());
+                tasks
+                    .iter()
+                    .map(|task| task.settled.clone())
+                    .collect::<Vec<_>>()
+            };
+            if pending.is_empty() {
+                return;
+            }
+            for mut settled in pending {
+                while !*settled.borrow_and_update() {
+                    if settled.changed().await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct RmcpRefreshExchange {
+    manager: AsyncMutex<AuthorizationManager>,
 }
 
 enum RefreshSettings {
@@ -51,21 +171,71 @@ enum RefreshFailure {
 }
 
 impl RefreshFailure {
+    #[cfg(test)]
     fn http(self) -> HttpError {
         match self {
             Self::AuthorizationRequired => AuthError::AuthorizationRequired.into(),
             Self::Failed(message) => AuthError::TokenRefreshFailed(message).into(),
         }
     }
+
+    fn peer(self) -> crate::peer::McpPeerError {
+        match self {
+            Self::AuthorizationRequired => {
+                crate::peer::McpPeerError::Transport("MCP authorization requires sign-in".into())
+            }
+            Self::Failed(message) => crate::peer::McpPeerError::Transport(format!(
+                "MCP OAuth token refresh failed: {message}"
+            )),
+        }
+    }
 }
 
 impl LocalOAuthClient {
+    pub(crate) async fn transport_acquire(
+        &self,
+    ) -> Result<OAuthTransportOpening, crate::peer::McpPeerError> {
+        let (token, observed) = self.state.token().await.map_err(RefreshFailure::peer)?;
+        self.state
+            .remember_token(token.clone())
+            .map_err(RefreshFailure::peer)?;
+        Ok(OAuthTransportOpening { token, observed })
+    }
+
+    pub(crate) async fn transport_react(
+        &self,
+        opening: &OAuthTransportOpening,
+    ) -> Result<bool, crate::peer::McpPeerError> {
+        if !self
+            .state
+            .can_recover(opening.token.as_deref())
+            .await
+            .map_err(RefreshFailure::peer)?
+        {
+            return Ok(false);
+        }
+        match self
+            .state
+            .refresh(opening.token.clone(), opening.observed)
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(RefreshFailure::AuthorizationRequired) => Ok(false),
+            Err(error) => Err(error.peer()),
+        }
+    }
+
+    pub(crate) async fn transport_settle(&self) {
+        self.owners.settle().await;
+    }
+
     pub(super) fn new(
         manager: AuthorizationManager,
         store: ServerStore,
         settings: McpOAuthConfig,
         values: crate::config::LocalValues,
         metadata: Option<AuthorizationMetadata>,
+        owners: Arc<RefreshOwners>,
         mode: ConnectionMode,
     ) -> Self {
         Self::with_settings(
@@ -76,6 +246,7 @@ impl LocalOAuthClient {
                 values,
                 metadata,
             })),
+            owners,
             mode,
         )
     }
@@ -83,43 +254,56 @@ impl LocalOAuthClient {
     pub(super) fn prepared(
         manager: AuthorizationManager,
         store: ServerStore,
+        owners: Arc<RefreshOwners>,
         mode: ConnectionMode,
     ) -> Self {
-        Self::with_settings(manager, store, RefreshSettings::Prepared, mode)
+        Self::with_settings(manager, store, RefreshSettings::Prepared, owners, mode)
     }
 
     fn with_settings(
         manager: AuthorizationManager,
         store: ServerStore,
         settings: RefreshSettings,
+        owners: Arc<RefreshOwners>,
         mode: ConnectionMode,
     ) -> Self {
+        #[cfg(not(test))]
+        let _ = mode;
         Self {
+            #[cfg(test)]
             http: PiHttpClient::new(),
             state: Arc::new(RefreshState {
-                manager: AsyncMutex::new(manager),
+                exchange: RmcpRefreshExchange {
+                    manager: AsyncMutex::new(manager),
+                },
                 store,
                 settings,
                 completed: AtomicU64::new(0),
                 flight: AsyncMutex::new(None),
                 last_token: Mutex::new(None),
+                owners: Arc::downgrade(&owners),
             }),
+            owners,
+            #[cfg(test)]
             mode,
         }
     }
 
+    #[cfg(test)]
     fn control(&self, message: &ClientJsonRpcMessage) -> Option<RequestControl> {
         (self.mode == ConnectionMode::Supervised)
             .then(|| RequestControl::from_message(message))
             .flatten()
     }
 
+    #[cfg(test)]
     fn check_dispatch(control: Option<&RequestControl>) -> Result<(), HttpError> {
         control.map_or(Ok(()), |control| {
             control.check_dispatch().map_err(|error| error.into_http())
         })
     }
 
+    #[cfg(test)]
     fn check_completion(control: Option<&RequestControl>) -> Result<(), HttpError> {
         control.map_or(Ok(()), |control| {
             control
@@ -128,6 +312,7 @@ impl LocalOAuthClient {
         })
     }
 
+    #[cfg(test)]
     fn finish_sdk_post(
         control: Option<&RequestControl>,
         project: impl FnOnce() -> Result<StreamableHttpPostResponse, HttpError>,
@@ -137,6 +322,7 @@ impl LocalOAuthClient {
         projection
     }
 
+    #[cfg(test)]
     async fn acquire_token<T>(
         &self,
         control: Option<&RequestControl>,
@@ -153,6 +339,7 @@ impl LocalOAuthClient {
         acquired.map_err(RefreshFailure::http)
     }
 
+    #[cfg(test)]
     async fn request<T, F, Fut>(
         &self,
         _uri: &str,
@@ -168,6 +355,7 @@ impl LocalOAuthClient {
             .await
     }
 
+    #[cfg(test)]
     async fn authorized_request<T, F, Fut>(
         &self,
         control: Option<RequestControl>,
@@ -239,8 +427,8 @@ impl LocalOAuthClient {
 }
 
 impl RefreshState {
-    async fn credentials(&self) -> Result<Option<StoredCredentials>, RefreshFailure> {
-        CredentialStore::load(&self.store).await.map_err(|_| {
+    async fn credentials(&self) -> Result<Option<StoredCredentialsRecord>, RefreshFailure> {
+        self.store.load_record().await.map_err(|_| {
             RefreshFailure::Failed("MCP OAuth credential state could not be loaded".into())
         })
     }
@@ -254,21 +442,20 @@ impl RefreshState {
     }
 
     async fn current_token(&self) -> Result<Option<String>, RefreshFailure> {
-        Ok(self
-            .credentials()
-            .await?
-            .and_then(|stored| stored.token_response)
-            .map(|token| token.access_token().secret().to_owned()))
+        Ok(self.credentials().await?.and_then(|stored| {
+            stored
+                .token_response()
+                .map(|token| token.access_token().to_owned())
+        }))
     }
 
     async fn can_recover(&self, stale: Option<&str>) -> Result<bool, RefreshFailure> {
         let current = self.credentials().await?;
         Ok(current
             .as_ref()
-            .and_then(|stored| stored.token_response.as_ref())
+            .and_then(StoredCredentialsRecord::token_response)
             .is_some_and(|token| {
-                Some(token.access_token().secret().as_str()) != stale
-                    || token.refresh_token().is_some()
+                Some(token.access_token()) != stale || token.refresh_token().is_some()
             }))
     }
 
@@ -288,24 +475,21 @@ impl RefreshState {
         let stored = self.credentials().await?;
         let Some((credentials, token)) = stored
             .as_ref()
-            .and_then(|stored| stored.token_response.as_ref().map(|token| (stored, token)))
+            .and_then(|stored| stored.token_response().map(|token| (stored, token)))
         else {
             return Ok((None, observed));
         };
-        let expired = match (token.expires_in(), credentials.token_received_at) {
+        let expired = match (token.expires_in(), credentials.token_received_at()) {
             (Some(expires), Some(received)) => {
                 let now = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_secs();
-                expires
-                    .as_secs()
-                    .saturating_sub(now.saturating_sub(received))
-                    <= 30
+                expires.saturating_sub(now.saturating_sub(received)) <= 30
             }
             _ => false,
         };
-        let current = token.access_token().secret().to_owned();
+        let current = token.access_token().to_owned();
         if expired && token.refresh_token().is_some() {
             // Proactive failure is not terminal: use CURRENT storage, including logout/new login.
             let _ = self.refresh(Some(current), observed).await;
@@ -332,10 +516,13 @@ impl RefreshState {
                     result: receive.clone(),
                 });
                 let owner = self.clone();
+                let owners = self.owners.upgrade().ok_or_else(|| {
+                    RefreshFailure::Failed("MCP OAuth refresh owner stopped".into())
+                })?;
                 // Refresh owns its lifetime: cancelling a waiter must not kill another caller's
                 // helper, or lose a rotated token after the server has answered. Secret capture
                 // has its own bounded signal; it never borrows any caller's abort state.
-                tokio::spawn(async move {
+                owners.spawn(async move {
                     let result = owner.exchange(stale).await;
                     owner.completed.store(generation, Ordering::Release);
                     send.send_replace(Some(result));
@@ -351,12 +538,12 @@ impl RefreshState {
         let current = self.credentials().await?;
         let Some(token) = current
             .as_ref()
-            .and_then(|stored| stored.token_response.as_ref())
+            .and_then(StoredCredentialsRecord::token_response)
         else {
             return Err(RefreshFailure::AuthorizationRequired);
         };
-        if Some(token.access_token().secret()) != stale.as_ref() {
-            return Ok(token.access_token().secret().to_owned());
+        if Some(token.access_token()) != stale.as_deref() {
+            return Ok(token.access_token().to_owned());
         }
         if token.refresh_token().is_none() {
             return Err(RefreshFailure::AuthorizationRequired);
@@ -372,14 +559,28 @@ impl RefreshState {
                 local.metadata.clone(),
             )),
         };
+        self.exchange
+            .refresh(
+                RefreshStore {
+                    inner: self.store.clone(),
+                    expected: super::store::credential_revision(current.as_ref()).map_err(
+                        |_| RefreshFailure::Failed("MCP OAuth credential snapshot failed".into()),
+                    )?,
+                },
+                local_settings,
+            )
+            .await
+    }
+}
+
+impl RmcpRefreshExchange {
+    async fn refresh(
+        &self,
+        store: RefreshStore,
+        local_settings: Option<(McpOAuthConfig, Option<AuthorizationMetadata>)>,
+    ) -> RefreshResult {
         let mut manager = self.manager.lock().await;
-        // A detached refresh must not overwrite a newer login or resurrect a logout.
-        manager.set_credential_store(RefreshStore {
-            inner: self.store.clone(),
-            expected: credentials_revision(current.as_ref()).map_err(|_| {
-                RefreshFailure::Failed("MCP OAuth credential snapshot failed".into())
-            })?,
-        });
+        manager.set_credential_store(store);
         if let Some((settings, metadata)) = local_settings {
             configure_preregistered_refresh(&mut manager, &settings, metadata)
                 .await
@@ -418,44 +619,22 @@ struct RefreshStore {
     expected: [u8; 32],
 }
 
-fn credentials_revision(value: Option<&StoredCredentials>) -> Result<[u8; 32], AuthError> {
-    use sha2::{Digest, Sha256};
-    let bytes = serde_json::to_vec(&value).map_err(|_| {
-        AuthError::CredentialStoreError("MCP OAuth credential snapshot failed".into())
-    })?;
-    Ok(Sha256::digest(bytes).into())
-}
-
 #[async_trait]
 impl CredentialStore for RefreshStore {
     async fn load(&self) -> Result<Option<StoredCredentials>, AuthError> {
-        let current = CredentialStore::load(&self.inner).await?;
-        if credentials_revision(current.as_ref())? != self.expected {
+        let current = self.inner.load_record().await?;
+        if super::store::credential_revision(current.as_ref())? != self.expected {
             return Err(AuthError::AuthorizationRequired);
         }
-        Ok(current)
+        current.map(StoredCredentialsRecord::into_rmcp).transpose()
     }
 
     async fn save(&self, credentials: StoredCredentials) -> Result<(), AuthError> {
+        let credentials = StoredCredentialsRecord::from_rmcp(&credentials)?;
         let replaced = self
             .inner
-            .store
-            .update_result(|document| {
-                let current = document
-                    .servers
-                    .get(&self.inner.key)
-                    .and_then(|state| state.credentials.as_ref());
-                if credentials_revision(current).ok() != Some(self.expected) {
-                    return false;
-                }
-                document
-                    .servers
-                    .entry(self.inner.key.clone())
-                    .or_default()
-                    .credentials = Some(credentials);
-                true
-            })
-            .map_err(AuthError::CredentialStoreError)?;
+            .replace_record_if_revision(self.expected, credentials)
+            .await?;
         if replaced {
             Ok(())
         } else {
@@ -472,6 +651,7 @@ impl CredentialStore for RefreshStore {
     }
 }
 
+#[cfg(test)]
 impl crate::http_client::HttpClient for LocalOAuthClient {
     async fn post(
         &self,
@@ -502,6 +682,7 @@ impl crate::http_client::HttpClient for LocalOAuthClient {
     }
 }
 
+#[cfg(test)]
 impl StreamableHttpClient for LocalOAuthClient {
     type Error = PiHttpClientError;
     async fn post_message(
@@ -620,3 +801,97 @@ mod stream_control_tests;
 mod supervised_tests;
 #[cfg(all(test, unix))]
 mod tests;
+
+#[cfg(test)]
+mod owner_tests {
+    use super::*;
+
+    struct Dropped(Option<tokio::sync::oneshot::Sender<()>>);
+
+    impl Drop for Dropped {
+        fn drop(&mut self) {
+            if let Some(dropped) = self.0.take() {
+                let _ = dropped.send(());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn settle_waits_for_every_active_refresh_owner() {
+        let owners = Arc::new(RefreshOwners::default());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        owners.spawn({
+            let release = release.clone();
+            let finished = finished.clone();
+            async move {
+                release.notified().await;
+                finished.store(true, Ordering::Release);
+            }
+        });
+
+        let mut settle = Box::pin(owners.settle());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), &mut settle)
+                .await
+                .is_err()
+        );
+        release.notify_waiters();
+        settle.await;
+        assert!(finished.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn final_registry_drop_stops_active_refresh_owners() {
+        let registry = RefreshOwnerRegistry::default();
+        let owners = registry.for_server("server".to_owned());
+        let (dropped, observed) = tokio::sync::oneshot::channel();
+        owners.spawn(async move {
+            let _dropped = Dropped(Some(dropped));
+            std::future::pending::<()>().await;
+        });
+        tokio::task::yield_now().await;
+
+        drop(owners);
+        let mut observed = Box::pin(observed);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), &mut observed)
+                .await
+                .is_err(),
+            "dropping one transport owner must not abort a registry-owned refresh"
+        );
+        drop(registry);
+
+        tokio::time::timeout(std::time::Duration::from_secs(1), observed)
+            .await
+            .expect("final refresh registry abort")
+            .expect("refresh owner drop signal");
+    }
+
+    #[tokio::test]
+    async fn cancelled_settle_keeps_registry_abort_authority() {
+        let registry = RefreshOwnerRegistry::default();
+        let owners = registry.for_server("server".to_owned());
+        let (dropped, observed) = tokio::sync::oneshot::channel();
+        owners.spawn(async move {
+            let _dropped = Dropped(Some(dropped));
+            std::future::pending::<()>().await;
+        });
+        tokio::task::yield_now().await;
+
+        let mut settle = Box::pin(owners.settle());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), &mut settle)
+                .await
+                .is_err()
+        );
+        drop(settle);
+        drop(owners);
+        drop(registry);
+
+        tokio::time::timeout(std::time::Duration::from_secs(1), observed)
+            .await
+            .expect("final registry must retain abort authority after settle cancellation")
+            .expect("refresh owner drop signal");
+    }
+}

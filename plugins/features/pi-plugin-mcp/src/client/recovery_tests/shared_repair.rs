@@ -31,9 +31,6 @@ async fn start(waiters: usize, fail: bool) -> (RepairServer, Arc<State>, McpTool
             let session = headers.get("mcp-session-id").and_then(|value| value.to_str().ok()).unwrap_or("");
             state.posts.lock().unwrap().push((method.to_owned(), session.to_owned()));
             if method == "server/discover" {
-                return axum::Json(json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32601,"message":"legacy fixture"}})).into_response();
-            }
-            if method == "initialize" {
                 let number = state.initializes.fetch_add(1, Ordering::SeqCst) + 1;
                 if number >= 2 {
                     state.repairing.notify_one();
@@ -43,8 +40,9 @@ async fn start(waiters: usize, fail: bool) -> (RepairServer, Arc<State>, McpTool
                     }
                 }
                 return ([("mcp-session-id", format!("session-{number}"))], axum::Json(json!({
-                    "jsonrpc":"2.0","id":request["id"],"result":{"protocolVersion":"2025-03-26",
-                    "capabilities":{"tools":{}},"serverInfo":{"name":"shared-repair","version":"1"}}}))).into_response();
+                    "jsonrpc":"2.0","id":request["id"],"result":{"resultType":"server",
+                    "supportedVersions":["2026-07-28"],"capabilities":{"tools":{}},
+                    "_meta":{"io.modelcontextprotocol/serverInfo":{"name":"shared-repair","version":"1"}}}}))).into_response();
             }
             if method == "tools/list" {
                 return axum::Json(json!({"jsonrpc":"2.0","id":request["id"],"result":{"tools":repair_tools()}})).into_response();

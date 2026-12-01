@@ -10,7 +10,9 @@ pub use pi_plugin::{
     PluginContextScope, PresentationMode,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
+use std::sync::Arc;
 
 /// JavaScript-only wire query decoded at the NAPI boundary.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -219,9 +221,11 @@ pub fn execute_context_query(
         ExtensionContextQuery::HasPendingMessages => value(access.has_pending_messages()?),
         ExtensionContextQuery::ContextUsage => value(access.context_usage()?),
         ExtensionContextQuery::SystemPrompt => value(access.system_prompt()?),
-        ExtensionContextQuery::SystemPromptOptions => access.system_prompt_options(context.scope()),
+        ExtensionContextQuery::SystemPromptOptions => {
+            raw_value(access.system_prompt_options(context.scope())?)
+        }
         ExtensionContextQuery::RenderSystemPrompt { options } => {
-            value(access.render_system_prompt(options)?)
+            value(access.render_system_prompt(value_raw(&options)?)?)
         }
         ExtensionContextQuery::SessionCwd => value(access.session_cwd()?),
         ExtensionContextQuery::SessionDir => value(access.session_dir()?),
@@ -235,7 +239,7 @@ pub fn execute_context_query(
             value(access.session_branch(from_id.as_deref())?)
         }
         ExtensionContextQuery::SessionContextEntries => value(access.session_context_entries()?),
-        ExtensionContextQuery::SessionHeader => access.session_header(),
+        ExtensionContextQuery::SessionHeader => raw_value(access.session_header()?),
         ExtensionContextQuery::SessionEntries => value(access.session_entries()?),
         ExtensionContextQuery::SessionTree => value(access.session_tree()?),
         ExtensionContextQuery::SessionName => value(access.session_name()?),
@@ -301,7 +305,7 @@ pub fn execute_context_notification(
             access.send_user_message(content, options)
         }
         ExtensionContextNotification::AppendEntry { custom_type, data } => {
-            access.append_entry(custom_type, data)
+            access.append_entry(custom_type, data.as_ref().map(value_raw).transpose()?)
         }
         ExtensionContextNotification::SetSessionName { name } => access.set_session_name(name),
         ExtensionContextNotification::SetLabel { entry_id, label } => {
@@ -316,7 +320,7 @@ pub fn execute_context_notification(
                 .map_err(PluginContextError::Invalid)?,
         ),
         ExtensionContextNotification::RegisterProvider { name, config } => {
-            access.register_provider(name, config)
+            access.register_provider(name, value_raw(&config)?)
         }
         ExtensionContextNotification::UnregisterProvider { name } => {
             access.unregister_provider(name)
@@ -325,7 +329,7 @@ pub fn execute_context_notification(
             extension_path,
             name,
             config,
-        } => access.register_mcp_server(extension_path, name, config),
+        } => access.register_mcp_server(extension_path, name, value_raw(&config)?),
         ExtensionContextNotification::UnregisterMcpServer {
             extension_path,
             name,
@@ -453,6 +457,18 @@ fn reload_output(
 
 fn value<T: Serialize>(value: T) -> Result<Value, PluginContextError> {
     serde_json::to_value(value).map_err(|error| PluginContextError::Failed(error.to_string()))
+}
+
+fn value_raw(value: &Value) -> Result<Arc<RawValue>, PluginContextError> {
+    let bytes =
+        serde_json::to_vec(value).map_err(|error| PluginContextError::Failed(error.to_string()))?;
+    pi_core::json::parse_raw_value(&bytes)
+        .map_err(|error| PluginContextError::Failed(error.to_string()))
+}
+
+fn raw_value(value: Arc<RawValue>) -> Result<Value, PluginContextError> {
+    crate::deserialize_json(value.get().as_bytes())
+        .map_err(|error| PluginContextError::Failed(error.to_string()))
 }
 
 #[cfg(test)]

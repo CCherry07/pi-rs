@@ -28,7 +28,7 @@ pub enum SchedulerError {
 /// Missing, null and empty details returned by a tool remain distinct.
 fn failed_tool_result(message: impl Into<String>) -> ToolResult {
     ToolResult {
-        details: Some(serde_json::json!({})),
+        details: Some(pi_core::json::parse_raw_value(b"{}").expect("static JSON is valid")),
         ..ToolResult::error(message)
     }
 }
@@ -44,7 +44,7 @@ enum PreparedToolCall {
         call: ToolCall,
         tool: Arc<dyn Tool>,
         context: ToolContext,
-        args: serde_json::Value,
+        args: Arc<serde_json::value::RawValue>,
         lifetime: InvocationLifetime,
     },
     Immediate {
@@ -544,7 +544,7 @@ impl ToolScheduler {
                 } => (
                     source_index,
                     call,
-                    serde_json::json!({}),
+                    pi_core::json::parse_raw_value(b"{}").expect("static JSON is valid"),
                     result,
                     false,
                     false,
@@ -638,7 +638,12 @@ impl ToolScheduler {
                         parent_tool_call_id: self.parent_call_id.clone(),
                     },
                 )
-                .await;
+                .await
+                .unwrap_or_else(|error| {
+                    failed_tool_result(format!(
+                        "Extension failed while finalizing tool result: {error}"
+                    ))
+                });
         }
 
         FinalizedToolCall {
@@ -711,8 +716,21 @@ mod tests {
         AgentPluginContext, Plugin, PluginError, RegisterContext, RegistriesBuilder, ToolCallEvent,
         ToolError, ToolResultEvent, ToolResultPatch,
     };
+    use pi_test_support::{RawValueExt, raw_json};
+    use serde_json::value::RawValue;
 
     use super::*;
+
+    fn option_document_wire_eq(
+        left: &Option<Arc<RawValue>>,
+        right: &Option<Arc<RawValue>>,
+    ) -> bool {
+        match (left, right) {
+            (Some(left), Some(right)) => left.wire_eq(right),
+            (None, None) => true,
+            _ => false,
+        }
+    }
 
     struct RecordingTool {
         name: &'static str,
@@ -729,7 +747,7 @@ mod tests {
                 name: self.name.to_string(),
                 label: self.name.to_string(),
                 description: self.name.to_string(),
-                parameters: serde_json::json!({"type": "object"}),
+                parameters: raw_json(r#"{"type":"object"}"#),
                 execution_mode: ToolExecutionMode::Parallel,
                 prompt_snippet: None,
                 prompt_guidelines: Vec::new(),
@@ -740,7 +758,7 @@ mod tests {
             &self,
             _context: ToolContext,
             tool_call_id: pi_core::ToolCallId,
-            _input: serde_json::Value,
+            _input: Arc<RawValue>,
             _updates: ToolUpdateSink,
         ) -> Result<ToolResult, ToolError> {
             self.log
@@ -775,7 +793,7 @@ mod tests {
                 name: self.name.to_string(),
                 label: self.name.to_string(),
                 description: self.name.to_string(),
-                parameters: serde_json::json!({"type": "object"}),
+                parameters: raw_json(r#"{"type":"object"}"#),
                 execution_mode: ToolExecutionMode::Parallel,
                 prompt_snippet: None,
                 prompt_guidelines: Vec::new(),
@@ -786,7 +804,7 @@ mod tests {
             &self,
             _context: ToolContext,
             tool_call_id: pi_core::ToolCallId,
-            _input: serde_json::Value,
+            _input: Arc<RawValue>,
             _updates: ToolUpdateSink,
         ) -> Result<ToolResult, ToolError> {
             tokio::time::sleep(self.delay).await;
@@ -966,7 +984,7 @@ mod tests {
                 })
             }
         }
-        type RecordedEnd = (String, Option<u64>, Option<serde_json::Value>);
+        type RecordedEnd = (String, Option<u64>, Option<Arc<RawValue>>);
         #[derive(Default)]
         struct EndEvents(Mutex<Vec<RecordedEnd>>);
         #[async_trait]
@@ -1016,11 +1034,11 @@ mod tests {
                     &assistant(),
                     context.clone(),
                     vec![
-                        ToolCall::new("success", "echo", serde_json::json!({"text":"ok"})),
-                        ToolCall::new("throws", "fail", serde_json::json!({})),
-                        ToolCall::new("missing", "missing", serde_json::json!({})),
-                        ToolCall::new("invalid", "echo", serde_json::Value::Null),
-                        ToolCall::new("blocked", "echo", serde_json::json!({})),
+                        ToolCall::new("success", "echo", raw_json(r#"{"text":"ok"}"#)),
+                        ToolCall::new("throws", "fail", raw_json("{}")),
+                        ToolCall::new("missing", "missing", raw_json("{}")),
+                        ToolCall::new("invalid", "echo", raw_json("null")),
+                        ToolCall::new("blocked", "echo", raw_json("{}")),
                     ],
                     mode,
                     signal,
@@ -1035,14 +1053,16 @@ mod tests {
                 .map(|message| message.duration_ms.is_some())
                 .collect();
             assert_eq!(durations, [true, true, false, false, false]);
-            assert_eq!(
-                result.messages[0].details, None,
+            assert!(
+                result.messages[0].details.is_none(),
                 "tool-owned absence is unchanged"
             );
             for message in &result.messages[1..] {
-                assert_eq!(
-                    message.details,
-                    Some(serde_json::json!({})),
+                assert!(
+                    message
+                        .details
+                        .as_ref()
+                        .is_some_and(|details| details.wire_eq(&raw_json("{}"))),
                     "scheduler-generated error {} has Pi's empty details",
                     message.tool_call_id
                 );
@@ -1056,7 +1076,7 @@ mod tests {
                         .find(|(id, _, _)| id == message.tool_call_id.as_str())
                         .unwrap();
                     assert_eq!(*duration, message.duration_ms);
-                    assert_eq!(*details, message.details);
+                    assert!(option_document_wire_eq(details, &message.details));
                 }
             }
             let (abort, signal) = AbortHandle::new();
@@ -1066,7 +1086,7 @@ mod tests {
                     &RunId::new("cancelled"),
                     &assistant(),
                     context,
-                    vec![ToolCall::new("cancelled", "echo", serde_json::json!({}))],
+                    vec![ToolCall::new("cancelled", "echo", raw_json("{}"))],
                     mode,
                     signal,
                     events,
@@ -1076,7 +1096,12 @@ mod tests {
                 .unwrap();
             assert_eq!(cancelled.messages.len(), 1);
             assert_eq!(cancelled.messages[0].duration_ms, None);
-            assert_eq!(cancelled.messages[0].details, Some(serde_json::json!({})));
+            assert!(
+                cancelled.messages[0]
+                    .details
+                    .as_ref()
+                    .is_some_and(|details| details.wire_eq(&raw_json("{}")))
+            );
         }
     }
 
@@ -1096,8 +1121,8 @@ mod tests {
                 &assistant(),
                 context(),
                 vec![
-                    ToolCall::new("call-1", "one", serde_json::json!({})),
-                    ToolCall::new("call-2", "two", serde_json::json!({})),
+                    ToolCall::new("call-1", "one", raw_json("{}")),
+                    ToolCall::new("call-2", "two", raw_json("{}")),
                 ],
                 ToolExecutionMode::Sequential,
                 signal,
@@ -1144,8 +1169,8 @@ mod tests {
                 &assistant(),
                 context(),
                 vec![
-                    ToolCall::new("call-1", "one", serde_json::json!({})),
-                    ToolCall::new("call-2", "two", serde_json::json!({})),
+                    ToolCall::new("call-1", "one", raw_json("{}")),
+                    ToolCall::new("call-2", "two", raw_json("{}")),
                 ],
                 ToolExecutionMode::Sequential,
                 signal,
@@ -1201,7 +1226,7 @@ mod tests {
                 &RunId::new("run"),
                 &assistant(),
                 Arc::clone(&agent_context),
-                vec![ToolCall::new("call-1", "one", serde_json::json!({}))],
+                vec![ToolCall::new("call-1", "one", raw_json("{}"))],
                 ToolExecutionMode::Sequential,
                 signal,
                 events,
@@ -1263,8 +1288,8 @@ mod tests {
                 &assistant(),
                 context(),
                 vec![
-                    ToolCall::new("call-1", "one", serde_json::json!({})),
-                    ToolCall::new("call-2", "two", serde_json::json!({})),
+                    ToolCall::new("call-1", "one", raw_json("{}")),
+                    ToolCall::new("call-2", "two", raw_json("{}")),
                 ],
                 ToolExecutionMode::Parallel,
                 signal,
@@ -1365,7 +1390,7 @@ mod tests {
             &run_id,
             &assistant,
             context(),
-            vec![ToolCall::new("call-1", "slow", serde_json::json!({}))],
+            vec![ToolCall::new("call-1", "slow", raw_json("{}"))],
             ToolExecutionMode::Sequential,
             signal,
             events,
@@ -1383,7 +1408,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_tool_whose_text_says_operation_aborted_is_not_interrupted() {
-        struct AbortTextTool(Option<serde_json::Value>);
+        struct AbortTextTool(Option<Arc<RawValue>>);
 
         #[async_trait]
         impl Tool for AbortTextTool {
@@ -1394,7 +1419,7 @@ mod tests {
                     name: "abort-text".to_string(),
                     label: "abort-text".to_string(),
                     description: "abort-text".to_string(),
-                    parameters: serde_json::json!({"type": "object"}),
+                    parameters: raw_json(r#"{"type":"object"}"#),
                     execution_mode: ToolExecutionMode::Sequential,
                     prompt_snippet: None,
                     prompt_guidelines: Vec::new(),
@@ -1405,7 +1430,7 @@ mod tests {
                 &self,
                 _context: ToolContext,
                 _tool_call_id: pi_core::ToolCallId,
-                _input: serde_json::Value,
+                _input: Arc<RawValue>,
                 _updates: ToolUpdateSink,
             ) -> Result<ToolResult, ToolError> {
                 let mut result = ToolResult::error("Operation aborted");
@@ -1414,11 +1439,7 @@ mod tests {
             }
         }
 
-        for details in [
-            None,
-            Some(serde_json::Value::Null),
-            Some(serde_json::json!({})),
-        ] {
+        for details in [None, Some(raw_json("null")), Some(raw_json("{}"))] {
             let seen = Arc::new(Mutex::new(Vec::new()));
             let scheduler = probe_scheduler(Arc::new(AbortTextTool(details.clone())), &seen);
             let (_abort, signal) = AbortHandle::new();
@@ -1431,7 +1452,7 @@ mod tests {
                     &RunId::new("run"),
                     &assistant(),
                     context(),
-                    vec![ToolCall::new("call-1", "abort-text", serde_json::json!({}))],
+                    vec![ToolCall::new("call-1", "abort-text", raw_json("{}"))],
                     ToolExecutionMode::Sequential,
                     signal,
                     events,
@@ -1440,8 +1461,8 @@ mod tests {
                 .await
                 .unwrap();
 
-            assert_eq!(
-                outcome.messages[0].details, details,
+            assert!(
+                option_document_wire_eq(&outcome.messages[0].details, &details),
                 "tool-returned details stay untouched"
             );
             assert_eq!(*seen.lock().unwrap(), [("call-1".to_string(), false)]);

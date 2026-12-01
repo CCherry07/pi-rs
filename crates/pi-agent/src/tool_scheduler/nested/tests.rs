@@ -12,10 +12,15 @@ use pi_plugin::{
     ToolContext, ToolDiscovery, ToolError, ToolExposure, ToolResultEvent, ToolResultPatch,
     ToolUpdateSink,
 };
-use serde_json::{Value, json};
+use pi_test_support::{RawValueExt, raw_json, raw_json_value};
+use serde_json::value::RawValue;
 
 use super::{AgentEventSink, EventError, ToolScheduler};
 use crate::tool_scheduler::tests::assistant;
+
+fn value_details(value: &str) -> Arc<RawValue> {
+    raw_json_value(&serde_json::json!({ "value": value }))
+}
 
 fn spec(name: &str, mode: ToolExecutionMode) -> ToolSpec {
     ToolSpec {
@@ -24,7 +29,7 @@ fn spec(name: &str, mode: ToolExecutionMode) -> ToolSpec {
         name: name.to_owned(),
         label: name.to_owned(),
         description: name.to_owned(),
-        parameters: json!({"type": "object"}),
+        parameters: raw_json(r#"{"type":"object"}"#),
         execution_mode: mode,
         prompt_snippet: None,
         prompt_guidelines: Vec::new(),
@@ -72,14 +77,14 @@ impl Tool for Invoker {
         &self,
         context: ToolContext,
         _: ToolCallId,
-        _: Value,
+        _: Arc<RawValue>,
         _: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
         *self.observed.retained.lock().unwrap() = Some(context.clone());
         let results = futures::future::join_all(
             self.names
                 .iter()
-                .map(|name| context.execute_tool(name, json!({}), context.signal().clone())),
+                .map(|name| context.execute_tool(name, raw_json("{}"), context.signal().clone())),
         )
         .await;
         *self.observed.results.lock().unwrap() = results
@@ -108,11 +113,15 @@ impl Tool for Child {
         self.model_only
     }
 
-    fn structured_output(&self, result: &ToolResult) -> Option<Value> {
+    fn structured_output(&self, result: &ToolResult) -> Option<Arc<RawValue>> {
         self.structured.then(|| result.details.clone()).flatten()
     }
 
-    async fn prepare_arguments(&self, _: &ToolContext, input: Value) -> Result<Value, ToolError> {
+    async fn prepare_arguments(
+        &self,
+        _: &ToolContext,
+        input: Arc<RawValue>,
+    ) -> Result<Arc<RawValue>, ToolError> {
         self.observed.prepared.fetch_add(1, Ordering::SeqCst);
         Ok(input)
     }
@@ -121,7 +130,7 @@ impl Tool for Child {
         &self,
         context: ToolContext,
         _: ToolCallId,
-        _: Value,
+        _: Arc<RawValue>,
         _: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
         // This first slice intentionally does not allow lock-upgrading recursive
@@ -129,7 +138,7 @@ impl Tool for Child {
         assert!(context.nested_tools().is_empty());
         assert!(
             context
-                .execute_tool("active", json!({}), context.signal().clone())
+                .execute_tool("active", raw_json("{}"), context.signal().clone(),)
                 .await
                 .is_err()
         );
@@ -141,7 +150,7 @@ impl Tool for Child {
         tokio::time::sleep(Duration::from_millis(5)).await;
         self.observed.running.fetch_sub(1, Ordering::SeqCst);
         let mut result = ToolResult::text(self.name);
-        result.details = Some(json!({"value": self.name}));
+        result.details = Some(value_details(self.name));
         Ok(result)
     }
 }
@@ -162,7 +171,7 @@ async fn run(
                 messages: vec![Message::assistant(assistant())],
                 active_tools: active.iter().map(|name| (*name).to_owned()).collect(),
             }),
-            vec![ToolCall::new("outer", "invoke", json!({}))],
+            vec![ToolCall::new("outer", "invoke", raw_json("{}"))],
             mode,
             signal,
             observed,
@@ -234,9 +243,13 @@ async fn nested_scope_filters_and_enforces_names_and_retires_with_parent() {
         assert_eq!(results[0].as_ref().unwrap().call_id.as_str(), "outer/1");
         assert_eq!(results[1].as_ref().unwrap().call_id.as_str(), "outer/2");
         assert!(results[0].as_ref().unwrap().structured_content.is_none());
-        assert_eq!(
-            results[1].as_ref().unwrap().structured_content,
-            Some(json!({"value":"deferred"}))
+        assert!(
+            results[1]
+                .as_ref()
+                .unwrap()
+                .structured_content
+                .as_ref()
+                .is_some_and(|content| content.wire_eq(&value_details("deferred")))
         );
         assert!(results[2..].iter().all(Result::is_err));
     }
@@ -251,7 +264,9 @@ async fn nested_scope_filters_and_enforces_names_and_retires_with_parent() {
     );
     let (_handle, signal) = AbortHandle::new();
     assert!(matches!(
-        retained.execute_tool("active", json!({}), signal).await,
+        retained
+            .execute_tool("active", raw_json("{}"), signal)
+            .await,
         Err(ToolError::Aborted)
     ));
     assert_eq!(observed.prepared.load(Ordering::SeqCst), 2);
@@ -359,7 +374,7 @@ impl Tool for WaitingChild {
         &self,
         context: ToolContext,
         _: ToolCallId,
-        _: Value,
+        _: Arc<RawValue>,
         _: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
         let _guard = ChildGuard {
@@ -393,15 +408,16 @@ impl Tool for CancellationInvoker {
         &self,
         context: ToolContext,
         _: ToolCallId,
-        _: Value,
+        _: Arc<RawValue>,
         _: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
         let (handle, signal) = AbortHandle::new();
         let child_context = context.clone();
-        let task =
-            tokio::spawn(
-                async move { child_context.execute_tool("wait", json!({}), signal).await },
-            );
+        let task = tokio::spawn(async move {
+            child_context
+                .execute_tool("wait", raw_json("{}"), signal)
+                .await
+        });
         self.started.notified().await;
         if self.cancel_inside {
             handle.abort();
@@ -411,7 +427,7 @@ impl Tool for CancellationInvoker {
             // Cancellation must release the exclusive gate and leave the
             // parent able to execute another tool.
             let next = context
-                .execute_tool("active", json!({}), context.signal().clone())
+                .execute_tool("active", raw_json("{}"), context.signal().clone())
                 .await?;
             assert!(!next.result.is_error);
         } else {
@@ -512,7 +528,7 @@ impl Tool for AwaitingInvoker {
         &self,
         context: ToolContext,
         _: ToolCallId,
-        _: Value,
+        _: Arc<RawValue>,
         _: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
         context.record_usage(&pi_core::Usage {
@@ -521,7 +537,7 @@ impl Tool for AwaitingInvoker {
             ..Default::default()
         });
         context
-            .execute_tool("wait", json!({}), context.signal().clone())
+            .execute_tool("wait", raw_json("{}"), context.signal().clone())
             .await?;
         Ok(ToolResult::text("finished"))
     }
@@ -621,7 +637,7 @@ async fn external_parent_abort_finalizes_nested_hook_once_and_bounds_stalled_cle
                 messages: vec![Message::assistant(assistant.clone())],
                 active_tools: vec!["invoke".into(), "wait".into()],
             }),
-            vec![ToolCall::new("outer", "invoke", json!({}))],
+            vec![ToolCall::new("outer", "invoke", raw_json("{}"))],
             ToolExecutionMode::Parallel,
             signal,
             observed.clone(),

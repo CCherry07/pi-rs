@@ -18,18 +18,17 @@ pub struct Entry {
 }
 
 impl Entry {
-    pub fn is_sdk_worker_exit(&self) -> bool {
+    pub fn is_cleanup_completion(&self) -> bool {
         self.kind == "event"
             && self.metadata.is_some_and(|metadata| {
-                metadata.target() == "rmcp::transport::worker"
+                metadata.target() == "hyper_util::client::legacy::pool"
                     && metadata
                         .file()
-                        .is_some_and(|file| file.ends_with("transport/worker.rs"))
+                        .is_some_and(|file| file.ends_with("src/client/legacy/pool.rs"))
             })
-            && self
-                .fields
-                .iter()
-                .any(|(field, value)| field == "message" && value == "worker quit")
+            && self.fields.iter().any(|(field, value)| {
+                field == "message" && value == "pool closed, canceling idle interval"
+            })
     }
 
     pub fn render(&self) -> String {

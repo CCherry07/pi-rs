@@ -19,6 +19,8 @@ pub enum PluginError {
     #[error("plugin registration failed: {0}")]
     Registration(String),
     #[error(transparent)]
+    Json(#[from] pi_core::json::JsonError),
+    #[error(transparent)]
     Context(#[from] PluginContextError),
 }
 
@@ -42,6 +44,7 @@ impl PluginError {
                 message.clone()
             }
             Self::Context(error) => error.to_string(),
+            Self::Json(error) => error.to_string(),
         }
     }
 }

@@ -1,4 +1,6 @@
 mod context;
+#[allow(dead_code)] // Prepared privately for the Task 11 raw-path cutover.
+mod raw_protocol;
 #[cfg(test)]
 mod tool_result_patch_tests;
 
@@ -10,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use pi_core::session::CompactionEntry;
+use pi_core::session::{AgentMessage, CompactionEntry, CompactionSettings, SharedSessionRecord};
 use pi_core::{
     AbortSignal, AssistantMessage, AssistantStreamId, ContentBlock, CustomMessage,
     CustomMessageContent, ImageContent, Message, PluginId, RunId, StreamEvent, ToolCallId,
@@ -37,9 +39,116 @@ use pi_plugin::{
 };
 use pi_utils::time::unix_timestamp_ms as now_ms;
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
 static NEXT_JS_INVOCATION_ID: AtomicU64 = AtomicU64::new(1);
+fn raw_from_value(value: &Value) -> Result<Arc<RawValue>, String> {
+    let bytes = serde_json::to_vec(value).map_err(|error| error.to_string())?;
+    pi_core::json::parse_raw_value(&bytes).map_err(|error| error.to_string())
+}
+
+fn deserialize_json<T>(bytes: &[u8]) -> Result<T, serde_json::Error>
+where
+    T: for<'de> Deserialize<'de>,
+{
+    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
+    deserializer.disable_recursion_limit();
+    let value = T::deserialize(serde_stacker::Deserializer::new(&mut deserializer))?;
+    deserializer.end()?;
+    Ok(value)
+}
+
+fn serialize_json_value<T: Serialize>(value: &T) -> Result<Value, serde_json::Error> {
+    deserialize_json(&serde_json::to_vec(value)?)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BoundaryBeforeSettleEventRef<'a> {
+    #[serde(flatten)]
+    state: &'a pi_plugin::BoundaryState,
+    #[serde(rename = "type")]
+    event_type: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BoundaryTurnEventRef<'a> {
+    #[serde(flatten)]
+    state: &'a pi_plugin::BoundaryState,
+    #[serde(rename = "type")]
+    event_type: &'static str,
+    turn_index: u64,
+    message: &'a Arc<AssistantMessage>,
+    tool_results: &'a [pi_core::ToolResultMessage],
+    message_entry_id: &'a Option<String>,
+    tool_result_entry_ids: &'a [String],
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct JsFileOperationsRef<'a> {
+    read: Vec<&'a str>,
+    written: Vec<&'a str>,
+    edited: Vec<&'a str>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct JsCompactionPreparationRef<'a> {
+    first_kept_entry_id: Option<&'a str>,
+    messages_to_summarize: &'a [AgentMessage],
+    turn_prefix_messages: &'a [AgentMessage],
+    retained_tail: &'a [AgentMessage],
+    is_split_turn: bool,
+    tokens_before: u64,
+    previous_summary: Option<&'a str>,
+    #[serde(rename = "fileOps")]
+    file_operations: JsFileOperationsRef<'a>,
+    settings: &'a CompactionSettings,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct JsSessionBeforeCompactEventRef<'a> {
+    #[serde(rename = "type")]
+    event_type: &'static str,
+    preparation: JsCompactionPreparationRef<'a>,
+    branch_entries: &'a [SharedSessionRecord],
+    custom_instructions: Option<&'a str>,
+    reason: pi_core::session::CompactionReason,
+    will_retry: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct JsTreePreparationRef<'a> {
+    target_id: Option<&'a str>,
+    old_leaf_id: Option<&'a str>,
+    common_ancestor_id: Option<&'a str>,
+    entries_to_summarize: &'a [SharedSessionRecord],
+    user_wants_summary: bool,
+    custom_instructions: Option<&'a str>,
+    replace_instructions: bool,
+    label: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct JsSessionBeforeTreeEventRef<'a> {
+    #[serde(rename = "type")]
+    event_type: &'static str,
+    preparation: JsTreePreparationRef<'a>,
+}
+
+fn hook_invocation_payload(name: &str, context: Value, event: Value) -> Value {
+    let mut payload = serde_json::Map::new();
+    payload.insert("hook".to_string(), Value::String(name.to_string()));
+    payload.insert("context".to_string(), context);
+    payload.insert("event".to_string(), event);
+    Value::Object(payload)
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -254,12 +363,20 @@ mod wire_tests {
             "details": {"source":"extension"},
         });
         let parsed: super::JsToolResult = serde_json::from_value(wire.clone()).unwrap();
-        let result: pi_core::ToolResult = parsed.into();
+        let result: pi_core::ToolResult = parsed.try_into().unwrap();
+        let expected_structured = wire["structuredContent"].to_string();
+        let expected_details = wire["details"].to_string();
         assert_eq!(
-            result.structured_content,
-            Some(wire["structuredContent"].clone())
+            result
+                .structured_content
+                .as_deref()
+                .map(|value| value.get()),
+            Some(expected_structured.as_str())
         );
-        assert_eq!(result.details, Some(wire["details"].clone()));
+        assert_eq!(
+            result.details.as_deref().map(|value| value.get()),
+            Some(expected_details.as_str())
+        );
         assert_eq!(
             super::tool_result_value(&result)["structuredContent"],
             wire["structuredContent"]
@@ -280,8 +397,14 @@ mod wire_tests {
                 wire["structuredContent"] = value.clone();
             }
             let parsed: super::JsToolResult = serde_json::from_value(wire).unwrap();
-            let result: pi_core::ToolResult = parsed.into();
-            assert_eq!(result.structured_content, value);
+            let result: pi_core::ToolResult = parsed.try_into().unwrap();
+            assert_eq!(
+                result
+                    .structured_content
+                    .as_deref()
+                    .map(|value| value.get()),
+                value.as_ref().map(|value| value.to_string()).as_deref()
+            );
         }
     }
 
@@ -1868,7 +1991,7 @@ impl JsPlugin {
             .invoke(
                 &hook.callback_id,
                 JsInvocationKind::AgentHook,
-                json!({ "hook": name, "context": context, "event": event }),
+                hook_invocation_payload(name, context, event),
                 native_context,
                 Some(signal),
             )
@@ -2176,7 +2299,7 @@ fn before_agent_start_message(value: &Value) -> Result<Message, String> {
         custom_type,
         content,
         display,
-        details: object.get("details").cloned(),
+        details: object.get("details").map(raw_from_value).transpose()?,
         timestamp_ms: now_ms(),
     }))
 }
@@ -2384,7 +2507,10 @@ impl Plugin for JsPlugin {
                 plugin_context
                     .access_for_adapter()
                     .and_then(|access| access.system_prompt_options(PluginContextScope::Command))
-                    .unwrap_or_else(|_| json!({ "cwd": context.cwd() }))
+                    .unwrap_or_else(|_| {
+                        raw_from_value(&json!({ "cwd": context.cwd() }))
+                            .expect("fallback prompt options are valid JSON")
+                    })
             });
         let hooks = self.hook_snapshot("before_agent_start").await?;
         for hook in &hooks {
@@ -2428,7 +2554,7 @@ impl Plugin for JsPlugin {
             if let Some(options) = result.get("__systemPromptOptions")
                 && let Some(state) = &prompt_state
             {
-                match state.with_options(options.clone()) {
+                match raw_from_value(options).and_then(|options| state.with_options(options)) {
                     Ok(state) => {
                         system_prompt = state.text().to_string();
                         system_prompt_options = state.options().clone();
@@ -2564,7 +2690,26 @@ impl Plugin for JsPlugin {
         let Some(hook) = hook else {
             return Ok(pi_plugin::BoundaryResult::default());
         };
-        let mut payload = serde_json::to_value(event.state()).expect("boundary state serializes");
+        let mut payload = match &event {
+            pi_plugin::SessionBoundaryEvent::TurnEnd(turn) => {
+                serialize_json_value(&BoundaryTurnEventRef {
+                    state: event.state(),
+                    event_type: "turn_end",
+                    turn_index: turn.turn_index,
+                    message: &turn.message,
+                    tool_results: &turn.tool_results,
+                    message_entry_id: &turn.message_entry_id,
+                    tool_result_entry_ids: &turn.tool_result_entry_ids,
+                })
+            }
+            pi_plugin::SessionBoundaryEvent::BeforeSettle(_) => {
+                serialize_json_value(&BoundaryBeforeSettleEventRef {
+                    state: event.state(),
+                    event_type: "agent_before_settle",
+                })
+            }
+        }
+        .map_err(|error| hook.failure(name, format!("invalid {name} event payload: {error}")))?;
         // Native contracts retain typed v4 records; only the JS adapter projects Pi's wire view.
         if let Some(entries) = payload["context"]["contextEntries"].as_array_mut() {
             for entry in entries {
@@ -2586,18 +2731,10 @@ impl Plugin for JsPlugin {
                 }
             }
         }
-        payload["type"] = json!(name);
-        if let pi_plugin::SessionBoundaryEvent::TurnEnd(turn) = event {
-            payload["turnIndex"] = json!(turn.turn_index);
-            payload["message"] = json!(turn.message);
-            payload["toolResults"] = json!(turn.tool_results);
-            payload["messageEntryId"] = json!(turn.message_entry_id);
-            payload["toolResultEntryIds"] = json!(turn.tool_result_entry_ids);
-        }
         let context = context
             .for_adapter_plugin(hook.plugin_id.clone())
             .with_diagnostic_source(hook.source_path.clone());
-        let result = self
+        let mut result = self
             .invoke_hook(
                 name,
                 &hook,
@@ -2613,18 +2750,26 @@ impl Plugin for JsPlugin {
         if result.is_null() {
             return Ok(pi_plugin::BoundaryResult::default());
         }
-        if let Some(entries) = result.get("entries")
-            && !entries.is_array()
+        let encoded_result = serde_json::to_vec(&result)
+            .map_err(|error| hook.failure(name, format!("invalid {name} result: {error}")))?;
+        if result
+            .get("entries")
+            .is_some_and(|entries| !entries.is_array())
         {
             context.report_hook_error(name, "boundary entries must be an array");
+            let continue_run = result.get("continue").and_then(Value::as_bool);
+            let entries = result
+                .as_object_mut()
+                .and_then(|result| result.remove("entries"))
+                .expect("checked boundary entries field");
             return Ok(pi_plugin::BoundaryResult {
-                entries: Some(vec![pi_plugin::SessionBoundaryDraft::Invalid(
-                    entries.clone(),
+                entries: Some(vec![pi_plugin::SessionBoundaryDraft::invalid(
+                    raw_from_value(&entries).map_err(|error| hook.failure(name, error))?,
                 )]),
-                continue_run: result.get("continue").and_then(Value::as_bool),
+                continue_run,
             });
         }
-        serde_json::from_value(result)
+        deserialize_json(&encoded_result)
             .map_err(|error| hook.failure(name, format!("invalid {name} result: {error}")))
     }
 
@@ -2813,7 +2958,8 @@ impl Plugin for JsPlugin {
                 )
                 .await?;
             if let Some(input) = result.get("input") {
-                arguments = input.clone();
+                arguments =
+                    raw_from_value(input).map_err(|error| hook.failure("tool_call", error))?;
             }
             if result.get("block").and_then(Value::as_bool) == Some(true) {
                 return Ok(ToolCallPatch {
@@ -2833,7 +2979,7 @@ impl Plugin for JsPlugin {
             }
         }
         Ok(ToolCallPatch {
-            arguments: (arguments != original_arguments).then_some(arguments),
+            arguments: (arguments.get() != original_arguments.get()).then_some(arguments),
             block: None,
         })
     }
@@ -3065,32 +3211,34 @@ impl Plugin for JsPlugin {
         event: &SessionBeforeCompactEvent,
     ) -> Result<Option<SessionBeforeCompactResult>, PluginError> {
         let preparation = &event.preparation;
+        let event_value = serialize_json_value(&JsSessionBeforeCompactEventRef {
+            event_type: "session_before_compact",
+            preparation: JsCompactionPreparationRef {
+                first_kept_entry_id: preparation.first_kept_entry_id.as_deref(),
+                messages_to_summarize: &preparation.messages_to_summarize,
+                turn_prefix_messages: &preparation.turn_prefix_messages,
+                retained_tail: &preparation.retained_tail,
+                is_split_turn: preparation.is_split_turn,
+                tokens_before: preparation.tokens_before,
+                previous_summary: preparation.previous_summary.as_deref(),
+                file_operations: JsFileOperationsRef {
+                    read: sorted_strings(&preparation.file_ops.read),
+                    written: sorted_strings(&preparation.file_ops.written),
+                    edited: sorted_strings(&preparation.file_ops.edited),
+                },
+                settings: &preparation.settings,
+            },
+            branch_entries: &event.branch_entries,
+            custom_instructions: event.custom_instructions.as_deref(),
+            reason: event.reason,
+            will_retry: event.will_retry,
+        })
+        .map_err(invalid_session_result)?;
         let result = self
             .session_invoke(
                 "session_before_compact",
                 context,
-                json!({
-                    "type": "session_before_compact",
-                    "preparation": {
-                        "firstKeptEntryId": preparation.first_kept_entry_id,
-                        "messagesToSummarize": preparation.messages_to_summarize,
-                        "turnPrefixMessages": preparation.turn_prefix_messages,
-                        "retainedTail": preparation.retained_tail,
-                        "isSplitTurn": preparation.is_split_turn,
-                        "tokensBefore": preparation.tokens_before,
-                        "previousSummary": preparation.previous_summary,
-                        "fileOps": {
-                            "read": sorted_strings(&preparation.file_ops.read),
-                            "written": sorted_strings(&preparation.file_ops.written),
-                            "edited": sorted_strings(&preparation.file_ops.edited),
-                        },
-                        "settings": preparation.settings,
-                    },
-                    "branchEntries": event.branch_entries,
-                    "customInstructions": event.custom_instructions,
-                    "reason": event.reason,
-                    "willRetry": event.will_retry,
-                }),
+                event_value,
                 Some(&event.signal),
                 true,
             )
@@ -3100,19 +3248,30 @@ impl Plugin for JsPlugin {
         }
         let result = serde_json::from_value::<JsSessionBeforeCompactResult>(result)
             .map_err(invalid_session_result)?;
+        let compaction = result
+            .compaction
+            .map(|compaction| -> Result<CompactionEntry, PluginError> {
+                Ok(CompactionEntry {
+                    first_kept_entry_id: compaction.first_kept_entry_id,
+                    from_hook: None,
+                    system_message: None,
+                    retained_entry_ids: Vec::new(),
+                    summary: compaction.summary,
+                    retained_tail: preparation.retained_tail.clone(),
+                    tokens_before: compaction.tokens_before,
+                    details: compaction
+                        .details
+                        .as_ref()
+                        .map(raw_from_value)
+                        .transpose()
+                        .map_err(PluginError::Failure)?,
+                    usage: compaction.usage,
+                })
+            })
+            .transpose()?;
         Ok(Some(SessionBeforeCompactResult {
             cancel: result.cancel,
-            compaction: result.compaction.map(|compaction| CompactionEntry {
-                first_kept_entry_id: compaction.first_kept_entry_id,
-                from_hook: None,
-                system_message: None,
-                retained_entry_ids: Vec::new(),
-                summary: compaction.summary,
-                retained_tail: preparation.retained_tail.clone(),
-                tokens_before: compaction.tokens_before,
-                details: compaction.details,
-                usage: compaction.usage,
-            }),
+            compaction,
         }))
     }
 
@@ -3177,23 +3336,26 @@ impl Plugin for JsPlugin {
         context: &SessionPluginContext,
         event: &SessionBeforeTreeEvent,
     ) -> Result<Option<SessionBeforeTreeResult>, PluginError> {
+        let preparation = &event.preparation;
+        let event_value = serialize_json_value(&JsSessionBeforeTreeEventRef {
+            event_type: "session_before_tree",
+            preparation: JsTreePreparationRef {
+                target_id: preparation.target_id.as_deref(),
+                old_leaf_id: preparation.old_leaf_id.as_deref(),
+                common_ancestor_id: preparation.common_ancestor_id.as_deref(),
+                entries_to_summarize: &preparation.entries_to_summarize,
+                user_wants_summary: preparation.user_wants_summary,
+                custom_instructions: preparation.custom_instructions.as_deref(),
+                replace_instructions: preparation.replace_instructions,
+                label: preparation.label.as_deref(),
+            },
+        })
+        .map_err(invalid_session_result)?;
         let result = self
             .session_invoke(
                 "session_before_tree",
                 context,
-                json!({
-                    "type": "session_before_tree",
-                    "preparation": {
-                        "targetId": event.preparation.target_id,
-                        "oldLeafId": event.preparation.old_leaf_id,
-                        "commonAncestorId": event.preparation.common_ancestor_id,
-                        "entriesToSummarize": event.preparation.entries_to_summarize,
-                        "userWantsSummary": event.preparation.user_wants_summary,
-                        "customInstructions": event.preparation.custom_instructions,
-                        "replaceInstructions": event.preparation.replace_instructions,
-                        "label": event.preparation.label,
-                    },
-                }),
+                event_value,
                 Some(&event.signal),
                 true,
             )
@@ -3203,13 +3365,24 @@ impl Plugin for JsPlugin {
         }
         let result = serde_json::from_value::<JsSessionBeforeTreeResult>(result)
             .map_err(invalid_session_result)?;
+        let summary = result
+            .summary
+            .map(|summary| -> Result<SessionTreeSummary, PluginError> {
+                Ok(SessionTreeSummary {
+                    summary: summary.summary,
+                    details: summary
+                        .details
+                        .as_ref()
+                        .map(raw_from_value)
+                        .transpose()
+                        .map_err(PluginError::Failure)?,
+                    usage: summary.usage,
+                })
+            })
+            .transpose()?;
         Ok(Some(SessionBeforeTreeResult {
             cancel: result.cancel,
-            summary: result.summary.map(|summary| SessionTreeSummary {
-                summary: summary.summary,
-                details: summary.details,
-                usage: summary.usage,
-            }),
+            summary,
             custom_instructions: result.custom_instructions,
             replace_instructions: result.replace_instructions,
             label: result.label,
@@ -3444,7 +3617,7 @@ impl ProviderPlugin for JsProviderPlugin {
         &self,
         context: ProviderPluginContext,
         event: BeforeProviderRequestEvent,
-    ) -> Result<Option<Value>, PluginError> {
+    ) -> Result<Option<Arc<RawValue>>, PluginError> {
         let original = event.payload;
         let mut payload = original.clone();
         let hooks = self.hook_snapshot("before_provider_request").await?;
@@ -3488,10 +3661,10 @@ impl ProviderPlugin for JsProviderPlugin {
                 }
             };
             if !result.is_null() {
-                payload = result;
+                payload = raw_from_value(&result).map_err(PluginError::Failure)?;
             }
         }
-        Ok((payload != original).then_some(payload))
+        Ok((payload.get() != original.get()).then_some(payload))
     }
 
     async fn before_provider_headers(
@@ -3648,20 +3821,29 @@ impl JsPlugin {
     ) -> Result<Value, PluginError> {
         let mut last = Value::Null;
         let hooks = self.session_hook_snapshot(name).await?;
-        for hook in &hooks {
+        let mut event = Some(event);
+        for (index, hook) in hooks.iter().enumerate() {
             let callback_context = context
                 .for_adapter_plugin(hook.plugin_id.clone())
                 .with_diagnostic_source(hook.source_path.clone());
+            let callback_event = if index + 1 == hooks.len() {
+                event.take().expect("last JavaScript session hook event")
+            } else {
+                event
+                    .as_ref()
+                    .expect("JavaScript session hook event")
+                    .clone()
+            };
             let result = match self
                 .lease
                 .invoke(
                     &hook.callback_id,
                     JsInvocationKind::SessionHook,
-                    json!({
-                        "hook": name,
-                        "context": session_context_value(&callback_context),
-                        "event": event,
-                    }),
+                    hook_invocation_payload(
+                        name,
+                        session_context_value(&callback_context),
+                        callback_event,
+                    ),
                     callback_context.plugin_context_handle(),
                     signal,
                 )
@@ -3846,7 +4028,8 @@ impl JsTool {
                 name: manifest.name,
                 label: manifest.label,
                 description: manifest.description,
-                parameters: manifest.parameters,
+                parameters: raw_from_value(&manifest.parameters)
+                    .expect("JavaScript tool parameters are valid JSON"),
                 execution_mode: manifest.execution_mode,
                 prompt_snippet: manifest.prompt_snippet,
                 prompt_guidelines: manifest.prompt_guidelines,
@@ -3903,8 +4086,18 @@ impl JsToolResultPatch {
     fn into_core(self) -> ToolResultPatch {
         ToolResultPatch {
             content: self.content,
-            structured_content: self.structured_content,
-            details: self.details,
+            structured_content: self
+                .structured_content
+                .as_ref()
+                .map(raw_from_value)
+                .transpose()
+                .expect("JavaScript tool-result patches contain valid JSON"),
+            details: self
+                .details
+                .as_ref()
+                .map(raw_from_value)
+                .transpose()
+                .expect("JavaScript tool-result patches contain valid JSON"),
             usage: self.usage,
             added_tool_names: self.added_tool_names,
             is_error: self.is_error,
@@ -3937,17 +4130,23 @@ impl JsToolResultPatch {
     }
 }
 
-impl From<JsToolResult> for ToolResult {
-    fn from(result: JsToolResult) -> Self {
-        Self {
+impl TryFrom<JsToolResult> for ToolResult {
+    type Error = String;
+
+    fn try_from(result: JsToolResult) -> Result<Self, Self::Error> {
+        Ok(Self {
             content: result.content,
-            structured_content: result.structured_content,
-            details: result.details,
+            structured_content: result
+                .structured_content
+                .as_ref()
+                .map(raw_from_value)
+                .transpose()?,
+            details: result.details.as_ref().map(raw_from_value).transpose()?,
             usage: result.usage,
             added_tool_names: result.added_tool_names,
             is_error: result.is_error,
             terminate: result.terminate,
-        }
+        })
     }
 }
 
@@ -3960,12 +4159,13 @@ impl Tool for JsTool {
     async fn prepare_arguments(
         &self,
         context: &ToolContext,
-        input: Value,
-    ) -> Result<Value, ToolError> {
+        input: Arc<RawValue>,
+    ) -> Result<Arc<RawValue>, ToolError> {
         let Some(callback_id) = &self.prepare_callback_id else {
             return Ok(input);
         };
-        self.lease
+        let result = self
+            .lease
             .invoke(
                 callback_id,
                 JsInvocationKind::ToolPrepareArguments,
@@ -3977,14 +4177,15 @@ impl Tool for JsTool {
             .map_err(|error| match error {
                 JsInvokeError::Aborted => ToolError::Aborted,
                 JsInvokeError::Callback(error) => ToolError::InvalidArguments(error.to_string()),
-            })
+            })?;
+        raw_from_value(&result).map_err(ToolError::InvalidArguments)
     }
 
     async fn execute(
         &self,
         context: ToolContext,
         tool_call_id: ToolCallId,
-        input: Value,
+        input: Arc<RawValue>,
         updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
         let response = self
@@ -4009,10 +4210,11 @@ impl Tool for JsTool {
                 JsInvokeError::Callback(error) => ToolError::Execution(error.to_string()),
             })?;
 
-        serde_json::from_value::<JsToolResult>(response)
-            .map(ToolResult::from)
-            .map_err(|error| {
-                ToolError::Execution(format!("invalid JavaScript tool result: {error}"))
-            })
+        let result = serde_json::from_value::<JsToolResult>(response).map_err(|error| {
+            ToolError::Execution(format!("invalid JavaScript tool result: {error}"))
+        })?;
+        ToolResult::try_from(result).map_err(|error| {
+            ToolError::Execution(format!("invalid JavaScript tool result: {error}"))
+        })
     }
 }

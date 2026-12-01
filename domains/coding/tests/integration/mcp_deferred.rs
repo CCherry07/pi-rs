@@ -7,6 +7,7 @@ use std::collections::VecDeque;
 use std::fs;
 use std::sync::{Arc, Mutex};
 
+use crate::optional_json_value;
 use axum::response::IntoResponse;
 use pi_coding::{Config, Pi};
 use pi_core::{ContentBlock, Message};
@@ -350,11 +351,17 @@ async fn ready_deferred_mcp_search_preserves_loaded_selection_across_tree_reload
         })
         .collect::<Vec<_>>();
     assert_eq!(searches.len(), 3);
-    assert_eq!(searches[0].details, Some(json!({"loaded":[SEARCH]})));
+    assert_eq!(
+        optional_json_value(searches[0].details.as_ref()),
+        Some(json!({"loaded":[SEARCH]}))
+    );
     assert_eq!(searches[0].added_tool_names, Some(vec![SEARCH.to_string()]));
     for result in &searches[1..] {
         assert!(!result.is_error);
-        assert_eq!(result.details, Some(json!({"loaded":[]})));
+        assert_eq!(
+            optional_json_value(result.details.as_ref()),
+            Some(json!({"loaded":[]}))
+        );
         assert!(result.content.iter().any(|content| matches!(content,
             ContentBlock::Text(text) if text.text == "No matching tools found."
         )));
@@ -427,11 +434,12 @@ async fn ready_deferred_mcp_search_preserves_loaded_selection_across_tree_reload
         .branch_entries()
         .unwrap()
         .into_iter()
-        .find(|record| matches!(&record.entry,
+        .find(|record| matches!(&*record.entry,
             SessionEntry::Message(message) if matches!(message.message.as_standard(), Some(Message::User(_)))
         ))
         .unwrap()
-        .id;
+        .id
+        .clone();
     current.checkout(Some(&first_user)).await.unwrap();
     fixture.assert_active(SEARCH, false);
     current.checkout(Some(&last)).await.unwrap();
@@ -471,9 +479,9 @@ async fn ready_deferred_mcp_search_preserves_loaded_selection_across_tree_reload
             .branch_entries()
             .unwrap()
             .into_iter()
-            .filter_map(|record| match record.entry {
+            .filter_map(|record| match &*record.entry {
                 SessionEntry::ActiveToolsChange(selection) => {
-                    Some((record.id, selection.active_tool_names))
+                    Some((record.id.clone(), selection.active_tool_names.clone()))
                 }
                 _ => None,
             })
@@ -864,7 +872,7 @@ async fn auto_codemode_reload_and_resume_apply_policy_to_restored_selection() {
         records
             .iter()
             .rev()
-            .find_map(|record| match &record.entry {
+            .find_map(|record| match &*record.entry {
                 SessionEntry::ActiveToolsChange(selection) =>
                     Some(selection.active_tool_names.contains(&"codemode".into())),
                 _ => None,
@@ -891,9 +899,10 @@ async fn auto_codemode_reload_and_resume_apply_policy_to_restored_selection() {
         .unwrap()
         .into_iter()
         .rev()
-        .find(|record| matches!(record.entry, SessionEntry::Message(_)))
+        .find(|record| matches!(&*record.entry, SessionEntry::Message(_)))
         .unwrap()
-        .id;
+        .id
+        .clone();
     fixture
         .session
         .fork_session(fork_point, pi_session::ForkPosition::At)

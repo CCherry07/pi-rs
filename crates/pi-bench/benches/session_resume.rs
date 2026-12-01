@@ -7,9 +7,10 @@ use pi_core::{
     ToolCall, ToolCallId, ToolResultMessage, Usage, UserMessage,
 };
 use pi_session::{
-    EntryOrder, LaneRecordEntry, MAIN_LANE, NewLaneRecord, OperationIntent, OperationOutcome,
-    RecordQuery, SessionEntry, SessionHeader, SessionMutation, SessionStore,
+    AgentMessage, EntryOrder, LaneRecordEntry, MAIN_LANE, NewLaneRecord, OperationIntent,
+    OperationOutcome, RecordQuery, SessionEntry, SessionHeader, SessionMutation, SessionStore,
 };
+use pi_test_support::raw_json_value;
 use tempfile::TempDir;
 
 fn main() -> BenchResult<()> {
@@ -89,52 +90,50 @@ impl SessionFixture {
         for turn in 0..turns {
             let timestamp = i64::try_from(turn).unwrap_or(i64::MAX);
             let call_id = ToolCallId::new(format!("call-{turn}"));
-            entries.push(SessionEntry::message(Message::User(UserMessage::text(
+            entries.push(session_entry(Message::User(UserMessage::text(
                 format!("request-{turn}:{payload}"),
                 timestamp,
             ))));
-            entries.push(SessionEntry::message(Message::assistant(
-                AssistantMessage {
-                    duration_ms: None,
-                    thinking_level: None,
-                    provider_thinking_level: None,
-                    content: vec![ContentBlock::ToolCall(ToolCall {
-                        id: call_id.clone(),
-                        name: "read".to_string(),
-                        arguments: serde_json::json!({"path": format!("fixture/{turn}.rs")}),
-                        thought_signature: None,
-                        namespace: None,
-                    })],
-                    api: "scripted".to_string(),
-                    provider: ProviderId::new("scripted"),
-                    model: ModelId::new("bench"),
-                    response_model: None,
-                    response_id: None,
-                    diagnostics: None,
-                    usage: Usage::default(),
-                    stop_reason: StopReason::ToolUse,
-                    error_message: None,
-                    deferred: None,
-                    raw_stop_reason: None,
-                    end_turn: None,
-                    timestamp_ms: timestamp,
-                },
-            )));
-            entries.push(SessionEntry::message(Message::tool_result(
-                ToolResultMessage {
-                    duration_ms: None,
-                    tool_call_id: call_id,
-                    tool_name: "read".to_string(),
-                    content: vec![ContentBlock::Text(TextContent::new(format!(
-                        "result-{turn}:{payload}"
-                    )))],
-                    details: None,
-                    usage: None,
-                    added_tool_names: None,
-                    is_error: false,
-                    timestamp_ms: timestamp,
-                },
-            )));
+            entries.push(session_entry(Message::assistant(AssistantMessage {
+                duration_ms: None,
+                thinking_level: None,
+                provider_thinking_level: None,
+                content: vec![ContentBlock::ToolCall(ToolCall {
+                    id: call_id.clone(),
+                    name: "read".to_string(),
+                    arguments: raw_json_value(
+                        &serde_json::json!({"path": format!("fixture/{turn}.rs")}),
+                    ),
+                    thought_signature: None,
+                    namespace: None,
+                })],
+                api: "scripted".to_string(),
+                provider: ProviderId::new("scripted"),
+                model: ModelId::new("bench"),
+                response_model: None,
+                response_id: None,
+                diagnostics: None,
+                usage: Usage::default(),
+                stop_reason: StopReason::ToolUse,
+                error_message: None,
+                deferred: None,
+                raw_stop_reason: None,
+                end_turn: None,
+                timestamp_ms: timestamp,
+            })));
+            entries.push(session_entry(Message::tool_result(ToolResultMessage {
+                duration_ms: None,
+                tool_call_id: call_id,
+                tool_name: "read".to_string(),
+                content: vec![ContentBlock::Text(TextContent::new(format!(
+                    "result-{turn}:{payload}"
+                )))],
+                details: None,
+                usage: None,
+                added_tool_names: None,
+                is_error: false,
+                timestamp_ms: timestamp,
+            })));
         }
         let expected_entries = entries.len();
         log.append_batch(entries)?;
@@ -163,7 +162,7 @@ impl SessionFixture {
             log.append_record(NewLaneRecord {
                 id: run_id.clone(),
                 lane: MAIN_LANE.to_string(),
-                record: LaneRecordEntry::OperationStarted {
+                record: std::sync::Arc::new(LaneRecordEntry::OperationStarted {
                     source_leaf_id,
                     intent: OperationIntent::Run {
                         original_prompt: Vec::new(),
@@ -171,24 +170,26 @@ impl SessionFixture {
                         system_prompt_override: None,
                         resume_data: None,
                     },
-                },
+                }),
             })?;
 
             let timestamp = i64::try_from(turn).unwrap_or(i64::MAX);
             let call_id = ToolCallId::new(format!("mixed-call-{turn}"));
             log.append_batch([
-                SessionEntry::message(Message::User(UserMessage::text(
+                session_entry(Message::User(UserMessage::text(
                     format!("request-{turn}:{payload}"),
                     timestamp,
                 ))),
-                SessionEntry::message(Message::assistant(AssistantMessage {
+                session_entry(Message::assistant(AssistantMessage {
                     duration_ms: None,
                     thinking_level: None,
                     provider_thinking_level: None,
                     content: vec![ContentBlock::ToolCall(ToolCall {
                         id: call_id.clone(),
                         name: "read".to_string(),
-                        arguments: serde_json::json!({"path": format!("fixture/{turn}.rs")}),
+                        arguments: raw_json_value(
+                            &serde_json::json!({"path": format!("fixture/{turn}.rs")}),
+                        ),
                         thought_signature: None,
                         namespace: None,
                     })],
@@ -206,7 +207,7 @@ impl SessionFixture {
                     end_turn: None,
                     timestamp_ms: timestamp,
                 })),
-                SessionEntry::message(Message::tool_result(ToolResultMessage {
+                session_entry(Message::tool_result(ToolResultMessage {
                     duration_ms: None,
                     tool_call_id: call_id,
                     tool_name: "read".to_string(),
@@ -223,11 +224,11 @@ impl SessionFixture {
             log.append_record(NewLaneRecord {
                 id: format!("finish-{turn}"),
                 lane: MAIN_LANE.to_string(),
-                record: LaneRecordEntry::OperationFinished {
+                record: std::sync::Arc::new(LaneRecordEntry::OperationFinished {
                     run_id,
                     outcome: OperationOutcome::Completed,
                     error: None,
-                },
+                }),
             })?;
         }
         log.materialize()?;
@@ -445,4 +446,10 @@ impl SessionFixture {
         )?);
         Ok(())
     }
+}
+
+fn session_entry(message: Message) -> SessionEntry {
+    SessionEntry::message(
+        AgentMessage::from_message(message).expect("benchmark standard message must be valid"),
+    )
 }

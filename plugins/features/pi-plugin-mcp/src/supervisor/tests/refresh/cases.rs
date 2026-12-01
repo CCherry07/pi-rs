@@ -124,10 +124,13 @@ async fn empty_and_reordered_inventory_are_no_ops_but_schema_changes_are_not() {
         fixture.state.gate.add_permits(1);
         settled(&supervisor, 2).await;
         assert!(source.changed());
-        assert_eq!(
-            ready(&supervisor, "server").await.tools[0].input_schema["properties"]["value"]["type"],
-            "number"
-        );
+        let input_schema = serde_json::from_str::<Value>(
+            ready(&supervisor, "server").await.tools[0]
+                .input_schema
+                .get(),
+        )
+        .unwrap();
+        assert_eq!(input_schema["properties"]["value"]["type"], "number");
         supervisor.close().await.unwrap();
     }
 }
@@ -151,7 +154,7 @@ async fn refresh_uses_all_sdk_pages_before_replacing_inventory() {
         refreshed
             .tools
             .iter()
-            .map(|tool| tool.name.as_ref())
+            .map(|tool| tool.name.as_str())
             .collect::<Vec<_>>(),
         ["first", "last"]
     );

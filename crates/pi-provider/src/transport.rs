@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::error::Error as StdError;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use async_stream::stream;
@@ -10,7 +11,7 @@ use futures::{FutureExt, Stream, StreamExt};
 use pi_core::AbortSignal;
 use pi_plugin::{ProviderCallContext, ProviderError};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
-use serde_json::Value;
+use serde_json::value::RawValue;
 
 const DEFAULT_REMOTE_TIMEOUT: Duration = Duration::from_secs(300);
 const DEFAULT_LOCAL_TIMEOUT: Duration = Duration::from_secs(600);
@@ -69,7 +70,7 @@ pub trait HttpTransport: Send + Sync {
         &self,
         url: &str,
         headers: &BTreeMap<String, String>,
-        body: &Value,
+        body: &Arc<RawValue>,
         signal: AbortSignal,
     ) -> Result<HttpResponse, TransportError>;
 }
@@ -84,7 +85,7 @@ pub async fn post_json_with_provider_hooks(
     context: &ProviderCallContext,
     url: &str,
     headers: BTreeMap<String, String>,
-    body: &Value,
+    body: &Arc<RawValue>,
     signal: AbortSignal,
 ) -> Result<HttpResponse, TransportError> {
     let headers = context.before_provider_headers(&signal, headers).await;
@@ -198,7 +199,7 @@ impl HttpTransport for ReqwestTransport {
         &self,
         url: &str,
         headers: &BTreeMap<String, String>,
-        body: &Value,
+        body: &Arc<RawValue>,
         signal: AbortSignal,
     ) -> Result<HttpResponse, TransportError> {
         if headers.len() > MAX_REQUEST_HEADERS {
@@ -223,6 +224,7 @@ impl HttpTransport for ReqwestTransport {
         }
 
         signal.check().map_err(|_| TransportError::Aborted)?;
+        let body = body.get().as_bytes().to_vec();
         let mut retry_index = 0_u32;
         let response = loop {
             let send = async {
@@ -234,7 +236,7 @@ impl HttpTransport for ReqwestTransport {
                 client
                     .post(url)
                     .headers(request_headers.clone())
-                    .json(body)
+                    .body(body.clone())
                     .send()
                     .await
                     .map_err(reqwest_request_error)
@@ -517,7 +519,6 @@ mod tests {
         ProviderPlugin, ProviderPluginContext, ProviderPluginDriver,
     };
     use reqwest::header::{HeaderMap, HeaderValue};
-    use serde_json::{Value, json};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -526,6 +527,9 @@ mod tests {
         ReqwestTransportConfig, TransportError, post_json_with_provider_hooks, read_error_response,
         response_is_retryable, retry_delay,
     };
+    fn payload(bytes: &[u8]) -> Arc<serde_json::value::RawValue> {
+        pi_core::json::parse_raw_value(bytes).unwrap()
+    }
 
     struct CapturingTransport {
         headers: Mutex<Option<BTreeMap<String, String>>>,
@@ -591,7 +595,7 @@ mod tests {
         assert!(transport.client.peek().is_none());
         let (_, signal) = pi_core::AbortHandle::new();
         let headers = BTreeMap::from([("X-Request-Test".to_string(), "retained".to_string())]);
-        let body = json!({"prompt": "local fixture"});
+        let body = payload(br#"{"prompt":"local fixture"}"#);
         let (first, second) = tokio::join!(
             transport.post_json(
                 "http://pi-client.test/request",
@@ -617,6 +621,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reqwest_retries_preserve_final_provider_payload_bytes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/request", listener.local_addr().unwrap());
+        let input = br#" {"model":"m","dup":1,"dup":2,"n":1e+02,"s":"\u0061"} "#;
+        let expected = br#"{"model":"m","dup":1,"dup":2,"n":1e+02,"s":"\u0061"}"#;
+        let server = tokio::spawn(async move {
+            let mut bodies = Vec::new();
+            for status in [503, 200] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let header_end = loop {
+                    if let Some(index) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+                        break index + 4;
+                    }
+                    let mut buffer = [0; 4096];
+                    let count = socket.read(&mut buffer).await.unwrap();
+                    assert_ne!(count, 0);
+                    request.extend_from_slice(&buffer[..count]);
+                };
+                let headers = std::str::from_utf8(&request[..header_end]).unwrap();
+                let content_length = headers
+                    .lines()
+                    .find_map(|line| {
+                        line.split_once(':').and_then(|(name, value)| {
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().unwrap())
+                        })
+                    })
+                    .unwrap();
+                while request.len() < header_end + content_length {
+                    let mut buffer = [0; 4096];
+                    let count = socket.read(&mut buffer).await.unwrap();
+                    assert_ne!(count, 0);
+                    request.extend_from_slice(&buffer[..count]);
+                }
+                bodies.push(request[header_end..header_end + content_length].to_vec());
+                let response = if status == 503 {
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nX-Should-Retry: true\r\nRetry-After-Ms: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                };
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+            bodies
+        });
+        let transport = ReqwestTransport::with_config(ReqwestTransportConfig {
+            max_retries: 1,
+            timeout: Some(Duration::from_secs(5)),
+            ..Default::default()
+        })
+        .unwrap();
+        let (_, signal) = pi_core::AbortHandle::new();
+
+        let response = transport
+            .post_json(&url, &BTreeMap::new(), &payload(input), signal)
+            .await
+            .unwrap();
+
+        assert_eq!(response.status, 200);
+        assert_eq!(
+            server.await.unwrap(),
+            vec![expected.to_vec(), expected.to_vec()]
+        );
+    }
+
+    #[tokio::test]
     async fn cancelled_client_initialization_is_reused_by_the_next_request() {
         let started = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
@@ -639,7 +709,12 @@ mod tests {
         let (abort, signal) = pi_core::AbortHandle::new();
         let request = tokio::spawn(async move {
             cloned
-                .post_json("http://127.0.0.1:1", &BTreeMap::new(), &json!({}), signal)
+                .post_json(
+                    "http://127.0.0.1:1",
+                    &BTreeMap::new(),
+                    &payload(b"{}"),
+                    signal,
+                )
                 .await
         });
         started.notified().await;
@@ -651,7 +726,14 @@ mod tests {
         release.notify_one();
         let (_, signal) = pi_core::AbortHandle::new();
         assert!(matches!(
-            transport.post_json("http://127.0.0.1:1", &BTreeMap::new(), &json!({}), signal).await,
+            transport
+                .post_json(
+                    "http://127.0.0.1:1",
+                    &BTreeMap::new(),
+                    &payload(b"{}"),
+                    signal,
+                )
+                .await,
             Err(TransportError::InvalidConfiguration(message)) if message == "fixture initialization failure"
         ));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -668,7 +750,12 @@ mod tests {
         let (_, signal) = pi_core::AbortHandle::new();
         assert!(matches!(
             transport
-                .post_json("http://127.0.0.1:1", &BTreeMap::new(), &json!({}), signal)
+                .post_json(
+                    "http://127.0.0.1:1",
+                    &BTreeMap::new(),
+                    &payload(b"{}"),
+                    signal,
+                )
                 .await,
             Err(TransportError::Timeout { .. })
         ));
@@ -681,7 +768,12 @@ mod tests {
         abort.abort();
         assert!(matches!(
             transport
-                .post_json("http://127.0.0.1:1", &BTreeMap::new(), &json!({}), signal)
+                .post_json(
+                    "http://127.0.0.1:1",
+                    &BTreeMap::new(),
+                    &payload(b"{}"),
+                    signal,
+                )
                 .await,
             Err(TransportError::Aborted)
         ));
@@ -694,7 +786,7 @@ mod tests {
             &self,
             _url: &str,
             headers: &BTreeMap<String, String>,
-            _body: &Value,
+            _body: &Arc<serde_json::value::RawValue>,
             _signal: AbortSignal,
         ) -> Result<HttpResponse, TransportError> {
             *self.headers.lock().unwrap() = Some(headers.clone());
@@ -825,7 +917,7 @@ mod tests {
                 ("Existing".to_string(), "yes".to_string()),
                 ("X-Remove".to_string(), "remove-me".to_string()),
             ]),
-            &json!({"prompt": "hello"}),
+            &payload(br#"{"prompt":"hello"}"#),
             signal,
         )
         .await
@@ -897,7 +989,7 @@ mod tests {
             .post_json(
                 &format!("http://{address}/v1/messages?key=super-secret"),
                 &BTreeMap::new(),
-                &json!({}),
+                &payload(b"{}"),
                 signal,
             )
             .await;

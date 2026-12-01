@@ -13,6 +13,9 @@ use pi_js_plugin::{
 use pi_plugin::{ProviderPluginDriver, RegistriesBuilder, ToolContext, ToolUpdateSink};
 use serde_json::{Value, json};
 
+mod support;
+use support::{raw_json, raw_option_text};
+
 #[derive(Default)]
 struct RecordingDispatcher {
     invocations: Mutex<Vec<JsInvocation>>,
@@ -82,10 +85,12 @@ impl JsCallbackDispatcher for RecordingDispatcher {
         context: pi_js_plugin::PluginContextHandle,
         updates: ToolUpdateSink,
     ) -> Result<Value, JsCallbackError> {
-        assert!(updates.send(ToolUpdate {
-            content: vec![ContentBlock::Text(pi_core::TextContent::new("working"))],
-            details: Some(json!({"phase": 1})),
-        }));
+        updates
+            .send(ToolUpdate {
+                content: vec![ContentBlock::Text(pi_core::TextContent::new("working"))],
+                details: Some(raw_json(json!({"phase": 1}))),
+            })
+            .unwrap();
         self.invoke(invocation, context).await
     }
 }
@@ -164,10 +169,10 @@ async fn manifest_tool_registers_and_dispatches_through_the_public_tool_interfac
     let (updates, mut update_receiver) = ToolUpdateSink::channel();
     let tool_context = ToolContext::standalone("/workspace".into(), abort_signal);
     let prepared = tool
-        .prepare_arguments(&tool_context, json!({"name": "Alice"}))
+        .prepare_arguments(&tool_context, raw_json(json!({"name": "Alice"})))
         .await
         .unwrap();
-    assert_eq!(prepared, json!({"name": "ALICE"}));
+    assert_eq!(prepared.get(), r#"{"name":"ALICE"}"#);
     let result = tool
         .execute(tool_context, ToolCallId::new("call-1"), prepared, updates)
         .await
@@ -179,13 +184,18 @@ async fn manifest_tool_registers_and_dispatches_through_the_public_tool_interfac
             "Hello from JavaScript"
         ))]
     );
-    assert_eq!(result.details, Some(json!({"runtime": "node"})));
     assert_eq!(
-        update_receiver.try_recv().unwrap(),
-        ToolUpdate {
-            content: vec![ContentBlock::Text(pi_core::TextContent::new("working"))],
-            details: Some(json!({"phase": 1})),
-        }
+        raw_option_text(result.details.as_ref()),
+        Some(r#"{"runtime":"node"}"#)
+    );
+    let update = update_receiver.try_recv().unwrap();
+    assert_eq!(
+        update.content,
+        vec![ContentBlock::Text(pi_core::TextContent::new("working"))]
+    );
+    assert_eq!(
+        raw_option_text(update.details.as_ref()),
+        Some(r#"{"phase":1}"#)
     );
 
     let invocations = dispatcher.invocations.lock().unwrap();

@@ -3,6 +3,16 @@ use std::sync::{Arc, Mutex};
 
 use pi_js_plugin::JsMcpServerMutation;
 use pi_session::{LiveRuntimeScopeId, PluginMcpMutation, PluginMcpMutationAccess};
+use serde::Deserialize;
+use serde_json::{Value, value::RawValue};
+
+fn json_value(raw: &RawValue) -> Result<Value, String> {
+    let mut deserializer = serde_json::Deserializer::from_str(raw.get());
+    deserializer.disable_recursion_limit();
+    let value = Value::deserialize(&mut deserializer).map_err(|error| error.to_string())?;
+    deserializer.end().map_err(|error| error.to_string())?;
+    Ok(value)
+}
 
 #[derive(Clone, Default)]
 pub(crate) struct DynamicMcpRegistry {
@@ -306,7 +316,7 @@ fn js_mutation(mutation: &PluginMcpMutation) -> JsMcpServerMutation {
         } => JsMcpServerMutation::Register {
             extension_path: extension_path.clone(),
             name: name.clone(),
-            config: config.clone(),
+            config: json_value(config).expect("validated MCP config is valid JSON"),
         },
         PluginMcpMutation::Unregister {
             extension_path,
@@ -331,11 +341,11 @@ fn validate_mutation(mutation: &PluginMcpMutation) -> Result<(), String> {
     {
         return Err(format!("invalid MCP server name {name:?}"));
     }
-    if matches!(
-        mutation,
-        PluginMcpMutation::Register { config, .. } if !config.is_object()
-    ) {
-        return Err(format!("MCP server {name:?} config must be an object"));
+    if let PluginMcpMutation::Register { config, .. } = mutation {
+        let config = json_value(config)?;
+        if !config.is_object() {
+            return Err(format!("MCP server {name:?} config must be an object"));
+        }
     }
     Ok(())
 }
@@ -354,12 +364,13 @@ fn remove_empty_scope(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::raw_json;
 
     fn register(path: &str, name: &str) -> PluginMcpMutation {
         PluginMcpMutation::Register {
             extension_path: path.to_string(),
             name: name.to_string(),
-            config: serde_json::json!({"command":"fixture"}),
+            config: raw_json(&serde_json::json!({"command":"fixture"})),
         }
     }
 
@@ -576,7 +587,7 @@ mod tests {
         let mutation = PluginMcpMutation::Register {
             extension_path: "/extensions/owner.ts".to_string(),
             name: "docs".to_string(),
-            config: serde_json::json!({"headers":{"Authorization":"secret-marker"}}),
+            config: raw_json(&serde_json::json!({"headers":{"Authorization":"secret-marker"}})),
         };
         let debug = format!("{mutation:?}");
         assert!(debug.contains("<redacted>"));

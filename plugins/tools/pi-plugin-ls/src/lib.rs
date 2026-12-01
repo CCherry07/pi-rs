@@ -3,9 +3,10 @@ use pi_core::{PluginId, ToolCallId, ToolResult, ToolSpec};
 use pi_plugin::{Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
 use pi_tool_support::with_prompt;
 use pi_tool_support::{
-    execution, optional_result_limit, resolve_to_cwd, spec, truncate_lines_by_bytes,
+    execution, json_value, optional_result_limit, raw_json, resolve_to_cwd, spec,
+    truncate_lines_by_bytes,
 };
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value, json, value::RawValue};
 use std::sync::Arc;
 
 const DEFAULT_LIMIT: usize = 500;
@@ -42,9 +43,10 @@ impl Tool for LsTool {
         &self,
         context: ToolContext,
         _id: ToolCallId,
-        input: Value,
+        input: Arc<RawValue>,
         _updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
+        let input = json_value(&input)?;
         context.signal().check().map_err(|_| ToolError::Aborted)?;
         let path = resolve_to_cwd(
             context.cwd(),
@@ -126,7 +128,7 @@ impl Tool for LsTool {
             text.push_str(&format!("\n\n[{}]", notices.join(". ")));
         }
         let mut result = ToolResult::text(text);
-        result.details = (!details.is_empty()).then_some(Value::Object(details));
+        result.details = (!details.is_empty()).then(|| raw_json(Value::Object(details)));
         Ok(result)
     }
 }
@@ -143,7 +145,7 @@ mod tests {
             .execute(
                 ToolContext::standalone(cwd.to_path_buf(), signal),
                 ToolCallId::new("test"),
-                input,
+                raw_json(input),
                 updates,
             )
             .await
@@ -154,6 +156,16 @@ mod tests {
             pi_core::ContentBlock::Text(value) => &value.text,
             _ => panic!("expected text result"),
         }
+    }
+
+    fn result_details(result: &ToolResult) -> Value {
+        json_value(
+            result
+                .details
+                .as_ref()
+                .expect("tool result details are present"),
+        )
+        .unwrap()
     }
 
     #[tokio::test]
@@ -167,7 +179,7 @@ mod tests {
             .execute(
                 ToolContext::standalone(dir.path().to_path_buf(), signal),
                 ToolCallId::new("1"),
-                json!({}),
+                raw_json(json!({})),
                 updates,
             )
             .await
@@ -189,7 +201,7 @@ mod tests {
             let result = run_ls(directory.path(), json!({"limit":limit}))
                 .await
                 .unwrap();
-            assert_eq!(result.details.as_ref().unwrap()["entryLimitReached"], 1);
+            assert_eq!(result_details(&result)["entryLimitReached"], 1);
             assert!(result_text(&result).starts_with("first\n"));
             assert!(!result_text(&result).contains("second"));
         }
@@ -268,7 +280,7 @@ mod tests {
         let result = run_ls(dir.path(), json!({"limit":2})).await.unwrap();
 
         assert!(result_text(&result).contains("2 entries limit reached. Use limit=4 for more"));
-        assert_eq!(result.details.as_ref().unwrap()["entryLimitReached"], 2);
+        assert_eq!(result_details(&result)["entryLimitReached"], 2);
     }
 
     #[tokio::test]
@@ -284,10 +296,7 @@ mod tests {
 
         assert!(text.len() < 52 * 1024);
         assert!(text.contains("50.0KB limit reached"));
-        assert_eq!(
-            result.details.as_ref().unwrap()["truncation"]["truncated"],
-            true
-        );
+        assert_eq!(result_details(&result)["truncation"]["truncated"], true);
     }
 
     #[tokio::test]
@@ -337,7 +346,7 @@ mod tests {
             .execute(
                 ToolContext::standalone(dir.path().to_path_buf(), signal),
                 ToolCallId::new("test"),
-                json!({"path":"missing"}),
+                raw_json(json!({"path":"missing"})),
                 updates,
             )
             .await;

@@ -133,7 +133,10 @@ fn reads_sparse_200mb_single_line_in_a_memory_capped_child() {
             .execute(
                 ToolContext::standalone(directory.path().to_path_buf(), signal),
                 ToolCallId::new("resource"),
-                json!({"path":"big.log"}),
+                std::sync::Arc::from(
+                    serde_json::value::to_raw_value(&json!({"path":"big.log"}))
+                        .expect("test arguments serialize as JSON"),
+                ),
                 updates,
             )
             .await
@@ -147,7 +150,8 @@ fn reads_sparse_200mb_single_line_in_a_memory_capped_child() {
             if text.text
                 == "[Line 1 is 200.0MB, exceeds 50.0KB limit. Use bash: sed -n '1p' big.log | head -c 51200]"
     ));
-    let truncation = result.details.unwrap()["truncation"].clone();
+    let details = serde_json::from_str::<serde_json::Value>(result.details.unwrap().get()).unwrap();
+    let truncation = details["truncation"].clone();
     assert_eq!(truncation["totalBytes"], 200 * 1024 * 1024usize);
     assert_eq!(truncation["outputBytes"], 0);
     assert_eq!(truncation["firstLineExceedsLimit"], true);

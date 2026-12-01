@@ -5,9 +5,10 @@ use pi_core::{PluginId, ToolCallId, ToolResult, ToolSpec};
 use pi_plugin::{Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
 use pi_tool_support::with_prompt;
 use pi_tool_support::{
-    execution, optional_result_limit, require_str, resolve_to_cwd, spec, truncate_lines_by_bytes,
+    execution, json_value, optional_result_limit, raw_json, require_str, resolve_to_cwd, spec,
+    truncate_lines_by_bytes,
 };
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value, json, value::RawValue};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -46,9 +47,10 @@ impl Tool for FindTool {
         &self,
         context: ToolContext,
         _id: ToolCallId,
-        input: Value,
+        input: Arc<RawValue>,
         _updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
+        let input = json_value(&input)?;
         context.signal().check().map_err(|_| ToolError::Aborted)?;
         let pattern = require_str(&input, "pattern")?;
         let matcher = build_glob(pattern)?;
@@ -134,7 +136,7 @@ impl Tool for FindTool {
             text.push_str(&format!("\n\n[{}]", notices.join(". ")));
         }
         let mut result = ToolResult::text(text);
-        result.details = (!details.is_empty()).then_some(Value::Object(details));
+        result.details = (!details.is_empty()).then(|| raw_json(Value::Object(details)));
         Ok(result)
     }
 }
@@ -183,6 +185,10 @@ mod tests {
     use super::*;
     use pi_core::AbortHandle;
 
+    fn details(result: &ToolResult) -> Value {
+        json_value(result.details.as_ref().unwrap()).unwrap()
+    }
+
     async fn execute_find(
         cwd: &std::path::Path,
         input: Value,
@@ -193,7 +199,7 @@ mod tests {
             .execute(
                 ToolContext::standalone(cwd.to_path_buf(), signal),
                 ToolCallId::new("test"),
-                input,
+                raw_json(input),
                 updates,
             )
             .await
@@ -224,7 +230,7 @@ mod tests {
             .execute(
                 ToolContext::standalone(dir.path().to_path_buf(), signal),
                 ToolCallId::new("1"),
-                json!({"pattern":"*.txt"}),
+                raw_json(json!({"pattern":"*.txt"})),
                 updates,
             )
             .await
@@ -307,7 +313,7 @@ mod tests {
             let result = run_find(directory.path(), json!({"pattern":"*.txt", "limit":limit}))
                 .await
                 .unwrap();
-            assert_eq!(result.details.as_ref().unwrap()["resultLimitReached"], 1);
+            assert_eq!(details(&result)["resultLimitReached"], 1);
             assert_eq!(
                 result_text(&result)
                     .lines()
@@ -386,7 +392,7 @@ mod tests {
             .await
             .unwrap();
         assert!(result_text(&limited).contains("1 results limit reached"));
-        assert_eq!(limited.details.as_ref().unwrap()["resultLimitReached"], 1);
+        assert_eq!(details(&limited)["resultLimitReached"], 1);
     }
 
     #[tokio::test]
@@ -404,10 +410,7 @@ mod tests {
 
         assert!(text.len() < 52 * 1024);
         assert!(text.contains("50.0KB limit reached"));
-        assert_eq!(
-            result.details.as_ref().unwrap()["truncation"]["truncated"],
-            true
-        );
+        assert_eq!(details(&result)["truncation"]["truncated"], true);
     }
 
     #[tokio::test]
@@ -434,21 +437,15 @@ mod tests {
         let result = run_find(dir.path(), json!({"pattern":"*.txt"}))
             .await
             .unwrap();
-        let details = &result.details.as_ref().unwrap()["truncation"];
+        let result_details = details(&result);
+        let truncation = &result_details["truncation"];
 
         assert!(result_text(&result).ends_with("\n\n[50.0KB limit reached]"));
-        assert_eq!(details["totalLines"], 300);
-        assert_eq!(details["totalBytes"], 60_299);
-        assert_eq!(details["outputLines"], 254);
-        assert_eq!(details["outputBytes"], 51_053);
-        assert!(
-            result
-                .details
-                .as_ref()
-                .unwrap()
-                .get("resultLimitReached")
-                .is_none()
-        );
+        assert_eq!(truncation["totalLines"], 300);
+        assert_eq!(truncation["totalBytes"], 60_299);
+        assert_eq!(truncation["outputLines"], 254);
+        assert_eq!(truncation["outputBytes"], 51_053);
+        assert!(result_details.get("resultLimitReached").is_none());
     }
 
     #[tokio::test]

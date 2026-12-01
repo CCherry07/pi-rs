@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use super::activity::RecoveredQueue;
 use crate::{
     EntryOrder, LaneRecordEntry, MAIN_LANE, NewLaneRecord, OperationError, OperationOutcome,
@@ -63,8 +65,8 @@ impl SessionRecoveryPlan {
         store: &SessionStore,
     ) -> Result<crate::RestoredSessionConfiguration, SessionError> {
         let mut active_tools = store.selected_active_tools()?;
-        let mut historical_selected_tool_names =
-            store.header().initial_active_tools()?.unwrap_or_default();
+        let header = store.header();
+        let mut historical_selected_tool_names = header.initial_active_tools()?.unwrap_or_default();
         // The existing typed query filters before cloning: no message payloads
         // or complete document snapshots are needed for this policy preview.
         for record in store.find_entries(&crate::EntryQuery {
@@ -72,13 +74,13 @@ impl SessionRecoveryPlan {
             order: EntryOrder::OldestFirst,
             ..Default::default()
         })? {
-            if let SessionEntry::ActiveToolsChange(change) = record.entry {
-                historical_selected_tool_names.extend(change.active_tool_names);
+            if let SessionEntry::ActiveToolsChange(change) = record.entry.as_ref() {
+                historical_selected_tool_names.extend(change.active_tool_names.iter().cloned());
             }
         }
         // The repair below appends accepted writes in this exact reducer-provided order.
         for target in &self.pending_writes {
-            if let SessionEntry::ActiveToolsChange(change) = &target.entry {
+            if let SessionEntry::ActiveToolsChange(change) = target.entry.as_ref() {
                 active_tools = Some(change.active_tool_names.clone());
                 historical_selected_tool_names.extend(change.active_tool_names.iter().cloned());
             }
@@ -121,26 +123,28 @@ pub(super) fn recover_interrupted_state(
 
     let finished = records
         .iter()
-        .filter_map(|record| match &record.record {
+        .filter_map(|record| match record.record.as_ref() {
             LaneRecordEntry::OperationFinished { run_id, .. } => Some(run_id.as_str()),
             _ => None,
         })
         .collect::<std::collections::HashSet<_>>();
     for operation in records.iter().filter(|record| {
-        matches!(record.record, LaneRecordEntry::OperationStarted { .. })
-            && !finished.contains(record.id.as_str())
+        matches!(
+            record.record.as_ref(),
+            LaneRecordEntry::OperationStarted { .. }
+        ) && !finished.contains(record.id.as_str())
     }) {
         store.append_record(NewLaneRecord {
             id: next_unique_id("recovery"),
             lane: operation.lane.clone(),
-            record: LaneRecordEntry::OperationFinished {
+            record: Arc::new(LaneRecordEntry::OperationFinished {
                 run_id: operation.id.clone(),
                 outcome: OperationOutcome::Aborted,
                 error: Some(OperationError {
                     code: "interrupted".to_string(),
                     message: "operation was interrupted by process termination".to_string(),
                 }),
-            },
+            }),
         })?;
     }
     Ok(recovered)

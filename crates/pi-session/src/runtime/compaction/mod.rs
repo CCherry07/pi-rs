@@ -28,6 +28,10 @@ pub use session_adapter::{
     serialize_conversation,
 };
 
+fn clone_compaction(compaction: &CompactionEntry) -> Result<CompactionEntry, SessionError> {
+    Ok(compaction.clone())
+}
+
 #[cfg(test)]
 mod oracle_tests;
 #[cfg(test)]
@@ -126,7 +130,7 @@ impl AgentSession {
         let (context, projection) = crate::history::build_session_context_and_entries(
             &entries,
             self.context_updates.options(),
-        );
+        )?;
         let tokens =
             estimate_projected_context_tokens(&entries, &context.messages, &projection).tokens;
         if !should_compact(tokens, context_window, settings) {
@@ -163,7 +167,7 @@ impl AgentSession {
             compaction_settings,
             self.context_updates.options(),
             self.compaction_policy.as_ref(),
-        )
+        )?
         .unwrap_or_else(|| CompactionPreparation {
             first_kept_entry_id: None,
             messages_to_summarize: Vec::new(),
@@ -220,9 +224,9 @@ impl AgentSession {
             &mut compaction,
             &self.store.branch_entries()?,
             self.context_updates.options(),
-        );
+        )?;
         let result = self.context_updates.append_from(
-            SessionEntry::Compaction(compaction.clone()),
+            SessionEntry::Compaction(compaction),
             ContextActivation::Restore,
             crate::EntryAppendOrigin::Compaction,
         );
@@ -230,7 +234,7 @@ impl AgentSession {
         match result {
             Ok(committed) => {
                 let record = committed.record;
-                let SessionEntry::Compaction(compaction) = &record.entry else {
+                let SessionEntry::Compaction(compaction) = record.entry.as_ref() else {
                     unreachable!()
                 };
                 let id = record.id.clone();
@@ -240,7 +244,7 @@ impl AgentSession {
                     .session_compact(
                         self.session_dispatch_context(),
                         &SessionCompactEvent {
-                            compaction_entry: compaction.clone(),
+                            compaction_entry: clone_compaction(compaction)?,
                             from_extension,
                             reason,
                             will_retry: false,
@@ -289,10 +293,10 @@ impl AgentSession {
         custom_instructions: Option<String>,
     ) -> Result<CompactionEntry, SessionError> {
         let result = self.compact_with_result(custom_instructions).await?;
-        let SessionEntry::Compaction(entry) = result.record.entry else {
+        let SessionEntry::Compaction(entry) = result.record.entry.as_ref() else {
             unreachable!()
         };
-        Ok(entry)
+        clone_compaction(entry)
     }
 
     pub async fn compact_with_result(
@@ -348,10 +352,11 @@ impl AgentSession {
             settings,
             self.context_updates.options(),
             self.compaction_policy.as_ref(),
-        ) else {
+        )?
+        else {
             let error = if preparation_entries
                 .last()
-                .is_some_and(|record| matches!(record.entry, SessionEntry::Compaction(_)))
+                .is_some_and(|record| matches!(record.entry.as_ref(), SessionEntry::Compaction(_)))
             {
                 SessionError::AlreadyCompacted
             } else {
@@ -457,7 +462,7 @@ impl AgentSession {
             &mut compaction,
             &preparation_entries,
             self.context_updates.options(),
-        );
+        )?;
         let activation = match activation {
             CompactionActivation::AfterRun => ContextActivation::AfterRun,
             CompactionActivation::Immediate if self.activity.accepts_live_messages() => {
@@ -466,24 +471,24 @@ impl AgentSession {
             CompactionActivation::Immediate => ContextActivation::Restore,
         };
         let persisted = self.context_updates.append_from(
-            SessionEntry::Compaction(compaction.clone()),
+            SessionEntry::Compaction(compaction),
             activation,
             crate::EntryAppendOrigin::Compaction,
         );
         match persisted {
             Ok(committed) => {
                 let record = committed.record;
-                let SessionEntry::Compaction(compaction) = &record.entry else {
+                let SessionEntry::Compaction(compaction) = record.entry.as_ref() else {
                     unreachable!()
                 };
-                let compaction = compaction.clone();
+                let compaction = clone_compaction(compaction)?;
                 let context = committed.context;
                 let estimated_tokens_after = context.messages.iter().map(estimate_tokens).sum();
                 self.plugin_driver()
                     .session_compact(
                         self.session_dispatch_context(),
                         &SessionCompactEvent {
-                            compaction_entry: compaction.clone(),
+                            compaction_entry: compaction,
                             from_extension,
                             reason,
                             will_retry,

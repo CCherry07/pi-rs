@@ -8,6 +8,8 @@ use serde_json::Value;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot, watch};
 
+use crate::raw_frame::{RawRpcCodec, RawRpcSink, RpcOutputField, RpcRequestId};
+
 type Completion = oneshot::Sender<Result<(), String>>;
 
 struct Write {
@@ -19,6 +21,7 @@ struct Output {
     sender: mpsc::UnboundedSender<Write>,
     worker: tokio::task::JoinHandle<()>,
     closed: watch::Receiver<bool>,
+    codec: RawRpcCodec,
 }
 
 impl Drop for Output {
@@ -29,6 +32,18 @@ impl Drop for Output {
 
 #[derive(Clone)]
 pub(crate) struct RpcOutput(Arc<Output>);
+
+pub(crate) struct PreparedRpcWrite(Vec<u8>);
+
+#[derive(Default)]
+struct PreparedSink(Option<Vec<u8>>);
+
+impl RawRpcSink for PreparedSink {
+    fn publish(&mut self, complete_frame: Vec<u8>) {
+        debug_assert!(self.0.is_none(), "one RPC value must publish one frame");
+        self.0 = Some(complete_frame);
+    }
+}
 
 enum Destination {
     Stdout,
@@ -125,15 +140,18 @@ fn write_fd(
 
 impl RpcOutput {
     pub(crate) fn new() -> Self {
-        Self::with_destination(Destination::Stdout)
+        Self::with_destination(Destination::Stdout, RawRpcCodec::standard())
     }
 
     #[cfg(test)]
     pub(crate) fn with_writer(writer: impl AsyncWrite + Unpin + Send + 'static) -> Self {
-        Self::with_destination(Destination::Writer(Box::new(writer)))
+        Self::with_destination(
+            Destination::Writer(Box::new(writer)),
+            RawRpcCodec::standard(),
+        )
     }
 
-    fn with_destination(mut destination: Destination) -> Self {
+    fn with_destination(mut destination: Destination, codec: RawRpcCodec) -> Self {
         let (sender, mut receiver) = mpsc::unbounded_channel::<Write>();
         let (closing, closed) = watch::channel(false);
         let worker = tokio::spawn(async move {
@@ -153,22 +171,92 @@ impl RpcOutput {
             sender,
             worker,
             closed,
+            codec,
         }))
     }
 
-    fn send(&self, value: Option<Value>, completion: Option<Completion>) -> Result<(), String> {
-        let bytes = match value {
-            Some(value) => {
-                let mut bytes = serde_json::to_vec(&value).map_err(|error| error.to_string())?;
-                bytes.push(b'\n');
-                bytes
-            }
-            None => Vec::new(),
+    pub(crate) fn prepare(&self, value: Value) -> Result<PreparedRpcWrite, String> {
+        let encoded = serde_json::to_vec(&value).map_err(|error| error.to_string())?;
+        let mut sink = PreparedSink::default();
+        self.0
+            .codec
+            .publisher(&mut sink)
+            .publish_bytes(encoded)
+            .map_err(|error| error.to_string())?;
+        sink.0
+            .map(PreparedRpcWrite)
+            .ok_or_else(|| "RPC frame construction produced no output".to_string())
+    }
+
+    pub(crate) fn prepare_response(
+        &self,
+        value: Value,
+        id: Option<&RpcRequestId>,
+    ) -> Result<PreparedRpcWrite, String> {
+        let Some(object) = value.as_object() else {
+            return self.prepare(value);
         };
+        let Some(command) = object.get("command").and_then(Value::as_str) else {
+            return self.prepare(value);
+        };
+        let Some(success) = object.get("success").and_then(Value::as_bool) else {
+            return self.prepare(value);
+        };
+        let data = object
+            .get("data")
+            .map(|value| {
+                serde_json::to_vec(value)
+                    .map_err(|error| error.to_string())
+                    .and_then(|bytes| {
+                        self.0
+                            .codec
+                            .parse_value(bytes)
+                            .map_err(|error| error.to_string())
+                    })
+            })
+            .transpose()?;
+        let error = object.get("error").and_then(Value::as_str);
+        let mut fields = Vec::with_capacity(6);
+        if let Some(id) = id {
+            fields.push(RpcOutputField::Raw("id", id.document()));
+        }
+        fields.push(RpcOutputField::String("type", "response"));
+        fields.push(RpcOutputField::String("command", command));
+        fields.push(RpcOutputField::Bool("success", success));
+        if let Some(data) = &data {
+            fields.push(RpcOutputField::Raw("data", data));
+        }
+        if let Some(error) = error {
+            fields.push(RpcOutputField::String("error", error));
+        }
+        let mut sink = PreparedSink::default();
+        self.0
+            .codec
+            .publisher(&mut sink)
+            .publish_fields(&fields)
+            .map_err(|error| error.to_string())?;
+        sink.0
+            .map(PreparedRpcWrite)
+            .ok_or_else(|| "RPC response construction produced no output".to_string())
+    }
+
+    fn send_prepared(
+        &self,
+        prepared: PreparedRpcWrite,
+        completion: Option<Completion>,
+    ) -> Result<(), String> {
         self.0
             .sender
-            .send(Write { bytes, completion })
+            .send(Write {
+                bytes: prepared.0,
+                completion,
+            })
             .map_err(|_| "RPC output closed".to_string())
+    }
+
+    fn send(&self, value: Value, completion: Option<Completion>) -> Result<(), String> {
+        let prepared = self.prepare(value)?;
+        self.send_prepared(prepared, completion)
     }
 
     pub(crate) async fn closed(&self) {
@@ -182,21 +270,39 @@ impl RpcOutput {
 
     /// Enqueues at the call site, before a following dialog or command response.
     pub(crate) fn enqueue(&self, value: Value) -> Result<(), String> {
-        self.send(Some(value), None)
+        self.send(value, None)
+    }
+
+    pub(crate) fn enqueue_response(
+        &self,
+        value: Value,
+        id: Option<&RpcRequestId>,
+    ) -> Result<(), String> {
+        let prepared = self.prepare_response(value, id)?;
+        self.send_prepared(prepared, None)
     }
 
     pub(crate) async fn emit(&self, value: Value) -> Result<(), String> {
-        self.write(Some(value)).await
+        let prepared = self.prepare(value)?;
+        self.emit_prepared(prepared).await
+    }
+
+    pub(crate) async fn emit_prepared(&self, prepared: PreparedRpcWrite) -> Result<(), String> {
+        let (completion, result) = oneshot::channel();
+        self.send_prepared(prepared, Some(completion))?;
+        result.await.map_err(|_| "RPC output closed".to_string())?
     }
 
     /// A barrier that drains earlier notifications as well as awaited writes.
     pub(crate) async fn flush(&self) -> Result<(), String> {
-        self.write(None).await
-    }
-
-    async fn write(&self, value: Option<Value>) -> Result<(), String> {
         let (completion, result) = oneshot::channel();
-        self.send(value, Some(completion))?;
+        self.0
+            .sender
+            .send(Write {
+                bytes: Vec::new(),
+                completion: Some(completion),
+            })
+            .map_err(|_| "RPC output closed".to_string())?;
         result.await.map_err(|_| "RPC output closed".to_string())?
     }
 }
@@ -204,6 +310,7 @@ impl RpcOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use serde_json::json;
     use tokio::io::{AsyncBufReadExt, BufReader};
 

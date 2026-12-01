@@ -140,13 +140,13 @@ mod tests {
             &self,
             url: &str,
             _headers: &BTreeMap<String, String>,
-            body: &Value,
+            body: &std::sync::Arc<serde_json::value::RawValue>,
             _signal: pi_core::AbortSignal,
         ) -> std::result::Result<HttpResponse, TransportError> {
-            self.requests
-                .lock()
-                .unwrap()
-                .push((url.to_string(), body.clone()));
+            self.requests.lock().unwrap().push((
+                url.to_string(),
+                serde_json::from_slice(body.get().as_bytes()).unwrap(),
+            ));
             let response = if url.ends_with("/decisions") {
                 json!({"answers":[{"name":"approved","type":"predicate","probability":0.9}]})
             } else {

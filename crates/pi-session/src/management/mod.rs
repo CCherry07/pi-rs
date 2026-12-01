@@ -22,6 +22,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll};
 
+use crate::SessionHeader;
+
 use self::paths::comparable_path;
 use crate::{AgentSessionInitialState, ForkPosition, SessionError, SessionStore};
 use isolated::IsolatedSessionRegistry;
@@ -294,7 +296,8 @@ impl MultiSessionManager {
         self.acquire(
             SessionTarget::Create {
                 workspace: options.workspace.snapshot(),
-                metadata: options.metadata,
+                metadata: SessionHeader::metadata_from_map(options.metadata)
+                    .map_err(SessionError::from)?,
                 path: options.path,
                 in_memory: options.in_memory,
                 parent_session_id: None,

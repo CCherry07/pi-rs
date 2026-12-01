@@ -751,16 +751,19 @@ impl App {
                 .messages
                 .iter()
                 .cloned()
-                .map(pi_session::AgentMessage::from)
+                .map(|message| {
+                    pi_session::AgentMessage::from_message(message)
+                        .expect("runtime messages fit the session wire format")
+                })
                 .collect::<Vec<_>>();
-            context_tokens = current_session_context_tokens(
-                &branch
-                    .iter()
-                    .map(|record| (*record).clone())
-                    .collect::<Vec<_>>(),
-                &messages,
-            )
-            .map(|estimate| estimate.tokens);
+            let branch = branch
+                .iter()
+                .map(|record| Arc::clone(*record))
+                .collect::<Vec<_>>();
+            context_tokens = current_session_context_tokens(&branch, &messages)
+                .ok()
+                .flatten()
+                .map(|estimate| estimate.tokens);
         }
         let streaming_assistant = snapshot
             .agent
@@ -1031,7 +1034,7 @@ impl App {
             }
             AgentSessionEvent::EntryAppended { entry, .. } => {
                 if matches!(
-                    entry.entry,
+                    entry.entry.as_ref(),
                     SessionEntry::Custom(_) | SessionEntry::CustomMessage(_)
                 ) {
                     push_history_record(&mut self.transcript, &entry);
@@ -1168,11 +1171,13 @@ impl App {
                 ) && let Some(message) = stream.snapshot()
                 {
                     for call in message.tool_calls() {
+                        let arguments =
+                            serde_json::from_str(call.arguments.get()).unwrap_or_default();
                         self.upsert_tool(
                             call.id.clone(),
                             call.name.clone(),
-                            summarize_tool_args(&call.arguments),
-                            format_tool_input(&call.arguments),
+                            summarize_tool_args(&arguments),
+                            format_tool_input(&arguments),
                             None,
                             ToolState::Pending,
                         );
@@ -1218,11 +1223,12 @@ impl App {
                     });
                 }
                 for call in message.tool_calls() {
+                    let arguments = serde_json::from_str(call.arguments.get()).unwrap_or_default();
                     self.upsert_tool(
                         call.id,
                         call.name,
-                        summarize_tool_args(&call.arguments),
-                        format_tool_input(&call.arguments),
+                        summarize_tool_args(&arguments),
+                        format_tool_input(&arguments),
                         None,
                         ToolState::Pending,
                     );
@@ -1236,6 +1242,7 @@ impl App {
                 self.awaiting_assistant = false;
                 self.tool_started_at
                     .insert(tool_call_id.clone(), Instant::now());
+                let args = serde_json::from_str(args.get()).unwrap_or_default();
                 self.upsert_tool(
                     tool_call_id,
                     tool_name.clone(),
@@ -1296,6 +1303,7 @@ impl App {
                 args,
                 partial_result,
             } => {
+                let args = serde_json::from_str(args.get()).unwrap_or_default();
                 self.upsert_tool(
                     tool_call_id.clone(),
                     tool_name.clone(),
@@ -2007,7 +2015,7 @@ fn session_entry_choices(
     let mut tree = Vec::new();
     let mut forks = Vec::new();
     for record in records {
-        let label = match &record.entry {
+        let label = match record.entry.as_ref() {
             SessionEntry::Message(entry) => entry
                 .message
                 .as_standard()
@@ -2026,14 +2034,14 @@ fn session_entry_choices(
             SessionEntry::Custom(change) => change.custom_type.clone(),
             SessionEntry::ContextEdit(_) => "Context edited".to_string(),
         };
-        let id = record.id;
+        let id = record.id.clone();
         let choice = SessionEntryChoice {
             current: current.as_deref() == Some(id.as_str()),
             id,
             label,
             description: format!("entry {}", record.seq),
         };
-        if matches!(record.entry, SessionEntry::Message(ref entry) if entry.message.role() == "user")
+        if matches!(record.entry.as_ref(), SessionEntry::Message(entry) if entry.message.role() == "user")
         {
             forks.push(choice.clone());
         }
@@ -2105,8 +2113,8 @@ fn push_history_entry(transcript: &mut Vec<TranscriptItem>, entry: &SessionEntry
     }
 }
 fn push_history_record(transcript: &mut Vec<TranscriptItem>, record: &pi_session::SessionRecord) {
-    push_history_entry(transcript, &record.entry);
-    if let SessionEntry::CustomMessage(message) = &record.entry
+    push_history_entry(transcript, record.entry.as_ref());
+    if let SessionEntry::CustomMessage(message) = record.entry.as_ref()
         && message.display
         && let Some(TranscriptItem::Custom {
             entry,
@@ -2114,9 +2122,10 @@ fn push_history_record(transcript: &mut Vec<TranscriptItem>, record: &pi_session
             ..
         }) = transcript.last_mut()
     {
-        *entry = serde_json::to_value(message.to_message(record.timestamp_ms)).unwrap_or_default();
+        let message = message.to_message(record.timestamp_ms);
+        *entry = serde_json::to_value(message).unwrap_or_default();
     }
-    if matches!(record.entry, SessionEntry::Custom(_))
+    if matches!(record.entry.as_ref(), SessionEntry::Custom(_))
         && let Some(TranscriptItem::Custom {
             entry,
             message: false,
@@ -2151,12 +2160,13 @@ fn push_history_message(transcript: &mut Vec<TranscriptItem>, message: &pi_sessi
                     });
                 }
                 for call in assistant.tool_calls() {
+                    let arguments = serde_json::from_str(call.arguments.get()).unwrap_or_default();
                     transcript.push(TranscriptItem::Tool {
                         render_result: None,
                         id: call.id,
                         name: call.name,
-                        detail: summarize_tool_args(&call.arguments),
-                        input: format_tool_input(&call.arguments),
+                        detail: summarize_tool_args(&arguments),
+                        input: format_tool_input(&arguments),
                         output: None,
                         state: ToolState::Pending,
                     });
@@ -2216,6 +2226,7 @@ fn push_history_message(transcript: &mut Vec<TranscriptItem>, message: &pi_sessi
     }
     if message.role() == "bashExecution"
         && let Some(value) = message.as_custom()
+        && let Ok(value) = serde_json::from_str::<serde_json::Value>(value.get())
     {
         let command = value
             .get("command")
@@ -2290,6 +2301,14 @@ mod tests {
             total_tokens: input + output + cache_read + cache_write,
             ..pi_core::Usage::default()
         }
+    }
+
+    fn agent_message(message: Message) -> pi_session::AgentMessage {
+        pi_session::AgentMessage::from_message(message).unwrap()
+    }
+
+    fn raw_json(value: serde_json::Value) -> Arc<serde_json::value::RawValue> {
+        Arc::from(serde_json::value::to_raw_value(&value).unwrap())
     }
 
     impl ClipboardWriter for FailingClipboard {
@@ -3443,7 +3462,7 @@ mod tests {
         app.apply_agent_event(AgentEvent::ToolExecutionStart {
             tool_call_id: ToolCallId::new("call-web-search"),
             tool_name: "web_search".to_string(),
-            args: serde_json::json!({ "query": "Beijing weather tomorrow" }),
+            args: raw_json(serde_json::json!({ "query": "Beijing weather tomorrow" })),
         });
 
         assert!(
@@ -3514,7 +3533,7 @@ mod tests {
         );
 
         let mut restored = Vec::new();
-        push_history_message(&mut restored, &pi_session::AgentMessage::from(message));
+        push_history_message(&mut restored, &agent_message(message));
         assert_eq!(restored, vec![TranscriptItem::User(expanded.to_string())]);
     }
 
@@ -3600,7 +3619,7 @@ mod tests {
         let mut restored = Vec::new();
         push_history_message(
             &mut restored,
-            &pi_session::AgentMessage::from(Message::assistant(persisted_failure)),
+            &agent_message(Message::assistant(persisted_failure)),
         );
         let restored = transcript_lines(&restored)
             .iter()
@@ -5004,23 +5023,26 @@ mod tests {
         tool_usage.total_tokens = 0;
         app.apply_session_event(AgentSessionEvent::EntryAppended {
             origin: pi_session::EntryAppendOrigin::Agent,
-            entry: SessionRecord {
+            entry: Arc::new(SessionRecord {
                 id: "tool-entry".to_string(),
                 seq: 1,
                 parent_id: None,
                 timestamp_ms: 2,
-                entry: SessionEntry::message(Message::tool_result(pi_core::ToolResultMessage {
-                    duration_ms: None,
-                    tool_call_id: ToolCallId::new("metered-call"),
-                    tool_name: "metered".to_string(),
-                    content: vec![ContentBlock::Text(pi_core::TextContent::new("result"))],
-                    details: None,
-                    usage: Some(tool_usage),
-                    added_tool_names: None,
-                    is_error: false,
-                    timestamp_ms: 2,
-                })),
-            },
+                entry: Arc::new(SessionEntry::message(agent_message(Message::tool_result(
+                    pi_core::ToolResultMessage {
+                        duration_ms: None,
+                        tool_call_id: ToolCallId::new("metered-call"),
+                        tool_name: "metered".to_string(),
+                        content: vec![ContentBlock::Text(pi_core::TextContent::new("result"))],
+                        details: None,
+                        usage: Some(tool_usage),
+                        added_tool_names: None,
+                        is_error: false,
+                        timestamp_ms: 2,
+                    },
+                )))),
+                raw: None,
+            }),
         });
         let compaction = CompactionEntry {
             first_kept_entry_id: None,
@@ -5035,24 +5057,26 @@ mod tests {
         };
         app.apply_session_event(AgentSessionEvent::EntryAppended {
             origin: pi_session::EntryAppendOrigin::Explicit,
-            entry: SessionRecord {
+            entry: Arc::new(SessionRecord {
                 id: "compaction-entry".to_string(),
                 seq: 2,
                 parent_id: Some("tool-entry".to_string()),
                 timestamp_ms: 3,
-                entry: SessionEntry::Compaction(compaction.clone()),
-            },
+                entry: Arc::new(SessionEntry::Compaction(compaction.clone())),
+                raw: None,
+            }),
         });
         app.apply_session_event(AgentSessionEvent::CompactionEnd {
             estimated_tokens_after: None,
             reason: pi_session::CompactionReason::Manual,
-            result: Some(SessionRecord {
+            result: Some(Arc::new(SessionRecord {
                 id: "compaction-entry".to_string(),
                 seq: 2,
                 parent_id: Some("tool-entry".to_string()),
                 timestamp_ms: 3,
-                entry: SessionEntry::Compaction(compaction),
-            }),
+                entry: Arc::new(SessionEntry::Compaction(compaction)),
+                raw: None,
+            })),
             aborted: false,
             will_retry: false,
             error_message: None,
@@ -5112,7 +5136,7 @@ mod tests {
             system_message: None,
             retained_entry_ids: Vec::new(),
             summary: "summary".to_string(),
-            retained_tail: vec![assistant.clone().into()],
+            retained_tail: vec![agent_message(assistant.clone())],
             tokens_before: 10_000,
             details: None,
             usage: Some(billed_usage(30, 8, 9, 10)),

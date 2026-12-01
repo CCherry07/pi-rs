@@ -1,8 +1,8 @@
 #!/usr/bin/env node
-// Execute the current local legacy coding-agent codemode, with deterministic in-process
+// Execute the current local Pi coding-agent codemode, with deterministic in-process
 // tools only. No providers, credentials, MCP servers or production filesystem tools run.
-// Rust consumes the fixture without Node/legacy installed.
-// Run: node --import ./legacy/pi/packages/coding-agent/src/experimental/source-resolver.ts scripts/sync-codemode-conformance.mjs [--check]
+// Rust consumes the fixture without Node or the local Pi checkout installed.
+// Run: node --import ./legacy/pi/packages/coding-agent/src/experimental/source-resolver.ts scripts/sync-codemode-current-behavior.mjs [--check]
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -13,7 +13,7 @@ process.env.PI_PACKAGE_DIR = "/pi";
 const { executeCodemode } = await import("../legacy/pi/packages/coding-agent/src/extensions/codemode/execute.ts");
 
 const root = fileURLToPath(new URL("../", import.meta.url));
-const target = new URL("../plugins/features/pi-plugin-codemode/tests/fixtures/legacy-conformance.json", import.meta.url);
+const target = new URL("../plugins/features/pi-plugin-codemode/tests/fixtures/current-behavior.json", import.meta.url);
 // The revision in the fixture must describe the code that actually executed.
 execFileSync("git", ["-C", `${root}/legacy/pi`, "diff", "--quiet", "HEAD", "--"]);
 const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
@@ -218,7 +218,7 @@ async function evaluate(scenario) {
     assert.equal(error.name, "CodemodeSourceError", `${scenario.name}: unexpected host failure`);
     return { ...scenario, expected: { inputError: error.message } };
   }
-  assert(!result.content.some((block) => block.type === "text" && block.text.includes("Script sandbox failed:")), `${scenario.name}: legacy sandbox could not execute`);
+  assert(!result.content.some((block) => block.type === "text" && block.text.includes("Script sandbox failed:")), `${scenario.name}: Pi sandbox could not execute`);
   if (scenario.models) {
     assert.notEqual(result.isError, true, `${scenario.name}: model fixture must complete (invalid inputs are caught)`);
     assert(!result.content.some((block) => block.type === "text" && block.text.includes("Cannot read properties of undefined")), `${scenario.name}: model mock was not connected`);
@@ -257,4 +257,4 @@ else {
   mkdirSync(new URL("./", target), { recursive: true });
   writeFileSync(target, output);
 }
-console.log(`Verified ${fixture.cases.length} codemode cases against legacy ${fixture.oracleRevision}`);
+console.log(`Verified ${fixture.cases.length} codemode cases against Pi ${fixture.oracleRevision}`);

@@ -13,7 +13,11 @@ use pi_session::{
     SessionGenerationRequest, SessionHeader, SessionStore,
 };
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
-use serde_json::{Value, json};
+use serde_json::{json, value::RawValue};
+
+fn raw_json(value: serde_json::Value) -> Arc<RawValue> {
+    Arc::from(serde_json::value::to_raw_value(&value).unwrap())
+}
 
 #[derive(Clone)]
 struct Probe(Arc<Mutex<Vec<(&'static str, WorkspaceSpec)>>>);
@@ -78,7 +82,7 @@ impl Tool for Probe {
             name: "probe".into(),
             label: "probe".into(),
             description: "Observe workspace".into(),
-            parameters: json!({"type":"object"}),
+            parameters: raw_json(json!({"type":"object"})),
             execution_mode: Default::default(),
             prompt_snippet: None,
             prompt_guidelines: vec![],
@@ -87,8 +91,8 @@ impl Tool for Probe {
     async fn prepare_arguments(
         &self,
         context: &ToolContext,
-        input: Value,
-    ) -> Result<Value, ToolError> {
+        input: Arc<RawValue>,
+    ) -> Result<Arc<RawValue>, ToolError> {
         self.0
             .lock()
             .unwrap()
@@ -99,7 +103,7 @@ impl Tool for Probe {
         &self,
         context: ToolContext,
         _: ToolCallId,
-        _: Value,
+        _: Arc<RawValue>,
         _: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
         assert_eq!(context.cwd(), context.workspace().cwd());
@@ -157,7 +161,7 @@ async fn multi_root_workspace_survives_execution_reload_resume_and_fork() {
                     ScriptedTurn::ToolCalls(vec![ToolCall {
                         id: ToolCallId::new("call"),
                         name: "probe".into(),
-                        arguments: json!({}),
+                        arguments: raw_json(json!({})),
                         namespace: None,
                         thought_signature: None,
                     }]),
@@ -247,16 +251,18 @@ async fn multi_root_workspace_survives_execution_reload_resume_and_fork() {
         .await
         .unwrap();
     assert_eq!(first.current().catalog().workspace().spec(), &first_spec);
-    assert_eq!(
+    let fork_metadata: serde_json::Value = serde_json::from_str(
         first
             .current()
             .history()
             .header()
             .metadata
             .as_ref()
-            .unwrap()["unrelated"],
-        json!({"preserve":true})
-    );
+            .unwrap()
+            .get(),
+    )
+    .unwrap();
+    assert_eq!(fork_metadata["unrelated"], json!({"preserve":true}));
     first.resume_session(&path).await.unwrap();
     assert_eq!(first.current().catalog().workspace().spec(), &first_spec);
     manager.shutdown().await.unwrap();
@@ -267,23 +273,21 @@ fn workspace_metadata_is_strict_and_preserves_other_extensions() {
     let spec = workspace(std::path::Path::new("/app"), "shared");
     let mut header = SessionHeader::new("session", "/app");
     assert_eq!(header.workspace().unwrap(), WorkspaceSpec::from_cwd("/app"));
-    header.metadata = Some(serde_json::Map::from_iter([(
-        "other".into(),
-        json!([1, 2]),
-    )]));
+    header.metadata = Some(raw_json(json!({"other": [1, 2]})));
     header.set_workspace(&spec).unwrap();
     assert_eq!(header.workspace().unwrap(), spec);
-    assert_eq!(header.metadata.as_ref().unwrap()["other"], json!([1, 2]));
+    let metadata: serde_json::Value =
+        serde_json::from_str(header.metadata.as_ref().unwrap().get()).unwrap();
+    assert_eq!(metadata["other"], json!([1, 2]));
     for bad in [
         json!(null),
         json!({"schemaVersion":2}),
         json!({"schemaVersion":1,"roots":[]}),
     ] {
-        header
-            .metadata
-            .as_mut()
-            .unwrap()
-            .insert("pi-rs.workspace".into(), bad);
+        header.metadata = Some(raw_json(json!({
+            "other": [1, 2],
+            "pi-rs.workspace": bad,
+        })));
         assert!(header.workspace().is_err());
     }
     header.set_workspace(&spec).unwrap();

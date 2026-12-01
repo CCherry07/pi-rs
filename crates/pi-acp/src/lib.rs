@@ -32,6 +32,7 @@ use pi_session::{
     SessionHeader,
 };
 use pi_utils::time::unix_timestamp_ms as now_ms;
+use serde_json::{Value, value::RawValue};
 use tokio::sync::Mutex;
 
 use permissions::{PendingPermission, PermissionGate};
@@ -847,7 +848,7 @@ fn replay_transcript(
     let id = session.id();
     let document = session.current().history().load().map_err(internal_error)?;
     for record in document.branch().map_err(internal_error)? {
-        let SessionEntry::Message(entry) = &record.entry else {
+        let SessionEntry::Message(entry) = &*record.entry else {
             continue;
         };
         let Some(message) = entry.message.as_standard() else {
@@ -966,7 +967,7 @@ fn project_event(event: &AgentSessionEvent) -> Option<acp::SessionUpdate> {
                 acp::ToolCall::new(tool_call_id.as_str().to_string(), tool_name.clone())
                     .kind(tool_kind(tool_name))
                     .status(acp::ToolCallStatus::InProgress)
-                    .raw_input(args.clone()),
+                    .raw_input(raw_json_value(args)),
             )),
             AgentEvent::ToolExecutionUpdate {
                 tool_call_id,
@@ -1040,6 +1041,10 @@ fn tool_result_raw(result: &pi_core::ToolResult) -> serde_json::Value {
         "isError": result.is_error,
         "terminate": result.terminate,
     })
+}
+
+fn raw_json_value(raw: &RawValue) -> Value {
+    serde_json::from_str(raw.get()).expect("validated raw JSON deserializes as a value")
 }
 
 fn tool_kind(name: &str) -> acp::ToolKind {

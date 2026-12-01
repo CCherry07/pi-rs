@@ -8,6 +8,7 @@ use pi_plugin::{
     Provider, ProviderAvailability, ProviderCallContext, ProviderError, ProviderRequest,
     ProviderStream,
 };
+use serde_json::value::RawValue;
 
 #[derive(Clone, PartialEq, Eq)]
 pub enum CredentialKind {
@@ -17,13 +18,27 @@ pub enum CredentialKind {
 }
 
 /// Secret-bearing request data. Deliberately does not implement Debug.
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 pub struct ProviderCredential {
     /// Empty for environment-only ambient credentials. API-key adapters must
     /// treat an empty secret as absent; ambient adapters can use `metadata.env`.
     pub secret: String,
     pub kind: CredentialKind,
-    pub metadata: BTreeMap<String, serde_json::Value>,
+    pub metadata: BTreeMap<String, Arc<RawValue>>,
+}
+
+impl PartialEq for ProviderCredential {
+    fn eq(&self, other: &Self) -> bool {
+        self.secret == other.secret
+            && self.kind == other.kind
+            && self.metadata.len() == other.metadata.len()
+            && self.metadata.iter().all(|(key, value)| {
+                other
+                    .metadata
+                    .get(key)
+                    .is_some_and(|other| value.get() == other.get())
+            })
+    }
 }
 
 #[async_trait]

@@ -207,7 +207,7 @@ async fn in_memory_session_stays_in_memory_after_response_reload_fork_and_new_se
         .entries
         .iter()
         .find(|record| {
-            matches!(&record.entry,
+            matches!(record.entry.as_ref(),
             crate::SessionEntry::Message(entry) if entry.message.role() == "user")
         })
         .unwrap()
@@ -459,7 +459,9 @@ async fn isolated_session_reuses_identity_across_turns_and_reports_usage_deltas(
                 custom_type: "agent_message".into(),
                 content: CustomMessageContent::Text("typed mailbox context".into()),
                 display: true,
-                details: Some(serde_json::json!({"sourceRecordId":"event-1"})),
+                details: Some(crate::test_raw_json(
+                    serde_json::json!({"sourceRecordId":"event-1"}),
+                )),
             },
         )
         .unwrap();
@@ -789,11 +791,11 @@ async fn forked_context_survives_reload_without_importing_configuration_or_usage
         .await
         .unwrap();
     owner.current().prompt("parent history").await.unwrap();
-    let extension = crate::AgentMessage::custom(serde_json::json!({
+    let extension = crate::AgentMessage::custom(crate::test_raw_json(serde_json::json!({
         "role": "user", "content": [{"type": "text", "text": "retained user"},
             {"type": "image", "data": "aGVsbG8=", "mimeType": "image/png"}],
         "timestamp": 2, "futureExtension": {"preserve": true}
-    }))
+    })))
     .unwrap();
     owner
         .current()
@@ -837,7 +839,7 @@ async fn forked_context_survives_reload_without_importing_configuration_or_usage
         serde_json::to_value(&expected).unwrap()
     );
     assert_eq!(document.messages().len(), 2);
-    let seed_entry = document.entries.iter().find(|record| matches!(&record.entry, crate::SessionEntry::Custom(custom) if custom.custom_type == crate::history::ISOLATED_CONTEXT_TYPE)).unwrap();
+    let seed_entry = document.entries.iter().find(|record| matches!(record.entry.as_ref(), crate::SessionEntry::Custom(custom) if custom.custom_type == crate::history::ISOLATED_CONTEXT_TYPE)).unwrap();
     assert!(crate::session_entry_usage(&seed_entry.entry).is_none());
     let child_history = child.current().runtime().agent().state().messages;
     child.reload().await.unwrap();
@@ -1112,7 +1114,10 @@ async fn opening_a_preloaded_log_preserves_the_replayed_snapshot() {
     )
     .unwrap();
     let entry_id = store
-        .append_custom_entry("preloaded", Some(serde_json::json!({ "ready": true })))
+        .append_custom_entry(
+            "preloaded",
+            Some(crate::test_raw_json(serde_json::json!({ "ready": true }))),
+        )
         .unwrap();
     drop(store);
 

@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use pi_core::{ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
 use pi_plugin::{
@@ -5,7 +7,7 @@ use pi_plugin::{
     NoticeLevel, SessionExecutionOrigin, Tool, ToolContext, ToolError, ToolUpdateSink,
 };
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 
 use crate::{Error, Result, ScheduleOptions, now_ms, schedule::Schedule, store::Job};
 
@@ -126,8 +128,9 @@ impl ScheduleCommand {
     }
 }
 
-fn tool_parameters() -> Value {
-    json!({
+fn tool_parameters() -> Arc<RawValue> {
+    pi_core::json::parse_raw_value(
+        &serde_json::to_vec(&json!({
         "type": "object",
         "oneOf": [
             {
@@ -177,7 +180,10 @@ fn tool_parameters() -> Value {
                 }
             }
         ]
-    })
+        }))
+        .expect("schedule tool parameters serialize as JSON"),
+    )
+    .expect("schedule tool parameters are valid JSON")
 }
 
 #[async_trait]
@@ -195,8 +201,10 @@ impl Tool for ScheduleTool {
         }
     }
 
-    fn validate_arguments(&self, input: &Value) -> std::result::Result<(), ToolError> {
-        Request::parse(input.clone())
+    fn validate_arguments(&self, input: &Arc<RawValue>) -> std::result::Result<(), ToolError> {
+        let input = serde_json::from_str(input.get())
+            .map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
+        Request::parse(input)
             .map(|_| ())
             .map_err(|error| ToolError::InvalidArguments(error.to_string()))
     }
@@ -205,12 +213,14 @@ impl Tool for ScheduleTool {
         &self,
         context: ToolContext,
         _: ToolCallId,
-        input: Value,
+        input: Arc<RawValue>,
         _: ToolUpdateSink,
     ) -> std::result::Result<ToolResult, ToolError> {
         context.signal().check().map_err(|_| ToolError::Aborted)?;
         ensure_primary(context.session.execution_origin()?)
             .map_err(|error| ToolError::Execution(error.to_string()))?;
+        let input = serde_json::from_str(input.get())
+            .map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
         let request = Request::parse(input)
             .map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
         let selections = if matches!(request.action, Action::Create { .. }) {
@@ -233,7 +243,12 @@ impl Tool for ScheduleTool {
         .map_err(|error| ToolError::Execution(error.to_string()))?;
         let mut output =
             ToolResult::text(serde_json::to_string_pretty(&result).unwrap_or_default());
-        output.details = Some(result);
+        output.details = Some(
+            pi_core::json::parse_raw_value(
+                &serde_json::to_vec(&result).expect("schedule result serializes as JSON"),
+            )
+            .expect("schedule result is valid JSON"),
+        );
         Ok(output)
     }
 }
@@ -431,6 +446,7 @@ mod tests {
     #[test]
     fn tool_schema_scopes_job_id_to_actions_that_address_existing_jobs() {
         let parameters = tool_parameters();
+        let parameters: Value = serde_json::from_str(parameters.get()).unwrap();
         let variants = parameters["oneOf"].as_array().unwrap();
         let create = &variants[0];
         let existing_job = &variants[2];

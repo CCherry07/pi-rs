@@ -1,11 +1,14 @@
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::value::RawValue;
 
 use crate::{ModelId, ProviderId, StopReason, ToolCallId, Usage};
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[allow(dead_code)]
+pub(crate) mod codec;
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "role", rename_all = "camelCase")]
 pub enum Message {
     System(SystemMessage),
@@ -13,6 +16,29 @@ pub enum Message {
     Assistant(Arc<AssistantMessage>),
     ToolResult(Arc<ToolResultMessage>),
     Custom(Arc<CustomMessage>),
+}
+
+impl<'de> Deserialize<'de> for Message {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Head {
+            role: String,
+        }
+        let raw = Arc::<RawValue>::deserialize(deserializer)?;
+        let Head { role } = deserialize_raw(raw.as_ref()).map_err(serde::de::Error::custom)?;
+        match role.as_str() {
+            "system" => deserialize_raw(raw.as_ref()).map(Self::System),
+            "user" => deserialize_raw(raw.as_ref()).map(Self::User),
+            "assistant" => deserialize_raw(raw.as_ref()).map(Self::assistant),
+            "toolResult" => deserialize_raw(raw.as_ref()).map(Self::tool_result),
+            "custom" => deserialize_raw(raw.as_ref()).map(Self::custom),
+            _ => Err(serde_json::Error::io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "unsupported message role",
+            ))),
+        }
+        .map_err(serde::de::Error::custom)
+    }
 }
 
 impl Message {
@@ -37,10 +63,16 @@ impl Message {
     /// state, lifecycle events, and session storage until this seam.
     pub fn into_provider_message(self) -> Self {
         match self {
-            Self::Custom(message) => Self::User(UserMessage {
-                content: message.content.to_blocks(),
-                timestamp_ms: message.timestamp_ms,
-            }),
+            Self::Custom(message) => {
+                let (content, timestamp_ms) = match Arc::try_unwrap(message) {
+                    Ok(message) => (message.content.into_blocks(), message.timestamp_ms),
+                    Err(message) => (message.content.to_blocks(), message.timestamp_ms),
+                };
+                Self::User(UserMessage {
+                    content,
+                    timestamp_ms,
+                })
+            }
             message => message,
         }
     }
@@ -56,7 +88,11 @@ pub struct SystemMessage {
         serialize_with = "serialize_system_content"
     )]
     pub content: Vec<ContentBlock>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "sections")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        with = "crate::serde_support::ordered_sections"
+    )]
     pub sections: Vec<(String, Option<String>)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools_added: Option<Vec<crate::ToolDeclaration>>,
@@ -162,56 +198,6 @@ fn serialize_system_content<S: serde::Serializer>(
     }
 }
 
-mod sections {
-    use serde::{Deserialize, Deserializer, Serializer, ser::SerializeMap};
-    pub fn serialize<S: Serializer>(
-        values: &[(String, Option<String>)],
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        let mut map = serializer.serialize_map(Some(values.len()))?;
-        for (key, value) in values {
-            map.serialize_entry(key, value)?;
-        }
-        map.end()
-    }
-    pub fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Vec<(String, Option<String>)>, D::Error> {
-        struct Visitor;
-        impl<'de> serde::de::Visitor<'de> for Visitor {
-            type Value = Vec<(String, Option<String>)>;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("ordered system sections")
-            }
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> Result<Self::Value, A::Error> {
-                let mut values: Self::Value = Vec::new();
-                while let Some((key, value)) = map.next_entry::<String, Option<String>>()? {
-                    if let Some((_, previous)) = values.iter_mut().find(|(name, _)| *name == key) {
-                        *previous = value;
-                    } else {
-                        values.push((key, value));
-                    }
-                }
-                Ok(values)
-            }
-        }
-        // Missing sections use the field default; explicit null is also harmless.
-        #[derive(Deserialize)]
-        struct Ordered(#[serde(deserialize_with = "read")] Vec<(String, Option<String>)>);
-        fn read<'de, D: Deserializer<'de>>(
-            d: D,
-        ) -> Result<Vec<(String, Option<String>)>, D::Error> {
-            d.deserialize_map(Visitor)
-        }
-        Ok(Option::<Ordered>::deserialize(deserializer)?
-            .map(|v| v.0)
-            .unwrap_or_default())
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UserMessage {
@@ -230,11 +216,46 @@ impl UserMessage {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum CustomMessageContent {
     Text(String),
     Blocks(Vec<ContentBlock>),
+}
+
+impl<'de> Deserialize<'de> for CustomMessageContent {
+    /// Streams strings and block arrays directly. An untagged derive would buffer the
+    /// input first, and buffered content cannot carry the raw blocks `ContentBlock` reads.
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = CustomMessageContent;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a string or an array of content blocks")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(CustomMessageContent::Text(value.to_string()))
+            }
+
+            fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
+                Ok(CustomMessageContent::Text(value))
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut blocks = Vec::new();
+                while let Some(block) = seq.next_element()? {
+                    blocks.push(block);
+                }
+                Ok(CustomMessageContent::Blocks(blocks))
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
 }
 
 impl Default for CustomMessageContent {
@@ -244,6 +265,13 @@ impl Default for CustomMessageContent {
 }
 
 impl CustomMessageContent {
+    pub fn into_blocks(self) -> Vec<ContentBlock> {
+        match self {
+            Self::Text(text) => vec![ContentBlock::Text(TextContent::new(text))],
+            Self::Blocks(blocks) => blocks,
+        }
+    }
+
     pub fn to_blocks(&self) -> Vec<ContentBlock> {
         match self {
             Self::Text(text) => vec![ContentBlock::Text(TextContent::new(text.clone()))],
@@ -253,7 +281,7 @@ impl CustomMessageContent {
 }
 
 /// Extension-supplied custom message fields before the host assigns time.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CustomMessageInput {
     pub custom_type: String,
@@ -261,8 +289,16 @@ pub struct CustomMessageInput {
     pub content: CustomMessageContent,
     #[serde(default)]
     pub display: bool,
-    #[serde(default)]
-    pub details: Option<Value>,
+    pub details: Option<Arc<RawValue>>,
+}
+
+impl PartialEq for CustomMessageInput {
+    fn eq(&self, other: &Self) -> bool {
+        self.custom_type == other.custom_type
+            && self.content == other.content
+            && self.display == other.display
+            && option_document_eq(&self.details, &other.details)
+    }
 }
 
 impl CustomMessageInput {
@@ -277,7 +313,7 @@ impl CustomMessageInput {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CustomMessage {
     pub custom_type: String,
@@ -286,12 +322,22 @@ pub struct CustomMessage {
     #[serde(default)]
     pub display: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub details: Option<Value>,
+    pub details: Option<Arc<RawValue>>,
     #[serde(rename = "timestamp")]
     pub timestamp_ms: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+impl PartialEq for CustomMessage {
+    fn eq(&self, other: &Self) -> bool {
+        self.custom_type == other.custom_type
+            && self.content == other.content
+            && self.display == other.display
+            && option_document_eq(&self.details, &other.details)
+            && self.timestamp_ms == other.timestamp_ms
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AssistantMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -310,7 +356,7 @@ pub struct AssistantMessage {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub response_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub diagnostics: Option<Vec<Value>>,
+    pub diagnostics: Option<Vec<Arc<RawValue>>>,
     pub usage: Usage,
     pub stop_reason: StopReason,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -325,6 +371,28 @@ pub struct AssistantMessage {
     pub timestamp_ms: i64,
 }
 
+impl PartialEq for AssistantMessage {
+    fn eq(&self, other: &Self) -> bool {
+        self.duration_ms == other.duration_ms
+            && self.thinking_level == other.thinking_level
+            && self.provider_thinking_level == other.provider_thinking_level
+            && self.content == other.content
+            && self.api == other.api
+            && self.provider == other.provider
+            && self.model == other.model
+            && self.response_model == other.response_model
+            && self.response_id == other.response_id
+            && option_document_vec_eq(&self.diagnostics, &other.diagnostics)
+            && self.usage == other.usage
+            && self.stop_reason == other.stop_reason
+            && self.error_message == other.error_message
+            && self.deferred == other.deferred
+            && self.raw_stop_reason == other.raw_stop_reason
+            && self.end_turn == other.end_turn
+            && self.timestamp_ms == other.timestamp_ms
+    }
+}
+
 impl AssistantMessage {
     pub fn tool_calls(&self) -> Vec<ToolCall> {
         self.content
@@ -337,7 +405,7 @@ impl AssistantMessage {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeferredHandle {
     pub provider: ProviderId,
@@ -349,10 +417,24 @@ pub struct DeferredHandle {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub poll_after_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub data: Option<Value>,
+    pub data: Option<Arc<RawValue>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+impl PartialEq for DeferredHandle {
+    fn eq(&self, other: &Self) -> bool {
+        self.provider == other.provider
+            && self.model_id == other.model_id
+            && self.api == other.api
+            && self.id == other.id
+            && self.expires_at == other.expires_at
+            && self.poll_after_ms == other.poll_after_ms
+            && option_document_eq(&self.data, &other.data)
+    }
+}
+
+impl Eq for DeferredHandle {}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolResultMessage {
     /// Execution time, absent when the tool was rejected before execution.
@@ -362,7 +444,7 @@ pub struct ToolResultMessage {
     pub tool_name: String,
     pub content: Vec<ContentBlock>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub details: Option<Value>,
+    pub details: Option<Arc<RawValue>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -372,13 +454,51 @@ pub struct ToolResultMessage {
     pub timestamp_ms: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+impl PartialEq for ToolResultMessage {
+    fn eq(&self, other: &Self) -> bool {
+        self.duration_ms == other.duration_ms
+            && self.tool_call_id == other.tool_call_id
+            && self.tool_name == other.tool_name
+            && self.content == other.content
+            && option_document_eq(&self.details, &other.details)
+            && self.usage == other.usage
+            && self.added_tool_names == other.added_tool_names
+            && self.is_error == other.is_error
+            && self.timestamp_ms == other.timestamp_ms
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum ContentBlock {
     Text(TextContent),
     Thinking(ThinkingContent),
     Image(ImageContent),
     ToolCall(ToolCall),
+}
+
+impl<'de> Deserialize<'de> for ContentBlock {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Head {
+            #[serde(rename = "type")]
+            block_type: String,
+        }
+        let raw = Arc::<RawValue>::deserialize(deserializer)?;
+        let Head { block_type } =
+            deserialize_raw(raw.as_ref()).map_err(serde::de::Error::custom)?;
+        match block_type.as_str() {
+            "text" => deserialize_raw(raw.as_ref()).map(Self::Text),
+            "thinking" => deserialize_raw(raw.as_ref()).map(Self::Thinking),
+            "image" => deserialize_raw(raw.as_ref()).map(Self::Image),
+            "toolCall" => deserialize_raw(raw.as_ref()).map(Self::ToolCall),
+            _ => Err(serde_json::Error::io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "unsupported content block type",
+            ))),
+        }
+        .map_err(serde::de::Error::custom)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -415,12 +535,12 @@ pub struct ImageContent {
     pub mime_type: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolCall {
     pub id: ToolCallId,
     pub name: String,
-    pub arguments: Value,
+    pub arguments: Arc<RawValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thought_signature: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -428,7 +548,11 @@ pub struct ToolCall {
 }
 
 impl ToolCall {
-    pub fn new(id: impl Into<ToolCallId>, name: impl Into<String>, arguments: Value) -> Self {
+    pub fn new(
+        id: impl Into<ToolCallId>,
+        name: impl Into<String>,
+        arguments: Arc<RawValue>,
+    ) -> Self {
         Self {
             id: id.into(),
             name: name.into(),
@@ -439,21 +563,77 @@ impl ToolCall {
     }
 }
 
+impl PartialEq for ToolCall {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.name == other.name
+            && self.arguments.get() == other.arguments.get()
+            && self.thought_signature == other.thought_signature
+            && self.namespace == other.namespace
+    }
+}
+
+fn option_document_eq(left: &Option<Arc<RawValue>>, right: &Option<Arc<RawValue>>) -> bool {
+    match (left, right) {
+        (Some(left), Some(right)) => left.get() == right.get(),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn option_document_vec_eq(
+    left: &Option<Vec<Arc<RawValue>>>,
+    right: &Option<Vec<Arc<RawValue>>>,
+) -> bool {
+    match (left, right) {
+        (Some(left), Some(right)) => {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right)
+                    .all(|(left, right)| left.get() == right.get())
+        }
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 fn deserialize_user_content<'de, D>(deserializer: D) -> Result<Vec<ContentBlock>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum UserContent {
-        Text(String),
-        Blocks(Vec<ContentBlock>),
+    struct Visitor;
+    impl<'de> serde::de::Visitor<'de> for Visitor {
+        type Value = Vec<ContentBlock>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("message text or content blocks")
+        }
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(vec![ContentBlock::Text(TextContent::new(v))])
+        }
+        fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+            Ok(vec![ContentBlock::Text(TextContent::new(v))])
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut values = Vec::new();
+            while let Some(value) = seq.next_element()? {
+                values.push(value);
+            }
+            Ok(values)
+        }
     }
+    deserializer.deserialize_any(Visitor)
+}
 
-    Ok(match UserContent::deserialize(deserializer)? {
-        UserContent::Text(text) => vec![ContentBlock::Text(TextContent::new(text))],
-        UserContent::Blocks(blocks) => blocks,
-    })
+fn deserialize_raw<T: serde::de::DeserializeOwned>(raw: &RawValue) -> Result<T, serde_json::Error> {
+    let mut de = serde_json::Deserializer::from_str(raw.get());
+    de.disable_recursion_limit();
+    let value = T::deserialize(&mut de)?;
+    de.end()?;
+    Ok(value)
 }
 
 #[cfg(test)]

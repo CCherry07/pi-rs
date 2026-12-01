@@ -15,8 +15,11 @@ use pi_plugin::{
     ToolResultPatch, ToolUpdateSink,
 };
 use pi_telemetry::{InMemoryTelemetrySink, SpanStatus, TelemetryContext, TelemetryRecord};
-use pi_test_support::{ScriptedProvider, ScriptedProviderPlugin, ScriptedTurn};
-use serde_json::{Value, json};
+use pi_test_support::{
+    RawValueExt, ScriptedProvider, ScriptedProviderPlugin, ScriptedTurn, raw_json, raw_json_member,
+    raw_json_value,
+};
+use serde_json::value::RawValue;
 use tokio::sync::Notify;
 
 use crate::{
@@ -24,6 +27,46 @@ use crate::{
     AgentRestoreState, AgentRuntime, AgentTurnContext, AgentTurnControl, AgentTurnControlError,
     EventError, FnTurnControl,
 };
+
+fn object_member(
+    input: &Arc<RawValue>,
+    expected: &str,
+) -> Result<Option<Arc<RawValue>>, ToolError> {
+    raw_json_member(input, expected).map_err(|error| ToolError::InvalidArguments(error.to_string()))
+}
+
+fn string_member(input: &Arc<RawValue>, name: &str) -> Result<Option<String>, ToolError> {
+    let Some(value) = object_member(input, name)? else {
+        return Ok(None);
+    };
+    serde_json::from_str(value.get())
+        .map(Some)
+        .map_err(|error| ToolError::InvalidArguments(error.to_string()))
+}
+
+fn bool_member(input: &Arc<RawValue>, name: &str) -> Result<Option<bool>, ToolError> {
+    object_member(input, name)?
+        .map(|value| {
+            serde_json::from_str(value.get())
+                .map_err(|error| ToolError::InvalidArguments(error.to_string()))
+        })
+        .transpose()
+}
+
+fn value_arguments(value: &str, terminate: Option<bool>) -> Arc<RawValue> {
+    let mut object = serde_json::Map::new();
+    object.insert("value".into(), serde_json::Value::String(value.into()));
+    if let Some(terminate) = terminate {
+        object.insert("terminate".into(), serde_json::Value::Bool(terminate));
+    }
+    raw_json_value(&serde_json::Value::Object(object))
+}
+
+fn prepared_arguments(old_text: &str, new_text: &str) -> Arc<RawValue> {
+    raw_json_value(&serde_json::json!({
+        "edits": [{ "oldText": old_text, "newText": new_text }]
+    }))
+}
 
 #[test]
 fn invalid_configuration_patch_never_applies_an_earlier_field() {
@@ -251,7 +294,7 @@ fn tool_spec(name: &str) -> ToolSpec {
         name: name.to_string(),
         label: name.to_string(),
         description: format!("{name} test tool"),
-        parameters: json!({"type": "object", "additionalProperties": true}),
+        parameters: raw_json(r#"{"type":"object","additionalProperties":true}"#),
         execution_mode: ToolExecutionMode::Parallel,
         prompt_snippet: None,
         prompt_guidelines: Vec::new(),
@@ -260,7 +303,7 @@ fn tool_spec(name: &str) -> ToolSpec {
 
 struct RecordingTool {
     name: &'static str,
-    executions: Arc<Mutex<Vec<Value>>>,
+    executions: Arc<Mutex<Vec<Arc<RawValue>>>>,
 }
 
 #[async_trait]
@@ -273,22 +316,19 @@ impl Tool for RecordingTool {
         &self,
         _context: ToolContext,
         _tool_call_id: ToolCallId,
-        input: Value,
+        input: Arc<RawValue>,
         _updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
         self.executions.lock().unwrap().push(input.clone());
         let mut result =
-            ToolResult::text(input.get("value").and_then(Value::as_str).unwrap_or("done"));
-        result.terminate = input
-            .get("terminate")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+            ToolResult::text(string_member(&input, "value")?.as_deref().unwrap_or("done"));
+        result.terminate = bool_member(&input, "terminate")?.unwrap_or(false);
         Ok(result)
     }
 }
 
 struct PreparingTool {
-    executions: Arc<Mutex<Vec<Value>>>,
+    executions: Arc<Mutex<Vec<Arc<RawValue>>>>,
 }
 
 #[async_trait]
@@ -300,19 +340,21 @@ impl Tool for PreparingTool {
     async fn prepare_arguments(
         &self,
         _context: &ToolContext,
-        input: Value,
-    ) -> Result<Value, ToolError> {
-        let Some(old_text) = input.get("oldText").and_then(Value::as_str) else {
+        input: Arc<RawValue>,
+    ) -> Result<Arc<RawValue>, ToolError> {
+        let Some(old_text) = string_member(&input, "oldText")? else {
             return Ok(input);
         };
-        let Some(new_text) = input.get("newText").and_then(Value::as_str) else {
+        let Some(new_text) = string_member(&input, "newText")? else {
             return Ok(input);
         };
-        Ok(json!({"edits": [{"oldText": old_text, "newText": new_text}]}))
+        Ok(prepared_arguments(&old_text, &new_text))
     }
 
-    fn validate_arguments(&self, input: &Value) -> Result<(), ToolError> {
-        if input.get("edits").is_some_and(Value::is_array) {
+    fn validate_arguments(&self, input: &Arc<RawValue>) -> Result<(), ToolError> {
+        if object_member(input, "edits")?.is_some_and(|edits| {
+            serde_json::from_str::<Vec<Box<serde_json::value::RawValue>>>(edits.get()).is_ok()
+        }) {
             Ok(())
         } else {
             Err(ToolError::InvalidArguments(
@@ -325,7 +367,7 @@ impl Tool for PreparingTool {
         &self,
         _context: ToolContext,
         _tool_call_id: ToolCallId,
-        input: Value,
+        input: Arc<RawValue>,
         _updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
         self.executions.lock().unwrap().push(input);
@@ -343,8 +385,8 @@ impl Tool for StrictTool {
         tool_spec("strict")
     }
 
-    fn validate_arguments(&self, input: &Value) -> Result<(), ToolError> {
-        if input.get("value").is_some_and(Value::is_string) {
+    fn validate_arguments(&self, input: &Arc<RawValue>) -> Result<(), ToolError> {
+        if string_member(input, "value")?.is_some() {
             Ok(())
         } else {
             Err(ToolError::InvalidArguments(
@@ -357,7 +399,7 @@ impl Tool for StrictTool {
         &self,
         _context: ToolContext,
         _tool_call_id: ToolCallId,
-        _input: Value,
+        _input: Arc<RawValue>,
         _updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
         self.executions.fetch_add(1, Ordering::SeqCst);
@@ -379,7 +421,7 @@ impl Plugin for PatchStrictArguments {
         _event: ToolCallEvent,
     ) -> Result<ToolCallPatch, PluginError> {
         Ok(ToolCallPatch {
-            arguments: Some(json!({"value": 123})),
+            arguments: Some(raw_json(r#"{"value":123}"#)),
             block: None,
         })
     }
@@ -472,7 +514,7 @@ impl Tool for ClosedUpdateTool {
         &self,
         _context: ToolContext,
         _id: ToolCallId,
-        _input: Value,
+        _input: Arc<RawValue>,
         updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
         drop(updates);
@@ -489,7 +531,7 @@ async fn closed_update_channel_cannot_starve_tool_completion() {
         [ScriptedTurn::ToolCalls(vec![ToolCall::new(
             "closed-1",
             "closed-update",
-            json!({}),
+            raw_json("{}"),
         )])],
         vec![Arc::new(ToolPlugin::one(
             "closed-update-tool",
@@ -525,7 +567,7 @@ impl Tool for SettledParallelTool {
         &self,
         _context: ToolContext,
         _tool_call_id: ToolCallId,
-        _input: Value,
+        _input: Arc<RawValue>,
         updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
         *self.retained_sink.lock().unwrap() = Some(updates);
@@ -550,7 +592,7 @@ impl Tool for SlowParallelTool {
         &self,
         _context: ToolContext,
         _tool_call_id: ToolCallId,
-        _input: Value,
+        _input: Arc<RawValue>,
         _updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
         self.started.notify_one();
@@ -571,13 +613,17 @@ impl Tool for LateUpdateTool {
         &self,
         _context: ToolContext,
         _tool_call_id: ToolCallId,
-        _input: Value,
+        _input: Arc<RawValue>,
         updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
-        assert!(updates.send(ToolUpdate {
-            content: vec![ContentBlock::Text(TextContent::new("running"))],
-            details: None,
-        }));
+        assert!(
+            updates
+                .send(ToolUpdate {
+                    content: vec![ContentBlock::Text(TextContent::new("running"))],
+                    details: None,
+                })
+                .is_ok()
+        );
         *self.retained_sink.lock().unwrap() = Some(updates);
         let mut result = ToolResult::text("done");
         result.terminate = true;
@@ -708,7 +754,7 @@ async fn continue_validates_tails_and_returns_only_new_messages() {
                     vec![ContentBlock::ToolCall(ToolCall::new(
                         "call-1",
                         "fixture",
-                        json!({}),
+                        raw_json("{}"),
                     ))],
                     StopReason::ToolUse,
                 )),
@@ -1175,7 +1221,7 @@ async fn length_truncated_tool_calls_fail_without_execution_and_can_be_reissued(
         },
         StreamEvent::ToolCallDelta {
             content_index: 0,
-            arguments_delta: json!({"value": "partial"}).to_string(),
+            arguments_delta: r#"{"value":"partial"}"#.to_string(),
         },
         StreamEvent::ToolCallEnd {
             content_index: 0,
@@ -1226,7 +1272,7 @@ async fn tool_argument_preparation_runs_before_validation_and_execution() {
             ScriptedTurn::ToolCalls(vec![ToolCall::new(
                 "prepare-1",
                 "prepare",
-                json!({"oldText": "before", "newText": "after"}),
+                raw_json(r#"{"oldText":"before","newText":"after"}"#),
             )]),
             ScriptedTurn::Text("done".to_string()),
         ],
@@ -1243,10 +1289,9 @@ async fn tool_argument_preparation_runs_before_validation_and_execution() {
     );
 
     agent.prompt("prepare").await.unwrap();
-    assert_eq!(
-        *executions.lock().unwrap(),
-        vec![json!({"edits": [{"oldText": "before", "newText": "after"}]})]
-    );
+    let executions = executions.lock().unwrap();
+    assert_eq!(executions.len(), 1);
+    assert!(executions[0].wire_eq(&prepared_arguments("before", "after")));
 }
 
 #[tokio::test]
@@ -1257,7 +1302,7 @@ async fn agent_loop_passes_the_current_batch_context_to_both_tool_hooks() {
         [ScriptedTurn::ToolCalls(vec![ToolCall::new(
             "context-1",
             "context-tool",
-            json!({"value": "done", "terminate": true}),
+            value_arguments("done", Some(true)),
         )])],
         vec![
             Arc::new(ToolPlugin::one(
@@ -1303,7 +1348,7 @@ async fn hook_patched_arguments_execute_without_revalidation_like_pi() {
             ScriptedTurn::ToolCalls(vec![ToolCall::new(
                 "strict-1",
                 "strict",
-                json!({"value": "valid"}),
+                value_arguments("valid", None),
             )]),
             ScriptedTurn::Text("recovered".to_string()),
         ],
@@ -1336,16 +1381,8 @@ async fn a_tool_batch_terminates_only_when_every_result_terminates() {
     let all_executions = Arc::new(Mutex::new(Vec::new()));
     let (all_agent, all_provider) = build_agent(
         [ScriptedTurn::ToolCalls(vec![
-            ToolCall::new(
-                "all-1",
-                "toggle",
-                json!({"value": "one", "terminate": true}),
-            ),
-            ToolCall::new(
-                "all-2",
-                "toggle",
-                json!({"value": "two", "terminate": true}),
-            ),
+            ToolCall::new("all-1", "toggle", value_arguments("one", Some(true))),
+            ToolCall::new("all-2", "toggle", value_arguments("two", Some(true))),
         ])],
         vec![Arc::new(ToolPlugin::one(
             "all-toggle-tool",
@@ -1368,16 +1405,8 @@ async fn a_tool_batch_terminates_only_when_every_result_terminates() {
     let (mixed_agent, mixed_provider) = build_agent(
         [
             ScriptedTurn::ToolCalls(vec![
-                ToolCall::new(
-                    "mixed-1",
-                    "toggle",
-                    json!({"value": "one", "terminate": true}),
-                ),
-                ToolCall::new(
-                    "mixed-2",
-                    "toggle",
-                    json!({"value": "two", "terminate": false}),
-                ),
+                ToolCall::new("mixed-1", "toggle", value_arguments("one", Some(true))),
+                ToolCall::new("mixed-2", "toggle", value_arguments("two", Some(false))),
             ]),
             ScriptedTurn::Text("continued".to_string()),
         ],
@@ -1406,7 +1435,7 @@ async fn blocking_and_after_result_hooks_can_terminate_a_batch() {
         [ScriptedTurn::ToolCalls(vec![ToolCall::new(
             "blocked-1",
             "blocked",
-            json!({"value": "never"}),
+            value_arguments("never", None),
         )])],
         vec![
             Arc::new(ToolPlugin::one(
@@ -1438,7 +1467,7 @@ async fn blocking_and_after_result_hooks_can_terminate_a_batch() {
         [ScriptedTurn::ToolCalls(vec![ToolCall::new(
             "after-1",
             "after",
-            json!({"value": "executed"}),
+            value_arguments("executed", None),
         )])],
         vec![
             Arc::new(ToolPlugin::one(
@@ -1468,7 +1497,7 @@ async fn tool_updates_are_closed_and_ignored_after_execution_settles() {
         [ScriptedTurn::ToolCalls(vec![ToolCall::new(
             "late-1",
             "late-update",
-            json!({}),
+            raw_json("{}"),
         )])],
         vec![Arc::new(ToolPlugin::one(
             "late-update-tool",
@@ -1511,7 +1540,7 @@ async fn tool_updates_are_closed_and_ignored_after_execution_settles() {
             content: vec![ContentBlock::Text(TextContent::new("too late"))],
             details: None,
         });
-    assert!(!accepted);
+    assert!(accepted.is_err());
     tokio::task::yield_now().await;
     assert_eq!(events.lock().unwrap().len(), event_count);
 }
@@ -1535,8 +1564,8 @@ async fn a_settled_parallel_tool_cannot_emit_while_another_tool_is_running() {
     };
     let (agent, _) = build_agent(
         [ScriptedTurn::ToolCalls(vec![
-            ToolCall::new("settled-1", "settled-parallel", json!({})),
-            ToolCall::new("slow-1", "slow-parallel", json!({})),
+            ToolCall::new("settled-1", "settled-parallel", raw_json("{}")),
+            ToolCall::new("slow-1", "slow-parallel", raw_json("{}")),
         ])],
         vec![Arc::new(tools)],
         AgentOptions {
@@ -1573,7 +1602,7 @@ async fn a_settled_parallel_tool_cannot_emit_while_another_tool_is_running() {
     .unwrap();
     let event_count = events.lock().unwrap().len();
     assert!(
-        !retained_sink
+        retained_sink
             .lock()
             .unwrap()
             .as_ref()
@@ -1582,6 +1611,7 @@ async fn a_settled_parallel_tool_cannot_emit_while_another_tool_is_running() {
                 content: vec![ContentBlock::Text(TextContent::new("late parallel"))],
                 details: None,
             })
+            .is_err()
     );
     tokio::task::yield_now().await;
     assert_eq!(events.lock().unwrap().len(), event_count);
@@ -1650,7 +1680,7 @@ async fn prepare_next_turn_replaces_run_local_context_model_and_thinking() {
             ScriptedTurn::ToolCalls(vec![ToolCall::new(
                 "prepare-turn-1",
                 "record",
-                json!({"value": "first"}),
+                value_arguments("first", None),
             )]),
             ScriptedTurn::Text("done".to_string()),
         ],
@@ -1704,13 +1734,13 @@ async fn permanent_turn_control_composes_once_over_the_configured_controller() {
             ScriptedTurn::ToolCalls(vec![ToolCall::new(
                 "composed-turn-1",
                 "record",
-                json!({"value": "first"}),
+                value_arguments("first", None),
             )]),
             ScriptedTurn::Text("first done".to_string()),
             ScriptedTurn::ToolCalls(vec![ToolCall::new(
                 "composed-turn-2",
                 "record",
-                json!({"value": "second"}),
+                value_arguments("second", None),
             )]),
             ScriptedTurn::Text("second done".to_string()),
         ],
@@ -1841,7 +1871,7 @@ async fn should_stop_after_turn_runs_after_tools_and_before_queue_polling() {
             ScriptedTurn::ToolCalls(vec![ToolCall::new(
                 "stop-turn-1",
                 "record",
-                json!({"value": "complete first"}),
+                value_arguments("complete first", None),
             )]),
             ScriptedTurn::Text("must remain unused".to_string()),
         ],

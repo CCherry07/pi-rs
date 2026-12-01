@@ -1,9 +1,12 @@
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use pi_core::Message;
 use pi_session::{SessionEntry, SessionRecord};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
+
+use crate::{parse_json, raw_json};
 
 pub(crate) const COLLABORATION_ENTRY_TYPE: &str = "pi.subagents.event";
 const COLLABORATION_EVENT_VERSION: u64 = 1;
@@ -39,8 +42,8 @@ pub(crate) fn message_event_data(
     recipient_session_id: &str,
     from: &str,
     message: &str,
-) -> Value {
-    serde_json::to_value(CollaborationEventData {
+) -> Arc<RawValue> {
+    raw_json(&CollaborationEventData {
         version: COLLABORATION_EVENT_VERSION,
         root_session_id: root_session_id.to_string(),
         recipient_session_id: recipient_session_id.to_string(),
@@ -49,7 +52,6 @@ pub(crate) fn message_event_data(
             message: message.to_string(),
         },
     })
-    .expect("collaboration event data is always serializable")
 }
 
 pub(crate) fn messages_for_recipient<'a>(
@@ -68,13 +70,13 @@ fn message_from_record(
     root_session_id: &str,
     recipient_session_id: &str,
 ) -> Option<CollaborationMessage> {
-    let SessionEntry::Custom(entry) = &record.entry else {
+    let SessionEntry::Custom(entry) = &*record.entry else {
         return None;
     };
     if entry.custom_type != COLLABORATION_ENTRY_TYPE {
         return None;
     }
-    let event: CollaborationEventData = serde_json::from_value(entry.data.clone()?).ok()?;
+    let event: CollaborationEventData = parse_json(entry.data.as_ref()?).ok()?;
     if event.version != COLLABORATION_EVENT_VERSION
         || event.root_session_id != root_session_id
         || event.recipient_session_id != recipient_session_id
@@ -96,12 +98,12 @@ pub(crate) fn consumed_event_ids_from_records<'a>(
 ) -> HashSet<String> {
     let mut consumed = HashSet::new();
     for record in records {
-        match &record.entry {
+        match &*record.entry {
             SessionEntry::Message(entry) => {
                 if let Some(message) = entry.message.as_standard() {
                     extend_wait_result_ids(&mut consumed, message);
                     if let Some(id) = projection_source_record_id(message) {
-                        consumed.insert(id.to_string());
+                        consumed.insert(id);
                     }
                 }
             }
@@ -109,7 +111,7 @@ pub(crate) fn consumed_event_ids_from_records<'a>(
                 if entry.custom_type == "agent_message"
                     && let Some(id) = source_record_id(entry.details.as_ref())
                 {
-                    consumed.insert(id.to_string());
+                    consumed.insert(id);
                 }
             }
             _ => {}
@@ -133,7 +135,7 @@ pub(crate) fn remove_consumed_projections(
     messages
         .into_iter()
         .filter(|message| {
-            projection_source_record_id(message).is_none_or(|id| !consumed.contains(id))
+            projection_source_record_id(message).is_none_or(|id| !consumed.contains(&id))
         })
         .collect()
 }
@@ -141,14 +143,14 @@ pub(crate) fn remove_consumed_projections(
 pub(crate) fn projection_details(
     event: &CollaborationMessage,
     recipient_session_id: &str,
-) -> Value {
-    json!({
+) -> Arc<RawValue> {
+    raw_json(&json!({
         "from": event.from,
         "message": event.message,
         "recipientSessionId": recipient_session_id,
         "sourceRecordId": event.id,
         "sourceRecordSeq": event.sequence,
-    })
+    }))
 }
 
 fn extend_wait_result_ids(ids: &mut HashSet<String>, message: &Message) {
@@ -158,12 +160,13 @@ fn extend_wait_result_ids(ids: &mut HashSet<String>, message: &Message) {
     if result.tool_name != "wait_agent" {
         return;
     }
-    let Some(messages) = result
-        .details
-        .as_ref()
-        .and_then(|details| details.get("messages"))
-        .and_then(Value::as_array)
-    else {
+    let Some(details) = result.details.as_ref() else {
+        return;
+    };
+    let Ok(details) = parse_json::<Value>(details) else {
+        return;
+    };
+    let Some(messages) = details.get("messages").and_then(Value::as_array) else {
         return;
     };
     ids.extend(messages.iter().filter_map(|message| {
@@ -174,7 +177,7 @@ fn extend_wait_result_ids(ids: &mut HashSet<String>, message: &Message) {
     }));
 }
 
-fn projection_source_record_id(message: &Message) -> Option<&str> {
+fn projection_source_record_id(message: &Message) -> Option<String> {
     let Message::Custom(message) = message else {
         return None;
     };
@@ -184,8 +187,12 @@ fn projection_source_record_id(message: &Message) -> Option<&str> {
     source_record_id(message.details.as_ref())
 }
 
-fn source_record_id(details: Option<&Value>) -> Option<&str> {
-    details?.get("sourceRecordId").and_then(Value::as_str)
+fn source_record_id(details: Option<&Arc<RawValue>>) -> Option<String> {
+    parse_json::<Value>(details?)
+        .ok()?
+        .get("sourceRecordId")?
+        .as_str()
+        .map(ToOwned::to_owned)
 }
 
 #[cfg(test)]
@@ -202,7 +209,7 @@ mod tests {
             custom_type: "agent_message".into(),
             content: CustomMessageContent::Text("Message from agent child:\nready".into()),
             display: true,
-            details: Some(json!({"sourceRecordId":"event-1"})),
+            details: Some(raw_json(&json!({"sourceRecordId":"event-1"}))),
             timestamp_ms: 1,
         });
         let wait_result = Message::ToolResult(Arc::new(ToolResultMessage {
@@ -210,7 +217,9 @@ mod tests {
             tool_call_id: ToolCallId::new("wait-1"),
             tool_name: "wait_agent".into(),
             content: Vec::new(),
-            details: Some(json!({"messages":[{"id":"event-1","message":"ready"}]})),
+            details: Some(raw_json(
+                &json!({"messages":[{"id":"event-1","message":"ready"}]}),
+            )),
             usage: Some(Usage::default()),
             added_tool_names: None,
             is_error: false,
@@ -220,7 +229,7 @@ mod tests {
             custom_type: "agent_message".into(),
             content: CustomMessageContent::Text("later".into()),
             display: true,
-            details: Some(json!({"sourceRecordId":"event-2"})),
+            details: Some(raw_json(&json!({"sourceRecordId":"event-2"}))),
             timestamp_ms: 3,
         });
 

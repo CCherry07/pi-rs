@@ -7,25 +7,30 @@ use std::time::{Duration, Instant};
 
 use pi_core::AbortSignal;
 use rquickjs::{Context, Ctx, Exception, Function, Object, Runtime, context::EvalOptions};
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::{catalog::Catalog, models::ModelOperation, output::Output, source::Source};
+use crate::{
+    catalog::Catalog,
+    models::ModelOperation,
+    output::Output,
+    raw_bridge::RawBridge,
+    source::Source,
+    store::transaction::{CodemodeStore, StoreWrites},
+};
 
 pub(crate) const MEMORY_LIMIT: usize = 256 * 1024 * 1024;
 /// QuickJS's finite native-stack guard. The VM runs on an explicitly larger OS thread stack.
 pub(crate) const STACK_LIMIT: usize = 1024 * 1024;
 /// Native stack reserved for each bounded codemode worker thread.
 pub(crate) const WORKER_STACK_SIZE: usize = 8 * 1024 * 1024;
-/// Maximum object/array nesting accepted for one caller-controlled bridge value.
-pub(crate) const MAX_BRIDGE_VALUE_DEPTH: usize = 512;
-/// Fixed headroom for host envelopes around an accepted value.
-pub(crate) const MAX_BRIDGE_DOCUMENT_DEPTH: usize = MAX_BRIDGE_VALUE_DEPTH + 32;
-
 pub(crate) struct Request {
     pub id: u32,
     pub name: String,
     pub arguments: Value,
+    #[allow(dead_code)]
+    pub raw_arguments: Arc<RawValue>,
     pub arguments_json: Option<String>,
     pub model_operation: Option<ModelOperation>,
     pub discovery: bool,
@@ -34,14 +39,14 @@ pub(crate) struct Request {
 pub(crate) struct Reply {
     pub id: u32,
     /// None represents JavaScript undefined, distinct from JSON null.
-    pub result: Result<Option<String>, String>,
+    pub result: Result<Option<Arc<RawValue>>, String>,
 }
 
 #[derive(Default)]
 pub(crate) struct Outcome {
     /// Already formatted script/timeout/sandbox error, without the call summary.
     pub error: Option<String>,
-    pub writes: Option<Value>,
+    pub writes: Option<StoreWrites>,
 }
 
 struct State {
@@ -52,7 +57,7 @@ struct State {
 pub(crate) struct VmInput {
     pub source: Source,
     pub catalog: Arc<Catalog>,
-    pub store: Value,
+    pub store: CodemodeStore,
     pub signal: AbortSignal,
     pub parent_signal: AbortSignal,
     pub output: Arc<Mutex<Output>>,
@@ -103,26 +108,12 @@ fn optional_string(value: &rquickjs::Value<'_>) -> rquickjs::Result<Option<Strin
         .map(Some)
 }
 
-fn parse_writes(raw: &str) -> Result<Value, String> {
-    // The writes envelope is shallow. Each JSON-text value receives the complete logical value
-    // budget independently, so bridge and session wrappers cannot reduce the accepted depth.
-    let entries: Vec<Vec<String>> = serde_json::from_str(raw).map_err(|error| error.to_string())?;
-    let mut set = serde_json::Map::new();
-    let mut delete = Vec::new();
-    for entry in entries {
-        match entry.as_slice() {
-            [key] => delete.push(key.clone()),
-            [key, value] => {
-                set.insert(
-                    key.clone(),
-                    pi_core::json::from_str_with_max_depth(value, MAX_BRIDGE_VALUE_DEPTH)
-                        .map_err(|error| error.to_string())?,
-                );
-            }
-            _ => return Err("Invalid store writes".into()),
-        }
-    }
-    Ok(json!({"set":set,"delete":delete}))
+fn parse_writes(raw: &str) -> Result<StoreWrites, String> {
+    // The writes envelope is shallow. Each JSON-text value is captured as raw JSON
+    // without constructing a recursive DOM.
+    RawBridge::current()
+        .capture_store_writes(raw)
+        .map_err(|error| error.to_string())
 }
 
 fn script_error(raw: &str) -> String {
@@ -142,6 +133,7 @@ fn script_error(raw: &str) -> String {
 }
 
 fn execute_inner(input: &VmInput) -> Result<Outcome, String> {
+    let raw_bridge = RawBridge::current();
     let runtime = Runtime::new().map_err(|e| e.to_string())?;
     runtime.set_memory_limit(input.memory_limit);
     runtime.set_max_stack_size(STACK_LIMIT);
@@ -189,21 +181,28 @@ fn execute_inner(input: &VmInput) -> Result<Outcome, String> {
                             let name = optional_string(&b)?
                                 .ok_or_else(|| host_error("Missing call name"))?;
                             let arguments_json = optional_string(&c)?;
-                            let arguments = arguments_json
-                                .as_deref()
-                                .map(|json| {
-                                    pi_core::json::from_str_with_max_depth(
-                                        json,
-                                        MAX_BRIDGE_VALUE_DEPTH,
-                                    )
-                                })
-                                .transpose()
-                                .map_err(|e| host_error(&format!("Invalid tool arguments: {e}")))?
-                                .unwrap_or(Value::Null);
+                            let raw_arguments = raw_bridge
+                                .capture_call(id, name.clone(), arguments_json.as_deref())
+                                .map_err(|error| {
+                                    host_error(&format!("Invalid tool arguments: {error}"))
+                                })?
+                                .arguments;
                             let model_operation = if kind == "global" {
                                 name.strip_prefix("models.").and_then(ModelOperation::parse)
                             } else {
                                 None
+                            };
+                            let arguments = if model_operation.is_some() {
+                                arguments_json
+                                    .as_deref()
+                                    .map(|json| crate::deserialize_json(json.as_bytes()))
+                                    .transpose()
+                                    .map_err(|e| {
+                                        host_error(&format!("Invalid tool arguments: {e}"))
+                                    })?
+                                    .unwrap_or(Value::Null)
+                            } else {
+                                Value::Null
                             };
                             let discovery = kind == "global" && model_operation.is_none();
                             if kind == "call" && !catalog.contains(&name) {
@@ -217,6 +216,7 @@ fn execute_inner(input: &VmInput) -> Result<Outcome, String> {
                                     id,
                                     name,
                                     arguments,
+                                    raw_arguments,
                                     arguments_json,
                                     model_operation,
                                     discovery,
@@ -308,15 +308,9 @@ fn execute_inner(input: &VmInput) -> Result<Outcome, String> {
         .collect();
         let store: serde_json::Map<String, Value> = input
             .store
-            .as_object()
-            .into_iter()
-            .flatten()
-            .map(|(key, value)| {
-                pi_core::json::to_string_with_max_depth(value, MAX_BRIDGE_VALUE_DEPTH)
-                    .map(|json| (key.clone(), Value::String(json)))
-                    .map_err(|error| Exception::throw_message(&ctx, &error.to_string()))
-            })
-            .collect::<Result<_, _>>()?;
+            .iter()
+            .map(|(key, value)| (key.clone(), Value::String(value.get().to_owned())))
+            .collect();
         let api: Object = prelude.call((
             bridge,
             input.catalog.declarations.as_str(),
@@ -391,7 +385,7 @@ fn execute_inner(input: &VmInput) -> Result<Outcome, String> {
                         let api = api.clone().restore(&ctx)?;
                         let settle: Function = api.get("settle")?;
                         let (ok, payload) = match reply.result {
-                            Ok(value) => (true, value),
+                            Ok(value) => (true, value.map(|value| value.get().to_owned())),
                             Err(error) => (false, Some(error)),
                         };
                         settle.call::<_, ()>((reply.id, ok, payload))

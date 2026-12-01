@@ -19,7 +19,7 @@ use pi_session::{
     PreparedSessionGeneration, SessionEntry, SessionGenerationRequest, SessionHeader,
     SessionSetting, SessionSettingsWriter, SessionStore,
 };
-use pi_test_support::ScriptedProviderPlugin;
+use pi_test_support::{ScriptedProviderPlugin, raw_json_value};
 use serde_json::{Value, json};
 
 #[derive(Clone)]
@@ -175,7 +175,9 @@ impl Plugin for TreeSummary {
         Ok(Some(pi_plugin::SessionBeforeTreeResult {
             summary: Some(pi_plugin::SessionTreeSummary {
                 summary: "generated branch checkpoint".into(),
-                details: Some(json!({"source":"rpc-test"})),
+                details: Some(Arc::from(
+                    serde_json::value::to_raw_value(&json!({"source":"rpc-test"})).unwrap(),
+                )),
                 usage: None,
             }),
             ..Default::default()
@@ -286,7 +288,7 @@ impl Plugin for SessionControls {
                     .clone()
                     .unwrap_or_else(|| "summary".into()),
                 tokens_before: event.preparation.tokens_before,
-                details: Some(json!({"from":"plugin"})),
+                details: Some(raw_json_value(&json!({"from":"plugin"}))),
                 usage: None,
             }),
         }))
@@ -342,7 +344,7 @@ async fn session_cancellation_and_manual_compaction_match_rpc_responses() {
         let mut native_compaction_entry = false;
         while let Ok(event) = events.events.try_recv() {
             if let pi_session::AgentSessionEvent::EntryAppended { entry, origin } = &event.event
-                && matches!(entry.entry, SessionEntry::Compaction(_))
+                && matches!(entry.entry.as_ref(), SessionEntry::Compaction(_))
             {
                 native_compaction_entry = true;
                 assert_eq!(*origin, pi_session::EntryAppendOrigin::Compaction);
@@ -756,6 +758,7 @@ fn append(store: &SessionStore, message: Value) -> String {
         .append_session_record(SessionEntry::message(message))
         .unwrap()
         .id
+        .clone()
 }
 
 #[tokio::test]
@@ -910,10 +913,9 @@ async fn session_controls_clone_non_message_entries_and_fork_only_user_messages(
         .await,
         json!({"cancelled":false})
     );
-    assert_eq!(
-        session.current().history().header().metadata.unwrap()["pi.coding-agent.parentSession"],
-        "parent.jsonl"
-    );
+    let metadata = session.current().history().header().metadata.unwrap();
+    let metadata: Value = serde_json::from_str(metadata.get()).unwrap();
+    assert_eq!(metadata["pi.coding-agent.parentSession"], "parent.jsonl");
     manager.shutdown().await.unwrap();
 }
 
@@ -935,7 +937,7 @@ async fn configuration_stays_in_history_and_native_updates_without_extra_rpc_ent
         panic!("native update missing: {:?}", event.event);
     };
     assert_eq!(*origin, pi_session::EntryAppendOrigin::Configuration);
-    assert!(matches!(entry.entry, SessionEntry::ModelChange(_)));
+    assert!(matches!(entry.entry.as_ref(), SessionEntry::ModelChange(_)));
     let model_record = entry.clone();
     let after = success(&session, json!({"type":"get_entries"})).await;
     assert_eq!(
@@ -963,7 +965,7 @@ async fn configuration_stays_in_history_and_native_updates_without_extra_rpc_ent
     );
 
     let id = current
-        .append_custom_entry("explicit", Some(json!({"keep":false})))
+        .append_custom_entry("explicit", Some(raw_json_value(&json!({"keep":false}))))
         .unwrap();
     let event = native.events.recv().await.unwrap();
     let wire = pi_rpc::json_wire::session_event_json(event.event, &current)
@@ -986,7 +988,7 @@ async fn custom_message_provenance_keeps_history_and_emits_only_message_lifecycl
         custom_type: "fixture".into(),
         content: pi_core::CustomMessageContent::Text("hello".into()),
         display: false,
-        details: Some(json!({"kept":false})),
+        details: Some(raw_json_value(&json!({"kept":false}))),
     }
     .into_message(42);
     let id = current.append_custom_message(message).unwrap();

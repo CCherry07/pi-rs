@@ -3,11 +3,16 @@
 //! This module deliberately contains no terminal or Coding-product policy. Hosts
 //! inject provider credential lookup and drive OAuth redirects with their own UI.
 
-mod refresh;
+pub(crate) mod refresh;
+mod store;
+#[cfg(test)]
+mod store_tests;
 #[cfg(test)]
 pub(crate) use refresh::sse_fixture;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+#[cfg(test)]
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::future::Future;
 use std::io::{Read, Write};
@@ -17,27 +22,36 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use fs2::FileExt;
+#[cfg(test)]
 use futures::stream::BoxStream;
+#[cfg(test)]
 use http::{HeaderName, HeaderValue};
 use pi_core::AbortSignal;
+#[cfg(test)]
 use rmcp::model::ClientJsonRpcMessage;
 use rmcp::transport::auth::{
     AuthError, AuthorizationManager, AuthorizationMetadata, AuthorizationRequest,
-    AuthorizationSession, CredentialStore, OAuthClientConfig, OAuthTokenResponse, StateStore,
-    StoredAuthorizationState, StoredCredentials,
+    AuthorizationSession, CredentialStore, OAuthClientConfig, StateStore, StoredAuthorizationState,
+    StoredCredentials,
 };
+#[cfg(test)]
 use rmcp::transport::streamable_http_client::{
     SseError, StreamableHttpClient, StreamableHttpClientTransportConfig, StreamableHttpError,
     StreamableHttpPostResponse,
 };
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use sse_stream::Sse;
 
-use crate::client::operation::{ConnectionMode, RequestControl};
+use crate::client::operation::ConnectionMode;
+#[cfg(test)]
+use crate::client::operation::RequestControl;
+#[cfg(test)]
 use crate::http_client::{
     HttpClient, HttpError, PiHttpClient, PiHttpClientError, PostRequest, StreamRequest,
 };
 use crate::{McpOAuthClientRegistration, McpOAuthConfig};
+use store::{AuthDocument, StoredAuthorizationRecord, StoredCredentialsRecord};
 
 const MAX_STORE_BYTES: u64 = 1024 * 1024;
 
@@ -56,6 +70,7 @@ pub trait McpProviderTokenResolver: Send + Sync {
 #[derive(Clone)]
 pub struct McpClientAuth {
     pub(crate) oauth_store: McpOAuthCredentialStore,
+    refresh_owners: Arc<refresh::RefreshOwnerRegistry>,
     pub(crate) provider_tokens: Option<Arc<dyn McpProviderTokenResolver>>,
     pub(crate) local_values: Option<crate::config::LocalValues>,
 }
@@ -64,6 +79,7 @@ impl Default for McpClientAuth {
     fn default() -> Self {
         Self {
             oauth_store: McpOAuthCredentialStore::memory(),
+            refresh_owners: Arc::new(refresh::RefreshOwnerRegistry::default()),
             provider_tokens: None,
             local_values: None,
         }
@@ -137,20 +153,6 @@ impl std::fmt::Debug for McpOAuthTokens {
     }
 }
 
-#[derive(Default, Serialize, Deserialize)]
-struct AuthDocument {
-    #[serde(default)]
-    servers: BTreeMap<String, ServerAuthState>,
-}
-
-#[derive(Default, Serialize, Deserialize)]
-struct ServerAuthState {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    credentials: Option<StoredCredentials>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pending: BTreeMap<String, StoredAuthorizationState>,
-}
-
 #[derive(Clone)]
 enum StoreBackend {
     File(PathBuf),
@@ -202,7 +204,7 @@ impl McpOAuthCredentialStore {
                 .servers
                 .get(&key)
                 .and_then(|state| state.credentials.as_ref())
-                .is_some_and(|credentials| credentials.token_response.is_some())
+                .is_some_and(|credentials| credentials.token_response().is_some())
         })
     }
 
@@ -226,7 +228,7 @@ impl McpOAuthCredentialStore {
                     state
                         .credentials
                         .as_ref()
-                        .filter(|credentials| credentials.token_response.is_some())
+                        .filter(|credentials| credentials.token_response().is_some())
                         .map(|credentials| (key, credentials))
                 })
                 .collect::<BTreeMap<_, _>>();
@@ -251,25 +253,18 @@ impl McpOAuthCredentialStore {
             .split_whitespace()
             .map(str::to_owned)
             .collect::<Vec<_>>();
-        let token_response: OAuthTokenResponse = serde_json::from_value(serde_json::json!({
-            "access_token": tokens.access_token,
-            "token_type": tokens.token_type,
-            "refresh_token": tokens.refresh_token,
-            "expires_in": tokens.expires_in,
-            "scope": tokens.scope,
-        }))
-        .map_err(|_| "Invalid OAuth tokens".to_string())?;
         let received = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .ok()
             .map(|duration| duration.as_secs());
         self.update(|document| {
-            document.servers.entry(key).or_default().credentials = Some(StoredCredentials::new(
-                client_id.to_string(),
-                Some(token_response),
-                granted_scopes,
-                received,
-            ));
+            document.servers.entry(key).or_default().credentials =
+                Some(StoredCredentialsRecord::from_tokens(
+                    client_id.to_string(),
+                    tokens,
+                    granted_scopes,
+                    received,
+                ));
         })
     }
 
@@ -316,9 +311,8 @@ pub(crate) struct ServerStore {
     key: String,
 }
 
-#[async_trait]
-impl CredentialStore for ServerStore {
-    async fn load(&self) -> Result<Option<StoredCredentials>, AuthError> {
+impl ServerStore {
+    pub(crate) async fn load_record(&self) -> Result<Option<StoredCredentialsRecord>, AuthError> {
         self.store
             .read(|document| {
                 document
@@ -329,7 +323,10 @@ impl CredentialStore for ServerStore {
             .map_err(AuthError::CredentialStoreError)
     }
 
-    async fn save(&self, credentials: StoredCredentials) -> Result<(), AuthError> {
+    pub(crate) async fn save_record(
+        &self,
+        credentials: StoredCredentialsRecord,
+    ) -> Result<(), AuthError> {
         self.store
             .update(|document| {
                 document
@@ -341,12 +338,55 @@ impl CredentialStore for ServerStore {
             .map_err(AuthError::CredentialStoreError)
     }
 
-    async fn clear(&self) -> Result<(), AuthError> {
+    pub(crate) async fn clear_record(&self) -> Result<(), AuthError> {
         self.store
             .update(|document| {
                 document.servers.remove(&self.key);
             })
             .map_err(AuthError::CredentialStoreError)
+    }
+
+    pub(crate) async fn replace_record_if_revision(
+        &self,
+        expected: [u8; 32],
+        credentials: StoredCredentialsRecord,
+    ) -> Result<bool, AuthError> {
+        self.store
+            .update_result(|document| {
+                let current = document
+                    .servers
+                    .get(&self.key)
+                    .and_then(|state| state.credentials.as_ref());
+                if store::credential_revision(current).ok() != Some(expected) {
+                    return false;
+                }
+                document
+                    .servers
+                    .entry(self.key.clone())
+                    .or_default()
+                    .credentials = Some(credentials);
+                true
+            })
+            .map_err(AuthError::CredentialStoreError)
+    }
+}
+
+#[async_trait]
+impl CredentialStore for ServerStore {
+    async fn load(&self) -> Result<Option<StoredCredentials>, AuthError> {
+        self.load_record()
+            .await?
+            .map(StoredCredentialsRecord::into_rmcp)
+            .transpose()
+    }
+
+    async fn save(&self, credentials: StoredCredentials) -> Result<(), AuthError> {
+        self.save_record(StoredCredentialsRecord::from_rmcp(&credentials)?)
+            .await
+    }
+
+    async fn clear(&self) -> Result<(), AuthError> {
+        self.clear_record().await
     }
 }
 
@@ -357,6 +397,7 @@ impl StateStore for ServerStore {
         csrf_token: &str,
         state: StoredAuthorizationState,
     ) -> Result<(), AuthError> {
+        let state = StoredAuthorizationRecord::from_rmcp(&state)?;
         self.store
             .update(|document| {
                 document
@@ -378,6 +419,7 @@ impl StateStore for ServerStore {
                     .and_then(|state| state.pending.get(csrf_token).cloned())
             })
             .map_err(AuthError::CredentialStoreError)
+            .and_then(|state| state.map(StoredAuthorizationRecord::into_rmcp).transpose())
     }
 
     async fn delete(&self, csrf_token: &str) -> Result<(), AuthError> {
@@ -449,7 +491,7 @@ fn read_auth_document(path: &Path) -> Result<AuthDocument, String> {
     if bytes.iter().all(u8::is_ascii_whitespace) {
         return Ok(AuthDocument::default());
     }
-    serde_json::from_slice(&bytes).map_err(|_| "Invalid MCP OAuth credential store".into())
+    AuthDocument::parse(&bytes).map_err(|_| "Invalid MCP OAuth credential store".into())
 }
 
 fn store_io(error: std::io::Error) -> String {
@@ -755,6 +797,7 @@ pub(crate) async fn oauth_http_client(
     mode: ConnectionMode,
 ) -> Result<refresh::OAuthHttpClient, String> {
     let server = auth.oauth_store.for_server(name, server_url)?;
+    let owners = auth.refresh_owners.for_server(server.key.clone());
     let (mut manager, explicit_metadata) = new_authorization_manager(
         server_url,
         settings.and_then(|settings| settings.auth_server_metadata_url.as_deref()),
@@ -775,6 +818,7 @@ pub(crate) async fn oauth_http_client(
             settings.clone(),
             values.clone(),
             explicit_metadata,
+            owners,
             mode,
         ));
     }
@@ -783,7 +827,9 @@ pub(crate) async fn oauth_http_client(
     }
     // All OAuth modes have one reaction owner. The SDK still owns credentials and exchanges,
     // but its AuthClient must not add a second hidden replay beneath this coordinator.
-    Ok(refresh::LocalOAuthClient::prepared(manager, server, mode))
+    Ok(refresh::LocalOAuthClient::prepared(
+        manager, server, owners, mode,
+    ))
 }
 
 async fn configure_preregistered_refresh(
@@ -899,6 +945,7 @@ async fn new_authorization_manager(
     Ok((manager, Some(metadata)))
 }
 
+#[cfg(test)]
 #[derive(Clone)]
 pub(crate) struct ProviderAuthClient {
     inner: PiHttpClient,
@@ -907,6 +954,7 @@ pub(crate) struct ProviderAuthClient {
     last_token: Arc<Mutex<Option<String>>>,
 }
 
+#[cfg(test)]
 impl ProviderAuthClient {
     pub(crate) fn new(provider: String, resolver: Arc<dyn McpProviderTokenResolver>) -> Self {
         Self {
@@ -953,6 +1001,7 @@ impl ProviderAuthClient {
     }
 }
 
+#[cfg(test)]
 fn provider_response<T>(result: Result<T, HttpError>) -> Result<T, HttpError> {
     result.map_err(|error| match error {
         StreamableHttpError::Client(error) => {
@@ -962,6 +1011,7 @@ fn provider_response<T>(result: Result<T, HttpError>) -> Result<T, HttpError> {
     })
 }
 
+#[cfg(test)]
 impl crate::http_client::HttpClient for ProviderAuthClient {
     async fn post(
         &self,
@@ -981,6 +1031,7 @@ impl crate::http_client::HttpClient for ProviderAuthClient {
     }
 }
 
+#[cfg(test)]
 impl StreamableHttpClient for ProviderAuthClient {
     type Error = PiHttpClientError;
 

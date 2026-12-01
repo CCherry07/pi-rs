@@ -8,7 +8,7 @@ use pi_core::{
     ToolCallId, ToolExecutionMode, ToolResult, Usage,
 };
 use pi_plugin::{NestedToolExecutor, NestedToolResult, ToolError, ToolInfo};
-use serde_json::Value;
+use serde_json::value::RawValue;
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 
@@ -131,7 +131,7 @@ impl InvocationNestedExecutor {
     async fn execute_scoped(
         &self,
         name: &str,
-        arguments: Value,
+        arguments: Arc<RawValue>,
         signal: AbortSignal,
     ) -> Result<NestedToolResult, ToolError> {
         // Check the snapshot before resolving a tool. Guessed names must not
@@ -211,7 +211,7 @@ impl InvocationNestedExecutor {
     async fn execute_linked(
         &self,
         name: &str,
-        arguments: Value,
+        arguments: Arc<RawValue>,
         signal: AbortSignal,
         caller_dropped: AbortSignal,
     ) -> Result<NestedToolResult, ToolError> {
@@ -260,7 +260,7 @@ impl NestedToolExecutor for InvocationNestedExecutor {
     async fn execute(
         &self,
         name: &str,
-        arguments: Value,
+        arguments: Arc<RawValue>,
         signal: AbortSignal,
     ) -> Result<NestedToolResult, ToolError> {
         let (handle, caller_dropped) = AbortHandle::new();
@@ -396,6 +396,15 @@ impl AgentEventSink for NestedEvents {
                 ));
             }
         };
+        let encoded = format!(
+            "{{\"nested_call\":{{\"id\":{},\"name\":{},\"status\":{}}}}}",
+            serde_json::to_string(id.as_str()).map_err(|error| EventError(error.to_string()))?,
+            serde_json::to_string(name).map_err(|error| EventError(error.to_string()))?,
+            serde_json::to_string(status).map_err(|error| EventError(error.to_string()))?,
+        )
+        .into_bytes();
+        let details = pi_core::json::parse_raw_value(&encoded)
+            .map_err(|error| EventError(error.to_string()))?;
         self.events
             .emit(
                 AgentEvent::ToolExecutionUpdate {
@@ -405,9 +414,7 @@ impl AgentEventSink for NestedEvents {
                     partial_result: ToolResult {
                         structured_content: None,
                         content: Vec::new(),
-                        details: Some(serde_json::json!({
-                            "nested_call": { "id": id, "name": name, "status": status }
-                        })),
+                        details: Some(details),
                         usage: None,
                         added_tool_names: None,
                         is_error: false,

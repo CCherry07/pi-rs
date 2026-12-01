@@ -2,7 +2,7 @@ use std::hint::black_box;
 
 use pi_bench::{BenchConfig, BenchResult, BenchmarkReport, fixture_hash, measure, parameter_map};
 use pi_core::{Message, UserMessage};
-use pi_session::{SessionEntry, SessionHeader, SessionStore};
+use pi_session::{AgentMessage, SessionEntry, SessionHeader, SessionStore};
 use tempfile::TempDir;
 
 fn main() -> BenchResult<()> {
@@ -93,7 +93,7 @@ impl DeferredCommitFixture {
         )?;
         let payload = "x".repeat(payload_bytes);
         log.append_batch((0..initial_entries).map(|index| {
-            SessionEntry::message(Message::User(UserMessage::text(
+            session_entry(Message::User(UserMessage::text(
                 format!("seed-{index}:{payload}"),
                 i64::try_from(index).unwrap_or(i64::MAX),
             )))
@@ -158,4 +158,10 @@ impl DeferredCommitFixture {
         self.append()?;
         self.shared_snapshot()
     }
+}
+
+fn session_entry(message: Message) -> SessionEntry {
+    SessionEntry::message(
+        AgentMessage::from_message(message).expect("benchmark standard message must be valid"),
+    )
 }

@@ -18,7 +18,7 @@ use pi_session::{
     SessionStore, ThinkingLevelEntry,
 };
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn, TestToolsPlugin};
-use serde_json::{Value, json};
+use serde_json::json;
 
 struct ConfigurationCatalog;
 
@@ -60,7 +60,9 @@ fn runtime_builder(cwd: &Path, provider: ScriptedProviderPlugin) -> PiRuntimeBui
                 }
                 Ok(PromptOutput {
                     system_prompt: tools.join(","),
-                    options: Some(json!({ "tools": tools })),
+                    options: Some(Arc::from(
+                        serde_json::value::to_raw_value(&json!({ "tools": tools })).unwrap(),
+                    )),
                     ..Default::default()
                 })
             }))
@@ -138,7 +140,7 @@ async fn initial_tool_selection_survives_resume_without_a_synthetic_history_chan
             initial
                 .entries
                 .iter()
-                .all(|record| !matches!(record.entry, SessionEntry::ActiveToolsChange(_)))
+                .all(|record| !matches!(record.entry.as_ref(), SessionEntry::ActiveToolsChange(_)))
         );
         assert_eq!(
             initial.context().unwrap().active_tool_names,
@@ -171,7 +173,7 @@ async fn initial_tool_selection_survives_resume_without_a_synthetic_history_chan
 struct Observation {
     snapshot: AgentSessionSnapshot,
     document: Arc<SessionDocument>,
-    prompt_options: Option<Value>,
+    prompt_options: Option<String>,
 }
 
 impl Observation {
@@ -179,7 +181,10 @@ impl Observation {
         Self {
             snapshot: session.snapshot(),
             document: session.history().shared_document().unwrap(),
-            prompt_options: session.catalog().prompt_options(),
+            prompt_options: session
+                .catalog()
+                .prompt_options()
+                .map(|options| options.get().to_string()),
         }
     }
 
@@ -201,7 +206,13 @@ impl Observation {
             &current.agent.messages,
             &self.snapshot.agent.messages
         ));
-        assert_eq!(session.catalog().prompt_options(), self.prompt_options);
+        assert_eq!(
+            session
+                .catalog()
+                .prompt_options()
+                .map(|options| options.get().to_string()),
+            self.prompt_options
+        );
         assert!(Arc::ptr_eq(
             &session.history().shared_document().unwrap(),
             &self.document,
@@ -248,8 +259,8 @@ async fn invalid_selection_or_prompt_render_leaves_configuration_journal_and_eve
     assert_eq!(session.snapshot().agent.active_tools, ["delay", "echo"]);
     assert_eq!(session.snapshot().agent.system_prompt, "delay,echo");
     assert_eq!(
-        session.catalog().prompt_options(),
-        Some(json!({"tools": ["delay", "echo"]}))
+        session.catalog().prompt_options().unwrap().get(),
+        r#"{"tools":["delay","echo"]}"#
     );
 }
 
@@ -339,10 +350,10 @@ async fn model_and_thinking_commit_in_order_with_immediate_snapshot_reload_and_r
     let changes = &document.entries[before.document.entries.len()..];
     assert_eq!(changes.len(), 2);
     assert!(
-        matches!(&changes[0].entry, SessionEntry::ModelChange(entry) if entry.model_id.as_str() == "plain")
+        matches!(changes[0].entry.as_ref(), SessionEntry::ModelChange(entry) if entry.model_id.as_str() == "plain")
     );
     assert!(
-        matches!(&changes[1].entry, SessionEntry::ThinkingLevelChange(entry) if entry.thinking_level == "off")
+        matches!(changes[1].entry.as_ref(), SessionEntry::ThinkingLevelChange(entry) if entry.thinking_level == "off")
     );
     assert!(
         matches!(events.try_recv().unwrap().event, AgentSessionEvent::EntryAppended { entry, .. } if entry.id == changes[0].id)
@@ -370,7 +381,7 @@ async fn model_and_thinking_commit_in_order_with_immediate_snapshot_reload_and_r
         document.entries.len() + 1
     );
     assert!(
-        matches!(events.try_recv().unwrap().event, AgentSessionEvent::EntryAppended { entry, .. } if matches!(entry.entry, SessionEntry::ModelChange(_)))
+        matches!(events.try_recv().unwrap().event, AgentSessionEvent::EntryAppended { entry, .. } if matches!(entry.entry.as_ref(), SessionEntry::ModelChange(_)))
     );
     assert!(events.try_recv().is_err());
     session.set_thinking_level(ThinkingLevel::Low).unwrap();

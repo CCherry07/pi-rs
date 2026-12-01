@@ -2,6 +2,7 @@
 use crate::{
     config::{HermesMemoryConfig, MemoryNotificationMode, char_len, char_prefix},
     execution::HermesRuns,
+    parse_json, raw_json,
     review_plugin::HermesReviewPlugin,
 };
 use pi_core::{AbortSignal, Message, UserMessage};
@@ -176,7 +177,7 @@ pub(crate) fn finish_review_as(
             details["provider"] = serde_json::json!(message.provider.as_str());
             details["model"] = serde_json::json!(message.model.as_str());
         }
-        if let Err(error) = session.record_usage(outcome.usage.clone(), Some(details)) {
+        if let Err(error) = session.record_usage(outcome.usage.clone(), Some(raw_json(&details))) {
             errors.push(format!("review usage recording failed: {error}"));
         }
     }
@@ -291,6 +292,9 @@ pub(crate) fn action_summary_with_mode(
         let Some(details) = &result.details else {
             continue;
         };
+        let Ok(details) = parse_json::<serde_json::Value>(details) else {
+            continue;
+        };
         if details.get("success").and_then(serde_json::Value::as_bool) != Some(true)
             || details
                 .get("_change")
@@ -305,7 +309,10 @@ pub(crate) fn action_summary_with_mode(
         if tool != &result.tool_name {
             continue;
         }
-        for action in notification_actions(tool, arguments, details, mode) {
+        let Ok(arguments) = parse_json::<serde_json::Value>(arguments) else {
+            continue;
+        };
+        for action in notification_actions(tool, &arguments, &details, mode) {
             if seen.insert(action.clone()) {
                 actions.push(action);
             }
@@ -470,11 +477,11 @@ mod tests {
                 content: vec![pi_core::ContentBlock::ToolCall(pi_core::ToolCall::new(
                     "call-memory",
                     "memory",
-                    serde_json::json!({
+                    raw_json(&serde_json::json!({
                         "action": "add",
                         "target": "memory",
                         "content": content,
-                    }),
+                    })),
                 ))],
                 api: "test".into(),
                 provider: pi_core::ProviderId::new("test"),
@@ -496,12 +503,12 @@ mod tests {
                 tool_call_id: pi_core::ToolCallId::new("call-memory"),
                 tool_name: "memory".into(),
                 content: vec![],
-                details: Some(serde_json::json!({
+                details: Some(raw_json(&serde_json::json!({
                     "success": true,
                     "message": "Entry added.",
                     "target": "memory",
                     "_change": "Memory updated: memory",
-                })),
+                }))),
                 usage: None,
                 added_tool_names: None,
                 is_error: false,
@@ -533,7 +540,9 @@ mod tests {
         let pi_core::ContentBlock::ToolCall(call) = &mut Arc::make_mut(message).content[0] else {
             unreachable!()
         };
-        call.arguments["operations"] = serde_json::json!([]);
+        let mut arguments = parse_json::<serde_json::Value>(&call.arguments).unwrap();
+        arguments["operations"] = serde_json::json!([]);
+        call.arguments = raw_json(&arguments);
         assert_eq!(
             action_summary_with_mode(&empty_batch, MemoryNotificationMode::Verbose),
             "Memory ➕ User prefers terse replies"

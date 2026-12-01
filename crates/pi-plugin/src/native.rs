@@ -9,6 +9,8 @@ pub use serde_json::Value as PluginOptionsValue;
 
 /// Version of the trusted Rust-ABI plugin contract.
 ///
+/// ABI 37 uses shared `RawValue` ownership across the public tool, plugin, provider, prompt,
+/// session, and UI contracts.
 /// ABI 36 adds request-local prompt state, tool loadout preparation, and typed sampling/output contracts.
 /// ABI 35 adds typed system history and provider-native thinking-level metadata.
 /// ABI 34 shares context/boundary snapshots and supports ordered context hook batches.
@@ -47,7 +49,7 @@ pub use serde_json::Value as PluginOptionsValue;
 /// tool argument preparation.
 /// Hosts must reject older artifacts before resolving their Rust-ABI
 /// constructors.
-pub const NATIVE_PLUGIN_ABI_VERSION: u32 = 36;
+pub const NATIVE_PLUGIN_ABI_VERSION: u32 = 37;
 pub const BUILD_FINGERPRINT: &str = env!("PI_PLUGIN_BUILD_FINGERPRINT");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -116,10 +118,10 @@ unsafe impl Sync for NativePluginDescriptorV1 {}
 pub type PluginDescriptorFnV1 = unsafe extern "C" fn() -> *const NativePluginDescriptorV1;
 pub type PluginOptionsSchemaFnV1 = unsafe fn() -> String;
 
-pub type PluginCreateV26 =
+pub type PluginCreateV37 =
     fn(&PrepareContext, &PluginOptionsValue) -> Result<Option<Arc<dyn Plugin>>, PrepareError>;
 
-pub type ProviderPluginCreateV26 = fn(
+pub type ProviderPluginCreateV37 = fn(
     &PrepareContext,
     &PluginOptionsValue,
 ) -> Result<Option<Arc<dyn ProviderPlugin>>, PrepareError>;

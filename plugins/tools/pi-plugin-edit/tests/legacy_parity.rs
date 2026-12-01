@@ -4,7 +4,7 @@ use pi_core::{AbortHandle, AbortSignal, ContentBlock, ToolCallId, ToolResult};
 use pi_plugin::{Tool, ToolContext, ToolError, ToolUpdateSink};
 use pi_plugin_edit::EditTool;
 use pi_plugin_write::WriteTool;
-use pi_tool_support::with_file_mutation_queue;
+use pi_tool_support::{json_value, raw_json, with_file_mutation_queue};
 use serde_json::{Value, json};
 
 fn result_text(result: &ToolResult) -> &str {
@@ -31,7 +31,7 @@ async fn execute_edit_with_signal(
         .execute(
             ToolContext::standalone(cwd, signal),
             ToolCallId::new("legacy-edit-parity"),
-            input,
+            raw_json(input),
             updates,
         )
         .await
@@ -52,7 +52,7 @@ async fn execute_write_with_signal(
         .execute(
             ToolContext::standalone(cwd, signal),
             ToolCallId::new("legacy-write-parity"),
-            input,
+            raw_json(input),
             updates,
         )
         .await
@@ -227,7 +227,7 @@ async fn single_edit_uses_context_cwd_and_returns_an_applicable_patch() {
         "Successfully replaced 1 block(s) in file.txt."
     );
     assert_eq!(std::fs::read_to_string(path).unwrap(), "Hello, testing!");
-    let details = result.details.as_ref().expect("edit details");
+    let details = json_value(result.details.as_ref().expect("edit details")).unwrap();
     let diff = details["diff"].as_str().unwrap();
     let patch = details["patch"].as_str().unwrap();
     assert!(diff.contains("testing"));
@@ -392,7 +392,7 @@ async fn multi_edit_matches_original_regions_and_collapses_distant_diff_context(
         result_text(&result),
         "Successfully replaced 3 block(s) in multi.txt."
     );
-    let details = result.details.unwrap();
+    let details = json_value(&result.details.unwrap()).unwrap();
     let diff = details["diff"].as_str().unwrap();
     assert!(diff.contains("LINE 100"));
     assert!(diff.contains("LINE 300"));
@@ -417,7 +417,7 @@ async fn prepare_arguments_matches_legacy_and_stringified_input_contract() {
     let (_, signal) = AbortHandle::new();
     let context = ToolContext::standalone(root.path().to_path_buf(), signal);
 
-    let schema = EditTool.spec().parameters;
+    let schema = json_value(&EditTool.spec().parameters).unwrap();
     assert!(schema.pointer("/properties/oldText").is_none());
     assert!(schema.pointer("/properties/newText").is_none());
     assert!(schema.pointer("/properties/edits").is_some());
@@ -462,15 +462,19 @@ async fn prepare_arguments_matches_legacy_and_stringified_input_contract() {
         ),
     ];
     for (input, expected) in cases {
-        let prepared = EditTool.prepare_arguments(&context, input).await.unwrap();
-        assert_eq!(prepared, expected);
+        let prepared = EditTool
+            .prepare_arguments(&context, raw_json(input))
+            .await
+            .unwrap();
+        assert_eq!(json_value(&prepared).unwrap(), expected);
     }
 
     let valid = json!({"path":"file.txt", "edits":[{"oldText":"a", "newText":"b"}]});
     assert_eq!(
         EditTool
-            .prepare_arguments(&context, valid.clone())
+            .prepare_arguments(&context, raw_json(valid.clone()))
             .await
+            .map(|prepared| json_value(&prepared).unwrap())
             .unwrap(),
         valid
     );
@@ -479,11 +483,13 @@ async fn prepare_arguments_matches_legacy_and_stringified_input_contract() {
     let prepared = EditTool
         .prepare_arguments(
             &context,
-            json!({"path":"legacy.txt", "oldText":"before", "newText":"after"}),
+            raw_json(json!({"path":"legacy.txt", "oldText":"before", "newText":"after"})),
         )
         .await
         .unwrap();
-    let result = execute_edit(root.path(), prepared).await.unwrap();
+    let result = execute_edit(root.path(), json_value(&prepared).unwrap())
+        .await
+        .unwrap();
     assert_eq!(
         result_text(&result),
         "Successfully replaced 1 block(s) in legacy.txt."
@@ -635,7 +641,9 @@ async fn fuzzy_multi_edit_preserves_untouched_bytes_and_patch_target_occurrences
     assert_eq!(
         apply_unified_patch(
             &normalize_lf(&original),
-            result.details.as_ref().unwrap()["patch"].as_str().unwrap()
+            json_value(result.details.as_ref().unwrap()).unwrap()["patch"]
+                .as_str()
+                .unwrap()
         ),
         normalize_lf(&expected)
     );
@@ -653,7 +661,9 @@ async fn fuzzy_multi_edit_preserves_untouched_bytes_and_patch_target_occurrences
     assert_eq!(
         apply_unified_patch(
             &normalize_lf(nearby),
-            result.details.as_ref().unwrap()["patch"].as_str().unwrap()
+            json_value(result.details.as_ref().unwrap()).unwrap()["patch"]
+                .as_str()
+                .unwrap()
         ),
         expected
     );
@@ -801,7 +811,9 @@ async fn cr_lf_splice_seams_remain_two_logical_line_breaks_and_patch_applies() {
         assert_eq!(
             apply_unified_patch(
                 "a\nb\nc",
-                result.details.as_ref().unwrap()["patch"].as_str().unwrap()
+                json_value(result.details.as_ref().unwrap()).unwrap()["patch"]
+                    .as_str()
+                    .unwrap()
             ),
             diffed
         );
@@ -870,7 +882,8 @@ async fn deterministic_random_mixed_endings_normalize_to_patch_result() {
             expected,
             "run {run}: original={original:?}, normalized={normalized:?}, sampled_start={start}, matched_start={matched_start}, old={old_text:?}, new={new_text:?}, actual={actual:?}"
         );
-        let patch = result.details.as_ref().unwrap()["patch"].as_str().unwrap();
+        let details = json_value(result.details.as_ref().unwrap()).unwrap();
+        let patch = details["patch"].as_str().unwrap();
         assert_eq!(
             apply_unified_patch(&normalized, patch),
             expected,
@@ -899,7 +912,7 @@ async fn small_edit_in_twenty_megabyte_file_has_bounded_diff_and_patch_output() 
     )
     .await
     .unwrap();
-    let details = result.details.unwrap();
+    let details = json_value(&result.details.unwrap()).unwrap();
     let diff = details["diff"].as_str().unwrap();
     let patch = details["patch"].as_str().unwrap();
     let changes = diff

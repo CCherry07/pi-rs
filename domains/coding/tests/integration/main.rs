@@ -1,5 +1,21 @@
 // Keep the product integration suites in one binary so they share linking and
 // process initialization, and libtest can schedule their isolated fixtures together.
+use serde::Serialize;
+use serde_json::{Value, value::RawValue};
+use std::sync::Arc;
+
+fn raw_json(value: &impl Serialize) -> Arc<RawValue> {
+    pi_test_support::raw_json_value(value)
+}
+
+fn json_value(raw: &RawValue) -> Value {
+    serde_json::from_str(raw.get()).expect("test raw JSON must decode")
+}
+
+fn optional_json_value(raw: Option<&Arc<RawValue>>) -> Option<Value> {
+    raw.map(|value| json_value(value))
+}
+
 mod codemode;
 mod codemode_models;
 mod features;

@@ -8,7 +8,20 @@ use pi_plugin::{
     SessionContextAccess, Tool, ToolContext, ToolUpdateSink, UiContextAccess,
 };
 use pi_plugin_read::{ConfiguredReadPlugin, ReadTool};
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
+
+fn raw(value: Value) -> Arc<RawValue> {
+    Arc::from(serde_json::value::to_raw_value(&value).expect("test values serialize as JSON"))
+}
+
+fn decoded(value: &Arc<RawValue>) -> Value {
+    serde_json::from_str(value.get()).unwrap()
+}
+
+fn decoded_optional(value: &Option<Arc<RawValue>>) -> Option<Value> {
+    value.as_ref().map(decoded)
+}
 
 struct SelectedModel(Mutex<ModelSpec>);
 impl ModelsContextAccess for SelectedModel {
@@ -41,7 +54,7 @@ async fn execute(tool: &dyn Tool, context: ToolContext, path: &str) -> ToolResul
     tool.execute(
         context,
         ToolCallId::new("read"),
-        json!({"path":path}),
+        raw(json!({"path":path})),
         updates,
     )
     .await
@@ -85,7 +98,10 @@ async fn registered_tool_reads_current_model_profile_and_falls_back_only_when_ab
         let result = execute(tool.as_ref(), context.clone(), "image.png").await;
         assert_eq!(dimensions(&result), expected);
         assert!(result.details.is_none());
-        assert_eq!(result.structured_content.as_ref().unwrap()["type"], "image");
+        assert_eq!(
+            decoded(result.structured_content.as_ref().unwrap())["type"],
+            "image"
+        );
     }
     let (_, signal) = AbortHandle::new();
     let standalone = ToolContext::standalone(directory.path().into(), signal);
@@ -119,11 +135,11 @@ async fn resize_disabled_preserves_bytes_and_reports_text_only_model_without_dro
     .await;
     assert_eq!(dimensions(&result), (120, 60));
     assert_eq!(
-        result.details,
+        decoded_optional(&result.details),
         Some(json!({"imageUnsupportedByModel":"text-only"}))
     );
     assert_eq!(
-        result.structured_content.as_ref().unwrap()["note"],
+        decoded(result.structured_content.as_ref().unwrap())["note"],
         "Read image file [image/png]"
     );
     let ContentBlock::Image(image) = &result.content[1] else {
@@ -167,7 +183,10 @@ async fn conversion_and_resize_failures_are_successful_structured_text_omissions
         let note = format!("Read image file [{mime}]\n[Image omitted: could not be {reason}.]");
         assert!(!result.is_error);
         assert_eq!(result.content.len(), 1);
-        assert_eq!(result.structured_content, Some(Value::String(note.clone())));
+        assert_eq!(
+            decoded_optional(&result.structured_content),
+            Some(Value::String(note.clone()))
+        );
         assert!(matches!(&result.content[0], ContentBlock::Text(text) if text.text == note));
         assert!(result.details.is_none());
     }
@@ -189,7 +208,7 @@ async fn model_encoded_size_limit_produces_omission_instead_of_a_tool_error() {
     assert!(!result.is_error);
     assert_eq!(result.content.len(), 1);
     assert_eq!(
-        result.structured_content,
+        decoded_optional(&result.structured_content),
         Some(json!(
             "Read image file [image/png]\n[Image omitted: could not be resized below the inline image size limit.]"
         ))

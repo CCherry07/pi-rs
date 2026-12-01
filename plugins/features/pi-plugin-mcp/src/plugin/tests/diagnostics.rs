@@ -49,7 +49,10 @@ async fn disconnected_status_keeps_frozen_catalog_and_shows_safe_stderr_tail() {
                 pi_core::AbortHandle::new().1,
             ),
             "close".into(),
-            json!({}),
+            Arc::from(
+                serde_json::value::to_raw_value(&json!({}))
+                    .expect("test arguments serialize as JSON"),
+            ),
             updates,
         )
         .await

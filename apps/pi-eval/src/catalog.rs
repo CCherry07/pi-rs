@@ -20,6 +20,14 @@ use pi_eval::{
 use pi_plugin::{
     DirectCompletionRequest, Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink,
 };
+use serde_json::value::RawValue;
+
+fn raw_json(value: serde_json::Value) -> Arc<RawValue> {
+    Arc::from(
+        serde_json::value::to_raw_value(&value)
+            .expect("generated eval JSON serializes as raw JSON"),
+    )
+}
 
 const SUBMIT_DOCUMENTATION_AUDIT: &str = "submit_documentation_audit";
 const DOCUMENTATION_MANIFEST: &str = include_str!("../cases/documentation.txt");
@@ -445,11 +453,11 @@ impl Tool for ModelProbeTool {
             label: "Verify fixture model".to_string(),
             description: "Inspect the reloaded model catalog and submit the deterministic fixture model summary."
                 .to_string(),
-            parameters: serde_json::json!({
+            parameters: raw_json(serde_json::json!({
                 "type": "object",
                 "properties": {},
                 "additionalProperties": false
-            }),
+            })),
             execution_mode: ToolExecutionMode::Sequential,
             prompt_snippet: Some(
                 "Call after reloading models.json to submit the fixture model verification"
@@ -463,7 +471,7 @@ impl Tool for ModelProbeTool {
         &self,
         context: ToolContext,
         _tool_call_id: ToolCallId,
-        _input: serde_json::Value,
+        _input: Arc<RawValue>,
         _updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
         let models = context
@@ -504,7 +512,7 @@ impl Tool for ModelProbeTool {
         };
         Ok(ToolResult {
             structured_content: None,
-            details: Some(details),
+            details: Some(raw_json(details)),
             terminate: true,
             ..ToolResult::text("Model catalog probe submitted.")
         })
@@ -537,11 +545,11 @@ impl Tool for NativeProviderProbeTool {
             label: "Verify native provider".to_string(),
             description: "Call the loaded native provider's success and failure streams, then submit the observed catalog, output, usage, and error propagation."
                 .to_string(),
-            parameters: serde_json::json!({
+            parameters: raw_json(serde_json::json!({
                 "type": "object",
                 "properties": {},
                 "additionalProperties": false
-            }),
+            })),
             execution_mode: ToolExecutionMode::Sequential,
             prompt_snippet: Some(
                 "Call once to submit the native custom-provider verification".to_string(),
@@ -554,7 +562,7 @@ impl Tool for NativeProviderProbeTool {
         &self,
         context: ToolContext,
         _tool_call_id: ToolCallId,
-        _input: serde_json::Value,
+        _input: Arc<RawValue>,
         _updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
         let models = context
@@ -699,11 +707,11 @@ impl Tool for ProviderProbeTool {
             description:
                 "Call the reloaded Acme model and submit its catalog and wire-level result."
                     .to_string(),
-            parameters: serde_json::json!({
+            parameters: raw_json(serde_json::json!({
                 "type": "object",
                 "properties": {},
                 "additionalProperties": false
-            }),
+            })),
             execution_mode: ToolExecutionMode::Sequential,
             prompt_snippet: Some(
                 "Call after reloading models.json to submit the Acme provider verification"
@@ -717,7 +725,7 @@ impl Tool for ProviderProbeTool {
         &self,
         context: ToolContext,
         _tool_call_id: ToolCallId,
-        _input: serde_json::Value,
+        _input: Arc<RawValue>,
         _updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
         self.fixture.reset_request_observation();
@@ -795,7 +803,7 @@ impl Tool for ProviderProbeTool {
 fn provider_probe_result(details: serde_json::Value) -> ToolResult {
     ToolResult {
         structured_content: None,
-        details: Some(details),
+        details: Some(raw_json(details)),
         terminate: true,
         ..ToolResult::text("Provider probe submitted.")
     }

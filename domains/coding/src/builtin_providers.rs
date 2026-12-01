@@ -17,7 +17,9 @@ use pi_runtime::{PiRuntimeBuilder, RuntimeError};
 
 use crate::Config;
 use crate::configuration::{codex_transport_options, provider_transport_config};
-use crate::credentials::{StoredCredential, StoredCredentialSource, read_stored_credential};
+use crate::credentials::{
+    StoredCredential, StoredCredentialSource, raw_metadata, read_stored_credential,
+};
 
 pub(crate) struct BuiltinProviderSet {
     transport: Arc<dyn HttpTransport>,
@@ -152,7 +154,10 @@ impl BuiltinProviderSet {
                 &credential;
             Some((
                 token,
-                GitHubCopilotStoredMetadata::from_extensions(credential.is_oauth(), extra),
+                GitHubCopilotStoredMetadata::from_extensions(
+                    credential.is_oauth(),
+                    &raw_metadata(extra),
+                ),
             ))
         });
         let stored_bedrock = load("amazon-bedrock")?;
@@ -734,7 +739,7 @@ mod tests {
     use pi_core::{AbortHandle, ModelSelection, ProviderId, ThinkingLevel};
     use pi_provider::{HttpResponse, TransportError};
     use pi_runtime::{PiRuntime, RuntimeCompletionRequest};
-    use serde_json::{Value, json};
+    use serde_json::{json, value::RawValue};
 
     use super::*;
 
@@ -747,7 +752,7 @@ mod tests {
             &self,
             url: &str,
             headers: &BTreeMap<String, String>,
-            _body: &Value,
+            _body: &Arc<RawValue>,
             _signal: pi_core::AbortSignal,
         ) -> Result<HttpResponse, TransportError> {
             *self.0.lock().unwrap() = Some((url.to_string(), headers.clone()));

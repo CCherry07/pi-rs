@@ -8,7 +8,16 @@ use pi_core::{AbortHandle, AbortSignal, ModelSpec, ThinkingLevel};
 use pi_plugin::{Provider, ProviderCallContext, ProviderRequest};
 use pi_plugin_openai::{OpenAiCompatibleConfig, OpenAiResponsesCompatibleProvider};
 use pi_provider::{HttpResponse, HttpTransport, TransportError};
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
+
+fn raw(value: Value) -> Arc<RawValue> {
+    pi_core::json::parse_raw_value(&serde_json::to_vec(&value).unwrap()).unwrap()
+}
+
+fn value(raw: &RawValue) -> Value {
+    serde_json::from_str(raw.get()).unwrap()
+}
 
 type CapturedRequest = (String, BTreeMap<String, String>, Value);
 
@@ -21,10 +30,14 @@ impl HttpTransport for Capture {
         &self,
         url: &str,
         headers: &BTreeMap<String, String>,
-        body: &Value,
+        body: &std::sync::Arc<serde_json::value::RawValue>,
         _: AbortSignal,
     ) -> Result<HttpResponse, TransportError> {
-        *self.0.lock().unwrap() = Some((url.into(), headers.clone(), body.clone()));
+        *self.0.lock().unwrap() = Some((
+            url.into(),
+            headers.clone(),
+            serde_json::from_slice(body.get().as_bytes()).unwrap(),
+        ));
         Ok(HttpResponse {
             status: 200,
             content_type: Some("text/event-stream".into()),
@@ -102,9 +115,9 @@ async fn request_cache_override_beats_environment_and_preserves_routing_identity
         return;
     };
     let mut req = request("custom", "https://gateway.example/v1");
-    req.model_spec.as_mut().unwrap().compat = Some(json!({
+    req.model_spec.as_mut().unwrap().compat = Some(raw(json!({
         "supportsExplicitPromptCacheMode": true, "sessionAffinityFormat": "openrouter"
-    }));
+    })));
     req.cache_retention = Some(pi_plugin::CacheRetention::None);
     let (headers, body) = capture("gateway-key", req.clone()).await;
     assert!(body.get("prompt_cache_key").is_none());
@@ -125,10 +138,10 @@ async fn request_cache_override_disables_completions_cache_and_affinity() {
         return;
     };
     let mut req = request("custom", "https://gateway.example/v1");
-    req.model_spec.as_mut().unwrap().compat = Some(json!({
+    req.model_spec.as_mut().unwrap().compat = Some(raw(json!({
         "cacheControlFormat": "anthropic", "sendSessionAffinityHeaders": true,
         "sessionAffinityFormat": "openrouter"
-    }));
+    })));
     req.system_prompt = "summarize".into();
     req.messages = vec![pi_core::Message::User(pi_core::UserMessage::text(
         "history", 1,
@@ -177,11 +190,11 @@ impl pi_plugin::ProviderPlugin for PayloadHook {
         &self,
         _: pi_plugin::ProviderPluginContext,
         event: pi_plugin::BeforeProviderRequestEvent,
-    ) -> Result<Option<Value>, pi_plugin::PluginError> {
-        assert!(event.payload.get("max_output_tokens").is_none());
-        let mut payload = event.payload;
+    ) -> Result<Option<Arc<RawValue>>, pi_plugin::PluginError> {
+        let mut payload = value(&event.payload);
+        assert!(payload.get("max_output_tokens").is_none());
         payload["max_output_tokens"] = json!(77);
-        Ok(Some(payload))
+        Ok(Some(raw(payload)))
     }
 }
 
@@ -191,9 +204,12 @@ async fn chatgpt_policy_precedes_explicit_sampling_and_provider_hooks() {
     // Pi applies free-form samplingParams last, even for ChatGPT tokens. Rust
     // has no separate named temperature option; this is the explicit override.
     request.sampling_params = BTreeMap::from([
-        ("max_output_tokens".into(), json!(55)),
-        ("temperature".into(), json!(0.5)),
-        ("prompt_cache_options".into(), json!({"ttl": "override"})),
+        ("max_output_tokens".into(), raw(json!(55))),
+        ("temperature".into(), raw(json!(0.5))),
+        (
+            "prompt_cache_options".into(),
+            raw(json!({"ttl": "override"})),
+        ),
     ]);
     let (_, body) = capture("chatgpt-access-token", request.clone()).await;
     assert_eq!(body["max_output_tokens"], 55);
@@ -233,7 +249,7 @@ async fn responses_affinity_uses_pi_header_names_and_respects_cache_disable_and_
     for format in ["openai", "openai-nosession", "openrouter"] {
         let mut request = request("custom", "https://gateway.example/v1");
         request.model_spec.as_mut().unwrap().compat =
-            Some(json!({"sessionAffinityFormat": format}));
+            Some(raw(json!({"sessionAffinityFormat": format})));
         let (headers, _) = capture("gateway-key", request.clone()).await;
         let header = |name: &str| headers.get(name).map(String::as_str);
         assert_eq!(
@@ -308,11 +324,11 @@ async fn responses_cache_policy_respects_modes_limits_and_chatgpt_grants() {
                 for (key, sign_in) in [("sk-fixture", false), ("chatgpt-access-token", true)] {
                     let mut request = request("openai", "https://api.openai.com/v1");
                     request.session_id = Some("界🙂".repeat(40));
-                    request.model_spec.as_mut().unwrap().compat = Some(json!({
+                    request.model_spec.as_mut().unwrap().compat = Some(raw(json!({
                         "promptCacheKeyMode": key_mode,
                         "supportsExplicitPromptCacheMode": explicit,
                         "supportsLongCacheRetention": long_supported
-                    }));
+                    })));
                     let (_, body) = capture(key, request).await;
                     assert_eq!(
                         body.get("prompt_cache_key"),
@@ -349,7 +365,7 @@ async fn responses_compat_can_disable_the_generated_output_budget() {
     ] {
         let mut request = request("custom", "https://gateway.example/v1");
         request.max_output_tokens = Some(1);
-        request.model_spec.as_mut().unwrap().compat = Some(compat);
+        request.model_spec.as_mut().unwrap().compat = Some(raw(compat));
         let (_, body) = capture("gateway-key", request).await;
         assert_eq!(
             body.get("max_output_tokens").and_then(Value::as_u64),

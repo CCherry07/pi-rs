@@ -3,7 +3,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use pi_core::{PluginId, ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
 use pi_plugin::{Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
-use serde_json::Value;
+use serde_json::{Value, value::RawValue};
 
 use crate::{EvalGrade, EvalGrader, EvalObservation, EvalTranscriptEvent};
 
@@ -67,7 +67,11 @@ impl Tool for JsonSubmissionTool {
             name: self.name.clone(),
             label: self.label.clone(),
             description: self.description.clone(),
-            parameters: self.parameters.clone(),
+            parameters: pi_core::json::parse_raw_value(
+                &serde_json::to_vec(&self.parameters)
+                    .expect("eval submission parameters serialize as JSON"),
+            )
+            .expect("eval submission parameters are valid JSON"),
             execution_mode: ToolExecutionMode::Sequential,
             prompt_snippet: self.prompt_snippet.clone(),
             prompt_guidelines: Vec::new(),
@@ -78,7 +82,7 @@ impl Tool for JsonSubmissionTool {
         &self,
         _context: ToolContext,
         _tool_call_id: ToolCallId,
-        input: Value,
+        input: Arc<RawValue>,
         _updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
         Ok(ToolResult {

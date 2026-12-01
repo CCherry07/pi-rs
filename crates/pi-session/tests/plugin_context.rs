@@ -12,6 +12,15 @@ use pi_session::{
     PluginUiBridge, PreparedSessionGeneration, SessionGenerationRequest,
 };
 use pi_test_support::ScriptedProviderPlugin;
+use serde_json::{Value, value::RawValue};
+
+fn raw_json(value: Value) -> Arc<RawValue> {
+    Arc::from(serde_json::value::to_raw_value(&value).unwrap())
+}
+
+fn json_value(raw: &RawValue) -> Value {
+    serde_json::from_str(raw.get()).unwrap()
+}
 
 #[derive(Debug, PartialEq, Eq)]
 struct Observation {
@@ -56,7 +65,9 @@ impl PluginUiBridge for RecordingUiBridge {
         Ok(pi_plugin::UiSurfaceEvent::Interaction {
             region_id: "dialog".into(),
             node_id: "value".into(),
-            event: pi_plugin::UiInteraction::Submit { value: 0.into() },
+            event: pi_plugin::UiInteraction::Submit {
+                value: raw_json(serde_json::json!(0)),
+            },
             snapshot: pi_plugin::UiSurfaceSnapshot::default(),
             revision: frame.revision,
         })
@@ -453,11 +464,17 @@ async fn history_query_session(
 fn read_history_queries(
     session: &pi_session::AgentSession,
     context: &CommandContextParts,
-) -> (Option<pi_plugin::ContextUsage>, Vec<serde_json::Value>) {
+) -> (Option<pi_plugin::ContextUsage>, Vec<Value>) {
     let document = session.history().shared_document().unwrap();
     let revision = session.snapshot().revision;
     let usage = context.session.context_usage().unwrap();
-    let entries = context.session.context_entries().unwrap();
+    let entries = context
+        .session
+        .context_entries()
+        .unwrap()
+        .into_iter()
+        .map(|entry| json_value(entry.as_ref()))
+        .collect();
     assert!(Arc::ptr_eq(
         &document,
         &session.history().shared_document().unwrap()
@@ -580,8 +597,10 @@ async fn native_history_queries_keep_default_projection_with_custom_runtime_proj
         Arc::new(move |_, _, _| {
             projector_calls.fetch_add(1, Ordering::SeqCst);
             vec![
-                pi_core::Message::User(pi_core::UserMessage::text("runtime-only".repeat(1_000), 0))
-                    .into(),
+                pi_session::AgentMessage::from_message(pi_core::Message::User(
+                    pi_core::UserMessage::text("runtime-only".repeat(1_000), 0),
+                ))
+                .unwrap(),
             ]
         }),
     );
@@ -589,11 +608,19 @@ async fn native_history_queries_keep_default_projection_with_custom_runtime_proj
         history_query_session(options, [metered_query_turn(120)]).await;
     session.prompt("input").await.unwrap();
     session
-        .append_custom_entry("query-probe", Some(serde_json::json!({"kept":true})))
+        .append_custom_entry(
+            "query-probe",
+            Some(raw_json(serde_json::json!({"kept":true}))),
+        )
         .unwrap();
-    assert!(session.context_messages().unwrap().contains(
-        &pi_core::Message::User(pi_core::UserMessage::text("runtime-only".repeat(1_000), 0)).into()
-    ));
+    assert!(
+        session.context_messages().unwrap().contains(
+            &pi_session::AgentMessage::from_message(pi_core::Message::User(
+                pi_core::UserMessage::text("runtime-only".repeat(1_000), 0),
+            ))
+            .unwrap()
+        )
+    );
     let calls_before_query = calls.load(Ordering::SeqCst);
     assert!(calls_before_query > 0);
 
@@ -703,7 +730,7 @@ async fn pi_plugin_context_binds_the_direct_native_plugin_view() {
     );
 
     let entry_id = session
-        .append_custom_entry("probe", Some(serde_json::json!({"kept": true})))
+        .append_custom_entry("probe", Some(raw_json(serde_json::json!({"kept": true}))))
         .unwrap();
     session
         .set_label(&entry_id, Some("checkpoint".to_string()))
@@ -747,22 +774,16 @@ async fn pi_plugin_context_binds_the_direct_native_plugin_view() {
             .as_deref(),
         Some("checkpoint")
     );
-    assert_eq!(
-        replacement_context
-            .session
-            .entry(&entry_id)
-            .unwrap()
-            .unwrap()["data"]["kept"],
-        true
-    );
-    assert_eq!(
-        replacement_context.session.leaf_entry().unwrap().unwrap()["id"],
-        leaf_id
-    );
-    assert_eq!(
-        replacement_context.session.header().unwrap()["id"],
-        session.history().id()
-    );
+    let entry = replacement_context
+        .session
+        .entry(&entry_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(json_value(entry.as_ref())["data"]["kept"], true);
+    let leaf_entry = replacement_context.session.leaf_entry().unwrap().unwrap();
+    assert_eq!(json_value(leaf_entry.as_ref())["id"], leaf_id);
+    let header = replacement_context.session.header().unwrap();
+    assert_eq!(json_value(header.as_ref())["id"], session.history().id());
     assert_eq!(
         replacement_context.session.active_tools().unwrap(),
         session.snapshot().agent.active_tools
@@ -799,7 +820,7 @@ async fn pi_plugin_context_binds_the_direct_native_plugin_view() {
     assert_eq!(snapshot.leaf().unwrap().kind(), &SessionEntryKind::Custom);
     assert_eq!(snapshot.branch().last().unwrap().id(), leaf_id);
     assert_eq!(
-        snapshot.entry(&entry_id).unwrap().raw()["data"]["kept"],
+        json_value(snapshot.entry(&entry_id).unwrap().raw().as_ref())["data"]["kept"],
         true
     );
 
@@ -818,14 +839,14 @@ async fn pi_plugin_context_binds_the_direct_native_plugin_view() {
                 },
                 ..Usage::default()
             },
-            Some(serde_json::json!({"task": "background_review"})),
+            Some(raw_json(serde_json::json!({"task": "background_review"}))),
         )
         .unwrap();
     let document = session.history().load().unwrap();
     let usage = document
         .records
         .iter()
-        .find_map(|record| match &record.record {
+        .find_map(|record| match record.record.as_ref() {
             pi_session::LaneRecordEntry::Usage(usage) => Some(usage),
             _ => None,
         })
@@ -834,7 +855,7 @@ async fn pi_plugin_context_binds_the_direct_native_plugin_view() {
     assert!(matches!(
         &usage.attribution,
         pi_session::UsageAttribution::Adjustment { details: Some(details), .. }
-            if details["task"] == "background_review"
+            if json_value(details.as_ref())["task"] == "background_review"
     ));
     assert_eq!(document.stats.total_tokens, 36);
     assert_eq!(document.stats.cost_total, 0.25);
@@ -935,7 +956,9 @@ async fn standard_native_dialogs_close_on_completion_or_generation_retirement() 
                 .send(UiSurfaceEvent::Interaction {
                     region_id: "dialog".into(),
                     node_id: "value".into(),
-                    event: pi_plugin::UiInteraction::Submit { value: 0.into() },
+                    event: pi_plugin::UiInteraction::Submit {
+                        value: raw_json(serde_json::json!(0)),
+                    },
                     snapshot: pi_plugin::UiSurfaceSnapshot::default(),
                     revision: frame.revision,
                 })

@@ -4,7 +4,20 @@ use std::sync::{Arc, Mutex};
 use pi_core::ProviderId;
 use pi_js_plugin::JsProviderRegistration;
 use pi_session::{PluginProviderMutation, PluginProviderMutationAccess};
-use serde_json::{Map, Value};
+use serde::Deserialize;
+use serde_json::{Map, Value, value::RawValue};
+
+fn json_value(raw: &RawValue) -> Result<Value, String> {
+    let mut deserializer = serde_json::Deserializer::from_str(raw.get());
+    deserializer.disable_recursion_limit();
+    let value = Value::deserialize(&mut deserializer).map_err(|error| error.to_string())?;
+    deserializer.end().map_err(|error| error.to_string())?;
+    Ok(value)
+}
+
+fn raw_json(value: &Value) -> Arc<RawValue> {
+    Arc::from(serde_json::value::to_raw_value(value).expect("provider configs serialize as JSON"))
+}
 
 #[derive(Clone, Default)]
 pub(crate) struct DynamicProviderOverlay {
@@ -66,7 +79,7 @@ impl DynamicProviderOverlay {
                 &mut providers,
                 &PluginProviderMutation::Register {
                     name: registration.name.clone(),
-                    config: registration.config.clone(),
+                    config: raw_json(&registration.config),
                 },
             )?;
         }
@@ -159,7 +172,7 @@ fn validate_mutation(mutation: &PluginProviderMutation) -> Result<(), String> {
             if name.trim().is_empty() {
                 return Err("provider name must not be empty".to_string());
             }
-            if !config.is_object() {
+            if !json_value(config)?.is_object() {
                 return Err(format!("provider {name} config must be an object"));
             }
         }
@@ -178,6 +191,7 @@ fn apply_mutation(
     validate_mutation(mutation)?;
     match mutation {
         PluginProviderMutation::Register { name, config } => {
+            let config = json_value(config)?;
             let overlay = config
                 .as_object()
                 .expect("validated provider config must be an object");
@@ -224,7 +238,7 @@ mod tests {
         overlay
             .stage(PluginProviderMutation::Register {
                 name: "proxy".to_string(),
-                config: serde_json::json!({"baseUrl": "https://runtime.example/v1"}),
+                config: raw_json(&serde_json::json!({"baseUrl": "https://runtime.example/v1"})),
             })
             .unwrap();
         let rejected = overlay.candidate(&initial).unwrap();
@@ -262,14 +276,14 @@ mod tests {
         overlay
             .stage(PluginProviderMutation::Register {
                 name: "one".to_string(),
-                config: serde_json::json!({"baseUrl": "https://one.example"}),
+                config: raw_json(&serde_json::json!({"baseUrl": "https://one.example"})),
             })
             .unwrap();
         let first = overlay.candidate(&[]).unwrap();
         overlay
             .stage(PluginProviderMutation::Register {
                 name: "two".to_string(),
-                config: serde_json::json!({"baseUrl": "https://two.example"}),
+                config: raw_json(&serde_json::json!({"baseUrl": "https://two.example"})),
             })
             .unwrap();
         overlay.commit(first);
@@ -286,14 +300,14 @@ mod tests {
         overlay
             .stage(PluginProviderMutation::Register {
                 name: "one".to_string(),
-                config: serde_json::json!({"baseUrl": "https://one.example"}),
+                config: raw_json(&serde_json::json!({"baseUrl": "https://one.example"})),
             })
             .unwrap();
         let attempt = overlay.begin_preparation();
         overlay
             .stage(PluginProviderMutation::Register {
                 name: "two".to_string(),
-                config: serde_json::json!({"baseUrl": "https://two.example"}),
+                config: raw_json(&serde_json::json!({"baseUrl": "https://two.example"})),
             })
             .unwrap();
 

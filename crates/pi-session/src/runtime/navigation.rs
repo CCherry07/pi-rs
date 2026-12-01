@@ -182,7 +182,7 @@ impl AgentSession {
             self.context_updates.options(),
             self.active_context_window().unwrap_or(128_000),
             self.branch_summary_reserve_tokens,
-        );
+        )?;
         let messages = branch_input.messages;
         let (summary, usage, details) = if messages.is_empty() {
             ("No content to summarize".to_string(), None, None)
@@ -283,12 +283,13 @@ impl AgentSession {
     ) -> Result<String, SessionError> {
         summary.from_id = previous_leaf.clone().unwrap_or_else(|| "root".to_string());
         summary.from_hook = Some(from_extension);
+        let committed_summary = summary.clone();
         let record = self
             .context_updates
-            .branch(leaf_id, summary.clone(), label)?;
+            .branch(leaf_id, committed_summary, label)?;
         self.finish_tree_change(previous_leaf, Some(summary), Some(from_extension))
             .await?;
-        Ok(record.id)
+        Ok(record.id.clone())
     }
 
     async fn finish_tree_change(
@@ -322,79 +323,80 @@ struct BranchSummaryMessages {
 }
 
 fn prepare_branch_summary_messages(
-    entries: &[crate::SessionRecord],
+    entries: &[crate::SharedSessionRecord],
     options: &crate::SessionContextBuildOptions,
     context_window: u64,
     reserve_tokens: u64,
-) -> BranchSummaryMessages {
+) -> Result<BranchSummaryMessages, SessionError> {
     let edits = entries
         .iter()
-        .filter_map(|record| match &record.entry {
+        .filter_map(|record| match record.entry.as_ref() {
             crate::SessionEntry::ContextEdit(edit) => Some((edit.target_id.as_str(), edit)),
             _ => None,
         })
         .collect::<std::collections::HashMap<_, _>>();
-    let candidates = entries
-        .iter()
-        .enumerate()
-        .flat_map(|(index, record)| {
-            let (messages, important) = match &record.entry {
-                crate::SessionEntry::Compaction(compaction) => (
-                    vec![
-                AgentMessage::custom(serde_json::json!({
-                    "role":"compactionSummary", "summary":compaction.summary,
-                    "tokensBefore":compaction.tokens_before, "timestamp":record.timestamp_ms,
-                })).expect("valid compaction summary"),
-            ],
-                    true,
-                ),
-                crate::SessionEntry::BranchSummary(branch) => (
-                    vec![
-                        AgentMessage::custom(serde_json::json!({
-                            "role":"branchSummary", "summary":branch.summary,
-                            "fromId":branch.from_id, "timestamp":record.timestamp_ms,
-                        }))
-                        .expect("valid branch summary"),
-                    ],
-                    true,
-                ),
-                crate::SessionEntry::Message(message) if message.message.role() != "toolResult" => {
-                    (
-                        edits
-                            .get(record.id.as_str())
-                            .map_or_else(
-                                || Some(message.message.clone()),
-                                |edit| edit.apply(&message.message),
-                            )
-                            .into_iter()
-                            .collect(),
-                        false,
-                    )
+    let mut candidates = Vec::new();
+    for (index, record) in entries.iter().enumerate() {
+        let (messages, important) = match record.entry.as_ref() {
+            crate::SessionEntry::Compaction(compaction) => (
+                vec![AgentMessage::custom(
+                    crate::raw_json::document(&serde_json::json!({
+                        "role":"compactionSummary", "summary":compaction.summary,
+                        "tokensBefore":compaction.tokens_before, "timestamp":record.timestamp_ms,
+                    }))
+                    .map_err(SessionError::InvalidPayload)?,
+                )?],
+                true,
+            ),
+            crate::SessionEntry::BranchSummary(branch) => (
+                vec![AgentMessage::custom(
+                    crate::raw_json::document(&serde_json::json!({
+                        "role":"branchSummary", "summary":branch.summary,
+                        "fromId":branch.from_id, "timestamp":record.timestamp_ms,
+                    }))
+                    .map_err(SessionError::InvalidPayload)?,
+                )?],
+                true,
+            ),
+            crate::SessionEntry::Message(message) if message.message.role() != "toolResult" => {
+                let messages = match edits.get(record.id.as_str()) {
+                    Some(edit) => edit.apply(&message.message)?.into_iter().collect(),
+                    None => vec![message.message.clone()],
+                };
+                (messages, false)
+            }
+            crate::SessionEntry::CustomMessage(_) | crate::SessionEntry::Custom(_) => {
+                // Preserve Rust's injected projectors/isolated seeds without
+                // applying the active-context latest-compaction boundary.
+                let mut messages = Vec::new();
+                for message in crate::session_entry_to_context_messages(
+                    record.as_ref(),
+                    index,
+                    entries,
+                    options,
+                )? {
+                    if message.role() == "toolResult" {
+                        continue;
+                    }
+                    match edits.get(record.id.as_str()) {
+                        Some(edit) => {
+                            if let Some(message) = edit.apply(&message)? {
+                                messages.push(message);
+                            }
+                        }
+                        None => messages.push(message),
+                    }
                 }
-                crate::SessionEntry::CustomMessage(_) | crate::SessionEntry::Custom(_) => {
-                    // Preserve Rust's injected projectors/isolated seeds without
-                    // applying the active-context latest-compaction boundary.
-                    let messages =
-                        crate::session_entry_to_context_messages(record, index, entries, options)
-                            .into_iter()
-                            .filter(|message| message.role() != "toolResult")
-                            .filter_map(|message| {
-                                edits.get(record.id.as_str()).map_or_else(
-                                    || Some(message.clone()),
-                                    |edit| edit.apply(&message),
-                                )
-                            })
-                            .collect();
-                    (messages, false)
-                }
-                _ => (Vec::new(), false),
-            };
-            messages
-                .into_iter()
-                .map(move |message| (message, important))
-        })
-        .collect::<Vec<_>>();
-    select_branch_summary_messages(candidates, context_window.saturating_sub(reserve_tokens))
+                (messages, false)
+            }
+            _ => (Vec::new(), false),
+        };
+        candidates.extend(messages.into_iter().map(|message| (message, important)));
+    }
+    Ok(select_branch_summary_messages(
+        candidates,
+        context_window.saturating_sub(reserve_tokens),
+    ))
 }
 
 fn select_branch_summary_messages(
@@ -451,15 +453,17 @@ fn current_oracle_branch_preparation_uses_raw_history_and_text_budget() {
     ))
     .unwrap();
     for case in fixture["branchCases"].as_array().unwrap() {
-        let entries =
-            serde_json::from_value::<Vec<crate::SessionRecord>>(case["rustEntries"].clone())
-                .unwrap();
+        let entries = crate::test_session_records(&case["rustEntries"])
+            .into_iter()
+            .map(std::sync::Arc::new)
+            .collect::<Vec<_>>();
         let input = prepare_branch_summary_messages(
             &entries,
             &Default::default(),
             case["budget"].as_u64().unwrap(),
             0,
-        );
+        )
+        .unwrap();
         assert_eq!(
             serde_json::to_value(&input.messages).unwrap(),
             case["expected"]["messages"],

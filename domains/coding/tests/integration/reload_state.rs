@@ -1,6 +1,7 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use crate::raw_json;
 use async_trait::async_trait;
 use pi_agent::QueueMode;
 use pi_coding::{Config, Pi};
@@ -258,7 +259,7 @@ impl Tool for ReloadTool {
             name: self.0.clone(),
             label: self.0.clone(),
             description: "Reload fixture tool".to_string(),
-            parameters: serde_json::json!({"type":"object","properties":{}}),
+            parameters: raw_json(&serde_json::json!({"type":"object","properties":{}})),
             execution_mode: ToolExecutionMode::Parallel,
             prompt_snippet: None,
             prompt_guidelines: Vec::new(),
@@ -269,7 +270,7 @@ impl Tool for ReloadTool {
         &self,
         _context: ToolContext,
         _tool_call_id: ToolCallId,
-        _input: serde_json::Value,
+        _input: Arc<serde_json::value::RawValue>,
         _updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
         Ok(ToolResult::text(self.0.clone()))

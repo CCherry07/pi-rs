@@ -240,7 +240,10 @@ async fn execute(
         registry.tool(name).unwrap().execute(
             ToolContext::standalone(std::env::temp_dir(), AbortHandle::new().1),
             "explicit-handoff".into(),
-            arguments,
+            Arc::from(
+                serde_json::value::to_raw_value(&arguments)
+                    .expect("test arguments serialize as JSON"),
+            ),
             updates,
         ),
     )

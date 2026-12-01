@@ -9,7 +9,7 @@ use pi_core::{
 use pi_plugin::{Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
 use pi_sdk::{AgentHarness, AgentSessionOptions};
 use pi_session::AutoRetrySettings;
-use pi_test_support::{ScriptedProvider, ScriptedProviderPlugin, ScriptedTurn};
+use pi_test_support::{ScriptedProvider, ScriptedProviderPlugin, ScriptedTurn, raw_json_value};
 use serde_json::{Value, json};
 
 const PROMPT: &str = "Answer order questions using lookup_order. Use only returned order facts.";
@@ -48,7 +48,7 @@ impl Fixture {
                     ScriptedTurn::ToolCalls(vec![ToolCall::new(
                         "order-call",
                         "lookup_order",
-                        json!({"orderId": "ORD-42"}),
+                        raw_json_value(&json!({"orderId": "ORD-42"})),
                     )]),
                     ScriptedTurn::Text("Order ORD-42 has shipped.".into()),
                     ScriptedTurn::Text("The existing conversation is still usable.".into()),
@@ -101,12 +101,12 @@ impl Tool for OrderLookup {
             name: "lookup_order".into(),
             label: "Look up order".into(),
             description: "Returns an order's fulfillment status.".into(),
-            parameters: json!({
+            parameters: raw_json_value(&json!({
                 "type": "object",
                 "properties": {"orderId": {"type": "string"}},
                 "required": ["orderId"],
                 "additionalProperties": false
-            }),
+            })),
             execution_mode: ToolExecutionMode::Parallel,
             prompt_snippet: None,
             prompt_guidelines: Vec::new(),
@@ -117,7 +117,7 @@ impl Tool for OrderLookup {
         &self,
         context: ToolContext,
         _call: ToolCallId,
-        input: Value,
+        input: Arc<serde_json::value::RawValue>,
         _updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
         // Real managed-session capabilities must be bound before a domain tool executes.
@@ -132,6 +132,8 @@ impl Tool for OrderLookup {
             workspace: context.workspace().spec().clone(),
             generation: self.generation,
         });
+        let input: Value = serde_json::from_str(input.get())
+            .map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
         Ok(ToolResult::text(
             json!({"orderId": input["orderId"], "status": "shipped"}).to_string(),
         ))

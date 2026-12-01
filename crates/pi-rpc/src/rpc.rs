@@ -21,6 +21,7 @@ use serde_json::{Map, Value, json};
 
 use crate::json_wire::{compaction_result_json, session_entry_json};
 use crate::output::RpcOutput;
+use crate::raw_frame::RpcRequestId;
 
 type PromptReceipt = Box<dyn FnOnce(PromptDisposition) + Send>;
 
@@ -32,124 +33,79 @@ type PromptReceipt = Box<dyn FnOnce(PromptDisposition) + Send>;
 )]
 enum RpcCommand {
     Prompt {
-        #[serde(default)]
-        id: Option<String>,
         message: String,
         #[serde(default)]
         images: Vec<ImageContent>,
         streaming_behavior: Option<StreamingBehavior>,
     },
     Steer {
-        #[serde(default)]
-        id: Option<String>,
         message: String,
         #[serde(default)]
         images: Vec<ImageContent>,
     },
     FollowUp {
-        #[serde(default)]
-        id: Option<String>,
         message: String,
         #[serde(default)]
         images: Vec<ImageContent>,
     },
-    Abort {
-        id: Option<String>,
-    },
-    ClearQueue {
-        id: Option<String>,
-    },
+    Abort {},
+    ClearQueue {},
     NewSession {
-        id: Option<String>,
         parent_session: Option<String>,
     },
-    GetState {
-        id: Option<String>,
-    },
+    GetState {},
     SetModel {
-        id: Option<String>,
         provider: String,
         model_id: String,
     },
-    CycleModel {
-        id: Option<String>,
-    },
-    GetAvailableModels {
-        id: Option<String>,
-    },
+    CycleModel {},
+    GetAvailableModels {},
     SetThinkingLevel {
-        id: Option<String>,
         level: ThinkingLevel,
     },
-    CycleThinkingLevel {
-        id: Option<String>,
-    },
-    GetAvailableThinkingLevels {
-        id: Option<String>,
-    },
+    CycleThinkingLevel {},
+    GetAvailableThinkingLevels {},
     SetSteeringMode {
-        id: Option<String>,
         mode: RpcQueueMode,
     },
     SetFollowUpMode {
-        id: Option<String>,
         mode: RpcQueueMode,
     },
     Compact {
-        id: Option<String>,
         custom_instructions: Option<String>,
     },
     SetAutoCompaction {
-        id: Option<String>,
         enabled: bool,
     },
     SetAutoRetry {
-        id: Option<String>,
         enabled: bool,
     },
-    AbortRetry {
-        id: Option<String>,
-    },
+    AbortRetry {},
     Bash {
         id: Option<String>,
         command: String,
         #[serde(default)]
         exclude_from_context: bool,
     },
-    AbortBash {
-        id: Option<String>,
-    },
-    GetSessionStats {
-        id: Option<String>,
-    },
+    AbortBash {},
+    GetSessionStats {},
     ExportHtml {
-        id: Option<String>,
         output_path: Option<String>,
     },
     SwitchSession {
-        id: Option<String>,
         session_path: String,
     },
     Fork {
-        id: Option<String>,
         entry_id: String,
     },
     #[serde(rename = "clone")]
-    CloneSession {
-        id: Option<String>,
-    },
-    GetForkMessages {
-        id: Option<String>,
-    },
+    CloneSession {},
+    GetForkMessages {},
     GetEntries {
-        id: Option<String>,
         since: Option<String>,
     },
-    GetTree {
-        id: Option<String>,
-    },
+    GetTree {},
     NavigateTree {
-        id: Option<String>,
         entry_id: String,
         #[serde(default)]
         summarize: bool,
@@ -159,23 +115,15 @@ enum RpcCommand {
         label: Option<String>,
     },
     SetLabel {
-        id: Option<String>,
         entry_id: String,
         label: Option<String>,
     },
-    GetLastAssistantText {
-        id: Option<String>,
-    },
+    GetLastAssistantText {},
     SetSessionName {
-        id: Option<String>,
         name: String,
     },
-    GetMessages {
-        id: Option<String>,
-    },
-    GetCommands {
-        id: Option<String>,
-    },
+    GetMessages {},
+    GetCommands {},
     #[serde(other)]
     Unknown,
 }
@@ -205,47 +153,6 @@ impl From<RpcQueueMode> for QueueMode {
 }
 
 impl RpcCommand {
-    fn id(&self) -> Option<&str> {
-        match self {
-            Self::Unknown => None,
-            Self::Prompt { id, .. }
-            | Self::Steer { id, .. }
-            | Self::FollowUp { id, .. }
-            | Self::Abort { id }
-            | Self::ClearQueue { id }
-            | Self::NewSession { id, .. }
-            | Self::GetState { id }
-            | Self::SetModel { id, .. }
-            | Self::CycleModel { id }
-            | Self::GetAvailableModels { id }
-            | Self::SetThinkingLevel { id, .. }
-            | Self::CycleThinkingLevel { id }
-            | Self::GetAvailableThinkingLevels { id }
-            | Self::SetSteeringMode { id, .. }
-            | Self::SetFollowUpMode { id, .. }
-            | Self::Compact { id, .. }
-            | Self::SetAutoCompaction { id, .. }
-            | Self::SetAutoRetry { id, .. }
-            | Self::AbortRetry { id }
-            | Self::Bash { id, .. }
-            | Self::AbortBash { id }
-            | Self::GetSessionStats { id }
-            | Self::ExportHtml { id, .. }
-            | Self::SwitchSession { id, .. }
-            | Self::Fork { id, .. }
-            | Self::CloneSession { id }
-            | Self::GetForkMessages { id }
-            | Self::GetEntries { id, .. }
-            | Self::GetTree { id }
-            | Self::NavigateTree { id, .. }
-            | Self::SetLabel { id, .. }
-            | Self::GetLastAssistantText { id }
-            | Self::SetSessionName { id, .. }
-            | Self::GetMessages { id }
-            | Self::GetCommands { id } => id.as_deref(),
-        }
-    }
-
     const fn name(&self) -> &'static str {
         match self {
             Self::Unknown => "unknown",
@@ -343,17 +250,11 @@ pub async fn run_connection_with_shutdown(
                 },
                 () = current.wait_for_idle(), if shutdown_requested && commands.is_empty() => break,
             };
-            let mut line = line?;
-            if line.last() == Some(&b'\n') {
-                line.pop();
-            }
-            if line.last() == Some(&b'\r') {
-                line.pop();
-            }
+            let input = line?;
             let command_session = session.clone();
             let command_bridge = connection.bridge.clone();
             let mut command = Box::pin(async move {
-                handle_line(command_session, command_bridge, &line, export_html).await
+                handle_line(command_session, command_bridge, input, export_html).await
             });
             // Pi starts each async handler as its input line arrives. Poll once before
             // spawning so synchronous queries enqueue their responses before EOF can
@@ -383,13 +284,13 @@ pub async fn run_connection_with_shutdown(
 async fn handle_line(
     session: PiSession,
     bridge: Arc<crate::ui::RpcUiBridge>,
-    line: &[u8],
+    input: crate::ui::RpcInput,
     export_html: HtmlExporter,
 ) -> Result<(), String> {
     let output = &bridge.output;
-    let parsed = match serde_json::from_slice::<Value>(line) {
-        Ok(value) => value,
-        Err(error) => {
+    let frame = match input {
+        crate::ui::RpcInput::Frame(frame) => frame,
+        crate::ui::RpcInput::Invalid(error) => {
             return output
                 .emit(error_response(
                     None,
@@ -399,14 +300,32 @@ async fn handle_line(
                 .await;
         }
     };
-    if let Some(response) =
-        dispatch_with_receipt(&session, parsed, export_html, Some(output.clone())).await
+    let request_id = frame.id().cloned();
+    let parsed = match serde_json::from_slice::<Value>(frame.frame().as_bytes()) {
+        Ok(value) => value,
+        Err(error) => {
+            let response = output.prepare_response(
+                error_response(None, "parse", &format!("Failed to parse command: {error}")),
+                request_id.as_ref(),
+            )?;
+            return output.emit_prepared(response).await;
+        }
+    };
+    if let Some(response) = dispatch_with_receipt(
+        &session,
+        parsed,
+        export_html,
+        Some(output.clone()),
+        request_id.clone(),
+    )
+    .await
     {
+        let response = output.prepare_response(response, request_id.as_ref())?;
         // Publications caused by this command must enter the shared writer first.
         // This waits for synchronous projection, not I/O, so piped queries can
         // still enqueue their response during the initial poll before stdin EOF.
         bridge.publication_barrier(&session.current()).await?;
-        output.emit(response).await?;
+        output.emit_prepared(response).await?;
     }
     Ok(())
 }
@@ -421,7 +340,7 @@ pub async fn dispatch(
     parsed: Value,
     export_html: HtmlExporter,
 ) -> Option<Value> {
-    dispatch_with_receipt(session, parsed, export_html, None).await
+    dispatch_with_receipt(session, parsed, export_html, None, None).await
 }
 
 async fn dispatch_with_receipt(
@@ -429,6 +348,7 @@ async fn dispatch_with_receipt(
     parsed: Value,
     export_html: HtmlExporter,
     prompt_output: Option<RpcOutput>,
+    raw_id: Option<RpcRequestId>,
 ) -> Option<Value> {
     if parsed.get("type").and_then(Value::as_str) == Some("extension_ui_response") {
         // The connection routes UI responses before command dispatch. Embedders using this
@@ -441,7 +361,11 @@ async fn dispatch_with_receipt(
         .and_then(Value::as_str)
         .unwrap_or("parse")
         .to_string();
-    let command = match serde_json::from_value::<RpcCommand>(parsed) {
+    let mut command_value = parsed;
+    if let Some(object) = command_value.as_object_mut() {
+        object.remove("id");
+    }
+    let mut command = match serde_json::from_value::<RpcCommand>(command_value) {
         Ok(RpcCommand::Unknown) => {
             return Some(error_response(
                 fallback_id.as_deref(),
@@ -458,21 +382,24 @@ async fn dispatch_with_receipt(
             ));
         }
     };
-    let id = command.id().map(str::to_string);
+    if let RpcCommand::Bash { id, .. } = &mut command {
+        *id = fallback_id.clone();
+    }
+    let id = fallback_id;
     let name = command.name();
     let sent = Arc::new(AtomicBool::new(false));
     let receipt: Option<PromptReceipt> = if matches!(&command, RpcCommand::Prompt { .. }) {
         prompt_output.map(|output| {
             let sent = sent.clone();
             let id = id.clone();
+            let raw_id = raw_id.clone();
             Box::new(move |disposition| {
                 // The runtime invokes this before agent_start; enqueue here rather
                 // than after waking a separate command task. The writer owns I/O.
-                let _ = output.enqueue(success_response(
-                    id.as_deref(),
-                    "prompt",
-                    Some(disposition_json(disposition)),
-                ));
+                let _ = output.enqueue_response(
+                    success_response(id.as_deref(), "prompt", Some(disposition_json(disposition))),
+                    raw_id.as_ref(),
+                );
                 sent.store(true, Ordering::Release);
             }) as PromptReceipt
         })
@@ -1110,7 +1037,7 @@ fn session_stats_json(session: &AgentSession) -> Result<Value, String> {
     let mut tool_calls = 0usize;
     let mut total_messages = 0usize;
     for record in &document.entries {
-        if let SessionEntry::Message(message) = &record.entry {
+        if let SessionEntry::Message(message) = record.entry.as_ref() {
             total_messages += 1;
             match message.message.as_standard() {
                 Some(Message::User(_)) => user_messages += 1,
@@ -1154,7 +1081,9 @@ fn session_stats_json(session: &AgentSession) -> Result<Value, String> {
         let messages = session
             .context_messages()
             .map_err(|error| error.to_string())?;
-        let tokens = current_session_context_tokens(&branch, &messages).map(|usage| usage.tokens);
+        let tokens = current_session_context_tokens(&branch, &messages)
+            .map_err(|error| error.to_string())?
+            .map(|usage| usage.tokens);
         value["contextUsage"] = json!({
             "tokens":tokens,
             "contextWindow":context_window,
@@ -1183,9 +1112,12 @@ fn tree_json(document: &SessionDocument) -> Result<Vec<Value>, String> {
                 if let Some(label) = document.labels.get(&record.id) {
                     node["label"] = json!(label);
                     if let Some(change) = document.entries.iter().rev().find(|change| {
-                        matches!(&change.entry, SessionEntry::Custom(custom)
+                        matches!(change.entry.as_ref(), SessionEntry::Custom(custom)
                             if custom.custom_type == "pi.coding-agent.legacy.label"
-                            && custom.data.as_ref().and_then(|data| data.get("targetId")).and_then(Value::as_str) == Some(record.id.as_str()))
+                            && custom.data.as_ref()
+                                .and_then(|data| crate::json_wire::raw_json_value(data).ok())
+                                .and_then(|data| data.get("targetId").and_then(Value::as_str).map(ToOwned::to_owned))
+                                .as_deref() == Some(record.id.as_str()))
                     }) {
                         node["labelTimestamp"] = session_entry_json(change, document)?["timestamp"].clone();
                     }
@@ -1198,7 +1130,7 @@ fn tree_json(document: &SessionDocument) -> Result<Vec<Value>, String> {
 }
 
 fn user_entry_text(record: &SessionRecord) -> Option<String> {
-    let SessionEntry::Message(message) = &record.entry else {
+    let SessionEntry::Message(message) = record.entry.as_ref() else {
         return None;
     };
     let Some(Message::User(user)) = message.message.as_standard() else {
@@ -1286,7 +1218,6 @@ mod tests {
             "images":[{"type":"image","data":"YWJj","mimeType":"image/png"}],
         }))
         .unwrap();
-        assert_eq!(command.id(), Some("r1"));
         assert_eq!(command.name(), "prompt");
         let RpcCommand::Prompt {
             images,

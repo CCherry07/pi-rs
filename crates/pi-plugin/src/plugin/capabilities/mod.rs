@@ -26,7 +26,7 @@ use async_trait::async_trait;
 pub use epoch::{PluginContextEpoch, PluginContextHandle, PluginContextReplacement};
 pub use models::{CommandModelsContext, ModelsContext, ModelsContextAccess};
 pub use session::{
-    CommandSessionContext, DirectCompletionRequest, EphemeralCompactionOptions,
+    CommandSessionContext, CustomEntryInput, DirectCompletionRequest, EphemeralCompactionOptions,
     EphemeralSessionOutcome, EphemeralSessionRequest, EphemeralSessionStatus, IsolatedContextMode,
     IsolatedFollowUp, IsolatedFollowUpReceipt, IsolatedForkPoint, IsolatedMessageDelivery,
     IsolatedMessageReceipt, IsolatedSessionHandle, IsolatedSessionId, IsolatedSessionOptions,

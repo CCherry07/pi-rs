@@ -25,10 +25,13 @@ pub(super) fn payload(
             .base_url
             .as_deref()
             .is_some_and(|url| url.contains("openrouter.ai"));
-    let mode = model
+    let compat = model
         .compat
         .as_ref()
-        .and_then(|v| v.get("imageInput"))
+        .and_then(|value| serde_json::from_str::<Value>(value.get()).ok());
+    let mode = compat
+        .as_ref()
+        .and_then(|value| value.get("imageInput"))
         .and_then(Value::as_str)
         .unwrap_or(
             if cloudflare && model.id.as_str().starts_with("@cf/cloudflare/clef") {
@@ -40,10 +43,9 @@ pub(super) fn payload(
             },
         );
     let opt_in = !input.images.is_empty()
-        && model
-            .compat
+        && compat
             .as_ref()
-            .and_then(|v| v.get("sendImageOptInHeader"))
+            .and_then(|value| value.get("sendImageOptInHeader"))
             .and_then(Value::as_bool)
             .unwrap_or(!cloudflare && !openrouter);
     if !input.images.is_empty() {
@@ -187,6 +189,10 @@ mod tests {
     use super::*;
     use pi_core::{ClassifierAnswer, ImageContent};
 
+    fn raw(value: Value) -> std::sync::Arc<serde_json::value::RawValue> {
+        pi_core::json::parse_raw_value(&serde_json::to_vec(&value).unwrap()).unwrap()
+    }
+
     fn context() -> ClassifierContext {
         serde_json::from_value(json!({"state":{"task":"review"},"questions":{"approve":{"type":"bool","instructions":"Approve?","criteria":{"true":"yes","false":"no"}}}})).unwrap()
     }
@@ -213,7 +219,9 @@ mod tests {
             "data:image/png;base64,cG5n"
         );
         assert!(body.get("assets").is_none());
-        model.compat = Some(json!({"imageInput":"assets","sendImageOptInHeader":true}));
+        model.compat = Some(raw(
+            json!({"imageInput":"assets","sendImageOptInHeader":true}),
+        ));
         assert!(payload(&model, &input).unwrap().1);
     }
 

@@ -3,65 +3,176 @@ use super::{AgentHook, PluginDriver, TurnEndEvent};
 use crate::{AbortSignal, AgentPluginContext, Message, RunId};
 use pi_core::session::{ContextEditEntry, CustomEntry, CustomMessageEntry};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::value::RawValue;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_BOUNDARY_DISPATCH_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, PartialEq)]
-pub enum SessionBoundaryDraft {
+pub struct SessionBoundaryDraft(Arc<SessionBoundaryDraftInner>);
+
+#[derive(Debug)]
+enum SessionBoundaryDraftInner {
     Custom(CustomEntry),
     CustomMessage(CustomMessageEntry),
     ContextEdit(ContextEditEntry),
     Compaction(BoundaryCompaction),
     /// Preserves a malformed adapter proposal for a later handler to repair.
-    Invalid(Value),
+    Invalid(Arc<RawValue>),
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum ValidBoundaryDraft {
-    Custom(CustomEntry),
-    CustomMessage(CustomMessageEntry),
-    ContextEdit(ContextEditEntry),
-    Compaction(BoundaryCompaction),
+impl PartialEq for SessionBoundaryDraftInner {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Custom(left), Self::Custom(right)) => left == right,
+            (Self::CustomMessage(left), Self::CustomMessage(right)) => left == right,
+            (Self::ContextEdit(left), Self::ContextEdit(right)) => left == right,
+            (Self::Compaction(left), Self::Compaction(right)) => left == right,
+            (Self::Invalid(left), Self::Invalid(right)) => {
+                crate::raw_codec::document_eq(left, right)
+            }
+            _ => false,
+        }
+    }
 }
+
+/// Borrowed proposal payload for host-side validation and normalization.
+#[derive(Debug, Clone, Copy)]
+pub enum SessionBoundaryDraftView<'a> {
+    Custom(&'a CustomEntry),
+    CustomMessage(&'a CustomMessageEntry),
+    ContextEdit(&'a ContextEditEntry),
+    Compaction(&'a BoundaryCompaction),
+    Invalid(&'a Arc<RawValue>),
+}
+
+impl SessionBoundaryDraft {
+    pub fn custom(value: CustomEntry) -> Self {
+        Self(Arc::new(SessionBoundaryDraftInner::Custom(value)))
+    }
+
+    pub fn custom_message(value: CustomMessageEntry) -> Self {
+        Self(Arc::new(SessionBoundaryDraftInner::CustomMessage(value)))
+    }
+
+    pub fn context_edit(value: ContextEditEntry) -> Self {
+        Self(Arc::new(SessionBoundaryDraftInner::ContextEdit(value)))
+    }
+
+    pub fn compaction(value: BoundaryCompaction) -> Self {
+        Self(Arc::new(SessionBoundaryDraftInner::Compaction(value)))
+    }
+
+    pub fn invalid(value: Arc<RawValue>) -> Self {
+        Self(Arc::new(SessionBoundaryDraftInner::Invalid(value)))
+    }
+
+    /// Whether two draft handles refer to the same immutable proposal payload.
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    pub fn view(&self) -> SessionBoundaryDraftView<'_> {
+        match self.0.as_ref() {
+            SessionBoundaryDraftInner::Custom(value) => SessionBoundaryDraftView::Custom(value),
+            SessionBoundaryDraftInner::CustomMessage(value) => {
+                SessionBoundaryDraftView::CustomMessage(value)
+            }
+            SessionBoundaryDraftInner::ContextEdit(value) => {
+                SessionBoundaryDraftView::ContextEdit(value)
+            }
+            SessionBoundaryDraftInner::Compaction(value) => {
+                SessionBoundaryDraftView::Compaction(value)
+            }
+            SessionBoundaryDraftInner::Invalid(value) => SessionBoundaryDraftView::Invalid(value),
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ValidBoundaryDraftRef<'a> {
+    Custom(&'a CustomEntry),
+    CustomMessage(&'a CustomMessageEntry),
+    ContextEdit(&'a ContextEditEntry),
+    Compaction(&'a BoundaryCompaction),
+}
+
 impl Serialize for SessionBoundaryDraft {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let value = match self {
-            Self::Custom(v) => ValidBoundaryDraft::Custom(v.clone()),
-            Self::CustomMessage(v) => ValidBoundaryDraft::CustomMessage(v.clone()),
-            Self::ContextEdit(v) => ValidBoundaryDraft::ContextEdit(v.clone()),
-            Self::Compaction(v) => ValidBoundaryDraft::Compaction(v.clone()),
-            Self::Invalid(v) => return v.serialize(serializer),
-        };
-        value.serialize(serializer)
-    }
-}
-impl<'de> Deserialize<'de> for SessionBoundaryDraft {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = Value::deserialize(deserializer)?;
-        Ok(
-            match serde_json::from_value::<ValidBoundaryDraft>(value.clone()) {
-                Ok(ValidBoundaryDraft::Custom(v)) => Self::Custom(v),
-                Ok(ValidBoundaryDraft::CustomMessage(v)) => Self::CustomMessage(v),
-                Ok(ValidBoundaryDraft::ContextEdit(v)) => Self::ContextEdit(v),
-                Ok(ValidBoundaryDraft::Compaction(v)) => Self::Compaction(v),
-                Err(_) => Self::Invalid(value),
-            },
-        )
+        match self.view() {
+            SessionBoundaryDraftView::Custom(value) => {
+                ValidBoundaryDraftRef::Custom(value).serialize(serializer)
+            }
+            SessionBoundaryDraftView::CustomMessage(value) => {
+                ValidBoundaryDraftRef::CustomMessage(value).serialize(serializer)
+            }
+            SessionBoundaryDraftView::ContextEdit(value) => {
+                ValidBoundaryDraftRef::ContextEdit(value).serialize(serializer)
+            }
+            SessionBoundaryDraftView::Compaction(value) => {
+                ValidBoundaryDraftRef::Compaction(value).serialize(serializer)
+            }
+            SessionBoundaryDraftView::Invalid(value) => value.serialize(serializer),
+        }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+impl<'de> Deserialize<'de> for SessionBoundaryDraft {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let document = Arc::<RawValue>::deserialize(deserializer)?;
+        Ok(decode_boundary_draft(&document).unwrap_or_else(|| Self::invalid(document)))
+    }
+}
+
+fn decode_boundary_draft(document: &Arc<RawValue>) -> Option<SessionBoundaryDraft> {
+    #[derive(Deserialize)]
+    struct Head {
+        #[serde(rename = "type")]
+        kind: String,
+    }
+
+    let kind = serde_json::from_str::<Head>(document.get()).ok()?.kind;
+    match kind.as_str() {
+        "custom" => decode_document(document).map(SessionBoundaryDraft::custom),
+        "custom_message" => decode_document(document).map(SessionBoundaryDraft::custom_message),
+        "context_edit" => decode_document(document).map(SessionBoundaryDraft::context_edit),
+        "compaction" => decode_document(document).map(SessionBoundaryDraft::compaction),
+        _ => None,
+    }
+}
+
+fn decode_document<T: for<'de> Deserialize<'de>>(document: &Arc<RawValue>) -> Option<T> {
+    let mut deserializer = serde_json::Deserializer::from_str(document.get());
+    deserializer.disable_recursion_limit();
+    let value = T::deserialize(&mut deserializer).ok()?;
+    deserializer.end().ok()?;
+    Some(value)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BoundaryCompaction {
     pub summary: String,
     #[serde(deserialize_with = "required_kept_id")]
     pub first_kept_entry_id: Option<String>,
-    pub details: Option<Value>,
+    #[serde(default)]
+    pub details: Option<Arc<RawValue>>,
     pub usage: Option<crate::Usage>,
+}
+
+impl PartialEq for BoundaryCompaction {
+    fn eq(&self, other: &Self) -> bool {
+        self.summary == other.summary
+            && self.first_kept_entry_id == other.first_kept_entry_id
+            && match (&self.details, &other.details) {
+                (Some(left), Some(right)) => crate::raw_codec::document_eq(left, right),
+                (None, None) => true,
+                _ => false,
+            }
+            && self.usage == other.usage
+    }
 }
 
 fn required_kept_id<'de, D: serde::Deserializer<'de>>(

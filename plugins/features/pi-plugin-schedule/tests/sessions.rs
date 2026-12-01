@@ -15,7 +15,7 @@ use pi_session::{
     AgentSessionOptions, MultiSessionManager, PiPluginContext, PiSession, PluginContextBinding,
     PreparedSessionGeneration, SessionError, SessionGenerationFactory, SessionGenerationRequest,
 };
-use pi_test_support::{ScriptedProvider, ScriptedProviderPlugin, ScriptedTurn};
+use pi_test_support::{ScriptedProvider, ScriptedProviderPlugin, ScriptedTurn, raw_json_value};
 use serde_json::{Value, json};
 
 #[derive(Clone)]
@@ -135,7 +135,9 @@ async fn tool_creation_and_provider_failure_are_recorded() {
     factory.parent_turn = ScriptedTurn::ToolCalls(vec![pi_core::ToolCall::new(
         pi_core::ToolCallId::new("schedule-1"),
         "schedule",
-        json!({"action":"create","name":"watch","schedule":"in 1s","prompt":"inspect", "notify":false}),
+        raw_json_value(
+            &json!({"action":"create","name":"watch","schedule":"in 1s","prompt":"inspect", "notify":false}),
+        ),
     )]);
     let manager = MultiSessionManager::new(factory);
     let root = manager

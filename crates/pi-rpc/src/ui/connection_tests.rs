@@ -312,6 +312,35 @@ async fn clear_queue_event_is_queued_before_its_response() {
 }
 
 #[tokio::test]
+async fn response_preserves_the_validated_request_id_lexeme() {
+    let directory = tempfile::tempdir().unwrap();
+    let (connection, mut input, mut output) = connection(4096);
+    let (manager, session) = managed(directory.path(), connection.ui_bridge(), 0).await;
+    let running = tokio::spawn(crate::rpc::run_connection(session, export_html, connection));
+    input
+        .write_all(b"{\"id\":1e+02,\"type\":\"get_state\"}\n")
+        .await
+        .unwrap();
+
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(5), output.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(line.starts_with(
+        r#"{"id":1e+02,"type":"response","command":"get_state","success":true,"data":"#
+    ));
+
+    input.shutdown().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), running)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    manager.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn queue_retiming_without_a_wire_frame_still_acknowledges_abort_and_prompt_fences() {
     let directory = tempfile::tempdir().unwrap();
     let (connection, mut input, mut output) = connection(1);
@@ -661,10 +690,10 @@ async fn startup_ui_cancel_is_observed_while_its_request_waits_for_writer_ack() 
             );
         } else {
             let command = connection.commands.recv().await.unwrap().unwrap();
-            assert_eq!(
-                serde_json::from_slice::<Value>(&command).unwrap()["type"],
-                "abort"
-            );
+            assert!(matches!(
+                command,
+                RpcInput::Frame(frame) if frame.command_type() == "abort"
+            ));
             let asking = bridge.clone();
             let next = tokio::spawn(async move {
                 asking

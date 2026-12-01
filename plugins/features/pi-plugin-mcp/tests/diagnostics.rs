@@ -9,6 +9,12 @@ use pi_plugin::{RegistriesBuilder, ToolContext, ToolUpdateSink};
 use pi_plugin_mcp::{McpLibrary, McpScope, McpServerConfig, McpToolSet};
 use serde_json::json;
 
+fn raw(value: serde_json::Value) -> std::sync::Arc<serde_json::value::RawValue> {
+    std::sync::Arc::from(
+        serde_json::value::to_raw_value(&value).expect("test values serialize as JSON"),
+    )
+}
+
 fn config(mode: &str) -> McpServerConfig {
     McpServerConfig::stdio("fixture", "python3")
         .args([
@@ -114,7 +120,7 @@ async fn disconnect_has_redacted_tail_and_explicit_client_creates_no_log() {
         registry.tool("mcp__fixture__close").unwrap().execute(
             ToolContext::standalone(PathBuf::from(dir.path()), signal),
             "close".into(),
-            json!({}),
+            raw(json!({})),
             updates,
         ),
     )

@@ -176,7 +176,13 @@ async fn explicit_replacement_cannot_expand_a_frozen_callable_grant() {
     let fixture = Fixture::new(false).await;
     let pool = fixture.explicit().await;
     fixture.replies(&[Reply::Status(404)]);
-    fixture.state.tools.lock().unwrap()[0].description = Some("new declaration".into());
+    fixture.state.tools.lock().unwrap()[0] = McpToolSpec::decode(raw(json!({
+        "name":"echo",
+        "description":"new declaration",
+        "inputSchema":{"type":"object"},
+        "annotations":{"readOnlyHint":false}
+    })))
+    .unwrap();
     let error = invoke(&pool, "echo", context()).await.unwrap_err();
     assert!(error.to_string().contains("inventory changed"), "{error}");
     assert_eq!(fixture.starts(), 2);

@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use pi_core::{AssistantMessage, DeferredHandle, Message, StopReason, ToolCall};
 use serde::{Deserialize, Serialize};
@@ -6,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::history::{
     CompactionReason, LaneRecord, LaneRecordEntry, OperationIntent, OperationKind,
     ProvisionedEntry, QueueKind, SessionEntry, SessionEntryType, SessionModel, SessionRecord,
-    StepKind, UsageAttribution,
+    SharedLaneRecord, SharedSessionRecord, StepKind, UsageAttribution,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,10 +56,10 @@ pub struct RecordLogCorruption {
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecordLogSlice {
     pub lane: String,
-    pub open_operations: Vec<LaneRecord>,
-    pub records: Vec<LaneRecord>,
+    pub open_operations: Vec<SharedLaneRecord>,
+    pub records: Vec<SharedLaneRecord>,
     /// Operation-owned entries plus entries fetched by provisioned/referenced id.
-    pub entries: Vec<SessionRecord>,
+    pub entries: Vec<SharedSessionRecord>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,14 +79,14 @@ pub enum TerminalFailureSource {
 pub struct TerminalFailureState {
     pub entry_id: String,
     pub source: TerminalFailureSource,
-    pub message: AssistantMessage,
+    pub message: Arc<AssistantMessage>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolBatchCallState {
     pub tool_index: usize,
     pub tool_call: ToolCall,
-    pub started: Option<LaneRecord>,
+    pub started: Option<SharedLaneRecord>,
     pub result_exists: bool,
     pub terminate: Option<bool>,
 }
@@ -151,9 +152,9 @@ pub struct LaneReductionInput {
     pub slice: RecordLogSlice,
     pub leaf_id: Option<String>,
     /// Entries appended by the open operation, oldest first.
-    pub own_entries: Vec<SessionRecord>,
+    pub own_entries: Vec<SharedSessionRecord>,
     /// Bounded effective-state lookups at the operation anchor or idle leaf.
-    pub configuration_entries: Vec<SessionRecord>,
+    pub configuration_entries: Vec<SharedSessionRecord>,
     pub defaults: EffectiveLaneConfiguration,
 }
 
@@ -174,8 +175,11 @@ fn corruption(
     }
 }
 
-fn provisioned_entries_match(entry: &SessionRecord, target: &ProvisionedEntry) -> bool {
-    serde_json::to_value(entry.provisioned()).ok() == serde_json::to_value(target).ok()
+fn provisioned_entries_match(
+    entry: &SessionRecord,
+    target: &ProvisionedEntry,
+) -> Result<bool, RecordLogCorruption> {
+    Ok(entry.id == target.id && entry.entry.as_ref() == target.entry.as_ref())
 }
 
 fn validate_exact_provisioned_entry(
@@ -183,7 +187,7 @@ fn validate_exact_provisioned_entry(
     target: &ProvisionedEntry,
 ) -> Result<(), RecordLogCorruption> {
     if let Some(entry) = entries_by_id.get(target.id.as_str())
-        && !provisioned_entries_match(entry, target)
+        && !provisioned_entries_match(entry, target)?
     {
         return Err(corruption(
             RecordLogCorruptionReason::ProvisionedEntryMismatch,
@@ -224,7 +228,7 @@ fn step_attempt(
         attempt,
         result_entry_id,
         compaction_reason,
-    } = &record.record
+    } = record.record.as_ref()
     else {
         return None;
     };
@@ -314,7 +318,7 @@ fn validate_attempt_result(
             result_entry_id,
             |entry| {
                 matches!(
-                    &entry.entry,
+                    entry.entry.as_ref(),
                     SessionEntry::Message(message)
                         if matches!(message.message.as_standard(), Some(Message::Assistant(_)))
                 )
@@ -324,13 +328,13 @@ fn validate_attempt_result(
         StepKind::Compaction => validate_result_entry(
             entries_by_id,
             result_entry_id,
-            |entry| matches!(entry.entry, SessionEntry::Compaction(_)),
+            |entry| matches!(entry.entry.as_ref(), SessionEntry::Compaction(_)),
             "compaction result",
         ),
         StepKind::BranchSummary => validate_result_entry(
             entries_by_id,
             result_entry_id,
-            |entry| matches!(entry.entry, SessionEntry::BranchSummary(_)),
+            |entry| matches!(entry.entry.as_ref(), SessionEntry::BranchSummary(_)),
             "branch-summary result",
         ),
     }
@@ -348,7 +352,7 @@ fn validate_tool_start(
         tool_name,
         result_entry_id,
         ..
-    } = &record.record
+    } = record.record.as_ref()
     else {
         return Ok(());
     };
@@ -368,7 +372,7 @@ fn validate_tool_start(
             ),
         ));
     };
-    let SessionEntry::Message(message_entry) = &assistant_entry.entry else {
+    let SessionEntry::Message(message_entry) = assistant_entry.entry.as_ref() else {
         return Err(corruption(
             RecordLogCorruptionReason::ToolCallMismatch,
             format!(
@@ -408,7 +412,7 @@ fn validate_tool_start(
         entries_by_id,
         result_entry_id,
         |entry| {
-            let SessionEntry::Message(message_entry) = &entry.entry else {
+            let SessionEntry::Message(message_entry) = entry.entry.as_ref() else {
                 return false;
             };
             matches!(
@@ -425,7 +429,7 @@ fn validate_deferred_handles<'a>(
     entries: impl IntoIterator<Item = &'a SessionRecord>,
 ) -> Result<(), RecordLogCorruption> {
     for entry in entries {
-        let SessionEntry::Message(message_entry) = &entry.entry else {
+        let SessionEntry::Message(message_entry) = entry.entry.as_ref() else {
             continue;
         };
         if matches!(
@@ -450,7 +454,7 @@ fn validate_operation_result(
     deferred_targets: &HashMap<&str, &ProvisionedEntry>,
     record: &LaneRecord,
 ) -> Result<(), RecordLogCorruption> {
-    let LaneRecordEntry::OperationStarted { intent, .. } = &record.record else {
+    let LaneRecordEntry::OperationStarted { intent, .. } = record.record.as_ref() else {
         return Ok(());
     };
     match intent {
@@ -473,7 +477,7 @@ fn validate_operation_result(
         } => validate_result_entry(
             entries_by_id,
             result_entry_id,
-            |entry| matches!(entry.entry, SessionEntry::Compaction(_)),
+            |entry| matches!(entry.entry.as_ref(), SessionEntry::Compaction(_)),
             "manual compaction",
         ),
         OperationIntent::Navigation {
@@ -482,7 +486,7 @@ fn validate_operation_result(
             Some(summary_entry_id) => validate_result_entry(
                 entries_by_id,
                 summary_entry_id,
-                |entry| matches!(entry.entry, SessionEntry::BranchSummary(_)),
+                |entry| matches!(entry.entry.as_ref(), SessionEntry::BranchSummary(_)),
                 "navigation summary",
             ),
             None => Ok(()),
@@ -502,7 +506,7 @@ pub fn validate_record_log(input: &RecordLogSlice) -> Result<(), RecordLogCorrup
     let entries_by_id = input
         .entries
         .iter()
-        .map(|entry| (entry.id.as_str(), entry))
+        .map(|entry| (entry.id.as_str(), entry.as_ref()))
         .collect::<HashMap<_, _>>();
     validate_deferred_handles(entries_by_id.values().copied())?;
 
@@ -516,15 +520,18 @@ pub fn validate_record_log(input: &RecordLogSlice) -> Result<(), RecordLogCorrup
     records.sort_by_key(|record| record.seq);
     let deferred_targets = records
         .iter()
-        .filter_map(|record| match &record.record {
+        .filter_map(|record| match record.record.as_ref() {
             LaneRecordEntry::WriteDeferred { target, .. } => Some((target.id.as_str(), target)),
             _ => None,
         })
         .collect::<HashMap<_, _>>();
 
     for record in records {
-        if matches!(record.record, LaneRecordEntry::OperationStarted { .. }) {
-            starts.insert(record.id.clone(), record);
+        if matches!(
+            record.record.as_ref(),
+            LaneRecordEntry::OperationStarted { .. }
+        ) {
+            starts.insert(record.id.clone(), record.as_ref());
             validate_operation_result(&entries_by_id, &deferred_targets, record)?;
             continue;
         }
@@ -550,7 +557,7 @@ pub fn validate_record_log(input: &RecordLogSlice) -> Result<(), RecordLogCorrup
             }
         }
 
-        match &record.record {
+        match record.record.as_ref() {
             LaneRecordEntry::OperationFinished { run_id, .. } => {
                 finished_at.insert(run_id.clone(), record.seq);
             }
@@ -565,7 +572,7 @@ pub fn validate_record_log(input: &RecordLogSlice) -> Result<(), RecordLogCorrup
                     &entries_by_id,
                 )?;
                 validate_attempt_result(&entries_by_id, record)?;
-                latest_attempt.insert(run_id.clone(), record);
+                latest_attempt.insert(run_id.clone(), record.as_ref());
             }
             LaneRecordEntry::ToolStarted { .. } => {
                 validate_tool_start(record, &entries_by_id, &mut tool_invocations)?;
@@ -586,7 +593,7 @@ pub fn validate_record_log(input: &RecordLogSlice) -> Result<(), RecordLogCorrup
                         format!("{queue:?} item {} was enqueued after abort", target.id),
                     ));
                 }
-                queue_enqueues.insert(target.id.clone(), record);
+                queue_enqueues.insert(target.id.clone(), record.as_ref());
                 validate_exact_provisioned_entry(
                     &entries_by_id,
                     deferred_targets
@@ -601,7 +608,7 @@ pub fn validate_record_log(input: &RecordLogSlice) -> Result<(), RecordLogCorrup
                     let LaneRecordEntry::QueueEnqueued {
                         run_id: enqueue_run_id,
                         ..
-                    } = &enqueue.record
+                    } = enqueue.record.as_ref()
                     else {
                         return false;
                     };
@@ -631,25 +638,29 @@ pub fn validate_record_log(input: &RecordLogSlice) -> Result<(), RecordLogCorrup
 
 fn derive_effective_configuration(input: &LaneReductionInput) -> EffectiveLaneConfiguration {
     let mut configuration = input.defaults.clone();
-    let mut entries_by_id = HashMap::<String, SessionRecord>::new();
+    let mut entries_by_id = HashMap::<String, SharedSessionRecord>::new();
     for entry in input.configuration_entries.iter().chain(&input.own_entries) {
-        entries_by_id.insert(entry.id.clone(), entry.clone());
+        entries_by_id.insert(entry.id.clone(), Arc::clone(entry));
     }
     let mut entries = entries_by_id.into_values().collect::<Vec<_>>();
     entries.sort_by_key(|entry| entry.seq);
     for entry in entries {
-        match entry.entry {
+        match entry.entry.as_ref() {
             SessionEntry::ModelChange(change) => {
                 configuration.model = SessionModel {
-                    provider: change.provider,
-                    model_id: change.model_id,
+                    provider: change.provider.clone(),
+                    model_id: change.model_id.clone(),
                 };
             }
             SessionEntry::ThinkingLevelChange(change) => {
-                configuration.thinking_level = change.thinking_level;
+                configuration
+                    .thinking_level
+                    .clone_from(&change.thinking_level);
             }
             SessionEntry::ActiveToolsChange(change) => {
-                configuration.active_tool_names = change.active_tool_names;
+                configuration
+                    .active_tool_names
+                    .clone_from(&change.active_tool_names);
             }
             SessionEntry::Message(message) => {
                 if let Some(Message::Assistant(assistant)) = message.message.as_standard() {
@@ -669,10 +680,10 @@ fn derive_effective_configuration(input: &LaneReductionInput) -> EffectiveLaneCo
     configuration
 }
 
-fn derive_newest_own(entry: Option<&SessionRecord>) -> Option<NewestOwnEntryState> {
+fn derive_newest_own(entry: Option<&SharedSessionRecord>) -> Option<NewestOwnEntryState> {
     let entry = entry?;
     let entry_type = entry.entry.entry_type();
-    let SessionEntry::Message(message_entry) = &entry.entry else {
+    let SessionEntry::Message(message_entry) = entry.entry.as_ref() else {
         return Some(NewestOwnEntryState {
             entry_id: entry.id.clone(),
             entry_type,
@@ -695,13 +706,13 @@ fn derive_newest_own(entry: Option<&SessionRecord>) -> Option<NewestOwnEntryStat
 
 fn derive_tool_batch(
     operation_id: &str,
-    records: &[&LaneRecord],
-    own_entries: &[SessionRecord],
+    records: &[&SharedLaneRecord],
+    own_entries: &[SharedSessionRecord],
     entries_by_id: &HashMap<&str, &SessionRecord>,
     deferred_write_ids: &HashSet<&str>,
-) -> Option<ToolBatchState> {
-    let (assistant_entry, assistant) = own_entries.iter().rev().find_map(|entry| {
-        let SessionEntry::Message(message_entry) = &entry.entry else {
+) -> Result<Option<ToolBatchState>, RecordLogCorruption> {
+    let Some((assistant_entry, assistant)) = own_entries.iter().rev().find_map(|entry| {
+        let SessionEntry::Message(message_entry) = entry.entry.as_ref() else {
             return None;
         };
         let Some(Message::Assistant(assistant)) = message_entry.message.as_standard() else {
@@ -712,27 +723,27 @@ fn derive_tool_batch(
             .iter()
             .any(|content| matches!(content, pi_core::ContentBlock::ToolCall(_)))
             .then_some((entry, assistant))
-    })?;
-    let tool_calls = assistant
-        .content
-        .iter()
-        .filter_map(|content| match content {
-            pi_core::ContentBlock::ToolCall(call) => Some(call.clone()),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    let mut starts = HashMap::<usize, &LaneRecord>::new();
+    }) else {
+        return Ok(None);
+    };
+    let mut tool_calls = Vec::new();
+    for content in &assistant.content {
+        if let pi_core::ContentBlock::ToolCall(call) = content {
+            tool_calls.push(call.clone());
+        }
+    }
+    let mut starts = HashMap::<usize, &SharedLaneRecord>::new();
     for record in records {
         if let LaneRecordEntry::ToolStarted {
             run_id,
             assistant_entry_id,
             tool_index,
             ..
-        } = &record.record
+        } = record.record.as_ref()
             && run_id == operation_id
             && assistant_entry_id == &assistant_entry.id
         {
-            starts.insert(*tool_index, record);
+            starts.insert(*tool_index, *record);
         }
     }
 
@@ -744,7 +755,7 @@ fn derive_tool_batch(
             let started_result = started.and_then(|record| {
                 let LaneRecordEntry::ToolStarted {
                     result_entry_id, ..
-                } = &record.record
+                } = record.record.as_ref()
                 else {
                     return None;
                 };
@@ -756,7 +767,7 @@ fn derive_tool_batch(
                 {
                     return false;
                 }
-                let SessionEntry::Message(message_entry) = &entry.entry else {
+                let SessionEntry::Message(message_entry) = entry.entry.as_ref() else {
                     return false;
                 };
                 matches!(
@@ -764,8 +775,8 @@ fn derive_tool_batch(
                     Some(Message::ToolResult(result)) if result.tool_call_id == tool_call.id
                 )
             });
-            let result = started_result.or(blocked_result);
-            let terminate = result.and_then(|entry| match &entry.entry {
+            let result = started_result.or(blocked_result.map(Arc::as_ref));
+            let terminate = result.and_then(|entry| match entry.entry.as_ref() {
                 SessionEntry::Message(message) if message.terminate => Some(true),
                 _ => None,
             });
@@ -778,12 +789,12 @@ fn derive_tool_batch(
             }
         })
         .collect::<Vec<_>>();
-    Some(ToolBatchState {
+    Ok(Some(ToolBatchState {
         assistant_entry_id: assistant_entry.id.clone(),
         truncated: assistant.stop_reason == StopReason::Length,
         unresolved: calls.iter().any(|call| !call.result_exists),
         calls,
-    })
+    }))
 }
 
 /// Purely reconstructs one lane's orchestration state from bounded inputs.
@@ -804,7 +815,7 @@ pub fn reduce_lane_state(
 pub fn reduce_lane_operation(
     slice: &RecordLogSlice,
     leaf_id: Option<&str>,
-    own_entries: &[SessionRecord],
+    own_entries: &[SharedSessionRecord],
 ) -> Result<(LaneState, Option<TerminalFailureState>), RecordLogCorruption> {
     validate_record_log(slice)?;
 
@@ -814,15 +825,15 @@ pub fn reduce_lane_operation(
     own_entries.sort_by_key(|entry| entry.seq);
     let mut entries_by_id = HashMap::<&str, &SessionRecord>::new();
     for entry in &slice.entries {
-        entries_by_id.insert(entry.id.as_str(), entry);
+        entries_by_id.insert(entry.id.as_str(), entry.as_ref());
     }
     for entry in &own_entries {
-        entries_by_id.insert(entry.id.as_str(), entry);
+        entries_by_id.insert(entry.id.as_str(), entry.as_ref());
     }
 
     let cancelled_queue_ids = records
         .iter()
-        .filter_map(|record| match &record.record {
+        .filter_map(|record| match record.record.as_ref() {
             LaneRecordEntry::QueueCancelled { entry_id, .. } => Some(entry_id.as_str()),
             _ => None,
         })
@@ -830,7 +841,7 @@ pub fn reduce_lane_operation(
     let pending_queue_records = records
         .iter()
         .copied()
-        .filter(|record| match &record.record {
+        .filter(|record| match record.record.as_ref() {
             LaneRecordEntry::QueueEnqueued { target, .. } => {
                 !entries_by_id.contains_key(target.id.as_str())
                     && !cancelled_queue_ids.contains(target.id.as_str())
@@ -841,7 +852,7 @@ pub fn reduce_lane_operation(
 
     let started = slice.open_operations.first();
     let captured_initial_message_ids = started
-        .and_then(|record| match &record.record {
+        .and_then(|record| match record.record.as_ref() {
             LaneRecordEntry::OperationStarted {
                 intent:
                     OperationIntent::Run {
@@ -859,7 +870,7 @@ pub fn reduce_lane_operation(
         .unwrap_or_default();
     let pending_next_run = pending_queue_records
         .iter()
-        .filter_map(|record| match &record.record {
+        .filter_map(|record| match record.record.as_ref() {
             LaneRecordEntry::QueueEnqueued {
                 queue: QueueKind::NextRun,
                 target,
@@ -880,7 +891,7 @@ pub fn reduce_lane_operation(
             None,
         ));
     };
-    let LaneRecordEntry::OperationStarted { intent, .. } = &started.record else {
+    let LaneRecordEntry::OperationStarted { intent, .. } = started.record.as_ref() else {
         return Err(corruption(
             RecordLogCorruptionReason::UnknownOperation,
             "open operation projection does not contain an operation start",
@@ -891,22 +902,28 @@ pub fn reduce_lane_operation(
         .iter()
         .copied()
         .filter(|record| {
-            matches!(record.record, LaneRecordEntry::OperationStarted { .. })
-                .then_some(record.id.as_str())
-                .or_else(|| record.record.run_id())
+            matches!(
+                record.record.as_ref(),
+                LaneRecordEntry::OperationStarted { .. }
+            )
+            .then_some(record.id.as_str())
+            .or_else(|| record.record.run_id())
                 == Some(started.id.as_str())
         })
         .collect::<Vec<_>>();
-    let aborting = operation_records
-        .iter()
-        .any(|record| matches!(record.record, LaneRecordEntry::AbortRequested { .. }));
+    let aborting = operation_records.iter().any(|record| {
+        matches!(
+            record.record.as_ref(),
+            LaneRecordEntry::AbortRequested { .. }
+        )
+    });
     let pending_for_queue = |queue: QueueKind| {
         if aborting {
             return Vec::new();
         }
         pending_queue_records
             .iter()
-            .filter_map(|record| match &record.record {
+            .filter_map(|record| match record.record.as_ref() {
                 LaneRecordEntry::QueueEnqueued {
                     queue: candidate,
                     run_id: Some(run_id),
@@ -920,7 +937,7 @@ pub fn reduce_lane_operation(
     let pending_follow_up = pending_for_queue(QueueKind::FollowUp);
     let pending_writes = operation_records
         .iter()
-        .filter_map(|record| match &record.record {
+        .filter_map(|record| match record.record.as_ref() {
             LaneRecordEntry::WriteDeferred { target, .. }
                 if !entries_by_id.contains_key(target.id.as_str()) =>
             {
@@ -943,7 +960,7 @@ pub fn reduce_lane_operation(
     let newest_attempt = operation_records
         .iter()
         .rev()
-        .find(|record| matches!(record.record, LaneRecordEntry::StepAttempt { .. }))
+        .find(|record| matches!(record.record.as_ref(), LaneRecordEntry::StepAttempt { .. }))
         .copied();
     let step = newest_attempt.and_then(|record| {
         let (_, kind, attempts, result_entry_id, compaction_reason) = step_attempt(record)?;
@@ -965,7 +982,7 @@ pub fn reduce_lane_operation(
         consumed_input_ids.extend(initial_messages.iter().map(|target| target.id.as_str()));
     }
     for record in &operation_records {
-        if let LaneRecordEntry::QueueEnqueued { queue, target, .. } = &record.record
+        if let LaneRecordEntry::QueueEnqueued { queue, target, .. } = record.record.as_ref()
             && *queue != QueueKind::NextRun
         {
             consumed_input_ids.insert(target.id.as_str());
@@ -974,12 +991,12 @@ pub fn reduce_lane_operation(
     let newest_consumed_input_sequence = consumed_input_ids
         .iter()
         .filter_map(|id| entries_by_id.get(id).copied())
-        .filter(|entry| matches!(entry.entry, SessionEntry::Message(_)))
+        .filter(|entry| matches!(entry.entry.as_ref(), SessionEntry::Message(_)))
         .map(|entry| entry.seq)
         .max();
     let overflow_recovery_used = operation_records.iter().any(|record| {
         matches!(
-            &record.record,
+            record.record.as_ref(),
             LaneRecordEntry::StepAttempt {
                 step: StepKind::Compaction,
                 compaction_reason: Some(CompactionReason::Overflow),
@@ -990,17 +1007,21 @@ pub fn reduce_lane_operation(
 
     let newest_own_entry = own_entries.last();
     let newest_own = derive_newest_own(newest_own_entry);
-    let deferred = newest_own_entry.and_then(|entry| {
-        let SessionEntry::Message(message_entry) = &entry.entry else {
-            return None;
-        };
-        match message_entry.message.as_standard() {
-            Some(Message::Assistant(message)) if message.stop_reason == StopReason::Deferred => {
-                message.deferred.clone()
+    let deferred = newest_own_entry
+        .and_then(|entry| {
+            let SessionEntry::Message(message_entry) = entry.entry.as_ref() else {
+                return None;
+            };
+            match message_entry.message.as_standard() {
+                Some(Message::Assistant(message))
+                    if message.stop_reason == StopReason::Deferred =>
+                {
+                    message.deferred.as_ref()
+                }
+                _ => None,
             }
-            _ => None,
-        }
-    });
+        })
+        .cloned();
     let targets = match intent {
         OperationIntent::Compaction {
             result_entry_id, ..
@@ -1024,13 +1045,13 @@ pub fn reduce_lane_operation(
 
     let deferred_write_ids = operation_records
         .iter()
-        .filter_map(|record| match &record.record {
+        .filter_map(|record| match record.record.as_ref() {
             LaneRecordEntry::WriteDeferred { target, .. } => Some(target.id.as_str()),
             _ => None,
         })
         .collect::<HashSet<_>>();
     let terminal_failure = newest_own_entry.and_then(|entry| {
-        let SessionEntry::Message(message_entry) = &entry.entry else {
+        let SessionEntry::Message(message_entry) = entry.entry.as_ref() else {
             return None;
         };
         let Some(Message::Assistant(message)) = message_entry.message.as_standard() else {
@@ -1043,13 +1064,13 @@ pub fn reduce_lane_operation(
         }
         let produced_by_step = operation_records.iter().any(|record| {
             matches!(
-                &record.record,
+                record.record.as_ref(),
                 LaneRecordEntry::StepAttempt { result_entry_id, .. } if result_entry_id == &entry.id
             )
         });
         let produced_by_usage = operation_records.iter().any(|record| {
             matches!(
-                &record.record,
+                record.record.as_ref(),
                 LaneRecordEntry::Usage(usage)
                     if matches!(
                         &usage.attribution,
@@ -1060,7 +1081,7 @@ pub fn reduce_lane_operation(
         let produced_after_deferred = own_entries
             .get(own_entries.len().saturating_sub(2))
             .is_some_and(|previous| {
-                let SessionEntry::Message(previous_message) = &previous.entry else {
+                let SessionEntry::Message(previous_message) = previous.entry.as_ref() else {
                     return false;
                 };
                 matches!(
@@ -1077,7 +1098,7 @@ pub fn reduce_lane_operation(
                 } else {
                     TerminalFailureSource::DeferredFetch
                 },
-                message: message.as_ref().clone(),
+                message: Arc::clone(message),
             }
         })
     });
@@ -1087,7 +1108,8 @@ pub fn reduce_lane_operation(
         &own_entries,
         &entries_by_id,
         &deferred_write_ids,
-    );
+    )?;
+    let intent = intent.clone();
 
     Ok((
         LaneState {
@@ -1096,7 +1118,7 @@ pub fn reduce_lane_operation(
             operation: Some(LaneOperationState {
                 id: started.id.clone(),
                 kind: intent.kind(),
-                intent: intent.clone(),
+                intent,
                 aborting,
                 step,
                 tool_batch,
@@ -1121,17 +1143,24 @@ mod tests {
         AssistantMessage, ContentBlock, DeferredHandle, ModelId, ProviderId, StopReason,
         TextContent, ToolCall, ToolCallId, ToolResultMessage, Usage, UserMessage,
     };
-    use serde_json::{Map, json};
+    use serde_json::{Value, json};
 
     use super::*;
     use crate::history::{
-        ActiveToolsEntry, MessageEntry, ModelChangeEntry, OperationOutcome, ToolReplay,
+        ActiveToolsEntry, AgentMessage, MessageEntry, ModelChangeEntry, OperationOutcome,
+        ToolReplay,
     };
+
+    fn agent_message(message: Message) -> AgentMessage {
+        AgentMessage::from_message(message).unwrap()
+    }
 
     fn user_target(id: &str, text: &str) -> ProvisionedEntry {
         ProvisionedEntry {
             id: id.to_string(),
-            entry: SessionEntry::message(Message::User(UserMessage::text(text, 1))),
+            entry: Arc::new(SessionEntry::message(agent_message(Message::User(
+                UserMessage::text(text, 1),
+            )))),
         }
     }
 
@@ -1176,35 +1205,36 @@ mod tests {
     ) -> ProvisionedEntry {
         ProvisionedEntry {
             id: id.to_string(),
-            entry: SessionEntry::message(assistant_message(
+            entry: Arc::new(SessionEntry::message(agent_message(assistant_message(
                 content,
                 stop_reason,
                 stop_reason == StopReason::Deferred,
-            )),
+            )))),
         }
     }
 
-    fn persisted(target: &ProvisionedEntry, seq: u64, parent: Option<&str>) -> SessionRecord {
-        SessionRecord {
+    fn persisted(target: &ProvisionedEntry, seq: u64, parent: Option<&str>) -> SharedSessionRecord {
+        Arc::new(SessionRecord {
             id: target.id.clone(),
             seq,
             parent_id: parent.map(str::to_string),
             timestamp_ms: i64::try_from(seq).unwrap(),
-            entry: target.entry.clone(),
-        }
+            entry: Arc::clone(&target.entry),
+            raw: None,
+        })
     }
 
-    fn lane_record(id: &str, seq: u64, record: LaneRecordEntry) -> LaneRecord {
-        LaneRecord {
+    fn lane_record(id: &str, seq: u64, record: LaneRecordEntry) -> SharedLaneRecord {
+        Arc::new(LaneRecord {
             id: id.to_string(),
             seq,
             lane: "main".to_string(),
             timestamp_ms: i64::try_from(seq).unwrap(),
-            record,
-        }
+            record: Arc::new(record),
+        })
     }
 
-    fn run_started(seq: u64, initial_messages: Vec<ProvisionedEntry>) -> LaneRecord {
+    fn run_started(seq: u64, initial_messages: Vec<ProvisionedEntry>) -> SharedLaneRecord {
         lane_record(
             "run-1",
             seq,
@@ -1227,7 +1257,7 @@ mod tests {
         attempt: u32,
         result_entry_id: &str,
         compaction_reason: Option<CompactionReason>,
-    ) -> LaneRecord {
+    ) -> SharedLaneRecord {
         lane_record(
             id,
             seq,
@@ -1241,7 +1271,7 @@ mod tests {
         )
     }
 
-    fn queue(id: &str, seq: u64, queue: QueueKind, target: ProvisionedEntry) -> LaneRecord {
+    fn queue(id: &str, seq: u64, queue: QueueKind, target: ProvisionedEntry) -> SharedLaneRecord {
         lane_record(
             id,
             seq,
@@ -1253,10 +1283,10 @@ mod tests {
         )
     }
 
-    fn slice(records: Vec<LaneRecord>, entries: Vec<SessionRecord>) -> RecordLogSlice {
+    fn slice(records: Vec<SharedLaneRecord>, entries: Vec<SharedSessionRecord>) -> RecordLogSlice {
         let finished = records
             .iter()
-            .filter_map(|record| match &record.record {
+            .filter_map(|record| match record.record.as_ref() {
                 LaneRecordEntry::OperationFinished { run_id, .. } => Some(run_id.as_str()),
                 _ => None,
             })
@@ -1264,8 +1294,10 @@ mod tests {
         let mut open_operations = records
             .iter()
             .filter(|record| {
-                matches!(record.record, LaneRecordEntry::OperationStarted { .. })
-                    && !finished.contains(record.id.as_str())
+                matches!(
+                    record.record.as_ref(),
+                    LaneRecordEntry::OperationStarted { .. }
+                ) && !finished.contains(record.id.as_str())
             })
             .cloned()
             .collect::<Vec<_>>();
@@ -1280,6 +1312,47 @@ mod tests {
 
     fn assert_corruption(input: RecordLogSlice, expected: RecordLogCorruptionReason) {
         assert_eq!(validate_record_log(&input).unwrap_err().reason, expected);
+    }
+
+    fn reduce_slice(slice: RecordLogSlice) -> Result<(), RecordLogCorruption> {
+        let own_entries = slice.entries.clone();
+        let leaf_id = own_entries.last().map(|entry| entry.id.clone());
+        reduce_lane_state(&LaneReductionInput {
+            slice,
+            leaf_id,
+            own_entries,
+            configuration_entries: Vec::new(),
+            defaults: EffectiveLaneConfiguration {
+                model: SessionModel {
+                    provider: ProviderId::new("default"),
+                    model_id: ModelId::new("default"),
+                },
+                thinking_level: "off".to_string(),
+                active_tool_names: Vec::new(),
+            },
+        })
+        .map(|_| ())
+    }
+
+    fn nested_json(depth: usize) -> Value {
+        (0..depth).fold(Value::Null, |value, _| Value::Array(vec![value]))
+    }
+
+    fn deferred_target(id: &str, data: Value) -> ProvisionedEntry {
+        let mut message = assistant_message(Vec::new(), StopReason::Deferred, true);
+        let Message::Assistant(assistant) = &mut message else {
+            unreachable!()
+        };
+        Arc::get_mut(assistant)
+            .unwrap()
+            .deferred
+            .as_mut()
+            .unwrap()
+            .data = Some(crate::test_raw_json(data));
+        ProvisionedEntry {
+            id: id.to_string(),
+            entry: Arc::new(SessionEntry::message(agent_message(message))),
+        }
     }
 
     #[test]
@@ -1439,7 +1512,7 @@ mod tests {
             vec![ContentBlock::ToolCall(ToolCall::new(
                 "call-1",
                 "tool-1",
-                json!({}),
+                crate::test_raw_json(json!({})),
             ))],
             StopReason::ToolUse,
         );
@@ -1454,7 +1527,7 @@ mod tests {
                     tool_index: 0,
                     tool_call_id: call_id.to_string(),
                     tool_name: "tool-1".to_string(),
-                    effective_args: Map::new(),
+                    effective_args: crate::test_raw_json(json!({})),
                     result_entry_id: result_id.to_string(),
                     replay: ToolReplay::Never,
                 },
@@ -1493,11 +1566,11 @@ mod tests {
         );
         let invalid_deferred = ProvisionedEntry {
             id: "deferred".to_string(),
-            entry: SessionEntry::message(assistant_message(
+            entry: Arc::new(SessionEntry::message(agent_message(assistant_message(
                 Vec::new(),
                 StopReason::Deferred,
                 false,
-            )),
+            )))),
         };
         assert_corruption(
             slice(
@@ -1506,6 +1579,69 @@ mod tests {
             ),
             RecordLogCorruptionReason::InvalidDeferredHandle,
         );
+    }
+
+    #[test]
+    fn reducer_owned_deep_raw_values_are_stack_safe() {
+        let raw_depth = 100_000;
+        let valid_depth = 512;
+        let mut resume = String::with_capacity(raw_depth * 2 + 10);
+        resume.push_str("{\"deep\":");
+        resume.extend(std::iter::repeat_n('[', raw_depth));
+        resume.push('0');
+        resume.extend(std::iter::repeat_n(']', raw_depth));
+        resume.push('}');
+        let resume = pi_core::json::parse_raw_value(resume.as_bytes()).unwrap();
+
+        let operation = lane_record(
+            "run-1",
+            1,
+            LaneRecordEntry::OperationStarted {
+                source_leaf_id: None,
+                intent: OperationIntent::Run {
+                    original_prompt: Vec::new(),
+                    initial_messages: Vec::new(),
+                    system_prompt_override: None,
+                    resume_data: Some(resume),
+                },
+            },
+        );
+        reduce_slice(slice(vec![operation], Vec::new())).unwrap();
+
+        let assistant_tools = assistant_target(
+            "assistant-tools",
+            vec![ContentBlock::ToolCall(ToolCall::new(
+                "call-1",
+                "tool-1",
+                crate::test_raw_json(nested_json(valid_depth)),
+            ))],
+            StopReason::ToolUse,
+        );
+        reduce_slice(slice(
+            vec![
+                run_started(1, Vec::new()),
+                attempt(
+                    "attempt",
+                    2,
+                    StepKind::Assistant,
+                    1,
+                    &assistant_tools.id,
+                    None,
+                ),
+            ],
+            vec![persisted(&assistant_tools, 3, None)],
+        ))
+        .unwrap();
+
+        let deferred = deferred_target("deferred", nested_json(valid_depth));
+        reduce_slice(slice(
+            vec![
+                run_started(1, Vec::new()),
+                attempt("attempt", 2, StepKind::Assistant, 1, &deferred.id, None),
+            ],
+            vec![persisted(&deferred, 3, None)],
+        ))
+        .unwrap();
     }
 
     #[test]
@@ -1554,25 +1690,27 @@ mod tests {
             ),
         ];
         let configuration_entries = vec![
-            SessionRecord {
+            Arc::new(SessionRecord {
                 id: "model".to_string(),
                 seq: 1,
                 parent_id: None,
                 timestamp_ms: 1,
-                entry: SessionEntry::ModelChange(ModelChangeEntry {
+                entry: Arc::new(SessionEntry::ModelChange(ModelChangeEntry {
                     provider: ProviderId::new("persisted"),
                     model_id: ModelId::new("model"),
-                }),
-            },
-            SessionRecord {
+                })),
+                raw: None,
+            }),
+            Arc::new(SessionRecord {
                 id: "tools".to_string(),
                 seq: 2,
                 parent_id: Some("model".to_string()),
                 timestamp_ms: 2,
-                entry: SessionEntry::ActiveToolsChange(ActiveToolsEntry {
+                entry: Arc::new(SessionEntry::ActiveToolsChange(ActiveToolsEntry {
                     active_tool_names: vec!["read".to_string()],
-                }),
-            },
+                })),
+                raw: None,
+            }),
         ];
         let result = reduce_lane_state(&LaneReductionInput {
             slice: slice(records, own_entries.clone()),
@@ -1622,14 +1760,14 @@ mod tests {
             vec![ContentBlock::ToolCall(ToolCall::new(
                 "call-1",
                 "tool-1",
-                json!({}),
+                crate::test_raw_json(json!({})),
             ))],
             StopReason::ToolUse,
         );
         let tool_result = ProvisionedEntry {
             id: "tool-result".to_string(),
-            entry: SessionEntry::Message(MessageEntry {
-                message: Message::tool_result(ToolResultMessage {
+            entry: Arc::new(SessionEntry::Message(MessageEntry {
+                message: agent_message(Message::tool_result(ToolResultMessage {
                     duration_ms: None,
                     tool_call_id: ToolCallId::new("call-1"),
                     tool_name: "tool-1".to_string(),
@@ -1639,10 +1777,9 @@ mod tests {
                     added_tool_names: None,
                     is_error: false,
                     timestamp_ms: 1,
-                })
-                .into(),
+                })),
                 terminate: true,
-            }),
+            })),
         };
         let start = run_started(1, Vec::new());
         let records = vec![
@@ -1664,7 +1801,7 @@ mod tests {
                     tool_index: 0,
                     tool_call_id: "call-1".to_string(),
                     tool_name: "tool-1".to_string(),
-                    effective_args: Map::new(),
+                    effective_args: crate::test_raw_json(json!({})),
                     result_entry_id: tool_result.id.clone(),
                     replay: ToolReplay::Never,
                 },

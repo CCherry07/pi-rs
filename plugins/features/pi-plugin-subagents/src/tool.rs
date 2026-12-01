@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -6,7 +7,7 @@ use pi_core::{
 };
 use pi_plugin::{IsolatedSessionRequest, Tool, ToolContext, ToolError, ToolUpdateSink};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 
 use crate::catalog::SubagentCatalog;
 use crate::launch_context::{ForkTurns, LaunchContext};
@@ -14,6 +15,7 @@ use crate::launch_plan::SubagentLaunchPlan;
 use crate::runtime::{
     AgentSnapshot, SubagentRuntime, WaitEvaluation, WaitMode, result_with_details,
 };
+use crate::{parse_json, raw_json};
 
 #[derive(Clone, Copy)]
 pub(crate) enum AgentToolKind {
@@ -175,19 +177,21 @@ impl Tool for AgentTool {
             name: name.to_string(),
             label: label.to_string(),
             description: description.to_string(),
-            parameters: json!({
+            parameters: raw_json(&json!({
                 "type":"object",
                 "properties":properties,
                 "required":required,
                 "additionalProperties":false
-            }),
+            })),
             execution_mode: ToolExecutionMode::Parallel,
             prompt_snippet: None,
             prompt_guidelines: guidelines,
         }
     }
 
-    fn validate_arguments(&self, input: &Value) -> Result<(), ToolError> {
+    fn validate_arguments(&self, input: &Arc<RawValue>) -> Result<(), ToolError> {
+        let input: Value =
+            parse_json(input).map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
         match self.kind {
             AgentToolKind::Spawn => parse::<SpawnInput>(input.clone()).map(|_| ()),
             AgentToolKind::SendMessage => parse::<SendMessageInput>(input.clone()).map(|_| ()),
@@ -204,10 +208,12 @@ impl Tool for AgentTool {
         &self,
         context: ToolContext,
         _tool_call_id: ToolCallId,
-        input: Value,
+        input: Arc<RawValue>,
         updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
         context.signal().check().map_err(|_| ToolError::Aborted)?;
+        let input: Value =
+            parse_json(&input).map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
         match self.kind {
             AgentToolKind::Spawn => self.spawn(context, parse(input)?, updates).await,
             AgentToolKind::SendMessage => self.send(context, parse(input)?),
@@ -262,15 +268,15 @@ impl AgentTool {
                 )
                 .map_err(|error| ToolError::Execution(error.to_string()))?;
             guard.committed = true;
-            updates.send(ToolUpdate {
+            let _ = updates.send(ToolUpdate {
                 content: vec![pi_core::ContentBlock::Text(pi_core::TextContent::new(
                     format!("{} agent queued", profile.name),
                 ))],
-                details: Some(json!({
+                details: Some(raw_json(&json!({
                     "agentId":ticket.id(),
                     "agent":profile.name,
                     "state":"queued"
-                })),
+                }))),
             });
             return Ok(result_with_details(
                 format!(
@@ -308,17 +314,17 @@ impl AgentTool {
             profile.timeout,
         );
         guard.committed = true;
-        updates.send(ToolUpdate {
+        let _ = updates.send(ToolUpdate {
             content: vec![pi_core::ContentBlock::Text(pi_core::TextContent::new(
                 format!("{} agent started", profile.name),
             ))],
-            details: Some(json!({
+            details: Some(raw_json(&json!({
                 "agentId":ticket.id(),
                 "agent":profile.name,
                 "state":"running",
                 "turnId":turn.id().as_str(),
                 "sessionId":child_session_id
-            })),
+            }))),
         });
         Ok(result_with_details(
             format!(
@@ -694,7 +700,8 @@ mod tests {
             4,
             AgentToolKind::Spawn,
         );
-        let properties = &spawn.spec().parameters["properties"];
+        let parameters: Value = serde_json::from_str(spawn.spec().parameters.get()).unwrap();
+        let properties = &parameters["properties"];
         assert!(properties.get("model").is_none());
         assert!(properties.get("thinking").is_none());
 

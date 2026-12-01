@@ -14,7 +14,10 @@ mod usage;
 mod validation;
 mod writer;
 
-pub use jsonl::SessionStore;
+pub(crate) use jsonl::decode_mutation_raw;
+#[cfg(test)]
+pub(crate) use jsonl::decode_session_record;
+pub use jsonl::{IntoJournalMessage, SessionStore, normalize_entry_for_commit};
 pub use reducer::{
     EffectiveLaneConfiguration, LaneOperationState, LaneReductionInput, LaneReductionResult,
     LaneState, LaneStepState, NewestOwnEntryState, OperationTargetState, RecordLogCorruption,

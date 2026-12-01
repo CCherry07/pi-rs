@@ -4,7 +4,12 @@ use async_trait::async_trait;
 use pi_core::{
     AbortHandle, AssistantMessage, AssistantStream, AssistantStreamId, AssistantStreamView,
     ContentBlock, CustomMessageContent, ImageContent, Message, ModelId, PluginId, ProviderId,
-    RunId, StopReason, StreamEvent, TextContent, ToolResultMessage, Usage, UserMessage,
+    RunId, StopReason, StreamEvent, TextContent, ToolCall, ToolCallId, ToolResultMessage, Usage,
+    UserMessage,
+    session::{
+        CompactionPreparation, CompactionSettings, ContextEditEntry, CustomEntry,
+        CustomMessageEntry, FileOperations, SessionEntry, SessionRecord,
+    },
 };
 use pi_js_plugin::{
     ExtensionContextQuery, JsAgentPluginManifest, JsCallbackDispatcher, JsCallbackError,
@@ -14,17 +19,22 @@ use pi_js_plugin::{
     PluginContextScope, execute_context_query,
 };
 use pi_plugin::{
-    AgentSettledEvent, BeforeAgentStartEvent, BeforeProviderRequestEvent, CommandContext,
-    CommandOutcome, InputEvent, InputPatch, InputSource, InputStreamingBehavior, MessageEndEvent,
-    MessageUpdateEvent, ModelsContextAccess, PluginContext, PluginContextEpoch, PluginContextError,
+    AgentHook, AgentPluginContext, AgentSettledEvent, BeforeAgentStartEvent,
+    BeforeProviderRequestEvent, BoundaryState, CommandContext, CommandOutcome, InputEvent,
+    InputPatch, InputSource, InputStreamingBehavior, MessageEndEvent, MessageUpdateEvent,
+    ModelsContextAccess, PluginContext, PluginContextEpoch, PluginContextError,
     PluginContextHandle, PresentationMode, ProviderPluginContext, RegistriesBuilder,
-    SessionContextAccess, TurnEndEvent, TurnStartEvent, UiContextAccess,
+    SessionBoundaryEvent, SessionContextAccess, TurnEndEvent, TurnStartEvent, UiContextAccess,
 };
 use pi_plugin::{
-    SessionBeforeSwitchEvent, SessionDispatchContext, SessionIdentity, SessionPluginContext,
-    SessionStartEvent, SessionStartReason, SessionSwitchReason,
+    SessionBeforeCompactEvent, SessionBeforeSwitchEvent, SessionBeforeTreeEvent,
+    SessionDispatchContext, SessionIdentity, SessionPluginContext, SessionStartEvent,
+    SessionStartReason, SessionSwitchReason, TreePreparation,
 };
 use serde_json::{Value, json};
+
+mod support;
+use support::{raw_json, raw_option_text};
 
 #[derive(Default)]
 struct LifecycleDispatcher {
@@ -514,12 +524,15 @@ async fn dynamic_provider_and_session_hooks_need_no_frozen_callback_manifest() {
                 signal,
             ),
             BeforeProviderRequestEvent {
-                payload: json!({"original": true}),
+                payload: raw_json(json!({"original": true})),
             },
         )
         .await
         .unwrap();
-    assert_eq!(provider_result, Some(json!({"dynamic": true})));
+    assert_eq!(
+        raw_option_text(provider_result.as_ref()),
+        Some(r#"{"dynamic":true}"#)
+    );
 
     let (driver, _) = RegistriesBuilder::new()
         .register_plugins(generation.plugins())
@@ -672,7 +685,7 @@ async fn before_agent_start_exposes_pi_prompt_and_images_to_javascript() {
                     TextContent::new("second context")
                 )])
                 && second.display
-                && second.details == Some(json!({"order": 2}))
+                && raw_option_text(second.details.as_ref()) == Some(r#"{"order":2}"#)
     ));
 
     let invocations = dispatcher.invocations.lock().unwrap();
@@ -744,24 +757,25 @@ async fn one_javascript_source_shares_one_plugin_across_agent_and_session_hooks(
     );
 
     let provider = &generation.provider_plugins()[0];
+    let provider_patch = provider
+        .before_provider_request(
+            ProviderPluginContext::unavailable_for_testing(
+                PluginId::new("extension"),
+                3,
+                ProviderId::new("provider"),
+                ModelId::new("model"),
+                "/workspace".into(),
+                signal,
+            ),
+            BeforeProviderRequestEvent {
+                payload: raw_json(json!({ "model": "original" })),
+            },
+        )
+        .await
+        .unwrap();
     assert_eq!(
-        provider
-            .before_provider_request(
-                ProviderPluginContext::unavailable_for_testing(
-                    PluginId::new("extension"),
-                    3,
-                    ProviderId::new("provider"),
-                    ModelId::new("model"),
-                    "/workspace".into(),
-                    signal,
-                ),
-                BeforeProviderRequestEvent {
-                    payload: json!({ "model": "original" }),
-                },
-            )
-            .await
-            .unwrap(),
-        Some(json!({ "model": "rewritten" }))
+        raw_option_text(provider_patch.as_ref()),
+        Some(r#"{"model":"rewritten"}"#)
     );
 
     generation.plugins()[0]
@@ -1042,6 +1056,34 @@ async fn observer_hooks_share_one_generation_batch_and_one_compact_stream_encodi
     }));
 }
 
+fn nested_value(depth: usize) -> Value {
+    (0..depth).fold(json!("leaf"), |value, _| Value::Array(vec![value]))
+}
+
+fn deep_custom_record(id: &str, depth: usize) -> Arc<SessionRecord> {
+    Arc::new(SessionRecord {
+        id: id.to_string(),
+        seq: 1,
+        parent_id: None,
+        timestamp_ms: 42,
+        entry: Arc::new(SessionEntry::Custom(CustomEntry {
+            custom_type: "deep".to_string(),
+            data: Some(raw_json(nested_value(depth))),
+        })),
+        raw: None,
+    })
+}
+
+fn assert_nested_leaf(mut value: &Value, depth: usize) {
+    for _ in 0..depth {
+        value = value
+            .as_array()
+            .and_then(|values| values.first())
+            .expect("one nested array level");
+    }
+    assert_eq!(value.as_str(), Some("leaf"));
+}
+
 struct BoundaryDispatcher;
 #[async_trait]
 impl JsCallbackDispatcher for BoundaryDispatcher {
@@ -1097,6 +1139,250 @@ impl JsCallbackDispatcher for BoundaryDispatcher {
     }
 }
 
+#[test]
+fn boundary_draft_constructors_keep_javascript_wire_objects() {
+    let drafts = vec![
+        pi_plugin::SessionBoundaryDraft::custom(CustomEntry {
+            custom_type: "fixture".into(),
+            data: Some(raw_json(json!({"answer": 42}))),
+        }),
+        pi_plugin::SessionBoundaryDraft::custom_message(CustomMessageEntry {
+            custom_type: "notice".into(),
+            content: CustomMessageContent::Text("hello".into()),
+            display: true,
+            details: None,
+        }),
+        pi_plugin::SessionBoundaryDraft::context_edit(ContextEditEntry {
+            target_id: "entry-1".into(),
+            replacement: None,
+        }),
+        pi_plugin::SessionBoundaryDraft::compaction(pi_plugin::BoundaryCompaction {
+            summary: "summary".into(),
+            first_kept_entry_id: None,
+            details: None,
+            usage: None,
+        }),
+    ];
+
+    assert_eq!(
+        serde_json::to_value(drafts).unwrap(),
+        json!([
+            {"type": "custom", "customType": "fixture", "data": {"answer": 42}},
+            {
+                "type": "custom_message",
+                "customType": "notice",
+                "content": "hello",
+                "display": true
+            },
+            {"type": "context_edit", "targetId": "entry-1", "replacement": null},
+            {
+                "type": "compaction",
+                "summary": "summary",
+                "firstKeptEntryId": null,
+                "details": null,
+                "usage": null
+            }
+        ])
+    );
+}
+
+struct DeepLifecycleDispatcher;
+
+#[async_trait]
+impl JsCallbackDispatcher for DeepLifecycleDispatcher {
+    async fn invoke(
+        &self,
+        invocation: JsInvocation,
+        _: PluginContextHandle,
+    ) -> Result<Value, JsCallbackError> {
+        const DEPTH: usize = 1000;
+        let event = &invocation.payload["event"];
+        match invocation.callback_id.as_str() {
+            "deep:turn" => {
+                assert_eq!(event["type"], "turn_end");
+                assert_eq!(event["turnIndex"], 1);
+                assert_eq!(event["messageEntryId"], "message-entry");
+                assert_eq!(event["toolResultEntryIds"], json!(["tool-entry"]));
+                assert_nested_leaf(&event["message"]["content"][1]["arguments"], DEPTH);
+                assert_nested_leaf(&event["toolResults"][0]["details"], DEPTH);
+            }
+            "deep:compact" => {
+                assert_eq!(event["type"], "session_before_compact");
+                assert_eq!(event["reason"], "manual");
+                assert_eq!(event["willRetry"], false);
+                assert!(event["customInstructions"].is_null());
+                assert!(event["preparation"].get("fileOps").is_some());
+                assert!(event["preparation"].get("fileOperations").is_none());
+                assert_eq!(event["branchEntries"][0]["type"], "custom");
+                assert_nested_leaf(&event["branchEntries"][0]["data"], DEPTH);
+            }
+            "deep:tree" => {
+                assert_eq!(event["type"], "session_before_tree");
+                assert_eq!(event["preparation"]["userWantsSummary"], false);
+                assert_eq!(event["preparation"]["replaceInstructions"], false);
+                assert!(event["preparation"]["label"].is_null());
+                assert_eq!(
+                    event["preparation"]["entriesToSummarize"][0]["type"],
+                    "custom"
+                );
+                assert_nested_leaf(
+                    &event["preparation"]["entriesToSummarize"][0]["data"],
+                    DEPTH,
+                );
+            }
+            callback => panic!("unexpected deep lifecycle callback: {callback}"),
+        }
+        Ok(Value::Null)
+    }
+}
+
+#[tokio::test]
+async fn deep_lifecycle_values_cross_the_javascript_adapter() {
+    const DEPTH: usize = 1000;
+    let generation = JsPluginGeneration::prepare(
+        JsGenerationManifest {
+            generation_id: "deep-lifecycle".into(),
+            dynamic_hooks: false,
+            agent_plugins: vec![JsAgentPluginManifest {
+                id: "extension".into(),
+                tools: vec![],
+                commands: vec![],
+                hooks: vec![JsHookManifest {
+                    name: "turn_end".into(),
+                    callback_id: "deep:turn".into(),
+                }],
+            }],
+            provider_plugins: vec![],
+            provider_registrations: vec![],
+            mcp_server_registrations: vec![],
+            session_plugins: vec![JsSessionPluginManifest {
+                id: "extension".into(),
+                hooks: vec![
+                    JsHookManifest {
+                        name: "session_before_compact".into(),
+                        callback_id: "deep:compact".into(),
+                    },
+                    JsHookManifest {
+                        name: "session_before_tree".into(),
+                        callback_id: "deep:tree".into(),
+                    },
+                ],
+            }],
+            diagnostics: vec![],
+        },
+        Arc::new(DeepLifecycleDispatcher),
+    )
+    .unwrap();
+    let (_, signal) = AbortHandle::new();
+
+    let mut message = assistant("deep turn");
+    message.content.push(ContentBlock::ToolCall(ToolCall {
+        id: ToolCallId::new("tool-call"),
+        name: "deep".to_string(),
+        arguments: raw_json(nested_value(DEPTH)),
+        thought_signature: None,
+        namespace: None,
+    }));
+    let turn = TurnEndEvent {
+        boundary: Some(BoundaryState {
+            entries: Vec::new(),
+            continue_run: false,
+            context: pi_plugin::BoundaryContextPreview::default(),
+            outcome: pi_plugin::AgentActivityOutcome::Completed,
+        }),
+        message_entry_id: Some("message-entry".to_string()),
+        tool_result_entry_ids: vec!["tool-entry".to_string()],
+        turn_index: 1,
+        message: Arc::new(message),
+        tool_results: vec![ToolResultMessage {
+            duration_ms: None,
+            tool_call_id: ToolCallId::new("tool-call"),
+            tool_name: "deep".to_string(),
+            content: vec![ContentBlock::Text(TextContent::new("result"))],
+            details: Some(raw_json(nested_value(DEPTH))),
+            usage: None,
+            added_tool_names: None,
+            is_error: false,
+            timestamp_ms: 42,
+        }],
+    };
+    let plugin = &generation.plugins()[0];
+    let agent_context = AgentPluginContext::unavailable_for_testing(
+        PluginId::new("extension"),
+        RunId::new("run"),
+        "/workspace".into(),
+        signal.clone(),
+    );
+    assert_eq!(
+        plugin
+            .boundary_hook_count(agent_context.clone(), AgentHook::TurnEnd, 1)
+            .await
+            .unwrap(),
+        1
+    );
+    plugin
+        .boundary_hook(agent_context, SessionBoundaryEvent::TurnEnd(turn), 1, 0)
+        .await
+        .unwrap();
+    plugin.boundary_hook_finished(1);
+
+    let (driver, _) = RegistriesBuilder::new()
+        .register_plugins(generation.plugins())
+        .unwrap();
+    let dispatch_context = SessionDispatchContext {
+        generation: 1,
+        identity: SessionIdentity {
+            id: "session".to_string(),
+            path: "/sessions/session.jsonl".into(),
+            cwd: "/workspace".into(),
+            parent_session_id: None,
+        },
+    };
+    let preparation = CompactionPreparation {
+        first_kept_entry_id: None,
+        messages_to_summarize: Vec::new(),
+        turn_prefix_messages: Vec::new(),
+        retained_tail: Vec::new(),
+        is_split_turn: false,
+        tokens_before: 0,
+        previous_summary: None,
+        file_ops: FileOperations::default(),
+        settings: CompactionSettings::default(),
+    };
+    driver
+        .session_before_compact(
+            &dispatch_context,
+            &SessionBeforeCompactEvent {
+                preparation,
+                branch_entries: vec![deep_custom_record("compact-entry", DEPTH)],
+                custom_instructions: None,
+                reason: pi_core::session::CompactionReason::Manual,
+                will_retry: false,
+                signal: signal.clone(),
+            },
+        )
+        .await;
+    driver
+        .session_before_tree(
+            &dispatch_context,
+            &SessionBeforeTreeEvent {
+                preparation: TreePreparation {
+                    target_id: None,
+                    old_leaf_id: None,
+                    common_ancestor_id: None,
+                    entries_to_summarize: vec![deep_custom_record("tree-entry", DEPTH)],
+                    user_wants_summary: false,
+                    custom_instructions: None,
+                    replace_instructions: false,
+                    label: None,
+                },
+                signal,
+            },
+        )
+        .await;
+    assert!(driver.diagnostics().is_empty());
+}
+
 #[tokio::test]
 async fn boundary_callbacks_rebuild_previews_between_handlers_and_sources() {
     let generation = JsPluginGeneration::prepare(
@@ -1150,10 +1436,12 @@ async fn boundary_callbacks_rebuild_previews_between_handlers_and_sources() {
             None,
             pi_plugin::AgentActivityOutcome::Completed,
             |entries| {
-                if entries
-                    .iter()
-                    .any(|entry| matches!(entry, pi_plugin::SessionBoundaryDraft::ContextEdit(_)))
-                {
+                if entries.iter().any(|entry| {
+                    matches!(
+                        entry.view(),
+                        pi_plugin::SessionBoundaryDraftView::ContextEdit(_)
+                    )
+                }) {
                     return Err("unknown target".into());
                 }
                 Ok(pi_plugin::BoundaryContextPreview {

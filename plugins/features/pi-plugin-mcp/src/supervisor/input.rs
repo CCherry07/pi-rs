@@ -6,6 +6,7 @@ use sha2::{Digest, Sha256};
 
 use crate::client::{McpConnection, McpConnectionOptions, connect_inventory};
 use crate::config::{LocalValues, McpConfigContext, McpConnectionDefinition};
+use crate::wire::RemoteTool;
 use crate::{McpClientAuth, McpError, McpServerConfig};
 use std::sync::Arc;
 
@@ -131,7 +132,7 @@ impl ConnectionInput {
     pub(super) async fn connect(
         self,
         signal: pi_core::AbortSignal,
-    ) -> Result<(Arc<McpConnection>, Vec<rmcp::model::Tool>), McpError> {
+    ) -> Result<(Arc<McpConnection>, Vec<RemoteTool>), McpError> {
         let name = self.name().to_owned();
         let timeout_name = name.clone();
         tokio::time::timeout(self.key.attempt_timeout, async move {

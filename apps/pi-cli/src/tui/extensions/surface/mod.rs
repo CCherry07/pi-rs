@@ -425,6 +425,10 @@ mod tests {
     use ratatui::{Terminal, backend::TestBackend};
     use serde_json::json;
 
+    fn json_value(value: &serde_json::value::RawValue) -> serde_json::Value {
+        serde_json::from_str(value.get()).unwrap()
+    }
+
     fn description(owner: &str, revision: u64, kind: UiNodeKind) -> UiSurfaceFrame {
         UiSurfaceFrame {
             owner: owner.into(),
@@ -533,7 +537,7 @@ mod tests {
         );
         surface.input(key(KeyCode::Enter), &UiSurfaceSnapshot::default());
         assert!(
-            matches!(shown.try_recv().unwrap(), UiSurfaceEvent::Interaction { event: UiInteraction::Submit { value }, .. } if value == json!("b"))
+            matches!(shown.try_recv().unwrap(), UiSurfaceEvent::Interaction { event: UiInteraction::Submit { value }, .. } if json_value(value.as_ref()) == json!("b"))
         );
         surface.retire("upper".into());
         assert!(
@@ -785,7 +789,7 @@ mod tests {
             panic!("expected multi-selection submission")
         };
         assert_eq!(
-            serde_json::from_value::<UiMultiSelectResponse>(value).unwrap(),
+            serde_json::from_str::<UiMultiSelectResponse>(value.get()).unwrap(),
             UiMultiSelectResponse {
                 selected: vec![1],
                 action_id: "delete".into(),
@@ -907,7 +911,7 @@ mod tests {
         let snapshot = UiSurfaceSnapshot::default();
         surface.input(Event::Paste("中文".into()), &snapshot);
         assert!(
-            matches!(first.try_recv().unwrap(), UiSurfaceEvent::Interaction { event: UiInteraction::Change { value }, .. } if value == json!("中文"))
+            matches!(first.try_recv().unwrap(), UiSurfaceEvent::Interaction { event: UiInteraction::Change { value }, .. } if json_value(value.as_ref()) == json!("中文"))
         );
         surface.input(key(KeyCode::Char('a')), &snapshot);
         surface.input(key(KeyCode::Char('b')), &snapshot);
@@ -916,12 +920,12 @@ mod tests {
         assert!(visible(&surface).contains("中文b"));
         let mut next = mount(&mut surface, frame.clone());
         assert!(
-            matches!(next.try_recv().unwrap(), UiSurfaceEvent::Interaction { event: UiInteraction::Change { value }, .. } if value == json!("中文b"))
+            matches!(next.try_recv().unwrap(), UiSurfaceEvent::Interaction { event: UiInteraction::Change { value }, .. } if json_value(value.as_ref()) == json!("中文b"))
         );
         surface.input(key(KeyCode::Enter), &snapshot);
         let mut next = mount(&mut surface, frame);
         assert!(
-            matches!(next.try_recv().unwrap(), UiSurfaceEvent::Interaction { event: UiInteraction::Submit { value }, .. } if value == json!("中文b"))
+            matches!(next.try_recv().unwrap(), UiSurfaceEvent::Interaction { event: UiInteraction::Submit { value }, .. } if json_value(value.as_ref()) == json!("中文b"))
         );
     }
 
@@ -991,7 +995,7 @@ mod tests {
         let snapshot = UiSurfaceSnapshot::default();
         surface.input(key(KeyCode::Down), &snapshot);
         assert!(
-            matches!(response.try_recv().unwrap(), UiSurfaceEvent::Interaction { node_id, event: UiInteraction::Change { value }, .. } if node_id == "choice" && value == json!(1))
+            matches!(response.try_recv().unwrap(), UiSurfaceEvent::Interaction { node_id, event: UiInteraction::Change { value }, .. } if node_id == "choice" && json_value(value.as_ref()) == json!(1))
         );
         surface.input(key(KeyCode::Tab), &snapshot);
         surface.input(key(KeyCode::Enter), &snapshot);
@@ -1031,7 +1035,7 @@ mod tests {
         };
         let mut response = mount(&mut surface, frame);
         assert!(
-            matches!(response.try_recv().unwrap(), UiSurfaceEvent::Interaction { revision: 2, event: UiInteraction::Submit { value }, .. } if value == json!("a"))
+            matches!(response.try_recv().unwrap(), UiSurfaceEvent::Interaction { revision: 2, event: UiInteraction::Submit { value }, .. } if json_value(value.as_ref()) == json!("a"))
         );
         assert!(visible(&surface).contains('a'));
     }
@@ -1077,7 +1081,7 @@ mod tests {
         surface.input(key(KeyCode::Down), &UiSurfaceSnapshot::default());
         surface.input(key(KeyCode::Tab), &UiSurfaceSnapshot::default());
         assert!(
-            matches!(response.try_recv().unwrap(), UiSurfaceEvent::Interaction { node_id, event: UiInteraction::Change { value }, .. } if node_id == "name" && value == json!("preview"))
+            matches!(response.try_recv().unwrap(), UiSurfaceEvent::Interaction { node_id, event: UiInteraction::Change { value }, .. } if node_id == "name" && json_value(value.as_ref()) == json!("preview"))
         );
         surface.focus("complete", "dialog", "submit");
         surface.input(key(KeyCode::Enter), &UiSurfaceSnapshot::default());

@@ -7,7 +7,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::value::RawValue;
+
+use pi_core::session::SharedSessionRecord;
 
 use super::types::unbound;
 use super::{
@@ -466,6 +468,12 @@ pub enum SessionEntryKind {
     Unknown(String),
 }
 
+#[derive(Clone, Debug)]
+pub struct CustomEntryInput {
+    pub custom_type: String,
+    pub data: Option<Arc<RawValue>>,
+}
+
 /// Plugin-facing view of one session entry.
 ///
 /// Stable entry metadata is typed while `raw` preserves the complete Pi wire
@@ -475,13 +483,25 @@ pub struct SessionEntryView {
     inner: Arc<SessionEntryViewInner>,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
 struct SessionEntryViewInner {
+    shared_record: Option<SharedSessionRecord>,
     id: String,
     parent_id: Option<String>,
     timestamp_ms: i64,
     kind: SessionEntryKind,
-    raw: Value,
+    raw: Arc<RawValue>,
+}
+
+impl PartialEq for SessionEntryViewInner {
+    fn eq(&self, other: &Self) -> bool {
+        self.shared_record == other.shared_record
+            && self.id == other.id
+            && self.parent_id == other.parent_id
+            && self.timestamp_ms == other.timestamp_ms
+            && self.kind == other.kind
+            && crate::raw_codec::document_eq(&self.raw, &other.raw)
+    }
 }
 
 impl SessionEntryView {
@@ -491,17 +511,36 @@ impl SessionEntryView {
         parent_id: Option<String>,
         timestamp_ms: i64,
         kind: SessionEntryKind,
-        raw: Value,
-    ) -> Self {
-        Self {
+        raw: Arc<RawValue>,
+    ) -> Result<Self, pi_core::json::JsonError> {
+        Ok(Self {
             inner: Arc::new(SessionEntryViewInner {
+                shared_record: None,
                 id,
                 parent_id,
                 timestamp_ms,
                 kind,
                 raw,
             }),
-        }
+        })
+    }
+
+    #[doc(hidden)]
+    pub fn from_shared_record(
+        record: SharedSessionRecord,
+        kind: SessionEntryKind,
+        raw: Arc<RawValue>,
+    ) -> Result<Self, pi_core::json::JsonError> {
+        Ok(Self {
+            inner: Arc::new(SessionEntryViewInner {
+                id: record.id.clone(),
+                parent_id: record.parent_id.clone(),
+                timestamp_ms: record.timestamp_ms,
+                shared_record: Some(record),
+                kind,
+                raw,
+            }),
+        })
     }
 
     pub fn id(&self) -> &str {
@@ -520,15 +559,24 @@ impl SessionEntryView {
         &self.inner.kind
     }
 
-    pub fn raw(&self) -> &Value {
+    #[doc(hidden)]
+    pub fn shared_record(&self) -> Option<&SharedSessionRecord> {
+        self.inner.shared_record.as_ref()
+    }
+
+    pub fn raw(&self) -> &Arc<RawValue> {
         &self.inner.raw
     }
 
-    pub fn into_raw(self) -> Value {
+    pub fn into_shared_raw(self) -> Arc<RawValue> {
         match Arc::try_unwrap(self.inner) {
             Ok(inner) => inner.raw,
             Err(inner) => inner.raw.clone(),
         }
+    }
+
+    pub fn into_raw(self) -> Arc<RawValue> {
+        self.into_shared_raw()
     }
 }
 
@@ -538,6 +586,11 @@ impl SessionEntryView {
 /// label, and header queries are local and cannot observe mixed revisions.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionSnapshot {
+    inner: Arc<SessionSnapshotInner>,
+}
+
+#[derive(Debug)]
+struct SessionSnapshotInner {
     id: String,
     cwd: PathBuf,
     directory: PathBuf,
@@ -547,7 +600,22 @@ pub struct SessionSnapshot {
     entries: Vec<SessionEntryView>,
     branch: Vec<SessionEntryView>,
     labels: BTreeMap<String, String>,
-    raw_header: Value,
+    raw_header: Arc<RawValue>,
+}
+
+impl PartialEq for SessionSnapshotInner {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.cwd == other.cwd
+            && self.directory == other.directory
+            && self.file == other.file
+            && self.name == other.name
+            && self.leaf_id == other.leaf_id
+            && self.entries == other.entries
+            && self.branch == other.branch
+            && self.labels == other.labels
+            && crate::raw_codec::document_eq(&self.raw_header, &other.raw_header)
+    }
 }
 
 impl SessionSnapshot {
@@ -563,72 +631,79 @@ impl SessionSnapshot {
         entries: Vec<SessionEntryView>,
         branch: Vec<SessionEntryView>,
         labels: BTreeMap<String, String>,
-        raw_header: Value,
+        raw_header: Arc<RawValue>,
     ) -> Self {
         Self {
-            id,
-            cwd,
-            directory,
-            file,
-            name,
-            leaf_id,
-            entries,
-            branch,
-            labels,
-            raw_header,
+            inner: Arc::new(SessionSnapshotInner {
+                id,
+                cwd,
+                directory,
+                file,
+                name,
+                leaf_id,
+                entries,
+                branch,
+                labels,
+                raw_header,
+            }),
         }
     }
 
     pub fn id(&self) -> &str {
-        &self.id
+        &self.inner.id
     }
 
     pub fn cwd(&self) -> &Path {
-        &self.cwd
+        &self.inner.cwd
     }
 
     pub fn directory(&self) -> &Path {
-        &self.directory
+        &self.inner.directory
     }
 
     pub fn file(&self) -> Option<&Path> {
-        self.file.as_deref()
+        self.inner.file.as_deref()
     }
 
     pub fn name(&self) -> Option<&str> {
-        self.name.as_deref()
+        self.inner.name.as_deref()
     }
 
     pub fn entries(&self) -> &[SessionEntryView] {
-        &self.entries
+        &self.inner.entries
     }
 
     pub fn branch(&self) -> &[SessionEntryView] {
-        &self.branch
+        &self.inner.branch
     }
 
     pub fn entry(&self, id: &str) -> Option<&SessionEntryView> {
-        self.entries.iter().find(|entry| entry.id() == id)
+        self.inner.entries.iter().find(|entry| entry.id() == id)
     }
 
     pub fn leaf(&self) -> Option<&SessionEntryView> {
-        self.leaf_id.as_deref().and_then(|id| self.entry(id))
+        self.inner.leaf_id.as_deref().and_then(|id| self.entry(id))
     }
 
     pub fn leaf_id(&self) -> Option<&str> {
-        self.leaf_id.as_deref()
+        self.inner.leaf_id.as_deref()
     }
 
     pub fn label(&self, id: &str) -> Option<&str> {
-        self.labels.get(id).map(String::as_str)
+        self.inner.labels.get(id).map(String::as_str)
     }
 
     pub fn labels(&self) -> &BTreeMap<String, String> {
-        &self.labels
+        &self.inner.labels
     }
 
-    pub fn raw_header(&self) -> &Value {
-        &self.raw_header
+    pub fn raw_header(&self) -> &Arc<RawValue> {
+        &self.inner.raw_header
+    }
+
+    #[doc(hidden)]
+    pub fn shared_raw_header(&self) -> &Arc<RawValue> {
+        &self.inner.raw_header
     }
 }
 
@@ -687,11 +762,14 @@ pub trait SessionContextAccess: Send + Sync {
         unbound()
     }
 
-    fn system_prompt_options(&self, _scope: PluginContextScope) -> PluginContextResult<Value> {
+    fn system_prompt_options(
+        &self,
+        _scope: PluginContextScope,
+    ) -> PluginContextResult<Arc<RawValue>> {
         unbound()
     }
 
-    fn render_system_prompt(&self, _options: Value) -> PluginContextResult<String> {
+    fn render_system_prompt(&self, _options: Arc<RawValue>) -> PluginContextResult<String> {
         unbound()
     }
 
@@ -719,11 +797,11 @@ pub trait SessionContextAccess: Send + Sync {
         unbound()
     }
 
-    fn session_leaf_entry(&self) -> PluginContextResult<Option<Value>> {
+    fn session_leaf_entry(&self) -> PluginContextResult<Option<Arc<RawValue>>> {
         unbound()
     }
 
-    fn session_entry(&self, _id: &str) -> PluginContextResult<Option<Value>> {
+    fn session_entry(&self, _id: &str) -> PluginContextResult<Option<Arc<RawValue>>> {
         unbound()
     }
 
@@ -731,23 +809,23 @@ pub trait SessionContextAccess: Send + Sync {
         unbound()
     }
 
-    fn session_branch(&self, _from_id: Option<&str>) -> PluginContextResult<Vec<Value>> {
+    fn session_branch(&self, _from_id: Option<&str>) -> PluginContextResult<Vec<Arc<RawValue>>> {
         unbound()
     }
 
-    fn session_context_entries(&self) -> PluginContextResult<Vec<Value>> {
+    fn session_context_entries(&self) -> PluginContextResult<Vec<Arc<RawValue>>> {
         unbound()
     }
 
-    fn session_header(&self) -> PluginContextResult<Value> {
+    fn session_header(&self) -> PluginContextResult<Arc<RawValue>> {
         unbound()
     }
 
-    fn session_entries(&self) -> PluginContextResult<Vec<Value>> {
+    fn session_entries(&self) -> PluginContextResult<Vec<Arc<RawValue>>> {
         unbound()
     }
 
-    fn session_tree(&self) -> PluginContextResult<Vec<Value>> {
+    fn session_tree(&self) -> PluginContextResult<Vec<Arc<RawValue>>> {
         unbound()
     }
 
@@ -763,7 +841,7 @@ pub trait SessionContextAccess: Send + Sync {
         &self,
         _extension_path: String,
         _name: String,
-        _config: Value,
+        _config: Arc<RawValue>,
     ) -> PluginContextResult<()> {
         unbound()
     }
@@ -816,14 +894,27 @@ pub trait SessionContextAccess: Send + Sync {
         unbound()
     }
 
-    fn append_entry(&self, _custom_type: String, _data: Option<Value>) -> PluginContextResult<()> {
+    fn append_entries(&self, _entries: Vec<CustomEntryInput>) -> PluginContextResult<Vec<String>> {
         unbound()
+    }
+
+    fn append_entry(
+        &self,
+        custom_type: String,
+        data: Option<Arc<RawValue>>,
+    ) -> PluginContextResult<()> {
+        self.append_entries(vec![CustomEntryInput { custom_type, data }])
+            .map(|_| ())
     }
 
     /// Records provider-billed work that happened outside the parent message
     /// tree. Details identify the auxiliary task without projecting it into
     /// model context.
-    fn record_usage(&self, _usage: Usage, _details: Option<Value>) -> PluginContextResult<()> {
+    fn record_usage(
+        &self,
+        _usage: Usage,
+        _details: Option<Arc<RawValue>>,
+    ) -> PluginContextResult<()> {
         unbound()
     }
 
@@ -1059,11 +1150,11 @@ macro_rules! impl_session_context {
                 self.handle.access()?.session_leaf_id()
             }
 
-            pub fn leaf_entry(&self) -> PluginContextResult<Option<Value>> {
+            pub fn leaf_entry(&self) -> PluginContextResult<Option<Arc<RawValue>>> {
                 self.handle.access()?.session_leaf_entry()
             }
 
-            pub fn entry(&self, id: impl AsRef<str>) -> PluginContextResult<Option<Value>> {
+            pub fn entry(&self, id: impl AsRef<str>) -> PluginContextResult<Option<Arc<RawValue>>> {
                 self.handle.access()?.session_entry(id.as_ref())
             }
 
@@ -1071,23 +1162,26 @@ macro_rules! impl_session_context {
                 self.handle.access()?.session_label(id.as_ref())
             }
 
-            pub fn branch(&self, from_id: Option<String>) -> PluginContextResult<Vec<Value>> {
+            pub fn branch(
+                &self,
+                from_id: Option<String>,
+            ) -> PluginContextResult<Vec<Arc<RawValue>>> {
                 self.handle.access()?.session_branch(from_id.as_deref())
             }
 
-            pub fn context_entries(&self) -> PluginContextResult<Vec<Value>> {
+            pub fn context_entries(&self) -> PluginContextResult<Vec<Arc<RawValue>>> {
                 self.handle.access()?.session_context_entries()
             }
 
-            pub fn header(&self) -> PluginContextResult<Value> {
+            pub fn header(&self) -> PluginContextResult<Arc<RawValue>> {
                 self.handle.access()?.session_header()
             }
 
-            pub fn entries(&self) -> PluginContextResult<Vec<Value>> {
+            pub fn entries(&self) -> PluginContextResult<Vec<Arc<RawValue>>> {
                 self.handle.access()?.session_entries()
             }
 
-            pub fn tree(&self) -> PluginContextResult<Vec<Value>> {
+            pub fn tree(&self) -> PluginContextResult<Vec<Arc<RawValue>>> {
                 self.handle.access()?.session_tree()
             }
 
@@ -1150,9 +1244,17 @@ macro_rules! impl_session_context {
             pub fn append_entry(
                 &self,
                 custom_type: impl Into<String>,
-                data: Option<Value>,
+                data: Option<Arc<RawValue>>,
             ) -> PluginContextResult<()> {
                 self.handle.access()?.append_entry(custom_type.into(), data)
+            }
+
+            /// Appends one durable ordered batch of extension-defined entries.
+            pub fn append_entries(
+                &self,
+                entries: Vec<CustomEntryInput>,
+            ) -> PluginContextResult<Vec<String>> {
+                self.handle.access()?.append_entries(entries)
             }
 
             /// Adds out-of-band billed work to the session usage ledger
@@ -1160,7 +1262,7 @@ macro_rules! impl_session_context {
             pub fn record_usage(
                 &self,
                 usage: Usage,
-                details: Option<Value>,
+                details: Option<Arc<RawValue>>,
             ) -> PluginContextResult<()> {
                 self.handle.access()?.record_usage(usage, details)
             }
@@ -1227,7 +1329,7 @@ impl_session_context!(SessionContext);
 impl_session_context!(CommandSessionContext);
 
 impl CommandSessionContext {
-    pub fn system_prompt_options(&self) -> PluginContextResult<Value> {
+    pub fn system_prompt_options(&self) -> PluginContextResult<Arc<RawValue>> {
         self.handle
             .access()?
             .system_prompt_options(self.handle.scope())

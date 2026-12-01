@@ -60,16 +60,15 @@ fn estimate_input(request: &RuntimeCompletionRequest) -> u64 {
         0
     };
     let mut tokens = text_tokens(&request.system_prompt);
-    for original in &request.messages {
-        let message = original.clone().into_provider_message();
-        let timestamp = match &message {
+    for message in &request.messages {
+        let timestamp = match message {
             Message::System(m) => m.timestamp_ms,
             Message::User(m) => m.timestamp_ms,
             Message::Assistant(m) => m.timestamp_ms,
             Message::ToolResult(m) => m.timestamp_ms,
-            Message::Custom(_) => unreachable!("custom messages are projected"),
+            Message::Custom(m) => m.timestamp_ms,
         };
-        let usage = if let Message::Assistant(m) = &message {
+        let usage = if let Message::Assistant(m) = message {
             let usage = &m.usage;
             let total = if usage.total_tokens != 0 {
                 usage.total_tokens
@@ -87,7 +86,7 @@ fn estimate_input(request: &RuntimeCompletionRequest) -> u64 {
         } else {
             None
         };
-        tokens = usage.unwrap_or_else(|| tokens.saturating_add(message_tokens(&message)));
+        tokens = usage.unwrap_or_else(|| tokens.saturating_add(message_tokens(message)));
         latest_prefix = latest_prefix.max(timestamp);
     }
     tokens
@@ -127,8 +126,17 @@ fn message_tokens(message: &Message) -> u64 {
         Message::User(m) => (&m.content, false),
         Message::ToolResult(m) => (&m.content, false),
         Message::Assistant(m) => (&m.content, true),
-        Message::Custom(_) => unreachable!("custom messages are projected"),
+        Message::Custom(m) => {
+            return match &m.content {
+                pi_core::CustomMessageContent::Text(text) => text_tokens(text),
+                pi_core::CustomMessageContent::Blocks(blocks) => block_tokens(blocks, false),
+            };
+        }
     };
+    block_tokens(blocks, assistant)
+}
+
+fn block_tokens(blocks: &[ContentBlock], assistant: bool) -> u64 {
     chars_tokens(
         blocks
             .iter()
@@ -136,12 +144,16 @@ fn message_tokens(message: &Message) -> u64 {
                 ContentBlock::Text(text) => text_chars(&text.text),
                 ContentBlock::Thinking(thinking) if assistant => text_chars(&thinking.thinking),
                 ContentBlock::ToolCall(call) if assistant => {
-                    text_chars(&call.name).saturating_add(text_chars(&call.arguments.to_string()))
+                    text_chars(&call.name).saturating_add(text_chars(json_text(&call.arguments)))
                 }
                 _ => 4_800,
             })
             .sum(),
     )
+}
+
+fn json_text(document: &serde_json::value::RawValue) -> &str {
+    document.get()
 }
 
 #[cfg(test)]
@@ -328,6 +340,35 @@ mod tests {
             runtime.prepare_summarization_request(req).max_output_tokens,
             Some(35_896)
         );
+    }
+
+    #[test]
+    fn summarization_policy_estimates_custom_message_content_without_panicking() {
+        let runtime = PiRuntime::builder()
+            .provider_plugin(ScriptedProviderPlugin::scripted([]))
+            .provider_plugin(Catalog(model()))
+            .build()
+            .unwrap();
+        let content = "😀custom context".repeat(5_000);
+        let mut custom = request();
+        custom.system_prompt.clear();
+        custom.messages = vec![Message::custom(pi_core::CustomMessage {
+            custom_type: "summary-note".into(),
+            content: pi_core::CustomMessageContent::Blocks(vec![ContentBlock::Text(
+                pi_core::TextContent::new(content.clone()),
+            )]),
+            display: false,
+            details: Some(pi_core::json::parse_raw_value(br#"{"displayOnly":true}"#).unwrap()),
+            timestamp_ms: 7,
+        })];
+        let mut projected = request();
+        projected.system_prompt.clear();
+        projected.messages = vec![Message::User(UserMessage::text(content, 7))];
+
+        let custom = runtime.prepare_summarization_request(custom);
+        let projected = runtime.prepare_summarization_request(projected);
+
+        assert_eq!(custom.max_output_tokens, projected.max_output_tokens);
     }
 
     #[test]

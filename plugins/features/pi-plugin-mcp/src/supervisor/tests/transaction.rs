@@ -18,7 +18,10 @@ async fn invoke(inventory: &ConnectionInventory) {
         .execute(
             pi_plugin::ToolContext::standalone("/tmp".into(), pi_core::AbortHandle::new().1),
             "call".into(),
-            json!({}),
+            Arc::from(
+                serde_json::value::to_raw_value(&json!({}))
+                    .expect("test arguments serialize as JSON"),
+            ),
             pi_plugin::ToolUpdateSink::channel().0,
         )
         .await

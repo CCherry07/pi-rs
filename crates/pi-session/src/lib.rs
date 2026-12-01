@@ -14,6 +14,7 @@ pub use async_trait::async_trait as __plugin_async_trait;
 mod error;
 mod history;
 mod management;
+mod raw_json;
 mod runtime;
 pub use error::SessionError;
 pub use history::*;
@@ -80,4 +81,24 @@ pub(crate) use pi_utils::time::unix_timestamp_ms as now_ms;
 
 pub(crate) fn next_unique_id(_kind: &str) -> String {
     uuid::Uuid::now_v7().to_string()
+}
+
+#[cfg(test)]
+pub(crate) fn test_raw_json(
+    value: serde_json::Value,
+) -> std::sync::Arc<serde_json::value::RawValue> {
+    crate::raw_json::document(&value).expect("test JSON serializes")
+}
+
+#[cfg(test)]
+pub(crate) fn test_session_records(value: &serde_json::Value) -> Vec<crate::SessionRecord> {
+    value
+        .as_array()
+        .expect("session record fixture is an array")
+        .iter()
+        .map(|record| {
+            crate::history::decode_session_record(test_raw_json(record.clone()))
+                .expect("session record fixture decodes")
+        })
+        .collect()
 }

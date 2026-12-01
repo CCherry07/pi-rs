@@ -17,6 +17,18 @@ use pi_provider::{
 };
 use serde_json::Value;
 
+mod raw_payload_adapter {
+    use std::sync::Arc;
+
+    use pi_core::json::parse_raw_value;
+    use pi_plugin::ProviderError;
+    use serde_json::value::RawValue;
+
+    pub(super) fn admit(encoded: Vec<u8>) -> Result<Arc<RawValue>, ProviderError> {
+        parse_raw_value(&encoded).map_err(|error| ProviderError::Protocol(error.to_string()))
+    }
+}
+
 pub(crate) struct OperationClient<'a> {
     pub transport: &'a dyn HttpTransport,
     pub context: &'a ProviderCallContext,
@@ -55,6 +67,12 @@ impl OperationClient<'_> {
         observe: bool,
     ) -> Result<Value, ProviderError> {
         let result = async {
+            let payload =
+                raw_payload_adapter::admit(serde_json::to_vec(&payload).map_err(|error| {
+                    ProviderError::Failure(format!(
+                        "failed to encode model operation request: {error}"
+                    ))
+                })?)?;
             let payload = if observe {
                 self.context
                     .before_provider_request(&self.signal, payload)

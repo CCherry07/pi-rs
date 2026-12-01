@@ -9,6 +9,7 @@ use std::{
 use pi_core::{AbortHandle, ContentBlock, ToolCallId};
 use pi_plugin::{Tool, ToolContext, ToolUpdateSink};
 use pi_plugin_edit::EditTool;
+use pi_tool_support::{json_value, raw_json};
 use serde_json::json;
 
 struct CappedAllocator;
@@ -147,7 +148,7 @@ fn edits_twenty_megabyte_file_under_ninety_six_mib_live_allocation_budget() {
             .execute(
                 ToolContext::standalone(directory.path().to_path_buf(), signal),
                 ToolCallId::new("resource"),
-                input,
+                raw_json(input),
                 updates,
             )
             .await
@@ -160,7 +161,7 @@ fn edits_twenty_megabyte_file_under_ninety_six_mib_live_allocation_budget() {
         ContentBlock::Text(text)
             if text.text == "Successfully replaced 1 block(s) in big.txt."
     ));
-    let details = result.details.unwrap();
+    let details = json_value(&result.details.unwrap()).unwrap();
     let changes = details["diff"]
         .as_str()
         .unwrap()

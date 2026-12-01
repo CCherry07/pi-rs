@@ -8,24 +8,35 @@ mod utf8;
 use futures::{Stream, StreamExt, TryStreamExt, stream::BoxStream};
 use utf8::LossyUtf8;
 
-use super::PiHttpClientError;
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum SseError {
+    #[error("MCP SSE response failed")]
+    Network(#[source] reqwest::Error),
+    #[error("MCP SSE pending line exceeded {limit} bytes")]
+    PendingLineLimit { limit: usize },
+    #[error("MCP SSE event exceeded {limit} bytes")]
+    EventLimit { limit: usize },
+}
+
+impl SseError {
+    pub(crate) fn is_retryable(&self) -> bool {
+        matches!(self, Self::Network(_))
+    }
+}
 
 pub(super) fn bounded(
     response: reqwest::Response,
     max: usize,
-) -> BoxStream<'static, Result<sse_stream::Sse, sse_stream::Error>> {
-    bounded_chunks(
-        response.bytes_stream().map_err(PiHttpClientError::from),
-        max,
-    )
+) -> BoxStream<'static, Result<sse_stream::Sse, SseError>> {
+    bounded_chunks(response.bytes_stream().map_err(SseError::Network), max)
 }
 
-fn bounded_chunks<S, B>(
+pub(crate) fn bounded_chunks<S, B>(
     source: S,
     max: usize,
-) -> BoxStream<'static, Result<sse_stream::Sse, sse_stream::Error>>
+) -> BoxStream<'static, Result<sse_stream::Sse, SseError>>
 where
-    S: Stream<Item = Result<B, PiHttpClientError>> + Send + 'static,
+    S: Stream<Item = Result<B, SseError>> + Send + 'static,
     B: AsRef<[u8]> + Send + 'static,
 {
     futures::stream::unfold(
@@ -40,10 +51,7 @@ where
                         // Drop the response and unread suffix before exposing the bound error.
                         drop(source.take());
                         parser.fail();
-                        return Some((
-                            Err(sse_stream::Error::Body(Box::new(error))),
-                            (None, parser),
-                        ));
+                        return Some((Err(error), (None, parser)));
                     }
                 }
 
@@ -54,10 +62,7 @@ where
                         parser.push(chunk.as_ref(), false);
                     }
                     Some(Err(error)) => {
-                        return Some((
-                            Err(sse_stream::Error::Body(Box::new(error))),
-                            (None, parser),
-                        ));
+                        return Some((Err(error), (None, parser)));
                     }
                     None => {
                         parser.push(&[], true);
@@ -145,7 +150,7 @@ impl Parser {
         self.eof_dispatched = true;
     }
 
-    fn next_item(&mut self) -> Result<Option<sse_stream::Sse>, PiHttpClientError> {
+    fn next_item(&mut self) -> Result<Option<sse_stream::Sse>, SseError> {
         loop {
             let remaining = &self.text[self.offset..];
             if let Some(relative) = remaining
@@ -154,7 +159,12 @@ impl Parser {
                 .position(|byte| matches!(byte, b'\r' | b'\n'))
             {
                 let end = self.offset + relative;
-                self.pending_line.push_str(&self.text[self.offset..end]);
+                let segment = &self.text[self.offset..end];
+                self.pending_line.push_str(segment);
+                self.pending_line_bytes = self.pending_line_bytes.saturating_add(segment.len());
+                if self.pending_line_bytes > self.max {
+                    return Err(SseError::PendingLineLimit { limit: self.max });
+                }
                 let terminator = self.text.as_bytes()[end];
                 let next = end + 1;
                 if terminator == b'\r' {
@@ -180,7 +190,7 @@ impl Parser {
                 self.pending_line_bytes = self.pending_line_bytes.saturating_add(remaining.len());
                 self.offset = self.text.len();
                 if self.pending_line_bytes > self.max {
-                    return Err(PiHttpClientError::limit("SSE event", self.max));
+                    return Err(SseError::PendingLineLimit { limit: self.max });
                 }
             }
             if !self.eof {
@@ -206,7 +216,7 @@ impl Parser {
         }
     }
 
-    fn process_line(&mut self, line: String) -> Result<Option<sse_stream::Sse>, PiHttpClientError> {
+    fn process_line(&mut self, line: String) -> Result<Option<sse_stream::Sse>, SseError> {
         if line.is_empty() {
             return Ok(self.dispatch());
         }
@@ -226,7 +236,7 @@ impl Parser {
                     .saturating_add(value.len())
                     .saturating_add(usize::from(!self.data_lines.is_empty()));
                 if self.data_bytes > self.max {
-                    return Err(PiHttpClientError::limit("SSE event", self.max));
+                    return Err(SseError::EventLimit { limit: self.max });
                 }
                 self.data_lines.push(value.to_owned());
                 Ok(None)
@@ -295,12 +305,25 @@ mod tests {
                     .unwrap_or_else(|error| panic!("chunk size {chunk_size}: {error}"));
                 assert_eq!(event.data.as_deref(), Some(expected));
             }
-            let Some(Err(sse_stream::Error::Body(error))) = stream.next().await else {
+            let Some(Err(SseError::EventLimit { limit } | SseError::PendingLineLimit { limit })) =
+                stream.next().await
+            else {
                 panic!("chunk size {chunk_size}: expected the oversized suffix error");
             };
-            assert!(error.downcast_ref::<PiHttpClientError>().is_some());
+            assert_eq!(limit, 16);
             assert!(stream.next().await.is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn complete_non_data_line_in_one_chunk_obeys_the_pending_line_limit() {
+        let source = futures::stream::iter([Ok(b": 123456789\n".to_vec())]);
+        let mut stream = bounded_chunks(source, 8);
+        assert!(matches!(
+            stream.next().await,
+            Some(Err(SseError::PendingLineLimit { limit: 8 }))
+        ));
+        assert!(stream.next().await.is_none());
     }
 
     #[tokio::test]
@@ -421,10 +444,12 @@ mod tests {
             Some("a")
         );
         assert!(!dropped.load(Ordering::SeqCst));
-        let Some(Err(sse_stream::Error::Body(error))) = stream.next().await else {
+        let Some(Err(SseError::PendingLineLimit { limit } | SseError::EventLimit { limit })) =
+            stream.next().await
+        else {
             panic!("replacement expansion must retain the typed bound error");
         };
-        assert!(error.downcast_ref::<PiHttpClientError>().is_some());
+        assert_eq!(limit, 11);
         assert!(dropped.load(Ordering::SeqCst));
         assert!(stream.next().await.is_none());
     }
@@ -469,24 +494,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn limit_counts_decoded_data_and_joining_newlines_not_field_syntax() {
-        let body = b"id: metadata-may-be-longer-than-the-payload-limit\ndata: ab\ndata: cd\n\n";
+    async fn limit_counts_decoded_data_and_joining_newlines() {
+        let body = b"data: ab\ndata: cd\n\n";
         let source = futures::stream::iter([Ok(body.as_slice())]);
-        let events = bounded_chunks(source, 5)
+        let events = bounded_chunks(source, 8)
             .try_collect::<Vec<_>>()
             .await
-            .expect("two data lines occupy exactly five decoded bytes");
+            .expect("short lines stay within both line and event bounds");
         assert_eq!(events.last().unwrap().data.as_deref(), Some("ab\ncd"));
 
-        let source = futures::stream::iter([Ok(b"data: ab\ndata: cde\n\n".as_slice())]);
-        assert!(
-            bounded_chunks(source, 5)
-                .collect::<Vec<_>>()
-                .await
-                .last()
-                .unwrap()
-                .is_err()
-        );
+        let source =
+            futures::stream::iter([Ok(b"data: ab\ndata: cd\ndata: ef\ndata: gh\n\n".as_slice())]);
+        assert!(matches!(
+            bounded_chunks(source, 8).collect::<Vec<_>>().await.last(),
+            Some(Err(SseError::EventLimit { limit: 8 }))
+        ));
     }
 
     #[tokio::test]
@@ -511,10 +533,35 @@ mod tests {
     #[tokio::test]
     async fn bounds_an_unterminated_line_across_input_chunks() {
         let source = futures::stream::iter([Ok(b"data: 123".as_slice()), Ok(b"4567".as_slice())]);
-        let Some(Err(sse_stream::Error::Body(error))) = bounded_chunks(source, 12).next().await
+        let Some(Err(SseError::PendingLineLimit { limit })) =
+            bounded_chunks(source, 12).next().await
         else {
             panic!("unterminated line must be bounded before EOF");
         };
-        assert!(error.downcast_ref::<PiHttpClientError>().is_some());
+        assert_eq!(limit, 12);
+    }
+
+    #[tokio::test]
+    async fn bounds_the_final_segment_before_processing_a_terminated_line() {
+        let source = futures::stream::iter([
+            Ok(b": 12345678".as_slice()),
+            Ok(b"901234\n\ndata: allowed\n\n".as_slice()),
+        ]);
+        let Some(Err(SseError::PendingLineLimit { limit })) =
+            bounded_chunks(source, 12).next().await
+        else {
+            panic!("a terminated line must enforce the pending-line bound");
+        };
+        assert_eq!(limit, 12);
+    }
+
+    #[test]
+    fn backend_sse_parser_has_an_independent_error_root() {
+        let production = include_str!("sse.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production source");
+        assert!(!production.contains("PiHttpClientError"));
+        assert!(!production.contains("super::HttpError"));
     }
 }

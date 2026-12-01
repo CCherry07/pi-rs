@@ -1,31 +1,38 @@
 //! Compare native context replay with the actual pinned legacy SessionManager oracle.
+use std::sync::Arc;
+
 use pi_core::Message;
 use pi_session::{
     AgentMessage, BranchSummaryEntry, CompactionEntry, SessionContextBuildOptions, SessionEntry,
-    SessionRecord, build_session_context,
+    SessionRecord, SharedSessionRecord, build_session_context,
 };
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, value::RawValue};
+
+fn raw_json(value: Value) -> Arc<RawValue> {
+    Arc::from(serde_json::value::to_raw_value(&value).unwrap())
+}
 
 fn corpus() -> Value {
     serde_json::from_str(include_str!("fixtures/rpc-compaction-oracle.json")).unwrap()
 }
 
-fn record(value: &Value, seq: u64, entry: SessionEntry) -> SessionRecord {
+fn record(value: &Value, seq: u64, entry: SessionEntry) -> SharedSessionRecord {
     #[derive(Deserialize)]
     struct Time {
         #[serde(with = "pi_core::session::iso_timestamp_ms")]
         timestamp: i64,
     }
-    SessionRecord {
+    Arc::new(SessionRecord {
         id: value["id"].as_str().unwrap().into(),
         seq,
         parent_id: value["parentId"].as_str().map(str::to_string),
         timestamp_ms: serde_json::from_value::<Time>(value.clone())
             .unwrap()
             .timestamp,
-        entry,
-    }
+        entry: Arc::new(entry),
+        raw: None,
+    })
 }
 
 #[test]
@@ -40,7 +47,9 @@ fn compaction_replay_matches_legacy_system_snapshot_summary_and_retained_tail() 
                 record(
                     value,
                     i as u64 + 1,
-                    SessionEntry::message(AgentMessage::custom(value["message"].clone()).unwrap()),
+                    SessionEntry::message(
+                        AgentMessage::custom(raw_json(value["message"].clone())).unwrap(),
+                    ),
                 )
             })
             .collect();
@@ -49,7 +58,7 @@ fn compaction_replay_matches_legacy_system_snapshot_summary_and_retained_tail() 
         if let Some(first) = case["firstKeptEntryId"].as_str() {
             let start = entries.iter().position(|entry| entry.id == first).unwrap();
             for entry in &entries[start..] {
-                if let SessionEntry::Message(message) = &entry.entry {
+                if let SessionEntry::Message(message) = entry.entry.as_ref() {
                     compaction.retained_tail.push(message.message.clone());
                     compaction.retained_entry_ids.push(Some(entry.id.clone()));
                 }
@@ -60,7 +69,8 @@ fn compaction_replay_matches_legacy_system_snapshot_summary_and_retained_tail() 
             entries.len() as u64 + 1,
             SessionEntry::Compaction(compaction),
         ));
-        let context = build_session_context(&entries, &SessionContextBuildOptions::default());
+        let context =
+            build_session_context(&entries, &SessionContextBuildOptions::default()).unwrap();
         assert_eq!(
             serde_json::to_value(&context.messages).unwrap(),
             case["context"],
@@ -71,7 +81,7 @@ fn compaction_replay_matches_legacy_system_snapshot_summary_and_retained_tail() 
             context.provider_messages().first(),
             Some(Message::System(_))
         ));
-        let projected = pi_session::project_session_entries(&entries, &Default::default());
+        let projected = pi_session::project_session_entries(&entries, &Default::default()).unwrap();
         assert_eq!(projected[0].source_entry.id, "compaction");
         assert_eq!(projected[0].messages.len(), 2);
         if case["firstKeptEntryId"].is_string() {
@@ -80,19 +90,20 @@ fn compaction_replay_matches_legacy_system_snapshot_summary_and_retained_tail() 
                 .find(|entry| entry.source_entry.id == "user")
                 .unwrap();
             assert_eq!(retained.messages[0].role(), "user");
-            entries.push(SessionRecord {
+            entries.push(Arc::new(SessionRecord {
                 id: "edit".into(),
                 seq: entries.len() as u64 + 1,
                 parent_id: Some("compaction".into()),
                 timestamp_ms: 1738368000124,
-                entry: SessionEntry::ContextEdit(pi_session::ContextEditEntry {
+                entry: Arc::new(SessionEntry::ContextEdit(pi_session::ContextEditEntry {
                     target_id: "user".into(),
                     replacement: Some(
                         serde_json::from_value(serde_json::json!({"content":"edited"})).unwrap(),
                     ),
-                }),
-            });
-            let edited = build_session_context(&entries, &Default::default());
+                })),
+                raw: None,
+            }));
+            let edited = build_session_context(&entries, &Default::default()).unwrap();
             let user = edited
                 .messages
                 .iter()
@@ -115,7 +126,7 @@ async fn live_compaction_captures_the_current_system_snapshot_at_its_committed_t
     let fixture = corpus();
     for message in fixture["systemFold"]["messages"].as_array().unwrap() {
         store
-            .append_message(AgentMessage::custom(message.clone()).unwrap())
+            .append_message(AgentMessage::custom(raw_json(message.clone())).unwrap())
             .unwrap();
     }
     store
@@ -157,9 +168,9 @@ async fn live_compaction_captures_the_current_system_snapshot_at_its_committed_t
         .entries
         .iter()
         .rev()
-        .find(|entry| matches!(entry.entry, SessionEntry::Compaction(_)))
+        .find(|entry| matches!(entry.entry.as_ref(), SessionEntry::Compaction(_)))
         .unwrap();
-    let SessionEntry::Compaction(compaction) = &record.entry else {
+    let SessionEntry::Compaction(compaction) = record.entry.as_ref() else {
         unreachable!()
     };
     assert_eq!(compaction.from_hook, Some(false));
@@ -194,7 +205,8 @@ fn imported_system_snapshot_preserves_complete_wire_before_even_an_empty_summary
     let context = build_session_context(
         &[record(raw, 1, SessionEntry::Compaction(compaction))],
         &Default::default(),
-    );
+    )
+    .unwrap();
     assert_eq!(
         serde_json::to_value(&context.messages).unwrap(),
         fixture["imported"]["context"]
@@ -219,7 +231,8 @@ fn empty_branch_summary_is_not_a_context_message_but_metadata_still_round_trips(
         let context = build_session_context(
             &[record(raw, 1, SessionEntry::BranchSummary(summary))],
             &Default::default(),
-        );
+        )
+        .unwrap();
         assert_eq!(
             serde_json::to_value(&context.messages).unwrap(),
             case["context"]

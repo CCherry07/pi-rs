@@ -3,6 +3,7 @@
 extern crate self as pi_plugin;
 #[doc(hidden)]
 pub use async_trait::async_trait as __plugin_async_trait;
+pub use pi_core::json::{JsonError, JsonErrorKind, JsonKind};
 pub use pi_core::{
     AbortError, AbortHandle, AbortSignal, AgentContext, AgentEvent, AnyModelSpec, AssistantMessage,
     AssistantStream, AssistantStreamId, AssistantStreamView, ClassifierAnswer,
@@ -25,6 +26,8 @@ mod plugin;
 mod prepare;
 mod prompt;
 mod provider;
+#[allow(dead_code)] // Prepared privately for the Task 11 raw-path cutover.
+mod raw_codec;
 mod registry;
 mod tool;
 pub use command::{
@@ -42,7 +45,7 @@ pub use plugin::{
     BeforeProviderRequestEvent, BoundaryCompaction, BoundaryContextPreview, BoundaryResult,
     BoundaryState, CommandContextParts, CommandModelsContext, CommandSessionContext,
     CompactOptions, ContextEvent, ContextHookBatch, ContextParts, ContextPatch, ContextUsage,
-    DirectCompletionRequest, EphemeralCompactionOptions, EphemeralSessionOutcome,
+    CustomEntryInput, DirectCompletionRequest, EphemeralCompactionOptions, EphemeralSessionOutcome,
     EphemeralSessionRequest, EphemeralSessionStatus, ForkOptions, ForkPosition, InputContext,
     InputEvent, InputPatch, InputSource, InputStreamingBehavior, IsolatedContextMode,
     IsolatedFollowUp, IsolatedFollowUpReceipt, IsolatedForkPoint, IsolatedMessageDelivery,
@@ -59,24 +62,25 @@ pub use plugin::{
     SendUserMessageOptions, SessionBeforeCompactEvent, SessionBeforeCompactResult,
     SessionBeforeForkEvent, SessionBeforeForkResult, SessionBeforeSwitchEvent,
     SessionBeforeSwitchResult, SessionBeforeTreeEvent, SessionBeforeTreeResult,
-    SessionBoundaryDraft, SessionBoundaryEvent, SessionCompactEvent, SessionCompactFailedEvent,
-    SessionContext, SessionContextAccess, SessionDispatchContext, SessionEntryKind,
-    SessionEntryView, SessionExecutionOrigin, SessionForkPosition, SessionHook,
+    SessionBoundaryDraft, SessionBoundaryDraftView, SessionBoundaryEvent, SessionCompactEvent,
+    SessionCompactFailedEvent, SessionContext, SessionContextAccess, SessionDispatchContext,
+    SessionEntryKind, SessionEntryView, SessionExecutionOrigin, SessionForkPosition, SessionHook,
     SessionHookInterests, SessionIdentity, SessionInfoChangedEvent, SessionPluginContext,
     SessionReplacement, SessionShutdownEvent, SessionShutdownReason, SessionSnapshot,
     SessionStartEvent, SessionStartReason, SessionSwitchReason, SessionTreeEvent,
-    SessionTreeSummary, ThinkingLevelSelectEvent, ToolCallBlock, ToolCallEvent, ToolCallPatch,
-    ToolExecutionEndEvent, ToolExecutionStartEvent, ToolExecutionUpdateEvent, ToolResultEvent,
-    ToolResultPatch, TreePreparation, TurnEndEvent, TurnStartEvent, UiAppAction, UiCommand,
-    UiCompletion, UiContext, UiContextAccess, UiDialogRequest, UiDialogResponse, UiFocusTarget,
-    UiHostOperation, UiHostRequest, UiInteraction, UiMouseButton, UiMouseEvent, UiMouseEventKind,
-    UiMouseResult, UiMultiSelectAction, UiMultiSelectOption, UiMultiSelectRequest,
-    UiMultiSelectResponse, UiNode, UiNodeKind, UiNotification, UiOverlayAnchor, UiOverlayMargin,
-    UiOverlayOptions, UiOverlayPosition, UiProductCommand, UiRegion, UiRegionBounds,
-    UiRegionPlacement, UiRegionSnapshot, UiShortcut, UiSurfaceArea, UiSurfaceCommand,
-    UiSurfaceEvent, UiSurfaceFrame, UiSurfaceSnapshot, UiTone, UiTranscriptItem,
-    UiTranscriptRender, UiWidgetPlacement, UnavailablePluginContext, UserBashEvent,
-    UserBashOperations, UserBashOverride, UserBashRequest, UserBashResult,
+    SessionTreeSummary, SessionTreeWireNode, ThinkingLevelSelectEvent, ToolCallBlock,
+    ToolCallEvent, ToolCallPatch, ToolExecutionEndEvent, ToolExecutionStartEvent,
+    ToolExecutionUpdateEvent, ToolResultEvent, ToolResultPatch, TreePreparation, TurnEndEvent,
+    TurnStartEvent, UiAppAction, UiCommand, UiCompletion, UiContext, UiContextAccess,
+    UiDialogRequest, UiDialogResponse, UiFocusTarget, UiHostOperation, UiHostRequest,
+    UiInteraction, UiMouseButton, UiMouseEvent, UiMouseEventKind, UiMouseResult,
+    UiMultiSelectAction, UiMultiSelectOption, UiMultiSelectRequest, UiMultiSelectResponse, UiNode,
+    UiNodeKind, UiNotification, UiOverlayAnchor, UiOverlayMargin, UiOverlayOptions,
+    UiOverlayPosition, UiProductCommand, UiRegion, UiRegionBounds, UiRegionPlacement,
+    UiRegionSnapshot, UiShortcut, UiSurfaceArea, UiSurfaceCommand, UiSurfaceEvent, UiSurfaceFrame,
+    UiSurfaceSnapshot, UiTone, UiTranscriptItem, UiTranscriptRender, UiWidgetPlacement,
+    UnavailablePluginContext, UserBashEvent, UserBashOperations, UserBashOverride, UserBashRequest,
+    UserBashResult,
 };
 pub use prompt::{RenderedSystemPrompt, RunSystemPrompt, SystemPromptResolver};
 

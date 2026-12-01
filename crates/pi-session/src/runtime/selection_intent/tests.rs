@@ -11,7 +11,7 @@ use pi_core::{AgentEvent, PluginId, ToolCallId, ToolResult, ToolSpec};
 use pi_plugin::{Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
 use pi_runtime::PiRuntime;
 use pi_test_support::{ScriptedProvider, ScriptedProviderPlugin, ScriptedTurn};
-use serde_json::{Value, json};
+use serde_json::{json, value::RawValue};
 
 use crate::{
     ActiveToolsEntry, AgentSession, AgentSessionOptions, CreateSessionOptions, ForkPosition,
@@ -45,7 +45,7 @@ impl Tool for NamedTool {
             name: self.0.into(),
             label: self.0.into(),
             description: self.0.into(),
-            parameters: json!({"type":"object"}),
+            parameters: crate::test_raw_json(json!({"type":"object"})),
             output_schema: None,
             constrained_sampling: None,
             execution_mode: pi_core::ToolExecutionMode::Parallel,
@@ -58,7 +58,7 @@ impl Tool for NamedTool {
         &self,
         _context: ToolContext,
         _id: ToolCallId,
-        _input: Value,
+        _input: Arc<RawValue>,
         _updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
         Ok(ToolResult::text(self.0))
@@ -168,7 +168,7 @@ async fn passive_resume_and_message_capture_preserve_desired_selection_without_d
         .branch_entries()
         .unwrap()
         .into_iter()
-        .filter(|record| matches!(record.entry, SessionEntry::ActiveToolsChange(_)))
+        .filter(|record| matches!(record.entry.as_ref(), SessionEntry::ActiveToolsChange(_)))
         .count();
     assert_eq!(
         changes, 1,
@@ -415,7 +415,9 @@ fn historical_candidates_include_header_all_branches_lanes_and_accepted_recovery
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("draft.jsonl");
     let mut header = SessionHeader::new("history-candidates", dir.path());
-    header.set_initial_active_tools(vec!["initial".into(), "duplicate".into()]);
+    header
+        .set_initial_active_tools(vec!["initial".into(), "duplicate".into()])
+        .unwrap();
     let store = SessionStore::create_deferred(&path, header).unwrap();
     let selection = |names: &[&str]| {
         SessionEntry::ActiveToolsChange(ActiveToolsEntry {
@@ -447,26 +449,27 @@ fn historical_candidates_include_header_all_branches_lanes_and_accepted_recovery
     assert_eq!(store.leaf_id(), before_leaf);
     assert!(!path.exists());
 
-    let user = AgentMessage::from(pi_core::Message::User(pi_core::UserMessage::text(
+    let user = AgentMessage::from_message(pi_core::Message::User(pi_core::UserMessage::text(
         "interrupted",
         1,
-    )));
+    )))
+    .unwrap();
     store
         .append_record(NewLaneRecord {
             id: "run".into(),
             lane: MAIN_LANE.into(),
-            record: LaneRecordEntry::OperationStarted {
+            record: Arc::new(LaneRecordEntry::OperationStarted {
                 source_leaf_id: before_leaf.clone(),
                 intent: OperationIntent::Run {
                     original_prompt: vec![user.clone()],
                     initial_messages: vec![ProvisionedEntry {
                         id: "user".into(),
-                        entry: SessionEntry::message(user),
+                        entry: Arc::new(SessionEntry::message(user)),
                     }],
                     system_prompt_override: None,
                     resume_data: None,
                 },
-            },
+            }),
         })
         .unwrap();
     for (id, names) in [
@@ -477,13 +480,13 @@ fn historical_candidates_include_header_all_branches_lanes_and_accepted_recovery
             .append_record(NewLaneRecord {
                 id: format!("write-{id}"),
                 lane: MAIN_LANE.into(),
-                record: LaneRecordEntry::WriteDeferred {
+                record: Arc::new(LaneRecordEntry::WriteDeferred {
                     run_id: "run".into(),
                     target: ProvisionedEntry {
                         id: id.into(),
-                        entry: selection(&names),
+                        entry: Arc::new(selection(&names)),
                     },
-                },
+                }),
             })
             .unwrap();
     }

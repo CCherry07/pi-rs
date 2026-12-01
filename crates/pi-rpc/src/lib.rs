@@ -9,5 +9,7 @@
 mod events;
 pub mod json_wire;
 mod output;
+#[allow(dead_code)] // Integration fixtures exercise raw field projection beyond runtime responses.
+mod raw_frame;
 pub mod rpc;
 pub mod ui;

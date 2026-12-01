@@ -1,12 +1,17 @@
 use super::*;
-use rmcp::model::LoggingLevel;
-use serde_json::json;
+use serde_json::{Value, json};
+
+fn log_params(level: &str, logger: Option<&str>, data: Value) -> Arc<RawValue> {
+    let mut params = json!({"level":level, "data":data});
+    if let Some(logger) = logger {
+        params["logger"] = json!(logger);
+    }
+    pi_core::json::parse_raw_value(params.to_string().as_bytes()).unwrap()
+}
 
 #[test]
 fn format_matches_pinned_timestamp_level_logger_and_multiline_contract() {
-    let mut params =
-        LoggingMessageNotificationParam::new(LoggingLevel::Warning, json!("one\r\ntwo\nthree"));
-    params.logger = Some("worker".into());
+    let params = log_params("warning", Some("worker"), json!("one\r\ntwo\nthree"));
     let now = OffsetDateTime::from_unix_timestamp(1_700_000_000)
         .unwrap()
         .replace_millisecond(123)
@@ -15,8 +20,7 @@ fn format_matches_pinned_timestamp_level_logger_and_multiline_contract() {
         format_message("example", &params, now),
         "2023-11-14T22:13:20.123Z [example] warning worker: one\n    two\n    three\n"
     );
-    params.data = json!({"ready":true});
-    params.logger = Some(String::new());
+    let params = log_params("warning", Some(""), json!({"ready":true}));
     assert!(format_message("example", &params, now).ends_with("warning {\"ready\":true}\n"));
 }
 
@@ -27,15 +31,9 @@ fn appends_rotates_only_above_limit_and_protects_both_files() {
     let log = ServerLog::new(path.clone(), "test".into(), Redactor::default());
     let file = private_file(&path, true).unwrap();
     file.set_len(MAX_LOG_BYTES).unwrap();
-    log.write(LoggingMessageNotificationParam::new(
-        LoggingLevel::Info,
-        json!("first"),
-    ));
+    log.write_raw(&log_params("info", None, json!("first")));
     assert!(!dir.path().join("mcp.log.1").exists());
-    log.write(LoggingMessageNotificationParam::new(
-        LoggingLevel::Error,
-        json!("second"),
-    ));
+    log.write_raw(&log_params("error", None, json!("second")));
     assert!(
         fs::read_to_string(&path)
             .unwrap()
@@ -68,8 +66,9 @@ fn concurrent_library_writers_keep_each_multiline_record_together() {
             let log = ServerLog::new(path.clone(), format!("server-{index}"), Redactor::default());
             scope.spawn(move || {
                 for line in 0..30 {
-                    log.write(LoggingMessageNotificationParam::new(
-                        LoggingLevel::Info,
+                    log.write_raw(&log_params(
+                        "info",
+                        None,
                         json!(format!("{line}\ncontinuation-{index}-{line}")),
                     ));
                 }
@@ -91,9 +90,8 @@ fn unavailable_sink_and_busy_cross_process_lock_are_best_effort() {
     let dir = tempfile::tempdir().unwrap();
     let parent = dir.path().join("not-a-directory");
     fs::write(&parent, "preserve").unwrap();
-    let params = LoggingMessageNotificationParam::new(LoggingLevel::Info, json!("hello"));
-    ServerLog::new(parent.join("mcp.log"), "test".into(), Redactor::default())
-        .write(params.clone());
+    let params = log_params("info", None, json!("hello"));
+    ServerLog::new(parent.join("mcp.log"), "test".into(), Redactor::default()).write_raw(&params);
     assert_eq!(fs::read_to_string(parent).unwrap(), "preserve");
     let lock = private_file(&dir.path().join("mcp.log.lock"), false).unwrap();
     lock.lock_exclusive().unwrap();
@@ -102,7 +100,7 @@ fn unavailable_sink_and_busy_cross_process_lock_are_best_effort() {
         "test".into(),
         Redactor::default(),
     )
-    .write(params);
+    .write_raw(&params);
     assert!(!dir.path().join("mcp.log").exists());
 }
 

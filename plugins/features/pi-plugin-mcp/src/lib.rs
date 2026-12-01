@@ -13,16 +13,26 @@ pub mod config;
 mod credential_watch;
 mod diagnostics;
 mod directory;
+mod discovery;
+#[cfg(test)]
+mod discovery_cutover_tests;
 mod http_client;
+#[cfg(test)]
 mod http_transport;
 mod library;
 mod login;
 mod naming;
 mod output_schema;
+mod peer;
 mod plugin;
 mod policy;
+mod protocol;
 mod resources;
 mod result;
+mod service;
+mod subscription;
+mod transport;
+mod wire;
 
 mod supervisor;
 

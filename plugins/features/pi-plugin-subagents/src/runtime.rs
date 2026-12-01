@@ -23,6 +23,7 @@ use crate::collaboration::{
     projection_details, remove_consumed_projections,
 };
 use crate::profiles::SubagentProfile;
+use crate::{parse_json, raw_json};
 
 pub(crate) const DEFAULT_MAX_DEPTH: usize = 4;
 const DEFAULT_MAX_SPAWNS_PER_ROOT: usize = 64;
@@ -424,7 +425,7 @@ impl SubagentRuntime {
         };
         let data = serde_json::to_value(checkpoint).map_err(|error| error.to_string())?;
         context
-            .append_entry(RECOVERY_ENTRY_TYPE, Some(data))
+            .append_entry(RECOVERY_ENTRY_TYPE, Some(raw_json(&data)))
             .map_err(|error| error.to_string())
     }
 
@@ -445,7 +446,7 @@ impl SubagentRuntime {
         })
         .map_err(|error| error.to_string())?;
         context
-            .append_entry(RECOVERY_ENTRY_TYPE, Some(data))
+            .append_entry(RECOVERY_ENTRY_TYPE, Some(raw_json(&data)))
             .map_err(|error| error.to_string())
     }
 
@@ -1540,8 +1541,12 @@ impl SubagentRuntime {
         let root_records = snapshot_records(&root.snapshot().map_err(|error| error.to_string())?)?;
         let recipient_records =
             snapshot_records(&recipient.snapshot().map_err(|error| error.to_string())?)?;
-        let consumed = consumed_event_ids_from_records(recipient_records.iter());
-        let pending_messages = messages_for_recipient(root_records.iter(), &root_session_id, owner);
+        let consumed = consumed_event_ids_from_records(recipient_records.iter().map(AsRef::as_ref));
+        let pending_messages = messages_for_recipient(
+            root_records.iter().map(AsRef::as_ref),
+            &root_session_id,
+            owner,
+        );
 
         let mut state = self.lock();
         let agents = targets
@@ -1744,7 +1749,9 @@ impl SubagentRuntime {
         {
             let _ = session.record_usage(
                 usage,
-                Some(json!({"source":"agent","agentId":id,"turnId":turn_id})),
+                Some(raw_json(
+                    &json!({"source":"agent","agentId":id,"turnId":turn_id}),
+                )),
             );
         }
         self.notify_parent_if_joined(id);
@@ -1789,7 +1796,9 @@ impl SubagentRuntime {
                     report.summary
                 )),
                 display: true,
-                details: Some(json!({"agentId":id,"agent":agent_name,"report":report})),
+                details: Some(raw_json(
+                    &json!({"agentId":id,"agent":agent_name,"report":report}),
+                )),
             },
             true,
         ) {
@@ -1963,7 +1972,7 @@ fn persist_message_event(
         )
         .map_err(|error| format!("could not persist collaboration event: {error}"))?;
     Ok(CollaborationMessage {
-        id: record.id,
+        id: record.id.clone(),
         sequence: record.seq,
         from: from.to_string(),
         message: message.to_string(),
@@ -1971,11 +1980,18 @@ fn persist_message_event(
     })
 }
 
-fn snapshot_records(snapshot: &SessionSnapshot) -> Result<Vec<pi_session::SessionRecord>, String> {
+fn snapshot_records(
+    snapshot: &SessionSnapshot,
+) -> Result<Vec<pi_session::SharedSessionRecord>, String> {
     snapshot
         .branch()
         .iter()
-        .map(|entry| serde_json::from_value(entry.raw().clone()).map_err(|error| error.to_string()))
+        .map(|entry| {
+            entry
+                .shared_record()
+                .cloned()
+                .ok_or_else(|| "session snapshot entry is missing its canonical record".to_string())
+        })
         .collect()
 }
 
@@ -2104,7 +2120,7 @@ impl From<&AgentRecord> for PersistedAgent {
 fn recovery_agents(snapshot: &SessionSnapshot) -> Result<Vec<PersistedAgent>, String> {
     let mut latest = HashMap::<String, Option<PersistedAgent>>::new();
     for entry in snapshot.branch() {
-        let raw = entry.raw();
+        let raw: Value = parse_json(entry.raw()).map_err(|error| error.to_string())?;
         if raw.get("customType").and_then(Value::as_str) != Some(RECOVERY_ENTRY_TYPE) {
             continue;
         }
@@ -2260,7 +2276,7 @@ fn marker(id: &str) -> String {
 
 pub(crate) fn result_with_details(text: impl Into<String>, details: Value) -> ToolResult {
     let mut result = ToolResult::text(text.into());
-    result.details = Some(details);
+    result.details = Some(raw_json(&details));
     result
 }
 
@@ -2336,7 +2352,7 @@ mod tests {
             custom_type: "agent_message".into(),
             content: CustomMessageContent::Text("ready".into()),
             display: true,
-            details: Some(json!({"sourceRecordId":"event-1"})),
+            details: Some(raw_json(&json!({"sourceRecordId":"event-1"}))),
             timestamp_ms: 1,
         });
 

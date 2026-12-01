@@ -111,14 +111,14 @@ async fn lifecycle_flush_sends_the_complete_combined_learning_policy() {
     let (review_usage, details) = document
         .records
         .iter()
-        .find_map(|record| match &record.record {
+        .find_map(|record| match &*record.record {
             pi_session::LaneRecordEntry::Usage(usage)
                 if matches!(
                     &usage.attribution,
                     pi_session::UsageAttribution::Adjustment {
                         details: Some(details),
                         ..
-                    } if details.get("task") == Some(&json!("background_review"))
+                    } if json_value(details).get("task") == Some(&json!("background_review"))
                 ) =>
             {
                 let pi_session::UsageAttribution::Adjustment {
@@ -128,7 +128,7 @@ async fn lifecycle_flush_sends_the_complete_combined_learning_policy() {
                 else {
                     unreachable!()
                 };
-                Some((&usage.usage, details))
+                Some((&usage.usage, json_value(details)))
             }
             _ => None,
         })

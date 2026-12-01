@@ -18,6 +18,18 @@ use pi_provider::{
     post_json_with_provider_hooks, read_error_response, remove_header,
 };
 use serde_json::{Value, json};
+
+mod raw_payload_adapter {
+    use std::sync::Arc;
+
+    use pi_core::json::parse_raw_value;
+    use pi_plugin::ProviderError;
+    use serde_json::value::RawValue;
+
+    pub(super) fn build_request(encoded: Vec<u8>) -> Result<Arc<RawValue>, ProviderError> {
+        parse_raw_value(&encoded).map_err(|error| ProviderError::Protocol(error.to_string()))
+    }
+}
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::{HeaderName, HeaderValue};
@@ -240,9 +252,12 @@ impl Provider for OpenAiCodexProvider {
             request.session_id = None;
         }
         let grammar = crate::responses::grammar_properties(&request)?;
-        let payload = context
-            .before_provider_request(&signal, responses_request_body(&request)?)
-            .await?;
+        let body = responses_request_body(&request)?;
+        let payload =
+            raw_payload_adapter::build_request(serde_json::to_vec(&body).map_err(|error| {
+                ProviderError::Failure(format!("failed to encode Codex request: {error}"))
+            })?)?;
+        let payload = context.before_provider_request(&signal, payload).await?;
         let mut credentials = self.credentials.current(false).await?;
         let responses_url = self.responses_url();
 
@@ -336,7 +351,7 @@ struct WebSocketBodyRequest {
     options: CodexTransportOptions,
     url: String,
     headers: BTreeMap<String, String>,
-    payload: Value,
+    payload: std::sync::Arc<serde_json::value::RawValue>,
     session_id: Option<String>,
     account_id: String,
     signal: AbortSignal,
@@ -375,13 +390,19 @@ async fn open_websocket_body(
         request.options.transport,
         CodexTransport::Auto | CodexTransport::WebsocketCached
     );
+    let payload: Value =
+        serde_json::from_slice(request.payload.get().as_bytes()).map_err(|error| {
+            TransportError::InvalidConfiguration(format!(
+                "invalid finalized Codex WebSocket request: {error}"
+            ))
+        })?;
     let wire_payload = if use_cached_context {
         acquired.continuation.as_ref().map_or_else(
-            || request.payload.clone(),
-            |continuation| cached_websocket_request_body(&request.payload, continuation),
+            || payload.clone(),
+            |continuation| cached_websocket_request_body(&payload, continuation),
         )
     } else {
-        request.payload.clone()
+        payload.clone()
     };
     let envelope = websocket_request_envelope(wire_payload);
     let serialized = serde_json::to_string(&envelope).map_err(|error| {
@@ -410,7 +431,7 @@ async fn open_websocket_body(
     let session_id = request.session_id;
     let signal = request.signal;
     let idle_timeout = request.options.websocket_idle_timeout;
-    let full_payload = request.payload;
+    let full_payload = payload;
     let created_at = acquired.created_at;
     let body = async_stream::stream! {
         let mut next = Some(first);
@@ -864,7 +885,13 @@ pub(crate) fn responses_request_body(request: &ProviderRequest) -> Result<Value,
         body["tools"] = Value::Array(tools);
     }
     if let Value::Object(body) = &mut body {
-        body.extend(request.sampling_params.clone());
+        for (name, value) in &request.sampling_params {
+            body.insert(
+                name.clone(),
+                serde_json::from_str(value.get())
+                    .map_err(|error| ProviderError::Protocol(error.to_string()))?,
+            );
+        }
     }
     Ok(body)
 }
@@ -887,6 +914,10 @@ mod tests {
     use tokio_tungstenite::{accept_async, accept_hdr_async};
 
     use super::*;
+
+    fn raw(value: Value) -> Arc<serde_json::value::RawValue> {
+        pi_core::json::parse_raw_value(&serde_json::to_vec(&value).unwrap()).unwrap()
+    }
 
     fn jwt(account_id: &str) -> String {
         let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
@@ -1134,7 +1165,7 @@ mod tests {
             name: "execute".into(),
             label: String::new(),
             description: String::new(),
-            parameters: json!({"type":"object"}),
+            parameters: raw(json!({"type":"object"})),
             output_schema: None,
             constrained_sampling: None,
             execution_mode: pi_core::ToolExecutionMode::Parallel,
@@ -1222,7 +1253,7 @@ mod tests {
             &self,
             url: &str,
             headers: &BTreeMap<String, String>,
-            body: &Value,
+            body: &std::sync::Arc<serde_json::value::RawValue>,
             signal: AbortSignal,
         ) -> Result<HttpResponse, TransportError> {
             let attempt = self.calls.fetch_add(1, Ordering::SeqCst);
@@ -1347,7 +1378,7 @@ mod tests {
             &self,
             url: &str,
             headers: &BTreeMap<String, String>,
-            body: &Value,
+            body: &std::sync::Arc<serde_json::value::RawValue>,
             signal: AbortSignal,
         ) -> Result<HttpResponse, TransportError> {
             assert_eq!(headers["Authorization"], format!("Bearer {}", self.0));
@@ -1399,7 +1430,7 @@ mod tests {
             &self,
             _url: &str,
             _headers: &BTreeMap<String, String>,
-            _body: &Value,
+            _body: &std::sync::Arc<serde_json::value::RawValue>,
             _signal: AbortSignal,
         ) -> Result<HttpResponse, TransportError> {
             self.calls.fetch_add(1, Ordering::SeqCst);

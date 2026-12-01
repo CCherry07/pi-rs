@@ -304,6 +304,9 @@ fn render_agent_message(output: &mut String, agent_message: &AgentMessage) {
     if agent_message.role() == "bashExecution"
         && let Some(value) = agent_message.as_custom()
     {
+        let Ok(value) = serde_json::from_str::<Value>(value.get()) else {
+            return;
+        };
         let command = value
             .get("command")
             .and_then(Value::as_str)
@@ -557,6 +560,7 @@ fn home_directory() -> Option<PathBuf> {
 mod tests {
     use pi_core::{AssistantMessage, StopReason, Usage, UserMessage};
     use pi_session::{SessionHeader, SessionStore};
+    use pi_test_support::raw_json_value;
 
     use super::*;
 
@@ -626,7 +630,10 @@ mod tests {
         log.append_message(Message::User(UserMessage::text("root", 1)))
             .unwrap();
         let custom = log
-            .append_custom_entry("fixture.metadata", Some(serde_json::json!({"kept": true})))
+            .append_custom_entry(
+                "fixture.metadata",
+                Some(raw_json_value(&serde_json::json!({"kept": true}))),
+            )
             .unwrap();
 
         assert_eq!(export_branch(&log, &export_path).unwrap(), export_path);

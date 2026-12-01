@@ -9,17 +9,15 @@ mod provenance;
 mod system_snapshot;
 mod types;
 
-/// Finite depth for complete v4 JSONL documents. This deliberately leaves ample envelope
-/// headroom around deep extension values while keeping generic session replay resource-bounded.
-pub(crate) const SESSION_JSON_MAX_DEPTH: usize = 1024;
 pub use import::{StagedSessionImport, stage_session_import};
 pub use journal::{
-    EffectiveLaneConfiguration, ExactSessionIdResolution, JsonlSessionRepo, LaneOperationState,
-    LaneReductionInput, LaneReductionResult, LaneState, LaneStepState, NewSessionTarget,
-    NewestOwnEntryState, OperationTargetState, RecordLogCorruption, RecordLogCorruptionReason,
-    RecordLogSlice, SessionStore, TerminalFailureSource, TerminalFailureState, ToolBatchCallState,
-    ToolBatchState, aggregate_document_usage, aggregate_session_usage, reduce_lane_state,
-    session_entry_usage, validate_record_log,
+    EffectiveLaneConfiguration, ExactSessionIdResolution, IntoJournalMessage, JsonlSessionRepo,
+    LaneOperationState, LaneReductionInput, LaneReductionResult, LaneState, LaneStepState,
+    NewSessionTarget, NewestOwnEntryState, OperationTargetState, RecordLogCorruption,
+    RecordLogCorruptionReason, RecordLogSlice, SessionStore, TerminalFailureSource,
+    TerminalFailureState, ToolBatchCallState, ToolBatchState, aggregate_document_usage,
+    aggregate_session_usage, normalize_entry_for_commit, reduce_lane_state, session_entry_usage,
+    validate_record_log,
 };
 pub use projection::{
     ContextEntryTransform, CustomEntryContextMessageProjector, SessionContext,
@@ -32,6 +30,8 @@ pub(crate) use projection::{build_session_context_and_entries, is_interrupted_as
 pub(crate) use system_snapshot::current_system_snapshot;
 pub use types::*;
 
+#[cfg(test)]
+pub(crate) use journal::decode_session_record;
 pub use journal::{reduce_lane_operation, validate_session_id};
 use pi_utils::time::unix_timestamp_ms as now_ms;
 pub use projection::validate_context_edit;

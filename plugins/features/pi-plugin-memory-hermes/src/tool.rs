@@ -3,7 +3,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use pi_core::{ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
 use pi_plugin::{RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 
 use crate::config::{
     MEMORY_TOOL_DESCRIPTION, SKILL_TOOL_DESCRIPTION, SessionSearchVariant, char_len, char_prefix,
@@ -14,6 +14,7 @@ use crate::skills::{SkillCreate, SkillDocument, SkillError, SkillUpdate};
 use crate::store::{
     FailureOptions, HermesMemoryStore, MemoryCategory, MemoryResult, MemoryTarget, StoreError,
 };
+use crate::{parse_json, raw_json};
 
 pub(crate) fn register(
     context: &mut RegisterContext<'_>,
@@ -136,7 +137,7 @@ impl Tool for HermesMemoryTool {
             name: name.to_string(),
             label: label.to_string(),
             description,
-            parameters,
+            parameters: raw_json(&parameters),
             execution_mode: ToolExecutionMode::Sequential,
             prompt_snippet: Some(snippet.to_string()),
             prompt_guidelines: guidelines,
@@ -147,10 +148,12 @@ impl Tool for HermesMemoryTool {
         &self,
         context: ToolContext,
         _tool_call_id: ToolCallId,
-        input: Value,
+        input: Arc<RawValue>,
         _updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
         context.signal().check().map_err(|_| ToolError::Aborted)?;
+        let input: Value =
+            parse_json(&input).map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
         let run = self.runs.get(context.run_id());
         if matches!(self.operation, Operation::Memory | Operation::SkillManage)
             && context.run_id().is_some()
@@ -250,7 +253,13 @@ impl HermesMemoryTool {
         };
         let retryable = result.consolidation_failure && result.done != Some(true);
         let result = render_memory_result(result);
-        let mut details = result.details.unwrap_or_else(|| json!({}));
+        let mut details = result
+            .details
+            .as_deref()
+            .map(parse_json)
+            .transpose()
+            .map_err(|error| ToolError::Execution(error.to_string()))?
+            .unwrap_or_else(|| json!({}));
         if result.is_error {
             if retryable {
                 let current_entries = self.store.entries(target).map_err(store_error)?;
@@ -893,7 +902,9 @@ fn render_memory_result(result: MemoryResult) -> ToolResult {
     } else {
         serde_json::to_string(&result).unwrap_or_else(|error| error.to_string())
     };
-    let details = serde_json::to_value(result).ok();
+    let details = serde_json::to_value(result)
+        .ok()
+        .map(|details| raw_json(&details));
     ToolResult {
         structured_content: None,
         content: vec![pi_core::ContentBlock::Text(pi_core::TextContent::new(text))],
@@ -909,7 +920,7 @@ fn tool_json(text: impl Into<String>, details: Value, is_error: bool) -> ToolRes
     ToolResult {
         structured_content: None,
         content: vec![pi_core::ContentBlock::Text(pi_core::TextContent::new(text))],
-        details: Some(details),
+        details: Some(raw_json(&details)),
         usage: None,
         added_tool_names: None,
         is_error,

@@ -5,7 +5,7 @@
 
 use pi_core::session::{
     AgentMessage, CompactionEntry, CompactionPreparation, CompactionSettings,
-    ProjectedSessionEntry, SessionEntry, SessionRecord,
+    ProjectedSessionEntry, SessionEntry, SharedSessionRecord,
 };
 use pi_core::{AbortSignal, Message, ThinkingLevel};
 
@@ -15,32 +15,35 @@ use super::algorithm::{
     estimate_context_tokens, estimate_tokens, format_conversation, prepare_projected_compaction,
     summary_prompt, turn_prefix_prompt,
 };
-use crate::{SessionContextBuildOptions, agent_message_to_provider_message};
+use crate::{HistoryError, SessionContextBuildOptions, agent_message_to_provider_message};
 
 pub fn prepare_compaction(
-    path_entries: &[SessionRecord],
+    path_entries: &[SharedSessionRecord],
     settings: CompactionSettings,
     context_options: &SessionContextBuildOptions,
     policy: &dyn SessionCompactionPolicy,
-) -> Option<CompactionPreparation> {
+) -> Result<Option<CompactionPreparation>, HistoryError> {
     if path_entries.is_empty()
         || path_entries
             .last()
-            .is_some_and(|entry| matches!(entry.entry, SessionEntry::Compaction(_)))
+            .is_some_and(|entry| matches!(entry.entry.as_ref(), SessionEntry::Compaction(_)))
     {
-        return None;
+        return Ok(None);
     }
 
-    let projected = crate::project_session_entries(path_entries, context_options);
+    let projected = crate::project_session_entries(path_entries, context_options)?;
     let messages = projected
         .iter()
         .flat_map(|entry| entry.messages.iter().cloned())
         .collect::<Vec<_>>();
     let tokens_before =
         estimate_projected_context_tokens(path_entries, &messages, &projected).tokens;
-    let mut preparation = prepare_projected_compaction(projected, settings, tokens_before)?;
+    let Some(mut preparation) = prepare_projected_compaction(projected, settings, tokens_before)
+    else {
+        return Ok(None);
+    };
     policy.prepare(path_entries, &mut preparation);
-    Some(preparation)
+    Ok(Some(preparation))
 }
 
 pub async fn compact(
@@ -129,15 +132,19 @@ pub async fn compact(
 /// compaction, or isolated seed. Source identity, not message timestamps, defines
 /// whether an assistant checkpoint described the current transcript.
 pub fn estimate_session_context_tokens(
-    path_entries: &[SessionRecord],
+    path_entries: &[SharedSessionRecord],
     messages: &[AgentMessage],
-) -> ContextUsageEstimate {
-    let projected = crate::project_session_entries(path_entries, &Default::default());
-    estimate_projected_context_tokens(path_entries, messages, &projected)
+) -> Result<ContextUsageEstimate, HistoryError> {
+    let projected = crate::project_session_entries(path_entries, &Default::default())?;
+    Ok(estimate_projected_context_tokens(
+        path_entries,
+        messages,
+        &projected,
+    ))
 }
 
 pub(crate) fn estimate_projected_context_tokens(
-    path_entries: &[SessionRecord],
+    path_entries: &[SharedSessionRecord],
     messages: &[AgentMessage],
     projected: &[ProjectedSessionEntry],
 ) -> ContextUsageEstimate {
@@ -165,17 +172,17 @@ pub(crate) fn estimate_projected_context_tokens(
     }
 }
 
-fn latest_context_invalidation(path_entries: &[SessionRecord]) -> Option<usize> {
+fn latest_context_invalidation(path_entries: &[SharedSessionRecord]) -> Option<usize> {
     path_entries.iter().rposition(|entry| {
         matches!(
-            entry.entry,
+            entry.entry.as_ref(),
             SessionEntry::Compaction(_) | SessionEntry::ContextEdit(_)
-        ) || crate::history::is_inherited_context_entry(&entry.entry)
+        ) || crate::history::is_inherited_context_entry(entry.entry.as_ref())
     })
 }
 
 fn usage_is_current(
-    path_entries: &[SessionRecord],
+    path_entries: &[SharedSessionRecord],
     messages: &[AgentMessage],
     projected: &[ProjectedSessionEntry],
     estimate: &ContextUsageEstimate,
@@ -204,21 +211,21 @@ fn usage_is_current(
 /// Product usage remains unknown after compaction/edit until a visible assistant
 /// establishes a checkpoint against the new context.
 pub fn current_session_context_tokens(
-    path_entries: &[SessionRecord],
+    path_entries: &[SharedSessionRecord],
     messages: &[AgentMessage],
-) -> Option<ContextUsageEstimate> {
-    let projected = crate::project_session_entries(path_entries, &Default::default());
+) -> Result<Option<ContextUsageEstimate>, HistoryError> {
+    let projected = crate::project_session_entries(path_entries, &Default::default())?;
     let estimate = estimate_context_tokens(messages);
     if latest_context_invalidation(path_entries).is_some()
         && !usage_is_current(path_entries, messages, &projected, &estimate)
     {
-        return None;
+        return Ok(None);
     }
-    Some(estimate_projected_context_tokens(
+    Ok(Some(estimate_projected_context_tokens(
         path_entries,
         messages,
         &projected,
-    ))
+    )))
 }
 
 pub fn serialize_conversation(messages: &[AgentMessage]) -> String {

@@ -15,7 +15,45 @@ use pi_plugin::{
     ProviderRequest, ProviderStream, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink,
 };
 use pi_utils::time::unix_timestamp_ms as now_ms;
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::value::RawValue;
+
+pub fn raw_json(input: &str) -> Arc<RawValue> {
+    pi_core::json::parse_raw_value(input.as_bytes()).expect("test JSON must be valid")
+}
+
+pub fn raw_json_value(value: &impl Serialize) -> Arc<RawValue> {
+    let encoded = serde_json::to_vec(value).expect("test value must serialize");
+    pi_core::json::parse_raw_value(&encoded).expect("serialized test value must be valid JSON")
+}
+
+pub fn raw_json_member(
+    input: &RawValue,
+    name: &str,
+) -> Result<Option<Arc<RawValue>>, serde_json::Error> {
+    let mut object =
+        serde_json::from_str::<std::collections::BTreeMap<String, Box<RawValue>>>(input.get())?;
+    Ok(object.remove(name).map(Arc::from))
+}
+
+pub fn raw_json_wire_eq(left: &RawValue, right: &RawValue) -> bool {
+    left.get() == right.get()
+}
+
+pub trait RawValueExt {
+    fn wire_eq(&self, other: &RawValue) -> bool;
+    fn root_kind(&self) -> pi_core::json::JsonKind;
+}
+
+impl RawValueExt for RawValue {
+    fn wire_eq(&self, other: &RawValue) -> bool {
+        raw_json_wire_eq(self, other)
+    }
+
+    fn root_kind(&self) -> pi_core::json::JsonKind {
+        pi_core::json::raw_value_kind(self)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum ScriptedTurn {
@@ -119,7 +157,7 @@ impl Provider for ScriptedProvider {
                     }
                     events.push(StreamEvent::ToolCallDelta {
                         content_index,
-                        arguments_delta: call.arguments.to_string(),
+                        arguments_delta: call.arguments.get().to_owned(),
                     });
                     events.push(StreamEvent::ToolCallEnd {
                         content_index,
@@ -239,15 +277,12 @@ impl Tool for EchoTool {
         &self,
         context: ToolContext,
         _tool_call_id: ToolCallId,
-        input: Value,
+        input: Arc<RawValue>,
         _updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
         context.signal().check().map_err(|_| ToolError::Aborted)?;
         Ok(ToolResult::text(
-            input
-                .get("text")
-                .and_then(Value::as_str)
-                .unwrap_or_default(),
+            string_member(&input, "text")?.unwrap_or_default(),
         ))
     }
 }
@@ -268,20 +303,16 @@ impl Tool for DelayTool {
         &self,
         context: ToolContext,
         _tool_call_id: ToolCallId,
-        input: Value,
+        input: Arc<RawValue>,
         _updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
-        let delay_ms = input.get("delayMs").and_then(Value::as_u64).unwrap_or(0);
+        let delay_ms = u64_member(&input, "delayMs")?.unwrap_or(0);
         tokio::select! {
             biased;
             () = context.signal().wait() => return Err(ToolError::Aborted),
             () = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
         }
-        let value = input
-            .get("value")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
+        let value = string_member(&input, "value")?.unwrap_or_default();
         self.completions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -302,7 +333,7 @@ impl Tool for FailTool {
         &self,
         _context: ToolContext,
         _tool_call_id: ToolCallId,
-        _input: Value,
+        _input: Arc<RawValue>,
         _updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
         Err(ToolError::Execution("intentional failure".to_string()))
@@ -321,15 +352,15 @@ impl Tool for UpdateTool {
         &self,
         _context: ToolContext,
         _tool_call_id: ToolCallId,
-        _input: Value,
+        _input: Arc<RawValue>,
         updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
-        let _ = updates.send(pi_core::ToolUpdate {
+        updates.send(pi_core::ToolUpdate {
             content: vec![pi_core::ContentBlock::Text(pi_core::TextContent::new(
                 "partial",
             ))],
             details: None,
-        });
+        })?;
         Ok(ToolResult::text("final"))
     }
 }
@@ -346,7 +377,7 @@ impl Tool for WaitForAbortTool {
         &self,
         context: ToolContext,
         _tool_call_id: ToolCallId,
-        _input: Value,
+        _input: Arc<RawValue>,
         _updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
         context.signal().wait().await;
@@ -361,12 +392,41 @@ fn test_tool_spec(name: &str, execution_mode: ToolExecutionMode) -> ToolSpec {
         name: name.to_string(),
         label: name.to_string(),
         description: format!("Test tool {name}"),
-        parameters: json!({
-            "type": "object",
-            "additionalProperties": true
-        }),
+        parameters: pi_core::json::parse_raw_value(
+            br#"{"type":"object","additionalProperties":true}"#,
+        )
+        .expect("static JSON is valid"),
         execution_mode,
         prompt_snippet: None,
         prompt_guidelines: Vec::new(),
     }
+}
+
+fn object_member(input: &RawValue, expected: &str) -> Result<Option<serde_json::Value>, ToolError> {
+    let value: serde_json::Value = serde_json::from_str(input.get())
+        .map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
+    Ok(value
+        .as_object()
+        .and_then(|object| object.get(expected))
+        .cloned())
+}
+
+fn string_member(input: &RawValue, name: &str) -> Result<Option<String>, ToolError> {
+    let Some(value) = object_member(input, name)? else {
+        return Ok(None);
+    };
+    value
+        .as_str()
+        .map(|value| Some(value.to_owned()))
+        .ok_or_else(|| ToolError::InvalidArguments(format!("{name} must be a string")))
+}
+
+fn u64_member(input: &RawValue, name: &str) -> Result<Option<u64>, ToolError> {
+    object_member(input, name)?
+        .map(|value| {
+            value.as_u64().ok_or_else(|| {
+                ToolError::InvalidArguments(format!("{name} must be an unsigned integer"))
+            })
+        })
+        .transpose()
 }

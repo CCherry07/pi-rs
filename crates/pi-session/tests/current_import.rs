@@ -1,21 +1,23 @@
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
 use pi_session::{AgentMessage, HistoryError, SessionHeader, SessionStore, stage_session_import};
 use serde_json::{Value, json};
 
+fn custom_message(value: Value) -> AgentMessage {
+    AgentMessage::custom(Arc::from(serde_json::value::to_raw_value(&value).unwrap())).unwrap()
+}
+
 fn create_current_session(path: &Path, cwd: &Path) {
     let store = SessionStore::create(path, SessionHeader::new("native-session", cwd)).unwrap();
     store
-        .append_message(
-            AgentMessage::custom(json!({
-                "role": "user",
-                "content": "native",
-                "timestamp": 1,
-                "unknownMessage": {"preserve": true}
-            }))
-            .unwrap(),
-        )
+        .append_message(custom_message(json!({
+            "role": "user",
+            "content": "native",
+            "timestamp": 1,
+            "unknownMessage": {"preserve": true}
+        })))
         .unwrap();
 }
 
@@ -80,14 +82,11 @@ fn v4_stage_preserves_a_missing_final_newline_until_the_first_append() {
     assert_eq!(fs::read(&destination).unwrap(), original);
     staged
         .store()
-        .append_message(
-            AgentMessage::custom(json!({
-                "role": "user",
-                "content": "continued",
-                "timestamp": 2
-            }))
-            .unwrap(),
-        )
+        .append_message(custom_message(json!({
+            "role": "user",
+            "content": "continued",
+            "timestamp": 2
+        })))
         .unwrap();
 
     let repaired = fs::read(&destination).unwrap();
@@ -114,14 +113,11 @@ fn v4_stage_preserves_a_torn_tail_until_the_first_append() {
     assert_eq!(fs::read(&destination).unwrap(), original);
     staged
         .store()
-        .append_message(
-            AgentMessage::custom(json!({
-                "role": "user",
-                "content": "continued",
-                "timestamp": 2
-            }))
-            .unwrap(),
-        )
+        .append_message(custom_message(json!({
+            "role": "user",
+            "content": "continued",
+            "timestamp": 2
+        })))
         .unwrap();
 
     let repaired = fs::read(&destination).unwrap();
@@ -173,14 +169,11 @@ fn stage_uses_destination_permissions_instead_of_readonly_source_permissions() {
     assert!(!fs::metadata(&destination).unwrap().permissions().readonly());
     staged
         .store()
-        .append_message(
-            AgentMessage::custom(json!({
-                "role": "user",
-                "content": "continued",
-                "timestamp": 2
-            }))
-            .unwrap(),
-        )
+        .append_message(custom_message(json!({
+            "role": "user",
+            "content": "continued",
+            "timestamp": 2
+        })))
         .unwrap();
     staged.commit();
 
@@ -240,14 +233,11 @@ fn rollback_retires_the_shared_writer_before_removing_the_stage() {
     let staged = stage_session_import(&source, &destination).unwrap();
     let retained_store = staged.store().clone();
     retained_store
-        .append_message(
-            AgentMessage::custom(json!({
-                "role": "user",
-                "content": "open the shared writer",
-                "timestamp": 3
-            }))
-            .unwrap(),
-        )
+        .append_message(custom_message(json!({
+            "role": "user",
+            "content": "open the shared writer",
+            "timestamp": 3
+        })))
         .unwrap();
     fs::hard_link(&destination, &preserved_inode).unwrap();
 
@@ -256,14 +246,11 @@ fn rollback_retires_the_shared_writer_before_removing_the_stage() {
     assert!(!destination.exists());
     fs::rename(&preserved_inode, &destination).unwrap();
     let error = retained_store
-        .append_message(
-            AgentMessage::custom(json!({
-                "role": "user",
-                "content": "must never reopen a rolled-back journal",
-                "timestamp": 4
-            }))
-            .unwrap(),
-        )
+        .append_message(custom_message(json!({
+            "role": "user",
+            "content": "must never reopen a rolled-back journal",
+            "timestamp": 4
+        })))
         .unwrap_err();
     assert!(
         matches!(&error, HistoryError::Io(error) if error.kind() == std::io::ErrorKind::BrokenPipe)

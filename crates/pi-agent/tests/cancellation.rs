@@ -13,7 +13,9 @@ use pi_plugin::{
     AgentPluginContext, Plugin, PluginError, ProviderPlugin, ProviderRegisterContext,
     RegistriesBuilder, ToolCallEvent, ToolCallPatch,
 };
-use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn, TestToolsPlugin};
+use pi_test_support::{
+    RawValueExt, ScriptedProviderPlugin, ScriptedTurn, TestToolsPlugin, raw_json,
+};
 use tokio::sync::Notify;
 
 struct Catalog;
@@ -60,7 +62,7 @@ async fn abort_during_tool_preparation_preserves_error_details_and_current_next_
             ScriptedTurn::ToolCalls(vec![ToolCall::new(
                 "call-1",
                 "echo",
-                serde_json::json!({"text":"not executed"}),
+                raw_json(r#"{"text":"not executed"}"#),
             )]),
             ScriptedTurn::Text("must remain unused".into()),
         ]));
@@ -160,9 +162,17 @@ async fn abort_during_tool_preparation_preserves_error_details_and_current_next_
             message.duration_ms.is_some(),
             "local response settlement is timed without a provider request"
         );
-        assert_eq!(tool.details, Some(serde_json::json!({})));
+        assert!(
+            tool.details
+                .as_ref()
+                .is_some_and(|details| details.wire_eq(&raw_json("{}")))
+        );
         let events = events.lock().unwrap();
-        assert!(events.iter().any(|event| matches!(event, AgentEvent::ToolExecutionEnd { result, duration_ms: None, .. } if result.details == tool.details)));
+        assert!(events.iter().any(|event| matches!(event,
+            AgentEvent::ToolExecutionEnd { result, duration_ms: None, .. }
+                if matches!((&result.details, &tool.details),
+                    (Some(left), Some(right)) if left.wire_eq(right))
+        )));
         assert!(matches!(&events[events.len()-4..], [
             AgentEvent::MessageStart { message: Message::Assistant(start) },
             AgentEvent::MessageEnd { message: Message::Assistant(end) },

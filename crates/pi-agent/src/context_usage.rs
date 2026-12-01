@@ -16,7 +16,7 @@ fn content_bytes(content: &[ContentBlock]) -> usize {
             ContentBlock::Thinking(thinking) => thinking.thinking.len(),
             // Never tokenize base64 data as text. Image usage is model-specific.
             ContentBlock::Image(_) => 4_800,
-            ContentBlock::ToolCall(call) => call.name.len() + call.arguments.to_string().len(),
+            ContentBlock::ToolCall(call) => call.name.len() + call.arguments.get().len(),
         })
         .sum()
 }
@@ -82,12 +82,15 @@ pub(crate) fn estimate_request(
             SystemTools
         };
         // Count model-facing schema fields only, never execution or UI metadata.
-        let schema = serde_json::json!({"name": tool.name, "description": tool.description, "parameters": tool.parameters});
-        add(
-            category,
-            tool.name.clone(),
-            tokens(schema.to_string().len()),
-        );
+        let schema_bytes = b"{\"name\":,\"description\":,\"parameters\":}".len()
+            + serde_json::to_string(&tool.name)
+                .expect("tool names serialize as JSON strings")
+                .len()
+            + serde_json::to_string(&tool.description)
+                .expect("tool descriptions serialize as JSON strings")
+                .len()
+            + tool.parameters.get().len();
+        add(category, tool.name.clone(), tokens(schema_bytes));
     }
     let mut namespace_sources = Vec::new();
     let mut namespaces = std::collections::HashSet::new();

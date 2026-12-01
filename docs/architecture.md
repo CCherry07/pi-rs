@@ -1947,6 +1947,23 @@ session's model, selection source, optional configured patterns and available ca
 models bypass the scope check; an absent scope is unrestricted, while an explicit empty scope
 admits no requested model. No SDK configuration type crosses this seam.
 
+## Raw JSON ownership
+
+Open JSON values use `Arc<serde_json::value::RawValue>` across core messages, sessions, plugin and
+provider contracts, RPC, MCP and Codemode. Parsing constructs a `serde_json::Deserializer`, disables
+its recursion limit, deserializes the shared raw value and checks `end()` so trailing input remains an
+error. The workspace enables serde_json's `raw_value` and `unbounded_depth` features.
+
+Known protocol heads use shallow typed Serde structures. Schemas, arguments, extension metadata,
+provider payloads and other open fields remain raw and serialize through `RawValue::serialize`.
+The retained root text preserves member order, duplicate members, numeric lexemes, escapes and
+internal whitespace. Whitespace outside the root value is discarded during parsing. Clone and drop
+operate on the shared flat allocation.
+
+Resource limits remain with the transport, storage, process or VM that owns the operation. The raw
+JSON layer validates syntax and ownership. Typed owners define semantic equality where their
+protocol requires it; open raw fields compare by retained root text.
+
 ## Settings generations
 
 `pi-settings::SettingsManager` owns only the current `settings.json` shape. It deliberately has no
@@ -2311,8 +2328,10 @@ rotation/credential-wait timing, remaining resume/candidate
 races and bootstrap-Pong active/protocol propagation remain gaps; no additional state or private
 control channel is introduced.
 
-One private OAuth reaction coordinator retains rmcp AuthorizationManager/store as the wire/state
-owner. Plain 403 is terminal. Insufficient-scope 401/403 observes the challenge and requests sign-in
+One private OAuth reaction coordinator owns a versioned credential document, atomic revision checks,
+shared refresh flights and cleanup-token capture. The rmcp `AuthorizationManager` is confined to the
+token-exchange adapter. Normal transport settlement joins active refresh owners, and final owner drop
+aborts unfinished exchanges. Plain 403 is terminal. Insufficient-scope 401/403 observes the challenge and requests sign-in
 without refresh/replay. Other 401 can refresh once and replay after successful recovery even when
 the token text is unchanged. Failed proactive refresh falls back to the current stored token.
 Static/token-provider headers do not reactive-refresh. Host auth readiness uses the immutable effective
@@ -2385,8 +2404,8 @@ The current implementation retains the failed result for that epoch until reconn
 readiness and non-Ping recovery-time peer requests remain open acceptance work.
 No hidden SDK state, fabricated initialize/tool reply or extra HTTP worker is used. Coding disables this
 repair path in favor of its existing supervised replacement owner. A private configuration exposes
-only implemented settings, not an ignored SDK retry-policy option. Modern protocol header rules
-are validated and cached per transport session; legacy negotiated versions skip those rules.
+only implemented settings, not an ignored SDK retry-policy option. Protocol header rules apply after
+negotiation and use the raw tool-schema cache owned by that transport session.
 This implementation is under validation; the frozen ledger preserves prior failures and handoff gaps.
 
 Terminal session cleanup is a narrowly scoped freshness exception matching the frozen transport.
@@ -3249,13 +3268,12 @@ Failures before publication remove the temporary file and leave the parent usabl
 Persisted mutations decode directly from each JSONL byte slice into the strongly typed v4 mutation
 union, then pass through the same sequence, timestamp, payload, and state validation. Fields where
 Serde would otherwise collapse an omitted value and explicit `null` retain Pi's stricter shape
-rules through typed required-nullable adapters or a narrow fallback check. This is a replay
-optimization, not a weaker storage format: complete schema-invalid tails remain errors and only a
-syntactically torn final append is repairable. Replayed standard messages retain byte ranges into
-one immutable shared file buffer while decoding their typed message directly, so nested unknown
-wire fields survive replay without allocating and copying a second raw JSON value for every entry.
-Document/context snapshots clone the shared message handle rather than deep-copying user content;
-serialization re-emits the retained raw range. Canonical UTC entry timestamps use an
+rules through typed required-nullable adapters or a narrow fallback check. Complete schema-invalid
+tails remain errors and only a syntactically torn final append is repairable. Replayed standard
+messages parse their retained open fields into independent `Arc<RawValue>` allocations. Nested
+unknown wire fields survive replay through those raw fields, and document/context snapshots clone
+the shared message and raw-value handles. Serialization writes the typed envelope and embeds each
+retained raw field directly. Canonical UTC entry timestamps use an
 allocation-free parser while non-canonical RFC3339 offsets and legacy numeric timestamps retain the
 compatibility fallback. Journals above both a mutation-count and byte-size threshold decode
 independent lines in bounded worker chunks, then validate and apply those results strictly in source

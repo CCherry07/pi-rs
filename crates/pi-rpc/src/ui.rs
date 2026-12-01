@@ -1,6 +1,7 @@
 //! Pi's semantic extension dialogs and notifications over the shared RPC connection.
 
 use std::collections::HashMap;
+use std::io::Cursor;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -11,6 +12,7 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::output::RpcOutput;
+use crate::raw_frame::{DecodedRpcFrame, RawRpcCodec, RawRpcReader};
 
 enum AnswerKind {
     Confirmation,
@@ -263,8 +265,13 @@ impl PluginUiBridge for RpcUiBridge {
 /// command hooks await them; ordinary commands wait until the managed session is ready.
 pub struct RpcConnection {
     pub(crate) bridge: Arc<RpcUiBridge>,
-    pub(crate) commands: mpsc::UnboundedReceiver<Result<Vec<u8>, String>>,
+    pub(crate) commands: mpsc::UnboundedReceiver<Result<RpcInput, String>>,
     reader: tokio::task::JoinHandle<()>,
+}
+
+pub(crate) enum RpcInput {
+    Frame(DecodedRpcFrame),
+    Invalid(String),
 }
 
 impl RpcConnection {
@@ -306,8 +313,10 @@ impl Drop for RpcConnection {
 async fn read_input(
     mut reader: impl AsyncBufRead + Unpin,
     bridge: &RpcUiBridge,
-    commands: mpsc::UnboundedSender<Result<Vec<u8>, String>>,
+    commands: mpsc::UnboundedSender<Result<RpcInput, String>>,
 ) {
+    let codec = RawRpcCodec::standard();
+    let mut raw_reader = RawRpcReader::new(codec);
     loop {
         let mut line = Vec::new();
         match reader.read_until(b'\n', &mut line).await {
@@ -318,15 +327,39 @@ async fn read_input(
             }
             Ok(_) => {}
         }
-        if let Ok(value) = serde_json::from_slice::<Value>(&line) {
-            if bridge.response(&value) {
+        let mut source = Cursor::new(line);
+        let frame = match raw_reader.next(&mut source) {
+            Ok(Some(frame)) => frame,
+            Ok(None) => continue,
+            Err(error) => {
+                if commands
+                    .send(Ok(RpcInput::Invalid(error.to_string())))
+                    .is_err()
+                {
+                    return;
+                }
                 continue;
             }
-            if value["type"] == "abort" {
-                bridge.cancel_pending();
+        };
+        if frame.command_type() == "extension_ui_response" {
+            match serde_json::from_slice::<Value>(frame.frame().as_bytes()) {
+                Ok(value) if bridge.response(&value) => continue,
+                Ok(_) => {}
+                Err(error) => {
+                    if commands
+                        .send(Ok(RpcInput::Invalid(error.to_string())))
+                        .is_err()
+                    {
+                        return;
+                    }
+                    continue;
+                }
             }
         }
-        if commands.send(Ok(line)).is_err() {
+        if frame.command_type() == "abort" {
+            bridge.cancel_pending();
+        }
+        if commands.send(Ok(RpcInput::Frame(frame))).is_err() {
             return;
         }
     }
@@ -338,6 +371,7 @@ mod connection_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use pi_plugin::{PluginContextEpoch, PluginContextError, PresentationMode, UiWidgetPlacement};
     use pi_session::{PiPluginContext, PluginContextBinding};
     use tokio::io::AsyncWriteExt;

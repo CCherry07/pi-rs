@@ -8,6 +8,7 @@ use axum::{Form, Json};
 use pi_core::{AbortHandle, TextContent, ToolResult};
 use pi_plugin::{FrozenRegistries, RegistriesBuilder, ToolContext, ToolError, ToolUpdateSink};
 use pi_plugin_mcp::McpOAuthTokens;
+use pi_test_support::raw_json_value as raw_fixture;
 use serde_json::{Value, json};
 
 #[tokio::test]
@@ -344,7 +345,7 @@ async fn execute_oauth_tool(
         registry.tool(name).unwrap().execute(
             ToolContext::standalone(cwd.to_path_buf(), AbortHandle::new().1),
             "acp-handoff".into(),
-            arguments,
+            raw_fixture(&arguments),
             updates,
         ),
     )

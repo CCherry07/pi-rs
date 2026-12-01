@@ -1,108 +1,140 @@
 //! Session roots and non-blocking progress delivery for MCP calls.
-// Roots remain part of the stable Pi MCP contract, although the newer SDK deprecates them.
-#![allow(deprecated)]
+
+use serde_json::value::RawValue;
+use std::sync::Arc;
 
 use std::path::Path;
 
-use crate::diagnostics::{ServerLog, StderrCapture};
-use rmcp::model::{
-    ClientInfo, ListRootsResult, LoggingMessageNotificationParam, ProgressNotificationParam, Root,
-};
-use rmcp::service::{NotificationContext, RequestContext};
-use rmcp::{ClientHandler, ErrorData, RoleClient};
+use async_trait::async_trait;
+use pi_core::json::parse_raw_value;
+use serde::Serialize;
 use tokio::sync::{broadcast, watch};
 
-#[cfg(test)]
-pub(crate) mod testing;
+use crate::diagnostics::{ServerLog, StderrCapture};
+use crate::peer::{McpHandlerError, McpNotification, McpPeerHandler, McpServerRequest};
+use crate::wire::{member, optional_string_member};
+
+#[derive(Clone, Debug)]
+pub(crate) struct McpProgress {
+    pub(crate) progress_token: Vec<u8>,
+    pub(crate) progress: String,
+    pub(crate) total: Option<String>,
+    pub(crate) message: Option<String>,
+}
 
 #[derive(Clone)]
 pub(crate) struct McpClientHandler {
-    roots: Vec<Root>,
+    roots: Arc<RawValue>,
     pub(crate) log: Option<ServerLog>,
     pub(crate) stderr: StderrCapture,
-    pub(crate) progress: broadcast::Sender<ProgressNotificationParam>,
+    pub(crate) progress: broadcast::Sender<McpProgress>,
     pub(crate) tools_changed: watch::Sender<u64>,
-    #[cfg(test)]
-    pub(crate) callbacks: Option<testing::Callbacks>,
 }
 
 impl McpClientHandler {
     pub(crate) fn new(cwd: Option<&Path>) -> Self {
         let fallback = std::env::current_dir().ok();
-        let roots = cwd
-            .or(fallback.as_deref())
-            .and_then(|path| {
-                let uri = url::Url::from_file_path(path).ok()?;
-                let root = Root::new(uri.to_string());
-                Some(match path.file_name() {
-                    Some(name) => root.with_name(name.to_string_lossy()),
-                    None => root,
-                })
-            })
-            .into_iter()
-            .collect();
+        let root = cwd.or(fallback.as_deref());
         Self {
-            roots,
+            roots: roots_document(root),
             log: None,
             stderr: StderrCapture::default(),
             progress: broadcast::channel(64).0,
             tools_changed: watch::channel(0).0,
-            #[cfg(test)]
-            callbacks: None,
         }
     }
 }
 
-impl ClientHandler for McpClientHandler {
-    #[cfg(test)]
-    async fn ping(&self, context: RequestContext<RoleClient>) -> Result<(), ErrorData> {
-        match &self.callbacks {
-            Some(callbacks) => callbacks.ping(context).await,
-            None => ().ping(context).await,
+#[async_trait]
+impl McpPeerHandler for McpClientHandler {
+    async fn handle_request(
+        &self,
+        request: McpServerRequest,
+    ) -> Result<Arc<RawValue>, McpHandlerError> {
+        match request.method() {
+            "roots/list" => Ok(self.roots.clone()),
+            "ping" => Ok(parse_raw_value(b"{}").expect("empty MCP result is valid JSON")),
+            method => Err(McpHandlerError::new(
+                -32601,
+                format!("unsupported MCP server request: {method}"),
+                None,
+            )),
         }
     }
 
-    fn get_info(&self) -> ClientInfo {
-        let mut info = ClientInfo::default();
-        info.capabilities.roots = Some(Default::default());
-        info.client_info.name = "pi".into();
-        info.client_info.version = env!("CARGO_PKG_VERSION").into();
-        info
+    async fn handle_progress(&self, notification: McpNotification) {
+        let Some(params) = notification.params() else {
+            return;
+        };
+        let Ok(Some(token)) = member(params, "progressToken") else {
+            return;
+        };
+        let Ok(Some(progress)) = member(params, "progress") else {
+            return;
+        };
+        if !is_number_or_string(&progress) {
+            return;
+        }
+        let total = member(params, "total")
+            .ok()
+            .flatten()
+            .filter(|value| is_number_or_string(value))
+            .map(|value| String::from_utf8_lossy(value.get().as_bytes()).into_owned());
+        let message = optional_string_member(params, "message").ok().flatten();
+        let _ = self.progress.send(McpProgress {
+            progress_token: token.get().as_bytes().to_vec(),
+            progress: String::from_utf8_lossy(progress.get().as_bytes()).into_owned(),
+            total,
+            message,
+        });
     }
 
-    async fn list_roots(
-        &self,
-        _context: RequestContext<RoleClient>,
-    ) -> Result<ListRootsResult, ErrorData> {
-        Ok(ListRootsResult::new(self.roots.clone()))
-    }
-
-    async fn on_logging_message(
-        &self,
-        params: LoggingMessageNotificationParam,
-        _context: NotificationContext<RoleClient>,
-    ) {
-        if let Some(log) = &self.log {
-            log.write(params);
+    async fn handle_notification(&self, notification: McpNotification) {
+        match notification.method() {
+            "notifications/tools/list_changed" => self
+                .tools_changed
+                .send_modify(|revision| *revision = revision.wrapping_add(1)),
+            "notifications/message" | "notifications/logging/message" => {
+                if let (Some(log), Some(params)) = (&self.log, notification.params()) {
+                    log.write_raw(params);
+                }
+            }
+            _ => {}
         }
     }
+}
 
-    async fn on_tool_list_changed(&self, _context: NotificationContext<RoleClient>) {
-        // Keep the revision even before a supervisor subscribes, including initial discovery.
-        self.tools_changed
-            .send_modify(|revision| *revision = revision.wrapping_add(1));
+fn roots_document(path: Option<&Path>) -> Arc<RawValue> {
+    #[derive(Serialize)]
+    struct Root {
+        uri: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
     }
+    #[derive(Serialize)]
+    struct Roots {
+        roots: Vec<Root>,
+    }
+    let roots = path
+        .and_then(|path| {
+            url::Url::from_file_path(path).ok().map(|uri| Root {
+                uri: uri.into(),
+                name: path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned()),
+            })
+        })
+        .into_iter()
+        .collect();
+    let bytes = serde_json::to_vec(&Roots { roots }).expect("MCP roots serialize");
+    parse_raw_value(&bytes).expect("MCP roots are valid JSON")
+}
 
-    async fn on_progress(
-        &self,
-        params: ProgressNotificationParam,
-        _context: NotificationContext<RoleClient>,
-    ) {
-        #[cfg(test)]
-        if let Some(callbacks) = &self.callbacks {
-            callbacks.progress(params.progress);
-        }
-        // A stalled frontend must never block protocol response processing.
-        let _ = self.progress.send(params);
-    }
+fn is_number_or_string(value: &RawValue) -> bool {
+    value.get().starts_with('"')
+        || value
+            .get()
+            .as_bytes()
+            .first()
+            .is_some_and(|byte| *byte == b'-' || byte.is_ascii_digit())
 }

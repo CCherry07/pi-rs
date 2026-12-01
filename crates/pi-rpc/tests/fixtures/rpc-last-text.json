@@ -195,5 +195,13 @@
         "text": "earlier"
       }
     }
+  ],
+  "rawFrames": [
+    {
+      "name": "numeric-id-and-raw-result",
+      "id": "1e+02",
+      "result": "{\"text\":\"answer\",\"future\":{\"dup\":1,\"dup\":2,\"escaped\":\"\\u0061\"}}",
+      "expectedLine": "{\"type\":\"response\",\"id\":1e+02,\"command\":\"get_last_assistant_text\",\"success\":true,\"data\":{\"text\":\"answer\",\"future\":{\"dup\":1,\"dup\":2,\"escaped\":\"\\u0061\"}}}\n"
+    }
   ]
 }

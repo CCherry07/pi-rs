@@ -1,7 +1,8 @@
 //! Model catalogue and selection capabilities exposed to plugins.
 
 use async_trait::async_trait;
-use serde_json::Value;
+use serde_json::value::RawValue;
+use std::sync::Arc;
 
 use super::types::unbound;
 use super::{PluginContextHandle, PluginContextResult, PluginContextScope, ScopedModel};
@@ -92,7 +93,7 @@ pub trait ModelsContextAccess: Send + Sync {
         unbound()
     }
 
-    fn register_provider(&self, _name: String, _config: Value) -> PluginContextResult<()> {
+    fn register_provider(&self, _name: String, _config: Arc<RawValue>) -> PluginContextResult<()> {
         unbound()
     }
 

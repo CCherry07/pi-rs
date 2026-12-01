@@ -9,7 +9,7 @@ use pi_core::{
 };
 use pi_plugin::{Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
 use pi_sdk::{AgentHarness, CreateSessionOptions};
-use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
+use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn, raw_json_value};
 use serde_json::{Value, json};
 
 struct OrdersPlugin;
@@ -36,12 +36,12 @@ impl Tool for LookupOrder {
             name: "lookup_order".into(),
             label: "Look up order".into(),
             description: "Finds the fulfillment status of an order by its identifier.".into(),
-            parameters: json!({
+            parameters: raw_json_value(&json!({
                 "type": "object",
                 "properties": {"orderId": {"type": "string"}},
                 "required": ["orderId"],
                 "additionalProperties": false
-            }),
+            })),
             execution_mode: ToolExecutionMode::Parallel,
             prompt_snippet: None,
             prompt_guidelines: Vec::new(),
@@ -52,10 +52,12 @@ impl Tool for LookupOrder {
         &self,
         context: ToolContext,
         _call: ToolCallId,
-        input: Value,
+        input: Arc<serde_json::value::RawValue>,
         _updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
         context.signal().check().map_err(|_| ToolError::Aborted)?;
+        let input: Value = serde_json::from_str(input.get())
+            .map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
         let order_id = input["orderId"]
             .as_str()
             .ok_or_else(|| ToolError::InvalidArguments("orderId is required".into()))?;
@@ -88,7 +90,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ScriptedTurn::ToolCalls(vec![ToolCall::new(
                 "lookup-42",
                 "lookup_order",
-                json!({"orderId": "ORD-42"}),
+                raw_json_value(&json!({"orderId": "ORD-42"})),
             )]),
             ScriptedTurn::Text("Order ORD-42 has shipped. Tracking number: DEMO-0042.".into()),
         ])

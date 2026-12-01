@@ -2,10 +2,9 @@
 use super::runtime_adapter::compaction_completion;
 use super::*;
 use crate::build_session_context;
-use pi_core::{
-    Message,
-    session::{AgentMessage, SessionRecord},
-};
+use std::sync::Arc;
+
+use pi_core::{Message, session::AgentMessage};
 use serde_json::{Value, json};
 
 fn corpus() -> Value {
@@ -20,15 +19,18 @@ fn current_oracle_preparation_matches_projected_turns_edits_and_repeated_compact
     let fixture = corpus();
     let mut failures = Vec::new();
     for case in fixture["cases"].as_array().unwrap() {
-        let records: Vec<SessionRecord> =
-            serde_json::from_value(case["rustEntries"].clone()).unwrap();
+        let records = crate::test_session_records(&case["rustEntries"])
+            .into_iter()
+            .map(Arc::new)
+            .collect::<Vec<_>>();
         let settings = serde_json::from_value(case["settings"].clone()).unwrap();
         let actual = prepare_compaction(
             &records,
             settings,
             &Default::default(),
             &GenericCompactionPolicy,
-        );
+        )
+        .unwrap();
         let expected = &case["expected"];
         let selected = |value: &Value| {
             if value.is_null() {
@@ -63,8 +65,8 @@ fn current_oracle_preparation_matches_projected_turns_edits_and_repeated_compact
                 case["name"]
             ));
         }
-        let context = build_session_context(&records, &Default::default());
-        let estimate = estimate_session_context_tokens(&records, &context.messages);
+        let context = build_session_context(&records, &Default::default()).unwrap();
+        let estimate = estimate_session_context_tokens(&records, &context.messages).unwrap();
         if estimate.tokens != case["estimate"]["tokens"].as_u64().unwrap() {
             failures.push(format!(
                 "{} estimate: {estimate:?}; expected: {}",

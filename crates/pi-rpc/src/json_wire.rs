@@ -15,8 +15,8 @@ use pi_session::{
     AgentMessage, AgentSession, AgentSessionEvent, CompactionEntry, SessionDocument, SessionEntry,
     SessionHeader, SessionRecord,
 };
-use serde::Serialize;
-use serde_json::{Map, Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json, value::RawValue};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
@@ -34,13 +34,14 @@ pub fn session_header_json(header: &SessionHeader) -> Result<Value, String> {
         "timestamp": timestamp,
         "cwd": header.cwd,
     });
-    if let Some(parent) = header
-        .metadata
-        .as_ref()
-        .and_then(|metadata| metadata.get("pi.coding-agent.parentSession"))
-        .and_then(Value::as_str)
-    {
-        value["parentSession"] = json!(parent);
+    if let Some(metadata) = &header.metadata {
+        let metadata = raw_json_value(metadata)?;
+        if let Some(parent) = metadata
+            .get("pi.coding-agent.parentSession")
+            .and_then(Value::as_str)
+        {
+            value["parentSession"] = json!(parent);
+        }
     }
     Ok(value)
 }
@@ -210,15 +211,17 @@ pub(crate) fn session_entry_json(
     record: &SessionRecord,
     document: &SessionDocument,
 ) -> Result<Value, String> {
-    if let SessionEntry::Custom(custom) = &record.entry
+    if let SessionEntry::Custom(custom) = record.entry.as_ref()
         && custom.custom_type.starts_with("pi.coding-agent.legacy.")
-        && let Some(original @ Value::Object(_)) = &custom.data
+        && let Some(original) = &custom.data
     {
-        let mut original = original.clone();
-        original["id"] = json!(record.id);
-        original["parentId"] = json!(record.parent_id);
-        original["timestamp"] = json!(timestamp_string(record.timestamp_ms)?);
-        return Ok(original);
+        let mut original = raw_json_value(original)?;
+        if original.is_object() {
+            original["id"] = json!(record.id);
+            original["parentId"] = json!(record.parent_id);
+            original["timestamp"] = json!(timestamp_string(record.timestamp_ms)?);
+            return Ok(original);
+        }
     }
     let mut object = Map::new();
     object.insert("id".to_string(), json!(record.id));
@@ -227,7 +230,7 @@ pub(crate) fn session_entry_json(
         "timestamp".to_string(),
         Value::String(timestamp_string(record.timestamp_ms)?),
     );
-    match &record.entry {
+    match record.entry.as_ref() {
         SessionEntry::Message(message) => {
             object.insert("type".to_string(), json!("message"));
             object.insert("message".to_string(), json!(message.message));
@@ -238,7 +241,7 @@ pub(crate) fn session_entry_json(
             object.insert("content".to_string(), json!(message.content));
             object.insert("display".to_string(), json!(message.display));
             if let Some(details) = &message.details {
-                object.insert("details".to_string(), details.clone());
+                object.insert("details".to_string(), raw_json_value(details)?);
             }
         }
         SessionEntry::ModelChange(change) => {
@@ -272,7 +275,7 @@ pub(crate) fn session_entry_json(
             object.insert("summary".to_string(), json!(summary.summary));
             insert_optional(&mut object, "fromHook", summary.from_hook)?;
             if let Some(details) = &summary.details {
-                object.insert("details".to_string(), details.clone());
+                object.insert("details".to_string(), raw_json_value(details)?);
             }
             if let Some(usage) = &summary.usage {
                 object.insert("usage".to_string(), json!(usage));
@@ -282,7 +285,7 @@ pub(crate) fn session_entry_json(
             object.insert("type".to_string(), json!("custom"));
             object.insert("customType".to_string(), json!(custom.custom_type));
             if let Some(data) = &custom.data {
-                object.insert("data".to_string(), data.clone());
+                object.insert("data".to_string(), raw_json_value(data)?);
             }
         }
         SessionEntry::ContextEdit(edit) => {
@@ -308,7 +311,7 @@ pub(crate) fn compaction_result_json(
     record: &SessionRecord,
     document: &SessionDocument,
 ) -> Result<Value, String> {
-    let SessionEntry::Compaction(compaction) = &record.entry else {
+    let SessionEntry::Compaction(compaction) = record.entry.as_ref() else {
         return Err(format!("session entry {} is not a compaction", record.id));
     };
     let mut object = Map::new();
@@ -319,7 +322,7 @@ pub(crate) fn compaction_result_json(
     );
     object.insert("tokensBefore".to_string(), json!(compaction.tokens_before));
     if let Some(details) = &compaction.details {
-        object.insert("details".to_string(), details.clone());
+        object.insert("details".to_string(), raw_json_value(details)?);
     }
     if let Some(usage) = &compaction.usage {
         object.insert("usage".to_string(), json!(usage));
@@ -355,10 +358,13 @@ fn first_kept_entry_id(
     }
     path.into_iter()
         .rev()
-        .find(|record| match &record.entry {
+        .find(|record| match record.entry.as_ref() {
             SessionEntry::Message(message) => &message.message == first,
             SessionEntry::CustomMessage(message) => {
-                AgentMessage::from(message.to_message(record.timestamp_ms)) == *first
+                AgentMessage::from_message(message.to_message(record.timestamp_ms))
+                    .ok()
+                    .as_ref()
+                    == Some(first)
             }
             _ => false,
         })
@@ -418,7 +424,7 @@ fn agent_event_json(event: AgentEvent) -> Result<Option<Value>, String> {
             "toolCallId":tool_call_id,
             "toolName":tool_name,
             "args":args,
-            "partialResult":tool_result_json(&partial_result),
+            "partialResult":tool_result_json(&partial_result)?,
         }),
         AgentEvent::ToolExecutionEnd {
             tool_call_id,
@@ -431,7 +437,7 @@ fn agent_event_json(event: AgentEvent) -> Result<Option<Value>, String> {
                 "type":"tool_execution_end",
                 "toolCallId":tool_call_id,
                 "toolName":tool_name,
-                "result":tool_result_json(&result),
+                "result":tool_result_json(&result)?,
                 "isError":is_error,
             });
             if let Some(duration) = duration_ms {
@@ -571,14 +577,14 @@ fn tool_call_at(message: &AssistantMessage, index: usize) -> Result<&ContentBloc
     }
 }
 
-fn tool_result_json(result: &ToolResult) -> Value {
+fn tool_result_json(result: &ToolResult) -> Result<Value, String> {
     let mut object = Map::new();
     object.insert("content".to_string(), json!(result.content));
     if let Some(structured) = &result.structured_content {
-        object.insert("structuredContent".to_string(), structured.clone());
+        object.insert("structuredContent".to_string(), raw_json_value(structured)?);
     }
     if let Some(details) = &result.details {
-        object.insert("details".to_string(), details.clone());
+        object.insert("details".to_string(), raw_json_value(details)?);
     }
     if let Some(usage) = &result.usage {
         object.insert("usage".to_string(), json!(usage));
@@ -589,7 +595,16 @@ fn tool_result_json(result: &ToolResult) -> Value {
     if result.terminate {
         object.insert("terminate".to_string(), Value::Bool(true));
     }
-    Value::Object(object)
+    Ok(Value::Object(object))
+}
+
+pub(crate) fn raw_json_value(raw: &RawValue) -> Result<Value, String> {
+    let mut deserializer = serde_json::Deserializer::from_str(raw.get());
+    deserializer.disable_recursion_limit();
+    let value = Value::deserialize(serde_stacker::Deserializer::new(&mut deserializer))
+        .map_err(|error| error.to_string())?;
+    deserializer.end().map_err(|error| error.to_string())?;
+    Ok(value)
 }
 
 fn insert_optional<T: Serialize>(
@@ -620,10 +635,10 @@ mod tests {
     use std::sync::Arc;
 
     use pi_core::{
-        AssistantMessage, AssistantStreamId, AssistantStreamView, Message, TextContent, ToolCall,
-        Usage, UserMessage,
+        AssistantMessage, AssistantStreamId, AssistantStreamView, TextContent, ToolCall, Usage,
     };
     use pi_session::{HeaderKind, SESSION_SCHEMA_VERSION, SessionStore};
+    use pi_test_support::raw_json_value as raw_fixture;
 
     use super::*;
 
@@ -728,7 +743,7 @@ mod tests {
             vec![ContentBlock::ToolCall(ToolCall::new(
                 "call-1",
                 "read",
-                json!({"path":"README.md"}),
+                raw_fixture(&json!({"path":"README.md"})),
             ))],
             StopReason::ToolUse,
         );
@@ -750,7 +765,11 @@ mod tests {
 
     #[test]
     fn toolcall_end_preserves_the_tagged_content_block_and_metadata() {
-        let mut call = ToolCall::new("call-1", "write", json!({"path":"a.txt","content":""}));
+        let mut call = ToolCall::new(
+            "call-1",
+            "write",
+            raw_fixture(&json!({"path":"a.txt","content":""})),
+        );
         call.namespace = Some("files".to_string());
         call.thought_signature = Some("signature".to_string());
         let value = agent_event_json(AgentEvent::MessageUpdate {
@@ -784,11 +803,11 @@ mod tests {
         let value = agent_event_json(AgentEvent::ToolExecutionUpdate {
             tool_call_id: "call-1".into(),
             tool_name: "bash".to_string(),
-            args: json!({"command":"pwd"}),
+            args: raw_fixture(&json!({"command":"pwd"})),
             partial_result: ToolResult {
                 structured_content: None,
                 content: vec![ContentBlock::Text(TextContent::new("/tmp"))],
-                details: Some(json!({"fullOutputPath":null})),
+                details: Some(raw_fixture(&json!({"fullOutputPath":null}))),
                 usage: None,
                 added_tool_names: None,
                 is_error: false,
@@ -817,11 +836,14 @@ mod tests {
             SessionHeader::new("session", directory.path()),
         )
         .unwrap();
+        let message: AgentMessage = serde_json::from_value(json!({
+            "role": "user",
+            "content": [{"type": "text", "text": "hello"}],
+            "timestamp": 1
+        }))
+        .unwrap();
         let record = log
-            .append_session_record(SessionEntry::message(Message::User(UserMessage {
-                content: vec![ContentBlock::Text(TextContent::new("hello"))],
-                timestamp_ms: 1,
-            })))
+            .append_session_record(SessionEntry::message(message))
             .unwrap();
         let document = log.load().unwrap();
 

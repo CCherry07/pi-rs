@@ -171,14 +171,14 @@ fn observe(outcome: Option<StatusCode>) {
     assert_eq!(fixture.state.lists.load(Ordering::SeqCst), 1);
     assert_eq!(fixture.state.deletes.load(Ordering::SeqCst), 1);
     let entries = capture.entries();
-    let exits = entries
+    let completions = entries
         .iter()
-        .filter(|entry| entry.cleanup && entry.is_sdk_worker_exit())
+        .filter(|entry| entry.cleanup && entry.is_cleanup_completion())
         .collect::<Vec<_>>();
     assert_eq!(
-        exits.len(),
+        completions.len(),
         1,
-        "missing real SDK worker-exit positive control: {entries:#?}"
+        "missing real HTTP cleanup positive control: {entries:#?}"
     );
     let before = entries
         .iter()
@@ -203,8 +203,8 @@ fn observe(outcome: Option<StatusCode>) {
         })
         .collect::<Vec<_>>();
     println!(
-        "cleanup_capture outcome={outcome:?} events_before={before} events_cleanup={during} sdk_exit={} sensitive_records={}",
-        exits[0].render(),
+        "cleanup_capture outcome={outcome:?} events_before={before} events_cleanup={during} http_cleanup={} sensitive_records={}",
+        completions[0].render(),
         exposed.len()
     );
     assert!(

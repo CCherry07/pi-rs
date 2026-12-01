@@ -15,6 +15,9 @@ use pi_plugin::{
 };
 use serde_json::{Value, json};
 
+mod support;
+use support::raw_json;
+
 struct Dispatcher {
     hook: &'static str,
     invalid: Option<Value>,
@@ -207,8 +210,8 @@ async fn tool_call_failure_propagates_without_an_extra_extension_error() {
             &signal,
             ToolCallEvent {
                 assistant_message,
-                tool_call: ToolCall::new("call", "tool", json!({})),
-                validated_args: json!({}),
+                tool_call: ToolCall::new("call", "tool", raw_json(json!({}))),
+                validated_args: raw_json(json!({})),
                 context: Arc::new(AgentContext {
                     system_prompt: String::new(),
                     messages: vec![],

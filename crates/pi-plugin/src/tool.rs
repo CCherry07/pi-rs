@@ -2,7 +2,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use serde_json::Value;
+use pi_core::json::JsonError;
+use serde_json::value::RawValue;
 use tokio::sync::mpsc;
 
 use crate::{
@@ -80,7 +81,7 @@ pub struct NestedToolResult {
     pub result: ToolResult,
     /// Explicit structured output supplied by the tool, never inferred from
     /// its private presentation details.
-    pub structured_content: Option<Value>,
+    pub structured_content: Option<Arc<RawValue>>,
 }
 
 /// Host-injected capability tied to one invocation and its immutable scope.
@@ -93,7 +94,7 @@ pub trait NestedToolExecutor: Send + Sync {
     async fn execute(
         &self,
         name: &str,
-        arguments: Value,
+        arguments: Arc<RawValue>,
         signal: AbortSignal,
     ) -> Result<NestedToolResult, ToolError>;
 }
@@ -109,8 +110,10 @@ impl ToolUpdateSink {
         (Self { sender }, receiver)
     }
 
-    pub fn send(&self, update: ToolUpdate) -> bool {
-        self.sender.send(update).is_ok()
+    pub fn send(&self, update: ToolUpdate) -> Result<(), ToolError> {
+        self.sender
+            .send(update)
+            .map_err(|_| ToolError::UpdateChannelClosed)
     }
 }
 
@@ -205,7 +208,7 @@ impl ToolContext {
     pub async fn execute_tool(
         &self,
         name: &str,
-        arguments: Value,
+        arguments: Arc<RawValue>,
         signal: AbortSignal,
     ) -> Result<NestedToolResult, ToolError> {
         if self.abort_signal.is_aborted() || signal.is_aborted() {
@@ -280,7 +283,7 @@ impl Tool for ScopedTool {
         self.allowed && self.inner.reaches_tools()
     }
 
-    fn structured_output(&self, result: &ToolResult) -> Option<Value> {
+    fn structured_output(&self, result: &ToolResult) -> Option<Arc<RawValue>> {
         self.inner.structured_output(result)
     }
 
@@ -291,13 +294,13 @@ impl Tool for ScopedTool {
     async fn prepare_arguments(
         &self,
         context: &ToolContext,
-        input: Value,
-    ) -> Result<Value, ToolError> {
+        input: Arc<RawValue>,
+    ) -> Result<Arc<RawValue>, ToolError> {
         self.ensure_allowed()?;
         self.inner.prepare_arguments(context, input).await
     }
 
-    fn validate_arguments(&self, input: &Value) -> Result<(), ToolError> {
+    fn validate_arguments(&self, input: &Arc<RawValue>) -> Result<(), ToolError> {
         self.inner.validate_arguments(input)
     }
 
@@ -305,7 +308,7 @@ impl Tool for ScopedTool {
         &self,
         context: ToolContext,
         id: ToolCallId,
-        input: Value,
+        input: Arc<RawValue>,
         updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
         self.ensure_allowed()?;
@@ -321,6 +324,10 @@ pub enum ToolError {
     InvalidArguments(String),
     #[error("tool failed: {0}")]
     Execution(String),
+    #[error("tool update channel is closed")]
+    UpdateChannelClosed,
+    #[error(transparent)]
+    Json(#[from] JsonError),
     #[error(transparent)]
     Context(#[from] crate::PluginContextError),
 }
@@ -343,7 +350,7 @@ pub trait Tool: Send + Sync {
 
     /// Opt in to structured nested results. Ordinary tools expose text; their
     /// internal `details` remain presentation data rather than a result schema.
-    fn structured_output(&self, result: &ToolResult) -> Option<Value> {
+    fn structured_output(&self, result: &ToolResult) -> Option<Arc<RawValue>> {
         result.structured_content.clone()
     }
 
@@ -354,13 +361,13 @@ pub trait Tool: Send + Sync {
     async fn prepare_arguments(
         &self,
         _context: &ToolContext,
-        input: Value,
-    ) -> Result<Value, ToolError> {
+        input: Arc<RawValue>,
+    ) -> Result<Arc<RawValue>, ToolError> {
         Ok(input)
     }
 
-    fn validate_arguments(&self, input: &Value) -> Result<(), ToolError> {
-        if input.is_object() {
+    fn validate_arguments(&self, input: &Arc<RawValue>) -> Result<(), ToolError> {
+        if input.get().starts_with('{') {
             Ok(())
         } else {
             Err(ToolError::InvalidArguments(
@@ -373,7 +380,7 @@ pub trait Tool: Send + Sync {
         &self,
         context: ToolContext,
         tool_call_id: ToolCallId,
-        input: Value,
+        input: Arc<RawValue>,
         updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError>;
 }
@@ -392,7 +399,7 @@ mod tests {
                 name: "entry".into(),
                 label: "Entry".into(),
                 description: "Discovery entry point".into(),
-                parameters: serde_json::json!({"type":"object"}),
+                parameters: pi_core::json::parse_raw_value(br#"{"type":"object"}"#).unwrap(),
                 execution_mode: crate::ToolExecutionMode::Sequential,
                 prompt_snippet: None,
                 prompt_guidelines: vec![],
@@ -405,7 +412,7 @@ mod tests {
             &self,
             _context: ToolContext,
             _id: ToolCallId,
-            _input: Value,
+            _input: Arc<RawValue>,
             _updates: ToolUpdateSink,
         ) -> Result<ToolResult, ToolError> {
             unreachable!("capability queries must not execute tools")
@@ -425,7 +432,7 @@ mod tests {
             &self,
             _: ToolContext,
             _: ToolCallId,
-            _: Value,
+            _: Arc<RawValue>,
             _: ToolUpdateSink,
         ) -> Result<ToolResult, ToolError> {
             unreachable!("catalog query")

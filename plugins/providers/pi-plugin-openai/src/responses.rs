@@ -21,6 +21,18 @@ use pi_utils::time::unix_timestamp_ms as now_ms;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+mod raw_payload_adapter {
+    use std::sync::Arc;
+
+    use pi_core::json::parse_raw_value;
+    use pi_plugin::ProviderError;
+    use serde_json::value::RawValue;
+
+    pub(super) fn build_request(encoded: Vec<u8>) -> Result<Arc<RawValue>, ProviderError> {
+        parse_raw_value(&encoded).map_err(|error| ProviderError::Protocol(error.to_string()))
+    }
+}
+
 use crate::config::{OpenAiCompatibleConfig, validate_config};
 use crate::request::SessionAffinityFormat;
 
@@ -80,6 +92,7 @@ impl ResolvedOpenAiResponsesCompat {
             .model_spec
             .as_ref()
             .and_then(|model| model.compat.as_ref())
+            .and_then(|config| serde_json::from_str::<Value>(config.get()).ok())
             .and_then(|config| config["supportsStrictMode"].as_bool())
             .unwrap_or(true);
         compat.default_strict_null = true;
@@ -91,7 +104,7 @@ impl ResolvedOpenAiResponsesCompat {
             .model_spec
             .as_ref()
             .and_then(|model| model.compat.clone())
-            .and_then(|value| serde_json::from_value::<OpenAiResponsesCompat>(value).ok())
+            .and_then(|value| serde_json::from_str::<OpenAiResponsesCompat>(value.get()).ok())
             .unwrap_or_default();
         let openrouter = request.model_spec.as_ref().is_some_and(|model| {
             model.provider.as_str() == "openrouter"
@@ -224,12 +237,14 @@ impl Provider for OpenAiResponsesCompatibleProvider {
                 .api_key
                 .as_deref()
                 .is_some_and(|key| !key.starts_with("sk-"));
-        let payload = context
-            .before_provider_request(
-                &signal,
-                request_body_with_options(&request, cache_retention, chatgpt_sign_in)?,
-            )
-            .await?;
+        let body = request_body_with_options(&request, cache_retention, chatgpt_sign_in)?;
+        let payload =
+            raw_payload_adapter::build_request(serde_json::to_vec(&body).map_err(|error| {
+                ProviderError::Failure(format!(
+                    "failed to encode OpenAI Responses request: {error}"
+                ))
+            })?)?;
+        let payload = context.before_provider_request(&signal, payload).await?;
         let response = post_json_with_provider_hooks(
             self.transport.as_ref(),
             &context,
@@ -352,7 +367,8 @@ fn tools_with_compat(
             json!({"type":"custom","name":tool.name,"description":tool.description,"format":{"type":"grammar","syntax":grammar.format,"definition":grammar.definition}})
         } else {
             let strict = pi_provider::resolve_json_schema_sampling(tool, supports_strict_mode).map_err(ProviderError::Protocol)?;
-            let mut value = json!({"type":"function","name":tool.name,"description":tool.description,"parameters":strict.as_ref().unwrap_or(&tool.parameters)});
+            let parameters = raw_value(&tool.parameters)?;
+            let mut value = json!({"type":"function","name":tool.name,"description":tool.description,"parameters":strict.as_ref().unwrap_or(&parameters)});
             if supports_strict_mode { value["strict"] = if strict.is_some() { Value::Bool(true) } else if strict_null { Value::Null } else { Value::Bool(false) }; }
             value
         };
@@ -485,9 +501,15 @@ fn request_body_with_options(
     }
     // models.json samplingParams are applied last so user keys win.
     if let Value::Object(payload) = &mut payload {
-        payload.extend(request.sampling_params.clone());
+        for (name, value) in &request.sampling_params {
+            payload.insert(name.clone(), raw_value(value)?);
+        }
     }
     Ok(payload)
+}
+
+fn raw_value(value: &serde_json::value::RawValue) -> Result<Value, ProviderError> {
+    serde_json::from_str(value.get()).map_err(|error| ProviderError::Protocol(error.to_string()))
 }
 
 fn configuration_effort(request: &ProviderRequest, chatgpt_sign_in: bool) -> Option<String> {
@@ -856,6 +878,10 @@ mod tests {
     use pi_core::{AbortHandle, ContentMetadata, ModelId, ModelSpec, ThinkingLevel, UserMessage};
     use pi_plugin::ProviderRequest;
 
+    fn raw(value: Value) -> Arc<serde_json::value::RawValue> {
+        pi_core::json::parse_raw_value(&serde_json::to_vec(&value).unwrap()).unwrap()
+    }
+
     #[test]
     fn compatible_endpoint_accepts_root_and_full_urls() {
         let root = OpenAiResponsesCompatibleProvider::new(OpenAiCompatibleConfig::without_api_key(
@@ -883,10 +909,10 @@ mod tests {
     #[test]
     fn models_json_compat_controls_responses_cache_and_affinity() {
         let mut model = ModelSpec::new("custom", "model", "Model", OPENAI_RESPONSES_API);
-        model.compat = Some(json!({
+        model.compat = Some(raw(json!({
             "supportsExplicitPromptCacheMode": true,
             "sessionAffinityFormat": "openrouter"
-        }));
+        })));
         let request = ProviderRequest {
             model: ModelId::new("model"),
             model_spec: Some(model),

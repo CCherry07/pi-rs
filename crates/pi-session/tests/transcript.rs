@@ -1,10 +1,16 @@
+use std::sync::Arc;
+
 use pi_core::{CustomMessageContent, Message, Usage, UserMessage};
 use pi_session::{
     ActiveToolsEntry, AgentMessage, CompactionEntry, CustomMessageEntry, ForkOptions, ForkPosition,
     ISOLATED_CONTEXT_TYPE, MAIN_LANE, SessionContextBuildOptions, SessionEntry, SessionHeader,
     SessionStore, aggregate_document_usage,
 };
-use serde_json::json;
+use serde_json::{Value, json};
+
+fn raw_json(value: Value) -> Arc<serde_json::value::RawValue> {
+    Arc::from(serde_json::value::to_raw_value(&value).unwrap())
+}
 
 fn assert_projection_matches(path: &std::path::Path) {
     let full = SessionStore::read(path).unwrap();
@@ -38,12 +44,9 @@ fn initial_tools_preserve_absence_empty_and_selection_across_projection_and_fork
         let path = dir.path().join(format!("{name}.jsonl"));
         let mut header = SessionHeader::new(name, dir.path());
         if let Some(tools) = &initial {
-            header.metadata = Some(
-                serde_json::from_value(json!({
-                    "pi-rs.initialToolSelection": {"schemaVersion": 1, "activeToolNames": tools}
-                }))
-                .unwrap(),
-            );
+            header.metadata = Some(raw_json(json!({
+                "pi-rs.initialToolSelection": {"schemaVersion": 1, "activeToolNames": tools}
+            })));
         }
         let store = SessionStore::create(&path, header).unwrap();
         let root = store
@@ -142,8 +145,7 @@ fn malformed_initial_tool_metadata_is_rejected_without_rewriting_the_journal() {
     {
         let path = dir.path().join(format!("invalid-{index}.jsonl"));
         let mut header = SessionHeader::new(format!("invalid-{index}"), dir.path());
-        header.metadata =
-            Some(serde_json::from_value(json!({"pi-rs.initialToolSelection": value})).unwrap());
+        header.metadata = Some(raw_json(json!({"pi-rs.initialToolSelection": value})));
         let bytes = format!("{}\n", serde_json::to_string(&header).unwrap());
         std::fs::write(&path, &bytes).unwrap();
         assert!(SessionStore::open_handle(&path).is_err());
@@ -159,7 +161,7 @@ fn transcript_omits_opaque_state_but_preserves_displayed_messages_and_wire_exten
     let store = SessionStore::create(&path, SessionHeader::new("test", dir.path())).unwrap();
     let opaque = json!({"instructions": "large state ".repeat(100_000)});
     store
-        .append_custom_entry("extension.state", Some(opaque.clone()))
+        .append_custom_entry("extension.state", Some(raw_json(opaque.clone())))
         .unwrap();
     let wire = json!({
         "role": "user", "timestamp": 2,
@@ -167,14 +169,14 @@ fn transcript_omits_opaque_state_but_preserves_displayed_messages_and_wire_exten
         "futureMessage": {"kept": true}
     });
     store
-        .append_message(AgentMessage::custom(wire.clone()).unwrap())
+        .append_message(AgentMessage::custom(raw_json(wire.clone())).unwrap())
         .unwrap();
     store
         .append(SessionEntry::CustomMessage(CustomMessageEntry {
             custom_type: "extension.notice".into(),
             content: CustomMessageContent::Text("visible notice".into()),
             display: true,
-            details: Some(json!({"kept": "details"})),
+            details: Some(raw_json(json!({"kept": "details"}))),
         }))
         .unwrap();
     store.set_name(Some("saved name".into())).unwrap();
@@ -183,7 +185,7 @@ fn transcript_omits_opaque_state_but_preserves_displayed_messages_and_wire_exten
     assert_projection_matches(&path);
     let transcript = SessionStore::read_transcript(&path).unwrap();
     assert!(
-        matches!(&transcript.branch[0].entry, SessionEntry::Custom(entry) if entry.data.is_none())
+        matches!(transcript.branch[0].entry.as_ref(), SessionEntry::Custom(entry) if entry.data.is_none())
     );
     assert_eq!(
         serde_json::to_value(&transcript.context.messages[0]).unwrap(),
@@ -193,7 +195,7 @@ fn transcript_omits_opaque_state_but_preserves_displayed_messages_and_wire_exten
     assert_eq!(std::fs::read(&path).unwrap(), before);
     let full = SessionStore::read(&path).unwrap();
     assert!(
-        matches!(&full.entries[0].entry, SessionEntry::Custom(entry) if entry.data.as_ref() == Some(&opaque))
+        matches!(full.entries[0].entry.as_ref(), SessionEntry::Custom(entry) if entry.data.as_ref().is_some_and(|data| serde_json::from_str::<Value>(data.get()).unwrap() == opaque))
     );
 }
 
@@ -202,9 +204,9 @@ fn transcript_preserves_branch_compaction_and_native_inherited_context() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("session.jsonl");
     let store = SessionStore::create(&path, SessionHeader::new("test", dir.path())).unwrap();
-    let seed = store.append_custom_entry(ISOLATED_CONTEXT_TYPE, Some(json!({
+    let seed = store.append_custom_entry(ISOLATED_CONTEXT_TYPE, Some(raw_json(json!({
         "parentSessionId": "parent", "messages": [{"role": "user", "content": "inherited", "timestamp": 1}]
-    }))).unwrap();
+    })))).unwrap();
     store
         .append_message(Message::User(UserMessage::text("abandoned branch", 2)))
         .unwrap();
@@ -227,7 +229,10 @@ fn transcript_preserves_branch_compaction_and_native_inherited_context() {
             from_hook: None,
             system_message: None,
             summary: "summary".into(),
-            retained_tail: vec![Message::User(UserMessage::text("retained", 3)).into()],
+            retained_tail: vec![
+                AgentMessage::from_message(Message::User(UserMessage::text("retained", 3)))
+                    .unwrap(),
+            ],
             retained_entry_ids: vec![],
             tokens_before: 100,
             details: None,
@@ -240,24 +245,29 @@ fn transcript_preserves_branch_compaction_and_native_inherited_context() {
         }))
         .unwrap();
     store
-        .append_custom_entry("extension.state", Some(json!({"ignored": "after summary"})))
+        .append_custom_entry(
+            "extension.state",
+            Some(raw_json(json!({"ignored": "after summary"}))),
+        )
         .unwrap();
     store
         .append_record(pi_session::NewLaneRecord {
             id: "adjustment".into(),
             lane: MAIN_LANE.into(),
-            record: pi_session::LaneRecordEntry::Usage(pi_session::UsageRecord {
-                usage: pi_session::SessionUsage {
-                    input: 2,
-                    total_tokens: 2,
-                    ..Default::default()
+            record: Arc::new(pi_session::LaneRecordEntry::Usage(
+                pi_session::UsageRecord {
+                    usage: pi_session::SessionUsage {
+                        input: 2,
+                        total_tokens: 2,
+                        ..Default::default()
+                    },
+                    attribution: pi_session::UsageAttribution::Adjustment {
+                        run_id: None,
+                        entry_id: None,
+                        details: None,
+                    },
                 },
-                attribution: pi_session::UsageAttribution::Adjustment {
-                    run_id: None,
-                    entry_id: None,
-                    details: None,
-                },
-            }),
+            )),
         })
         .unwrap();
     assert_projection_matches(&path);
@@ -323,7 +333,10 @@ fn transcript_preserves_context_edits_and_configuration_across_parallel_replay()
         .unwrap();
     for _ in 0..2_100 {
         store
-            .append_custom_entry("extension.state", Some(json!({"data": "x".repeat(600)})))
+            .append_custom_entry(
+                "extension.state",
+                Some(raw_json(json!({"data": "x".repeat(600)}))),
+            )
             .unwrap();
     }
     store
@@ -357,10 +370,15 @@ fn transcript_preserves_context_edits_and_configuration_across_parallel_replay()
     store.materialize().unwrap();
     assert_projection_matches(&path);
     let transcript = SessionStore::read_transcript(&path).unwrap();
-    assert!(transcript.branch.iter().all(|record| match &record.entry {
-        SessionEntry::Custom(custom) => custom.data.is_none(),
-        _ => true,
-    }));
+    assert!(
+        transcript
+            .branch
+            .iter()
+            .all(|record| match record.entry.as_ref() {
+                SessionEntry::Custom(custom) => custom.data.is_none(),
+                _ => true,
+            })
+    );
     assert_eq!(transcript.context.thinking_level, "high");
     assert_eq!(
         transcript.context.active_tool_names,

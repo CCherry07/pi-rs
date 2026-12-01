@@ -1,6 +1,8 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod pending_requests;
+#[allow(dead_code)] // Prepared privately for the Task 11 raw-path cutover.
+mod raw_protocol;
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, RwLock};
@@ -147,14 +149,12 @@ impl NativeExtensionContext {
                 "tool updates are unavailable for this callback".to_string(),
             )
         })?;
-        if updates.send(update) {
-            Ok(())
-        } else {
-            Err(napi::Error::new(
+        updates.send(update).map_err(|_| {
+            napi::Error::new(
                 Status::GenericFailure,
                 "tool update receiver is closed".to_string(),
-            ))
-        }
+            )
+        })
     }
 }
 

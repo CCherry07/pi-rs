@@ -10,6 +10,8 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use walkdir::WalkDir;
 
+use crate::raw_json;
+
 const DEFAULT_LIMIT: usize = 50;
 const MAX_LIMIT: usize = 100;
 const MAX_FILES: usize = 5_000;
@@ -550,7 +552,7 @@ fn tool_result(text: String, details: Value, is_error: bool) -> ToolResult {
     ToolResult {
         structured_content: None,
         content: vec![ContentBlock::Text(TextContent::new(text))],
-        details: Some(details),
+        details: Some(raw_json(&details)),
         usage: None,
         added_tool_names: None,
         is_error,

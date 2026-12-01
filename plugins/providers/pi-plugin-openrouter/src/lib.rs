@@ -218,7 +218,7 @@ mod tests {
             &self,
             _: &str,
             _: &BTreeMap<String, String>,
-            _: &serde_json::Value,
+            _: &std::sync::Arc<serde_json::value::RawValue>,
             _: AbortSignal,
         ) -> Result<pi_provider::HttpResponse, pi_provider::TransportError> {
             self.0.fetch_add(1, Ordering::SeqCst);
@@ -237,7 +237,7 @@ mod tests {
             &self,
             url: &str,
             headers: &BTreeMap<String, String>,
-            _: &serde_json::Value,
+            _: &std::sync::Arc<serde_json::value::RawValue>,
             _: AbortSignal,
         ) -> Result<pi_provider::HttpResponse, pi_provider::TransportError> {
             *self.0.lock().unwrap() = Some((url.into(), headers.clone()));

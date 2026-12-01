@@ -23,6 +23,7 @@ sse-stream = "0.2.4"
 # Match the existing provider transports; do not enable two competing rustls defaults.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 http = "1"
+indexmap.workspace = true
 oauth2 = { version = "5", default-features = false }
 url = "2"
 serde.workspace = true
@@ -30,6 +31,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 time = "0.3"
 tokio = { workspace = true, features = ["io-util", "process"] }
+tokio-util.workspace = true
 
 [dev-dependencies]
 rmcp = { version = "=3.3.0", default-features = false, features = ["client", "macros", "server", "transport-child-process", "transport-streamable-http-server"] }

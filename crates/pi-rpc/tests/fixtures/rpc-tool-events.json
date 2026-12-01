@@ -612,5 +612,15 @@
         "durationMs": 1000
       }
     }
+  ],
+  "rawFrames": [
+    {
+      "name": "tool-update-raw-leaves",
+      "type": "tool_execution_update",
+      "toolCallId": "call-raw",
+      "args": "{\"dup\":1,\"dup\":2,\"escaped\":\"\\u0061\",\"number\":1e+02}",
+      "partialResult": "{\"content\":[{\"type\":\"text\",\"text\":\"visible\"}],\"details\":{\"deep\":[[[1e+02]]]},\"structuredContent\":{\"future\":true,\"future\":false}}",
+      "expectedLine": "{\"type\":\"tool_execution_update\",\"toolCallId\":\"call-raw\",\"args\":{\"dup\":1,\"dup\":2,\"escaped\":\"\\u0061\",\"number\":1e+02},\"partialResult\":{\"content\":[{\"type\":\"text\",\"text\":\"visible\"}],\"details\":{\"deep\":[[[1e+02]]]},\"structuredContent\":{\"future\":true,\"future\":false}}}\n"
+    }
   ]
 }

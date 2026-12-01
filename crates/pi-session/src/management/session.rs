@@ -50,7 +50,7 @@ impl PiSession {
     }
 
     pub fn id(&self) -> String {
-        self.current().store().header().id
+        self.current().store().id().to_owned()
     }
 
     pub fn path(&self) -> PathBuf {
@@ -118,6 +118,8 @@ impl PiSession {
         let fresh_context = initial_context.is_none();
         let initial_state = resolve_isolated_initial_state(&parent, request.options)?;
         let allowed_tools = isolated_tool_scope(&parent, &initial_state.active_tools);
+        let parent_header = parent.store().header();
+        let parent_session_id = parent.store().id().to_owned();
         let path = isolated_session_path(&self.path());
         let acquired = Arc::clone(&manager)
             .acquire_with_guard(
@@ -125,7 +127,7 @@ impl PiSession {
                 SessionAcquisition {
                     target: SessionTarget::create(self.cwd(), path).with_workspace(
                         parent.runtime().workspace().spec().clone(),
-                        parent.store().header().metadata,
+                        parent_header.metadata,
                     ),
                     existing: ExistingSessionPolicy::Reject,
                     generation_overlay: SessionGenerationOverlay::default()
@@ -141,7 +143,12 @@ impl PiSession {
         if fresh_context {
             let origin = crate::SessionEntry::Custom(crate::CustomEntry {
                 custom_type: crate::history::ISOLATED_ORIGIN_TYPE.into(),
-                data: Some(serde_json::json!({ "parentSessionId": parent.store().header().id })),
+                data: Some(
+                    crate::raw_json::document(&serde_json::json!({
+                        "parentSessionId": parent_session_id,
+                    }))
+                    .map_err(MultiSessionManagerError::InvalidIsolatedRequest)?,
+                ),
             });
             if let Err(error) = child.current().store().append_session_record(origin) {
                 manager.close_session_tree_locked(&child).await?;
@@ -212,7 +219,7 @@ impl PiSession {
                 document
                     .entries
                     .iter()
-                    .find_map(|record| match &record.entry {
+                    .find_map(|record| match record.entry.as_ref() {
                         crate::SessionEntry::ActiveToolsChange(entry) => {
                             Some(entry.active_tool_names.as_slice())
                         }

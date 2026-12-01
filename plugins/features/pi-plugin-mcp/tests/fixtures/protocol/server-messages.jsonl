@@ -1,0 +1,20 @@
+{"jsonrpc":"2.0","id":"server-ping","method":"ping"}
+{"jsonrpc":"2.0","id":"roots-request","method":"roots/list"}
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{"listChanged":true},"resources":{"subscribe":true,"listChanged":true},"prompts":{"listChanged":true}},"serverInfo":{"name":"fixture","version":"1"},"instructions":"fixture instructions"}}
+{"jsonrpc":"2.0","id":"discover-1","result":{"resultType":"complete","protocolVersions":["2025-03-26"],"capabilities":{"tools":{}}}}
+{"jsonrpc":"2.0","id":"tools-list","result":{"tools":[{"name":"echo","description":"Echo","inputSchema":{"type":"object","properties":{"text":{"type":"string","x-extension":{"order":[2,1]}}},"required":["text"]},"outputSchema":{"type":"object","properties":{"echo":{"type":"string"}}},"_meta":{"vendor":{"opaque":true}}}],"nextCursor":"tool-next"}}
+{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"hello","_meta":{"block":"opaque"}},{"type":"resource","resource":{"uri":"file:///tmp/example","mimeType":"application/json","text":"{\"raw\":true}"}}],"structuredContent":{"echo":"hello","duplicate-proof":{"x":1}},"isError":false,"_meta":{"result":"opaque"}}}
+{"jsonrpc":"2.0","id":4,"result":{"resources":[{"uri":"file:///tmp/example","name":"example","description":"fixture","mimeType":"application/json","_meta":{"opaque":[3,2,1]}}],"nextCursor":"resource-next"}}
+{"jsonrpc":"2.0","id":5,"result":{"resourceTemplates":[{"uriTemplate":"file:///{path}","name":"files","_meta":{"opaque":true}}]}}
+{"jsonrpc":"2.0","id":6,"result":{"contents":[{"uri":"file:///tmp/example","mimeType":"application/json","text":"{\"fixture\":true}","_meta":{"source":"fixture"}}]}}
+{"jsonrpc":"2.0","id":9,"result":{"prompts":[{"name":"review","description":"Review code","arguments":[{"name":"language","required":true}],"_meta":{"opaque":"prompt"}}]}}
+{"jsonrpc":"2.0","id":10,"result":{"description":"Review","messages":[{"role":"user","content":{"type":"text","text":"Review Rust"}}],"_meta":{"opaque":"prompt-result"}}}
+{"jsonrpc":"2.0","id":11,"result":{"completion":{"values":["rust"],"total":1,"hasMore":false}}}
+{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"p-3","progress":3,"total":5,"message":"step 3","_meta":{"opaque":"progress"}}}
+{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info","logger":"fixture","data":{"nested":[1,2,3]},"_meta":{"opaque":"log"}}}
+{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}
+{"jsonrpc":"2.0","method":"notifications/resources/list_changed"}
+{"jsonrpc":"2.0","method":"notifications/prompts/list_changed"}
+{"jsonrpc":"2.0","method":"notifications/resources/updated","params":{"uri":"file:///tmp/example","_meta":{"opaque":"resource-update"}}}
+{"jsonrpc":"2.0","method":"notifications/subscriptions/acknowledged","params":{"subscriptionId":"sub-1","filters":[{"method":"notifications/resources/updated"}],"_meta":{"opaque":"subscription"}}}
+{"jsonrpc":"2.0","id":404,"error":{"code":-32601,"message":"Method not found","data":{"method":"unknown/method","opaque":[1,{"x":2}]}}}

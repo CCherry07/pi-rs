@@ -3,6 +3,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::{json_value, raw_json};
 use pi_coding::{Config, Features, Pi};
 use pi_core::PluginId;
 use pi_plugin::BeforeAgentStartEvent;
@@ -226,9 +227,10 @@ impl pi_plugin::Plugin for PromptProbe {
         context: pi_plugin::AgentPluginContext,
         event: BeforeAgentStartEvent,
     ) -> Result<pi_plugin::BeforeAgentStartPatch, pi_plugin::PluginError> {
-        context
-            .session
-            .append_entry("feature-prompt-probe", Some(json!(event.system_prompt)))?;
+        context.session.append_entry(
+            "feature-prompt-probe",
+            Some(raw_json(&json!(event.system_prompt))),
+        )?;
         context.session.abort()?;
         Ok(Default::default())
     }
@@ -246,11 +248,13 @@ async fn projected_prompt(session: &AgentSession) -> String {
         .unwrap()
         .iter()
         .rev()
-        .find_map(|entry| match &entry.entry {
+        .find_map(|entry| match &*entry.entry {
             pi_session::SessionEntry::Custom(custom)
                 if custom.custom_type == "feature-prompt-probe" =>
             {
-                custom.data.as_ref()?.as_str().map(str::to_owned)
+                json_value(custom.data.as_ref()?)
+                    .as_str()
+                    .map(str::to_owned)
             }
             _ => None,
         })

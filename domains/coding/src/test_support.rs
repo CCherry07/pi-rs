@@ -1,5 +1,16 @@
 //! Deterministic SDK configuration shared by composition and generation tests.
 use crate::Config;
+use serde::Serialize;
+use serde_json::{Value, value::RawValue};
+use std::sync::Arc;
+
+pub(crate) fn raw_json(value: &impl Serialize) -> Arc<RawValue> {
+    pi_test_support::raw_json_value(value)
+}
+
+pub(crate) fn json_value(raw: &RawValue) -> Value {
+    serde_json::from_str(raw.get()).expect("test raw JSON must decode")
+}
 
 pub(crate) fn app_config(agent_dir: &std::path::Path, model: Option<&str>) -> Config {
     Config {

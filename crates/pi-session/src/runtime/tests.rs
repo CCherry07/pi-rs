@@ -56,6 +56,14 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+fn agent_message(message: Message) -> AgentMessage {
+    AgentMessage::from_message(message).unwrap()
+}
+
+fn message_entry(message: Message) -> SessionEntry {
+    SessionEntry::message(agent_message(message))
+}
+
 fn text_turn_with_usage(text: &str, total_tokens: u64) -> ScriptedTurn {
     ScriptedTurn::Events(vec![
         StreamEvent::Start {
@@ -236,7 +244,7 @@ async fn settled_open_restores_the_selected_context() {
             SessionEntry::ActiveToolsChange(ActiveToolsEntry {
                 active_tool_names: state.active_tools,
             }),
-            SessionEntry::message(Message::User(UserMessage::text("remember me", 1))),
+            message_entry(Message::User(UserMessage::text("remember me", 1))),
         ])
         .unwrap();
     drop(store);
@@ -304,7 +312,9 @@ async fn extension_messages_and_entries_update_live_and_resumed_session_state() 
         custom_type: "fixture-context".to_string(),
         content: CustomMessageContent::Text("remember this".to_string()),
         display: true,
-        details: Some(serde_json::json!({"source": "extension"})),
+        details: Some(crate::test_raw_json(
+            serde_json::json!({"source": "extension"}),
+        )),
         timestamp_ms: now_ms(),
     };
 
@@ -313,15 +323,20 @@ async fn extension_messages_and_entries_update_live_and_resumed_session_state() 
         .set_session_name(Some("  Core\r\n\n session  ".to_string()))
         .unwrap();
     assert_eq!(session.snapshot().name.as_deref(), Some("Core  session"));
-    assert!(session.runtime().agent().state().messages.iter().any(
-        |message| matches!(message, Message::Custom(value)
-                if value.custom_type == custom.custom_type
-                    && value.content == custom.content
-                    && value.display == custom.display
-                    && value.details == custom.details)
-    ));
+    assert!(
+        session
+            .runtime()
+            .agent()
+            .state()
+            .messages
+            .iter()
+            .any(|message| matches!(message, Message::Custom(value) if value.as_ref() == &custom))
+    );
     let state_id = session
-        .append_custom_entry("fixture-state", Some(serde_json::json!({"count": 1})))
+        .append_custom_entry(
+            "fixture-state",
+            Some(crate::test_raw_json(serde_json::json!({"count": 1}))),
+        )
         .unwrap();
     session
         .set_label(&custom_id, Some("checkpoint".to_string()))
@@ -341,7 +356,7 @@ async fn extension_messages_and_entries_update_live_and_resumed_session_state() 
     );
     assert!(document.entries.iter().any(|record| {
         record.id == state_id
-            && matches!(&record.entry, SessionEntry::Custom(entry)
+            && matches!(record.entry.as_ref(), SessionEntry::Custom(entry)
                 if entry.custom_type == "fixture-state")
     }));
 
@@ -515,7 +530,7 @@ async fn summarized_tree_navigation_uses_a_standalone_provider_completion() {
     );
     assert!(document.entries.iter().any(|record| {
         record.id == summary_id
-            && matches!(&record.entry, SessionEntry::BranchSummary(summary)
+            && matches!(record.entry.as_ref(), SessionEntry::BranchSummary(summary)
                 if summary.summary.starts_with(
                     "The user explored a different conversation branch"
                 ) && summary.summary.contains("Preserve the branch"))
@@ -563,7 +578,7 @@ async fn truncated_branch_summary_is_rejected_without_changing_the_branch() {
             .unwrap()
             .entries
             .iter()
-            .any(|record| matches!(record.entry, SessionEntry::BranchSummary(_)))
+            .any(|record| matches!(record.entry.as_ref(), SessionEntry::BranchSummary(_)))
     );
     session.shutdown().await;
 }
@@ -597,7 +612,7 @@ fn tree_preparation_collects_only_the_abandoned_branch_in_chronological_order() 
     store.create_lane("target", Some(&common)).unwrap();
     let target = store
         .append_to_lane(
-            SessionEntry::message(Message::User(UserMessage::text("target", 5))),
+            message_entry(Message::User(UserMessage::text("target", 5))),
             "target",
         )
         .unwrap();
@@ -631,7 +646,7 @@ fn tree_preparation_collects_only_the_abandoned_branch_in_chronological_order() 
     empty_log.create_lane("target", None).unwrap();
     let only_target = empty_log
         .append_to_lane(
-            SessionEntry::message(Message::User(UserMessage::text("target", 1))),
+            message_entry(Message::User(UserMessage::text("target", 1))),
             "target",
         )
         .unwrap();
@@ -644,8 +659,8 @@ fn tree_preparation_collects_only_the_abandoned_branch_in_chronological_order() 
 fn branch_summary_reserve_keeps_newest_messages_within_model_budget() {
     let selected = branch_summary_input_messages(
         vec![
-            AgentMessage::from(Message::User(UserMessage::text("old ".repeat(200), 1))),
-            AgentMessage::from(Message::User(UserMessage::text("new", 2))),
+            agent_message(Message::User(UserMessage::text("old ".repeat(200), 1))),
+            agent_message(Message::User(UserMessage::text("new", 2))),
         ],
         100,
         90,
@@ -678,7 +693,9 @@ impl Plugin for BeforeStartInjectionPlugin {
                 custom_type: "fixture-context".to_string(),
                 content: CustomMessageContent::Text("injected context".to_string()),
                 display: false,
-                details: Some(serde_json::json!({"source": "fixture"})),
+                details: Some(crate::test_raw_json(
+                    serde_json::json!({"source": "fixture"}),
+                )),
                 timestamp_ms: 1,
             })],
         })
@@ -734,20 +751,23 @@ async fn before_agent_start_custom_messages_follow_the_user_and_persist_as_custo
         .into_iter()
         .filter(|record| {
             matches!(
-                &record.entry,
+                record.entry.as_ref(),
                 SessionEntry::Message(_) | SessionEntry::CustomMessage(_)
             )
         })
         .collect::<Vec<_>>();
     assert!(matches!(
-        &conversation[0].entry,
+        conversation[0].entry.as_ref(),
         SessionEntry::Message(message) if message.message.role() == "user"
     ));
     assert!(matches!(
-        &conversation[1].entry,
+        conversation[1].entry.as_ref(),
         SessionEntry::CustomMessage(message)
             if message.custom_type == "fixture-context"
-                && message.details == Some(serde_json::json!({"source": "fixture"}))
+                && message.details.as_ref().is_some_and(|details| {
+                    serde_json::from_str::<serde_json::Value>(details.get()).unwrap()
+                        == serde_json::json!({"source": "fixture"})
+                })
     ));
     assert!(matches!(
         &session.runtime().agent().state().messages[1],
@@ -1463,7 +1483,9 @@ async fn isolated_seed_is_deferred_and_does_not_bill_ancestor_responses() {
             .store()
             .append_session_record(SessionEntry::Custom(CustomEntry {
                 custom_type: crate::history::ISOLATED_CONTEXT_TYPE.into(),
-                data: Some(serde_json::json!({"messages": "corrupt"})),
+                data: Some(crate::test_raw_json(
+                    serde_json::json!({"messages": "corrupt"}),
+                )),
             }))
             .is_err()
     );
@@ -1495,9 +1517,13 @@ async fn isolated_seed_is_deferred_and_does_not_bill_ancestor_responses() {
     let document = child.store().load().unwrap();
     let context = document.context().unwrap();
     let inherited_estimate =
-        crate::estimate_session_context_tokens(&document.entries, &context.messages);
+        crate::estimate_session_context_tokens(&document.entries, &context.messages).unwrap();
     assert_eq!(inherited_estimate.usage_tokens, 0);
-    assert!(crate::current_session_context_tokens(&document.entries, &context.messages).is_none());
+    assert!(
+        crate::current_session_context_tokens(&document.entries, &context.messages)
+            .unwrap()
+            .is_none()
+    );
     assert!(
         prepare_compaction(
             &document.entries,
@@ -1505,6 +1531,7 @@ async fn isolated_seed_is_deferred_and_does_not_bill_ancestor_responses() {
             &Default::default(),
             &GenericCompactionPolicy,
         )
+        .unwrap()
         .is_none()
     );
     let child = prepared
@@ -1530,6 +1557,7 @@ async fn isolated_seed_is_deferred_and_does_not_bill_ancestor_responses() {
         &Default::default(),
         &GenericCompactionPolicy,
     )
+    .unwrap()
     .unwrap();
     let compacted_messages = preparation
         .messages_to_summarize
@@ -1698,10 +1726,10 @@ async fn durable_queue_revisions_survive_abort_and_process_recovery() {
     );
     let document = session.store().load().unwrap();
     let queued_message = document.records.iter().find_map(|record| {
-        let LaneRecordEntry::QueueEnqueued { target, .. } = &record.record else {
+        let LaneRecordEntry::QueueEnqueued { target, .. } = record.record.as_ref() else {
             return None;
         };
-        let SessionEntry::Message(message) = &target.entry else {
+        let SessionEntry::Message(message) = target.entry.as_ref() else {
             return None;
         };
         message.message.as_standard()
@@ -1809,7 +1837,12 @@ async fn clearing_multiple_queue_items_is_durable_and_failed_clears_publish_no_u
                 .unwrap()
                 .records
                 .into_iter()
-                .filter(|record| matches!(record.record, LaneRecordEntry::QueueCancelled { .. }))
+                .filter(|record| {
+                    matches!(
+                        record.record.as_ref(),
+                        LaneRecordEntry::QueueCancelled { .. }
+                    )
+                })
                 .collect::<Vec<_>>();
             assert_eq!(cancellations.len(), 4);
             assert!(
@@ -1862,16 +1895,16 @@ async fn open_reconciles_interrupted_run_from_reducer_without_replaying_side_eff
         SessionHeader::new("interrupted-session", directory.path()),
     )
     .unwrap();
-    let user = AgentMessage::from(Message::User(UserMessage::text("recover me", 1)));
+    let user = agent_message(Message::User(UserMessage::text("recover me", 1)));
     let initial = ProvisionedEntry {
         id: "initial-user".to_string(),
-        entry: SessionEntry::message(user.clone()),
+        entry: Arc::new(SessionEntry::message(user.clone())),
     };
     store
         .append_record(NewLaneRecord {
             id: "interrupted-run".to_string(),
             lane: MAIN_LANE.to_string(),
-            record: LaneRecordEntry::OperationStarted {
+            record: Arc::new(LaneRecordEntry::OperationStarted {
                 source_leaf_id: None,
                 intent: OperationIntent::Run {
                     original_prompt: vec![user],
@@ -1879,23 +1912,23 @@ async fn open_reconciles_interrupted_run_from_reducer_without_replaying_side_eff
                     system_prompt_override: None,
                     resume_data: None,
                 },
-            },
+            }),
         })
         .unwrap();
     store
         .append_record(NewLaneRecord {
             id: "accepted-write".to_string(),
             lane: MAIN_LANE.to_string(),
-            record: LaneRecordEntry::WriteDeferred {
+            record: Arc::new(LaneRecordEntry::WriteDeferred {
                 run_id: "interrupted-run".to_string(),
                 target: ProvisionedEntry {
                     id: "accepted-entry".to_string(),
-                    entry: SessionEntry::Custom(CustomEntry {
+                    entry: Arc::new(SessionEntry::Custom(CustomEntry {
                         custom_type: "accepted".to_string(),
-                        data: Some(serde_json::json!({ "value": true })),
-                    }),
+                        data: Some(crate::test_raw_json(serde_json::json!({ "value": true }))),
+                    })),
                 },
-            },
+            }),
         })
         .unwrap();
     drop(store);
@@ -1930,7 +1963,7 @@ async fn open_reconciles_interrupted_run_from_reducer_without_replaying_side_eff
         .iter()
         .filter(|record| {
             matches!(
-                &record.record,
+                record.record.as_ref(),
                 LaneRecordEntry::OperationFinished {
                     run_id,
                     outcome: OperationOutcome::Aborted,
@@ -1962,7 +1995,7 @@ async fn open_reconciles_interrupted_run_from_reducer_without_replaying_side_eff
             .records
             .iter()
             .filter(|record| matches!(
-                &record.record,
+                record.record.as_ref(),
                 LaneRecordEntry::OperationFinished { run_id, .. }
                     if run_id == "interrupted-run"
             ))
@@ -2004,13 +2037,14 @@ async fn open_and_checkout_restore_the_selected_v4_branch() {
         .into_iter()
         .find(|record| {
             matches!(
-                &record.entry,
+                record.entry.as_ref(),
                 SessionEntry::Message(message)
                     if matches!(message.message.as_standard(), Some(Message::Assistant(_)))
             )
         })
         .unwrap()
-        .id;
+        .id
+        .clone();
     session.prompt("abandoned").await.unwrap();
     let context = session.checkout(Some(&first_assistant)).await.unwrap();
     assert_eq!(context.messages.len(), 3);
@@ -2072,7 +2106,9 @@ async fn compaction_uses_persisted_retained_tail() {
             system_message: None,
             retained_entry_ids: Vec::new(),
             summary: "short".to_string(),
-            retained_tail: vec![Message::User(UserMessage::text("retained", 2)).into()],
+            retained_tail: vec![agent_message(Message::User(UserMessage::text(
+                "retained", 2,
+            )))],
             tokens_before: 100,
             details: None,
             usage: None,
@@ -2131,7 +2167,7 @@ async fn lifecycle_hooks_can_replace_compaction_and_cancel_tree_navigation() {
     let document = session.store().load().unwrap();
     assert!(document.entries.iter().any(|record| {
         matches!(
-            &record.entry,
+            record.entry.as_ref(),
             SessionEntry::Compaction(entry) if entry.summary == "extension summary"
         )
     }));
@@ -2311,7 +2347,7 @@ async fn thinking_changes_and_model_switches_clamp_to_catalog_capabilities() {
     let thinking_entries = document
         .entries
         .iter()
-        .filter_map(|record| match &record.entry {
+        .filter_map(|record| match record.entry.as_ref() {
             SessionEntry::ThinkingLevelChange(entry) => Some(entry.thinking_level.as_str()),
             _ => None,
         })
@@ -2364,7 +2400,7 @@ async fn manual_compaction_uses_an_isolated_tool_free_completion() {
             .unwrap()
             .entries
             .iter()
-            .any(|record| matches!(record.entry, SessionEntry::Compaction(_)))
+            .any(|record| matches!(record.entry.as_ref(), SessionEntry::Compaction(_)))
     );
 }
 
@@ -2475,7 +2511,7 @@ async fn threshold_compaction_runs_after_a_completed_turn() {
             .iter()
             .any(|record| {
                 matches!(
-                    &record.entry,
+                    record.entry.as_ref(),
                     SessionEntry::Compaction(entry) if entry.summary.contains("threshold summary")
                 )
             })
@@ -2539,7 +2575,7 @@ async fn overflow_compaction_drops_the_failed_assistant_and_retries_once() {
     let compaction = document
         .entries
         .iter()
-        .find_map(|record| match &record.entry {
+        .find_map(|record| match record.entry.as_ref() {
             SessionEntry::Compaction(entry) => Some(entry),
             _ => None,
         });
@@ -2596,7 +2632,7 @@ async fn transient_provider_failure_retries_without_reprojecting_failed_assistan
         .unwrap()
         .entries
         .iter()
-        .filter_map(|record| match &record.entry {
+        .filter_map(|record| match record.entry.as_ref() {
             SessionEntry::Message(message) => message.message.as_standard(),
             _ => None,
         })
@@ -2818,7 +2854,7 @@ async fn manual_compaction_can_be_aborted_without_waiting_for_the_operation_gate
             .unwrap()
             .entries
             .iter()
-            .any(|record| matches!(record.entry, SessionEntry::Compaction(_)))
+            .any(|record| matches!(record.entry.as_ref(), SessionEntry::Compaction(_)))
     );
 }
 
@@ -2897,10 +2933,10 @@ async fn reopened_aborted_assistant_is_kept_in_history_and_omitted_from_next_pro
     )
     .unwrap();
     store
-        .append_session_record(SessionEntry::message(Message::User(UserMessage::text(
-            "first question",
-            1,
-        ))))
+        .append_session_record(SessionEntry::message(
+            AgentMessage::from_message(Message::User(UserMessage::text("first question", 1)))
+                .unwrap(),
+        ))
         .unwrap();
     let aborted = pi_core::AssistantMessage {
         duration_ms: None,
@@ -2924,7 +2960,9 @@ async fn reopened_aborted_assistant_is_kept_in_history_and_omitted_from_next_pro
         timestamp_ms: 2,
     };
     store
-        .append_session_record(SessionEntry::message(Message::assistant(aborted)))
+        .append_session_record(SessionEntry::message(
+            AgentMessage::from_message(Message::assistant(aborted)).unwrap(),
+        ))
         .unwrap();
 
     let provider_plugin =
@@ -2955,7 +2993,7 @@ async fn reopened_aborted_assistant_is_kept_in_history_and_omitted_from_next_pro
     )));
     let document = session.store().load().unwrap();
     assert!(document.entries.iter().any(|record| matches!(
-        &record.entry,
+        &*record.entry,
         SessionEntry::Message(entry)
             if matches!(
                 entry.message.as_standard(),

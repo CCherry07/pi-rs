@@ -5,7 +5,7 @@ use crate::history::{
     BranchQuery, EntryOrder, EntryQuery, ForkOptions, ForkPosition, HistoryError, LanePointer,
     LaneRecord, LaneRecordEntry, LogItem, MAIN_LANE, RecordQuery, SessionContext, SessionDocument,
     SessionEntry, SessionFact, SessionHeader, SessionMutation, SessionRecord, SessionStats,
-    SessionUsage, UsageAttribution,
+    SessionUsage, SharedLaneRecord, SharedSessionRecord, UsageAttribution,
 };
 
 use super::validation::{
@@ -16,9 +16,9 @@ use super::validation::{
 pub(crate) struct SessionState {
     sequence: u64,
     record_ids: HashSet<String>,
-    entries: Vec<SessionRecord>,
+    entries: Vec<SharedSessionRecord>,
     entries_by_id: HashMap<String, usize>,
-    records: Vec<LaneRecord>,
+    records: Vec<SharedLaneRecord>,
     open_operation_indices: HashMap<String, Vec<usize>>,
     lanes: Vec<LanePointer>,
     log: Vec<StoredLogItem>,
@@ -203,7 +203,7 @@ impl SessionState {
                 record.id
             )));
         }
-        if needs_ancestry_validation(&record.entry) {
+        if needs_ancestry_validation(record.entry.as_ref()) {
             let branch = self.branch_entries_at(record.parent_id.as_deref())?;
             validate_entry_ancestry(record, &branch)?;
         }
@@ -234,7 +234,7 @@ impl SessionState {
 
         for mutation in mutations {
             if let SessionMutation::Entry { record, .. } = mutation
-                && needs_ancestry_validation(&record.entry)
+                && needs_ancestry_validation(record.entry.as_ref())
             {
                 let mut path = Vec::new();
                 let mut current = record.parent_id.as_deref();
@@ -392,12 +392,12 @@ impl SessionState {
         Ok(())
     }
 
-    fn apply_entry(&mut self, seq: u64, lane: Option<String>, record: SessionRecord) {
+    fn apply_entry(&mut self, seq: u64, lane: Option<String>, record: SharedSessionRecord) {
         self.sequence = seq;
-        if matches!(record.entry, SessionEntry::Message(_)) {
+        if matches!(record.entry.as_ref(), SessionEntry::Message(_)) {
             self.stats.message_count = self.stats.message_count.saturating_add(1);
         }
-        if let Some(usage) = super::usage::session_entry_usage(&record.entry) {
+        if let Some(usage) = super::usage::session_entry_usage(record.entry.as_ref()) {
             self.add_usage(&SessionUsage::from(usage));
         }
         let entry_index = self.entries.len();
@@ -414,20 +414,23 @@ impl SessionState {
         self.log.push(StoredLogItem::Entry { seq, entry_index });
     }
 
-    fn apply_record(&mut self, seq: u64, record: LaneRecord) {
+    fn apply_record(&mut self, seq: u64, record: SharedLaneRecord) {
         self.sequence = seq;
         self.record_ids.insert(record.id.clone());
         // Normal work is billed by its durable entry. Attributed records may
         // mirror that usage; only detached adjustments add another charge.
-        if let LaneRecordEntry::Usage(usage) = &record.record
+        if let LaneRecordEntry::Usage(usage) = record.record.as_ref()
             && matches!(usage.attribution, UsageAttribution::Adjustment { .. })
         {
             self.add_usage(&usage.usage);
         }
         let record_index = self.records.len();
-        let started_lane = matches!(&record.record, LaneRecordEntry::OperationStarted { .. })
-            .then(|| record.lane.clone());
-        let finished_operation = match &record.record {
+        let started_lane = matches!(
+            record.record.as_ref(),
+            LaneRecordEntry::OperationStarted { .. }
+        )
+        .then(|| record.lane.clone());
+        let finished_operation = match record.record.as_ref() {
             LaneRecordEntry::OperationFinished { run_id, .. } => {
                 Some((record.lane.clone(), run_id.clone()))
             }
@@ -487,7 +490,7 @@ impl SessionState {
         self.log.push(StoredLogItem::Fact { seq, fact });
     }
 
-    pub(crate) fn get_entry(&self, id: &str) -> Option<SessionRecord> {
+    pub(crate) fn get_entry(&self, id: &str) -> Option<SharedSessionRecord> {
         self.entry_by_id(id).cloned()
     }
 
@@ -498,10 +501,10 @@ impl SessionState {
     pub(crate) fn find_entries(
         &self,
         query: &EntryQuery,
-    ) -> Result<Vec<SessionRecord>, HistoryError> {
+    ) -> Result<Vec<SharedSessionRecord>, HistoryError> {
         validate_limit(query.limit)?;
         validate_cursor(query.after_seq)?;
-        let source: Box<dyn Iterator<Item = &SessionRecord> + '_> = match query.order {
+        let source: Box<dyn Iterator<Item = &SharedSessionRecord> + '_> = match query.order {
             EntryOrder::OldestFirst => Box::new(self.entries.iter()),
             EntryOrder::NewestFirst => Box::new(self.entries.iter().rev()),
         };
@@ -522,7 +525,7 @@ impl SessionState {
         &self,
         query: &BranchQuery,
         default_lane: &str,
-    ) -> Result<Vec<SessionRecord>, HistoryError> {
+    ) -> Result<Vec<SharedSessionRecord>, HistoryError> {
         validate_limit(query.entries.limit)?;
         validate_cursor(query.entries.after_seq)?;
         let start = match &query.start {
@@ -568,14 +571,14 @@ impl SessionState {
     pub(crate) fn branch_entries_for_lane(
         &self,
         lane: &str,
-    ) -> Result<Vec<SessionRecord>, HistoryError> {
+    ) -> Result<Vec<SharedSessionRecord>, HistoryError> {
         self.branch_entries_at(self.require_lane(lane)?.as_deref())
     }
 
     pub(crate) fn branch_entries_at(
         &self,
         leaf_id: Option<&str>,
-    ) -> Result<Vec<SessionRecord>, HistoryError> {
+    ) -> Result<Vec<SharedSessionRecord>, HistoryError> {
         let mut path = match leaf_id {
             Some(id) => self.walk_to_root(id)?,
             None => Vec::new(),
@@ -600,17 +603,17 @@ impl SessionState {
             None => Vec::new(),
         };
         path.reverse();
-        Ok(crate::history::projection::build_default_session_context_from_refs(&path))
+        crate::history::projection::build_default_session_context_from_refs(&path)
     }
 
     pub(crate) fn find_records(
         &self,
         query: &RecordQuery,
-    ) -> Result<Vec<LaneRecord>, HistoryError> {
+    ) -> Result<Vec<SharedLaneRecord>, HistoryError> {
         validate_record_query(query)?;
         validate_limit(query.limit)?;
         validate_cursor(query.after_seq)?;
-        let source: Box<dyn Iterator<Item = &LaneRecord> + '_> = match query.order {
+        let source: Box<dyn Iterator<Item = &SharedLaneRecord> + '_> = match query.order {
             EntryOrder::OldestFirst => Box::new(self.records.iter()),
             EntryOrder::NewestFirst => Box::new(self.records.iter().rev()),
         };
@@ -631,7 +634,7 @@ impl SessionState {
         &self,
         lane: &str,
         limit: Option<usize>,
-    ) -> Result<Vec<LaneRecord>, HistoryError> {
+    ) -> Result<Vec<SharedLaneRecord>, HistoryError> {
         validate_limit(limit)?;
         Ok(self
             .open_operation_indices
@@ -778,7 +781,7 @@ impl SessionState {
                         match effective_position {
                             ForkPosition::At => Some(entry.id.clone()),
                             ForkPosition::Before => {
-                                if !matches!(&entry.entry, SessionEntry::Message(message)
+                                if !matches!(entry.entry.as_ref(), SessionEntry::Message(message)
                                     if matches!(message.message.as_standard(), Some(pi_core::Message::User(_))))
                                 {
                                     return Err(HistoryError::InvalidForkTarget(
@@ -838,7 +841,7 @@ impl SessionState {
 
     fn create_snapshot_mutations(
         &self,
-        entries: Vec<SessionRecord>,
+        entries: Vec<SharedSessionRecord>,
         lanes: Vec<LanePointer>,
     ) -> Vec<SessionMutation> {
         let mut mutations = Vec::new();
@@ -851,12 +854,16 @@ impl SessionState {
                     .map(|label| (entry.id.clone(), label.clone()))
             })
             .collect::<Vec<_>>();
-        for mut entry in entries {
-            entry.seq = seq;
-            mutations.push(SessionMutation::Entry {
-                lane: None,
-                record: entry,
+        for entry in entries {
+            let record = Arc::new(SessionRecord {
+                id: entry.id.clone(),
+                seq,
+                parent_id: entry.parent_id.clone(),
+                timestamp_ms: entry.timestamp_ms,
+                entry: Arc::clone(&entry.entry),
+                raw: entry.raw.clone(),
             });
+            mutations.push(SessionMutation::Entry { lane: None, record });
             seq = seq.saturating_add(1);
         }
         for pointer in lanes {
@@ -889,13 +896,16 @@ impl SessionState {
         mutations
     }
 
-    fn entry_by_id(&self, id: &str) -> Option<&SessionRecord> {
+    fn entry_by_id(&self, id: &str) -> Option<&SharedSessionRecord> {
         self.entries_by_id
             .get(id)
             .and_then(|index| self.entries.get(*index))
     }
 
-    fn walk_to_root<'a>(&'a self, start: &str) -> Result<Vec<&'a SessionRecord>, HistoryError> {
+    fn walk_to_root<'a>(
+        &'a self,
+        start: &str,
+    ) -> Result<Vec<&'a SharedSessionRecord>, HistoryError> {
         self.ancestors(start)?.collect()
     }
 
@@ -918,7 +928,7 @@ struct Ancestors<'a> {
 }
 
 impl<'a> Iterator for Ancestors<'a> {
-    type Item = Result<&'a SessionRecord, HistoryError>;
+    type Item = Result<&'a SharedSessionRecord, HistoryError>;
 
     fn next(&mut self) -> Option<Self::Item> {
         let id = self.next.take()?;
@@ -960,7 +970,7 @@ fn matches_entry_query(entry: &SessionRecord, query: &EntryQuery) -> bool {
         .entry_type
         .is_none_or(|entry_type| entry.entry.entry_type() == entry_type);
     let custom_matches = query.custom_type.as_ref().is_none_or(|custom_type| {
-        matches!(&entry.entry, SessionEntry::Custom(custom) if custom.custom_type == *custom_type)
+        matches!(entry.entry.as_ref(), SessionEntry::Custom(custom) if custom.custom_type == *custom_type)
     });
     let cursor_matches = query.after_seq.is_none_or(|after| match query.order {
         EntryOrder::OldestFirst => entry.seq > after,
@@ -972,12 +982,15 @@ fn matches_entry_query(entry: &SessionRecord, query: &EntryQuery) -> bool {
 fn matches_record_query(record: &LaneRecord, query: &RecordQuery) -> bool {
     let operation_matches = query.operation_kind.is_none_or(|kind| {
         matches!(
-            &record.record,
+            record.record.as_ref(),
             LaneRecordEntry::OperationStarted { intent, .. } if intent.kind() == kind
         )
     });
     let run_matches = query.run_id.as_ref().is_none_or(|run_id| {
-        if matches!(record.record, LaneRecordEntry::OperationStarted { .. }) {
+        if matches!(
+            record.record.as_ref(),
+            LaneRecordEntry::OperationStarted { .. }
+        ) {
             record.id == *run_id
         } else {
             record.record.run_id() == Some(run_id.as_str())
@@ -1000,16 +1013,10 @@ mod tests {
     use crate::history::CustomEntry;
 
     fn payload_pointer(record: &SessionRecord) -> usize {
-        let SessionEntry::Custom(custom) = &record.entry else {
+        let SessionEntry::Custom(custom) = record.entry.as_ref() else {
             panic!("expected custom entry");
         };
-        custom
-            .data
-            .as_ref()
-            .and_then(|data| data.get("payload"))
-            .and_then(serde_json::Value::as_str)
-            .expect("payload text")
-            .as_ptr() as usize
+        custom.data.as_ref().expect("payload JSON").get().as_ptr() as usize
     }
 
     #[test]
@@ -1018,16 +1025,19 @@ mod tests {
         state
             .apply_mutation(SessionMutation::Entry {
                 lane: Some(MAIN_LANE.to_string()),
-                record: SessionRecord {
+                record: Arc::new(SessionRecord {
                     id: "entry".to_string(),
                     seq: 1,
                     parent_id: None,
                     timestamp_ms: 1,
-                    entry: SessionEntry::Custom(CustomEntry {
+                    entry: Arc::new(SessionEntry::Custom(CustomEntry {
                         custom_type: "benchmark".to_string(),
-                        data: Some(json!({ "payload": "x".repeat(4_096) })),
-                    }),
-                },
+                        data: Some(crate::test_raw_json(
+                            json!({ "payload": "x".repeat(4_096) }),
+                        )),
+                    })),
+                    raw: None,
+                }),
             })
             .unwrap();
 
@@ -1058,16 +1068,19 @@ mod tests {
         state
             .apply_mutation(SessionMutation::Entry {
                 lane: Some(MAIN_LANE.to_string()),
-                record: SessionRecord {
+                record: Arc::new(SessionRecord {
                     id: "first".to_string(),
                     seq: 1,
                     parent_id: None,
                     timestamp_ms: 1,
-                    entry: SessionEntry::Custom(CustomEntry {
+                    entry: Arc::new(SessionEntry::Custom(CustomEntry {
                         custom_type: "payload".to_string(),
-                        data: Some(json!({ "payload": "x".repeat(4_096) })),
-                    }),
-                },
+                        data: Some(crate::test_raw_json(
+                            json!({ "payload": "x".repeat(4_096) }),
+                        )),
+                    })),
+                    raw: None,
+                }),
             })
             .unwrap();
         let (entry_payload, log_payload) = {
@@ -1084,16 +1097,17 @@ mod tests {
         state
             .apply_mutation(SessionMutation::Entry {
                 lane: Some(MAIN_LANE.to_string()),
-                record: SessionRecord {
+                record: Arc::new(SessionRecord {
                     id: "second".to_string(),
                     seq: 2,
                     parent_id: Some("first".to_string()),
                     timestamp_ms: 2,
-                    entry: SessionEntry::Custom(CustomEntry {
+                    entry: Arc::new(SessionEntry::Custom(CustomEntry {
                         custom_type: "payload".to_string(),
                         data: None,
-                    }),
-                },
+                    })),
+                    raw: None,
+                }),
             })
             .unwrap();
 
@@ -1123,16 +1137,17 @@ mod tests {
         let mutations = vec![
             SessionMutation::Entry {
                 lane: Some(MAIN_LANE.to_string()),
-                record: SessionRecord {
+                record: Arc::new(SessionRecord {
                     id: "root".to_string(),
                     seq: 1,
                     parent_id: None,
                     timestamp_ms: 1,
-                    entry: SessionEntry::Custom(CustomEntry {
+                    entry: Arc::new(SessionEntry::Custom(CustomEntry {
                         custom_type: "root".to_string(),
                         data: None,
-                    }),
-                },
+                    })),
+                    raw: None,
+                }),
             },
             SessionMutation::Lane {
                 seq: 2,
@@ -1141,16 +1156,17 @@ mod tests {
             },
             SessionMutation::Entry {
                 lane: Some("worker".to_string()),
-                record: SessionRecord {
+                record: Arc::new(SessionRecord {
                     id: "child".to_string(),
                     seq: 3,
                     parent_id: Some("root".to_string()),
                     timestamp_ms: 2,
-                    entry: SessionEntry::Custom(CustomEntry {
+                    entry: Arc::new(SessionEntry::Custom(CustomEntry {
                         custom_type: "child".to_string(),
                         data: None,
-                    }),
-                },
+                    })),
+                    raw: None,
+                }),
             },
             SessionMutation::Fact {
                 seq: 4,
@@ -1175,16 +1191,17 @@ mod tests {
 
         let invalid = vec![SessionMutation::Entry {
             lane: Some(MAIN_LANE.to_string()),
-            record: SessionRecord {
+            record: Arc::new(SessionRecord {
                 id: "root".to_string(),
                 seq: 5,
                 parent_id: Some("root".to_string()),
                 timestamp_ms: 3,
-                entry: SessionEntry::Custom(CustomEntry {
+                entry: Arc::new(SessionEntry::Custom(CustomEntry {
                     custom_type: "duplicate".to_string(),
                     data: None,
-                }),
-            },
+                })),
+                raw: None,
+            }),
         }];
         assert!(matches!(
             state.validate_mutations(&invalid),

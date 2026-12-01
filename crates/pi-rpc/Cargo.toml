@@ -13,6 +13,7 @@ pi-plugin.workspace = true
 pi-session.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+serde_stacker.workspace = true
 time = { version = "0.3", features = ["formatting"] }
 tokio = { workspace = true, features = ["io-std", "io-util"] }
 uuid = { version = "1.18.1", features = ["v7"] }

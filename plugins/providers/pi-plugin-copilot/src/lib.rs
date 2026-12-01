@@ -51,21 +51,20 @@ pub struct GitHubCopilotStoredMetadata {
 }
 
 impl GitHubCopilotStoredMetadata {
-    pub fn from_extensions(oauth: bool, fields: &BTreeMap<String, serde_json::Value>) -> Self {
+    pub fn from_extensions(
+        oauth: bool,
+        fields: &BTreeMap<String, Arc<serde_json::value::RawValue>>,
+    ) -> Self {
         let enterprise_domain = fields
             .get("enterpriseUrl")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned);
+            .and_then(|value| serde_json::from_str::<String>(value.get()).ok());
         // An empty OAuth catalog excludes every model; absent or malformed data
         // leaves the catalog unfiltered, as does any API-key credential.
         let available_model_ids = oauth
             .then(|| {
                 fields
-                    .get("availableModelIds")?
-                    .as_array()?
-                    .iter()
-                    .map(|value| value.as_str().map(str::to_owned))
-                    .collect()
+                    .get("availableModelIds")
+                    .and_then(|value| serde_json::from_str::<Vec<String>>(value.get()).ok())
             })
             .flatten();
         Self {
@@ -102,8 +101,7 @@ impl GitHubCopilotPlugin {
                         value.map(|value| value.secret.clone()),
                         value
                             .and_then(|value| value.metadata.get("enterpriseUrl"))
-                            .and_then(serde_json::Value::as_str)
-                            .map(str::to_owned),
+                            .and_then(|value| serde_json::from_str(value.get()).ok()),
                         Arc::clone(&transport),
                     )?
                     .with_available_model_ids(value.and_then(|credential| {
@@ -382,7 +380,8 @@ fn apply_copilot_headers(request: &mut ProviderRequest, token: &str) {
             .any(|block| matches!(block, ContentBlock::Image(_))),
         Message::Custom(message) => message
             .content
-            .to_blocks()
+            .clone()
+            .into_blocks()
             .iter()
             .any(|block| matches!(block, ContentBlock::Image(_))),
         Message::System(_) | Message::Assistant(_) => false,
@@ -548,13 +547,13 @@ mod tests {
             &self,
             url: &str,
             headers: &BTreeMap<String, String>,
-            body: &Value,
+            body: &std::sync::Arc<serde_json::value::RawValue>,
             _signal: AbortSignal,
         ) -> Result<HttpResponse, TransportError> {
             *self.0.lock().unwrap() = Capture {
                 url: url.to_string(),
                 headers: headers.clone(),
-                body: body.clone(),
+                body: serde_json::from_slice(body.get().as_bytes()).unwrap(),
             };
             Ok(HttpResponse {
                 status: 200,

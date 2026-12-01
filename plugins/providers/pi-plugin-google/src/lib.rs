@@ -32,6 +32,18 @@ use pi_provider::{
 use pi_utils::time::unix_timestamp_ms as now_ms;
 use serde_json::{Value, json};
 
+mod raw_payload_adapter {
+    use std::sync::Arc;
+
+    use pi_core::json::parse_raw_value;
+    use pi_plugin::ProviderError;
+    use serde_json::value::RawValue;
+
+    pub(super) fn build_request(encoded: Vec<u8>) -> Result<Arc<RawValue>, ProviderError> {
+        parse_raw_value(&encoded).map_err(|error| ProviderError::Protocol(error.to_string()))
+    }
+}
+
 pub const GOOGLE_GENERATIVE_AI_API: &str = "google-generative-ai";
 pub(crate) const GOOGLE_PROVIDER_ID: &str = "google";
 pub(crate) const GOOGLE_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
@@ -229,9 +241,12 @@ impl Provider for GoogleCompatibleProvider {
             .and_then(|model| model.base_url.as_deref())
             .map(|base_url| google_endpoint(base_url, request.model.as_str()))
             .unwrap_or_else(|| self.endpoint(request.model.as_str()));
-        let payload = context
-            .before_provider_request(&signal, request_body(&request)?)
-            .await?;
+        let body = request_body(&request)?;
+        let payload =
+            raw_payload_adapter::build_request(serde_json::to_vec(&body).map_err(|error| {
+                ProviderError::Failure(format!("failed to encode Google request: {error}"))
+            })?)?;
+        let payload = context.before_provider_request(&signal, payload).await?;
         let response = post_json_with_provider_hooks(
             self.transport.as_ref(),
             &context,
@@ -285,7 +300,7 @@ pub fn request_body(request: &ProviderRequest) -> Result<Value, ProviderError> {
         let declarations=request.tools.iter().map(|tool|{
             let strict=pi_provider::resolve_json_schema_sampling(tool,supports).map_err(ProviderError::Protocol)?;
             strict_used|=strict.is_some();
-            let mut parameters=strict.unwrap_or_else(||tool.parameters.clone());
+            let mut parameters=strict.unwrap_or(serde_json::from_str(tool.parameters.get()).map_err(|error|ProviderError::Protocol(error.to_string()))?);
             rewrite_const_as_enum(&mut parameters);
             Ok(json!({"name":tool.name,"description":tool.description,"parametersJsonSchema":parameters}))
         }).collect::<Result<Vec<_>,ProviderError>>()?;
@@ -345,7 +360,8 @@ fn project_messages(request: &ProviderRequest) -> Vec<Value> {
             Message::Custom(message) => {
                 let parts = message
                     .content
-                    .to_blocks()
+                    .clone()
+                    .into_blocks()
                     .iter()
                     .filter_map(|block| match block {
                         ContentBlock::Text(text) => Some(json!({"text": text.text})),
@@ -1063,6 +1079,10 @@ mod tests {
 
     use super::*;
 
+    fn raw(value: Value) -> Arc<serde_json::value::RawValue> {
+        pi_core::json::parse_raw_value(&serde_json::to_vec(&value).unwrap()).unwrap()
+    }
+
     #[derive(Default)]
     struct RotatingSource {
         value: Mutex<Option<ProviderCredential>>,
@@ -1098,7 +1118,7 @@ mod tests {
             &self,
             _: &str,
             _: &BTreeMap<String, String>,
-            _: &Value,
+            _: &std::sync::Arc<serde_json::value::RawValue>,
             _: AbortSignal,
         ) -> Result<pi_provider::HttpResponse, TransportError> {
             self.0.fetch_add(1, Ordering::SeqCst);
@@ -1137,7 +1157,9 @@ mod tests {
             name: "select".into(),
             label: String::new(),
             description: String::new(),
-            parameters: json!({"type":"object","properties":{"const":{"type":"string","const":"literal"},"enabled":{"type":"boolean","const":true}},"required":["const"],"examples":[{"const":"data"}]}),
+            parameters: raw(
+                json!({"type":"object","properties":{"const":{"type":"string","const":"literal"},"enabled":{"type":"boolean","const":true}},"required":["const"],"examples":[{"const":"data"}]}),
+            ),
             output_schema: None,
             constrained_sampling: Some(pi_core::ConstrainedSampling::JsonSchema {
                 strict: pi_core::ToolSchemaStrict::Prefer,

@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::{json_value, raw_json};
 use async_trait::async_trait;
 use pi_coding::{Config, Pi};
 use pi_core::{
@@ -13,7 +14,7 @@ use pi_plugin::{
     RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink,
 };
 use pi_session::{AgentMessage, AgentSession, PiSession, SessionGenerationOverlay};
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 
 #[derive(Clone)]
 struct PluginVersion {
@@ -58,7 +59,9 @@ impl Plugin for HistoryPlugin {
                 custom_type: "history-fixture.context".to_string(),
                 content: CustomMessageContent::Text("saved plugin context".to_string()),
                 display: false,
-                details: Some(json!({"version": self.version.version, "opaque": [1, "kept"]})),
+                details: Some(raw_json(
+                    &json!({"version": self.version.version, "opaque": [1, "kept"]}),
+                )),
                 timestamp_ms: 1,
             })],
             ..BeforeAgentStartPatch::default()
@@ -86,12 +89,12 @@ impl Tool for HistoryTool {
             name: self.name.to_string(),
             label: self.name.to_string(),
             description: "Writes extension state and returns structured data".to_string(),
-            parameters: json!({
+            parameters: raw_json(&json!({
                 "type": "object",
                 "properties": {parameter: {"type": "string"}},
                 "required": [parameter],
                 "additionalProperties": false,
-            }),
+            })),
             execution_mode: ToolExecutionMode::Parallel,
             prompt_snippet: None,
             prompt_guidelines: Vec::new(),
@@ -102,15 +105,19 @@ impl Tool for HistoryTool {
         &self,
         context: ToolContext,
         _tool_call_id: ToolCallId,
-        input: Value,
+        input: Arc<RawValue>,
         _updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
         self.executions.fetch_add(1, Ordering::SeqCst);
-        let details =
-            json!({"version": self.version, "input": input, "opaque": {"cursor": [3, 5]}});
+        let details = json!({
+            "version": self.version,
+            "input": json_value(&input),
+            "opaque": {"cursor": [3, 5]}
+        });
+        let details = raw_json(&details);
         context
             .session
-            .append_entry("history-fixture.state", Some(details.clone()))
+            .append_entry("history-fixture.state", Some(Arc::clone(&details)))
             .map_err(|error| ToolError::Execution(error.to_string()))?;
         Ok(ToolResult {
             structured_content: None,
@@ -300,12 +307,12 @@ fn add_unknown_history(log: &pi_session::SessionStore) {
     let mut user =
         serde_json::to_value(Message::User(UserMessage::text("historical annotation", 2))).unwrap();
     user["extensionMetadata"] = json!({"nested": ["preserve", 7]});
-    log.append_message(AgentMessage::custom(user).unwrap())
+    log.append_message(AgentMessage::custom(raw_json(&user)).unwrap())
         .unwrap();
     log.append_message(
-        AgentMessage::custom(json!({
+        AgentMessage::custom(raw_json(&json!({
             "role": "history-fixture.opaque", "payload": "opaque-private-state", "timestamp": 3
-        }))
+        })))
         .unwrap(),
     )
     .unwrap();
@@ -391,7 +398,7 @@ async fn check_history_after_plugin_change(version: PluginVersion, reload_first:
     match version.tool_name {
         Some(name) => {
             assert!(tools.iter().any(|tool| tool.name == name
-                && tool.parameters["required"]
+                && json_value(&tool.parameters)["required"]
                     == json!([if version.version == 1 {
                         "value"
                     } else {

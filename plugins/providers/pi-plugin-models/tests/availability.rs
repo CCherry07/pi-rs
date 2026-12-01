@@ -14,6 +14,10 @@ use pi_provider::{
 };
 use serde_json::{Value, json};
 
+fn raw(value: Value) -> Arc<serde_json::value::RawValue> {
+    pi_core::json::parse_raw_value(&serde_json::to_vec(&value).unwrap()).unwrap()
+}
+
 #[derive(Default)]
 struct Source {
     value: Mutex<Option<ProviderCredential>>,
@@ -42,13 +46,14 @@ impl HttpTransport for Transport {
         &self,
         url: &str,
         headers: &BTreeMap<String, String>,
-        body: &Value,
+        body: &std::sync::Arc<serde_json::value::RawValue>,
         _: AbortSignal,
     ) -> Result<HttpResponse, TransportError> {
-        self.0
-            .lock()
-            .unwrap()
-            .push((url.into(), headers.clone(), body.clone()));
+        self.0.lock().unwrap().push((
+            url.into(),
+            headers.clone(),
+            serde_json::from_slice(body.get().as_bytes()).unwrap(),
+        ));
         let response =
             json!({"success":true,"result":{"answers":{"q":{"type":"noul","noul":0.75}}}})
                 .to_string()
@@ -100,7 +105,10 @@ async fn cloudflare_queries_and_requests_use_current_account_without_mutating_th
         *source.value.lock().unwrap() = Some(ProviderCredential {
             secret: key.into(),
             kind: CredentialKind::ApiKey,
-            metadata: BTreeMap::from([("env".into(), json!({"CLOUDFLARE_ACCOUNT_ID":account}))]),
+            metadata: BTreeMap::from([(
+                "env".into(),
+                raw(json!({"CLOUDFLARE_ACCOUNT_ID":account})),
+            )]),
         });
         let available = runtime
             .query_available_models_of_type(

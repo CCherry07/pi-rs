@@ -4,6 +4,7 @@ use std::collections::HashSet;
 
 use pi_core::ToolSpec;
 use serde_json::Value;
+use serde_json::value::RawValue;
 
 const MAX_INPUT_CHARS: usize = 16_000;
 const MAX_REF_EXPANSIONS: usize = 32;
@@ -54,7 +55,8 @@ pub(crate) fn sample_with_name(tool: &ToolSpec, callable_name: &str) -> String {
         description.push_str("\n\n");
         description.push_str(&guidelines.join("\n"));
     }
-    let input = schema_to_type(&tool.parameters, Some(MAX_INPUT_CHARS));
+    let parameters = schema_value(&tool.parameters);
+    let input = schema_to_type(&parameters, Some(MAX_INPUT_CHARS));
     let output = output_type(tool.output_schema.as_ref());
     format!(
         "{description}\n\ncodemode tool declaration:\n```ts\ndeclare const tools: {{ {}(args: {input}): Promise<{output}>; }};\n```",
@@ -71,16 +73,20 @@ pub(crate) fn describe_script_call(tool: &ToolSpec) -> String {
     )
 }
 
-fn output_type(schema: Option<&Value>) -> String {
-    schema.map_or_else(|| "string".into(), |schema| schema_to_type(schema, None))
+fn output_type(schema: Option<&std::sync::Arc<RawValue>>) -> String {
+    schema.map_or_else(
+        || "string".into(),
+        |schema| schema_to_type(&schema_value(schema), None),
+    )
 }
 
-fn describe_output(name: &str, schema: Option<&Value>) -> String {
+fn describe_output(name: &str, schema: Option<&std::sync::Arc<RawValue>>) -> String {
     let rendered = output_type(schema);
     if rendered == "string" {
         return "a string".into();
     }
-    if let Some(schema) = schema
+    let schema = schema.map(|schema| schema_value(schema));
+    if let Some(schema) = schema.as_ref()
         && let Some(fields) =
             describe_fields(schema, schema, 1).or_else(|| describe_union_fields(schema, schema))
     {
@@ -93,6 +99,11 @@ fn describe_output(name: &str, schema: Option<&Value>) -> String {
         "a value; `await describeTool({})` shows its type",
         Value::String(name.into())
     )
+}
+
+fn schema_value(schema: &RawValue) -> Value {
+    crate::deserialize_json(schema.get().as_bytes())
+        .expect("registered tool schemas are valid JSON")
 }
 
 fn describe_fields(schema: &Value, root: &Value, depth: usize) -> Option<String> {
@@ -613,7 +624,10 @@ mod tests {
         );
         let schema =
             json!({"type":"object","properties":{"10":{"type":"string"},"2":{"type":"boolean"}}});
-        assert_eq!(describe_output("x", Some(&schema)), "`{ 2?, 10? }`");
+        assert_eq!(
+            describe_output("x", Some(&crate::raw(&schema))),
+            "`{ 2?, 10? }`"
+        );
         assert_eq!(
             json_stringify(&json!([1e20, 1e21, 1e-6, 1e-7, -0.0])),
             "[100000000000000000000,1e+21,0.000001,1e-7,0]"
@@ -662,12 +676,12 @@ mod tests {
     fn output_summary_preserves_union_fields_and_nested_constants() {
         let schema = json!({"anyOf":[{"type":"string"},{"type":"object","properties":{"type":{"const":"image"},"data":{"type":"string"},"mimeType":{"type":"string"}},"required":["type","data","mimeType"]}]});
         assert!(
-            describe_output("read", Some(&schema))
+            describe_output("read", Some(&crate::raw(&schema)))
                 .contains("string | { data: string; mimeType: string; type: \"image\"; }")
         );
         let schema = json!({"type":"object","properties":{"structuredContent":{"type":"object","properties":{"action":{"const":"start"},"id":{"type":"string"}},"required":["action"]}},"required":[]});
         assert_eq!(
-            describe_output("start", Some(&schema)),
+            describe_output("start", Some(&crate::raw(&schema))),
             "`{ structuredContent?: { action: \"start\", id? } }`"
         );
     }

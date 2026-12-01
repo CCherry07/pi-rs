@@ -4,8 +4,10 @@ use std::sync::{Arc, Mutex};
 use pi_agent::{Agent, AgentConfigurationPatch, AgentOptions, AgentRuntime};
 use pi_core::{AgentEvent, Message};
 use pi_plugin::{Plugin, ProviderPlugin, RegistriesBuilder};
-use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn, TestToolsPlugin};
-use serde_json::json;
+use pi_test_support::{
+    RawValueExt, ScriptedProviderPlugin, ScriptedTurn, TestToolsPlugin, raw_json,
+};
+use serde_json::value::RawValue;
 
 #[tokio::test]
 async fn tool_loadout_changes_are_declared_once_in_transcript_and_native_events() {
@@ -72,33 +74,35 @@ async fn tool_loadout_changes_are_declared_once_in_transcript_and_native_events(
             .any(|message| matches!(message, Message::System(_))),
         "unchanged tools must not add another checkpoint"
     );
-    // Pi compares JSON declarations exactly, including insertion order within
-    // schema objects; structural Value equality alone is not its contract.
+    // Pi compares declaration wire order when deciding whether to emit a checkpoint.
     let mut replay = agent.state().messages.as_ref().clone();
     let Message::System(system) = &mut replay[0] else {
         panic!("system")
     };
     let parameters = &mut system.tools_added.as_mut().unwrap()[0].parameters;
     let original = parameters.clone();
-    *parameters = serde_json::Value::Object(
-        parameters
-            .as_object()
-            .unwrap()
-            .iter()
-            .rev()
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect(),
+    *parameters = raw_json(r#"{"additionalProperties":true,"type":"object"}"#);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(parameters.get()).unwrap(),
+        serde_json::from_str::<serde_json::Value>(original.get()).unwrap()
     );
-    assert_eq!(*parameters, original, "only property order changed");
-    assert_ne!(
-        serde_json::to_string(parameters).unwrap(),
-        serde_json::to_string(&original).unwrap()
-    );
+    assert!(!parameters.wire_eq(&original));
     agent.replace_context_messages(replay).unwrap();
     let updated = agent.prompt("restore schema order").await.unwrap();
-    let update = serde_json::to_value(&updated.new_messages[0]).unwrap();
-    assert_eq!(update["toolsRemoved"], json!([{"name":"echo"}]));
-    assert_eq!(update["toolsAdded"][0]["parameters"], original);
+    let Message::System(update) = &updated.new_messages[0] else {
+        panic!("missing declaration update")
+    };
+    assert_eq!(
+        update.tools_removed,
+        Some(vec![pi_core::ToolReference {
+            name: "echo".into()
+        }])
+    );
+    assert!(
+        update.tools_added.as_ref().unwrap()[0]
+            .parameters
+            .wire_eq(&original)
+    );
     agent
         .configure(AgentConfigurationPatch {
             active_tools: Some(Vec::new()),
@@ -106,10 +110,16 @@ async fn tool_loadout_changes_are_declared_once_in_transcript_and_native_events(
         })
         .unwrap();
     let third = agent.prompt("no tools").await.unwrap();
-    let removed = serde_json::to_value(&third.new_messages[0]).unwrap();
-    assert_eq!(removed["role"], "system");
-    assert_eq!(removed["toolsRemoved"], json!([{"name":"echo"}]));
-    assert!(removed.get("toolsAdded").is_none());
+    let Message::System(removed) = &third.new_messages[0] else {
+        panic!("missing tool removal")
+    };
+    assert_eq!(
+        removed.tools_removed,
+        Some(vec![pi_core::ToolReference {
+            name: "echo".into()
+        }])
+    );
+    assert!(removed.tools_added.is_none());
     assert!(requests.requests()[3].tools.is_empty());
 }
 
@@ -121,7 +131,7 @@ impl pi_plugin::Tool for HiddenTool {
             name: "hidden".into(),
             label: "Private label".into(),
             description: "original".into(),
-            parameters: json!({"type":"object","properties":{"input":{"type":"string"}}}),
+            parameters: raw_json(r#"{"type":"object","properties":{"input":{"type":"string"}}}"#),
             output_schema: None,
             constrained_sampling: Some(pi_core::ConstrainedSampling::Disabled),
             execution_mode: Default::default(),
@@ -143,7 +153,7 @@ impl pi_plugin::Tool for HiddenTool {
         &self,
         _: pi_plugin::ToolContext,
         _: pi_core::ToolCallId,
-        _: serde_json::Value,
+        _: Arc<RawValue>,
         _: pi_plugin::ToolUpdateSink,
     ) -> Result<pi_core::ToolResult, pi_plugin::ToolError> {
         unreachable!("this test only declares tools")
@@ -172,17 +182,26 @@ async fn pending_intent_reconciles_replayed_definitions_and_hidden_requests_do_n
     let (plugins, providers, registries) = RegistriesBuilder::new()
         .register_plugin_sets(vec![Arc::new(ToolPlugin(tool.clone()))], vec![provider])
         .unwrap();
-    let previous: Message = serde_json::from_value(json!({
-        "role":"system", "content":"old instruction", "timestamp":1,
-        "toolsAdded":[{"name":"hidden","description":"old definition","parameters":{},"constrainedSampling":false}]
-    })).unwrap();
-    let intent: Message = serde_json::from_value(json!({
-        "role":"system", "content":"keep instruction", "timestamp":2,
-        "sections":{"section":"keep section"},
-        "toolsAdded":[{"name":"fiction","description":"discard intent","parameters":{}}],
-        "toolsRemoved":[{"name":"unknown"}]
-    }))
-    .unwrap();
+    let mut previous = pi_core::SystemMessage::text("old instruction", 1);
+    previous.tools_added = Some(vec![pi_core::ToolDeclaration {
+        name: "hidden".into(),
+        description: "old definition".into(),
+        parameters: raw_json("{}"),
+        constrained_sampling: Some(pi_core::ConstrainedSampling::Disabled),
+    }]);
+    let previous = Message::System(previous);
+    let mut intent = pi_core::SystemMessage::text("keep instruction", 2);
+    intent.sections = vec![("section".into(), Some("keep section".into()))];
+    intent.tools_added = Some(vec![pi_core::ToolDeclaration {
+        name: "fiction".into(),
+        description: "discard intent".into(),
+        parameters: raw_json("{}"),
+        constrained_sampling: None,
+    }]);
+    intent.tools_removed = Some(vec![pi_core::ToolReference {
+        name: "unknown".into(),
+    }]);
+    let intent = Message::System(intent);
     let agent = Agent::with_runtime(
         AgentOptions {
             messages: vec![previous.clone()],

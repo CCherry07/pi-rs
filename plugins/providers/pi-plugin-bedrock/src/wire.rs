@@ -12,6 +12,18 @@ use pi_plugin::{ProviderError, ProviderRequest, ProviderStream};
 use pi_utils::time::unix_timestamp_ms as now_ms;
 use serde_json::{Map, Value, json};
 
+pub(crate) mod raw_payload_adapter {
+    use std::sync::Arc;
+
+    use pi_core::json::parse_raw_value;
+    use pi_plugin::ProviderError;
+    use serde_json::value::RawValue;
+
+    pub(crate) fn build_request(encoded: Vec<u8>) -> Result<Arc<RawValue>, ProviderError> {
+        parse_raw_value(&encoded).map_err(|error| ProviderError::Protocol(error.to_string()))
+    }
+}
+
 use crate::BEDROCK_CONVERSE_STREAM_API;
 use crate::eventstream::{EventFrame, EventStreamDecoder};
 
@@ -46,21 +58,21 @@ pub fn request_body(request: &ProviderRequest) -> Result<Value, ProviderError> {
         inference.insert("maxTokens".to_string(), json!(max_tokens));
     }
     if let Some(temperature) = request.sampling_params.get("temperature") {
-        inference.insert("temperature".to_string(), temperature.clone());
+        inference.insert("temperature".to_string(), raw_value(temperature)?);
     }
     if let Some(top_p) = request
         .sampling_params
         .get("topP")
         .or_else(|| request.sampling_params.get("top_p"))
     {
-        inference.insert("topP".to_string(), top_p.clone());
+        inference.insert("topP".to_string(), raw_value(top_p)?);
     }
     if let Some(stop_sequences) = request
         .sampling_params
         .get("stopSequences")
         .or_else(|| request.sampling_params.get("stop_sequences"))
     {
-        inference.insert("stopSequences".to_string(), stop_sequences.clone());
+        inference.insert("stopSequences".to_string(), raw_value(stop_sequences)?);
     }
     if !inference.is_empty() {
         body.insert("inferenceConfig".to_string(), Value::Object(inference));
@@ -71,11 +83,13 @@ pub fn request_body(request: &ProviderRequest) -> Result<Value, ProviderError> {
             .model_spec
             .as_ref()
             .and_then(|model| model.compat.as_ref())
+            .and_then(|compat| serde_json::from_str::<Value>(compat.get()).ok())
             .and_then(|compat| compat["supportsStrictMode"].as_bool())
             .unwrap_or(false);
         let tools = request.tools.iter().map(|tool| {
             let strict=pi_provider::resolve_json_schema_sampling(tool,supports).map_err(ProviderError::Protocol)?;
-            let mut spec=json!({"name":tool.name,"description":tool.description,"inputSchema":{"json":sanitize_document(strict.clone().unwrap_or_else(||tool.parameters.clone()))}});
+            let parameters=raw_value(&tool.parameters)?;
+            let mut spec=json!({"name":tool.name,"description":tool.description,"inputSchema":{"json":sanitize_document(strict.clone().unwrap_or(parameters))}});
             if strict.is_some(){spec["strict"]=json!(true);}
             Ok(json!({"toolSpec":spec}))
         }).collect::<Result<Vec<_>,ProviderError>>()?;
@@ -90,7 +104,7 @@ pub fn request_body(request: &ProviderRequest) -> Result<Value, ProviderError> {
         .get("requestMetadata")
         .or_else(|| request.sampling_params.get("request_metadata"))
     {
-        body.insert("requestMetadata".to_string(), metadata.clone());
+        body.insert("requestMetadata".to_string(), raw_value(metadata)?);
     }
     Ok(Value::Object(body))
 }
@@ -176,7 +190,10 @@ fn project_messages(request: &ProviderRequest) -> Vec<Value> {
                             content.push(json!({"toolUse": {
                                 "toolUseId": normalize_tool_call_id(call.id.as_str()),
                                 "name": call.name,
-                                "input": sanitize_document(call.arguments.clone())
+                                "input": sanitize_document(
+                                    raw_value(&call.arguments)
+                                        .expect("tool arguments contain validated JSON")
+                                )
                             }}));
                         }
                         ContentBlock::Text(_) | ContentBlock::Image(_) => {}
@@ -280,6 +297,10 @@ fn sanitize_document(value: Value) -> Value {
         ),
         value => value,
     }
+}
+
+fn raw_value(value: &serde_json::value::RawValue) -> Result<Value, ProviderError> {
+    serde_json::from_str(value.get()).map_err(|error| ProviderError::Protocol(error.to_string()))
 }
 
 fn additional_model_fields(request: &ProviderRequest) -> Option<Value> {
@@ -815,6 +836,10 @@ mod tests {
 
     use super::*;
 
+    fn raw(value: &impl serde::Serialize) -> std::sync::Arc<serde_json::value::RawValue> {
+        pi_core::json::parse_raw_value(&serde_json::to_vec(value).unwrap()).unwrap()
+    }
+
     fn request() -> ProviderRequest {
         let mut model = ModelSpec::new(
             "amazon-bedrock",
@@ -824,7 +849,7 @@ mod tests {
         );
         model.reasoning = true;
         model.max_tokens = 64_000;
-        model.compat = Some(json!({"supportsStrictMode": true}));
+        model.compat = Some(raw(&json!({"supportsStrictMode": true})));
         ProviderRequest {
             model: ModelId::new("anthropic.claude-sonnet-4-6"),
             model_spec: Some(model),
@@ -836,7 +861,7 @@ mod tests {
                 name: "read".to_string(),
                 label: "Read".to_string(),
                 description: "Read a file".to_string(),
-                parameters: json!({"type":"object","properties":{"path":{"type":"string"}}}),
+                parameters: raw(&json!({"type":"object","properties":{"path":{"type":"string"}}})),
                 execution_mode: pi_core::ToolExecutionMode::Parallel,
                 prompt_snippet: None,
                 prompt_guidelines: Vec::new(),
@@ -849,7 +874,7 @@ mod tests {
             max_output_tokens: Some(20_000),
             cache_retention: None,
             headers: BTreeMap::new(),
-            sampling_params: BTreeMap::from([("temperature".to_string(), json!(0.2))]),
+            sampling_params: BTreeMap::from([("temperature".to_string(), raw(&json!(0.2)))]),
             session_id: None,
         }
     }

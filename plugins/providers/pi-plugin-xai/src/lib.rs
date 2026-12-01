@@ -18,6 +18,18 @@ use pi_provider::{
 };
 use serde_json::{Value, json};
 
+mod raw_payload_adapter {
+    use std::sync::Arc;
+
+    use pi_core::json::parse_raw_value;
+    use pi_plugin::ProviderError;
+    use serde_json::value::RawValue;
+
+    pub(super) fn build_request(encoded: Vec<u8>) -> Result<Arc<RawValue>, ProviderError> {
+        parse_raw_value(&encoded).map_err(|error| ProviderError::Protocol(error.to_string()))
+    }
+}
+
 pub use oauth::{
     DeviceAuthorization, OAuthCredential, poll_device_authorization, refresh,
     start_device_authorization,
@@ -157,9 +169,12 @@ impl Provider for XAiProvider {
     ) -> Result<ProviderStream, ProviderError> {
         let headers = self.headers(&request)?;
         let grammar = pi_plugin_openai::responses::grammar_properties(&request)?;
-        let payload = context
-            .before_provider_request(&signal, xai_request_body(&request)?)
-            .await?;
+        let body = xai_request_body(&request)?;
+        let payload =
+            raw_payload_adapter::build_request(serde_json::to_vec(&body).map_err(|error| {
+                ProviderError::Failure(format!("failed to encode xAI request: {error}"))
+            })?)?;
+        let payload = context.before_provider_request(&signal, payload).await?;
         let endpoint = request
             .model_spec
             .as_ref()

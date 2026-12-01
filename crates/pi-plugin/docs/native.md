@@ -259,8 +259,9 @@ The same pattern applies to `#[pi_plugin::native_plugin(factory)] impl Plugin`.
 The `factory` option requires an explicit `prepare`; without it, the macro supplies unit options
 and prepares through `Default`. Both native constructors call the owning trait's `prepare`.
 This replaces the separate `PluginFactory` author interface. Rebuild native plugins against the
-updated SDK; the existing exact-build fingerprint rejects previous artifacts. Export symbols,
-descriptor layout and the loader's library-pinning contract are unchanged.
+updated SDK. ABI 37 exports use the `PluginCreateV37` and `ProviderPluginCreateV37` constructor
+aliases with the `pi_plugin_create_v37` and `pi_provider_plugin_create_v37` symbols. The descriptor
+layout and process-long library-pinning contract remain current.
 
 `PrepareContext` exposes the immutable `workspace()`, its derived `cwd()`, the host's agent profile
 root through `agent_dir()`, and resolved project trust through `project_trusted()`. Native and
@@ -327,10 +328,20 @@ unchanged content reuses one pinned handle, while a rebuilt artifact gets a new 
 The SDK also pins the `serde_json::Value` map representation used by constructor options, so feature
 unification in a host workspace cannot silently change that Rust-ABI type's layout.
 
-The current contract is native ABI **36**, adding run-local prompt state, tool loadout
-preparation, and typed sampling/output contracts. ABI 35 introduced typed `System` messages
-and optional `providerThinkingLevel` metadata. Rebuild native plugins against this SDK;
-older descriptors are rejected before constructors are resolved.
+The current contract is native **ABI 37**. Open JSON values in tool, plugin, provider, prompt,
+session, and UI contracts use `Arc<serde_json::value::RawValue>` directly. Raw values retain member
+order, duplicate members, number lexemes, string escapes, and internal whitespace. Leading and
+trailing whitespace around the root value is discarded during admission. Constructor type aliases are
+`PluginCreateV37` and `ProviderPluginCreateV37`; exported constructor symbols are
+`pi_plugin_create_v37` and `pi_provider_plugin_create_v37`. The stable descriptor entry point and
+layout remain `pi_plugin_descriptor_v1`, `PluginDescriptorFnV1`, and
+`NativePluginDescriptorV1`.
+
+The loader resolves the descriptor first, then verifies ABI 37 and the exact-build fingerprint.
+Only after both checks pass does it resolve the constructor selected by the descriptor kind.
+Rebuild native plugins against this SDK after any public contract or fingerprint input changes. The
+RawValue migration changes Rust layouts throughout both native plugin traits and their event values,
+and the exact-build fingerprint rejects artifacts compiled against the former JSON contracts.
 
 `ProviderRequest::cache_retention` adds a typed request-local prompt-cache override. `None`
 preserves provider defaults; `Some(CacheRetention::None)` disables explicit cache writes and
@@ -346,14 +357,12 @@ prompt text or tool exposure. Rebuild native plugins against the exact SDK after
 The current source fingerprint also covers `Tool::reaches_tools` and the Session capability query
 and active-selection setter. Tools that execute or activate other tools should opt into the marker;
 ordinary tools default to false. Retained Session capabilities reject selection/query calls after
-generation retirement. Rebuild native plugins against this exact SDK after these contract changes;
-the existing constructor symbols and process-long library pinning are unchanged.
+generation retirement. Rebuild native plugins against this exact SDK after these contract changes.
 
 `UiContextAccess::ui_dialog` adds typed semantic confirmation, selection and text-entry requests.
 `UiContext` uses these capabilities in RPC frontends and retains declarative rendering in TUI
 frontends. Cancelled dialogs do not open a fallback surface. The extended trait is covered by the
-exact-build source fingerprint; rebuild native plugins against this SDK. Constructor symbols and
-library lifetime remain unchanged.
+exact-build source fingerprint; rebuild native plugins against this SDK.
 
 `UiContext::notification` sends typed `UiNotification` updates for notices, keyed statuses, text
 widgets, titles and editor text through the frontend's semantic bridge. Text widgets carry an
@@ -377,8 +386,7 @@ ABI 34 introduced shared context snapshots. Context events and boundary-preview 
 use shared `Arc<Vec<_>>` snapshots. Read through the shared view; use `Arc::unwrap_or_clone` or
 `Arc::make_mut` when preparing an owned context replacement. `Plugin::context_hook_batch` optionally
 exposes one stable borrowed `ContextHookBatch` for adjacent hooks sharing a transport; ordinary
-native plugins keep the default individual dispatch. Existing constructor symbols and process-long
-library pinning remain unchanged; rebuild native artifacts against the new SDK.
+native plugins keep the default individual dispatch. Rebuild native artifacts against the new SDK.
 
 ABI 33 adds correlated custom mouse events and retained component identities; ABI 32 adds overlay
 placement and region snapshots; ABI 31 adds plugin-drawn content. ABI 30 separates surface lifecycle, product presentation and host-operation commands behind one typed UI transport envelope. ABI 29 replaces plugin-supplied terminal lines and raw input with declarative `UiNode` trees and semantic events. Rust owns node layout, focus, editor state and rendering for both native and JavaScript plugins. ABI 28 added host operations and transcript presentation; ABI 27 added frontend geometry. ABI 26 added extension UI surface capabilities and generation retirement cleanup. ABI 25 adds actionable session boundaries, context edits,
@@ -461,9 +469,9 @@ ABI 5 added the generation-bound Pi product context shared by agent, tool prepar
 command, provider, and session callbacks. ABI 4 added provider header/response hooks,
 ABI 3 added macro-derived agent hook interests, and ABI 2 added the shared `AgentContext` /
 `added_tool_names` surface. Older artifacts are rejected before any Rust-ABI constructor is
-resolved. The stable C descriptor remains `pi_plugin_descriptor_v1`; ABI 26 constructors use the
-`pi_plugin_create_v26` / `pi_provider_plugin_create_v26` symbols. Rebuild every native plugin against the
-current SDK after upgrading the host.
+resolved. The stable C descriptor remains `pi_plugin_descriptor_v1`; ABI 37 constructors use the
+`pi_plugin_create_v37` and `pi_provider_plugin_create_v37` symbols. Rebuild every native plugin
+against the current SDK after upgrading the host.
 
 Every factory call creates a fresh instance. Runtime and session reload continue to use the existing
 fallible generation factories: a constructor, registration, or validation failure leaves the active

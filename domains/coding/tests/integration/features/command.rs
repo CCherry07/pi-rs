@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
+use crate::raw_json;
 use async_trait::async_trait;
 use pi_plugin::{
     PresentationMode, UiCommand, UiInteraction, UiNode, UiNodeKind, UiSurfaceEvent, UiSurfaceFrame,
@@ -68,7 +69,7 @@ impl PluginUiBridge for SelectionUi {
         };
         let event = match step {
             SelectionAction::Choose(label) => UiInteraction::Submit {
-                value: option_index(label).into(),
+                value: raw_json(&option_index(label)),
             },
             SelectionAction::Toggle(label) => {
                 self.steps
@@ -76,7 +77,7 @@ impl PluginUiBridge for SelectionUi {
                     .unwrap()
                     .push_front(SelectionAction::Space);
                 UiInteraction::Change {
-                    value: option_index(label).into(),
+                    value: raw_json(&option_index(label)),
                 }
             }
             SelectionAction::Space => {
@@ -90,7 +91,9 @@ impl PluginUiBridge for SelectionUi {
                     key: "space".into(),
                 }
             }
-            SelectionAction::Confirm => UiInteraction::Submit { value: 0.into() },
+            SelectionAction::Confirm => UiInteraction::Submit {
+                value: raw_json(&0),
+            },
             SelectionAction::Cancel => UiInteraction::Cancel,
         };
         Ok(UiSurfaceEvent::Interaction {
