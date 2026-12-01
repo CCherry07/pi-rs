@@ -40,7 +40,8 @@
         }
       ],
       "fixtures": [
-        "project-tree"
+        "project-tree",
+        "provider-script"
       ],
       "driver": "product",
       "normalizers": [
@@ -85,7 +86,8 @@
         }
       ],
       "fixtures": [
-        "project-tree"
+        "project-tree",
+        "provider-script"
       ],
       "driver": "product",
       "normalizers": [
@@ -130,7 +132,8 @@
         }
       ],
       "fixtures": [
-        "project-tree"
+        "project-tree",
+        "provider-script"
       ],
       "driver": "product",
       "normalizers": [
@@ -190,7 +193,8 @@
         }
       ],
       "fixtures": [
-        "project-tree"
+        "project-tree",
+        "provider-script"
       ],
       "driver": "product",
       "normalizers": [
