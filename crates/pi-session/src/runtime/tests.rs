@@ -2886,3 +2886,81 @@ async fn context_budget_uses_session_limits_and_clears_after_compaction_and_rest
     assert!(reopened.context_budget().is_none());
     reopened.shutdown().await;
 }
+
+#[tokio::test]
+async fn reopened_aborted_assistant_is_kept_in_history_and_omitted_from_next_provider_request() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("aborted-reopen.jsonl");
+    let store = SessionStore::create(
+        &path,
+        SessionHeader::new("aborted-reopen", directory.path()),
+    )
+    .unwrap();
+    store
+        .append_session_record(SessionEntry::message(Message::User(UserMessage::text(
+            "first question",
+            1,
+        ))))
+        .unwrap();
+    let aborted = pi_core::AssistantMessage {
+        duration_ms: None,
+        thinking_level: None,
+        content: vec![ContentBlock::Text(pi_core::TextContent::new(
+            "partial interrupted draft",
+        ))],
+        provider_thinking_level: None,
+        api: "scripted".to_string(),
+        provider: ProviderId::new("scripted"),
+        model: ModelId::new("test"),
+        response_model: None,
+        response_id: None,
+        diagnostics: None,
+        usage: Usage::default(),
+        stop_reason: StopReason::Aborted,
+        error_message: Some("Request was aborted".to_string()),
+        deferred: None,
+        raw_stop_reason: None,
+        end_turn: None,
+        timestamp_ms: 2,
+    };
+    store
+        .append_session_record(SessionEntry::message(Message::assistant(aborted)))
+        .unwrap();
+
+    let provider_plugin =
+        ScriptedProviderPlugin::scripted([ScriptedTurn::Text("recovered".to_string())]);
+    let provider = provider_plugin.provider();
+    let runtime = PiRuntime::builder()
+        .provider_plugin(provider_plugin)
+        .agent_options(AgentOptions {
+            cwd: directory.path().to_path_buf(),
+            provider_id: ProviderId::new("scripted"),
+            model_id: ModelId::new("test"),
+            ..AgentOptions::default()
+        })
+        .build()
+        .unwrap();
+    let session = AgentSession::open(runtime, &path, AgentSessionOptions::default())
+        .await
+        .unwrap();
+
+    session.prompt("continue after interruption").await.unwrap();
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].messages.iter().all(|message| !matches!(
+        message,
+        Message::Assistant(assistant)
+            if matches!(assistant.stop_reason, StopReason::Aborted | StopReason::Error)
+    )));
+    let document = session.store().load().unwrap();
+    assert!(document.entries.iter().any(|record| matches!(
+        &record.entry,
+        SessionEntry::Message(entry)
+            if matches!(
+                entry.message.as_standard(),
+                Some(Message::Assistant(assistant)) if assistant.stop_reason == StopReason::Aborted
+            )
+    )));
+    session.shutdown().await;
+}

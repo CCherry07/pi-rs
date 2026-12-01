@@ -509,11 +509,13 @@ impl AgentSession {
 }
 
 /// Session runtime messages already contain projected summaries and bash output.
-/// Keep typed custom messages in agent state until the provider request boundary.
+/// Keep typed custom messages in agent state until the provider request boundary,
+/// and omit interrupted (`error`/`aborted`) assistant turns from provider replay.
 pub(crate) fn runtime_message_converter() -> pi_agent::ConvertToLlm {
     pi_agent::ConvertToLlm::new(|messages| async move {
         messages
             .into_iter()
+            .filter(|message| !crate::history::is_interrupted_assistant(message))
             .map(Message::into_provider_message)
             .collect()
     })

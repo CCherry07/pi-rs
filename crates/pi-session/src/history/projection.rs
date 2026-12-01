@@ -551,6 +551,7 @@ impl SessionContext {
             .messages
             .iter()
             .filter_map(agent_message_to_provider_message)
+            .filter(|message| !is_interrupted_assistant(message))
             .collect();
         repair_dangling_tool_calls(messages)
     }
@@ -565,6 +566,14 @@ impl SessionContext {
             .collect();
         repair_dangling_tool_calls(messages)
     }
+}
+
+pub(crate) fn is_interrupted_assistant(message: &Message) -> bool {
+    matches!(
+        message,
+        Message::Assistant(assistant)
+            if matches!(assistant.stop_reason, StopReason::Error | StopReason::Aborted)
+    )
 }
 
 fn repair_dangling_tool_calls(messages: Vec<Message>) -> Vec<Message> {
@@ -583,12 +592,17 @@ fn repair_dangling_tool_calls(messages: Vec<Message>) -> Vec<Message> {
         }
         match &message {
             Message::Assistant(assistant) => {
-                pending.extend(
-                    assistant
-                        .tool_calls()
-                        .into_iter()
-                        .map(|call| (call.id, call.name, assistant.timestamp_ms)),
-                );
+                if !matches!(
+                    assistant.stop_reason,
+                    StopReason::Error | StopReason::Aborted
+                ) {
+                    pending.extend(
+                        assistant
+                            .tool_calls()
+                            .into_iter()
+                            .map(|call| (call.id, call.name, assistant.timestamp_ms)),
+                    );
+                }
             }
             Message::ToolResult(result) => {
                 if let Some(index) = pending
@@ -1217,5 +1231,50 @@ mod tests {
                 && result.tool_name == "bash"
                 && result.is_error));
         assert!(matches!(&projected[3], Message::User(_)));
+    }
+
+    #[test]
+    fn provider_projection_omits_aborted_and_errored_assistant_messages_without_synthesizing_tool_results()
+     {
+        let mut aborted = match assistant_tool_call("call-aborted", "read")
+            .as_standard()
+            .unwrap()
+        {
+            Message::Assistant(message) => (**message).clone(),
+            _ => unreachable!(),
+        };
+        aborted.stop_reason = StopReason::Aborted;
+        aborted.error_message = Some("Request was aborted".to_string());
+        aborted
+            .content
+            .insert(0, ContentBlock::Text(pi_core::TextContent::new("partial")));
+
+        let mut errored = aborted.clone();
+        errored.stop_reason = StopReason::Error;
+        errored.error_message = Some("provider failed".to_string());
+
+        let context = SessionContext {
+            messages: vec![
+                user("first question"),
+                AgentMessage::from(Message::assistant(aborted)),
+                AgentMessage::from(Message::assistant(errored)),
+                user("continue"),
+            ],
+            thinking_level: "off".to_string(),
+            model: None,
+            active_tool_names: None,
+        };
+
+        let projected = context.provider_messages();
+        assert_eq!(projected.len(), 2);
+        assert!(matches!(&projected[0], Message::User(_)));
+        assert!(matches!(&projected[1], Message::User(_)));
+        assert!(
+            context
+                .runtime_messages()
+                .iter()
+                .all(|message| !matches!(message, Message::ToolResult(_))),
+            "runtime_messages must not synthesize tool results for aborted or errored assistants"
+        );
     }
 }

@@ -21,7 +21,6 @@ pub use journal::{
     ToolBatchState, aggregate_document_usage, aggregate_session_usage, reduce_lane_state,
     session_entry_usage, validate_record_log,
 };
-pub(crate) use projection::build_session_context_and_entries;
 pub use projection::{
     ContextEntryTransform, CustomEntryContextMessageProjector, SessionContext,
     SessionContextBuildOptions, SessionModel, agent_message_to_provider_message,
@@ -29,6 +28,7 @@ pub use projection::{
     build_session_context, default_context_entry_transform, project_session_entries,
     session_entry_to_context_messages,
 };
+pub(crate) use projection::{build_session_context_and_entries, is_interrupted_assistant};
 pub(crate) use system_snapshot::current_system_snapshot;
 pub use types::*;
 
