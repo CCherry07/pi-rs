@@ -61,6 +61,16 @@
 - GitNexus change detection completed without partial or truncated output and reported critical risk from generic harness symbol expansion into unrelated flows. Exact searches confirmed the changed named functions remain inside the conformance runner, scenarios, and focused tests.
 - Task 8: complete. No Rust product change was required.
 
+### C11-01 restart correction
+
+- Concurrent restart evidence now runs two real verified product processes and requires the same session ID and session file across the process boundary. Legacy and Rust Node additionally require the restarted generation's candidate-prepared barrier.
+- Failed preparation reuse is proven through the startup extension generation's own command marker. Rust standalone preflight evidence reports `succeeded: false` and qualifies for P only through an exact owning regression reference on complete evidence.
+- Prepared product sequences preserve per-execution results and raw artifacts. Aggregate output is built from captured bytes, including invalid UTF-8 at the exact output limit.
+- Formal sequence classification records a first nonzero exit as Failed and records timeout, cancellation, spawn failure, or truncation as Blocked.
+- Fresh focused gates passed for invalid UTF-8 aggregation and formal sequence status classification. Fresh complete C11, manifest, receipt, and product-driver gates passed with 23, 19, 104, and 184 tests. The product-driver gate completed in 466236 ms.
+- Working-tree change detection ran as `node .gitnexus/run.cjs detect-changes --scope all --repo .` against worktree and index commit `53d761f91758a8c121105a7236bd8ad6bad98408`. It completed without partial or truncated flags and reported 5 files, 43 symbols, 586 processes, and critical risk. Exact searches limit the production callers to the product driver, formal runner, and dynamically selected C11-01 scenario exports. TypeScript handlers parsed from extension source strings account for part of the unrelated flow expansion.
+- Final change detection after the Task 8 report and progress updates reported 7 files, 27 symbols, 597 processes, and critical risk without partial or truncated flags. The same exact caller map and focused executable gates cover the changed production seams.
+
 ## Next task
 
 - Task 9 consumes the terminal C11 receipts and platform applicability in the CI gate.

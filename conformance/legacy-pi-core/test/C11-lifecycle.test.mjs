@@ -80,10 +80,10 @@ function fakeLifecycle({
   return control;
 }
 
-async function runControlSteps(steps) {
+async function runControlSteps(steps, pid = 1234) {
   const writes = [];
   const child = {
-    pid: 1234,
+    pid,
     once() {},
     stdin: {
       write(value) {
@@ -167,7 +167,7 @@ test("C11-01 rejects a successful transcript without lifecycle cleanup evidence"
     stdout,
     outcome: { status: "exited", exitCode: 0 },
   });
-  assert.equal(projected.rollback.oldGenerationUsable, true);
+  assert.equal(projected.rollback.oldGenerationUsable, false);
   assert.equal(projected.cleanup.complete, false);
   assert.equal(projected.succeeded, false);
 });
@@ -248,6 +248,30 @@ test("formal product-divergence lifecycle cells terminate as P", () => {
     }),
     { state: "Failed", reason: "The Rust product did not produce complete successful semantic evidence" },
   );
+  assert.deepEqual(
+    classifyProductDivergence({
+      healthy: true,
+      blocked: false,
+      observationFailed: false,
+      semanticSucceeded: false,
+      semanticFailed: true,
+      projectedRegressionReference: "crates/pi-session/src/management/replacement/tests.rs#focused",
+      declaredRegressionReference: "crates/pi-session/src/management/replacement/tests.rs#focused",
+    }),
+    { state: "P", reason: undefined },
+  );
+  assert.deepEqual(
+    classifyProductDivergence({
+      healthy: true,
+      blocked: false,
+      observationFailed: false,
+      semanticSucceeded: false,
+      semanticFailed: true,
+      projectedRegressionReference: "crates/pi-session/src/management/replacement/tests.rs#other",
+      declaredRegressionReference: "crates/pi-session/src/management/replacement/tests.rs#focused",
+    }),
+    { state: "Failed", reason: "The Rust product did not produce complete successful semantic evidence" },
+  );
 });
 
 test("C11-01 reports candidate identity exposed before publication", async () => {
@@ -262,18 +286,18 @@ test("C11-01 reports candidate identity exposed before publication", async () =>
       held: {
         cleanup: "/tmp/current.jsonl",
         prepared: "/tmp/current.jsonl",
-        activated: "/tmp/candidate.jsonl",
-        "before-publish": "/tmp/candidate.jsonl",
+        activated: "/tmp/activated-candidate.jsonl",
+        "before-publish": "/tmp/before-publish-candidate.jsonl",
       },
-      publishedAfter: "/tmp/candidate.jsonl",
+      publishedAfter: "/tmp/final-candidate.jsonl",
     }],
   });
 
   assert.equal(projected.complete, true);
   assert.equal(projected.partialPublication, true);
   assert.deepEqual(projected.exposed, [
-    { phase: "new", stage: "activated", sessionFile: "/tmp/candidate.jsonl" },
-    { phase: "new", stage: "before-publish", sessionFile: "/tmp/candidate.jsonl" },
+    { phase: "new", stage: "activated", sessionFile: "/tmp/activated-candidate.jsonl" },
+    { phase: "new", stage: "before-publish", sessionFile: "/tmp/before-publish-candidate.jsonl" },
   ]);
 });
 
@@ -447,10 +471,10 @@ test("C11-03 derives mutation transactionality from recorded overlap events", as
   assert.deepEqual(projected.sequence, events);
 });
 
-test("C11-01 projector retains restart and Legacy early-publication evidence", async (t) => {
+test("C11-01 rejects and retains Legacy early-publication evidence", async (t) => {
   await withSandbox(t, "c11-01-projector", async (sandbox) => {
     const lifecycle = fakeLifecycle();
-    await prepareRollback({
+    const prepared = await prepareRollback({
       sandbox,
       registry: {},
       cell: cell("C11-01", "concurrent-transition-rollback", "legacy-node"),
@@ -463,6 +487,10 @@ test("C11-01 projector retains restart and Legacy early-publication evidence", a
         },
       },
     });
+    assert.equal(prepared.rpcSteps, undefined);
+    assert.equal(prepared.productExecutions.length, 2);
+    await runControlSteps(prepared.productExecutions[0].rpcSteps, 1234);
+    await runControlSteps(prepared.productExecutions[1].rpcSteps, 5678);
     const resumePath = join(sandbox.cwd, "concurrent-resume-source.jsonl");
     const restartPath = join(sandbox.cwd, "concurrent-restart-source.jsonl");
     const phaseFiles = {
@@ -513,14 +541,311 @@ test("C11-01 projector retains restart and Legacy early-publication evidence", a
       );
     }
 
+    const restartStdout = JSON.stringify({
+      type: "response",
+      id: "c11-01:concurrent-transition-rollback:restart-before",
+      command: "get_state",
+      success: true,
+      data: { sessionId: "restart-session", sessionFile: restartPath },
+    });
+    records[0].data.sessionId = "restart-session";
+    const transitionStdout = records.map(JSON.stringify).join("\n");
     const projected = await projectRollback({
       endpoint: "legacy-node",
-      stdout: records.map(JSON.stringify).join("\n"),
+      stdout: `${restartStdout}${transitionStdout}`,
       outcome: { status: "exited", exitCode: 0 },
+      executions: [
+        {
+          stdout: restartStdout,
+          outcome: { status: "exited", exitCode: 0, signal: null },
+        },
+        {
+          stdout: transitionStdout,
+          outcome: { status: "exited", exitCode: 0, signal: null },
+        },
+      ],
     });
     assert.deepEqual(projected.transition.order, ["restart", "reload", "new", "resume", "fork"]);
+    assert.equal(projected.transition.restartObserved, true);
     assert.equal(projected.rollback.partialPublication, true);
-    assert.equal(projected.succeeded, true);
+    assert.equal(projected.succeeded, false);
+  });
+});
+
+test("C11-01 requires observed restart preparation before concurrent success", async (t) => {
+  await withSandbox(t, "c11-01-restart", async (sandbox) => {
+    const prepared = await prepareRollback({
+      sandbox,
+      registry: {},
+      cell: cell("C11-01", "concurrent-transition-rollback", "rust-node"),
+      fixtures: {
+        "lifecycle-control": fakeLifecycle(),
+        "session-history": {
+          async materializeSessionHistory({ path }) {
+            await writeFile(path, "fixture history\n");
+          },
+        },
+      },
+    });
+    const restartPath = join(sandbox.cwd, "concurrent-restart-source.jsonl");
+    const resumePath = join(sandbox.cwd, "concurrent-resume-source.jsonl");
+    const phaseFiles = {
+      reload: restartPath,
+      new: join(sandbox.sessionDir, "new.jsonl"),
+      resume: resumePath,
+      fork: join(sandbox.sessionDir, "fork.jsonl"),
+    };
+    const previousFiles = {
+      reload: restartPath,
+      new: restartPath,
+      resume: phaseFiles.new,
+      fork: phaseFiles.resume,
+    };
+    const records = [{
+      type: "response",
+      id: "c11-01:concurrent-transition-rollback:before",
+      command: "get_state",
+      success: true,
+      data: { sessionFile: restartPath },
+    }];
+    const commands = { reload: "prompt", new: "new_session", resume: "switch_session", fork: "fork" };
+    for (const phase of ["reload", "new", "resume", "fork"]) {
+      for (const stage of ["prepared", "cleanup", "activated", "before-publish"]) {
+        records.push({
+          type: "response",
+          id: `c11-01:concurrent-transition-rollback:${phase}-${stage}`,
+          command: "get_state",
+          success: true,
+          data: { sessionFile: previousFiles[phase] },
+        });
+      }
+      records.push(
+        {
+          type: "response",
+          id: `c11-01:concurrent-transition-rollback:${phase}`,
+          command: commands[phase],
+          success: true,
+        },
+        {
+          type: "response",
+          id: `c11-01:concurrent-transition-rollback:${phase}-after`,
+          command: "get_state",
+          success: true,
+          data: { sessionFile: phaseFiles[phase] },
+        },
+      );
+    }
+    assert.equal(prepared.rpcSteps, undefined);
+    assert.equal(prepared.productExecutions.length, 2);
+    const restartStdout = JSON.stringify({
+      type: "response",
+      id: "c11-01:concurrent-transition-rollback:restart-before",
+      command: "get_state",
+      success: true,
+      data: { sessionId: "restart-session", sessionFile: restartPath },
+    });
+    records[0].data.sessionId = "restart-session";
+    const transitionStdout = records.map(JSON.stringify).join("\n");
+    const result = {
+      endpoint: "rust-node",
+      stdout: `${restartStdout}${transitionStdout}`,
+      outcome: { status: "exited", exitCode: 0 },
+      executions: [
+        {
+          stdout: restartStdout,
+          outcome: { status: "exited", exitCode: 0, signal: null },
+        },
+        {
+          stdout: transitionStdout,
+          outcome: { status: "exited", exitCode: 0, signal: null },
+        },
+      ],
+    };
+
+    await runControlSteps(prepared.productExecutions[0].rpcSteps, 1234);
+    const withoutRestart = await projectRollback(result);
+    assert.equal(withoutRestart.rollback.partialPublication, false);
+    assert.equal(withoutRestart.transition.restartObserved, false);
+    assert.equal(withoutRestart.succeeded, false);
+
+    await runControlSteps(prepared.productExecutions[1].rpcSteps, 5678);
+    const withRestart = await projectRollback(result);
+    assert.equal(withRestart.transition.restartObserved, true);
+    assert.equal(withRestart.succeeded, true);
+
+    const failedFirstExecution = await projectRollback({
+      ...result,
+      executions: [
+        {
+          stdout: restartStdout,
+          outcome: { status: "exited", exitCode: 7, signal: null },
+        },
+        {
+          stdout: transitionStdout,
+          outcome: { status: "exited", exitCode: 0, signal: null },
+        },
+      ],
+    });
+    assert.equal(failedFirstExecution.transition.restartObserved, false);
+    assert.equal(failedFirstExecution.succeeded, false);
+
+    const switchedSession = await projectRollback({
+      ...result,
+      executions: [
+        {
+          stdout: JSON.stringify({
+            type: "response",
+            id: "c11-01:concurrent-transition-rollback:restart-before",
+            command: "get_state",
+            success: true,
+            data: { sessionId: "different-session", sessionFile: restartPath },
+          }),
+          outcome: { status: "exited", exitCode: 0, signal: null },
+        },
+        result.executions[1],
+      ],
+    });
+    assert.equal(switchedSession.transition.restartObserved, false);
+    assert.equal(switchedSession.succeeded, false);
+  });
+});
+
+test("C11-01 standalone restart requires two successful product executions", async (t) => {
+  await withSandbox(t, "c11-01-standalone-restart", async (sandbox) => {
+    const prepared = await prepareRollback({
+      sandbox,
+      registry: {},
+      cell: cell(
+        "C11-01",
+        "concurrent-transition-rollback",
+        "rust-standalone",
+        "product-divergence",
+      ),
+      fixtures: {
+        "lifecycle-control": fakeLifecycle(),
+        "session-history": {
+          async materializeSessionHistory({ path }) {
+            await writeFile(path, "fixture history\n");
+          },
+        },
+      },
+    });
+    assert.equal(prepared.productExecutions.length, 2);
+    await runControlSteps(prepared.productExecutions[0].rpcSteps, 1234);
+    await runControlSteps(prepared.productExecutions[1].rpcSteps, 5678);
+
+    const restartPath = join(sandbox.cwd, "concurrent-restart-source.jsonl");
+    const resumePath = join(sandbox.cwd, "concurrent-resume-source.jsonl");
+    const newPath = join(sandbox.sessionDir, "new.jsonl");
+    const forkPath = join(sandbox.sessionDir, "fork.jsonl");
+    const records = [
+      {
+        type: "response",
+        id: "c11-01:concurrent-transition-rollback:before",
+        command: "get_state",
+        success: true,
+        data: { sessionFile: restartPath },
+      },
+      {
+        type: "response",
+        id: "c11-01:concurrent-transition-rollback:new",
+        command: "new_session",
+        success: true,
+      },
+      {
+        type: "response",
+        id: "c11-01:concurrent-transition-rollback:new-after",
+        command: "get_state",
+        success: true,
+        data: { sessionFile: newPath },
+      },
+      {
+        type: "response",
+        id: "c11-01:concurrent-transition-rollback:resume",
+        command: "switch_session",
+        success: true,
+      },
+      {
+        type: "response",
+        id: "c11-01:concurrent-transition-rollback:resume-after",
+        command: "get_state",
+        success: true,
+        data: { sessionFile: resumePath },
+      },
+      {
+        type: "response",
+        id: "c11-01:concurrent-transition-rollback:fork",
+        command: "fork",
+        success: true,
+      },
+      {
+        type: "response",
+        id: "c11-01:concurrent-transition-rollback:fork-after",
+        command: "get_state",
+        success: true,
+        data: { sessionFile: forkPath },
+      },
+    ];
+    records[0].data.sessionId = "restart-session";
+    const transitionStdout = records.map(JSON.stringify).join("\n");
+    const successfulExecution = {
+      stdout: transitionStdout,
+      outcome: { status: "exited", exitCode: 0, signal: null },
+    };
+    const result = {
+      endpoint: "rust-standalone",
+      stdout: transitionStdout,
+      outcome: { status: "exited", exitCode: 0 },
+      executions: [
+        {
+          stdout: JSON.stringify({
+            type: "response",
+            id: "c11-01:concurrent-transition-rollback:restart-before",
+            command: "get_state",
+            success: true,
+            data: { sessionId: "restart-session", sessionFile: restartPath },
+          }),
+          outcome: { status: "exited", exitCode: 0, signal: null },
+        },
+        successfulExecution,
+      ],
+    };
+
+    const restarted = await projectRollback(result);
+    assert.equal(restarted.transition.restartObserved, true);
+    assert.equal(restarted.succeeded, true);
+
+    const failedRestart = await projectRollback({
+      ...result,
+      executions: [
+        {
+          stdout: result.executions[0].stdout,
+          outcome: { status: "exited", exitCode: 7, signal: null },
+        },
+        successfulExecution,
+      ],
+    });
+    assert.equal(failedRestart.transition.restartObserved, false);
+    assert.equal(failedRestart.succeeded, false);
+
+    const switchedSession = await projectRollback({
+      ...result,
+      executions: [
+        {
+          stdout: JSON.stringify({
+            type: "response",
+            id: "c11-01:concurrent-transition-rollback:restart-before",
+            command: "get_state",
+            success: true,
+            data: { sessionId: "different-session", sessionFile: restartPath },
+          }),
+          outcome: { status: "exited", exitCode: 0, signal: null },
+        },
+        successfulExecution,
+      ],
+    });
+    assert.equal(switchedSession.transition.restartObserved, false);
+    assert.equal(switchedSession.succeeded, false);
   });
 });
 
@@ -532,6 +857,59 @@ test("C11-01 failed replacement reaches candidate preparation before rejection",
       registry: {},
       cell: cell("C11-01", "failed-preparation-rollback", "rust-node"),
       fixtures: { "lifecycle-control": lifecycle },
+    });
+    await runControlSteps(prepared.rpcSteps);
+    await writeFile(
+      join(sandbox.cwd, "c11-current-generation.marker"),
+      "c11-01-failed-preparation-rollback-rust-node:startup",
+    );
+    const before = { sessionId: "active", sessionFile: "/tmp/active.jsonl" };
+    const records = [
+      {
+        type: "response",
+        id: "c11-01:failed-preparation-rollback:before",
+        command: "get_state",
+        success: true,
+        data: before,
+      },
+      {
+        type: "response",
+        id: "c11-01:failed-preparation-rollback:transition",
+        command: "prompt",
+        success: false,
+      },
+      {
+        type: "response",
+        id: "c11-01:failed-preparation-rollback:usable",
+        command: "prompt",
+        success: true,
+      },
+      {
+        type: "response",
+        id: "c11-01:failed-preparation-rollback:after",
+        command: "get_state",
+        success: true,
+        data: before,
+      },
+    ];
+    const projected = await projectRollback({
+      endpoint: "rust-node",
+      stdout: records.map(JSON.stringify).join("\n"),
+      outcome: { status: "exited", exitCode: 0 },
+    });
+    assert.equal(projected.transition.preparationObserved, true);
+    assert.equal(projected.rollback.oldGenerationUsable, true);
+    assert.equal(projected.succeeded, true);
+  });
+});
+
+test("C11-01 core state commands do not prove the old extension generation is usable", async (t) => {
+  await withSandbox(t, "c11-01-core-only", async (sandbox) => {
+    const prepared = await prepareRollback({
+      sandbox,
+      registry: {},
+      cell: cell("C11-01", "failed-preparation-rollback", "rust-node"),
+      fixtures: { "lifecycle-control": fakeLifecycle() },
     });
     await runControlSteps(prepared.rpcSteps);
     const before = { sessionId: "active", sessionFile: "/tmp/active.jsonl" };
@@ -568,8 +946,78 @@ test("C11-01 failed replacement reaches candidate preparation before rejection",
       stdout: records.map(JSON.stringify).join("\n"),
       outcome: { status: "exited", exitCode: 0 },
     });
-    assert.equal(projected.transition.preparationObserved, true);
-    assert.equal(projected.succeeded, true);
+    assert.equal(projected.rollback.oldGenerationUsable, false);
+    assert.equal(projected.succeeded, false);
+  });
+});
+
+test("C11-01 standalone preflight rejection does not claim candidate preparation", async (t) => {
+  await withSandbox(t, "c11-01-standalone-preflight", async (sandbox) => {
+    const scenario = C11_01.createScenario({
+      cell: cell(
+        "C11-01",
+        "failed-preparation-rollback",
+        "rust-standalone",
+        "product-divergence",
+      ),
+    });
+    const prepared = await prepareRollback({
+      sandbox,
+      registry: {},
+      cell: scenario.cell,
+      fixtures: { "lifecycle-control": fakeLifecycle() },
+    });
+    await runControlSteps(prepared.rpcSteps);
+    const before = { sessionId: "active", sessionFile: "/tmp/active.jsonl" };
+    const records = [
+      {
+        type: "response",
+        id: "c11-01:failed-preparation-rollback:before",
+        command: "get_state",
+        success: true,
+        data: before,
+      },
+      {
+        type: "response",
+        id: "c11-01:failed-preparation-rollback:transition",
+        command: "switch_session",
+        success: false,
+      },
+      {
+        type: "response",
+        id: "c11-01:failed-preparation-rollback:usable",
+        command: "set_session_name",
+        success: true,
+      },
+      {
+        type: "response",
+        id: "c11-01:failed-preparation-rollback:after",
+        command: "get_state",
+        success: true,
+        data: { ...before, sessionName: "c11-old-generation-usable" },
+      },
+    ];
+    const projected = await projectRollback({
+      endpoint: "rust-standalone",
+      stdout: records.map(JSON.stringify).join("\n"),
+      outcome: { status: "exited", exitCode: 0 },
+    });
+    assert.equal(projected.transition.preparationObserved, false);
+    assert.equal(projected.rollback.oldGenerationUsable, false);
+    assert.equal(projected.succeeded, false);
+    assert.equal(projected.regressionReference, scenario.regressionReference);
+
+    const rejectedEvidence = await projectRollback({
+      endpoint: "rust-standalone",
+      stdout: records.map((record) => JSON.stringify(
+        record.id.endsWith(":after")
+          ? { ...record, data: { ...before, sessionFile: "/tmp/replacement.jsonl" } }
+          : record,
+      )).join("\n"),
+      outcome: { status: "exited", exitCode: 0 },
+    });
+    assert.equal(rejectedEvidence.succeeded, false);
+    assert.equal(rejectedEvidence.regressionReference, null);
   });
 });
 

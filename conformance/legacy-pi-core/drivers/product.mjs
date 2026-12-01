@@ -565,7 +565,16 @@ function mergePrepared(snapshot, prepared, sandboxEnvironment) {
   };
   if (prepared === undefined) return Object.freeze(base);
   if (!isPlainObject(prepared)) fail("ERR_PRODUCT_INPUT", "Scenario prepare() must return an object");
-  const allowed = new Set(["arguments", "environment", "stdin", "rpcSteps", "timeoutMs", "maxOutputBytes", "signal"]);
+  const allowed = new Set([
+    "arguments",
+    "environment",
+    "stdin",
+    "rpcSteps",
+    "timeoutMs",
+    "maxOutputBytes",
+    "signal",
+    "productExecutions",
+  ]);
   const extra = Object.keys(prepared).find((key) => !allowed.has(key));
   if (extra !== undefined) fail("ERR_PRODUCT_INPUT", "Scenario prepare() returned an unsupported field");
   const stdin = prepared.stdin === undefined ? base.stdin : copyInput(prepared.stdin);
@@ -578,7 +587,7 @@ function mergePrepared(snapshot, prepared, sandboxEnvironment) {
   if (rpcSteps !== undefined && base.mode !== "rpc") {
     fail("ERR_PRODUCT_INPUT", "Prepared rpcSteps require RPC mode");
   }
-  return Object.freeze({
+  const merged = {
     ...base,
     arguments: prepared.arguments === undefined
       ? base.arguments
@@ -601,7 +610,79 @@ function mergePrepared(snapshot, prepared, sandboxEnvironment) {
     signal: prepared.signal === undefined
       ? base.signal
       : copySignal(prepared.signal, "Prepared signal"),
+  };
+  return Object.freeze({
+    ...merged,
+    productExecutions: prepared.productExecutions === undefined
+      ? undefined
+      : copyProductExecutions(prepared.productExecutions, merged, sandboxEnvironment),
   });
+}
+
+function copyProductExecution(value, base, sandboxEnvironment, index) {
+  if (!isPlainObject(value)) {
+    fail("ERR_PRODUCT_INPUT", `Prepared productExecutions[${index}] must be an object`);
+  }
+  const allowed = new Set([
+    "arguments",
+    "environment",
+    "stdin",
+    "rpcSteps",
+    "timeoutMs",
+    "maxOutputBytes",
+    "signal",
+  ]);
+  const extra = Object.keys(value).find((key) => !allowed.has(key));
+  if (extra !== undefined) {
+    fail("ERR_PRODUCT_INPUT", `Prepared productExecutions[${index}] returned an unsupported field`);
+  }
+  const stdin = Object.hasOwn(value, "stdin") ? copyInput(value.stdin) : base.stdin;
+  const rpcSteps = Object.hasOwn(value, "rpcSteps")
+    ? copyRpcSteps(value.rpcSteps, { allowControls: true })
+    : base.rpcSteps;
+  if (stdin !== undefined && rpcSteps !== undefined) {
+    fail("ERR_PRODUCT_INPUT", `Prepared productExecutions[${index}] cannot combine stdin and rpcSteps`);
+  }
+  if (rpcSteps !== undefined && base.mode !== "rpc") {
+    fail("ERR_PRODUCT_INPUT", `Prepared productExecutions[${index}] RPC steps require RPC mode`);
+  }
+  return Object.freeze({
+    ...base,
+    arguments: Object.hasOwn(value, "arguments")
+      ? Object.freeze(copyArguments(value.arguments))
+      : base.arguments,
+    environment: Object.hasOwn(value, "environment")
+      ? Object.freeze(Object.assign(
+          Object.create(null),
+          base.environment,
+          copyEnvironment(value.environment, sandboxEnvironment),
+        ))
+      : base.environment,
+    stdin,
+    rpcSteps,
+    timeoutMs: Object.hasOwn(value, "timeoutMs")
+      ? copyLimit(value.timeoutMs, `Prepared productExecutions[${index}].timeoutMs`, base.timeoutMs)
+      : base.timeoutMs,
+    maxOutputBytes: Object.hasOwn(value, "maxOutputBytes")
+      ? copyLimit(
+          value.maxOutputBytes,
+          `Prepared productExecutions[${index}].maxOutputBytes`,
+          base.maxOutputBytes,
+        )
+      : base.maxOutputBytes,
+    signal: Object.hasOwn(value, "signal")
+      ? copySignal(value.signal, `Prepared productExecutions[${index}].signal`)
+      : base.signal,
+    productExecutions: undefined,
+  });
+}
+
+function copyProductExecutions(value, base, sandboxEnvironment) {
+  if (!Array.isArray(value) || value.length !== 2) {
+    fail("ERR_PRODUCT_INPUT", "Prepared productExecutions must contain exactly two segments");
+  }
+  return Object.freeze(value.map((execution, index) =>
+    copyProductExecution(execution, base, sandboxEnvironment, index)));
 }
 
 function opaqueScenarioSnapshot(snapshot) {
@@ -672,6 +753,11 @@ function boundedBytes(limit) {
       return Buffer.concat(chunks, bytes);
     },
   };
+}
+
+function decodeUtf8(buffer) {
+  const decoder = new StringDecoder("utf8");
+  return decoder.write(buffer) + decoder.end();
 }
 
 function resultFromBounded(details, snapshot, bounded, status, spawn) {
@@ -819,10 +905,17 @@ function createRpcSequenceDriver(steps, maxBufferedBytes) {
 export function getProductResultEvidence(result) {
   const evidence = productResultEvidence.get(result);
   if (evidence === undefined) fail("ERR_PRODUCT_INPUT", "Product result was not constructed by this harness");
-  return Object.freeze({
+  const copied = {
     stdout: Buffer.from(evidence.stdout),
     stderr: Buffer.from(evidence.stderr),
-  });
+  };
+  if (evidence.executions !== undefined) {
+    copied.executions = Object.freeze(evidence.executions.map((execution) => Object.freeze({
+      stdout: Buffer.from(execution.stdout),
+      stderr: Buffer.from(execution.stderr),
+    })));
+  }
+  return Object.freeze(copied);
 }
 
 function assertNoSecretOutput(snapshot, result) {
@@ -837,20 +930,7 @@ function assertNoSecretOutput(snapshot, result) {
 /**
  * Execute one real product endpoint through its verified concrete driver.
  */
-export async function runPreparedProductScenario(driver, handle, sandbox, registry) {
-  const details = driverDetails.get(driver);
-  if (details === undefined) fail("ERR_PRODUCT_INPUT", "Product driver was not constructed by this harness");
-  validateSandboxAndRegistry(sandbox, registry);
-  const snapshot = mergePrepared(snapshotDetails(handle), undefined, sandbox.env);
-  if (snapshot.cell.endpoint !== details.endpoint) {
-    fail("ERR_PRODUCT_ENDPOINT", "Scenario cell endpoint does not match the concrete product driver");
-  }
-  if (snapshot.cell.platform !== HOST_PLATFORM) {
-    fail("ERR_PRODUCT_PLATFORM", "Scenario cell platform does not match the current host");
-  }
-  if (snapshot.mode === "tui") {
-    fail("ERR_PRODUCT_TRANSPORT", "TUI mode requires a reviewed PTY or ConPTY transport");
-  }
+async function runProductExecution(details, snapshot, sandbox, registry) {
   const descriptor = PRODUCT_MODE_DESCRIPTORS[snapshot.mode];
   const childEnvironment = Object.assign(Object.create(null), sandbox.env);
   delete childEnvironment.PI_RS_NATIVE_BINDING;
@@ -914,6 +994,88 @@ export async function runPreparedProductScenario(driver, handle, sandbox, regist
     stderr: stderr.finish(),
   }));
   assertNoSecretOutput(snapshot, result);
+  return result;
+}
+
+function successfulProductExecution(result) {
+  return result.outcome.status === "exited" &&
+    result.outcome.exitCode === 0 &&
+    result.outcome.signal === null &&
+    result.stdoutTruncated === false &&
+    result.stderrTruncated === false;
+}
+
+function productSequenceResult(details, snapshot, executions, stdout, stderr) {
+  const descriptor = PRODUCT_MODE_DESCRIPTORS[snapshot.mode];
+  const first = executions[0];
+  const last = executions.at(-1);
+  const boundedStdout = stdout.subarray(0, snapshot.maxOutputBytes);
+  const boundedStderr = stderr.subarray(0, snapshot.maxOutputBytes);
+  return deepFreeze({
+    schemaVersion: 1,
+    kind: "product-sequence-result",
+    endpoint: details.endpoint,
+    mode: snapshot.mode,
+    protocol: descriptor.protocol,
+    presentation: descriptor.presentation,
+    executionCount: executions.length,
+    plannedExecutionCount: snapshot.productExecutions.length,
+    executions: [...executions],
+    outcome: { ...last.outcome },
+    stdout: decodeUtf8(boundedStdout),
+    stderr: decodeUtf8(boundedStderr),
+    stdoutBytes: executions.reduce((total, execution) => total + execution.stdoutBytes, 0),
+    stderrBytes: executions.reduce((total, execution) => total + execution.stderrBytes, 0),
+    stdoutTruncated: stdout.length > snapshot.maxOutputBytes ||
+      executions.some(({ stdoutTruncated }) => stdoutTruncated),
+    stderrTruncated: stderr.length > snapshot.maxOutputBytes ||
+      executions.some(({ stderrTruncated }) => stderrTruncated),
+    timing: {
+      startedAtMs: first.timing.startedAtMs,
+      spawnedAtMs: first.timing.spawnedAtMs,
+      endedAtMs: last.timing.endedAtMs,
+      durationMs: last.timing.endedAtMs - first.timing.startedAtMs,
+    },
+  });
+}
+
+export async function runPreparedProductScenario(driver, handle, sandbox, registry) {
+  const details = driverDetails.get(driver);
+  if (details === undefined) fail("ERR_PRODUCT_INPUT", "Product driver was not constructed by this harness");
+  validateSandboxAndRegistry(sandbox, registry);
+  const snapshot = mergePrepared(snapshotDetails(handle), undefined, sandbox.env);
+  if (snapshot.cell.endpoint !== details.endpoint) {
+    fail("ERR_PRODUCT_ENDPOINT", "Scenario cell endpoint does not match the concrete product driver");
+  }
+  if (snapshot.cell.platform !== HOST_PLATFORM) {
+    fail("ERR_PRODUCT_PLATFORM", "Scenario cell platform does not match the current host");
+  }
+  if (snapshot.mode === "tui") {
+    fail("ERR_PRODUCT_TRANSPORT", "TUI mode requires a reviewed PTY or ConPTY transport");
+  }
+  if (snapshot.productExecutions === undefined) {
+    return runProductExecution(details, snapshot, sandbox, registry);
+  }
+
+  const executions = [];
+  const executionEvidence = [];
+  for (const execution of snapshot.productExecutions) {
+    const result = await runProductExecution(details, execution, sandbox, registry);
+    executions.push(result);
+    executionEvidence.push(productResultEvidence.get(result));
+    if (!successfulProductExecution(result)) break;
+  }
+  const stdout = Buffer.concat(executionEvidence.map((evidence) => evidence.stdout));
+  const stderr = Buffer.concat(executionEvidence.map((evidence) => evidence.stderr));
+  const result = productSequenceResult(details, snapshot, executions, stdout, stderr);
+  productResultEvidence.set(result, Object.freeze({
+    stdout: Buffer.from(stdout.subarray(0, snapshot.maxOutputBytes)),
+    stderr: Buffer.from(stderr.subarray(0, snapshot.maxOutputBytes)),
+    executions: Object.freeze(executionEvidence.map((evidence) => Object.freeze({
+      stdout: Buffer.from(evidence.stdout),
+      stderr: Buffer.from(evidence.stderr),
+    }))),
+  }));
   return result;
 }
 

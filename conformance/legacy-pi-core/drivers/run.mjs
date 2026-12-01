@@ -1487,7 +1487,11 @@ function validateCaptureBundle(value, options) {
 }
 
 function healthyResult(result) {
+  const sequenceComplete = result.kind !== "product-sequence-result" ||
+    (result.executionCount === result.plannedExecutionCount &&
+      result.executions?.length === result.executionCount);
   return (
+    sequenceComplete &&
     result.outcome.status === "exited" &&
     result.outcome.exitCode === 0 &&
     result.outcome.signal === null &&
@@ -1562,12 +1566,32 @@ async function publishProcessEvidence(options, scenario, result) {
       runtime.module,
     ), null, 2)}\n`,
   });
+  const executionArtifacts = await Promise.all((bytes.executions ?? []).map(async (execution, index) => {
+    const number = index + 1;
+    const [executionStdout, executionStderr] = await Promise.all([
+      writeRawArtifact({
+        runDirectory: options.runDirectory,
+        path: `raw/${stem}.execution-${number}.stdout.bin`,
+        data: execution.stdout,
+      }),
+      writeRawArtifact({
+        runDirectory: options.runDirectory,
+        path: `raw/${stem}.execution-${number}.stderr.bin`,
+        data: execution.stderr,
+      }),
+    ]);
+    return [
+      evidenceReference(scenario.cell.endpoint, `execution-${number}-stdout`, executionStdout),
+      evidenceReference(scenario.cell.endpoint, `execution-${number}-stderr`, executionStderr),
+    ];
+  }));
   return {
     raw: [
       evidenceReference(scenario.cell.endpoint, "stdout", stdout),
       evidenceReference(scenario.cell.endpoint, "stderr", stderr),
       evidenceReference(scenario.cell.endpoint, "process-result", processResult),
       evidenceReference(scenario.cell.endpoint, "driver-identity", driverIdentity),
+      ...executionArtifacts.flat(),
     ],
     semantic: [],
   };
@@ -1724,14 +1748,26 @@ function explicitScenarioSuccess(normalized) {
   return isPlainObject(normalized) && normalized.succeeded === true;
 }
 
-export function classifyProductDivergence({ healthy, blocked, observationFailed, semanticSucceeded = true }) {
+export function classifyProductDivergence({
+  healthy,
+  blocked,
+  observationFailed,
+  semanticSucceeded = true,
+  semanticFailed = false,
+  projectedRegressionReference,
+  declaredRegressionReference,
+}) {
   if (blocked || observationFailed) {
     return {
       state: "Blocked",
       reason: "The Rust product output could not be observed completely",
     };
   }
-  if (!healthy || !semanticSucceeded) {
+  const regressionCovered = semanticSucceeded === false &&
+    semanticFailed === true &&
+    typeof projectedRegressionReference === "string" &&
+    projectedRegressionReference === declaredRegressionReference;
+  if (!healthy || (!semanticSucceeded && !regressionCovered)) {
     return {
       state: "Failed",
       reason: "The Rust product did not produce complete successful semantic evidence",
@@ -2057,6 +2093,9 @@ export async function runFormal(rawOptions) {
           blocked: blockedResult(execution.result),
           observationFailed: execution.observationFailure !== undefined,
           semanticSucceeded: explicitScenarioSuccess(execution.normalized),
+          semanticFailed: execution.normalized?.succeeded === false,
+          projectedRegressionReference: execution.normalized?.regressionReference,
+          declaredRegressionReference: execution.scenario.regressionReference,
         });
         cells.push({
           cell: execution.scenario.cell,

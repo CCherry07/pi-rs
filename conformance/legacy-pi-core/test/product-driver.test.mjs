@@ -25,6 +25,7 @@ import { resolveArtifacts, sha256File } from "../drivers/artifacts.mjs";
 import { createLegacyDriver } from "../drivers/legacy.mjs";
 import {
   createProductDriver,
+  getProductResultEvidence,
   ProductDriverError,
   PRODUCT_MODE_DESCRIPTORS,
   runProductScenario,
@@ -246,6 +247,10 @@ if (behavior?.startsWith("rpc-")) {
     process.stdout.write("x".repeat(512));
   } else if (behavior === "invalid-utf8") {
     process.stdout.write(Buffer.from([0xff, 0x00, 0x61]));
+  } else if (behavior === "no-newline") {
+    process.stdout.write(JSON.stringify(report));
+  } else if (behavior === "short-output") {
+    process.stdout.write("abcde");
   } else {
     process.stdout.write(JSON.stringify(report) + "\\n");
   }
@@ -425,10 +430,71 @@ export function productDivergenceProjector(result) {
   if (parsed.env.semanticValue === "missing-success") {
     return { endpoint: result.endpoint };
   }
+  if (parsed.env.semanticValue === "regression-covered") {
+    return {
+      succeeded: false,
+      regressionReference: "conformance/legacy-pi-core/test/product-driver.test.mjs",
+      endpoint: result.endpoint,
+    };
+  }
+  if (parsed.env.semanticValue === "regression-mismatch") {
+    return {
+      succeeded: false,
+      regressionReference: "conformance/legacy-pi-core/test/product-driver.test.mjs#different",
+      endpoint: result.endpoint,
+    };
+  }
   return {
     succeeded: parsed.env.semanticValue !== "semantic-failure",
     endpoint: result.endpoint,
   };
+}
+
+export async function sequencePrepare() {
+  return {
+    productExecutions: [
+      { environment: { TEST_MARKER: "first-execution" } },
+      { environment: { TEST_MARKER: "second-execution" } },
+    ],
+  };
+}
+
+export async function sequenceFirstNonzeroPrepare() {
+  return {
+    productExecutions: [
+      { environment: { FIXTURE_BEHAVIOR: "nonzero" } },
+      { environment: { TEST_MARKER: "must-not-start" } },
+    ],
+  };
+}
+
+export async function sequenceFirstTimeoutPrepare() {
+  return {
+    productExecutions: [
+      { environment: { FIXTURE_BEHAVIOR: "timeout" }, timeoutMs: 50 },
+      { environment: { TEST_MARKER: "must-not-start" } },
+    ],
+  };
+}
+
+export async function sequenceFirstTruncationPrepare() {
+  return {
+    productExecutions: [
+      { environment: { FIXTURE_BEHAVIOR: "truncate" }, maxOutputBytes: 8 },
+      { environment: { TEST_MARKER: "must-not-start" } },
+    ],
+  };
+}
+
+export function sequenceProductDivergenceProjector(result) {
+  return {
+    succeeded: true,
+    markers: result.executions.map((execution) => JSON.parse(execution.stdout).env.marker),
+  };
+}
+
+export function statusProductDivergenceProjector() {
+  return { succeeded: true };
 }
 `,
   );
@@ -1543,6 +1609,310 @@ test("prepared RPC step sequences can release a deterministic fixture barrier", 
     } finally {
       await registry.closeAll("RPC control test complete");
       await sandbox.dispose();
+    }
+  });
+});
+
+test("prepared product executions spawn the verified product for every segment", async () => {
+  await withTemporaryProducts(async ({ root, drivers }) => {
+    const sandbox = await createScenarioSandbox({
+      root: join(root, "product-executions-sandbox"),
+      cellKey: "product-executions",
+    });
+    const registry = new ProcessRegistry();
+    try {
+      const scenario = scenarioFor(dualCell("rust-standalone"), {
+        prepare: async () => ({
+          productExecutions: [
+            { environment: { TEST_MARKER: "first-execution" } },
+            { environment: { TEST_MARKER: "second-execution" } },
+          ],
+        }),
+      });
+      const result = await runProductScenario(
+        drivers["rust-standalone"],
+        scenario,
+        sandbox,
+        registry,
+      );
+      assert.equal(result.kind, "product-sequence-result");
+      assert.equal(result.executionCount, 2);
+      assert.equal(result.executions.length, 2);
+      const reports = result.executions.map((execution) => JSON.parse(execution.stdout));
+      assert.deepEqual(reports.map(({ env }) => env.marker), [
+        "first-execution",
+        "second-execution",
+      ]);
+      assert.equal(result.stdout, result.executions.map(({ stdout }) => stdout).join(""));
+      assert.deepEqual(result.outcome, { status: "exited", exitCode: 0, signal: null });
+      const evidence = getProductResultEvidence(result);
+      assert.equal(evidence.executions.length, 2);
+      assert.deepEqual(
+        evidence.executions.map(({ stdout }) => JSON.parse(stdout).env.marker),
+        ["first-execution", "second-execution"],
+      );
+      assert.equal(registry.snapshot().children, 0);
+      assertDeepFrozen(result);
+    } finally {
+      await registry.closeAll("product executions test complete");
+      await sandbox.dispose();
+    }
+  });
+});
+
+test("prepared product executions stop after the first failed segment", async () => {
+  await withTemporaryProducts(async ({ root, drivers }) => {
+    const sandbox = await createScenarioSandbox({
+      root: join(root, "product-executions-failure-sandbox"),
+      cellKey: "product-executions-failure",
+    });
+    const registry = new ProcessRegistry();
+    const secondSpawned = join(root, "second-execution-spawned");
+    try {
+      const scenario = scenarioFor(dualCell("rust-standalone"), {
+        prepare: async () => ({
+          productExecutions: [
+            { environment: { FIXTURE_BEHAVIOR: "nonzero" } },
+            { environment: { SPAWN_SENTINEL: secondSpawned } },
+          ],
+        }),
+      });
+      const result = await runProductScenario(
+        drivers["rust-standalone"],
+        scenario,
+        sandbox,
+        registry,
+      );
+      assert.equal(result.kind, "product-sequence-result");
+      assert.equal(result.executionCount, 1);
+      assert.equal(result.executions.length, 1);
+      assert.deepEqual(result.outcome, { status: "exited", exitCode: 7, signal: null });
+      assert.equal(await pathExists(secondSpawned), false);
+      assert.equal(registry.snapshot().children, 0);
+    } finally {
+      await registry.closeAll("failed product executions test complete");
+      await sandbox.dispose();
+    }
+  });
+});
+
+test("prepared product executions retain a failed final segment at top level", async () => {
+  await withTemporaryProducts(async ({ root, drivers }) => {
+    const sandbox = await createScenarioSandbox({
+      root: join(root, "product-executions-final-failure-sandbox"),
+      cellKey: "product-executions-final-failure",
+    });
+    const registry = new ProcessRegistry();
+    try {
+      const result = await runProductScenario(
+        drivers["rust-standalone"],
+        scenarioFor(dualCell("rust-standalone"), {
+          prepare: async () => ({
+            productExecutions: [
+              { environment: { TEST_MARKER: "first-success" } },
+              { environment: { FIXTURE_BEHAVIOR: "nonzero" } },
+            ],
+          }),
+        }),
+        sandbox,
+        registry,
+      );
+      assert.equal(result.executionCount, 2);
+      assert.equal(result.plannedExecutionCount, 2);
+      assert.deepEqual(result.executions.map(({ outcome }) => outcome.exitCode), [0, 7]);
+      assert.deepEqual(result.outcome, { status: "exited", exitCode: 7, signal: null });
+    } finally {
+      await registry.closeAll("final failed product execution test complete");
+      await sandbox.dispose();
+    }
+  });
+});
+
+test("prepared product executions preserve unframed output per segment", async () => {
+  await withTemporaryProducts(async ({ root, drivers }) => {
+    const sandbox = await createScenarioSandbox({
+      root: join(root, "product-executions-unframed-sandbox"),
+      cellKey: "product-executions-unframed",
+    });
+    const registry = new ProcessRegistry();
+    try {
+      const result = await runProductScenario(
+        drivers["rust-standalone"],
+        scenarioFor(dualCell("rust-standalone"), {
+          prepare: async () => ({
+            productExecutions: [
+              { environment: { FIXTURE_BEHAVIOR: "no-newline", TEST_MARKER: "first" } },
+              { environment: { FIXTURE_BEHAVIOR: "no-newline", TEST_MARKER: "second" } },
+            ],
+          }),
+        }),
+        sandbox,
+        registry,
+      );
+      assert.throws(() => JSON.parse(result.stdout));
+      assert.deepEqual(
+        result.executions.map(({ stdout }) => JSON.parse(stdout).env.marker),
+        ["first", "second"],
+      );
+      const evidence = getProductResultEvidence(result);
+      assert.deepEqual(
+        evidence.executions.map(({ stdout }) => JSON.parse(stdout).env.marker),
+        ["first", "second"],
+      );
+    } finally {
+      await registry.closeAll("unframed product executions test complete");
+      await sandbox.dispose();
+    }
+  });
+});
+
+test("prepared product executions bound aggregate output to the scenario limit", async () => {
+  await withTemporaryProducts(async ({ root, drivers }) => {
+    const sandbox = await createScenarioSandbox({
+      root: join(root, "product-executions-aggregate-bound-sandbox"),
+      cellKey: "product-executions-aggregate-bound",
+    });
+    const registry = new ProcessRegistry();
+    try {
+      const result = await runProductScenario(
+        drivers["rust-standalone"],
+        scenarioFor(dualCell("rust-standalone"), {
+          maxOutputBytes: 8,
+          prepare: async () => ({
+            productExecutions: [
+              { environment: { FIXTURE_BEHAVIOR: "short-output" } },
+              { environment: { FIXTURE_BEHAVIOR: "short-output" } },
+            ],
+          }),
+        }),
+        sandbox,
+        registry,
+      );
+      assert.equal(result.executionCount, 2);
+      assert.equal(result.stdout, "abcdeabc");
+      assert.equal(result.stdoutBytes, 10);
+      assert.equal(result.stdoutTruncated, true);
+    } finally {
+      await registry.closeAll("aggregate output bound test complete");
+      await sandbox.dispose();
+    }
+  });
+});
+
+test("prepared product executions preserve invalid UTF-8 bytes across aggregate bounds", async () => {
+  await withTemporaryProducts(async ({ root, drivers }) => {
+    const sandbox = await createScenarioSandbox({
+      root: join(root, "product-executions-invalid-utf8-sandbox"),
+      cellKey: "product-executions-invalid-utf8",
+    });
+    const registry = new ProcessRegistry();
+    try {
+      const result = await runProductScenario(
+        drivers["rust-standalone"],
+        scenarioFor(dualCell("rust-standalone"), {
+          maxOutputBytes: 6,
+          prepare: async () => ({
+            productExecutions: [
+              { environment: { FIXTURE_BEHAVIOR: "invalid-utf8" } },
+              { environment: { FIXTURE_BEHAVIOR: "invalid-utf8" } },
+            ],
+          }),
+        }),
+        sandbox,
+        registry,
+      );
+      const evidence = getProductResultEvidence(result);
+      assert.deepEqual(evidence.executions.map(({ stdout }) => [...stdout]), [
+        [0xff, 0x00, 0x61],
+        [0xff, 0x00, 0x61],
+      ]);
+      assert.deepEqual([...evidence.stdout], [0xff, 0x00, 0x61, 0xff, 0x00, 0x61]);
+      assert.equal(result.stdout, evidence.stdout.toString("utf8"));
+      assert.equal(result.stdoutBytes, 6);
+      assert.equal(result.stdoutTruncated, false);
+    } finally {
+      await registry.closeAll("invalid UTF-8 product executions test complete");
+      await sandbox.dispose();
+    }
+  });
+});
+
+test("prepared product executions require exactly two segments", async () => {
+  await withTemporaryProducts(async ({ root, drivers }) => {
+    const sandbox = await createScenarioSandbox({
+      root: join(root, "product-executions-validation-sandbox"),
+      cellKey: "product-executions-validation",
+    });
+    const registry = new ProcessRegistry();
+    try {
+      await assert.rejects(
+        runProductScenario(
+          drivers["rust-standalone"],
+          scenarioFor(dualCell("rust-standalone"), {
+            prepare: async () => ({ productExecutions: [{}] }),
+          }),
+          sandbox,
+          registry,
+        ),
+        (error) => error instanceof ProductDriverError &&
+          error.code === "ERR_PRODUCT_INPUT" &&
+          /exactly two/u.test(error.message),
+      );
+      assert.deepEqual(registry.snapshot(), { children: 0, closeables: 0 });
+    } finally {
+      await registry.closeAll("product executions validation complete");
+      await sandbox.dispose();
+    }
+  });
+});
+
+test("prepared product executions reject extra segments and RPC steps outside RPC mode", async (t) => {
+  await withTemporaryProducts(async ({ root, drivers }) => {
+    for (const entry of [
+      {
+        name: "three segments",
+        productExecutions: [{}, {}, {}],
+        message: /exactly two/u,
+      },
+      {
+        name: "RPC steps in JSON mode",
+        productExecutions: [
+          {
+            stdin: undefined,
+            rpcSteps: [{
+              send: { type: "probe", id: "probe" },
+              waitFor: { type: "response", id: "probe", success: true },
+            }],
+          },
+          {},
+        ],
+        message: /RPC mode/u,
+      },
+    ]) {
+      await t.test(entry.name, async () => {
+        const sandbox = await createScenarioSandbox({
+          root: join(root, `product-executions-${entry.name.replaceAll(" ", "-")}`),
+          cellKey: entry.name,
+        });
+        const registry = new ProcessRegistry();
+        try {
+          await assert.rejects(
+            runProductScenario(
+              drivers["rust-standalone"],
+              scenarioFor(dualCell("rust-standalone"), {
+                prepare: async () => ({ productExecutions: entry.productExecutions }),
+              }),
+              sandbox,
+              registry,
+            ),
+            (error) => error instanceof ProductDriverError && entry.message.test(error.message),
+          );
+          assert.deepEqual(registry.snapshot(), { children: 0, closeables: 0 });
+        } finally {
+          await registry.closeAll("invalid product executions test complete");
+          await sandbox.dispose();
+        }
+      });
     }
   });
 });
@@ -2916,6 +3286,22 @@ test("formal product-divergence cohorts publish P only for complete successful s
       assert.equal(result.index.counts.byState.Failed, 1);
     });
 
+    await t.test("matching regression coverage", async () => {
+      const result = await runCase("formal-product-divergence-regression-covered", {
+        environment: { SEMANTIC_VALUE: "regression-covered" },
+      });
+      assert.deepEqual(result.cells.map(({ state }) => state), ["P"]);
+      assert.equal(result.index.counts.byState.P, 1);
+    });
+
+    await t.test("mismatched regression coverage", async () => {
+      const result = await runCase("formal-product-divergence-regression-mismatch", {
+        environment: { SEMANTIC_VALUE: "regression-mismatch" },
+      });
+      assert.deepEqual(result.cells.map(({ state }) => state), ["Failed"]);
+      assert.equal(result.index.counts.byState.Failed, 1);
+    });
+
     await t.test("process failure", async () => {
       const result = await runCase("formal-product-divergence-process-failure", {
         environment: { FIXTURE_BEHAVIOR: "nonzero" },
@@ -2932,6 +3318,106 @@ test("formal product-divergence cohorts publish P only for complete successful s
       assert.deepEqual(result.cells.map(({ state }) => state), ["Blocked"]);
       assert.equal(result.index.counts.byState.Blocked, 1);
     });
+  });
+});
+
+test("formal sequence publication preserves raw evidence for each execution", async () => {
+  await withTemporaryProducts(async ({ root, repositoryRoot, ...tree }) => {
+    const fixtureHashes = await hashesFor(repositoryRoot, [TEST_DIVERGENCE_FIXTURE_PATH]);
+    const driverHashes = await hashesFor(repositoryRoot, [
+      "conformance/legacy-pi-core/drivers/product.mjs",
+      "conformance/legacy-pi-core/drivers/release.mjs",
+      "conformance/legacy-pi-core/drivers/run.mjs",
+      "conformance/legacy-pi-core/drivers/rust-standalone.mjs",
+      TEST_DIVERGENCE_PROJECTOR_PATH,
+    ]);
+    const scenario = productDivergenceScenario({
+      prepareExport: "sequencePrepare",
+      projectorExport: "sequenceProductDivergenceProjector",
+    });
+    const options = {
+      ...runOptions({
+        root,
+        tree: { ...tree, repositoryRoot },
+        runName: "formal-sequence-raw-evidence",
+        cases: [{ scenarios: [scenario] }],
+        requiredCells: [scenario.cell],
+      }),
+      fixtureHashes,
+      driverHashes,
+    };
+
+    const result = await runFormal(options);
+    assert.deepEqual(result.cells.map(({ state }) => state), ["P"]);
+    const raw = result.cells[0].evidence.raw;
+    assert.deepEqual(raw.map(({ kind }) => kind).sort(), [
+      "driver-identity",
+      "execution-1-stderr",
+      "execution-1-stdout",
+      "execution-2-stderr",
+      "execution-2-stdout",
+      "process-result",
+      "stderr",
+      "stdout",
+    ]);
+    assert.equal(new Set(raw.map(({ path }) => path)).size, raw.length);
+    const markers = await Promise.all([1, 2].map(async (index) => {
+      const reference = raw.find(({ kind }) => kind === `execution-${index}-stdout`);
+      return JSON.parse(await readFile(join(options.runDirectory, reference.path), "utf8")).env.marker;
+    }));
+    assert.deepEqual(markers, ["first-execution", "second-execution"]);
+    for (const index of [1, 2]) {
+      const reference = raw.find(({ kind }) => kind === `execution-${index}-stderr`);
+      assert.deepEqual(await readFile(join(options.runDirectory, reference.path)), Buffer.alloc(0));
+    }
+  });
+});
+
+test("formal sequence classification distinguishes failure from unavailable output", async (t) => {
+  await withTemporaryProducts(async ({ root, repositoryRoot, ...tree }) => {
+    const fixtureHashes = await hashesFor(repositoryRoot, [TEST_DIVERGENCE_FIXTURE_PATH]);
+    const driverHashes = await hashesFor(repositoryRoot, [
+      "conformance/legacy-pi-core/drivers/product.mjs",
+      "conformance/legacy-pi-core/drivers/release.mjs",
+      "conformance/legacy-pi-core/drivers/run.mjs",
+      "conformance/legacy-pi-core/drivers/rust-standalone.mjs",
+      TEST_DIVERGENCE_PROJECTOR_PATH,
+    ]);
+
+    async function runCase(name, prepareExport) {
+      const scenario = productDivergenceScenario({
+        prepareExport,
+        projectorExport: "statusProductDivergenceProjector",
+      });
+      return runFormal({
+        ...runOptions({
+          root,
+          tree: { ...tree, repositoryRoot },
+          runName: name,
+          cases: [{ scenarios: [scenario] }],
+          requiredCells: [scenario.cell],
+        }),
+        fixtureHashes,
+        driverHashes,
+      });
+    }
+
+    await t.test("first nonzero execution is Failed", async () => {
+      const result = await runCase("formal-sequence-first-nonzero", "sequenceFirstNonzeroPrepare");
+      assert.deepEqual(result.cells.map(({ state }) => state), ["Failed"]);
+      assert.equal(result.index.counts.byState.Failed, 1);
+    });
+
+    for (const [name, prepareExport] of [
+      ["timeout", "sequenceFirstTimeoutPrepare"],
+      ["truncation", "sequenceFirstTruncationPrepare"],
+    ]) {
+      await t.test(`first ${name} execution is Blocked`, async () => {
+        const result = await runCase(`formal-sequence-first-${name}`, prepareExport);
+        assert.deepEqual(result.cells.map(({ state }) => state), ["Blocked"]);
+        assert.equal(result.index.counts.byState.Blocked, 1);
+      });
+    }
   });
 });
 

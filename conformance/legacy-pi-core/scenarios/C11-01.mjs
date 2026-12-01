@@ -1,4 +1,4 @@
-import { writeFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -31,11 +31,11 @@ export function projectConcurrentPublication({ endpoint, phases }) {
   const complete = phases.length > 0 && phases.every(({ phase, held }) => phase === "restart"
     ? typeof held?.prepared === "string"
     : heldPublicationStages.every((stage) => typeof held?.[stage] === "string"));
-  const exposed = phases.flatMap(({ phase, publishedBefore, publishedAfter, held }) => {
+  const exposed = phases.flatMap(({ phase, publishedBefore, held }) => {
     if (phase === "restart") return [];
     return heldPublicationStages.flatMap((stage) => {
       const sessionFile = held?.[stage];
-      return sessionFile !== undefined && sessionFile !== publishedBefore && sessionFile === publishedAfter
+      return sessionFile !== undefined && sessionFile !== publishedBefore
         ? [{ phase, stage, sessionFile }]
         : [];
     });
@@ -124,12 +124,23 @@ function stateStep(variant, operation) {
   });
 }
 
-function outputRecords(result) {
-  return result.stdout
+function parseOutputRecords(stdout) {
+  return stdout
     .trim()
     .split(/\r?\n/u)
     .filter(Boolean)
     .map((line) => JSON.parse(line));
+}
+
+function outputRecords(result) {
+  const stdout = Array.isArray(result.executions)
+    ? result.executions.at(-1)?.stdout ?? ""
+    : result.stdout;
+  return parseOutputRecords(stdout);
+}
+
+function executionOutputRecords(result, index) {
+  return parseOutputRecords(result.executions?.[index]?.stdout ?? "");
 }
 
 function response(records, variant, operation) {
@@ -207,7 +218,7 @@ export default async function c11TransitionExtension(pi) {
   return path;
 }
 
-async function failedPreparationExtension(sandbox, generationIds) {
+async function failedPreparationExtension(sandbox, generationIds, markerPath) {
   const controlSource = resolve(
     process.cwd(),
     "conformance/legacy-pi-core/fixtures/lifecycle-control.mjs",
@@ -219,6 +230,7 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { connectLifecycleControl } from ${JSON.stringify(pathToFileURL(controlSource).href)};
 
 const generationIds = ${JSON.stringify(generationIds)};
+const markerPath = ${JSON.stringify(markerPath)};
 
 export default async function c11FailedPreparationExtension(pi) {
   const count = existsSync(${JSON.stringify(counter)})
@@ -240,6 +252,12 @@ export default async function c11FailedPreparationExtension(pi) {
     description: "Reload a candidate that rejects after preparation",
     async handler(_arguments, context) {
       await context.reload();
+    },
+  });
+  pi.registerCommand("lifecycle-current-generation", {
+    description: "Record the extension generation that remains active",
+    async handler() {
+      writeFileSync(markerPath, generationId);
     },
   });
   pi.on("session_shutdown", async () => {
@@ -282,8 +300,8 @@ async function prepareConcurrent({ sandbox, registry, cell, lifecycle, history }
   const usesExtension = cell.endpoint !== "rust-standalone";
   const legacyLifecycle = cell.endpoint === "legacy-node";
   const generationIds = usesExtension
-    ? concurrentPhases.map((phase) => `${generationId}:${phase}`)
-    : [generationId];
+    ? ["startup", ...concurrentPhases].map((phase) => `${generationId}:${phase}`)
+    : ["startup", "restart"].map((phase) => `${generationId}:${phase}`);
   const control = await lifecycle.createLifecycleControl({
     registry,
     roots: generationIds.map((id) => ({ generationId: id, path: sandbox.cwd })),
@@ -296,7 +314,7 @@ async function prepareConcurrent({ sandbox, registry, cell, lifecycle, history }
     usesExtension,
     restartSource,
     source,
-    events: [],
+    restartPrepared: false,
     final: undefined,
   };
   runtimeEvidence.set(key(cell), evidence);
@@ -342,18 +360,39 @@ async function prepareConcurrent({ sandbox, registry, cell, lifecycle, history }
     { phase: "resume", command: resumeCommand },
     { phase: "fork", command: forkCommand },
   ];
-  const steps = [{
+  const startupSteps = [{
     async control(child) {
       control.trackProcess(generationIds[0], child);
       if (!usesExtension) return;
       const startup = generations[generationIds[0]];
       await startup.candidatePrepared;
-      evidence.events.push("restart-prepared");
       await startup.release("candidatePrepared");
       await startup.candidateActivated;
       await startup.release("candidateActivated");
       await startup.beforePublish;
       await startup.release("beforePublish");
+    },
+  }, stateStep(cell.variantId, "restart-before"), {
+    async control(child) {
+      child.stdin.end();
+      if (!usesExtension) return;
+      const startup = generations[generationIds[0]];
+      await startup.cleanupStarted;
+      await startup.release("cleanupStarted");
+    },
+  }];
+  const steps = [{
+    async control(child) {
+      control.trackProcess(generationIds[1], child);
+      if (!usesExtension) return;
+      const restart = generations[generationIds[1]];
+      await restart.candidatePrepared;
+      evidence.restartPrepared = true;
+      await restart.release("candidatePrepared");
+      await restart.candidateActivated;
+      await restart.release("candidateActivated");
+      await restart.beforePublish;
+      await restart.release("beforePublish");
     },
   }, stateStep(cell.variantId, "before")];
 
@@ -363,8 +402,8 @@ async function prepareConcurrent({ sandbox, registry, cell, lifecycle, history }
     }
   } else if (legacyLifecycle) {
     for (const [index, { phase, command }] of transitions.entries()) {
-      const previous = generations[generationIds[index]];
-      const candidate = generations[generationIds[index + 1]];
+      const previous = generations[generationIds[index + 1]];
+      const candidate = generations[generationIds[index + 2]];
       steps.push(
         {
           control(child) {
@@ -414,8 +453,8 @@ async function prepareConcurrent({ sandbox, registry, cell, lifecycle, history }
       },
     });
     for (const [index, { phase, command }] of transitions.entries()) {
-      const previous = generations[generationIds[index]];
-      const candidate = generations[generationIds[index + 1]];
+      const previous = generations[generationIds[index + 1]];
+      const candidate = generations[generationIds[index + 2]];
       const next = transitions[index + 1]?.command;
       steps.push(
         {
@@ -469,7 +508,7 @@ async function prepareConcurrent({ sandbox, registry, cell, lifecycle, history }
     async control(child) {
       child.stdin.end();
       if (!usesExtension) return;
-      const active = generations[generationIds[4]];
+      const active = generations[generationIds.at(-1)];
       await active.cleanupStarted;
       await active.release("cleanupStarted");
     },
@@ -477,7 +516,10 @@ async function prepareConcurrent({ sandbox, registry, cell, lifecycle, history }
   return {
     arguments: arguments_,
     environment: usesExtension ? control.environment(generationIds[0]) : {},
-    rpcSteps: steps,
+    productExecutions: [
+      { rpcSteps: startupSteps },
+      { rpcSteps: steps },
+    ],
   };
 }
 
@@ -510,6 +552,8 @@ export async function prepareRollback({ sandbox, registry, cell, fixtures }) {
     generationId,
     generationIds,
     usesExtension,
+    markerPath: join(sandbox.cwd, "c11-current-generation.marker"),
+    startupGenerationId: generationIds[0],
     events: [],
     final: undefined,
   };
@@ -533,7 +577,10 @@ export async function prepareRollback({ sandbox, registry, cell, fixtures }) {
   const arguments_ = ["--session-dir", sandbox.sessionDir];
   if (cell.endpoint === "legacy-node") arguments_.push("--agent-dir", sandbox.agentDir);
   if (usesExtension) {
-    arguments_.push("--extension", await failedPreparationExtension(sandbox, generationIds));
+    arguments_.push(
+      "--extension",
+      await failedPreparationExtension(sandbox, generationIds, evidence.markerPath),
+    );
   } else {
     arguments_.push("--no-extensions");
   }
@@ -580,9 +627,9 @@ export async function prepareRollback({ sandbox, registry, cell, fixtures }) {
           },
         },
         responseStep({
-          type: "set_session_name",
+          type: "prompt",
           id: commandId(cell.variantId, "usable"),
-          name: "c11-old-generation-usable",
+          message: "/lifecycle-current-generation",
         }),
         {
           control() {
@@ -618,11 +665,9 @@ export async function prepareRollback({ sandbox, registry, cell, fixtures }) {
         sessionPath: invalidPath,
       }, false),
       responseStep({
-        type: "set_session_name",
-        id: commandId(cell.variantId, "usable"),
-        name: "c11-old-generation-usable",
+        type: "get_state",
+        id: commandId(cell.variantId, "after"),
       }),
-      responseStep({ type: "get_state", id: commandId(cell.variantId, "after") }),
     ],
   };
 }
@@ -632,6 +677,9 @@ export async function projectRollback(result) {
   const variant = findVariant(records);
   const before = variant === null ? undefined : response(records, variant, "before")?.data;
   const after = variant === null ? undefined : response(records, variant, "after")?.data;
+  const restartBefore = variant === null
+    ? undefined
+    : response(executionOutputRecords(result, 0), variant, "restart-before")?.data;
   const evidence = variant === null
     ? undefined
     : runtimeEvidence.get(`${variant}\0${result.endpoint}\0${platformName()}`);
@@ -654,15 +702,39 @@ export async function projectRollback(result) {
     Object.keys(evidence.final ?? {}).length === evidence.generationIds.length;
   const cleanup = projectLifecycleCleanup(completeSnapshotSet ? evidence.final : {});
   const cleanupComplete = cleanup.complete;
+  const executions = Array.isArray(result.executions) ? result.executions : [];
+  const restartedProcess = executions.length === 2 && executions.every((execution) =>
+    execution?.outcome?.status === "exited" &&
+    execution?.outcome?.exitCode === 0 &&
+    execution?.outcome?.signal === null) &&
+    typeof restartBefore?.sessionId === "string" &&
+    restartBefore.sessionId === before?.sessionId &&
+    typeof restartBefore?.sessionFile === "string" &&
+    restartBefore.sessionFile === before?.sessionFile &&
+    basename(before?.sessionFile ?? "") === basename(evidence?.restartSource ?? "");
 
   let rollbackHeld;
   let partialPublication = null;
   let order;
   let final;
   let preparationObserved;
+  let restartObserved;
+  let oldGenerationUsable;
+  let preflightOnly;
+  let regressionReference = null;
   if (variant === "failed-preparation-rollback") {
-    const currentUsable = usable?.success === true &&
-      after?.sessionName === "c11-old-generation-usable";
+    let markerGeneration;
+    if (evidence?.usesExtension === true) {
+      try {
+        markerGeneration = (await readFile(evidence.markerPath, "utf8")).trim();
+      } catch {
+        markerGeneration = undefined;
+      }
+    }
+    const currentUsable = evidence?.usesExtension === true &&
+      usable?.success === true &&
+      usable?.command === "prompt" &&
+      markerGeneration === evidence.startupGenerationId;
     const sameSession = before?.sessionId === after?.sessionId &&
       before?.sessionFile === after?.sessionFile;
     const failure = projectFailedPreparation({
@@ -672,14 +744,19 @@ export async function projectRollback(result) {
       sameSession,
     });
     preparationObserved = failure.events.includes("candidate-prepared");
-    rollbackHeld = (evidence?.usesExtension ? failure.complete : failedTransition?.success === false) &&
-      usable?.success === true &&
-      sameSession &&
-      currentUsable;
+    oldGenerationUsable = currentUsable;
+    preflightOnly = evidence?.usesExtension !== true;
+    rollbackHeld = evidence?.usesExtension === true
+      ? failure.complete
+      : failedTransition?.success === false && sameSession;
     partialPublication = rollbackHeld ? false : null;
+    regressionReference = preflightOnly && terminal && rollbackHeld && cleanupComplete
+      ? regressionReferences[variant]
+      : null;
     order = ["prepare", "reject", "reuse-current"];
-    final = "current-generation";
+    final = preflightOnly ? "covered-by-rust-regression" : "current-generation";
   } else if (evidence?.usesExtension) {
+    restartObserved = restartedProcess && evidence.restartPrepared === true;
     const phases = ["reload", "new", "resume", "fork"];
     const phaseAfter = Object.fromEntries(phases.map((phase) => [
       phase,
@@ -696,7 +773,7 @@ export async function projectRollback(result) {
       phases: [{
         phase: "restart",
         publishedBefore: null,
-        held: { prepared: evidence.restartSource },
+        held: { prepared: restartObserved ? evidence.restartSource : undefined },
         publishedAfter: before?.sessionFile,
       }, ...phases.map((phase, index) => ({
         phase,
@@ -716,6 +793,7 @@ export async function projectRollback(result) {
       resume?.success === true &&
       fork?.success === true &&
       responseOrder.join("\0") === ["prompt", "new_session", "switch_session", "fork"].join("\0") &&
+      restartObserved &&
       publication.complete &&
       publication.coversRequiredOrder &&
       basename(before?.sessionFile ?? "") === basename(evidence.restartSource) &&
@@ -727,6 +805,7 @@ export async function projectRollback(result) {
     order = publication.order;
     final = "forked-resume-source";
   } else {
+    restartObserved = restartedProcess;
     const newAfter = response(records, variant, "new-after")?.data;
     const resumeAfter = response(records, variant, "resume-after")?.data;
     const forkAfter = response(records, variant, "fork-after")?.data;
@@ -736,6 +815,7 @@ export async function projectRollback(result) {
     rollbackHeld = fresh?.success === true &&
       resume?.success === true &&
       fork?.success === true &&
+      restartObserved &&
       responseOrder.join("\0") === ["new_session", "switch_session", "fork"].join("\0") &&
       newAfter?.sessionFile !== before?.sessionFile &&
       basename(resumeAfter?.sessionFile ?? "") === basename(evidence.source) &&
@@ -747,12 +827,20 @@ export async function projectRollback(result) {
 
   return {
     variant,
-    succeeded: terminal && rollbackHeld && cleanupComplete,
+    succeeded: terminal && rollbackHeld && cleanupComplete && partialPublication !== true &&
+      preflightOnly !== true,
+    regressionReference,
     rollback: {
-      oldGenerationUsable: rollbackHeld,
+      oldGenerationUsable: oldGenerationUsable ?? rollbackHeld,
       partialPublication,
     },
-    transition: { order, final, preparationObserved },
+    transition: {
+      order,
+      final,
+      preparationObserved: preparationObserved ?? null,
+      restartObserved: restartObserved ?? null,
+      preflightOnly: preflightOnly ?? null,
+    },
     cleanup: {
       complete: cleanupComplete,
       observedKinds: cleanup.observedKinds,
