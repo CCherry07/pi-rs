@@ -30,6 +30,7 @@ pub struct Config {
     pub discover_extensions: bool,
     /// CLI-level ceiling that keeps every registered tool inactive for this run.
     pub disable_tools: bool,
+    pub selected_tools: Option<Vec<String>>,
     /// Skip startup operations that may access the network.
     pub offline: bool,
     /// Explicit skill files/directories, retained independently of discovered settings on reload.
@@ -78,6 +79,7 @@ impl Config {
             extensions: Vec::new(),
             discover_extensions: true,
             disable_tools: false,
+            selected_tools: None,
             offline: false,
             explicit_skill_paths: Vec::new(),
             load_mcp_config: true,

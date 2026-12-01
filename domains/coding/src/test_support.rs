@@ -31,6 +31,7 @@ pub(crate) fn app_config(agent_dir: &std::path::Path, model: Option<&str>) -> Co
         extensions: Vec::new(),
         discover_extensions: true,
         disable_tools: false,
+        selected_tools: None,
         offline: false,
         explicit_skill_paths: Vec::new(),
         load_mcp_config: true,

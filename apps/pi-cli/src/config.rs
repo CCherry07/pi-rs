@@ -120,6 +120,15 @@ pub(crate) struct Cli {
     #[arg(long)]
     pub(crate) no_tools: bool,
 
+    /// Comma-separated allowlist of tool names to enable for this run.
+    #[arg(
+        short = 't',
+        long = "tools",
+        value_name = "TOOLS",
+        value_delimiter = ','
+    )]
+    pub(crate) tools: Option<Vec<String>>,
+
     /// Disable startup network operations.
     #[arg(long)]
     pub(crate) offline: bool,
@@ -440,6 +449,13 @@ pub(crate) fn resolve_app_config(cli: &Cli) -> Result<AppConfig, String> {
     // independent when automatic/built-in extensions are disabled.
     config.load_mcp_config = !cli.no_mcp && !cli.no_extensions;
     config.disable_tools = cli.no_tools;
+    config.selected_tools = cli.tools.as_ref().map(|tools| {
+        tools
+            .iter()
+            .map(|name| name.trim().to_string())
+            .filter(|name| !name.is_empty())
+            .collect()
+    });
     config.offline = cli.offline
         || std::env::var("PI_OFFLINE").is_ok_and(|value| {
             value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("yes")
@@ -758,6 +774,7 @@ mod tests {
             no_extensions: false,
             no_mcp: false,
             no_tools: false,
+            tools: None,
             offline: false,
             skills: Vec::new(),
             approve: false,
@@ -1042,5 +1059,15 @@ mod tests {
 
         let list = Cli::try_parse_from(["pi", "list", "--no-approve"]).unwrap();
         assert!(matches!(list.command, Some(CliCommand::List)));
+    }
+
+    #[test]
+    fn tools_flag_parses_comma_separated_allowlist() {
+        let cli = Cli::try_parse_from(["pi", "--tools", "read,grep"]).unwrap();
+        let config = resolve_app_config(&cli).unwrap();
+        assert_eq!(
+            config.selected_tools,
+            Some(vec!["read".to_string(), "grep".to_string()])
+        );
     }
 }

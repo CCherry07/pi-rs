@@ -314,6 +314,8 @@ impl GenerationComponents<'_> {
             .collect::<HashSet<_>>();
         let mut active_tools = if config.disable_tools {
             Vec::new()
+        } else if let Some(selected) = &config.selected_tools {
+            selected.clone()
         } else {
             config
                 .runtime_settings
@@ -323,7 +325,7 @@ impl GenerationComponents<'_> {
         };
         active_tools.retain(|tool| registered_tools.contains(tool));
         let mut seen = active_tools.iter().cloned().collect::<HashSet<_>>();
-        if !config.disable_tools {
+        if !config.disable_tools && config.selected_tools.is_none() {
             for spec in runtime.default_tool_specs() {
                 if !BUILTIN_TOOL_NAMES.contains(&spec.name.as_str())
                     && seen.insert(spec.name.clone())
