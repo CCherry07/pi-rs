@@ -1084,7 +1084,8 @@
         }
       ],
       "fixtures": [
-        "provider-protocols"
+        "model-catalog",
+        "provider-script"
       ],
       "driver": "product",
       "normalizers": [
