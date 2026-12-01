@@ -1,0 +1,60 @@
+# Legacy Pi core conformance
+
+This harness compares current Pi product behavior across the pinned Legacy Pi oracle, the Rust
+standalone CLI, and the Rust Node host. Rust session scenarios use native Pi v4 history. Legacy
+cells use the current history format exposed by the pinned oracle revision declared in
+`manifest.json`.
+
+## Continuous integration
+
+The routine harness gate exercises the current session scenarios and the shared manifest,
+normalization, receipt, sandbox, and lifecycle contracts.
+
+```bash
+node --test conformance/legacy-pi-core/test/{manifest,normalize,receipt,sandbox-process,lifecycle-control,C04-navigation-recovery,C11-lifecycle}.test.mjs
+```
+
+The platform matrix also verifies native v4 import behavior through the owning `pi-session` tests.
+
+```bash
+cargo test --locked -p pi-session --lib history::import::tests::
+cargo test --locked -p pi-session --test current_import
+```
+
+## Product evidence
+
+Capture and formal runs use a clean checkout of the pinned Legacy Pi oracle and the exact product
+artifacts under test. Supply these four artifact arguments.
+
+- `--legacy-dir` points to the clean pinned oracle checkout.
+- `--rust-cli` points to the standalone `pi` executable.
+- `--node-cli` points to the built Node host entry point.
+- `--native-binding` points to the native binding loaded by the Node host.
+
+Run one declared scenario at a time. The receipt directory must be outside the checked-in baseline
+tree.
+
+```bash
+node conformance/legacy-pi-core/drivers/run.mjs formal \
+  --manifest conformance/legacy-pi-core/manifest.json \
+  --scenario C11-02 \
+  --legacy-dir "$LEGACY_PI_DIR" \
+  --rust-cli "$RUST_PI" \
+  --node-cli "$NODE_PI" \
+  --native-binding "$PI_RS_NATIVE_BINDING_UNDER_TEST" \
+  --receipt-dir "$CORE_RECEIPTS/c11-02-formal"
+```
+
+Use `capture` in place of `formal` to produce a review candidate from the pinned oracle. The same
+artifact identity checks apply to both modes.
+
+The current session-spine scenario modules are:
+
+- `C04-05` for session navigation, labels, naming, resume, and fork behavior.
+- `C04-06` for compaction, queues, abort, retry, and recovery reduction.
+- `C11-01` for failed preparation and ordered replacement transitions.
+- `C11-02` for manager and ownership-tree close behavior.
+- `C11-03` for dynamic mutation interleaving and generation cleanup.
+
+Scenario applicability comes from `manifest.json`. Run the platform shard declared there and treat
+every selected cell as requiring a terminal receipt.

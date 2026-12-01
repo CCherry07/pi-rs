@@ -60,6 +60,20 @@ jobs:
       - name: Lint workspace
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+  conformance-harness:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.22.3
+
+      - name: Test current session conformance harness
+        shell: bash
+        run: |
+          node --test conformance/legacy-pi-core/test/{manifest,normalize,receipt,sandbox-process,lifecycle-control,C04-navigation-recovery,C11-lifecycle}.test.mjs
+
   tool-platforms:
     strategy:
       fail-fast: false
@@ -100,7 +114,7 @@ jobs:
         shell: bash
         run: |
           cargo test --locked -p pi-session --lib history::import::tests::
-          cargo test --locked -p pi-session --test legacy_import
+          cargo test --locked -p pi-session --test current_import
 
   node-host:
     runs-on: ubuntu-24.04

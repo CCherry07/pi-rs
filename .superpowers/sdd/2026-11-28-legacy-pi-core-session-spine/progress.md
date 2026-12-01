@@ -3,9 +3,10 @@
 ## Recovery state
 
 - Branch: `feat/legacy-pi-core-conformance`
-- Current HEAD: `dc7205b218c252b205b332d06c9dcbf35114a28e`
+- Task 9A entry HEAD: `5f001b888d8a5b6c313b904b08625b80a53d444e`
 - Ruling: implement only each product's current format, protocol, and behavior. Legacy Pi remains the current behavior and capability oracle. Rust session import and resume accept native v4 only; Legacy formal cells use coding-agent's current v3 only for the Legacy endpoint. Cost if wrong: historical files require external conversion before use.
 - Ruling: Tasks 1–3 remain deferred while the session spine proceeds through Tasks 4–9. Cost if wrong: their provider/tool acceptance arrives after the lifecycle tranche.
+- Ruling: Task 9 proceeds in two stages. Stage 9A gates native v4 import and the implemented session-spine harness in routine CI. Product baseline shards follow the stable group CLI and reviewed hash-bound oracle captures. Cost if wrong: current session regressions gain routine coverage before the broader product matrix is available.
 
 ## Interface scan
 
@@ -71,6 +72,9 @@
 - Working-tree change detection ran as `node .gitnexus/run.cjs detect-changes --scope all --repo .` against worktree and index commit `53d761f91758a8c121105a7236bd8ad6bad98408`. It completed without partial or truncated flags and reported 5 files, 43 symbols, 586 processes, and critical risk. Exact searches limit the production callers to the product driver, formal runner, and dynamically selected C11-01 scenario exports. TypeScript handlers parsed from extension source strings account for part of the unrelated flow expansion.
 - Final change detection after the Task 8 report and progress updates reported 7 files, 27 symbols, 597 processes, and critical risk without partial or truncated flags. The same exact caller map and focused executable gates cover the changed production seams.
 
-## Next task
+## Task 9 current session spine gate
 
-- Task 9 consumes the terminal C11 receipts and platform applicability in the CI gate.
+- Stage 9A updates the platform import gate to `current_import` and adds an Ubuntu harness job for manifest, normalization, receipt, sandbox, lifecycle, C04 navigation/recovery, and C11 lifecycle coverage.
+- `conformance/legacy-pi-core/README.md` records the current-format boundary, routine commands, artifact identity inputs, and the implemented C04/C11 product scenarios.
+- Stage 9A gates passed with 309 Node harness tests, 8 focused history import tests, 11 `current_import` integration tests, and `git diff --check`.
+- Product baseline shards remain the next Task 9 stage. They consume the stable group CLI and reviewed hash-bound captures for each declared platform cohort.
