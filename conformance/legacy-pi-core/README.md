@@ -7,11 +7,11 @@ cells use the current history format exposed by the pinned oracle revision decla
 
 ## Continuous integration
 
-The routine harness gate exercises the current session scenarios and the shared manifest,
-normalization, receipt, sandbox, and lifecycle contracts.
+The routine harness gate exercises the session-spine scenarios (`C02`, `C03`, `C04`, `C11`) and the
+shared manifest, normalization, receipt, sandbox, and lifecycle contracts.
 
 ```bash
-node --test conformance/legacy-pi-core/test/{manifest,normalize,receipt,sandbox-process,lifecycle-control,C04-navigation-recovery,C11-lifecycle}.test.mjs
+env -u PI_RS_NATIVE_BINDING node --test --test-concurrency=1 conformance/legacy-pi-core/test/{manifest,normalize,receipt,sandbox-process,lifecycle-control,C02-agent-turn,C03-tools,C04-persistence,C04-navigation-recovery,C11-lifecycle}.test.mjs
 ```
 
 The platform matrix also verifies native v4 import behavior through the owning `pi-session` tests.
@@ -50,6 +50,9 @@ artifact identity checks apply to both modes.
 
 The current session-spine scenario modules are:
 
+- `C02-02` through `C02-04` for serial/parallel tool continuation, provider failure/retry classification, cancellation, and context overflow.
+- `C03-01` through `C03-04` for filesystem mutation and path forms, search ordering/context/truncation, shell lifecycle and cleanup, and image normalization.
+- `C04-01` through `C04-03` for lazy materialization, interrupted assistant and dangling tool-pair repair, and direct native v4 reopen.
 - `C04-05` for session navigation, labels, naming, resume, and fork behavior.
 - `C04-06` for compaction, queues, abort, retry, and recovery reduction.
 - `C11-01` for failed preparation and ordered replacement transitions.

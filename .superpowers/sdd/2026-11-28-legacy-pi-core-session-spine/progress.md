@@ -103,4 +103,14 @@
 - Owning Rust regressions were observed RED and fixed in `crates/pi-session/src/history/projection.rs` and `crates/pi-session/src/runtime/lifecycle.rs`, keeping interrupted assistant entries in history/runtime state while omitting them from provider projection.
 - C04-03 exercises direct native v4 reopen via `switch_session`, proving retained path, restored model (`fixture-model-alt`) and thinking level (`high`), preserved unknown wire extensions and custom entries on disk and in `get_entries`, and strictly monotonic continuation from `nextSequence`.
 - Fresh gates passed: `pi-session --lib` 243/243, `boundaries` 15/15, `compaction_recovery` 16/16, `system_history` 1/1, `C04-persistence.test.mjs` 5/5, `manifest.test.mjs` 19/19, `cargo clippy -p pi-session --all-targets -- -D warnings`, `cargo fmt --all -- --check`, and `git diff --check`.
-- Task 3: complete.
+- Task 3: complete (product fix commit `455f3f8`, conformance suite commit `a27fa60`).
+
+## Task 9B session-spine tranche gate
+
+- Updated `.github/workflows/ci.yml` (`conformance-harness`) to install the pinned Rust toolchain with `rust-cache` and run the complete session-spine conformance test suite serially (`--test-concurrency=1`, preventing concurrent `cargo build -p pi-cli` relink digest races across test files) covering `manifest`, `normalize`, `receipt`, `sandbox-process`, `lifecycle-control`, `C02-agent-turn`, `C03-tools`, `C04-persistence`, `C04-navigation-recovery`, and `C11-lifecycle`.
+- Updated `conformance/legacy-pi-core/README.md` with the complete session-spine scenario list (`C02-02..04`, `C03-01..04`, `C04-01..03`, `C04-05..06`, `C11-01..03`) and routine CI command.
+- Complete Node conformance harness gate passed: 341/341 tests (0 failures, 0 skipped).
+- Tri-endpoint comparison (`legacy-node` at `2126569de40d5595dd3f41f7af126001f04c1de0`, rebuilt `rust-standalone`, rebuilt `rust-node` NAPI binding) on `C04-01..03`:
+  - `C04-02` (`interrupted-assistant-repair`, `interrupted-tool-pair-repair`) and `C04-03` (`native-v4-reopen`): 100% identical semantic projection across all three endpoints.
+  - `C04-01` (`lazy-materialization`): `rust-standalone` and `rust-node` match identically (`materializedBeforeAssistantEnd: false`, matching `AGENTS.md` and `docs/architecture.md` first-assistant materialization invariant), while pinned Legacy (`2126569d`, PR #10000) sets `materializedBeforeAssistantEnd: true` (materializing on first user message). Surfaced explicitly as a candidate product divergence rather than normalized away.
+  - Note: untracked `codex-session-01a227ad-0f27-70c0-982d-bc5c64e1149c.md` in the worktree root causes strict clean-worktree `formal` runs to see `dirty: true`; preserved untouched as user-supplied session history.

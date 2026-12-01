@@ -65,14 +65,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Install pinned Rust toolchain
+        run: rustup show
+
+      - uses: Swatinem/rust-cache@v2
+
       - uses: actions/setup-node@v4
         with:
           node-version: 22.22.3
 
-      - name: Test current session conformance harness
+      - name: Test current session spine conformance harness
         shell: bash
         run: |
-          node --test conformance/legacy-pi-core/test/{manifest,normalize,receipt,sandbox-process,lifecycle-control,C04-navigation-recovery,C11-lifecycle}.test.mjs
+          env -u PI_RS_NATIVE_BINDING node --test --test-concurrency=1 conformance/legacy-pi-core/test/{manifest,normalize,receipt,sandbox-process,lifecycle-control,C02-agent-turn,C03-tools,C04-persistence,C04-navigation-recovery,C11-lifecycle}.test.mjs
 
   tool-platforms:
     strategy:
