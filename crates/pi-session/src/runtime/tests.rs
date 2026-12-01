@@ -1236,7 +1236,7 @@ async fn queued_command_restores_the_original_text_after_process_recovery() {
 }
 
 #[tokio::test]
-async fn new_session_is_saved_only_after_the_first_assistant_message() {
+async fn new_session_is_saved_only_after_the_first_conversation_message() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("sessions/session.jsonl");
     let session = AgentSession::create(
@@ -1254,11 +1254,21 @@ async fn new_session_is_saved_only_after_the_first_assistant_message() {
         .await
         .unwrap();
     assert!(!path.exists());
+    assert!(!session.store().is_materialized());
     assert_eq!(
         session.snapshot().agent.messages.as_ref(),
         &session.history().context().unwrap().runtime_messages()
     );
     assert!(!session.snapshot().agent.messages.is_empty());
+
+    // Materializes on the first user message (matching Legacy Pi PR #10000) so the prompt
+    // survives on disk even if the first turn never finishes.
+    session
+        .activity
+        .message_ended(&Message::User(UserMessage::text("user first", 1)), None)
+        .unwrap();
+    assert!(path.exists());
+    assert!(session.store().is_materialized());
 
     session.prompt("hello").await.unwrap();
 

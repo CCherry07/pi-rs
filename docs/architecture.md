@@ -107,7 +107,7 @@ shell executor and use `GenericCompactionPolicy`; `domains/coding/src/session` s
 `CodingShellExecutor` and `CodingCompactionPolicy`, including shell defaults, Coding summary text,
 and read/write/edit tracking. The shell request/result types and old `bashExecution` projections
 remain readable for Pi wire compatibility. Shell execution still records the submitted command,
-respects the session operation gate and does not materialize a new log before an assistant response.
+respects the session operation gate and does not materialize a new log before a user or assistant message.
 Coding selects `pi_shell::execute_user_shell` for user-shell execution. Its private capture policy
 applies Pi's streaming ANSI/control/interlinear and carriage-return sanitization before callbacks,
 tail capture, and full-output persistence; rolling user buffers count UTF-16 units. Built-in bash
@@ -222,7 +222,7 @@ through text preprocessing, and takes the activity gate when an asynchronous cus
 wait. Background deliveries retain their originating generation and report failures as semantic
 plugin notices. The Plugin Adapter only converts capability options and errors.
 
-The decomposition preserves lazy first-assistant materialization, shared in-memory logs across
+The decomposition preserves lazy first-conversation-message materialization, shared in-memory logs across
 reload, shutdown-hook checkpoint writes, ordered lifecycle hooks, and assistant/tool-result
 pairing before the next provider request. History performs pure interrupted-state reduction;
 Session Runtime applies accepted recovery writes. It does not replay external tool side effects.
@@ -232,7 +232,7 @@ Session Runtime applies accepted recovery writes. It does not replay external to
 exposes it as `--no-session`. Memory journals validate and reduce the same v4 mutations but never
 materialize a file. Their internal path remains a routing identity. New-session replacements,
 reloads and forks preserve that mode. Explicitly opening saved history selects its persistent
-store. A deferred persistent draft still cannot be forked until its first assistant response.
+store. A deferred persistent draft still cannot be forked until it materializes on its first user or assistant message.
 
 ## Workspace
 
@@ -253,7 +253,7 @@ Native v4 headers retain `cwd` as a compatibility projection and store the compl
 in `metadata["pi-rs.workspace"]`; optional `metadata["pi-rs.project"]` records the Project ID.
 Only missing workspace metadata falls back to cwd. Invalid metadata or a mismatched execution
 directory is rejected. Resume, fork, and native export/import retain the saved environment even
-after the Project has been edited or removed. Lazy first-assistant persistence is unchanged.
+after the Project has been edited or removed. Lazy first-conversation-message persistence is unchanged.
 
 Generation requests carry a WorkspaceSnapshot and factories must preserve it. Runtime preparation,
 plugin capabilities, tool argument preparation/execution, provider callbacks, and session callbacks

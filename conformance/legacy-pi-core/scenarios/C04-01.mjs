@@ -209,7 +209,7 @@ export async function projectLazyMaterialization(result) {
     v4.strictlyIncreasingSequence === true &&
     v4.lanes.includes("main")
   );
-  const preAssistantHealthy = !isRust || materializedBeforeAssistantEnd === false;
+  const preAssistantHealthy = materializedBeforeAssistantEnd === true;
 
   const succeeded = healthy &&
     quitState?.success === true &&

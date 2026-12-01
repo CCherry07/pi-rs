@@ -95,9 +95,9 @@ claiming Pi compatibility; do not implement from memory or from an older Pi shap
 
 - Preserve the Pi v4 JSONL schema, shared mutation sequence, tree/lane semantics, and provider
   projection rules. Unknown agent-message wire extensions must survive replay.
-- A new `AgentSession` exists in memory immediately, but its JSONL file materializes only after the
-  first assistant `message_end`. Quit-before-response and shell-only use leave no resume entry.
-  Reloading an unsaved session reuses its in-memory log; an unsaved session cannot be forked.
+- A new `AgentSession` exists in memory immediately, and its JSONL file materializes on the first
+  user or assistant message (`message_end`). Quit-before-prompt and shell-only use leave no resume
+  entry. Reloading an unsaved session reuses its in-memory log; an unsaved session cannot be forked.
 - Persist every assistant tool call with its matching tool result before the next provider request.
   Recovery and context projection must never emit a dangling tool call.
 - Session plugins receive lifecycle events; executable plugin code and resources are rebuilt, not

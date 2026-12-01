@@ -585,15 +585,17 @@ impl SessionActivity {
                 (self.store.append_shared_session_record(entry)?, None)
             }
         };
-        if let Message::Assistant(message) = message {
+        if matches!(message, Message::User(_) | Message::Assistant(_)) {
             self.store.materialize()?;
-            if !matches!(
+        }
+        if let Message::Assistant(message) = message
+            && !matches!(
                 message.stop_reason,
                 pi_core::StopReason::Error | pi_core::StopReason::Length
-            ) {
-                self.overflow_recovery_attempted
-                    .store(false, Ordering::Release);
-            }
+            )
+        {
+            self.overflow_recovery_attempted
+                .store(false, Ordering::Release);
         }
         Ok(MessageCommit {
             entry,

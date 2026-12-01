@@ -149,7 +149,7 @@ test("C04-01 keeps quit-before-response and shell-only unsaved and materializes 
     assert.equal(projected.shellOnly.materialized, false);
     assert.equal(projected.shellOnly.commandSucceeded, true);
     assert.equal(projected.firstResponse.materializedBeforePrompt, false);
-    assert.equal(projected.firstResponse.materializedBeforeAssistantEnd, false);
+    assert.equal(projected.firstResponse.materializedBeforeAssistantEnd, true);
     assert.equal(projected.firstResponse.materializedAfterAssistantEnd, true);
     const v4Doc = await inspectLazyMaterializationDocument("rust-standalone");
     assert.equal(v4Doc.nativeV4.headerVersion, 4);
