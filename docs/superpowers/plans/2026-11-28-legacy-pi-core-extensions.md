@@ -10,6 +10,8 @@
 
 **Spec:** `docs/superpowers/specs/2026-11-28-legacy-pi-core-scenario-conformance-design.md`
 
+> **Baseline note (2026-12-01):** `packages/pi/test/` already provides comprehensive unit/protocol coverage (`extension-*.test.ts`, `raw-protocol.test.ts`, `native-bridge.smoke.ts`). Keep C07 focused on thin real-product dual comparison and end-to-end lifecycle/cleanup rather than duplicating host unit tests.
+
 ## Global Constraints
 
 - Inherit the master and completed earlier tranche interfaces.

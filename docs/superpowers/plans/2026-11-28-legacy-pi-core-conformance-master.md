@@ -44,15 +44,17 @@
 
 Execute the plans in this exact order. A tranche may be reviewed and merged independently, but the next tranche consumes the committed interfaces of all earlier tranches.
 
-| Tranche | Plan | Required deliverable | Acceptance boundary |
-| --- | --- | --- | --- |
-| 1 | `2026-11-28-legacy-pi-core-foundation.md` | Manifest, schemas, artifacts, sandbox/process control, receipt/normalizer engine, C02-01 smoke | 47 definitions validate; routine baseline and formal same-run modes cannot be confused |
-| 2 | `2026-11-28-legacy-pi-core-session-spine.md` | C02–C04, C03 tools, C11 lifecycle, native v4 resume/import transactions | Session persistence/replacement and process cleanup are reliable enough for later groups |
-| 3 | `2026-11-28-legacy-pi-core-composition.md` | C01, C05, C06 | Configuration/trust, provider/auth protocol families, prompts/context/skills are evidenced |
-| 4 | `2026-11-28-legacy-pi-core-extensions.md` | C07 | Node/NAPI extension lifecycle and standalone rejection are evidenced |
-| 5 | `2026-11-28-legacy-pi-core-mcp.md` | C08 and OAuth-store interoperability | Static/dynamic MCP, HTTP recovery, auth, and cleanup are evidenced |
-| 6 | `2026-11-28-legacy-pi-core-frontends.md` | C09, C10, ACP additive gate | Real print/NDJSON/RPC/PTY products and terminal restoration are evidenced |
-| 7 | `2026-11-28-legacy-pi-core-release-gate.md` | C12, divergence register, CI matrix, formal clean-commit report | All required cells are `D` or common-contract `D` plus approved `P`; no Blocked/Failed |
+| Tranche | Plan | Required deliverable | Acceptance boundary | Status (2026-12-01) |
+| --- | --- | --- | --- | --- |
+| 1 | `2026-11-28-legacy-pi-core-foundation.md` | Manifest, schemas, artifacts, sandbox/process control, receipt/normalizer engine, C02-01 smoke | 47 definitions validate; routine baseline and formal same-run modes cannot be confused | Core engine done (Tasks 1–6); `C02-01.mjs` and `scripts/check-legacy-pi-core.mjs` wrapper remain |
+| 2 | `2026-11-28-legacy-pi-core-session-spine.md` | C02–C04, C03 tools, C11 lifecycle, native v4 resume/import transactions | Session persistence/replacement and process cleanup are reliable enough for later groups | **Complete** (`15/15` scenarios, `341/341` harness tests, `C04-01` aligned to Legacy first-user-message materialization, `main` merged) |
+| 3 | `2026-11-28-legacy-pi-core-composition.md` | C01, C05, C06 | Configuration/trust, provider/auth protocol families, prompts/context/skills are evidenced | **Next active tranche** |
+| 4 | `2026-11-28-legacy-pi-core-extensions.md` | C07 | Node/NAPI extension lifecycle and standalone rejection are evidenced | Pending (reuse existing `packages/pi/test/` host & raw-protocol coverage) |
+| 5 | `2026-11-28-legacy-pi-core-mcp.md` | C08 and current OAuth-store behavior | Static/dynamic MCP, HTTP recovery, auth, and cleanup are evidenced | Pending (simplified: greenfield/current-behavior-only, no legacy `servers`/URL-only migration; builds on `main`'s `pi-owned` MCP transports) |
+| 6 | `2026-11-28-legacy-pi-core-frontends.md` | C09, C10, ACP additive gate | Real print/NDJSON/RPC/PTY products and terminal restoration are evidenced | Pending (reuse `packages/pi/test/ui-runtime.pty.py` & `requirements-pty.txt`) |
+| 7 | `2026-11-28-legacy-pi-core-release-gate.md` | C12, divergence register, CI matrix, formal clean-commit report | All required cells are `D` or common-contract `D` plus approved `P`; no Blocked/Failed | Pending (version authority already aligned to `2.0.0` in `2b42de1`) |
+
+> **Current-behavior-only ruling (2026-12-01):** `pi-rs` is a greenfield project that aligns with `legacy/pi`'s latest behavior and capabilities only. Do not implement historical config/storage format migrations or legacy compatibility layers in any remaining tranche. Until `scripts/check-legacy-pi-core.mjs` is added, invoke `conformance/legacy-pi-core/drivers/run.mjs` directly.
 
 ## Shared Interfaces Frozen by Tranche 1
 

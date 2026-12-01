@@ -10,6 +10,8 @@
 
 **Spec:** `docs/superpowers/specs/2026-11-28-legacy-pi-core-scenario-conformance-design.md`
 
+> **Baseline note (2026-12-01):** Reuse existing `packages/pi/test/ui-runtime.pty.py`, `packages/pi/test/requirements-pty.txt`, `rpc-interop.smoke.ts`, and `rpc-ui-oracle.test.ts` where applicable instead of rebuilding parallel PTY/RPC unit harnesses.
+
 ## Global Constraints
 
 - Inherit the master and all completed prior tranche constraints.

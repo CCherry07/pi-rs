@@ -4,6 +4,8 @@
 
 **Goal:** Add C02–C04 and C11 acceptance, including coding tools and native v4 resume/import transactions, so later product scenarios can rely on deterministic persistence, replacement, cancellation, and cleanup.
 
+**Status (2026-12-01):** Complete (`15/15` scenario modules implemented and gated in `.github/workflows/ci.yml`; `341/341` Node harness tests passing; `C04-01` lazy materialization aligned with Legacy Pi's first user/assistant message rule in `a916701`; `main` merged in `cb1d670d`).
+
 **Architecture:** Extend the Foundation scenario/fixture library with scripted provider states, filesystem/process probes, and deterministic lifecycle barriers. Session History owns one staged native v4 import transaction, explicit import publishes it through prepared replacement, and normal resume opens the selected native v4 path directly. Vertical failures trigger focused regressions in `pi-agent`, tool plugins, `pi-session`, or `MultiSessionManager`; scenario-specific workarounds are forbidden.
 
 **Tech Stack:** Rust 2024, Tokio, `pi-agent`, `pi-session`, coding tool plugins, Node conformance drivers, local scripted providers and child processes.
@@ -132,7 +134,7 @@ Capture the pinned Legacy C03 group, review raw side effects, add semantic captu
 
 - [ ] **Step 1: Write failing persistence tests**
 
-Assert no JSONL before first assistant `message_end`; shell-only and quit-before-response remain unsaved; assistant tool call and matching result persist before the next provider request; interruption recovery never projects a dangling call; direct v4 reopen retains path, entries, model/configuration, unknown extension data, and next sequence.
+Assert no JSONL before first user or assistant message; shell-only and quit-before-prompt remain unsaved; assistant tool call and matching result persist before the next provider request; interruption recovery never projects a dangling call; direct v4 reopen retains path, entries, model/configuration, unknown extension data, and next sequence.
 
 - [ ] **Step 2: Run desired-red**
 

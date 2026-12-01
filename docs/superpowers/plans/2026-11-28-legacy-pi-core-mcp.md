@@ -2,9 +2,9 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Add C08 acceptance for configured and extension MCP servers, HTTP/session/recovery authority, OAuth flow and disk interoperability, dynamic publication, and complete cleanup.
+**Goal:** Add C08 acceptance for configured and extension MCP servers, HTTP/session/recovery authority, current OAuth flow and credential-store durability, dynamic publication, and complete cleanup.
 
-**Architecture:** Local stdio, Streamable HTTP, SSE, and authorization fixtures expose deterministic barriers and protocol transcripts. Existing `pi-plugin-mcp` transport/recovery tests remain the exhaustive owning seam; C08 drives the real standalone and Node/NAPI products. OAuth interoperability first records a bidirectional corpus against the pinned Legacy store, then gives Rust a shared Legacy-compatible disk codec and lock protocol while retaining stronger atomic writes and explicit recovery evidence.
+**Architecture:** Local stdio, Streamable HTTP, SSE, and authorization fixtures expose deterministic barriers and protocol transcripts. `pi-plugin-mcp` already owns its protocol codec (`protocol/`), peer lifecycle (`peer.rs`), transports (`transport/`), and credential store (`auth/store.rs`) from `main`; C08 stays a thin real-product vertical acceptance layer driving standalone and Node/NAPI products. Align only with Legacy's latest behavior—do not add historical `servers`-envelope or URL-only key migration layers.
 
 **Tech Stack:** Rust `pi-plugin-mcp`, Node conformance fixtures, JSON-RPC/MCP, stdio, HTTP/SSE, local OAuth 2.0/PKCE fixture, file locks and atomic replacement.
 
@@ -21,14 +21,14 @@
 - Extension registrations remain generation/session runtime-local and never write `mcp.json`, settings, or session history.
 - Disk configured entries override normalized extension namespaces and produce visible diagnostics.
 - No real OAuth credential/browser/network is used. Every token and secret is fake and marker-scanned.
-- Do not claim Legacy/Rust can safely share `mcp-auth.json` until Task 5's bidirectional, lock, and crash suite passes or remaining differences have approved `P` records.
+- Current-behavior-only rule (2026-12-01): align with Legacy's latest MCP and OAuth behavior without implementing historical `servers`-envelope or URL-only migration layers.
 
 ## Review Focus
 
 - A delayed old HTTP response must not overwrite a newer active session ID; Task 3 asserts response-opening authority and final store identity.
 - Recovery must never replay a tool side effect even when the first response is ambiguous; Task 3 counts fixture calls and durable results.
-- Sequential and concurrent Legacy/Rust auth-store access must use the same canonical key and mutually visible lock, or sharing remains Blocked; Tasks 4–5 inspect exact files/locks.
-- Killing a store writer must leave either the old or complete new document, never a silently accepted partial credential; Task 5 injects crashes at truncate/write/fsync/rename boundaries where the product controls them.
+- Concurrent OAuth refresh/write access must serialize safely with bounded cancellation and stale-lock recovery; Task 4–5 inspect lock and crash outcomes.
+- Killing a store writer must leave either the old or complete new document, never a silently accepted partial credential; Task 5 injects crashes at write/fsync/rename boundaries.
 - Removing the final extension MCP registration must retire old connections/observers without exposing an empty `/mcp`; Task 7 inventories commands, transports, callbacks, and scopes.
 
 ---
@@ -148,91 +148,16 @@ Expected: no replayed tool call and no leaked tail/session cleanup.
 
 Commit harness as `test(conformance): cover MCP HTTP recovery`; commit each owning fix separately.
 
-## Task 4: Capture a bidirectional Legacy OAuth-store compatibility corpus
+## Task 4–5 (Simplified 2026-12-01): Verify current OAuth credential-store durability and locking
+
+> Historical `servers`-envelope migration, URL-only key takeover, and Legacy `proper-lockfile` disk-sharing tasks were retired under the greenfield/current-behavior-only rule. `plugins/features/pi-plugin-mcp/src/auth/store.rs` and `auth/refresh.rs` already exist on `main`.
 
 **Files:**
-- Create: `conformance/legacy-pi-core/fixtures/mcp/auth-store-legacy.mjs`
-- Create: `conformance/legacy-pi-core/fixtures/mcp/auth-store-corpus.json`
-- Create: `conformance/legacy-pi-core/test/mcp-auth-store-corpus.test.mjs`
-- Create: `plugins/features/pi-plugin-mcp/tests/fixtures/auth-store/` reviewed JSON fixtures
+- Inspect/modify only on observed failure: `plugins/features/pi-plugin-mcp/src/auth/store.rs`, `plugins/features/pi-plugin-mcp/src/auth/refresh.rs`, `plugins/features/pi-plugin-mcp/src/auth/store_tests.rs`
+- Create if needed: `plugins/features/pi-plugin-mcp/tests/auth_store_durability.rs`
 
-**Interfaces:**
-- Produces corpus operations: empty load, namespaced save/load/remove, same-URL/different-name isolation, URL-only takeover, client registration, tokens/expiry, pending PKCE state, refresh replacement, unrelated/unknown field preservation, malformed/oversized input, concurrent writer, and killed writer.
-
-- [ ] **Step 1: Write failing corpus-generation tests**
-
-Invoke the pinned Legacy `McpOAuthCredentialStore` through its source resolver/test runtime and assert exact before/after JSON, normalized key, visible state, lock path, exit, and source hash. The test must fail when Legacy SHA differs.
-
-- [ ] **Step 2: Verify desired-red**
-
-Run with explicit pinned checkout: `node --test conformance/legacy-pi-core/test/mcp-auth-store-corpus.test.mjs`
-
-Expected: FAIL because corpus runner/data are missing.
-
-- [ ] **Step 3: Implement read-only oracle runner and capture corpus**
-
-Do not modify Legacy source. Record that Legacy's canonical top-level document is a map keyed by `<mcpNamespace(name)>|<canonical URL>`, with the older URL-only key eligible for one atomic takeover under its lock. Preserve raw JSON and lock observations.
-
-- [ ] **Step 4: Review and copy deterministic fixtures**
-
-Redact only token values with stable fixture markers that remain valid fake tokens. Commit corpus with oracle SHA and generator hash; no Rust compatibility claim is made yet.
-
-- [ ] **Step 5: Commit**
-
-Commit as `test(mcp): capture legacy OAuth store corpus`.
-
-## Task 5: Make the Rust OAuth store sequentially and concurrently interoperable
-
-**Files:**
-- Create: `plugins/features/pi-plugin-mcp/src/auth/store.rs`
-- Create: `plugins/features/pi-plugin-mcp/src/auth/store/codec.rs`
-- Create: `plugins/features/pi-plugin-mcp/src/auth/store/refresh_lock.rs`
-- Modify: `plugins/features/pi-plugin-mcp/src/auth.rs`
-- Modify: `plugins/features/pi-plugin-mcp/src/auth/refresh.rs`
-- Modify: `plugins/features/pi-plugin-mcp/Cargo.toml`
-- Create: `plugins/features/pi-plugin-mcp/tests/auth_store_interop.rs`
-- Modify: `docs/architecture.md`
-
-**Interfaces:**
-- Public `McpOAuthCredentialStore` constructors/methods remain source-compatible.
-- Private codec produces/consumes canonical Legacy state fields `serverUrl`, `clientInformation`, `tokens`, `tokensExpireAt`, `codeVerifier`, `oauthState`, and `discovery`, while preserving unrelated top-level/state fields.
-- Produces `ServerStore::with_refresh_lock(signal, operation)` with constants `20_000 ms` stale, `25_000 ms` wait, and `100 ms` retry to match the pinned oracle contract.
-
-- [ ] **Step 1: Run GitNexus impact**
-
-Analyze `McpOAuthCredentialStore`, `ServerStore`, `with_file_document`, `CredentialStore::save`, and refresh callers. Treat UNKNOWN as unresolved and text-search cross-language/NAPI call sites.
-
-- [ ] **Step 2: Write failing Rust interop tests**
-
-For every Task 4 fixture assert Rust read/write is Legacy-readable, Legacy output is Rust-readable, URL-only takeover occurs once, same URL/different names stay isolated, logout targets one identity, unknown unrelated state survives, symlink aliases share a lock, file mode stays protected, malformed/oversized input is explicit and redacted, and current Rust files using the `servers` envelope migrate once without credential loss.
-
-- [ ] **Step 3: Write failing lock/crash tests**
-
-Spawn Rust/Rust and Legacy/Rust writers against one file. Assert mutual exclusion uses Legacy-compatible `<auth-path>.lock`; refresh uses the same hashed lock identity; waiting is cancellable/bounded; killed holder becomes recoverable; Rust-controlled writes leave old-or-new complete JSON after injected write/fsync/rename failure. If pinned Legacy killed-write behavior is weaker, record common compatibility `D` plus a proposed Rust-strength `P`; do not normalize corruption into success.
-
-- [ ] **Step 4: Verify desired-red**
-
-Run: `cargo test --locked -p pi-plugin-mcp --test auth_store_interop -- --nocapture`
-
-Expected: FAIL because the current Rust `servers` envelope and `.mcp-auth.json.lock` file are not Legacy-compatible.
-
-- [ ] **Step 5: Implement codec and lock protocol**
-
-Split storage from OAuth flow. Read both the old Rust envelope and canonical Legacy top-level map; write canonical Legacy shape only. Use canonical URL plus `name.replace('-', '_')` key semantics. Translate rmcp credentials/tokens and the single active PKCE state; reject a second simultaneous pending flow for one identity rather than silently overwriting it. Preserve unknown JSON. Use the same proper-lockfile-compatible lock-directory names; implement heartbeat/stale takeover safely and atomic temp-file `fsync`/rename with parent synchronization where supported.
-
-- [ ] **Step 6: Verify interoperability and broader MCP tests**
-
-```bash
-cargo test --locked -p pi-plugin-mcp --test auth_store_interop -- --nocapture
-cargo test --locked -p pi-plugin-mcp
-cargo clippy --locked -p pi-plugin-mcp --all-targets -- -D warnings
-```
-
-Expected: sequential/bidirectional and declared concurrent cases pass; any unavoidable oracle crash weakness is explicit evidence, not a false green.
-
-- [ ] **Step 7: Commit**
-
-After full workspace gate and GitNexus change detection, commit as `fix(mcp): share legacy OAuth credential format`.
+**Checks:**
+- Namespaced save/load/remove isolation (same URL, different server names), client registration, token expiry, pending PKCE state, concurrent refresh coalescing, bounded/cancellable lock wait, stale-lock recovery, protected file permissions, atomic temp-file/fsync/rename crash safety, and redacted malformed-input errors.
 
 ## Task 6: Implement C08-06 OAuth login/logout/refresh/crash evidence
 
@@ -242,12 +167,12 @@ After full workspace gate and GitNexus change detection, commit as `fix(mcp): sh
 - Modify only on observed failure: `apps/pi-cli/src/mcp_oauth.rs`, `apps/pi-cli/src/mcp_oauth/`, `plugins/features/pi-plugin-mcp/src/auth.rs`, `auth/refresh.rs`
 
 **Interfaces:**
-- Consumes OAuth server fixture and compatible store from Tasks 1/5.
+- Consumes OAuth server fixture and current credential store.
 - Produces login challenge/callback/refresh/logout/store/crash records with token values redacted.
 
 - [ ] **Step 1: Write failing C08-06 tests**
 
-Assert local browser URL/callback and pasted redirect paths, cancellation, client metadata/DCR variant, token save/use, concurrent refresh coalescing, step-up challenge where supported, logout, URL-only migration, Legacy-to-Rust and Rust-to-Legacy reuse, killed refresh holder recovery, and no token marker in any output.
+Assert local browser URL/callback and pasted redirect paths, cancellation, client metadata/DCR variant, token save/use, concurrent refresh coalescing, step-up challenge where supported, logout, killed refresh holder recovery, and no token marker in any output.
 
 - [ ] **Step 2: Verify desired-red**
 

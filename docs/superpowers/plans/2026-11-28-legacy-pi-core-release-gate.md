@@ -13,8 +13,7 @@
 ## Global Constraints
 
 - Inherit all master and preceding tranche constraints.
-- Current dirty-snapshot versions (`Cargo`/Release Please `0.8.6`, npm manifest `2.0.0`, npm lock root `1.0.0`) are evidence of a mismatch, not authority to choose a version.
-- Before changing any version file, the product/release owner must explicitly confirm the canonical version. Record that reviewed value in the Task 2 receipt; otherwise C12-02 remains `Blocked` and no version is rewritten.
+- Version authority resolved (2026-12-01, commit `2b42de1`): product version is unified at **`2.0.0`** across `.release-please-manifest.json`, `Cargo.toml`, `Cargo.lock`, `packages/pi/package.json`, and `packages/pi/package-lock.json` (`packages/pi` `npm test` 171/171 and `release:check` passing). Task 2 now only needs to add `C12-02.mjs` and `C12-release.test.mjs`.
 - Formal workflows may fetch/install exact pinned sources/dependencies during setup, but product scenario execution itself uses only loopback/local fixtures and fake credentials.
 - Routine PR CI uses reviewed captures and cannot issue fresh `D`; the formal workflow executes pinned Legacy live.
 - Baseline-update tooling creates a review diff/artifact only; it never commits or overwrites captures automatically.
