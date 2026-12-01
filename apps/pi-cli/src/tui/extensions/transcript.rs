@@ -3,6 +3,7 @@ use super::super::{App, ShellState, ToolState, TranscriptItem};
 use pi_plugin::UiTranscriptItem;
 use serde_json::json;
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 pub(in crate::tui) fn snapshot(app: &App) -> Vec<UiTranscriptItem> {
     app.transcript.iter().enumerate().filter_map(|(index, item)| {
@@ -30,6 +31,11 @@ pub(in crate::tui) fn snapshot(app: &App) -> Vec<UiTranscriptItem> {
         };
         let mut hash = std::hash::DefaultHasher::new();
         payload.to_string().hash(&mut hash);
-        Some(UiTranscriptItem { index, fingerprint: format!("{:016x}", hash.finish()), payload })
+        let fingerprint = format!("{:016x}", hash.finish());
+        let payload = Arc::from(
+            serde_json::value::to_raw_value(&payload)
+                .expect("transcript payload serializes as raw JSON"),
+        );
+        Some(UiTranscriptItem { index, fingerprint, payload })
     }).collect()
 }

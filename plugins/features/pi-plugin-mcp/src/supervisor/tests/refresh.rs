@@ -17,7 +17,7 @@ use rmcp::{ErrorData, Peer, RoleServer, ServerHandler};
 struct ChangingServer(Arc<ServerState>);
 
 struct ServerState {
-    tools: Mutex<Vec<RemoteTool>>,
+    tools: Mutex<Vec<rmcp::model::Tool>>,
     instructions: Mutex<String>,
     initializes: AtomicUsize,
     lists: AtomicUsize,
@@ -262,9 +262,21 @@ impl ChangingFixture {
     }
 }
 
-fn tool(name: &str, kind: &str) -> RemoteTool {
+fn tool(name: &str, kind: &str) -> rmcp::model::Tool {
     serde_json::from_value(
         json!({"name":name, "inputSchema":{"type":"object","properties":{"value":{"type":kind}}}}),
+    )
+    .unwrap()
+}
+
+fn remote_tool(name: &str, kind: &str) -> RemoteTool {
+    RemoteTool::decode(
+        pi_core::json::parse_raw_value(
+            json!({"name":name, "inputSchema":{"type":"object","properties":{"value":{"type":kind}}}})
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap(),
     )
     .unwrap()
 }
@@ -296,12 +308,7 @@ async fn notification_refresh_uses_existing_transport_and_preserves_frozen_inven
     assert_eq!(original.tools[0].name, "original");
     assert!(Arc::ptr_eq(&original.connection, &replacement.connection));
     assert_eq!(
-        replacement
-            .connection
-            .metadata()
-            .unwrap()
-            .instructions
-            .as_deref(),
+        replacement.connection.metadata().instructions(),
         Some("initial instructions")
     );
     assert_eq!(fixture.state.initializes.load(Ordering::Acquire), 1);

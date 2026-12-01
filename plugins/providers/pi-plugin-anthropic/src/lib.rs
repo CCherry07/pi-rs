@@ -422,7 +422,12 @@ async fn stream_messages(
                         .any(|entry| entry["name"] == name && entry["strict"] == true)
                 })
             });
-        let payload = context.before_provider_request(&signal, body).await?;
+        let payload = messages::raw_payload_adapter::build_request(
+            serde_json::to_vec(&body).map_err(|error| {
+                ProviderError::Failure(format!("failed to encode Anthropic request: {error}"))
+            })?,
+        )?;
+        let payload = context.before_provider_request(&signal, payload).await?;
         let response = post_json_with_provider_hooks(
             transport.as_ref(),
             &context,
@@ -456,12 +461,19 @@ async fn stream_messages(
         disabled = true;
         pi_provider::mark_strict_tool_limits_exceeded(request.session_id.as_deref());
         pi_provider::disable_preferred_strict_tools(&mut request.tools);
-        diagnostic = Some(serde_json::json!({
+        let diagnostic_value = serde_json::json!({
             "type": "anthropic_strict_tools_fallback",
             "timestamp": pi_utils::time::unix_timestamp_ms(),
             "error": {"message": message},
             "details": {"reason": "strict_tool_limits_exceeded"}
-        }));
+        });
+        diagnostic = Some(
+            pi_core::json::parse_raw_value(
+                &serde_json::to_vec(&diagnostic_value)
+                    .expect("provider diagnostic JSON always serializes"),
+            )
+            .expect("serialized provider diagnostic is valid JSON"),
+        );
     };
     if response
         .content_type
@@ -542,6 +554,14 @@ mod tests {
     use pi_provider::{HttpResponse, TransportError};
     use serde_json::Value;
 
+    fn raw(value: &impl serde::Serialize) -> Arc<serde_json::value::RawValue> {
+        pi_core::json::parse_raw_value(&serde_json::to_vec(value).unwrap()).unwrap()
+    }
+
+    fn value(raw: &serde_json::value::RawValue) -> Value {
+        serde_json::from_str(raw.get()).unwrap()
+    }
+
     #[derive(Default)]
     struct CapturedRequest {
         url: String,
@@ -560,7 +580,7 @@ mod tests {
             &self,
             url: &str,
             headers: &BTreeMap<String, String>,
-            body: &Value,
+            body: &std::sync::Arc<serde_json::value::RawValue>,
             _signal: AbortSignal,
         ) -> Result<HttpResponse, TransportError> {
             *self
@@ -569,7 +589,7 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = CapturedRequest {
                 url: url.to_string(),
                 headers: headers.clone(),
-                body: Some(body.clone()),
+                body: Some(serde_json::from_slice(body.get().as_bytes()).unwrap()),
             };
             Ok(HttpResponse {
                 status: 200,
@@ -591,11 +611,11 @@ mod tests {
             &self,
             _: &str,
             _: &BTreeMap<String, String>,
-            body: &Value,
+            body: &std::sync::Arc<serde_json::value::RawValue>,
             _: AbortSignal,
         ) -> Result<HttpResponse, TransportError> {
             let mut requests = self.requests.lock().unwrap();
-            requests.push(body.clone());
+            requests.push(serde_json::from_slice(body.get().as_bytes()).unwrap());
             let rejected = requests.len() == 1;
             let body = if rejected {
                 serde_json::json!({"error":{"type":self.error_type,"message":"Too many strict tools (21)"}}).to_string().into_bytes()
@@ -623,12 +643,12 @@ mod tests {
         policies: &[pi_core::ToolSchemaStrict],
     ) -> ProviderRequest {
         let mut model = ModelSpec::new("anthropic", "claude", "Claude", ANTHROPIC_MESSAGES_API);
-        model.compat = Some(serde_json::json!({"supportsStrictTools":true}));
+        model.compat = Some(raw(&serde_json::json!({"supportsStrictTools":true})));
         ProviderRequest {
             model:model.id.clone(),model_spec:Some(model),system_prompt:String::new(),messages:vec![],
             tools:policies.iter().enumerate().map(|(index, strict)| pi_core::ToolSpec {
                 name:format!("tool_{index}"),label:String::new(),description:String::new(),
-                parameters:serde_json::json!({"type":"object","properties":{"optional":{"type":"string"}}}),
+                parameters:raw(&serde_json::json!({"type":"object","properties":{"optional":{"type":"string"}}})),
                 output_schema:None,constrained_sampling:Some(pi_core::ConstrainedSampling::JsonSchema {strict:*strict}),
                 execution_mode:pi_core::ToolExecutionMode::Parallel,prompt_snippet:None,prompt_guidelines:vec![],
             }).collect(),thinking_level:ThinkingLevel::Off,thinking_budgets:None,max_output_tokens:Some(100),cache_retention:None,headers:BTreeMap::new(),sampling_params:BTreeMap::new(),session_id:session.map(str::to_string),
@@ -762,7 +782,7 @@ mod tests {
 
         let haiku = find("claude-haiku-4-5");
         assert_eq!(
-            haiku.compat.as_ref().unwrap()["forceAdaptiveThinking"],
+            value(haiku.compat.as_ref().unwrap())["forceAdaptiveThinking"],
             Value::Null
         );
         assert!(haiku.thinking_level_map.is_empty());
@@ -777,7 +797,7 @@ mod tests {
             "claude-fable-5",
         ] {
             assert_eq!(
-                find(id).compat.as_ref().unwrap()["forceAdaptiveThinking"],
+                value(find(id).compat.as_ref().unwrap())["forceAdaptiveThinking"],
                 true,
                 "{id}"
             );
@@ -798,18 +818,18 @@ mod tests {
         );
         for id in ["claude-opus-4-7", "claude-opus-4-8", "claude-opus-5"] {
             assert_eq!(
-                find(id).compat.as_ref().unwrap()["supportsTemperature"],
+                value(find(id).compat.as_ref().unwrap())["supportsTemperature"],
                 false,
                 "{id}"
             );
         }
         assert_eq!(
-            find("claude-opus-5").compat.as_ref().unwrap()["allowedFallbackModels"],
+            value(find("claude-opus-5").compat.as_ref().unwrap())["allowedFallbackModels"],
             Value::Null
         );
         assert_eq!(find("claude-fable-5").thinking_level_map["off"], None);
         assert_eq!(
-            find("claude-fable-5").compat.as_ref().unwrap()["allowedFallbackModels"][0]["model"],
+            value(find("claude-fable-5").compat.as_ref().unwrap())["allowedFallbackModels"][0]["model"],
             "claude-opus-4-8"
         );
     }

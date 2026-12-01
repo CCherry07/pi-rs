@@ -8,7 +8,7 @@ use axum::response::IntoResponse;
 use pi_core::{AbortHandle, ContentBlock, ToolExecutionMode, ToolResult};
 use pi_plugin::{FrozenRegistries, RegistriesBuilder, ToolContext, ToolError, ToolUpdateSink};
 use pi_plugin_mcp::{McpLibrary, McpServerConfig, McpToolSet};
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 use tokio::sync::Notify;
 
 const RESOURCE_TOOLS: [&str; 3] = [
@@ -243,10 +243,18 @@ async fn execute(
     tool.execute(
         ToolContext::standalone(std::env::temp_dir(), AbortHandle::new().1),
         "resource-call".into(),
-        input,
+        raw_json(input),
         updates,
     )
     .await
+}
+
+fn raw_json(value: Value) -> Arc<RawValue> {
+    Arc::from(serde_json::value::to_raw_value(&value).expect("test values serialize as JSON"))
+}
+
+fn json_value(value: &RawValue) -> Value {
+    serde_json::from_str(value.get()).expect("tool output details contain valid JSON")
 }
 
 fn payload(result: &ToolResult) -> Value {
@@ -296,7 +304,7 @@ async fn resources_only_server_exposes_paged_tools_and_projects_read_contents() 
         payload(&first),
         json!({"server":"docs","resources":[{"server":"docs","uri":"doc://first","name":"first"}],"nextCursor":"next"})
     );
-    assert_eq!(first.details, Some(payload(&first)));
+    assert_eq!(json_value(first.details.as_ref().unwrap()), payload(&first));
     let second = execute(
         &registry,
         "list_mcp_resources",
@@ -365,7 +373,7 @@ async fn resources_only_server_exposes_paged_tools_and_projects_read_contents() 
         .expect("binary file path");
     assert_eq!(fs::read(saved).unwrap(), [0, 1]);
     fs::remove_file(saved).unwrap();
-    let details = result.details.unwrap();
+    let details = json_value(&result.details.unwrap());
     assert_eq!(details["server"], "docs");
     assert_eq!(details["uri"], "ui://explicit");
     assert!(details["contents"][0].get("_meta").is_none());
@@ -634,7 +642,7 @@ async fn resource_timeout_and_abort_cancel_remote_reads() {
             tool.execute(
                 ToolContext::standalone(std::env::temp_dir(), signal),
                 "read".into(),
-                json!({"server":"docs","uri":"doc://wait"}),
+                raw_json(json!({"server":"docs","uri":"doc://wait"})),
                 updates,
             )
             .await

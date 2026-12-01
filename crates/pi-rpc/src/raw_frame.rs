@@ -1,89 +1,44 @@
-//! Private Stage 2 Pi RPC frame codec.
-//!
-//! `rpc::handle_line`, `rpc::dispatch`, `RpcOutput`, and the UI bridge remain
-//! deliberately unwired until the Task 11 compatibility atom.
+//! Pi RPC input and output frame codec.
 
-use std::borrow::Cow;
 use std::fmt::{Display, Formatter};
 use std::io::BufRead;
-use std::time::{Duration, Instant};
+use std::sync::Arc;
 
-use pi_core::json::{
-    JsonBudget, JsonDocument, JsonError, JsonKind, JsonPolicy, JsonWriter, read_json_line,
-};
+use pi_core::json::{JsonError, JsonKind, parse_raw_value};
+use serde::de::{IgnoredAny, MapAccess, Visitor};
+use serde::ser::SerializeMap;
+use serde::{Deserializer, Serialize, Serializer};
+use serde_json::value::RawValue;
 
-pub(crate) const MIB: u64 = 1024 * 1024;
-
-static RPC_INPUT_LINE: JsonPolicy = JsonPolicy::new(
-    "rpc.raw.physical-input-line",
-    64 * MIB,
-    64 * MIB,
-    Duration::from_secs(30),
-);
-static RPC_VALUE: JsonPolicy =
-    JsonPolicy::new("rpc.raw.value", 512 * MIB, 0, Duration::from_secs(30));
-static RPC_OUTPUT: JsonPolicy = JsonPolicy::new(
-    "rpc.raw.complete-output-frame",
-    512 * MIB,
-    512 * MIB,
-    Duration::from_secs(30),
-);
-
-#[derive(Clone, Copy)]
-pub(crate) struct RawRpcPolicies {
-    physical_line: &'static JsonPolicy,
-    value: &'static JsonPolicy,
-    output: &'static JsonPolicy,
-}
-
-impl RawRpcPolicies {
-    pub(crate) const fn injected(
-        physical_line: &'static JsonPolicy,
-        value: &'static JsonPolicy,
-        output: &'static JsonPolicy,
-    ) -> Self {
-        Self {
-            physical_line,
-            value,
-            output,
-        }
-    }
-
-    const fn standard() -> Self {
-        Self::injected(&RPC_INPUT_LINE, &RPC_VALUE, &RPC_OUTPUT)
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct RawRpcLimits {
-    pub(crate) physical_input_line_bytes: u64,
-    pub(crate) output_frame_bytes: u64,
-}
-
-/// One validated Pi RPC command/event envelope.
 #[derive(Clone, Debug)]
-pub(crate) struct RpcFrame(JsonDocument);
+pub(crate) struct RpcFrame(Arc<RawValue>);
 
 impl RpcFrame {
     pub(crate) fn as_bytes(&self) -> &[u8] {
-        self.0.as_document_bytes()
+        self.0.get().as_bytes()
     }
 
-    pub(crate) fn document(&self) -> &JsonDocument {
+    pub(crate) fn document(&self) -> &Arc<RawValue> {
         &self.0
     }
 }
 
 #[derive(Clone, Debug)]
 pub(crate) enum RpcRequestId {
-    String(JsonDocument),
-    Number(JsonDocument),
+    String(Arc<RawValue>),
+    Number(Arc<RawValue>),
 }
 
 impl RpcRequestId {
     pub(crate) fn as_bytes(&self) -> &[u8] {
         match self {
-            Self::String(value) | Self::Number(value) => value.as_value_bytes(),
+            Self::String(value) | Self::Number(value) => value.get().as_bytes(),
+        }
+    }
+
+    pub(crate) fn document(&self) -> &Arc<RawValue> {
+        match self {
+            Self::String(value) | Self::Number(value) => value,
         }
     }
 }
@@ -92,7 +47,7 @@ impl RpcRequestId {
 pub(crate) enum DecodedRpcCommand {
     Prompt {
         message: String,
-        images: Option<JsonDocument>,
+        images: Option<Arc<RawValue>>,
         streaming_behavior: Option<String>,
     },
     Unknown,
@@ -110,15 +65,12 @@ impl DecodedRpcFrame {
     pub(crate) fn frame(&self) -> &RpcFrame {
         &self.frame
     }
-
     pub(crate) fn command_type(&self) -> &str {
         &self.command_type
     }
-
     pub(crate) fn id(&self) -> Option<&RpcRequestId> {
         self.id.as_ref()
     }
-
     pub(crate) fn command(&self) -> &DecodedRpcCommand {
         &self.command
     }
@@ -129,7 +81,7 @@ pub(crate) enum RpcOutputField<'a> {
     String(&'static str, &'a str),
     Bool(&'static str, bool),
     Number(&'static str, &'a str),
-    Raw(&'static str, &'a JsonDocument),
+    Raw(&'static str, &'a Arc<RawValue>),
     Null(&'static str),
 }
 
@@ -149,14 +101,7 @@ pub(crate) enum RawRpcError {
         command: &'static str,
         field: &'static str,
     },
-    SizeOverflow {
-        operation: &'static str,
-    },
-    FrameLimit {
-        operation: &'static str,
-        actual: u64,
-        limit: u64,
-    },
+    Serialization(String),
 }
 
 impl From<JsonError> for RawRpcError {
@@ -169,12 +114,10 @@ impl Display for RawRpcError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Json(error) => Display::fmt(error, formatter),
-            Self::InvalidFrameRoot { actual } => {
-                write!(
-                    formatter,
-                    "RPC frame root must be an object, got {actual:?}"
-                )
-            }
+            Self::InvalidFrameRoot { actual } => write!(
+                formatter,
+                "RPC frame root must be an object, got {actual:?}"
+            ),
             Self::MissingType => formatter.write_str("RPC frame is missing string type"),
             Self::InvalidId => {
                 formatter.write_str("RPC id must be a string, number, null, or absent")
@@ -185,15 +128,7 @@ impl Display for RawRpcError {
             Self::InvalidCommandField { command, field } => {
                 write!(formatter, "RPC {command}.{field} has invalid type")
             }
-            Self::SizeOverflow { operation } => write!(formatter, "{operation} size overflow"),
-            Self::FrameLimit {
-                operation,
-                actual,
-                limit,
-            } => write!(
-                formatter,
-                "{operation} is {actual} bytes; frame limit is {limit}"
-            ),
+            Self::Serialization(error) => formatter.write_str(error),
         }
     }
 }
@@ -208,137 +143,62 @@ impl std::error::Error for RawRpcError {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct RawRpcCodec {
-    policies: RawRpcPolicies,
-    inherited_deadline: Option<Instant>,
-}
+pub(crate) struct RawRpcCodec;
 
 impl RawRpcCodec {
     pub(crate) const fn standard() -> Self {
-        Self {
-            policies: RawRpcPolicies::standard(),
-            inherited_deadline: None,
-        }
+        Self
     }
 
-    pub(crate) const fn with_policies(policies: RawRpcPolicies) -> Self {
-        Self {
-            policies,
-            inherited_deadline: None,
-        }
-    }
-
-    pub(crate) const fn with_inherited_deadline(
-        mut self,
-        inherited_deadline: Option<Instant>,
-    ) -> Self {
-        self.inherited_deadline = inherited_deadline;
-        self
-    }
-
-    pub(crate) const fn limits(&self) -> RawRpcLimits {
-        RawRpcLimits {
-            physical_input_line_bytes: self.policies.physical_line.max_input_bytes,
-            output_frame_bytes: self.policies.output.max_output_bytes,
-        }
-    }
-
-    pub(crate) fn parse_value(&self, bytes: Vec<u8>) -> Result<JsonDocument, RawRpcError> {
-        parse(bytes, self.policies.value, self.inherited_deadline)
+    pub(crate) fn parse_value(&self, bytes: Vec<u8>) -> Result<Arc<RawValue>, RawRpcError> {
+        Ok(parse_raw_value(&bytes)?)
     }
 
     pub(crate) fn decode_line(&self, bytes: Vec<u8>) -> Result<DecodedRpcFrame, RawRpcError> {
-        let mut budget = JsonBudget::start(self.policies.physical_line, self.inherited_deadline)?;
-        self.decode_line_with_budget(bytes, &mut budget)
+        self.decode_raw(parse_raw_value(&bytes)?)
     }
 
     pub(crate) fn build_output_frame(
         &self,
         fields: &[RpcOutputField<'_>],
     ) -> Result<RpcFrame, RawRpcError> {
-        self.checked_frame_bytes("rpc output", fields.iter().flat_map(field_minimum_lengths))?;
-        let budget = JsonBudget::start(self.policies.output, self.inherited_deadline)?;
-        let mut writer = JsonWriter::new(budget);
-        writer.begin_object()?;
-        write_output_fields(&mut writer, fields)?;
-        writer.end_object()?;
-        Ok(RpcFrame(writer.finish()?))
+        let bytes = self.serialize_fields(fields, false)?;
+        Ok(RpcFrame(parse_raw_value(&bytes)?))
     }
 
-    /// Creates the private publication barrier used by the Task 11 cutover.
-    /// The sink is called exactly once and only after complete JSON validation,
-    /// budgeted copying, and line-feed completion succeed.
     pub(crate) fn publisher<'a, S: RawRpcSink>(self, sink: &'a mut S) -> RawRpcPublisher<'a, S> {
         RawRpcPublisher { codec: self, sink }
     }
 
-    pub(crate) fn checked_frame_bytes(
+    fn serialize_fields(
         &self,
-        operation: &'static str,
-        parts: impl IntoIterator<Item = u64>,
-    ) -> Result<u64, RawRpcError> {
-        let mut total = 0_u64;
-        for part in parts {
-            total = total
-                .checked_add(part)
-                .ok_or(RawRpcError::SizeOverflow { operation })?;
+        fields: &[RpcOutputField<'_>],
+        line: bool,
+    ) -> Result<Vec<u8>, RawRpcError> {
+        let mut bytes = serde_json::to_vec(&OutputFields(fields))
+            .map_err(|error| RawRpcError::Serialization(error.to_string()))?;
+        if line {
+            bytes.push(b'\n');
         }
-        let limit = self.policies.output.max_output_bytes;
-        if total > limit {
-            return Err(RawRpcError::FrameLimit {
-                operation,
-                actual: total,
-                limit,
-            });
-        }
-        Ok(total)
+        Ok(bytes)
     }
 
-    fn decode_line_with_budget(
-        &self,
-        bytes: Vec<u8>,
-        budget: &mut JsonBudget,
-    ) -> Result<DecodedRpcFrame, RawRpcError> {
-        let document = JsonDocument::parse_owned(bytes, budget)?;
-        self.decode_document(document, budget)
-    }
-
-    fn decode_document(
-        &self,
-        document: JsonDocument,
-        budget: &mut JsonBudget,
-    ) -> Result<DecodedRpcFrame, RawRpcError> {
-        if document.root_kind() != JsonKind::Object {
+    fn decode_raw(&self, raw: Arc<RawValue>) -> Result<DecodedRpcFrame, RawRpcError> {
+        if raw_kind(&raw) != JsonKind::Object {
             return Err(RawRpcError::InvalidFrameRoot {
-                actual: document.root_kind(),
+                actual: raw_kind(&raw),
             });
         }
-
-        let mut cursor = document.object(budget)?;
-        let mut frame_type = None;
-        let mut id = None;
-        let mut message = None;
-        let mut images = None;
-        let mut streaming_behavior = None;
-        while let Some((name, value)) = cursor.next_decoded_member()? {
-            match name.as_str() {
-                "type" => frame_type = Some(value.share()),
-                "id" => id = Some(value.share()),
-                "message" => message = Some(value.share()),
-                "images" => images = Some(value.share()),
-                "streamingBehavior" => streaming_behavior = Some(value.share()),
-                _ => {}
-            }
-        }
-        drop(cursor);
-
-        let command_type = frame_type
+        let head = deserialize_head(&raw)
+            .map_err(|error| RawRpcError::Serialization(error.to_string()))?;
+        let command_type = head
+            .frame_type
             .as_ref()
             .ok_or(RawRpcError::MissingType)
-            .and_then(|value| decode_string(value, budget).map_err(|_| RawRpcError::MissingType))?;
-        let id = match id {
+            .and_then(|value| decode_string(value).map_err(|_| RawRpcError::MissingType))?;
+        let id = match head.id {
             None => None,
-            Some(value) => match value.root_kind() {
+            Some(value) => match raw_kind(&value) {
                 JsonKind::Null => None,
                 JsonKind::String => Some(RpcRequestId::String(value)),
                 JsonKind::Number => Some(RpcRequestId::Number(value)),
@@ -346,22 +206,24 @@ impl RawRpcCodec {
             },
         };
         let command = if command_type == "prompt" {
-            let message = message
+            let message = head
+                .message
                 .as_ref()
                 .ok_or(RawRpcError::MissingCommandField {
                     command: "prompt",
                     field: "message",
                 })
                 .and_then(|value| {
-                    decode_string(value, budget).map_err(|_| RawRpcError::InvalidCommandField {
+                    decode_string(value).map_err(|_| RawRpcError::InvalidCommandField {
                         command: "prompt",
                         field: "message",
                     })
                 })?;
-            let streaming_behavior = streaming_behavior
+            let streaming_behavior = head
+                .streaming_behavior
                 .as_ref()
                 .map(|value| {
-                    decode_string(value, budget).map_err(|_| RawRpcError::InvalidCommandField {
+                    decode_string(value).map_err(|_| RawRpcError::InvalidCommandField {
                         command: "prompt",
                         field: "streamingBehavior",
                     })
@@ -369,19 +231,79 @@ impl RawRpcCodec {
                 .transpose()?;
             DecodedRpcCommand::Prompt {
                 message,
-                images,
+                images: head.images,
                 streaming_behavior,
             }
         } else {
             DecodedRpcCommand::Unknown
         };
-
         Ok(DecodedRpcFrame {
-            frame: RpcFrame(document),
+            frame: RpcFrame(raw),
             command_type,
             id,
             command,
         })
+    }
+}
+
+#[derive(Default)]
+struct RpcHead {
+    frame_type: Option<Arc<RawValue>>,
+    id: Option<Arc<RawValue>>,
+    message: Option<Arc<RawValue>>,
+    images: Option<Arc<RawValue>>,
+    streaming_behavior: Option<Arc<RawValue>>,
+}
+
+fn deserialize_head(raw: &RawValue) -> Result<RpcHead, serde_json::Error> {
+    struct HeadVisitor;
+    impl<'de> Visitor<'de> for HeadVisitor {
+        type Value = RpcHead;
+        fn expecting(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an RPC object")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut head = RpcHead::default();
+            while let Some(name) = map.next_key::<String>()? {
+                match name.as_str() {
+                    "type" => head.frame_type = Some(map.next_value()?),
+                    "id" => head.id = Some(map.next_value()?),
+                    "message" => head.message = Some(map.next_value()?),
+                    "images" => head.images = Some(map.next_value()?),
+                    "streamingBehavior" => head.streaming_behavior = Some(map.next_value()?),
+                    _ => {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+            }
+            Ok(head)
+        }
+    }
+    let mut deserializer = serde_json::Deserializer::from_str(raw.get());
+    deserializer.disable_recursion_limit();
+    let head = deserializer.deserialize_map(HeadVisitor)?;
+    deserializer.end()?;
+    Ok(head)
+}
+
+struct OutputFields<'a>(&'a [RpcOutputField<'a>]);
+impl Serialize for OutputFields<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for field in self.0 {
+            match field {
+                RpcOutputField::String(name, value) => map.serialize_entry(name, value)?,
+                RpcOutputField::Bool(name, value) => map.serialize_entry(name, value)?,
+                RpcOutputField::Number(name, value) => {
+                    let raw = RawValue::from_string((*value).to_owned())
+                        .map_err(serde::ser::Error::custom)?;
+                    map.serialize_entry(name, &raw)?;
+                }
+                RpcOutputField::Raw(name, value) => map.serialize_entry(name, value)?,
+                RpcOutputField::Null(name) => map.serialize_entry(name, &Option::<()>::None)?,
+            }
+        }
+        map.end()
     }
 }
 
@@ -399,131 +321,67 @@ impl<S: RawRpcSink> RawRpcPublisher<'_, S> {
         &mut self,
         fields: &[RpcOutputField<'_>],
     ) -> Result<(), RawRpcError> {
-        self.codec
-            .checked_frame_bytes("rpc output", fields.iter().flat_map(field_minimum_lengths))?;
-        let budget = JsonBudget::start(self.codec.policies.output, self.codec.inherited_deadline)?;
-        let mut writer = JsonWriter::new(budget);
-        writer.begin_object()?;
-        write_output_fields(&mut writer, fields)?;
-        writer.end_object()?;
-        let complete = writer.finish_line()?;
+        let complete = self.codec.serialize_fields(fields, true)?;
         self.sink.publish(complete);
         Ok(())
     }
 
     pub(crate) fn publish_bytes(&mut self, bytes: Vec<u8>) -> Result<(), RawRpcError> {
-        let mut budget =
-            JsonBudget::start(self.codec.policies.output, self.codec.inherited_deadline)?;
-        let document = JsonDocument::parse_owned(bytes, &mut budget)?;
-        if document.root_kind() != JsonKind::Object {
+        let document = parse_raw_value(&bytes)?;
+        if raw_kind(&document) != JsonKind::Object {
             return Err(RawRpcError::InvalidFrameRoot {
-                actual: document.root_kind(),
+                actual: raw_kind(&document),
             });
         }
-        let mut writer = JsonWriter::new(budget);
-        writer.raw_value(document.root())?;
-        let complete = writer.finish_line()?;
+        let mut complete = document.get().as_bytes().to_vec();
+        complete.push(b'\n');
         self.sink.publish(complete);
         Ok(())
     }
 }
 
-fn write_output_fields(
-    writer: &mut JsonWriter,
-    fields: &[RpcOutputField<'_>],
-) -> Result<(), RawRpcError> {
-    for field in fields {
-        match field {
-            RpcOutputField::String(name, value) => {
-                writer.member_name(name)?;
-                writer.string(value)?;
-            }
-            RpcOutputField::Bool(name, value) => {
-                writer.member_name(name)?;
-                writer.bool(*value)?;
-            }
-            RpcOutputField::Number(name, value) => {
-                writer.member_name(name)?;
-                writer.number_lexeme(value)?;
-            }
-            RpcOutputField::Raw(name, value) => {
-                writer.member_name(name)?;
-                writer.raw_value(value.root())?;
-            }
-            RpcOutputField::Null(name) => {
-                writer.member_name(name)?;
-                writer.null()?;
-            }
-        }
-    }
-    Ok(())
-}
-
 pub(crate) struct RawRpcReader {
     codec: RawRpcCodec,
-    source_offset: u64,
 }
 
 impl RawRpcReader {
     pub(crate) const fn new(codec: RawRpcCodec) -> Self {
-        Self {
-            codec,
-            source_offset: 0,
-        }
+        Self { codec }
     }
 
     pub(crate) fn next<R: BufRead>(
         &mut self,
         reader: &mut R,
     ) -> Result<Option<DecodedRpcFrame>, RawRpcError> {
-        let mut budget = JsonBudget::start(
-            self.codec.policies.physical_line,
-            self.codec.inherited_deadline,
-        )?;
-        let Some(mut line) = read_json_line(reader, self.source_offset, &mut budget)? else {
+        let mut line = Vec::new();
+        if reader
+            .read_until(b'\n', &mut line)
+            .map_err(|error| RawRpcError::Serialization(error.to_string()))?
+            == 0
+        {
             return Ok(None);
-        };
-        self.source_offset = line.source_range.end;
-        if line.bytes.last() == Some(&b'\r') {
-            line.bytes.pop();
         }
-        let document = JsonDocument::parse_pre_admitted_owned(line.bytes, &mut budget)?;
-        self.codec.decode_document(document, &mut budget).map(Some)
+        if line.last() == Some(&b'\n') {
+            line.pop();
+        }
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
+        self.codec.decode_raw(parse_raw_value(&line)?).map(Some)
     }
 }
 
-fn parse(
-    bytes: Vec<u8>,
-    policy: &'static JsonPolicy,
-    inherited_deadline: Option<Instant>,
-) -> Result<JsonDocument, RawRpcError> {
-    let mut budget = JsonBudget::start(policy, inherited_deadline)?;
-    Ok(JsonDocument::parse_owned(bytes, &mut budget)?)
+fn decode_string(document: &RawValue) -> Result<String, serde_json::Error> {
+    serde_json::from_str(document.get())
 }
 
-fn decode_string(document: &JsonDocument, budget: &mut JsonBudget) -> Result<String, JsonError> {
-    let root = document.root();
-    let value: Cow<'_, str> = root.as_str(budget)?;
-    Ok(value.into_owned())
-}
-
-fn value_len(document: &JsonDocument) -> u64 {
-    u64::try_from(document.as_value_bytes().len())
-        .expect("JSON document length must fit u64 on supported targets")
-}
-
-fn field_minimum_lengths(field: &RpcOutputField<'_>) -> [u64; 2] {
-    let (name, value_length) = match field {
-        RpcOutputField::String(name, value) | RpcOutputField::Number(name, value) => (
-            *name,
-            u64::try_from(value.len()).expect("RPC string length fits u64"),
-        ),
-        RpcOutputField::Bool(name, _) => (*name, 5),
-        RpcOutputField::Raw(name, value) => (*name, value_len(value)),
-        RpcOutputField::Null(name) => (*name, 4),
-    };
-    [
-        u64::try_from(name.len()).expect("RPC field name length fits u64"),
-        value_length,
-    ]
+fn raw_kind(document: &RawValue) -> JsonKind {
+    match document.get().as_bytes().first().copied() {
+        Some(b'{') => JsonKind::Object,
+        Some(b'[') => JsonKind::Array,
+        Some(b'"') => JsonKind::String,
+        Some(b't' | b'f') => JsonKind::Bool,
+        Some(b'n') => JsonKind::Null,
+        _ => JsonKind::Number,
+    }
 }

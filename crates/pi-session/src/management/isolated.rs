@@ -519,10 +519,7 @@ fn clone_message(message: &Message) -> Result<Message, String> {
         Message::Assistant(message) => Ok(Message::Assistant(Arc::clone(message))),
         Message::ToolResult(message) => Ok(Message::ToolResult(Arc::clone(message))),
         Message::Custom(message) => Ok(Message::Custom(Arc::clone(message))),
-        Message::System(_) | Message::User(_) => {
-            pi_core::json::clone_with_max_depth(message, crate::history::SESSION_JSON_MAX_DEPTH)
-                .map_err(|error| error.to_string())
-        }
+        Message::System(_) | Message::User(_) => Ok(message.clone()),
     }
 }
 

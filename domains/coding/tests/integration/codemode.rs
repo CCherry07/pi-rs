@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::{json_value, raw_json};
 use async_trait::async_trait;
 use axum::response::IntoResponse;
 use pi_coding::{Config, Features, Pi};
@@ -19,7 +20,7 @@ use pi_plugin::{
     ToolCallPatch, ToolContext, ToolError, ToolResultEvent, ToolResultPatch, ToolUpdateSink,
 };
 use pi_session::{PiSession, PromptOutcome, SessionEntry, SessionGenerationOverlay};
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 
 #[derive(Default)]
 struct ProviderScript {
@@ -102,7 +103,7 @@ impl Tool for CleanupTool {
             name: name.into(),
             label: name.into(),
             description: "Deterministic codemode cleanup fixture.".into(),
-            parameters: json!({"type":"object"}),
+            parameters: raw_json(&json!({"type":"object"})),
             execution_mode: ToolExecutionMode::Parallel,
             prompt_snippet: None,
             prompt_guidelines: Vec::new(),
@@ -113,7 +114,7 @@ impl Tool for CleanupTool {
         &self,
         _context: ToolContext,
         _id: ToolCallId,
-        _input: Value,
+        _input: Arc<RawValue>,
         _updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
         if self.pending {
@@ -160,13 +161,14 @@ impl Plugin for HookProbe {
             id: event.tool_call.id.as_str().to_owned(),
             parent: event.parent_tool_call_id.map(|id| id.as_str().to_owned()),
         });
-        if event.tool_call.name == "read" && event.validated_args["path"] == "redirect.txt" {
+        let validated_args = json_value(&event.validated_args);
+        if event.tool_call.name == "read" && validated_args["path"] == "redirect.txt" {
             return Ok(ToolCallPatch {
-                arguments: Some(json!({"path":"document.txt"})),
+                arguments: Some(raw_json(&json!({"path":"document.txt"}))),
                 ..Default::default()
             });
         }
-        if event.tool_call.name == "grep" && event.validated_args["pattern"] == "BLOCKED" {
+        if event.tool_call.name == "grep" && validated_args["pattern"] == "BLOCKED" {
             return Ok(ToolCallPatch {
                 block: Some(ToolCallBlock {
                     reason: "blocked by fixture policy".into(),
@@ -191,7 +193,9 @@ impl Plugin for HookProbe {
                 .unwrap()
                 .push(event.interrupted);
         }
-        if event.tool_call.name == "read" && event.validated_args["path"] == "document.txt" {
+        if event.tool_call.name == "read"
+            && json_value(&event.validated_args)["path"] == "document.txt"
+        {
             assert!(
                 !event.result.is_error,
                 "patched path must reach the read tool"
@@ -361,7 +365,7 @@ impl Fixture {
 
     fn store_entries(&self) -> usize {
         self.session.current().history().branch_entries().unwrap().iter().filter(|entry|
-            matches!(&entry.entry, SessionEntry::Custom(custom) if custom.custom_type == "codemode-store")
+            matches!(&*entry.entry, SessionEntry::Custom(custom) if custom.custom_type == "codemode-store")
         ).count()
     }
 
@@ -395,7 +399,7 @@ fn assert_pending_child_finalized(fixture: &Fixture) {
     let results: Vec<_> = history
         .entries
         .iter()
-        .filter_map(|record| match &record.entry {
+        .filter_map(|record| match &*record.entry {
             SessionEntry::Message(message) => match message.message.as_standard() {
                 Some(Message::ToolResult(result)) => Some(result),
                 _ => None,
@@ -483,7 +487,7 @@ async fn read_and_grep_demo_combines_real_tools_without_nested_transcript_messag
     let saved_results: Vec<_> = history
         .entries
         .iter()
-        .filter_map(|record| match &record.entry {
+        .filter_map(|record| match &*record.entry {
             SessionEntry::Message(message) => match message.message.as_standard() {
                 Some(Message::ToolResult(result)) => Some(result),
                 _ => None,

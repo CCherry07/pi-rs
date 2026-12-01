@@ -1,6 +1,6 @@
 use std::fmt::{Display, Formatter};
 
-use super::document::JsonKind;
+use super::JsonKind;
 
 /// Stable categories for malformed JSON syntax.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,32 +26,6 @@ pub enum JsonErrorKind {
     InvalidUtf8,
     /// The document contains malformed JSON syntax.
     Syntax(JsonSyntaxCode),
-    /// The input-byte policy was exceeded.
-    InputLimitExceeded {
-        /// Owning policy name.
-        policy: &'static str,
-        /// Maximum admitted input bytes.
-        limit: u64,
-    },
-    /// The output-byte policy was exceeded.
-    OutputLimitExceeded {
-        /// Owning policy name.
-        policy: &'static str,
-        /// Maximum admitted output bytes.
-        limit: u64,
-    },
-    /// The deterministic work policy was exceeded.
-    WorkLimitExceeded {
-        /// Owning policy name.
-        policy: &'static str,
-        /// Maximum admitted work units.
-        limit: u64,
-    },
-    /// The cooperative deadline elapsed.
-    DeadlineExceeded {
-        /// Owning policy name.
-        policy: &'static str,
-    },
     /// A JSON value did not have the required type.
     TypeMismatch {
         /// Required JSON kind.
@@ -100,22 +74,6 @@ impl Display for JsonError {
             JsonErrorKind::InvalidRange => write!(formatter, "invalid JSON source range")?,
             JsonErrorKind::InvalidUtf8 => write!(formatter, "invalid UTF-8 in JSON document")?,
             JsonErrorKind::Syntax(code) => write!(formatter, "invalid JSON syntax ({code:?})")?,
-            JsonErrorKind::InputLimitExceeded { policy, limit } => write!(
-                formatter,
-                "JSON input exceeds policy {policy} limit of {limit} bytes"
-            )?,
-            JsonErrorKind::OutputLimitExceeded { policy, limit } => write!(
-                formatter,
-                "JSON output exceeds policy {policy} limit of {limit} bytes"
-            )?,
-            JsonErrorKind::WorkLimitExceeded { policy, limit } => write!(
-                formatter,
-                "JSON work exceeds policy {policy} limit of {limit} units"
-            )?,
-            JsonErrorKind::DeadlineExceeded { policy } => write!(
-                formatter,
-                "JSON operation exceeded policy {policy} deadline"
-            )?,
             JsonErrorKind::TypeMismatch { expected, actual } => {
                 write!(formatter, "expected JSON {expected:?}, got {actual:?}")?
             }

@@ -11,9 +11,33 @@ use pi_plugin::{
     BeforeProviderRequestEvent, PluginContextError, PluginContextScope, PluginError, PluginId,
     Provider, ProviderPlugin, ProviderPluginContext, ProviderRegisterContext,
 };
-use serde_json::{Value, json};
+use pi_test_support::raw_json_value;
+use serde_json::value::RawValue;
 
 use super::*;
+
+fn model_payload(model: &ModelId) -> Arc<RawValue> {
+    raw_json_value(&serde_json::json!({ "model": model.as_str() }))
+}
+
+fn decorate_payload(
+    payload: &Arc<RawValue>,
+    generation: u64,
+    build: usize,
+) -> Result<Arc<RawValue>, PluginError> {
+    let mut payload: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(payload.get())
+            .map_err(|error| PluginError::Failure(error.to_string()))?;
+    payload.insert("generation".into(), generation.into());
+    payload.insert("build".into(), build.into());
+    Ok(raw_json_value(&payload))
+}
+
+fn u64_member(document: &Arc<RawValue>, expected: &str) -> u64 {
+    let object: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(document.get()).unwrap();
+    object[expected].as_u64().unwrap()
+}
 
 #[derive(Clone, Copy)]
 enum Behavior {
@@ -24,7 +48,7 @@ enum Behavior {
 
 #[derive(Default)]
 struct Observed {
-    calls: Mutex<Vec<(AnyModelSpec, Value)>>,
+    calls: Mutex<Vec<(AnyModelSpec, Arc<RawValue>)>>,
     started: tokio::sync::Notify,
     release: tokio::sync::Notify,
 }
@@ -44,7 +68,7 @@ impl FixtureProvider {
         assert_eq!(context.provider_id(), model.provider());
         assert_eq!(context.model_id(), model.id());
         let payload = context
-            .before_provider_request(signal, json!({"model": model.id()}))
+            .before_provider_request(signal, model_payload(model.id()))
             .await?;
         self.observed.calls.lock().unwrap().push((model, payload));
         self.observed.started.notify_one();
@@ -160,11 +184,12 @@ impl ProviderPlugin for FixturePlugin {
         &self,
         context: ProviderPluginContext,
         event: BeforeProviderRequestEvent,
-    ) -> Result<Option<Value>, PluginError> {
-        let mut payload = event.payload;
-        payload["generation"] = json!(context.generation());
-        payload["build"] = json!(self.build);
-        Ok(Some(payload))
+    ) -> Result<Option<Arc<RawValue>>, PluginError> {
+        Ok(Some(decorate_payload(
+            &event.payload,
+            context.generation(),
+            self.build,
+        )?))
     }
 }
 
@@ -192,7 +217,7 @@ fn runtime(behavior: Behavior) -> (PiRuntime, Arc<Observed>) {
 
 fn classifier_request() -> ClassifierContext {
     ClassifierContext {
-        state: serde_json::Map::new(),
+        state: std::collections::BTreeMap::new(),
         images: Vec::new(),
         questions: [(
             "quality".into(),
@@ -261,8 +286,8 @@ async fn specialized_operations_resolve_canonical_models_and_generation_hooks() 
         Some("https://generation-1.invalid")
     );
     for (_, payload) in &*calls {
-        assert_eq!(payload["generation"], 1);
-        assert_eq!(payload["build"], 1);
+        assert_eq!(u64_member(payload, "generation"), 1);
+        assert_eq!(u64_member(payload, "build"), 1);
     }
 }
 
@@ -433,8 +458,8 @@ async fn classifier_pins_its_generation_while_reload_rebuilds_the_catalog() {
         Err(PluginContextError::Retired)
     ));
     let calls = observed.calls.lock().unwrap();
-    assert_eq!(calls[0].1["generation"], 1);
-    assert_eq!(calls[0].1["build"], 1);
+    assert_eq!(u64_member(&calls[0].1, "generation"), 1);
+    assert_eq!(u64_member(&calls[0].1, "build"), 1);
 }
 
 #[tokio::test]

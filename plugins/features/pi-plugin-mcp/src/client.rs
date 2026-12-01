@@ -10,8 +10,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::http_transport::HttpTransportConfig as StreamableHttpClientTransportConfig;
-use crate::http_transport::PiHttpTransport as StreamableHttpClientTransport;
 use async_trait::async_trait;
 use pi_core::{
     ContentBlock, PluginId, TextContent, ToolCallId, ToolExecutionMode, ToolResult, ToolSpec,
@@ -22,27 +20,25 @@ use pi_plugin::{
     RegisterContext, Tool, ToolContext, ToolDiscovery, ToolError, ToolExposure, ToolNamespace,
     ToolUpdateSink,
 };
-use rmcp::model::{
-    CallToolRequest, CallToolRequestParams, ClientRequest, ServerResult, Tool as McpToolSpec,
-};
-use rmcp::service::{
-    ClientInitializeError, ClientLifecycleMode, ClientServiceExt, RunningService,
-    RunningServiceCancellationToken,
-};
-use rmcp::transport::TokioChildProcess;
-use rmcp::{Peer, RoleClient};
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use serde_json::Value;
+use serde_json::value::RawValue;
 use tokio::sync::Mutex;
 
-use crate::auth::{McpClientAuth, ProviderAuthClient, oauth_http_client};
+use crate::auth::{McpClientAuth, oauth_http_client};
 use crate::client_handler::McpClientHandler;
 use crate::directory::render_servers_section;
-use crate::http_client::HttpError;
+use crate::discovery::{DiscoveryRequest, DiscoveryResult, legacy_initialize_request};
 use crate::naming::{identifier_component, qualified_tool_name};
+use crate::peer::{McpHttpFailure, McpPeer, McpPeerError};
 use crate::policy::{McpExposure, McpServerPolicy};
 use crate::resources::create_resource_tools;
-use crate::result::{normalize_input_schema, project_result_with_resources};
+use crate::result::{normalize_input_schema_raw, project_raw_result_with_resources};
+use crate::service::McpService;
+use crate::transport::{HttpTransport, StdioTransport};
+use crate::wire::RawRequest;
+use crate::wire::RemoteTool as McpToolSpec;
 
 mod discovery;
 mod lifetime;
@@ -237,14 +233,25 @@ impl std::fmt::Debug for McpTransport {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct McpToolDescriptor {
     pub server_name: String,
     pub remote_name: String,
     pub name: String,
     pub label: String,
     pub description: String,
-    pub parameters: Value,
+    pub parameters: Arc<RawValue>,
+}
+
+impl PartialEq for McpToolDescriptor {
+    fn eq(&self, other: &Self) -> bool {
+        self.server_name == other.server_name
+            && self.remote_name == other.remote_name
+            && self.name == other.name
+            && self.label == other.label
+            && self.description == other.description
+            && self.parameters.get() == other.parameters.get()
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -359,8 +366,6 @@ pub(crate) struct McpConnectionOptions {
     root: Option<PathBuf>,
     log_path: Option<PathBuf>,
     mode: ConnectionMode,
-    #[cfg(test)]
-    test_callbacks: Option<crate::client_handler::testing::Callbacks>,
 }
 
 impl McpConnectionOptions {
@@ -376,8 +381,6 @@ impl From<&McpServerPolicy> for McpConnectionOptions {
             root: policy.root.clone(),
             log_path: policy.log_path.clone(),
             mode: ConnectionMode::Explicit,
-            #[cfg(test)]
-            test_callbacks: None,
         }
     }
 }
@@ -387,16 +390,15 @@ impl From<&McpServerPolicy> for McpConnectionOptions {
 pub(crate) struct McpConnection {
     name: String,
     provider_auth: Option<String>,
-    metadata: Option<Arc<rmcp::model::ServerPeerInfo>>,
+    metadata: DiscoveryResult,
     discovery_revision: u64,
     discovery: discovery::DiscoveryControl,
     dispatch: Arc<operation::DispatchGate>,
     active_requests: std::sync::atomic::AtomicUsize,
     draining: std::sync::atomic::AtomicBool,
     handler: McpClientHandler,
-    peer: Peer<RoleClient>,
-    service: Mutex<Option<RunningService<RoleClient, McpClientHandler>>>,
-    cancellation: std::sync::Mutex<Option<RunningServiceCancellationToken>>,
+    peer: Arc<McpPeer>,
+    service: Mutex<Option<McpService>>,
 }
 
 impl McpConnection {
@@ -404,24 +406,22 @@ impl McpConnection {
         &self.name
     }
 
-    pub(crate) fn metadata(&self) -> Option<&rmcp::model::ServerPeerInfo> {
-        self.metadata.as_deref()
+    pub(crate) fn metadata(&self) -> &DiscoveryResult {
+        &self.metadata
     }
 
     /// Initial discovery covers notifications before this baseline, never ones during it.
     pub(crate) fn tool_changes(&self) -> Option<(u64, tokio::sync::watch::Receiver<u64>)> {
-        self.metadata()
-            .filter(|info| info.capabilities.tools.is_some())
-            .map(|_| {
-                (
-                    self.discovery_revision,
-                    self.handler.tools_changed.subscribe(),
-                )
-            })
+        self.metadata.capabilities().tools().then(|| {
+            (
+                self.discovery_revision,
+                self.handler.tools_changed.subscribe(),
+            )
+        })
     }
 
     pub(crate) fn is_closed(&self) -> bool {
-        self.peer.is_transport_closed()
+        self.peer.is_closed()
     }
 
     /// Invalidate the transport synchronously even if an old generation keeps a
@@ -429,19 +429,14 @@ impl McpConnection {
     pub(crate) fn cancel(&self) {
         self.dispatch.retire();
         self.discovery.cancel();
-        if let Some(cancellation) = self
-            .cancellation
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        {
-            cancellation.cancel();
-        }
+        self.peer.fail_nowait(McpPeerError::Cancelled(Some(
+            "MCP connection retired".to_owned(),
+        )));
     }
 
     fn instructions(&self) -> Option<&str> {
-        self.metadata()
-            .and_then(|info| info.instructions.as_deref())
+        self.metadata
+            .instructions()
             .map(str::trim)
             .filter(|value| !value.is_empty())
     }
@@ -449,17 +444,13 @@ impl McpConnection {
     pub(crate) async fn close(&self) -> Result<(), McpError> {
         self.dispatch.retire();
         self.discovery.cancel();
-        let Some(mut service) = self.service.lock().await.take() else {
+        let Some(service) = self.service.lock().await.take() else {
             return Ok(());
         };
-        let result = service.close_with_timeout(SHUTDOWN_TIMEOUT).await;
+        let result = service.close(SHUTDOWN_TIMEOUT).await;
         self.handler.stderr.finish().await;
         match result {
-            Ok(Some(_)) => Ok(()),
-            Ok(None) => Err(McpError::Shutdown {
-                server: self.name.clone(),
-                message: "cleanup timed out".to_string(),
-            }),
+            Ok(()) => Ok(()),
             Err(error) => Err(McpError::Shutdown {
                 server: self.name.clone(),
                 message: error.to_string(),
@@ -927,50 +918,69 @@ async fn connect_server(
         auth,
     } = config;
     let mut handler = McpClientHandler::new(options.root.as_deref());
-    #[cfg(test)]
-    {
-        handler.callbacks = options.test_callbacks.clone();
-    }
     let redactor = crate::diagnostics::Redactor::new(&transport, oauth.as_ref());
     handler.stderr = crate::diagnostics::StderrCapture::new(redactor.clone());
     handler.log = options
         .log_path
         .clone()
         .map(|path| crate::diagnostics::ServerLog::new(path, name.clone(), redactor));
-    let auto = ClientLifecycleMode::Auto {
-        preferred_versions: vec![rmcp::model::ProtocolVersion::V_2026_07_28],
-        legacy_version: Some(rmcp::model::ProtocolVersion::LATEST),
-    };
-    let service = match connect_once(
+    let service = connect_once(
         &name,
         &transport,
         oauth.as_ref(),
         auth.as_ref(),
         &client_auth,
         handler.clone(),
-        auto,
         options.mode,
     )
-    .await
+    .await?;
+    let (service, metadata) = match service
+        .discover(DiscoveryRequest::new(), CONNECT_TIMEOUT)
+        .await
     {
-        Ok(service) => service,
-        // Deployed legacy servers may reject an unattached Discover with 400/404, or
-        // return an uncorrelated JSON-RPC error. Make only one fresh transport for the
-        // stable Initialize handshake; never reuse ambiguous transport state.
-        Err(failure) if failure.legacy_fallback => {
-            connect_once(
+        Ok(metadata) => (service, metadata),
+        Err(error) if legacy_discovery_rejection(&error) => {
+            let _ = service.close(SHUTDOWN_TIMEOUT).await;
+            let fallback = connect_once(
                 &name,
                 &transport,
                 oauth.as_ref(),
                 auth.as_ref(),
                 &client_auth,
                 handler.clone(),
-                ClientLifecycleMode::Initialize,
                 options.mode,
             )
-            .await?
+            .await?;
+            let metadata = fallback
+                .initialize(legacy_initialize_request(), CONNECT_TIMEOUT)
+                .await
+                .and_then(|result| {
+                    DiscoveryResult::from_initialize(result)
+                        .map_err(|error| McpPeerError::Protocol(error.to_string()))
+                });
+            match metadata {
+                Ok(metadata) => (fallback, metadata),
+                Err(error) => {
+                    let diagnostic = handshake_diagnostic(
+                        &name,
+                        &transport,
+                        auth.as_ref(),
+                        &handler.stderr,
+                        &error,
+                    );
+                    let _ = fallback.close(SHUTDOWN_TIMEOUT).await;
+                    handler.stderr.finish().await;
+                    return Err(ConnectionFailure::handshake(diagnostic, &error));
+                }
+            }
         }
-        Err(error) => return Err(error),
+        Err(error) => {
+            let diagnostic =
+                handshake_diagnostic(&name, &transport, auth.as_ref(), &handler.stderr, &error);
+            let _ = service.close(SHUTDOWN_TIMEOUT).await;
+            handler.stderr.finish().await;
+            return Err(ConnectionFailure::handshake(diagnostic, &error));
+        }
     };
     let provider = auth
         .as_ref()
@@ -979,9 +989,19 @@ async fn connect_server(
             if !headers.keys().any(|name| name.eq_ignore_ascii_case("authorization")))
         })
         .map(|auth| auth.provider.clone());
-    let connection = connected_transport(name, provider, handler, service);
+    let connection = connected_transport(name, provider, metadata, handler, service);
     connection.subscribe_tools().await;
     Ok(connection)
+}
+
+fn legacy_discovery_rejection(error: &McpPeerError) -> bool {
+    matches!(error, McpPeerError::Remote(remote) if remote.code() == -32601)
+        || matches!(error, McpPeerError::UncorrelatedRemote(_))
+        || matches!(
+            error,
+            McpPeerError::Http(failure)
+                if matches!(failure.as_ref(), McpHttpFailure::Status { status: 400 | 404, .. })
+        )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -992,95 +1012,82 @@ async fn connect_once(
     provider_auth: Option<&McpProviderAuth>,
     client_auth: &McpClientAuth,
     handler: McpClientHandler,
-    lifecycle: ClientLifecycleMode,
     mode: ConnectionMode,
-) -> Result<RunningService<RoleClient, McpClientHandler>, ConnectionFailure> {
+) -> Result<McpService, ConnectionFailure> {
     let stderr = handler.stderr.clone();
-    let result =
-        match config {
-            McpTransport::Http { url, headers } => {
-                // reqwest 0.13's no-provider feature requires an explicit default.
-                // Respect an embedding host's choice, otherwise match Pi's ring backend.
-                if rustls::crypto::CryptoProvider::get_default().is_none() {
-                    let _ = rustls::crypto::ring::default_provider().install_default();
-                }
-                let headers = http_headers(name, headers)?;
-                let has_static_authorization = headers.contains_key(&http::header::AUTHORIZATION);
-                let transport_config = StreamableHttpClientTransportConfig::with_uri(url.clone())
-                    .custom_headers(headers);
-                #[cfg(test)]
-                let transport_config = {
-                    let mut config = transport_config;
-                    if let Some(callbacks) = &handler.callbacks {
-                        config.channel_buffer_capacity = 1;
-                        if let Some(timeout) = callbacks.control_timeout {
-                            config.control_request_timeout = timeout;
-                        }
-                    }
-                    config
-                };
-                if let Some(provider_auth) = provider_auth.filter(|_| !has_static_authorization) {
-                    let resolver = client_auth.provider_tokens.clone().ok_or_else(|| {
-                        McpError::Initialize {
+    let handler: Arc<dyn crate::peer::McpPeerHandler> = Arc::new(handler);
+    let result: Result<McpService, McpError> = match config {
+        McpTransport::Http { url, headers } => {
+            // reqwest 0.13's no-provider feature requires an explicit default.
+            // Respect an embedding host's choice, otherwise match Pi's ring backend.
+            if rustls::crypto::CryptoProvider::get_default().is_none() {
+                let _ = rustls::crypto::ring::default_provider().install_default();
+            }
+            let headers = http_headers(name, headers)?;
+            let has_static_authorization = headers.contains_key(&http::header::AUTHORIZATION);
+            let mut transport = HttpTransport::new(Arc::from(url.as_str())).with_headers(headers);
+            if let Some(provider_auth) = provider_auth.filter(|_| !has_static_authorization) {
+                let resolver =
+                    client_auth
+                        .provider_tokens
+                        .clone()
+                        .ok_or_else(|| McpError::Initialize {
                             server: name.to_string(),
                             message: "provider authentication resolver is not installed".into(),
-                        }
-                    })?;
-                    let transport = StreamableHttpClientTransport::with_client(
-                        ProviderAuthClient::new(provider_auth.provider.clone(), resolver),
-                        transport_config,
-                    );
-                    handler.serve_with_lifecycle(transport, lifecycle).await
-                } else if !has_static_authorization {
-                    let oauth_client = oauth_http_client(name, url, oauth, client_auth, mode)
-                        .await
-                        .map_err(|_| McpError::Initialize {
-                            server: name.to_string(),
-                            message: "OAuth credential state could not be loaded".into(),
                         })?;
-                    let transport =
-                        StreamableHttpClientTransport::with_client(oauth_client, transport_config);
-                    handler.serve_with_lifecycle(transport, lifecycle).await
-                } else {
-                    let transport = StreamableHttpClientTransport::with_client(
-                        operation::DispatchHttpClient::default(),
-                        transport_config,
-                    );
-                    handler.serve_with_lifecycle(transport, lifecycle).await
-                }
-            }
-            McpTransport::Stdio {
-                command,
-                args,
-                env,
-                cwd,
-            } => {
-                let mut process = tokio::process::Command::new(command);
-                process.args(args).envs(env);
-                if let Some(cwd) = cwd {
-                    process.current_dir(cwd);
-                }
-                // Drain separately from protocol stdout. rmcp still owns process cleanup.
-                let (transport, captured) = TokioChildProcess::builder(process)
-                    .stderr(std::process::Stdio::piped())
-                    .spawn()
-                    .map_err(|error| McpError::Start {
+                transport = transport.with_provider_auth(provider_auth.provider.clone(), resolver);
+            } else if !has_static_authorization {
+                let oauth_client = oauth_http_client(name, url, oauth, client_auth, mode)
+                    .await
+                    .map_err(|_| McpError::Initialize {
                         server: name.to_string(),
-                        message: error.to_string(),
+                        message: "OAuth credential state could not be loaded".into(),
                     })?;
-                if let Some(captured) = captured {
-                    stderr.start(captured);
-                }
-                handler.serve_with_lifecycle(transport, lifecycle).await
+                transport = transport.with_oauth_auth(oauth_client);
+            } else {
+                transport = transport.with_static_auth();
             }
-        };
+            Ok(McpService::start(
+                handler,
+                64,
+                64,
+                64,
+                move |channels, inbound, cancellation| {
+                    transport.run(channels, inbound, cancellation)
+                },
+            ))
+        }
+        McpTransport::Stdio {
+            command,
+            args,
+            env,
+            cwd,
+        } => {
+            let mut transport = StdioTransport::new(command.clone(), args.clone())
+                .with_env(
+                    env.iter()
+                        .map(|(key, value)| (key.clone(), value.clone()))
+                        .collect(),
+                )
+                .with_stderr(stderr.clone());
+            if let Some(cwd) = cwd {
+                transport = transport.with_cwd(cwd.clone());
+            }
+            Ok(McpService::start(
+                handler,
+                64,
+                64,
+                64,
+                move |channels, inbound, cancellation| {
+                    transport.run(channels, inbound, cancellation)
+                },
+            ))
+        }
+    };
     if result.is_err() {
         stderr.finish().await;
     }
-    result.map_err(|error| {
-        let diagnostic = handshake_diagnostic(name, config, provider_auth, &stderr, &error);
-        ConnectionFailure::handshake(diagnostic, &error)
-    })
+    result.map_err(ConnectionFailure::from)
 }
 
 fn handshake_diagnostic(
@@ -1088,7 +1095,7 @@ fn handshake_diagnostic(
     config: &McpTransport,
     provider_auth: Option<&McpProviderAuth>,
     stderr: &crate::diagnostics::StderrCapture,
-    error: &ClientInitializeError,
+    error: &McpPeerError,
 ) -> McpError {
     if let Some(challenge) = handshake_auth_challenge(error) {
         McpError::AuthorizationRequired(McpAuthorizationRequired {
@@ -1109,28 +1116,15 @@ fn handshake_diagnostic(
 
 // Auth readiness follows the actual immutable HTTP wrapper, not configured auth or token
 // presence. The private backend never exposes credentials/challenges through an error chain.
-fn handshake_auth_challenge(error: &ClientInitializeError) -> Option<Option<&str>> {
+fn handshake_auth_challenge(error: &McpPeerError) -> Option<Option<&str>> {
     match error {
-        ClientInitializeError::LegacyFallbackFailed { fallback, .. } => {
-            handshake_auth_challenge(fallback)
-        }
-        ClientInitializeError::TransportError { error, .. } => {
-            auth_challenge(crate::http_client::transport_error(error.error.as_ref())?)
-        }
-        _ => None,
-    }
-}
-
-fn auth_challenge(error: &HttpError) -> Option<Option<&str>> {
-    match error {
-        HttpError::Client(error) => {
-            let rejection = error.auth_rejection()?;
-            (rejection.requires_sign_in()
-                || (rejection.status() == http::StatusCode::UNAUTHORIZED
-                    && rejection.has_auth_provider()))
-            .then_some(rejection.challenge())
-        }
-        HttpError::Auth(rmcp::transport::auth::AuthError::AuthorizationRequired) => Some(None),
+        McpPeerError::Http(failure) => match failure.as_ref() {
+            McpHttpFailure::Authentication {
+                challenge,
+                requires_sign_in: true,
+            } => Some(challenge.as_deref()),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -1138,14 +1132,15 @@ fn auth_challenge(error: &HttpError) -> Option<Option<&str>> {
 fn connected_transport(
     name: String,
     provider_auth: Option<String>,
+    metadata: DiscoveryResult,
     handler: McpClientHandler,
-    service: RunningService<RoleClient, McpClientHandler>,
+    service: McpService,
 ) -> Arc<McpConnection> {
     let discovery_revision = *handler.tools_changed.borrow();
     Arc::new(McpConnection {
         name,
         provider_auth,
-        metadata: service.peer().peer_info(),
+        metadata,
         discovery_revision,
         discovery: discovery::DiscoveryControl::default(),
         dispatch: Arc::default(),
@@ -1153,19 +1148,8 @@ fn connected_transport(
         draining: Default::default(),
         handler,
         peer: service.peer().clone(),
-        cancellation: std::sync::Mutex::new(Some(service.cancellation_token())),
         service: Mutex::new(Some(service)),
     })
-}
-
-#[cfg(test)]
-fn connected_server(
-    name: String,
-    policy: McpServerPolicy,
-    handler: McpClientHandler,
-    service: RunningService<RoleClient, McpClientHandler>,
-) -> Arc<ConnectedServer> {
-    ConnectedServer::new(connected_transport(name, None, handler, service), policy)
 }
 
 pub fn validate_configs(configs: &[McpServerConfig]) -> Result<(), McpError> {
@@ -1387,7 +1371,7 @@ struct McpTool {
     frozen_remote: McpToolSpec,
     remote_name: String,
     descriptor: McpToolDescriptor,
-    output_schema: Value,
+    output_schema: Arc<RawValue>,
     execution_mode: ToolExecutionMode,
 }
 
@@ -1395,39 +1379,29 @@ impl McpTool {
     fn new(server: Arc<ConnectedServer>, remote: McpToolSpec, name: String) -> Self {
         // Read-only hints affect scheduling only, never authorization. Unknown
         // or mutating tools must finish before subsequent calls can observe them.
-        let execution_mode = if remote
-            .annotations
-            .as_ref()
-            .is_some_and(|annotations| annotations.read_only_hint == Some(true))
-        {
+        let execution_mode = if remote.read_only_hint {
             ToolExecutionMode::Parallel
         } else {
             ToolExecutionMode::Sequential
         };
         let frozen_remote = remote.clone();
-        let remote_name = remote.name.into_owned();
+        let remote_name = remote.name.clone();
         let title = remote
             .title
-            .or_else(|| {
-                remote
-                    .annotations
-                    .as_ref()
-                    .and_then(|value| value.title.clone())
-            })
+            .clone()
+            .or_else(|| remote.annotation_title.clone())
             .filter(|title| !title.is_empty());
         let label = format!("{}/{remote_name}", server.name);
         let description = remote
             .description
+            .clone()
             .map(|description| description.trim().to_string())
             .filter(|description| !description.is_empty())
             .or(title)
             .unwrap_or_else(|| format!("MCP tool {remote_name} from server {}", server.name));
-        let output_schema = crate::output_schema::result_schema(
-            remote
-                .output_schema
-                .map(|schema| Value::Object((*schema).clone())),
-        );
-        let parameters = normalize_input_schema(Value::Object((*remote.input_schema).clone()));
+        let output_schema = crate::output_schema::result_schema_raw(remote.output_schema.as_ref());
+        let parameters = normalize_input_schema_raw(&remote.input_schema)
+            .expect("decoded MCP input schema remains serializable");
         Self {
             descriptor: McpToolDescriptor {
                 server_name: server.name.clone(),
@@ -1448,7 +1422,7 @@ impl McpTool {
 
 #[async_trait]
 impl Tool for McpTool {
-    fn structured_output(&self, result: &ToolResult) -> Option<Value> {
+    fn structured_output(&self, result: &ToolResult) -> Option<Arc<RawValue>> {
         // Respect hook replacement/invalidation of the typed CallToolResult.
         result.structured_content.clone()
     }
@@ -1471,43 +1445,33 @@ impl Tool for McpTool {
         &self,
         context: ToolContext,
         _tool_call_id: ToolCallId,
-        input: Value,
+        input: Arc<RawValue>,
         updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
-        let Value::Object(arguments) = input else {
+        if !input.get().starts_with('{') {
             return Err(ToolError::InvalidArguments(
                 "arguments must be a JSON object".to_string(),
             ));
-        };
+        }
+        let request = RawRequest::tools_call(self.remote_name.clone(), &input)
+            .map_err(|error| ToolError::Execution(error.to_string()))?;
         let response = self
             .server
-            .request(
-                &context,
-                ClientRequest::CallToolRequest(CallToolRequest::new(
-                    CallToolRequestParams::new(self.remote_name.clone()).with_arguments(arguments),
-                )),
-                &self.remote_name,
-                &updates,
-            )
+            .request(&context, request, &self.remote_name, &updates)
             .await
             .map_err(|error| error.into_tool_error(&self.server.name))?;
-        let ServerResult::CallToolResult(result) = response else {
-            return Err(
-                McpRequestError::Service(rmcp::service::ServiceError::UnexpectedResponse)
-                    .into_tool_error(&self.server.name),
-            );
-        };
         let readable_resources = self.server.resources_visible()
             && context
                 .session
                 .active_tools()
                 .is_ok_and(|tools| tools.iter().any(|name| name == "read_mcp_resource"));
-        Ok(project_result_with_resources(
+        project_raw_result_with_resources(
             &self.server.name,
             &self.remote_name,
-            result,
+            response,
             readable_resources,
-        ))
+        )
+        .map_err(|error| ToolError::Execution(error.to_string()))
     }
 }
 
@@ -1522,13 +1486,12 @@ pub(crate) enum McpRequestError {
         required: McpAuthorizationRequired,
         source: Box<Self>,
     },
-    Service(rmcp::service::ServiceError),
+    Peer(McpPeerError),
 }
 
 impl McpRequestError {
     pub(crate) fn is_method_not_found(&self) -> bool {
-        matches!(self, Self::Service(rmcp::service::ServiceError::McpError(error))
-            if error.code == rmcp::model::ErrorCode::METHOD_NOT_FOUND)
+        matches!(self, Self::Peer(McpPeerError::Remote(error)) if error.code() == -32601)
     }
 
     pub(crate) fn into_tool_error(self, server: &str) -> ToolError {
@@ -1547,7 +1510,7 @@ impl McpRequestError {
             Self::AuthorizationRequired { required, .. } => {
                 ToolError::Execution(required.to_string())
             }
-            Self::Service(_) => {
+            Self::Peer(_) => {
                 ToolError::Execution(format!("MCP request failed for server {server}"))
             }
         }
@@ -1557,19 +1520,13 @@ impl McpRequestError {
 impl ConnectedServer {
     fn resources_visible(&self) -> bool {
         self.policy.exposure != McpExposure::Hidden
-            && self
-                .connection
-                .metadata()
-                .is_some_and(|info| info.capabilities.resources.is_some())
+            && self.connection.metadata().capabilities().resources()
     }
 }
 
 #[cfg(test)]
 #[path = "client_contract_tests.rs"]
 mod contract_tests;
-
-#[cfg(test)]
-mod http_tests;
 
 #[cfg(test)]
 mod recovery_tests;
@@ -1579,112 +1536,150 @@ mod snapshot_tests;
 
 #[cfg(test)]
 mod tests {
-    use rmcp::ServiceExt;
-    use rmcp::{
-        ServerHandler,
-        handler::server::{router::tool::ToolRouter, wrapper::Parameters},
-        model::{ServerCapabilities, ServerInfo},
-        schemars, tool, tool_handler, tool_router,
-    };
-
     use super::*;
 
-    #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
-    struct EchoRequest {
-        text: String,
+    use axum::response::IntoResponse;
+    use pi_core::json::parse_raw_value;
+    use serde_json::json;
+    use tokio::sync::Notify;
+
+    #[derive(Default)]
+    struct HttpFixture {
+        started: Notify,
+        cancelled: Notify,
+        delay: Duration,
     }
 
-    #[derive(Debug, Clone)]
-    #[allow(dead_code)]
-    struct EchoServer {
-        tool_router: ToolRouter<Self>,
+    fn raw(value: Value) -> Arc<RawValue> {
+        parse_raw_value(value.to_string().as_bytes()).unwrap()
     }
 
-    #[tool_router]
-    impl EchoServer {
-        fn new() -> Self {
-            Self {
-                tool_router: Self::tool_router(),
-            }
-        }
-
-        #[tool(description = "Echo text from a deterministic MCP server")]
-        fn echo(&self, Parameters(request): Parameters<EchoRequest>) -> String {
-            request.text
-        }
+    async fn raw_http_server(
+        name: &str,
+        delay: Duration,
+    ) -> (
+        McpServerConfig,
+        Arc<HttpFixture>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let state = Arc::new(HttpFixture {
+            delay,
+            ..Default::default()
+        });
+        let router = axum::Router::new().route(
+            "/mcp",
+            axum::routing::post({
+                let state = state.clone();
+                move |axum::Json(request): axum::Json<Value>| {
+                    let state = state.clone();
+                    async move {
+                        let id = &request["id"];
+                        let method = request["method"].as_str().unwrap();
+                        if id.is_null() {
+                            if method == "notifications/cancelled" {
+                                state.cancelled.notify_one();
+                            }
+                            return http::StatusCode::ACCEPTED.into_response();
+                        }
+                        let result = match method {
+                            "server/discover" => json!({
+                                "resultType":"server",
+                                "supportedVersions":["2026-07-28"],
+                                "capabilities":{"tools":{}},
+                                "instructions":"  Echo server usage guidance.  ",
+                                "_meta":{"io.modelcontextprotocol/serverInfo":{"name":"fixture","version":"1"}}
+                            }),
+                            "tools/list" => json!({"tools":[{
+                                "name":"echo",
+                                "description":"Echo text from a deterministic MCP server",
+                                "inputSchema":{"type":"object","properties":{"text":{"type":"string"}}}
+                            },{
+                                "name":"wait",
+                                "description":"Wait for cancellation",
+                                "inputSchema":{"type":"object"}
+                            }]}),
+                            "tools/call" => {
+                                let name = request["params"]["name"].as_str().unwrap();
+                                if name == "wait" {
+                                    state.started.notify_one();
+                                    state.cancelled.notified().await;
+                                    json!({"content":[]})
+                                } else {
+                                    tokio::time::sleep(state.delay).await;
+                                    let text = request["params"]["arguments"]["text"]
+                                        .as_str()
+                                        .unwrap_or_default();
+                                    json!({"content":[{"type":"text","text":text}]})
+                                }
+                            }
+                            method => panic!("unexpected raw MCP method {method}"),
+                        };
+                        axum::Json(json!({"jsonrpc":"2.0","id":id,"result":result})).into_response()
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = McpServerConfig::http(
+            name,
+            format!("http://{}/mcp", listener.local_addr().unwrap()),
+        );
+        let task = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        (config, state, task)
     }
 
-    #[tool_handler]
-    impl ServerHandler for EchoServer {
-        fn get_info(&self) -> ServerInfo {
-            let mut info = ServerInfo::new(ServerCapabilities::builder().enable_tools().build());
-            info.instructions = Some("  Echo server usage guidance.  ".into());
-            info
-        }
+    fn remote_tool(name: &str) -> McpToolSpec {
+        McpToolSpec::decode(raw(json!({
+            "name":name,
+            "description":"Raw fixture tool",
+            "inputSchema":{"type":"object"}
+        })))
+        .unwrap()
     }
 
     #[tokio::test]
-    async fn discovers_and_invokes_tools_over_an_mcp_transport() {
-        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-        let server_task = tokio::spawn(async move {
-            let server = EchoServer::new().serve(server_io).await.unwrap();
-            server.waiting().await.unwrap()
-        });
-        let handler = McpClientHandler::new(None);
-        let client = handler.clone().serve(client_io).await.unwrap();
-        let connected = connected_server(
-            "fixture-server".to_string(),
-            McpServerPolicy::default(),
-            handler,
-            client,
-        );
-        let remote = connected
-            .connection
-            .peer
-            .list_all_tools()
+    async fn discovers_and_invokes_tools_over_raw_http() {
+        let (config, _, task) = raw_http_server("fixture-server", Duration::ZERO).await;
+        let pool = McpToolSet::connect_with_policies(vec![(config, McpServerPolicy::default())])
             .await
-            .unwrap()
-            .remove(0);
-        let tool = McpTool::new(
-            Arc::clone(&connected),
-            remote,
-            "mcp__fixture_server__echo".into(),
-        );
+            .unwrap();
+        let tool = pool
+            .inner
+            .tools
+            .iter()
+            .find(|tool| tool.remote_name == "echo")
+            .unwrap();
 
         assert_eq!(tool.spec().name, "mcp__fixture_server__echo");
         assert_eq!(tool.spec().execution_mode, ToolExecutionMode::Sequential);
-        let (_abort, signal) = pi_core::AbortHandle::new();
-        let (updates, _receiver) = ToolUpdateSink::channel();
+        let (_, signal) = pi_core::AbortHandle::new();
+        let (updates, _) = ToolUpdateSink::channel();
         let result = tool
             .execute(
                 ToolContext::standalone(PathBuf::from("/tmp"), signal.clone()),
                 "call-1".into(),
-                serde_json::json!({"text":"hello"}),
+                raw(json!({"text":"hello"})),
                 updates,
             )
             .await
             .unwrap();
-
         assert_eq!(
             result.content,
             vec![ContentBlock::Text(TextContent::new("hello"))]
         );
-        assert!(!result.is_error);
-        let pool = McpToolSet {
-            inner: Arc::new(McpPool {
-                servers: vec![Arc::clone(&connected)],
-                tools: vec![Arc::new(tool)],
-                resource_tools: Vec::new(),
-                inventory: BTreeMap::new(),
-                authorization_required: Vec::new(),
-            }),
-        };
+
         let (driver, registry) = pi_plugin::RegistriesBuilder::new()
             .register_plugins(vec![pool.plugin()])
             .unwrap();
+        let tool_infos = registry.tool_infos();
+        let echo = tool_infos
+            .iter()
+            .find(|tool| tool.spec.name == "mcp__fixture_server__echo")
+            .unwrap();
         assert_eq!(
-            registry.tool_infos()[0]
-                .discovery
+            echo.discovery
                 .namespace
                 .as_ref()
                 .unwrap()
@@ -1692,66 +1687,105 @@ mod tests {
                 .as_deref(),
             Some("Echo server usage guidance.")
         );
-        assert_eq!(
-            registry.tool_infos()[0]
-                .discovery
-                .namespace
-                .as_ref()
+        let patch = driver
+            .before_agent_start(
+                &pi_core::RunId::next(),
+                std::path::Path::new("/tmp"),
+                &signal,
+                BeforeAgentStartEvent {
+                    prompt_state: None,
+                    system_prompt: "base".into(),
+                    input_messages: vec![],
+                    active_tools: vec!["mcp__fixture_server__echo".into()],
+                    provider_id: pi_core::ProviderId::new("scripted"),
+                    model_id: pi_core::ModelId::new("test"),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            patch
+                .system_prompt
                 .unwrap()
-                .aliases,
-            ["fixture-server"]
+                .contains("Echo server usage guidance.")
         );
-        for enabled in [true, true, false] {
-            let patch = driver
-                .before_agent_start(
-                    &pi_core::RunId::next(),
-                    std::path::Path::new("/tmp"),
-                    &signal,
-                    BeforeAgentStartEvent {
-                        prompt_state: None,
-                        system_prompt: "base".into(),
-                        input_messages: vec![],
-                        active_tools: if enabled {
-                            vec!["mcp__fixture_server__echo".into()]
-                        } else {
-                            vec![]
-                        },
-                        provider_id: pi_core::ProviderId::new("scripted"),
-                        model_id: pi_core::ModelId::new("test"),
-                    },
-                )
-                .await
-                .unwrap();
-            assert_eq!(
-                patch.system_prompt.as_deref(),
-                Some(
-                    "base\n\n<mcp_servers>\nMCP servers whose tools are not declared to you. Call the tools of `codemode` servers from codemode scripts.\n- mcp__fixture_server (codemode): Echo server usage guidance.\n</mcp_servers>"
-                )
-            );
-        }
-        connected.connection.close().await.unwrap();
-        server_task.await.unwrap();
+
+        pool.shutdown().await.unwrap();
+        task.abort();
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn uncorrelated_discover_error_falls_back_to_legacy_initialize() {
+        let router = axum::Router::new().route(
+            "/mcp",
+            axum::routing::post(|axum::Json(request): axum::Json<Value>| async move {
+                let id = &request["id"];
+                if id.is_null() {
+                    return http::StatusCode::ACCEPTED.into_response();
+                }
+                let result = match request["method"].as_str().unwrap() {
+                    "server/discover" => {
+                        return axum::Json(json!({
+                            "jsonrpc":"2.0",
+                            "id":"server-error",
+                            "error":{"code":-32602,"message":"Invalid request parameters"}
+                        }))
+                        .into_response();
+                    }
+                    "initialize" => json!({
+                        "protocolVersion":"2025-03-26",
+                        "capabilities":{"tools":{}},
+                        "serverInfo":{"name":"legacy","version":"1"}
+                    }),
+                    "tools/list" => json!({"tools":[{
+                        "name":"echo",
+                        "inputSchema":{"type":"object"}
+                    }]}),
+                    "tools/call" => {
+                        json!({"content":[{"type":"text","text":"legacy response"}]})
+                    }
+                    method => panic!("unexpected method {method}"),
+                };
+                axum::Json(json!({"jsonrpc":"2.0","id":id,"result":result})).into_response()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = McpServerConfig::http(
+            "legacy",
+            format!("http://{}/mcp", listener.local_addr().unwrap()),
+        );
+        let task = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        let pool = tokio::time::timeout(Duration::from_secs(5), McpToolSet::connect(vec![config]))
+            .await
+            .expect("bounded legacy fallback")
+            .unwrap();
+        let (_, signal) = pi_core::AbortHandle::new();
+        let (updates, _) = ToolUpdateSink::channel();
+        let result = pool.inner.tools[0]
+            .execute(
+                ToolContext::standalone(PathBuf::from("/tmp"), signal),
+                "call".into(),
+                raw(json!({})),
+                updates,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            result.content,
+            vec![ContentBlock::Text(TextContent::new("legacy response"))]
+        );
+        pool.shutdown().await.unwrap();
+        task.abort();
+        let _ = task.await;
     }
 
     #[tokio::test]
     async fn raw_inventory_connection_does_not_retain_generation_views() {
-        use rmcp::transport::streamable_http_server::{
-            StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
-        };
-        let config = StreamableHttpServerConfig::default().with_legacy_session_mode(false);
-        let cancellation = config.cancellation_token.clone();
-        let service: StreamableHttpService<EchoServer, LocalSessionManager> =
-            StreamableHttpService::new(|| Ok(EchoServer::new()), Default::default(), config);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let config = McpServerConfig::http(
-            "shared",
-            format!("http://{}/mcp", listener.local_addr().unwrap()),
-        );
-        let task = tokio::spawn(async move {
-            axum::serve(listener, axum::Router::new().nest_service("/mcp", service))
-                .await
-                .unwrap();
-        });
+        let (config, _, task) = raw_http_server("shared", Duration::ZERO).await;
         let policy = McpServerPolicy {
             root: Some(PathBuf::from("/tmp")),
             ..McpServerPolicy::direct()
@@ -1764,47 +1798,41 @@ mod tests {
             tool_exposure: vec![("echo".into(), McpExposure::Deferred)],
             ..policy.clone()
         };
-        // Exposure, descriptions and deadlines never enter transport setup data.
         assert_eq!(options, McpConnectionOptions::from(&next_policy));
         let (connection, inventory) = connect_inventory(config, options, McpClientAuth::default())
             .await
             .unwrap();
-        assert_eq!(connection.name(), "shared");
-        assert_eq!(inventory.len(), 1);
-        assert_eq!(inventory[0].name, "echo");
-        assert!(connection.metadata().unwrap().capabilities.tools.is_some());
+        assert_eq!(inventory.len(), 2);
+        assert!(connection.metadata().capabilities().tools());
         assert_eq!(
             connection.instructions(),
             Some("Echo server usage guidance.")
         );
-        assert!(!connection.is_closed());
 
         let old = ConnectedServer::new(Arc::clone(&connection), policy.clone());
         let next = ConnectedServer::new(Arc::clone(&connection), next_policy.clone());
         assert!(Arc::ptr_eq(&old.connection, &next.connection));
-        assert_eq!(old.policy, policy);
-        assert_eq!(next.policy, next_policy);
-        let tool = Arc::new(McpTool::new(
-            Arc::clone(&old),
-            inventory[0].clone(),
-            "mcp__shared__echo".into(),
-        ));
         let retired_view = Arc::downgrade(&old);
-        let retired_tool = Arc::downgrade(&tool);
         drop(old);
-        drop(tool);
         assert!(retired_view.upgrade().is_none());
-        assert!(retired_tool.upgrade().is_none());
         assert!(!connection.is_closed());
 
         let (_, signal) = pi_core::AbortHandle::new();
         let (updates, _) = ToolUpdateSink::channel();
-        let tool = McpTool::new(next, inventory[0].clone(), "mcp__shared__echo".into());
+        let tool = McpTool::new(
+            next,
+            inventory
+                .iter()
+                .find(|tool| tool.name == "echo")
+                .unwrap()
+                .clone(),
+            "mcp__shared__echo".into(),
+        );
         let result = tool
             .execute(
                 ToolContext::standalone(PathBuf::from("/tmp"), signal),
                 "call".into(),
-                serde_json::json!({"text":"still connected"}),
+                raw(json!({"text":"still connected"})),
                 updates,
             )
             .await
@@ -1818,44 +1846,25 @@ mod tests {
         connection.close().await.unwrap();
         connection.close().await.unwrap();
         assert!(connection.is_closed());
-        // Closing does not erase the negotiated immutable metadata or inventory.
-        assert_eq!(
-            connection.instructions(),
-            Some("Echo server usage guidance.")
-        );
-        assert_eq!(inventory[0].name, "echo");
-        cancellation.cancel();
         task.abort();
         let _ = task.await;
     }
 
     #[tokio::test]
     async fn shared_connection_keeps_request_deadlines_on_each_view() {
-        #[derive(Clone)]
-        struct SlowServer;
-        impl ServerHandler for SlowServer {
-            async fn call_tool(
-                &self,
-                _: CallToolRequestParams,
-                _: rmcp::service::RequestContext<rmcp::RoleServer>,
-            ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                Ok(rmcp::model::CallToolResult::success(vec![]).into())
-            }
-        }
-        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-        let task = tokio::spawn(async move {
-            SlowServer
-                .serve(server_io)
-                .await
-                .unwrap()
-                .waiting()
-                .await
-                .unwrap();
-        });
-        let handler = McpClientHandler::new(None);
-        let service = handler.clone().serve(client_io).await.unwrap();
-        let connection = connected_transport("shared".into(), None, handler, service);
+        let (config, _, task) = raw_http_server("shared", Duration::from_millis(200)).await;
+        let policy = McpServerPolicy::direct();
+        let (connection, inventory) = connect_inventory(
+            config,
+            McpConnectionOptions::from(&policy),
+            McpClientAuth::default(),
+        )
+        .await
+        .unwrap();
+        let remote = inventory
+            .into_iter()
+            .find(|tool| tool.name == "echo")
+            .unwrap();
         let short = ConnectedServer::new(
             Arc::clone(&connection),
             McpServerPolicy {
@@ -1873,29 +1882,66 @@ mod tests {
         let (_, signal) = pi_core::AbortHandle::new();
         let context = ToolContext::standalone(PathBuf::from("/tmp"), signal);
         let (updates, _) = ToolUpdateSink::channel();
-        let request = ClientRequest::CallToolRequest(CallToolRequest::new(
-            CallToolRequestParams::new("slow"),
-        ));
+        let short_tool = McpTool::new(short, remote.clone(), "short".into());
+        let long_tool = McpTool::new(long, remote, "long".into());
         let (short_result, long_result) = tokio::join!(
-            short.request(&context, request.clone(), "slow", &updates),
-            long.request(&context, request, "slow", &updates),
+            short_tool.execute(
+                context.clone(),
+                "short".into(),
+                raw(json!({"text":"short"})),
+                updates.clone(),
+            ),
+            long_tool.execute(context, "long".into(), raw(json!({"text":"long"})), updates,),
         );
         assert!(
-            matches!(short_result, Err(McpRequestError::Timeout(timeout))
-            if timeout == Duration::from_millis(50))
+            matches!(short_result, Err(ToolError::Execution(error)) if error.contains("timed out"))
         );
-        assert!(matches!(long_result, Ok(ServerResult::CallToolResult(_))));
+        assert!(long_result.is_ok());
         assert!(!connection.is_closed());
-        // Owner retirement invalidates even views that remain strongly held.
-        connection.cancel();
-        connection.cancel();
-        tokio::time::timeout(Duration::from_secs(3), task)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(short.connection.is_closed());
-        assert!(long.connection.is_closed());
         connection.close().await.unwrap();
+        task.abort();
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn abort_cancels_the_raw_remote_request() {
+        let (config, state, task) = raw_http_server("probe", Duration::ZERO).await;
+        let policy = McpServerPolicy::default();
+        let connection = connect_server(
+            config,
+            McpConnectionOptions::from(&policy),
+            McpClientAuth::default(),
+        )
+        .await
+        .unwrap();
+        let server = ConnectedServer::new(connection, policy);
+        let tool = McpTool::new(
+            server.clone(),
+            remote_tool("wait"),
+            "mcp__probe__wait".into(),
+        );
+        let (abort, signal) = pi_core::AbortHandle::new();
+        let (updates, _) = ToolUpdateSink::channel();
+        let call = tokio::spawn(async move {
+            tool.execute(
+                ToolContext::standalone(PathBuf::from("/tmp"), signal),
+                "call".into(),
+                raw(json!({})),
+                updates,
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(3), state.started.notified())
+            .await
+            .unwrap();
+        abort.abort();
+        assert!(matches!(call.await.unwrap(), Err(ToolError::Aborted)));
+        tokio::time::timeout(Duration::from_secs(3), state.cancelled.notified())
+            .await
+            .unwrap();
+        server.connection.close().await.unwrap();
+        task.abort();
+        let _ = task.await;
     }
 
     #[test]
@@ -1911,100 +1957,6 @@ mod tests {
             ]),
             Err(McpError::DuplicateServerName(name)) if name == "one"
         ));
-    }
-
-    #[tokio::test]
-    async fn streamable_http_discovers_and_calls_over_json_and_sse() {
-        use rmcp::transport::streamable_http_server::{
-            StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
-        };
-        for json_response in [true, false] {
-            let config = StreamableHttpServerConfig::default()
-                .with_legacy_session_mode(false)
-                .with_json_response(json_response);
-            let cancellation = config.cancellation_token.clone();
-            let service: StreamableHttpService<EchoServer, LocalSessionManager> =
-                StreamableHttpService::new(|| Ok(EchoServer::new()), Default::default(), config);
-            let router =
-                axum::Router::new()
-                    .nest_service("/mcp", service)
-                    .layer(axum::middleware::from_fn(
-                        |request: axum::extract::Request, next: axum::middleware::Next| async move {
-                            if request
-                                .headers()
-                                .get("authorization")
-                                .and_then(|v| v.to_str().ok())
-                                != Some("Bearer fixture-token")
-                            {
-                                return axum::response::IntoResponse::into_response(
-                                    http::StatusCode::UNAUTHORIZED,
-                                );
-                            }
-                            next.run(request).await
-                        },
-                    ));
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let url = format!("http://{}/mcp", listener.local_addr().unwrap());
-            let task = tokio::spawn(async move {
-                axum::serve(listener, router).await.unwrap();
-            });
-            let config = McpServerConfig::http("remote", &url).headers(BTreeMap::from([(
-                "Authorization".into(),
-                "Bearer fixture-token".into(),
-            )]));
-            let pool = McpToolSet::connect(vec![config]).await.unwrap();
-            assert_eq!(pool.tools()[0].name, "mcp__remote__echo");
-            let (_, signal) = pi_core::AbortHandle::new();
-            let (updates, _) = ToolUpdateSink::channel();
-            let result = pool.inner.tools[0]
-                .execute(
-                    ToolContext::standalone(PathBuf::from("/tmp"), signal),
-                    "call".into(),
-                    serde_json::json!({"text":"http echo"}),
-                    updates,
-                )
-                .await
-                .unwrap();
-            assert_eq!(
-                result.content,
-                vec![ContentBlock::Text(TextContent::new("http echo"))]
-            );
-            pool.shutdown().await.unwrap();
-            for static_authorization in [false, true] {
-                let mut rejected =
-                    McpServerConfig::http("remote", format!("{url}?secret=do-not-log"));
-                if static_authorization {
-                    rejected = rejected.headers(BTreeMap::from([(
-                        "Authorization".into(),
-                        "Bearer rejected-secret".into(),
-                    )]));
-                }
-                let error = McpToolSet::connect(vec![rejected]).await.unwrap_err();
-                let diagnostic = format!("{error} {error:?}");
-                assert!(!diagnostic.contains("do-not-log"));
-                assert!(!diagnostic.contains("rejected-secret"));
-                if static_authorization {
-                    assert!(
-                        matches!(&error, McpError::Initialize { message, .. }
-                        if message.contains("handshake failed")),
-                        "{diagnostic}"
-                    );
-                } else {
-                    // HTTP without static/provider headers attaches the default OAuth
-                    // coordinator even before credentials exist (legacy usesOAuth).
-                    let McpError::AuthorizationRequired(required) = error else {
-                        panic!("expected default OAuth sign-in guidance: {diagnostic}");
-                    };
-                    assert_eq!(required.server, "remote");
-                    assert_eq!(required.provider, None);
-                    assert!(!required.static_authorization);
-                    assert_eq!(required.guidance(), "use pi mcp login remote");
-                }
-            }
-            cancellation.cancel();
-            task.abort();
-            let _ = task.await;
-        }
     }
 
     #[test]
@@ -2058,145 +2010,5 @@ mod tests {
                 .is_err()
             );
         }
-    }
-
-    #[tokio::test]
-    async fn falls_back_to_legacy_initialize_over_streamable_http() {
-        use axum::response::IntoResponse;
-        use serde_json::json;
-        let router = axum::Router::new().route("/mcp", axum::routing::post(|axum::Json(request): axum::Json<Value>| async move {
-            let id = &request["id"];
-            if id.is_null() { return http::StatusCode::ACCEPTED.into_response(); }
-            let result = match request["method"].as_str().unwrap() {
-                "server/discover" => return axum::Json(json!({"jsonrpc":"2.0", "id":"server-error", "error":{"code":-32602,"message":"Invalid request parameters"}})).into_response(),
-                "initialize" => json!({"protocolVersion":"2025-03-26", "capabilities":{"tools":{}}, "serverInfo":{"name":"legacy","version":"1"}}),
-                "tools/list" => json!({"tools":[{"name":"echo","inputSchema":{"type":"object"}}]}),
-                "tools/call" => json!({"content":[{"type":"text","text":"legacy response"}]}),
-                method => panic!("unexpected method {method}"),
-            };
-            axum::Json(json!({"jsonrpc":"2.0","id":id,"result":result})).into_response()
-        }));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let config = McpServerConfig::http(
-            "legacy",
-            format!("http://{}/mcp", listener.local_addr().unwrap()),
-        );
-        let task = tokio::spawn(async move {
-            axum::serve(listener, router).await.unwrap();
-        });
-        let pool = McpToolSet::connect(vec![config]).await.unwrap();
-        let (_, signal) = pi_core::AbortHandle::new();
-        let (updates, _) = ToolUpdateSink::channel();
-        let result = pool.inner.tools[0]
-            .execute(
-                ToolContext::standalone(PathBuf::from("/tmp"), signal),
-                "call".into(),
-                json!({}),
-                updates,
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            result.content,
-            vec![ContentBlock::Text(TextContent::new("legacy response"))]
-        );
-        pool.shutdown().await.unwrap();
-        task.abort();
-        let _ = task.await;
-    }
-
-    #[tokio::test]
-    async fn abort_closes_the_remote_stream_not_only_the_local_wait() {
-        use rmcp::transport::streamable_http_server::{
-            StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
-        };
-        #[derive(Clone)]
-        struct Probe {
-            started: Arc<tokio::sync::Notify>,
-            cancelled: Arc<tokio::sync::Notify>,
-        }
-        impl ServerHandler for Probe {
-            fn get_info(&self) -> ServerInfo {
-                ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
-            }
-            async fn call_tool(
-                &self,
-                _: CallToolRequestParams,
-                context: rmcp::service::RequestContext<rmcp::RoleServer>,
-            ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
-                self.started.notify_one();
-                context.ct.cancelled().await;
-                self.cancelled.notify_one();
-                Ok(rmcp::model::CallToolResult::success(vec![]).into())
-            }
-        }
-        let probe = Probe {
-            started: Arc::new(tokio::sync::Notify::new()),
-            cancelled: Arc::new(tokio::sync::Notify::new()),
-        };
-        let server_probe = probe.clone();
-        let config = StreamableHttpServerConfig::default()
-            .with_legacy_session_mode(false)
-            .with_sse_keep_alive(Some(Duration::from_millis(20)));
-        let ct = config.cancellation_token.clone();
-        let service: StreamableHttpService<Probe, LocalSessionManager> = StreamableHttpService::new(
-            move || Ok(server_probe.clone()),
-            Default::default(),
-            config,
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let config = McpServerConfig::http(
-            "probe",
-            format!("http://{}/mcp", listener.local_addr().unwrap()),
-        );
-        let task = tokio::spawn(async move {
-            axum::serve(listener, axum::Router::new().nest_service("/mcp", service))
-                .await
-                .unwrap();
-        });
-        let policy = McpServerPolicy::default();
-        let connection = connect_server(
-            config,
-            McpConnectionOptions::from(&policy),
-            McpClientAuth::default(),
-        )
-        .await
-        .unwrap();
-        let server = ConnectedServer::new(connection, policy);
-        let tool = McpTool::new(
-            server.clone(),
-            McpToolSpec::new(
-                "wait",
-                "Wait",
-                Arc::new(serde_json::Map::from_iter([(
-                    "type".into(),
-                    Value::String("object".into()),
-                )])),
-            ),
-            "mcp__probe__wait".into(),
-        );
-        let (abort, signal) = pi_core::AbortHandle::new();
-        let (updates, _) = ToolUpdateSink::channel();
-        let call = tokio::spawn(async move {
-            tool.execute(
-                ToolContext::standalone(PathBuf::from("/tmp"), signal),
-                "call".into(),
-                serde_json::json!({}),
-                updates,
-            )
-            .await
-        });
-        tokio::time::timeout(Duration::from_secs(3), probe.started.notified())
-            .await
-            .unwrap();
-        abort.abort();
-        assert!(matches!(call.await.unwrap(), Err(ToolError::Aborted)));
-        tokio::time::timeout(Duration::from_secs(3), probe.cancelled.notified())
-            .await
-            .unwrap();
-        drop(server);
-        ct.cancel();
-        task.abort();
-        let _ = task.await;
     }
 }

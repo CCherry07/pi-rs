@@ -94,7 +94,7 @@ pub struct PreparedRuntimeConfiguration<'a> {
     _reload_guard: Option<tokio::sync::MutexGuard<'a, ()>>,
     agent: PreparedConfigurationAgent<'a>,
     generation: Arc<RuntimeGeneration>,
-    prompt_options: Option<Option<serde_json::Value>>,
+    prompt_options: Option<Option<Arc<serde_json::value::RawValue>>>,
 }
 
 enum PreparedConfigurationAgent<'a> {
@@ -683,7 +683,7 @@ struct RuntimeGeneration {
     discovery_prompt_dirty: std::sync::atomic::AtomicBool,
     agent: Arc<AgentRuntime>,
     prompt: Option<PreparedSystemPrompt>,
-    prompt_options: Mutex<Option<serde_json::Value>>,
+    prompt_options: Mutex<Option<Arc<serde_json::value::RawValue>>>,
     resource_diagnostics: Vec<ResourceDiagnostic>,
     plugin_context_epoch: PluginContextEpoch,
 }
@@ -1030,7 +1030,7 @@ impl PiRuntime {
         diagnostics
     }
 
-    pub fn prompt_options(&self) -> Option<serde_json::Value> {
+    pub fn prompt_options(&self) -> Option<Arc<serde_json::value::RawValue>> {
         self.current_generation()
             .prompt_options
             .lock()
@@ -1038,7 +1038,7 @@ impl PiRuntime {
             .clone()
     }
 
-    pub fn resource_options(&self) -> Option<serde_json::Value> {
+    pub fn resource_options(&self) -> Option<Arc<serde_json::value::RawValue>> {
         self.current_generation()
             .prompt
             .as_ref()
@@ -2057,7 +2057,7 @@ mod tests {
                         .collect::<Vec<_>>();
                     Ok(PromptOutput {
                         system_prompt: tools.join(","),
-                        options: Some(serde_json::json!({"tools": tools})),
+                        options: Some(named_string_array("tools", &tools)),
                         ..Default::default()
                     })
                 }))
@@ -2077,8 +2077,10 @@ mod tests {
         assert_eq!(runtime.active_tools(), ["echo"]);
         assert_eq!(runtime.agent().state().system_prompt, "echo");
         assert_eq!(
-            runtime.prompt_options().unwrap()["tools"],
-            serde_json::json!(["echo"])
+            json_member(&runtime.prompt_options().unwrap(), "tools")
+                .get()
+                .as_bytes(),
+            br#"["echo"]"#
         );
         assert!(matches!(
             runtime.set_thinking_level(ThinkingLevel::High),
@@ -2104,8 +2106,10 @@ mod tests {
         prompt.await.unwrap();
         assert_eq!(runtime.active_tools(), ["delay"]);
         assert_eq!(
-            runtime.prompt_options().unwrap()["tools"],
-            serde_json::json!(["delay"])
+            json_member(&runtime.prompt_options().unwrap(), "tools")
+                .get()
+                .as_bytes(),
+            br#"["delay"]"#
         );
         runtime.reload().await.unwrap();
         assert_eq!(runtime.active_tools(), ["delay"]);
@@ -2125,13 +2129,80 @@ mod tests {
         ToolExecutionEndEvent, ToolExecutionStartEvent, ToolExecutionUpdateEvent, ToolResultEvent,
         ToolResultPatch, TurnEndEvent, TurnStartEvent,
     };
-    use pi_test_support::TestToolsPlugin;
-    use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
-    use serde_json::json;
+    use pi_test_support::{
+        RawValueExt, ScriptedProviderPlugin, ScriptedTurn, TestToolsPlugin, raw_json,
+        raw_json_member, raw_json_value,
+    };
+    use serde_json::value::RawValue;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
     use tokio::sync::Notify;
+
+    fn provider_payload(model: &ModelId, messages: usize) -> Arc<RawValue> {
+        raw_json_value(&serde_json::json!({
+            "model": model.as_str(),
+            "messages": messages,
+        }))
+    }
+
+    fn with_hook_generation(
+        payload: &Arc<RawValue>,
+        generation: u64,
+    ) -> Result<Arc<RawValue>, PluginError> {
+        let mut payload: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(payload.get())
+                .map_err(|error| PluginError::Failure(error.to_string()))?;
+        payload.insert("hook_generation".into(), generation.into());
+        Ok(raw_json_value(&payload))
+    }
+
+    fn json_member(document: &Arc<RawValue>, expected: &str) -> Arc<RawValue> {
+        raw_json_member(document, expected)
+            .unwrap()
+            .unwrap_or_else(|| panic!("missing {expected}"))
+    }
+
+    fn json_string_member(document: &Arc<RawValue>, expected: &str) -> String {
+        let value = json_member(document, expected);
+        serde_json::from_str(value.get()).unwrap()
+    }
+
+    fn named_string_array(name: &str, values: &[impl AsRef<str>]) -> Arc<RawValue> {
+        let values = values
+            .iter()
+            .map(|value| serde_json::Value::String(value.as_ref().to_owned()))
+            .collect();
+        raw_json_value(&serde_json::Value::Object(
+            [(name.to_owned(), serde_json::Value::Array(values))]
+                .into_iter()
+                .collect(),
+        ))
+    }
+
+    fn domain_prompt_options(
+        revision: usize,
+        names: &[String],
+        cwd: &std::path::Path,
+    ) -> Arc<RawValue> {
+        raw_json_value(&serde_json::json!({
+            "revision": revision,
+            "selectedTools": names,
+            "cwd": cwd.to_string_lossy(),
+        }))
+    }
+
+    fn revision_options(revision: usize) -> Arc<RawValue> {
+        raw_json_value(&serde_json::json!({ "revision": revision }))
+    }
+
+    fn option_wire_eq(left: Option<&Arc<RawValue>>, right: Option<&Arc<RawValue>>) -> bool {
+        match (left, right) {
+            (Some(left), Some(right)) => left.wire_eq(right),
+            (None, None) => true,
+            _ => false,
+        }
+    }
 
     struct DuplicatePlugin;
 
@@ -2226,7 +2297,7 @@ mod tests {
     }
 
     struct HookedProvider {
-        payloads: Arc<Mutex<Vec<serde_json::Value>>>,
+        payloads: Arc<Mutex<Vec<Arc<RawValue>>>>,
     }
 
     #[async_trait::async_trait]
@@ -2244,10 +2315,7 @@ mod tests {
             let payload = context
                 .before_provider_request(
                     &signal,
-                    json!({
-                        "model": request.model.as_str(),
-                        "messages": request.messages.len()
-                    }),
+                    provider_payload(&request.model, request.messages.len()),
                 )
                 .await?;
             self.payloads
@@ -2298,10 +2366,11 @@ mod tests {
             &self,
             context: ProviderPluginContext,
             event: BeforeProviderRequestEvent,
-        ) -> std::result::Result<Option<serde_json::Value>, PluginError> {
-            let mut payload = event.payload;
-            payload["hook_generation"] = json!(context.generation());
-            Ok(Some(payload))
+        ) -> std::result::Result<Option<Arc<RawValue>>, PluginError> {
+            Ok(Some(with_hook_generation(
+                &event.payload,
+                context.generation(),
+            )?))
         }
     }
 
@@ -2371,9 +2440,17 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         assert_eq!(payloads.len(), 1);
-        assert_eq!(payloads[0]["model"], "model");
-        assert_eq!(payloads[0]["messages"], 1);
-        assert_eq!(payloads[0]["hook_generation"], 1);
+        assert_eq!(
+            json_member(&payloads[0], "model").get().as_bytes(),
+            br#""model""#
+        );
+        assert_eq!(json_member(&payloads[0], "messages").get().as_bytes(), b"1");
+        assert_eq!(
+            json_member(&payloads[0], "hook_generation")
+                .get()
+                .as_bytes(),
+            b"1"
+        );
     }
 
     struct GenerationPlugin {
@@ -3178,7 +3255,7 @@ mod tests {
                 ScriptedTurn::ToolCalls(vec![ToolCall::new(
                     "echo-1",
                     "echo",
-                    json!({"text": "one"}),
+                    raw_json(r#"{"text":"one"}"#),
                 )]),
                 ScriptedTurn::Text("done".to_string()),
             ]))
@@ -3235,7 +3312,7 @@ mod tests {
             _event: ToolCallEvent,
         ) -> Result<ToolCallPatch, PluginError> {
             Ok(ToolCallPatch {
-                arguments: Some(json!({"text":"patched-arg"})),
+                arguments: Some(raw_json(r#"{"text":"patched-arg"}"#)),
                 block: None,
             })
         }
@@ -3259,7 +3336,7 @@ mod tests {
             ScriptedTurn::ToolCalls(vec![ToolCall::new(
                 "echo-1",
                 "echo",
-                json!({"text":"original"}),
+                raw_json(r#"{"text":"original"}"#),
             )]),
             ScriptedTurn::Text("done".to_string()),
         ]);
@@ -3314,8 +3391,16 @@ mod tests {
         let test_tools = TestToolsPlugin::new();
         let scripted_plugin = ScriptedProviderPlugin::scripted([
             ScriptedTurn::ToolCalls(vec![
-                ToolCall::new("call-1", "delay", json!({"value": "one", "delayMs": 80})),
-                ToolCall::new("call-2", "delay", json!({"value": "two", "delayMs": 10})),
+                ToolCall::new(
+                    "call-1",
+                    "delay",
+                    raw_json(r#"{"value":"one","delayMs":80}"#),
+                ),
+                ToolCall::new(
+                    "call-2",
+                    "delay",
+                    raw_json(r#"{"value":"two","delayMs":10}"#),
+                ),
             ]),
             ScriptedTurn::Text("done".to_string()),
         ]);
@@ -3391,12 +3476,12 @@ mod tests {
                 ScriptedTurn::ToolCalls(vec![ToolCall::new(
                     "echo-1",
                     "echo",
-                    json!({"text": "one"}),
+                    raw_json(r#"{"text":"one"}"#),
                 )]),
                 ScriptedTurn::ToolCalls(vec![ToolCall::new(
                     "echo-2",
                     "echo",
-                    json!({"text": "two"}),
+                    raw_json(r#"{"text":"two"}"#),
                 )]),
             ]))
             .agent_options(AgentOptions {
@@ -3460,9 +3545,13 @@ mod tests {
                     ToolCall::new(
                         "call-1",
                         "sequential_delay",
-                        json!({"value": "one", "delayMs": 60}),
+                        raw_json(r#"{"value":"one","delayMs":60}"#),
                     ),
-                    ToolCall::new("call-2", "delay", json!({"value": "two", "delayMs": 1})),
+                    ToolCall::new(
+                        "call-2",
+                        "delay",
+                        raw_json(r#"{"value":"two","delayMs":1}"#),
+                    ),
                 ]),
                 ScriptedTurn::Text("done".to_string()),
             ]))
@@ -3532,8 +3621,8 @@ mod tests {
             .plugin(TestToolsPlugin::new())
             .provider_plugin(ScriptedProviderPlugin::scripted([
                 ScriptedTurn::ToolCalls(vec![
-                    ToolCall::new("missing-1", "missing", json!({})),
-                    ToolCall::new("fail-1", "fail", json!({})),
+                    ToolCall::new("missing-1", "missing", raw_json("{}")),
+                    ToolCall::new("fail-1", "fail", raw_json("{}")),
                 ]),
                 ScriptedTurn::Text("recovered".to_string()),
             ]))
@@ -3698,7 +3787,7 @@ mod tests {
                 ScriptedTurn::ToolCalls(vec![ToolCall::new(
                     "echo-1",
                     "echo",
-                    json!({"text": "original"}),
+                    raw_json(r#"{"text":"original"}"#),
                 )]),
                 ScriptedTurn::Text("done".to_string()),
             ]))
@@ -3735,7 +3824,7 @@ mod tests {
                 ScriptedTurn::ToolCalls(vec![ToolCall::new(
                     "echo-1",
                     "echo",
-                    json!({"text": "original"}),
+                    raw_json(r#"{"text":"original"}"#),
                 )]),
                 ScriptedTurn::Text("done".to_string()),
             ]))
@@ -3768,7 +3857,7 @@ mod tests {
         let runtime = PiRuntime::builder()
             .plugin(TestToolsPlugin::new())
             .provider_plugin(ScriptedProviderPlugin::scripted([
-                ScriptedTurn::ToolCalls(vec![ToolCall::new("update-1", "update", json!({}))]),
+                ScriptedTurn::ToolCalls(vec![ToolCall::new("update-1", "update", raw_json("{}"))]),
                 ScriptedTurn::Text("done".to_string()),
             ]))
             .agent_options(AgentOptions {
@@ -3812,7 +3901,11 @@ mod tests {
         let runtime = PiRuntime::builder()
             .plugin(TestToolsPlugin::new())
             .provider_plugin(ScriptedProviderPlugin::scripted([
-                ScriptedTurn::ToolCalls(vec![ToolCall::new("wait-1", "wait_for_abort", json!({}))]),
+                ScriptedTurn::ToolCalls(vec![ToolCall::new(
+                    "wait-1",
+                    "wait_for_abort",
+                    raw_json("{}"),
+                )]),
                 ScriptedTurn::Text("must not be requested".to_string()),
             ]))
             .agent_options(AgentOptions {
@@ -4051,36 +4144,50 @@ mod tests {
                 cwd: cwd.clone(),
                 ..AgentOptions::default()
             })
-            .system_prompt(SystemPrompt::dynamic(move |workspace: &WorkspaceSnapshot| {
-                source_prepares.fetch_add(1, Ordering::SeqCst);
-                let revision = source_revision.load(Ordering::SeqCst);
-                if revision == 0 {
-                    return Err("domain resource preparation failed".to_string());
-                }
-                let reject_render = Arc::clone(&source_reject_render);
-                let mut prompt = PreparedSystemPrompt::new(move |context: PromptContext<'_>| {
-                    if reject_render.load(Ordering::SeqCst) {
-                        return Err("domain prompt render failed".to_string());
+            .system_prompt(SystemPrompt::dynamic(
+                move |workspace: &WorkspaceSnapshot| {
+                    source_prepares.fetch_add(1, Ordering::SeqCst);
+                    let revision = source_revision.load(Ordering::SeqCst);
+                    if revision == 0 {
+                        return Err("domain resource preparation failed".to_string());
                     }
-                    let names = context.active_tools.iter().map(|tool| tool.name.clone()).collect::<Vec<_>>();
-                    Ok(PromptOutput {
-                        system_prompt: format!("domain {revision}: {}", names.join(",")),
-                        options: Some(json!({ "revision": revision, "selectedTools": names, "cwd": context.workspace.cwd() })),
-                        ..Default::default()
-                    })
-                });
-                prompt.resource_options = Some(json!({ "revision": revision }));
-                prompt.diagnostics.push(ResourceDiagnostic {
-                    kind: DiagnosticKind::Warning,
-                    message: format!("domain diagnostic {revision}"),
-                    path: workspace.cwd().join("policy.md"),
-                });
-                Ok(prompt)
-            }))
+                    let reject_render = Arc::clone(&source_reject_render);
+                    let mut prompt =
+                        PreparedSystemPrompt::new(move |context: PromptContext<'_>| {
+                            if reject_render.load(Ordering::SeqCst) {
+                                return Err("domain prompt render failed".to_string());
+                            }
+                            let names = context
+                                .active_tools
+                                .iter()
+                                .map(|tool| tool.name.clone())
+                                .collect::<Vec<_>>();
+                            Ok(PromptOutput {
+                                system_prompt: format!("domain {revision}: {}", names.join(",")),
+                                options: Some(domain_prompt_options(
+                                    revision,
+                                    &names,
+                                    context.workspace.cwd(),
+                                )),
+                                ..Default::default()
+                            })
+                        });
+                    prompt.resource_options = Some(revision_options(revision));
+                    prompt.diagnostics.push(ResourceDiagnostic {
+                        kind: DiagnosticKind::Warning,
+                        message: format!("domain diagnostic {revision}"),
+                        path: workspace.cwd().join("policy.md"),
+                    });
+                    Ok(prompt)
+                },
+            ))
             .build()
             .unwrap();
         assert_eq!(runtime.agent().state().system_prompt, "domain 1: echo");
-        assert_eq!(runtime.prompt_options().unwrap()["cwd"], json!(cwd));
+        assert_eq!(
+            json_string_member(&runtime.prompt_options().unwrap(), "cwd"),
+            cwd.to_string_lossy()
+        );
         assert_eq!(
             runtime.resource_diagnostics()[0].path,
             cwd.join("policy.md")
@@ -4091,8 +4198,10 @@ mod tests {
         assert_eq!(runtime.active_tools(), vec!["delay"]);
         assert_eq!(runtime.agent().state().system_prompt, "domain 1: delay");
         assert_eq!(
-            runtime.prompt_options().unwrap()["selectedTools"],
-            json!(["delay"])
+            json_member(&runtime.prompt_options().unwrap(), "selectedTools")
+                .get()
+                .as_bytes(),
+            br#"["delay"]"#
         );
         assert_eq!(prepare_count.load(Ordering::SeqCst), 1);
         assert!(matches!(
@@ -4109,7 +4218,11 @@ mod tests {
         ));
         assert_eq!(runtime.active_tools(), before.active_tools);
         assert_eq!(runtime.agent().state().system_prompt, before.system_prompt);
-        assert_eq!(runtime.prompt_options(), before_options);
+        let after_options = runtime.prompt_options();
+        assert!(option_wire_eq(
+            after_options.as_ref(),
+            before_options.as_ref()
+        ));
 
         let restore = RuntimeRestoreState {
             provider_id: before.provider_id,
@@ -4127,14 +4240,20 @@ mod tests {
         runtime.restore_state(restore).unwrap();
         assert_eq!(runtime.agent().state().system_prompt, "domain 1: echo");
         assert_eq!(
-            runtime.prompt_options().unwrap()["selectedTools"],
-            json!(["echo"])
+            json_member(&runtime.prompt_options().unwrap(), "selectedTools")
+                .get()
+                .as_bytes(),
+            br#"["echo"]"#
         );
 
         let report = runtime.reload().await.unwrap();
         assert_eq!(report.generation, 2);
         assert_eq!(runtime.agent().state().system_prompt, "domain 2: echo");
-        assert_eq!(runtime.resource_options(), Some(json!({ "revision": 2 })));
+        assert!(
+            runtime
+                .resource_options()
+                .is_some_and(|options| options.wire_eq(&revision_options(2)))
+        );
         assert_eq!(
             report.resource_diagnostics[0].message,
             "domain diagnostic 2"
@@ -4148,7 +4267,11 @@ mod tests {
         ));
         assert_eq!(runtime.generation(), 2);
         assert_eq!(runtime.agent().state().system_prompt, "domain 2: echo");
-        assert_eq!(runtime.resource_options(), Some(json!({ "revision": 2 })));
+        assert!(
+            runtime
+                .resource_options()
+                .is_some_and(|options| options.wire_eq(&revision_options(2)))
+        );
         assert_eq!(runtime.resource_diagnostics(), report.resource_diagnostics);
     }
 
@@ -4258,11 +4381,11 @@ mod tests {
             runtime.set_active_tools(["echo", "echo"]).unwrap();
             assert_eq!(runtime.active_tools(), vec!["echo"]);
             assert_eq!(runtime.agent().state().system_prompt, expected);
-            assert_eq!(runtime.prompt_options(), None);
+            assert!(runtime.prompt_options().is_none());
             runtime.reload().await.unwrap();
             assert_eq!(runtime.active_tools(), vec!["echo"]);
             assert_eq!(runtime.agent().state().system_prompt, expected);
-            assert_eq!(runtime.resource_options(), None);
+            assert!(runtime.resource_options().is_none());
         }
     }
 

@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures_core::Stream;
+use serde_json::value::RawValue;
 
 use crate::{
     AbortSignal, Message, ModelId, ModelSpec, ProviderId, ProviderPluginDriver, StreamEvent,
@@ -41,7 +42,7 @@ pub struct ProviderRequest {
     pub headers: BTreeMap<String, String>,
     /// Provider-specific request parameters. Concrete providers decide how
     /// these are represented on the wire.
-    pub sampling_params: BTreeMap<String, serde_json::Value>,
+    pub sampling_params: BTreeMap<String, Arc<RawValue>>,
     /// Routing identity, normally the persisted session affinity key. Standalone
     /// callers may supply a fresh identity without enabling prompt caching.
     pub session_id: Option<String>,
@@ -123,8 +124,8 @@ impl ProviderCallContext {
     pub async fn before_provider_request(
         &self,
         signal: &AbortSignal,
-        payload: serde_json::Value,
-    ) -> Result<serde_json::Value, ProviderError> {
+        payload: Arc<RawValue>,
+    ) -> Result<Arc<RawValue>, ProviderError> {
         self.provider_plugins
             .before_provider_request(
                 self.generation,

@@ -43,8 +43,7 @@ fn usage(total_tokens: u64) -> Usage {
 }
 
 fn agent_message(message: Message) -> AgentMessage {
-    AgentMessage::from_message_with_max_depth(message, crate::history::SESSION_JSON_MAX_DEPTH)
-        .unwrap()
+    AgentMessage::from_message(message).unwrap()
 }
 
 fn user(text: &str) -> AgentMessage {
@@ -84,6 +83,7 @@ fn record(index: usize, entry: SessionEntry) -> SharedSessionRecord {
         parent_id: index.checked_sub(1).map(|value| format!("entry-{value}")),
         timestamp_ms: index as i64,
         entry: Arc::new(entry),
+        raw: None,
     })
 }
 
@@ -176,33 +176,33 @@ fn summary_normalization_preserves_extension_roles_and_unpaired_tool_calls() {
         {"type":"toolCall", "id":"pending", "name":"lookup", "arguments":{"key":"42"}}
     ]);
     let messages = [
-        AgentMessage::custom(json!({
+        AgentMessage::custom(crate::test_raw_json(json!({
             "role":"custom", "content":"domain note", "timestamp":0,
-        }))
+        })))
         .unwrap(),
-        AgentMessage::custom(json!({
+        AgentMessage::custom(crate::test_raw_json(json!({
             "role":"branchSummary", "summary":"branch checkpoint", "timestamp":0,
-        }))
+        })))
         .unwrap(),
-        AgentMessage::custom(json!({
+        AgentMessage::custom(crate::test_raw_json(json!({
             "role":"compactionSummary", "summary":"history checkpoint", "timestamp":0,
-        }))
+        })))
         .unwrap(),
-        AgentMessage::custom(json!({
+        AgentMessage::custom(crate::test_raw_json(json!({
             "role":"bashExecution", "command":"pwd", "output":"/workspace",
             "exitCode":0, "timestamp":0,
-        }))
+        })))
         .unwrap(),
-        AgentMessage::custom(json!({
+        AgentMessage::custom(crate::test_raw_json(json!({
             "role":"bashExecution", "command":"hidden", "output":"excluded output",
             "excludeFromContext":true, "timestamp":0,
-        }))
+        })))
         .unwrap(),
-        AgentMessage::custom(json!({
+        AgentMessage::custom(crate::test_raw_json(json!({
             "role":"vendor-status", "content":"opaque metadata", "timestamp":0,
-        }))
+        })))
         .unwrap(),
-        AgentMessage::custom(calling).unwrap(),
+        AgentMessage::custom(crate::test_raw_json(calling)).unwrap(),
         user("continue"),
     ];
 
@@ -240,12 +240,12 @@ fn estimate_uses_last_valid_usage_plus_trailing_messages() {
 #[test]
 fn raw_estimate_uses_usage_regardless_of_a_newer_prefix_timestamp() {
     let messages = vec![
-        AgentMessage::custom(json!({
+        AgentMessage::custom(crate::test_raw_json(json!({
             "role": "compactionSummary",
             "summary": "short summary",
             "tokensBefore": 9_500,
             "timestamp": 200,
-        }))
+        })))
         .unwrap(),
         assistant_at("retained answer", 9_500, 100),
         agent_message(Message::User(UserMessage::text("x".repeat(4_000), 300))),
@@ -359,7 +359,9 @@ fn preparation_carries_previous_summary_and_retained_tail() {
             summary: "previous".to_string(),
             retained_tail: vec![user("retained user"), assistant("retained assistant", 50)],
             tokens_before: 1_000,
-            details: Some(json!({ "readFiles": ["README.md"], "modifiedFiles": ["src/lib.rs"] })),
+            details: Some(crate::test_raw_json(
+                json!({ "readFiles": ["README.md"], "modifiedFiles": ["src/lib.rs"] }),
+            )),
             usage: None,
         }),
     );
@@ -499,16 +501,16 @@ fn summary_serialization_matches_legacy_visible_text_and_utf16_limits() {
         {"type":"toolCall", "id":"call", "name":"lookup", "arguments":{"key":"42"}}
     ]);
     let messages = [
-        AgentMessage::custom(json!({"role":"user", "content":[
+        AgentMessage::custom(crate::test_raw_json(json!({"role":"user", "content":[
             {"type":"text", "text":"hello"}, {"type":"text", "text":" world"}
-        ], "timestamp":0}))
+        ], "timestamp":0})))
         .unwrap(),
-        AgentMessage::custom(assistant).unwrap(),
-        AgentMessage::custom(
+        AgentMessage::custom(crate::test_raw_json(assistant)).unwrap(),
+        AgentMessage::custom(crate::test_raw_json(
             json!({"role":"toolResult", "toolCallId":"call", "toolName":"lookup", "content":[
             {"type":"text", "text":"found"}, {"type":"text", "text":" it"}
         ], "isError":false, "timestamp":0}),
-        )
+        ))
         .unwrap(),
     ];
     assert_eq!(
@@ -516,11 +518,11 @@ fn summary_serialization_matches_legacy_visible_text_and_utf16_limits() {
         "[User]: hello world\n\n[Assistant]: first\nsecond\n\n[Assistant tool calls]: lookup(key=\"42\")\n\n[Tool result]: found it"
     );
 
-    let result = AgentMessage::custom(
+    let result = AgentMessage::custom(crate::test_raw_json(
         json!({"role":"toolResult", "toolCallId":"call", "toolName":"lookup", "content":[
         {"type":"text", "text":format!("{}🦀tail", "x".repeat(1999))}
     ], "isError":false, "timestamp":0}),
-    )
+    ))
     .unwrap();
     assert_eq!(
         serialize_conversation(&[result]),
@@ -563,7 +565,11 @@ async fn incomplete_or_tool_call_summaries_are_rejected() {
             "Summarization failed: generation hit the token cap and the summary is incomplete",
         ),
         (
-            ScriptedTurn::ToolCalls(vec![ToolCall::new("call", "lookup", json!({}))]),
+            ScriptedTurn::ToolCalls(vec![ToolCall::new(
+                "call",
+                "lookup",
+                crate::test_raw_json(json!({})),
+            )]),
             "Summarization attempted to call a tool",
         ),
     ] {
@@ -915,7 +921,7 @@ async fn generic_split_turn_summarizes_without_interpreting_coding_tools() {
         value.content = vec![ContentBlock::ToolCall(ToolCall::new(
             "call-1",
             "edit",
-            json!({"path":"src/lib.rs"}),
+            crate::test_raw_json(json!({"path":"src/lib.rs"})),
         ))];
         calling = agent_message(Message::assistant(value));
     }
@@ -948,6 +954,6 @@ async fn generic_split_turn_summarizes_without_interpreting_coding_tools() {
     assert_eq!(completer.prompts.lock().unwrap().len(), 2);
     assert!(result.summary.contains("Turn Context (split turn)"));
     assert!(!result.summary.contains("<modified-files>"));
-    assert_eq!(result.details, None);
+    assert!(result.details.is_none());
     assert_eq!(result.usage.unwrap().total_tokens, 50);
 }

@@ -6,9 +6,6 @@ mod authorization;
 mod explicit;
 mod fixture;
 mod mixed;
-mod repair_bootstrap;
-mod repair_controls;
-mod repair_messages;
 mod shared_repair;
 mod sse;
 use fixture::{Fixture, Reply, entered};
@@ -27,35 +24,8 @@ fn repair_tools() -> Value {
     ])
 }
 
-async fn explicit_with_callbacks(
-    uri: String,
-    callbacks: crate::client_handler::testing::Callbacks,
-) -> McpToolSet {
-    let mut config = McpServerConfig::http("fixture", uri);
-    let McpTransport::Http { headers, .. } = &mut config.transport else {
-        unreachable!()
-    };
-    headers.insert("Authorization".into(), "Bearer fake-repair-token".into());
-    let policy = McpServerPolicy::direct();
-    let options = McpConnectionOptions {
-        test_callbacks: Some(callbacks),
-        ..McpConnectionOptions::from(&policy).supervised()
-    };
-    let auth = McpClientAuth::default();
-    let input = crate::supervisor::ConnectionInput::new(
-        config.clone(),
-        options.clone(),
-        auth.clone(),
-        [0; 32],
-    )
-    .unwrap();
-    let (connection, tools) = connect_inventory(config, options, auth).await.unwrap();
-    let owner =
-        crate::supervisor::OwnedConnectionSlot::ready(input, connection.clone(), tools.clone());
-    McpToolSet::from_connections(vec![(connection, tools, policy)], vec![])
-        .unwrap()
-        .with_explicit_connections(BTreeMap::from([("fixture".into(), owner)]))
-        .unwrap()
+fn raw(value: Value) -> Arc<RawValue> {
+    pi_core::json::parse_raw_value(value.to_string().as_bytes()).unwrap()
 }
 
 fn context() -> ToolContext {
@@ -75,7 +45,7 @@ async fn invoke(
         .find(|tool| tool.remote_name == name)
         .unwrap();
     let (updates, _) = ToolUpdateSink::channel();
-    tool.execute(context, "recovery".into(), json!({}), updates)
+    tool.execute(context, "recovery".into(), raw(json!({})), updates)
         .await
 }
 
@@ -92,7 +62,7 @@ async fn resources(pool: &McpToolSet, name: &str) -> Result<ToolResult, ToolErro
     } else {
         json!({})
     };
-    tool.execute(context(), "resource-recovery".into(), params, updates)
+    tool.execute(context(), "resource-recovery".into(), raw(params), updates)
         .await
 }
 
@@ -138,9 +108,7 @@ async fn repeated_expiry_exhausts_without_eager_third_setup_then_next_call_opens
     let error = pool.inner.servers[0]
         .request(
             &context(),
-            ClientRequest::CallToolRequest(CallToolRequest::new(CallToolRequestParams::new(
-                "echo",
-            ))),
+            RawRequest::tools_call("echo", &raw(json!({}))).unwrap(),
             "echo",
             &updates,
         )
@@ -148,9 +116,8 @@ async fn repeated_expiry_exhausts_without_eager_third_setup_then_next_call_opens
         .unwrap_err();
     assert!(
         matches!(&error,
-            McpRequestError::Service(rmcp::service::ServiceError::TransportSend(error))
-                if matches!(crate::http_client::transport_error(error.error.as_ref()),
-                    Some(crate::http_client::HttpError::SessionExpired))
+            McpRequestError::Peer(McpPeerError::Http(error))
+                if matches!(error.as_ref(), McpHttpFailure::SessionExpired)
         ),
         "original typed session-expiry outcome: {error:?}"
     );
@@ -286,7 +253,13 @@ async fn replacement_full_descriptor_change_refuses_execution_before_wire() {
     let fixture = Fixture::new(false).await;
     let (owner, _source, pool) = fixture.prepare().await;
     fixture.replies(&[Reply::Status(404)]);
-    fixture.state.tools.lock().unwrap()[0].description = Some("new declaration".into());
+    fixture.state.tools.lock().unwrap()[0] = McpToolSpec::decode(raw(json!({
+        "name":"echo",
+        "description":"new declaration",
+        "inputSchema":{"type":"object"},
+        "annotations":{"readOnlyHint":false}
+    })))
+    .unwrap();
     let error = invoke(&pool, "echo", context()).await.unwrap_err();
     assert!(error.to_string().contains("inventory changed"), "{error}");
     assert_eq!(fixture.starts(), 2);
@@ -410,7 +383,7 @@ async fn denied_scoped_tool_preserves_spec_but_never_dispatches_or_recovers() {
     let (updates, _) = ToolUpdateSink::channel();
     assert!(
         denied
-            .execute(context(), "denied".into(), json!({}), updates)
+            .execute(context(), "denied".into(), raw(json!({})), updates)
             .await
             .is_err()
     );

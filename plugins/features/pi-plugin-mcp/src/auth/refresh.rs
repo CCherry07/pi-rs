@@ -1,6 +1,7 @@
 //! One refresh coordinator for all OAuth clients, including Explicit and late local secrets.
 //! Only token/rejection coordination lives here; rmcp still constructs and exchanges OAuth requests.
 use super::*;
+#[cfg(test)]
 use crate::client::operation::RequestControl;
 use oauth2::TokenResponse;
 use std::{
@@ -14,9 +15,11 @@ pub(crate) type OAuthHttpClient = LocalOAuthClient;
 
 #[derive(Clone)]
 pub(crate) struct LocalOAuthClient {
+    #[cfg(test)]
     http: PiHttpClient,
     state: Arc<RefreshState>,
     owners: Arc<RefreshOwners>,
+    #[cfg(test)]
     mode: ConnectionMode,
 }
 
@@ -168,6 +171,7 @@ enum RefreshFailure {
 }
 
 impl RefreshFailure {
+    #[cfg(test)]
     fn http(self) -> HttpError {
         match self {
             Self::AuthorizationRequired => AuthError::AuthorizationRequired.into(),
@@ -180,9 +184,9 @@ impl RefreshFailure {
             Self::AuthorizationRequired => {
                 crate::peer::McpPeerError::Transport("MCP authorization requires sign-in".into())
             }
-            Self::Failed(_) => {
-                crate::peer::McpPeerError::Transport("MCP OAuth token refresh failed".into())
-            }
+            Self::Failed(message) => crate::peer::McpPeerError::Transport(format!(
+                "MCP OAuth token refresh failed: {message}"
+            )),
         }
     }
 }
@@ -263,7 +267,10 @@ impl LocalOAuthClient {
         owners: Arc<RefreshOwners>,
         mode: ConnectionMode,
     ) -> Self {
+        #[cfg(not(test))]
+        let _ = mode;
         Self {
+            #[cfg(test)]
             http: PiHttpClient::new(),
             state: Arc::new(RefreshState {
                 exchange: RmcpRefreshExchange {
@@ -277,22 +284,26 @@ impl LocalOAuthClient {
                 owners: Arc::downgrade(&owners),
             }),
             owners,
+            #[cfg(test)]
             mode,
         }
     }
 
+    #[cfg(test)]
     fn control(&self, message: &ClientJsonRpcMessage) -> Option<RequestControl> {
         (self.mode == ConnectionMode::Supervised)
             .then(|| RequestControl::from_message(message))
             .flatten()
     }
 
+    #[cfg(test)]
     fn check_dispatch(control: Option<&RequestControl>) -> Result<(), HttpError> {
         control.map_or(Ok(()), |control| {
             control.check_dispatch().map_err(|error| error.into_http())
         })
     }
 
+    #[cfg(test)]
     fn check_completion(control: Option<&RequestControl>) -> Result<(), HttpError> {
         control.map_or(Ok(()), |control| {
             control
@@ -301,6 +312,7 @@ impl LocalOAuthClient {
         })
     }
 
+    #[cfg(test)]
     fn finish_sdk_post(
         control: Option<&RequestControl>,
         project: impl FnOnce() -> Result<StreamableHttpPostResponse, HttpError>,
@@ -310,6 +322,7 @@ impl LocalOAuthClient {
         projection
     }
 
+    #[cfg(test)]
     async fn acquire_token<T>(
         &self,
         control: Option<&RequestControl>,
@@ -326,6 +339,7 @@ impl LocalOAuthClient {
         acquired.map_err(RefreshFailure::http)
     }
 
+    #[cfg(test)]
     async fn request<T, F, Fut>(
         &self,
         _uri: &str,
@@ -341,6 +355,7 @@ impl LocalOAuthClient {
             .await
     }
 
+    #[cfg(test)]
     async fn authorized_request<T, F, Fut>(
         &self,
         control: Option<RequestControl>,
@@ -636,6 +651,7 @@ impl CredentialStore for RefreshStore {
     }
 }
 
+#[cfg(test)]
 impl crate::http_client::HttpClient for LocalOAuthClient {
     async fn post(
         &self,
@@ -666,6 +682,7 @@ impl crate::http_client::HttpClient for LocalOAuthClient {
     }
 }
 
+#[cfg(test)]
 impl StreamableHttpClient for LocalOAuthClient {
     type Error = PiHttpClientError;
     async fn post_message(

@@ -3,6 +3,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::{optional_json_value, raw_json};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use pi_coding::{Config, Features, Pi};
 use pi_core::{AgentEvent, ContentBlock, ImageContent, Message, PluginId, TextContent, ToolResult};
@@ -37,7 +38,7 @@ impl Plugin for InjectImageResult {
         self.invocations.fetch_add(1, Ordering::SeqCst);
         Ok(ToolResultPatch {
             content: Some(self.content.as_ref().clone()),
-            structured_content: self.structured_content.clone(),
+            structured_content: self.structured_content.as_ref().map(raw_json),
             ..ToolResultPatch::default()
         })
     }
@@ -297,7 +298,10 @@ async fn product_normalizes_after_overlay_with_current_model_profile_before_hist
     let original_base64 = STANDARD.encode(&original);
     let (messages, result) = fixture.prompt().await;
     assert_eq!(fixture.invocations.load(Ordering::SeqCst), 1);
-    assert_eq!(result.structured_content, Some(json!({"survives":true})));
+    assert_eq!(
+        optional_json_value(result.structured_content.as_ref()),
+        Some(json!({"survives":true}))
+    );
     assert_eq!(
         result
             .content
@@ -342,7 +346,7 @@ async fn product_normalizes_after_overlay_with_current_model_profile_before_hist
     assert_eq!(fixture.invocations.load(Ordering::SeqCst), 2);
     assert_eq!(dimensions(normalized_image(&narrow_result)), (60, 15));
     assert_eq!(
-        narrow_result.structured_content,
+        optional_json_value(narrow_result.structured_content.as_ref()),
         Some(json!({"survives":true}))
     );
     {
@@ -372,7 +376,7 @@ async fn product_normalizes_after_overlay_with_current_model_profile_before_hist
     assert_eq!(normalized_image(&reloaded_result).data, original_base64);
     assert_eq!(reloaded_result.content.len(), 3);
     assert_eq!(
-        reloaded_result.structured_content,
+        optional_json_value(reloaded_result.structured_content.as_ref()),
         Some(json!({"survives":true}))
     );
     {
@@ -406,7 +410,7 @@ async fn product_disabled_resize_still_converts_bmp_and_preserves_failed_images(
     fixture.assert_registration_order();
 
     let (messages, result) = fixture.prompt().await;
-    assert_eq!(result.structured_content, None);
+    assert!(result.structured_content.is_none());
     assert_eq!(result.content.len(), 5);
     let ContentBlock::Image(converted) = &result.content[1] else {
         panic!("BMP remains an image");

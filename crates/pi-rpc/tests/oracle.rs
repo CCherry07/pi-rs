@@ -5,7 +5,7 @@ use pi_core::{AgentEvent, ToolResult};
 use pi_rpc::json_wire::session_event_json;
 use pi_runtime::PiRuntime;
 use pi_session::{AgentSession, AgentSessionEvent, AgentSessionOptions};
-use pi_test_support::ScriptedProviderPlugin;
+use pi_test_support::{ScriptedProviderPlugin, raw_json_value};
 use serde_json::Value;
 
 #[tokio::test]
@@ -34,15 +34,15 @@ async fn tool_event_results_preserve_legacy_structured_content() {
         let wire_result = &input[if update { "partialResult" } else { "result" }];
         let mut result = ToolResult::text("visible");
         result.content = serde_json::from_value(wire_result["content"].clone()).unwrap();
-        result.structured_content = wire_result.get("structuredContent").cloned();
-        result.details = wire_result.get("details").cloned();
+        result.structured_content = wire_result.get("structuredContent").map(raw_json_value);
+        result.details = wire_result.get("details").map(raw_json_value);
         let tool_call_id = input["toolCallId"].as_str().unwrap().into();
         let tool_name = input["toolName"].as_str().unwrap().to_string();
         let event = if update {
             AgentEvent::ToolExecutionUpdate {
                 tool_call_id,
                 tool_name,
-                args: input["args"].clone(),
+                args: raw_json_value(&input["args"]),
                 partial_result: result,
             }
         } else {

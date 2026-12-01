@@ -6,6 +6,7 @@ use pi_core::{
     ContentMetadata, ModelId, ProviderId, ResponseMetadata, StopReason, StreamEvent, ToolCallId,
     Usage,
 };
+use pi_test_support::raw_json_member;
 
 fn main() -> BenchResult<()> {
     let config = BenchConfig::from_env(25, 100)?;
@@ -123,15 +124,18 @@ fn verify_stream(events: &[StreamEvent], mixed_content: bool) -> Result<(), Stri
             message.content.len()
         ));
     }
-    if mixed_content
-        && message
+    if mixed_content {
+        let path = message
             .tool_calls()
             .first()
-            .and_then(|call| call.arguments.get("path"))
-            .and_then(serde_json::Value::as_str)
-            != Some("src/lib.rs")
-    {
-        return Err("assembled tool call arguments changed".to_string());
+            .and_then(|call| raw_json_member(&call.arguments, "path").transpose())
+            .transpose()
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "assembled tool call is missing path arguments".to_string())?;
+        let path: String = serde_json::from_str(path.get()).map_err(|error| error.to_string())?;
+        if path != "src/lib.rs" {
+            return Err("assembled tool call arguments changed".to_string());
+        }
     }
     black_box(message);
     Ok(())

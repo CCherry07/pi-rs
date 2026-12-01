@@ -2,16 +2,12 @@
 //!
 //! This module uses foundational values without importing Runtime, Management or plugins.
 //! SessionStore commits validated mutations and retains the existing JSONL wire format.
-mod codec;
 mod journal;
 mod projection;
 mod provenance;
 mod system_snapshot;
 mod types;
 
-/// Finite depth for complete v4 JSONL documents. This deliberately leaves ample envelope
-/// headroom around deep extension values while keeping generic session replay resource-bounded.
-pub(crate) const SESSION_JSON_MAX_DEPTH: usize = 1024;
 pub use journal::{
     EffectiveLaneConfiguration, ExactSessionIdResolution, IntoJournalMessage, JsonlSessionRepo,
     LaneOperationState, LaneReductionInput, LaneReductionResult, LaneState, LaneStepState,
@@ -32,6 +28,8 @@ pub use projection::{
 pub(crate) use system_snapshot::current_system_snapshot;
 pub use types::*;
 
+#[cfg(test)]
+pub(crate) use journal::decode_session_record;
 pub use journal::{reduce_lane_operation, validate_session_id};
 use pi_utils::time::unix_timestamp_ms as now_ms;
 pub use projection::validate_context_edit;

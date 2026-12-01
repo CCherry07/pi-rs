@@ -23,7 +23,7 @@ use crate::{
 pub(crate) enum SessionTarget {
     Create {
         workspace: pi_core::WorkspaceSnapshot,
-        metadata: Option<serde_json::Map<String, serde_json::Value>>,
+        metadata: Option<Arc<serde_json::value::RawValue>>,
         path: PathBuf,
         in_memory: bool,
         parent_session_id: Option<String>,
@@ -67,7 +67,7 @@ impl SessionTarget {
     pub(crate) fn with_workspace(
         mut self,
         workspace: pi_core::WorkspaceSpec,
-        metadata: Option<serde_json::Map<String, serde_json::Value>>,
+        metadata: Option<Arc<serde_json::value::RawValue>>,
     ) -> Self {
         if let Self::Create {
             workspace: saved,
@@ -407,7 +407,7 @@ enum ResolvedSessionTarget {
         in_memory: bool,
         parent_session_id: Option<String>,
         session_id: Option<String>,
-        metadata: Option<serde_json::Map<String, serde_json::Value>>,
+        metadata: Option<Arc<serde_json::value::RawValue>>,
     },
     Existing {
         store: SessionStore,
@@ -479,7 +479,7 @@ impl ResolvedSessionTarget {
         let reload_model = reload_model(&store, reason)?;
         let recovery = SessionRecoveryPlan::prepare(&store)?;
         let restored_configuration = Some(recovery.configuration(&store)?);
-        let header = store.header_with_max_depth(crate::history::SESSION_JSON_MAX_DEPTH)?;
+        let header = store.header();
         let request = SessionGenerationRequest {
             runtime_scope,
             workspace: header.workspace()?.snapshot(),
@@ -702,9 +702,7 @@ impl SessionSlot {
                 }
                 .with_in_memory(!current.store().is_persistent());
                 let mut target = if inherit_workspace {
-                    let header = current
-                        .store()
-                        .header_with_max_depth(crate::history::SESSION_JSON_MAX_DEPTH)?;
+                    let header = current.store().header();
                     target.with_workspace(
                         current.runtime().workspace().spec().clone(),
                         header.metadata,
@@ -713,14 +711,11 @@ impl SessionSlot {
                     target
                 };
                 if let SessionTarget::Create { metadata, .. } = &mut target {
-                    let metadata = metadata.get_or_insert_default();
-                    metadata.remove("pi.coding-agent.parentSession");
-                    if let Some(reference) = parent_reference {
-                        metadata.insert(
-                            "pi.coding-agent.parentSession".into(),
-                            serde_json::Value::String(reference),
-                        );
-                    }
+                    SessionHeader::update_metadata_value(
+                        metadata,
+                        "pi.coding-agent.parentSession",
+                        parent_reference.as_ref(),
+                    )?;
                 }
                 (
                     target,
@@ -789,9 +784,7 @@ impl SessionSlot {
         }
 
         let _session_transition = current.begin_replacement().await?;
-        let source = current
-            .store()
-            .header_with_max_depth(crate::history::SESSION_JSON_MAX_DEPTH)?;
+        let source = current.store().header();
         let id = uuid::Uuid::now_v7().to_string();
         let path = current
             .store()
@@ -802,12 +795,10 @@ impl SessionSlot {
         let mut header = SessionHeader::new(id, source.cwd);
         header.metadata = source.metadata;
         if current.store().is_persistent() {
-            header.metadata.get_or_insert_default().insert(
-                "pi.coding-agent.parentSession".into(),
-                serde_json::Value::String(current.store().path().to_string_lossy().into_owned()),
-            );
-        } else if let Some(metadata) = &mut header.metadata {
-            metadata.remove("pi.coding-agent.parentSession");
+            let parent = current.store().path().to_string_lossy().into_owned();
+            header.set_metadata_value("pi.coding-agent.parentSession", Some(&parent))?;
+        } else {
+            header.set_metadata_value::<String>("pi.coding-agent.parentSession", None)?;
         }
         header.parent_session_id = Some(source.id);
         let fork = current.store().fork(

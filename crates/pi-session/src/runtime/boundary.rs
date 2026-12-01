@@ -76,36 +76,16 @@ impl AgentSession {
                         "invalid boundary draft shape".into(),
                     ));
                 }
-                SessionBoundaryDraftView::Custom(value) => SessionEntry::Custom(
-                    pi_core::json::clone_with_max_depth(
-                        value,
-                        crate::history::SESSION_JSON_MAX_DEPTH,
-                    )
-                    .map_err(|error| SessionError::InvalidPayload(error.to_string()))?,
-                ),
-                SessionBoundaryDraftView::CustomMessage(value) => SessionEntry::CustomMessage(
-                    pi_core::json::clone_with_max_depth(
-                        value,
-                        crate::history::SESSION_JSON_MAX_DEPTH,
-                    )
-                    .map_err(|error| SessionError::InvalidPayload(error.to_string()))?,
-                ),
+                SessionBoundaryDraftView::Custom(value) => SessionEntry::Custom(value.clone()),
+                SessionBoundaryDraftView::CustomMessage(value) => {
+                    SessionEntry::CustomMessage(value.clone())
+                }
                 SessionBoundaryDraftView::ContextEdit(value) => {
                     crate::history::validate_context_edit(value, &path)?;
-                    SessionEntry::ContextEdit(
-                        pi_core::json::clone_with_max_depth(
-                            value,
-                            crate::history::SESSION_JSON_MAX_DEPTH,
-                        )
-                        .map_err(|error| SessionError::InvalidPayload(error.to_string()))?,
-                    )
+                    SessionEntry::ContextEdit(value.clone())
                 }
                 SessionBoundaryDraftView::Compaction(value) => {
-                    let value = pi_core::json::clone_with_max_depth(
-                        value,
-                        crate::history::SESSION_JSON_MAX_DEPTH,
-                    )
-                    .map_err(|error| SessionError::InvalidPayload(error.to_string()))?;
+                    let value = value.clone();
                     let context =
                         crate::build_session_context(&path, self.context_updates.options())?;
                     let retained_tail = if let Some(id) = &value.first_kept_entry_id {
@@ -158,6 +138,7 @@ impl AgentSession {
                 parent_id: path.last().map(|entry| entry.id.clone()),
                 timestamp_ms,
                 entry: Arc::clone(&entry),
+                raw: None,
             });
             path.push(record);
             prepared.push((entry, timestamp_ms));
@@ -311,12 +292,7 @@ impl AgentSession {
                 let Some(Message::Assistant(actual)) = message.message.as_standard() else {
                     continue;
                 };
-                let matches = pi_core::json::semantically_equal_with_max_depth(
-                    actual.as_ref(),
-                    turn.message.as_ref(),
-                    crate::history::SESSION_JSON_MAX_DEPTH,
-                )
-                .map_err(|error| SessionError::InvalidPayload(error.to_string()))?;
+                let matches = actual.as_ref() == turn.message.as_ref();
                 if matches {
                     turn.message_entry_id = Some(entry.id.clone());
                     break;
@@ -339,12 +315,7 @@ impl AgentSession {
                     let Some(Message::ToolResult(actual)) = message.message.as_standard() else {
                         continue;
                     };
-                    let matches = pi_core::json::semantically_equal_with_max_depth(
-                        actual.as_ref(),
-                        result,
-                        crate::history::SESSION_JSON_MAX_DEPTH,
-                    )
-                    .map_err(|error| SessionError::InvalidPayload(error.to_string()))?;
+                    let matches = actual.as_ref() == result;
                     if matches {
                         matching_id = Some(entry.id.clone());
                         break;

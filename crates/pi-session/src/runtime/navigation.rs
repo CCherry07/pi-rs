@@ -283,9 +283,7 @@ impl AgentSession {
     ) -> Result<String, SessionError> {
         summary.from_id = previous_leaf.clone().unwrap_or_else(|| "root".to_string());
         summary.from_hook = Some(from_extension);
-        let committed_summary =
-            pi_core::json::clone_with_max_depth(&summary, crate::history::SESSION_JSON_MAX_DEPTH)
-                .map_err(|error| SessionError::InvalidPayload(error.to_string()))?;
+        let committed_summary = summary.clone();
         let record = self
             .context_updates
             .branch(leaf_id, committed_summary, label)?;
@@ -341,28 +339,28 @@ fn prepare_branch_summary_messages(
     for (index, record) in entries.iter().enumerate() {
         let (messages, important) = match record.entry.as_ref() {
             crate::SessionEntry::Compaction(compaction) => (
-                vec![AgentMessage::custom(serde_json::json!({
-                    "role":"compactionSummary", "summary":compaction.summary,
-                    "tokensBefore":compaction.tokens_before, "timestamp":record.timestamp_ms,
-                }))?],
+                vec![AgentMessage::custom(
+                    crate::raw_json::document(&serde_json::json!({
+                        "role":"compactionSummary", "summary":compaction.summary,
+                        "tokensBefore":compaction.tokens_before, "timestamp":record.timestamp_ms,
+                    }))
+                    .map_err(SessionError::InvalidPayload)?,
+                )?],
                 true,
             ),
             crate::SessionEntry::BranchSummary(branch) => (
-                vec![AgentMessage::custom(serde_json::json!({
-                    "role":"branchSummary", "summary":branch.summary,
-                    "fromId":branch.from_id, "timestamp":record.timestamp_ms,
-                }))?],
+                vec![AgentMessage::custom(
+                    crate::raw_json::document(&serde_json::json!({
+                        "role":"branchSummary", "summary":branch.summary,
+                        "fromId":branch.from_id, "timestamp":record.timestamp_ms,
+                    }))
+                    .map_err(SessionError::InvalidPayload)?,
+                )?],
                 true,
             ),
             crate::SessionEntry::Message(message) if message.message.role() != "toolResult" => {
                 let messages = match edits.get(record.id.as_str()) {
-                    Some(edit) => edit
-                        .apply_with_max_depth(
-                            &message.message,
-                            crate::history::SESSION_JSON_MAX_DEPTH,
-                        )?
-                        .into_iter()
-                        .collect(),
+                    Some(edit) => edit.apply(&message.message)?.into_iter().collect(),
                     None => vec![message.message.clone()],
                 };
                 (messages, false)
@@ -382,10 +380,7 @@ fn prepare_branch_summary_messages(
                     }
                     match edits.get(record.id.as_str()) {
                         Some(edit) => {
-                            if let Some(message) = edit.apply_with_max_depth(
-                                &message,
-                                crate::history::SESSION_JSON_MAX_DEPTH,
-                            )? {
+                            if let Some(message) = edit.apply(&message)? {
                                 messages.push(message);
                             }
                         }
@@ -458,12 +453,10 @@ fn current_oracle_branch_preparation_uses_raw_history_and_text_budget() {
     ))
     .unwrap();
     for case in fixture["branchCases"].as_array().unwrap() {
-        let entries =
-            serde_json::from_value::<Vec<crate::SessionRecord>>(case["rustEntries"].clone())
-                .unwrap()
-                .into_iter()
-                .map(std::sync::Arc::new)
-                .collect::<Vec<_>>();
+        let entries = crate::test_session_records(&case["rustEntries"])
+            .into_iter()
+            .map(std::sync::Arc::new)
+            .collect::<Vec<_>>();
         let input = prepare_branch_summary_messages(
             &entries,
             &Default::default(),

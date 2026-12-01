@@ -1,14 +1,15 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 
 use garde::Validate;
 use pi_core::{
     AnyModelSpec, ClassifierModelSpec, ImageModelSpec, ModelCost, ModelCostTier, ModelId,
-    ModelInput, ModelInputLimits, ModelPromptCache, ModelSamplingParamsByThinkingLevel, ModelSpec,
-    ModelType, ProviderId,
+    ModelInput, ModelInputLimits, ModelPromptCache, ModelSpec, ModelType, ProviderId,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 
 use crate::ModelsPluginError;
@@ -21,6 +22,8 @@ const GOOGLE_VERTEX_API: &str = "google-vertex";
 const MISTRAL_CONVERSATIONS_API: &str = "mistral-conversations";
 const AZURE_OPENAI_RESPONSES_API: &str = "azure-openai-responses";
 const BEDROCK_CONVERSE_STREAM_API: &str = "bedrock-converse-stream";
+
+type ConfigSamplingParamsByThinkingLevel = BTreeMap<String, BTreeMap<String, Value>>;
 
 #[derive(Debug, Clone)]
 pub(crate) struct PreparedProvider {
@@ -58,7 +61,7 @@ pub(crate) struct PreparedOverride {
     pub input: Option<Vec<ModelInput>>,
     pub input_limits: Option<ModelInputLimits>,
     pub prompt_cache: Option<ModelPromptCache>,
-    pub sampling_params_by_thinking_level: Option<ModelSamplingParamsByThinkingLevel>,
+    pub sampling_params_by_thinking_level: Option<ConfigSamplingParamsByThinkingLevel>,
     pub cost: Option<PreparedCostOverride>,
     pub context_window: Option<u64>,
     pub max_tokens: Option<u64>,
@@ -137,7 +140,7 @@ struct ModelDefinition {
     #[schemars(with = "Option<ModelPromptCacheSchema>")]
     #[garde(custom(validate_prompt_cache))]
     prompt_cache: Option<ModelPromptCache>,
-    sampling_params_by_thinking_level: Option<ModelSamplingParamsByThinkingLevel>,
+    sampling_params_by_thinking_level: Option<ConfigSamplingParamsByThinkingLevel>,
     cost: Option<ModelCostConfig>,
     #[garde(range(min = 1))]
     context_window: Option<u64>,
@@ -195,7 +198,7 @@ struct ModelOverride {
     #[schemars(with = "Option<ModelPromptCacheSchema>")]
     #[garde(custom(validate_prompt_cache))]
     prompt_cache: Option<ModelPromptCache>,
-    sampling_params_by_thinking_level: Option<ModelSamplingParamsByThinkingLevel>,
+    sampling_params_by_thinking_level: Option<ConfigSamplingParamsByThinkingLevel>,
     cost: Option<ModelCostOverride>,
     #[garde(range(min = 1))]
     context_window: Option<u64>,
@@ -882,7 +885,8 @@ impl PreparedProvider {
                 if let Some(base_url) = &self.base_url {
                     model.spec.base_url = Some(base_url.clone());
                 }
-                model.spec.compat = merge_compat(model.spec.compat.take(), self.compat.clone());
+                model.spec.compat =
+                    merge_model_compat(model.spec.compat.take(), self.compat.clone());
                 model
             })
             .collect::<Vec<_>>();
@@ -956,19 +960,19 @@ fn validate_compat(provider: &ProviderId, model: &ModelSpec) -> Result<(), Strin
     };
     let result = match model.api.as_str() {
         OPENAI_COMPLETIONS_API => {
-            serde_json::from_value::<OpenAiCompletionsCompatSchema>(compat.clone()).map(|_| ())
+            serde_json::from_str::<OpenAiCompletionsCompatSchema>(compat.get()).map(|_| ())
         }
         OPENAI_RESPONSES_API => {
-            serde_json::from_value::<OpenAiResponsesCompatSchema>(compat.clone()).map(|_| ())
+            serde_json::from_str::<OpenAiResponsesCompatSchema>(compat.get()).map(|_| ())
         }
         AZURE_OPENAI_RESPONSES_API => {
-            serde_json::from_value::<OpenAiResponsesCompatSchema>(compat.clone()).map(|_| ())
+            serde_json::from_str::<OpenAiResponsesCompatSchema>(compat.get()).map(|_| ())
         }
         ANTHROPIC_MESSAGES_API => {
-            serde_json::from_value::<AnthropicMessagesCompatSchema>(compat.clone()).map(|_| ())
+            serde_json::from_str::<AnthropicMessagesCompatSchema>(compat.get()).map(|_| ())
         }
         "typesafe-system-one" | "cloudflare-workers-ai-system-one" => {
-            serde_json::from_value::<SystemOneCompatSchema>(compat.clone()).map(|_| ())
+            serde_json::from_str::<SystemOneCompatSchema>(compat.get()).map(|_| ())
         }
         _ => Ok(()),
     };
@@ -1113,12 +1117,14 @@ impl ModelDefinition {
         );
         spec.input_limits = definition.input_limits;
         spec.prompt_cache = definition.prompt_cache.map(Box::new);
-        spec.sampling_params_by_thinking_level = definition.sampling_params_by_thinking_level;
+        spec.sampling_params_by_thinking_level = definition
+            .sampling_params_by_thinking_level
+            .map(raw_sampling_levels);
         spec.cost = definition.cost.map(Into::into).unwrap_or_default();
         spec.context_window = context_window;
         spec.max_tokens = max_tokens;
-        spec.sampling_params = definition.sampling_params;
-        spec.compat = merge_compat(provider_compat.cloned(), definition.compat);
+        spec.sampling_params = raw_map(definition.sampling_params);
+        spec.compat = merge_compat(provider_compat.cloned(), definition.compat).map(raw_value);
 
         let headers = definition.headers;
         Ok(PreparedModel {
@@ -1162,7 +1168,7 @@ pub(crate) fn apply_override(spec: &mut ModelSpec, value: &PreparedOverride) {
             if let Some(params) = levels.get(level.as_str()) {
                 base.entry(level.as_str().to_string())
                     .or_default()
-                    .extend(params.clone());
+                    .extend(raw_map(params.clone()));
             }
         }
     }
@@ -1189,8 +1195,9 @@ pub(crate) fn apply_override(spec: &mut ModelSpec, value: &PreparedOverride) {
     if let Some(max_tokens) = value.max_tokens {
         spec.max_tokens = max_tokens;
     }
-    spec.sampling_params.extend(value.sampling_params.clone());
-    spec.compat = merge_compat(spec.compat.take(), value.compat.clone());
+    spec.sampling_params
+        .extend(raw_map(value.sampling_params.clone()));
+    spec.compat = merge_model_compat(spec.compat.take(), value.compat.clone());
 }
 
 fn normalize_api(provider: &str, model: Option<&str>, api: &str) -> Result<String, String> {
@@ -1282,6 +1289,40 @@ fn merge_compat(base: Option<Value>, overlay: Option<Value>) -> Option<Value> {
         }
         (_, overlay) => overlay,
     }
+}
+
+fn merge_model_compat(
+    base: Option<Arc<RawValue>>,
+    overlay: Option<Value>,
+) -> Option<Arc<RawValue>> {
+    merge_compat(base.map(|value| raw_to_value(&value)), overlay).map(raw_value)
+}
+
+fn raw_sampling_levels(
+    levels: ConfigSamplingParamsByThinkingLevel,
+) -> pi_core::ModelSamplingParamsByThinkingLevel {
+    levels
+        .into_iter()
+        .map(|(level, values)| (level, raw_map(values)))
+        .collect()
+}
+
+fn raw_map(values: BTreeMap<String, Value>) -> BTreeMap<String, Arc<RawValue>> {
+    values
+        .into_iter()
+        .map(|(name, value)| (name, raw_value(value)))
+        .collect()
+}
+
+fn raw_value(value: Value) -> Arc<RawValue> {
+    pi_core::json::parse_raw_value(
+        &serde_json::to_vec(&value).expect("configuration JSON always serializes"),
+    )
+    .expect("serialized configuration JSON is valid")
+}
+
+fn raw_to_value(value: &RawValue) -> Value {
+    serde_json::from_str(value.get()).expect("raw configuration contains valid JSON")
 }
 
 fn merge_compat_objects(base: &mut Map<String, Value>, overlay: Map<String, Value>) {
@@ -1624,7 +1665,7 @@ mod tests {
 
             let provider = parsed.compile(&BTreeMap::new()).unwrap().remove(0);
             let provider = provider.compose_with_base(&[]).unwrap();
-            let compat = provider.models[0].spec.compat.as_ref().unwrap();
+            let compat = raw_to_value(provider.models[0].spec.compat.as_ref().unwrap());
 
             assert_eq!(compat["supportsTools"], false, "API {api}");
             assert_eq!(compat["vendorCapability"], "preserved", "API {api}");
@@ -1815,7 +1856,7 @@ mod typed_model_tests {
             if model.context_window == 64_000
                 && model.input_limits.unwrap().max_request_bytes == Some(4096)
                 && model.headers.is_empty()
-                && model.compat.as_ref().unwrap()["imageInput"] == "images"));
+                && raw_to_value(model.compat.as_ref().unwrap())["imageInput"] == "images"));
         // Public provider metadata survives reconstruction, while configured
         // request headers above remain private (legacy provider-composer).
         if let AnyModelSpec::Classifier(model) = &mut classifier {

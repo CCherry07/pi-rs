@@ -1,39 +1,12 @@
-use std::time::{Duration, Instant};
+use std::fmt::Formatter;
+use std::sync::Arc;
 
-use pi_core::json::{JsonBudget, JsonDocument, JsonError, JsonKind, JsonPolicy, JsonWriter};
+use pi_core::json::{JsonError, JsonKind, parse_raw_value};
+use serde::Deserializer;
+use serde::de::{MapAccess, SeqAccess, Visitor};
+use serde_json::value::RawValue;
 
 use super::model::{McpEnvelope, McpErrorData, McpIncoming, McpRequestId};
-
-const MIB: u64 = 1024 * 1024;
-const DEADLINE_CHECK_INTERVAL: usize = 4 * 1024;
-
-static MCP_PROTOCOL: JsonPolicy = JsonPolicy::new(
-    "mcp.protocol.message",
-    16 * MIB,
-    16 * MIB,
-    Duration::from_secs(30),
-);
-
-#[derive(Clone, Copy)]
-pub(crate) struct McpProtocolPolicies {
-    message: &'static JsonPolicy,
-}
-
-impl McpProtocolPolicies {
-    pub(crate) const fn injected(message: &'static JsonPolicy) -> Self {
-        Self { message }
-    }
-
-    const fn standard() -> Self {
-        Self::injected(&MCP_PROTOCOL)
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct McpProtocolLimits {
-    pub(crate) message_bytes: u64,
-    pub(crate) elapsed: Duration,
-}
 
 #[derive(Clone, Debug, thiserror::Error)]
 pub(crate) enum McpProtocolError {
@@ -58,106 +31,52 @@ pub(crate) enum McpProtocolError {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct McpProtocolCodec {
-    policies: McpProtocolPolicies,
-    inherited_deadline: Option<Instant>,
-}
-
+pub(crate) struct McpProtocolCodec;
 impl McpProtocolCodec {
     pub(crate) const fn standard() -> Self {
-        Self {
-            policies: McpProtocolPolicies::standard(),
-            inherited_deadline: None,
-        }
-    }
-
-    pub(crate) const fn with_policies(policies: McpProtocolPolicies) -> Self {
-        Self {
-            policies,
-            inherited_deadline: None,
-        }
-    }
-
-    pub(crate) const fn with_inherited_deadline(
-        mut self,
-        inherited_deadline: Option<Instant>,
-    ) -> Self {
-        self.inherited_deadline = inherited_deadline;
-        self
-    }
-
-    pub(crate) const fn limits(&self) -> McpProtocolLimits {
-        McpProtocolLimits {
-            message_bytes: self.policies.message.max_input_bytes,
-            elapsed: self.policies.message.max_elapsed,
-        }
+        Self
     }
 
     pub(crate) fn decode(&self, bytes: Vec<u8>) -> Result<McpIncoming, McpProtocolError> {
-        let mut budget = JsonBudget::start(self.policies.message, self.inherited_deadline)?;
-        let document = JsonDocument::parse_owned(bytes, &mut budget)?;
-        let incoming = self.decode_document(document, &mut budget, true)?;
-        budget.checkpoint()?;
-        Ok(incoming)
+        self.decode_raw(parse_raw_value(&bytes)?, true)
     }
 
-    /// Decodes one already validated request-ID value under the protocol policy.
     pub(crate) fn decode_request_id(
         &self,
-        document: &JsonDocument,
+        document: &Arc<RawValue>,
     ) -> Result<McpRequestId, McpProtocolError> {
-        let mut budget = JsonBudget::start(self.policies.message, self.inherited_deadline)?;
-        let id = decode_id(document, &mut budget)?;
-        budget.checkpoint()?;
-        Ok(id)
+        decode_id(document)
     }
 
-    /// Creates one canonical numeric request ID without a recursive JSON bridge.
     pub(crate) fn numeric_request_id(&self, value: i64) -> Result<McpRequestId, McpProtocolError> {
-        let budget = JsonBudget::start(self.policies.message, self.inherited_deadline)?;
-        let mut writer = JsonWriter::new(budget);
-        writer.number_lexeme(&value.to_string())?;
-        let (document, budget) = writer.finish_with_budget()?;
-        budget.checkpoint()?;
-        Ok(McpRequestId::Number {
-            value,
-            raw: document,
-        })
+        let raw = parse_raw_value(value.to_string().as_bytes())?;
+        Ok(McpRequestId::Number { value, raw })
     }
 
-    fn decode_document(
+    fn decode_raw(
         &self,
-        document: JsonDocument,
-        budget: &mut JsonBudget,
+        document: Arc<RawValue>,
         allow_batch: bool,
     ) -> Result<McpIncoming, McpProtocolError> {
-        match document.root_kind() {
-            JsonKind::Object => self.decode_object(document, budget),
-            JsonKind::Array if allow_batch => self.decode_batch(document, budget),
+        match raw_kind(&document) {
+            JsonKind::Object => self.decode_object(document),
+            JsonKind::Array if allow_batch => self.decode_batch(document),
             JsonKind::Array => Err(McpProtocolError::NestedBatch),
             actual => Err(McpProtocolError::InvalidEnvelopeRoot { actual }),
         }
     }
 
-    fn decode_batch(
-        &self,
-        document: JsonDocument,
-        budget: &mut JsonBudget,
-    ) -> Result<McpIncoming, McpProtocolError> {
-        let mut cursor = document.array(budget)?;
-        let mut entries = Vec::new();
-        while let Some(entry) = cursor.next_element()? {
-            entries.push(entry.share());
-        }
-        drop(cursor);
+    fn decode_batch(&self, document: Arc<RawValue>) -> Result<McpIncoming, McpProtocolError> {
+        let entries = raw_array(&document).map_err(|_| McpProtocolError::InvalidEnvelopeRoot {
+            actual: JsonKind::Array,
+        })?;
         if entries.is_empty() {
             return Err(McpProtocolError::EmptyBatch);
         }
-
         let mut messages = Vec::with_capacity(entries.len());
         let mut terminal_error = None;
         for entry in entries {
-            match self.decode_document(entry, budget, false) {
+            match self.decode_raw(entry, false) {
                 Ok(message) => messages.push(message),
                 Err(error @ McpProtocolError::Json(_)) => return Err(error),
                 Err(error) => {
@@ -173,49 +92,43 @@ impl McpProtocolCodec {
         })
     }
 
-    fn decode_object(
-        &self,
-        document: JsonDocument,
-        budget: &mut JsonBudget,
-    ) -> Result<McpIncoming, McpProtocolError> {
+    fn decode_object(&self, document: Arc<RawValue>) -> Result<McpIncoming, McpProtocolError> {
         let mut heads = EnvelopeHeads::default();
-        let mut cursor = document.object(budget)?;
-        while let Some((name, value)) = cursor.next_decoded_member()? {
+        for (name, value) in
+            raw_members(&document).map_err(|_| McpProtocolError::InvalidMessageShape)?
+        {
             match name.as_str() {
-                "jsonrpc" => set_once(&mut heads.jsonrpc, value.share(), "jsonrpc")?,
+                "jsonrpc" => set_once(&mut heads.jsonrpc, value, "jsonrpc")?,
                 "id" => {
                     heads.id_seen = true;
-                    set_once(&mut heads.id, value.share(), "id")?;
+                    set_once(&mut heads.id, value, "id")?;
                 }
-                "method" => set_once(&mut heads.method, value.share(), "method")?,
-                "params" => set_once(&mut heads.params, value.share(), "params")?,
-                "result" => set_once(&mut heads.result, value.share(), "result")?,
-                "error" => set_once(&mut heads.error, value.share(), "error")?,
+                "method" => set_once(&mut heads.method, value, "method")?,
+                "params" => set_once(&mut heads.params, value, "params")?,
+                "result" => set_once(&mut heads.result, value, "result")?,
+                "error" => set_once(&mut heads.error, value, "error")?,
                 _ => {}
             }
         }
-        drop(cursor);
-
         let version = heads
             .jsonrpc
             .as_ref()
             .ok_or(McpProtocolError::MissingField { field: "jsonrpc" })?;
-        if decode_string(version, budget, "jsonrpc")? != "2.0" {
+        if decode_string(version, "jsonrpc")? != "2.0" {
             return Err(McpProtocolError::InvalidVersion);
         }
-
         let envelope = McpEnvelope::new(document);
         if let Some(method) = heads.method {
             if heads.result.is_some() || heads.error.is_some() {
                 return Err(McpProtocolError::InvalidMessageShape);
             }
-            let method = decode_string(&method, budget, "method")?;
+            let method = decode_string(&method, "method")?;
             if heads.id_seen {
                 let id = heads
                     .id
                     .as_ref()
                     .ok_or(McpProtocolError::InvalidField { field: "id" })
-                    .and_then(|value| decode_id(value, budget))?;
+                    .and_then(decode_id)?;
                 Ok(McpIncoming::Request {
                     envelope,
                     id,
@@ -237,7 +150,7 @@ impl McpProtocolCodec {
                 .id
                 .as_ref()
                 .ok_or(McpProtocolError::InvalidField { field: "id" })
-                .and_then(|value| decode_id(value, budget))?;
+                .and_then(decode_id)?;
             Ok(McpIncoming::Response {
                 envelope,
                 id,
@@ -249,13 +162,13 @@ impl McpProtocolCodec {
             }
             let id = match heads.id.as_ref() {
                 None => None,
-                Some(value) if value.root_kind() == JsonKind::Null => None,
-                Some(value) => Some(decode_id(value, budget)?),
+                Some(value) if raw_kind(value) == JsonKind::Null => None,
+                Some(value) => Some(decode_id(value)?),
             };
             Ok(McpIncoming::Error {
                 envelope,
                 id,
-                error: decode_error(error, budget)?,
+                error: decode_error(error)?,
             })
         } else {
             Err(McpProtocolError::InvalidMessageShape)
@@ -265,18 +178,17 @@ impl McpProtocolCodec {
 
 #[derive(Default)]
 struct EnvelopeHeads {
-    jsonrpc: Option<JsonDocument>,
+    jsonrpc: Option<Arc<RawValue>>,
     id_seen: bool,
-    id: Option<JsonDocument>,
-    method: Option<JsonDocument>,
-    params: Option<JsonDocument>,
-    result: Option<JsonDocument>,
-    error: Option<JsonDocument>,
+    id: Option<Arc<RawValue>>,
+    method: Option<Arc<RawValue>>,
+    params: Option<Arc<RawValue>>,
+    result: Option<Arc<RawValue>>,
+    error: Option<Arc<RawValue>>,
 }
-
 fn set_once(
-    slot: &mut Option<JsonDocument>,
-    value: JsonDocument,
+    slot: &mut Option<Arc<RawValue>>,
+    value: Arc<RawValue>,
     field: &'static str,
 ) -> Result<(), McpProtocolError> {
     if slot.replace(value).is_some() {
@@ -285,14 +197,11 @@ fn set_once(
     Ok(())
 }
 
-fn decode_id(
-    document: &JsonDocument,
-    budget: &mut JsonBudget,
-) -> Result<McpRequestId, McpProtocolError> {
-    match document.root_kind() {
+fn decode_id(document: &Arc<RawValue>) -> Result<McpRequestId, McpProtocolError> {
+    match raw_kind(document) {
         JsonKind::String => {
-            let value = decode_string(document, budget, "id")?;
-            let numeric_value = decode_i64_string(&value, budget)?;
+            let value = decode_string(document, "id")?;
+            let numeric_value = decode_i64_string(&value);
             Ok(McpRequestId::String {
                 value,
                 numeric_value,
@@ -307,27 +216,23 @@ fn decode_id(
     }
 }
 
-fn decode_error(
-    document: JsonDocument,
-    budget: &mut JsonBudget,
-) -> Result<McpErrorData, McpProtocolError> {
-    if document.root_kind() != JsonKind::Object {
+fn decode_error(document: Arc<RawValue>) -> Result<McpErrorData, McpProtocolError> {
+    if raw_kind(&document) != JsonKind::Object {
         return Err(McpProtocolError::InvalidField { field: "error" });
     }
     let mut code = None;
     let mut message = None;
     let mut data = None;
-    let mut cursor = document.object(budget)?;
-    while let Some((name, value)) = cursor.next_decoded_member()? {
+    for (name, value) in
+        raw_members(&document).map_err(|_| McpProtocolError::InvalidField { field: "error" })?
+    {
         match name.as_str() {
-            "code" => set_once(&mut code, value.share(), "error.code")?,
-            "message" => set_once(&mut message, value.share(), "error.message")?,
-            "data" => set_once(&mut data, value.share(), "error.data")?,
+            "code" => set_once(&mut code, value, "error.code")?,
+            "message" => set_once(&mut message, value, "error.message")?,
+            "data" => set_once(&mut data, value, "error.data")?,
             _ => {}
         }
     }
-    drop(cursor);
-
     let code = code
         .as_ref()
         .ok_or(McpProtocolError::MissingField {
@@ -344,108 +249,73 @@ fn decode_error(
         .ok_or(McpProtocolError::MissingField {
             field: "error.message",
         })
-        .and_then(|value| decode_string(value, budget, "error.message"))?;
+        .and_then(|value| decode_string(value, "error.message"))?;
     Ok(McpErrorData::new(document, code, message, data))
 }
 
-fn decode_i64(document: &JsonDocument, field: &'static str) -> Result<i64, McpProtocolError> {
-    if document.root_kind() != JsonKind::Number {
-        return Err(McpProtocolError::InvalidField { field });
-    }
-    let bytes = document.root().as_bytes();
-    // A signed i64 JSON integer is at most twenty bytes including its sign. Rejecting
-    // longer lexemes before inspection keeps this typed routing-head decode constant-bounded.
-    if bytes.len() > 20 {
-        return Err(McpProtocolError::InvalidField { field });
-    }
-    let (negative, digits) = match bytes {
-        [b'-', digits @ ..] => (true, digits),
-        digits => (false, digits),
-    };
-    if digits.is_empty() {
-        return Err(McpProtocolError::InvalidField { field });
-    }
-    let mut magnitude = 0_u64;
-    for &digit in digits {
-        if !digit.is_ascii_digit() {
-            return Err(McpProtocolError::InvalidField { field });
-        }
-        magnitude = magnitude
-            .checked_mul(10)
-            .and_then(|value| value.checked_add(u64::from(digit - b'0')))
-            .ok_or(McpProtocolError::InvalidField { field })?;
-    }
-    if negative {
-        if magnitude == (i64::MAX as u64) + 1 {
-            Ok(i64::MIN)
-        } else {
-            i64::try_from(magnitude)
-                .ok()
-                .and_then(i64::checked_neg)
-                .ok_or(McpProtocolError::InvalidField { field })
-        }
-    } else {
-        i64::try_from(magnitude).map_err(|_| McpProtocolError::InvalidField { field })
+fn decode_i64(document: &RawValue, field: &'static str) -> Result<i64, McpProtocolError> {
+    document
+        .get()
+        .parse()
+        .map_err(|_| McpProtocolError::InvalidField { field })
+}
+pub(super) fn decode_i64_string(value: &str) -> Option<i64> {
+    value.parse().ok()
+}
+fn decode_string(document: &RawValue, field: &'static str) -> Result<String, McpProtocolError> {
+    serde_json::from_str(document.get()).map_err(|_| McpProtocolError::InvalidField { field })
+}
+
+fn raw_kind(document: &RawValue) -> JsonKind {
+    match document.get().as_bytes().first().copied() {
+        Some(b'{') => JsonKind::Object,
+        Some(b'[') => JsonKind::Array,
+        Some(b'"') => JsonKind::String,
+        Some(b't' | b'f') => JsonKind::Bool,
+        Some(b'n') => JsonKind::Null,
+        _ => JsonKind::Number,
     }
 }
 
-pub(super) fn decode_i64_string(
-    value: &str,
-    budget: &mut JsonBudget,
-) -> Result<Option<i64>, McpProtocolError> {
-    let bytes = value.as_bytes();
-    let mut negative = false;
-    let mut digit_count = 0_usize;
-    let mut magnitude = 0_u64;
-    let mut position = 0_usize;
-
-    budget.checkpoint()?;
-    for chunk in bytes.chunks(DEADLINE_CHECK_INTERVAL) {
-        budget
-            .charge_work(u64::try_from(chunk.len()).expect("MCP ID chunk length must fit u64"))?;
-        budget.checkpoint()?;
-        for &byte in chunk {
-            if position == 0 && matches!(byte, b'+' | b'-') {
-                negative = byte == b'-';
-                position += 1;
-                continue;
-            }
-            if !byte.is_ascii_digit() {
-                return Ok(None);
-            }
-            digit_count += 1;
-            magnitude = match magnitude
-                .checked_mul(10)
-                .and_then(|current| current.checked_add(u64::from(byte - b'0')))
-            {
-                Some(value) => value,
-                None => return Ok(None),
-            };
-            position += 1;
-        }
+struct MembersVisitor;
+impl<'de> Visitor<'de> for MembersVisitor {
+    type Value = Vec<(String, Arc<RawValue>)>;
+    fn expecting(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a JSON object")
     }
-    budget.checkpoint()?;
-    if digit_count == 0 {
-        return Ok(None);
-    }
-    if negative {
-        if magnitude == (i64::MAX as u64) + 1 {
-            Ok(Some(i64::MIN))
-        } else {
-            Ok(i64::try_from(magnitude).ok().and_then(i64::checked_neg))
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut members = Vec::new();
+        while let Some(entry) = map.next_entry()? {
+            members.push(entry);
         }
-    } else {
-        Ok(i64::try_from(magnitude).ok())
+        Ok(members)
     }
 }
-
-fn decode_string(
-    document: &JsonDocument,
-    budget: &mut JsonBudget,
-    field: &'static str,
-) -> Result<String, McpProtocolError> {
-    if document.root_kind() != JsonKind::String {
-        return Err(McpProtocolError::InvalidField { field });
+fn raw_members(document: &RawValue) -> Result<Vec<(String, Arc<RawValue>)>, serde_json::Error> {
+    let mut deserializer = serde_json::Deserializer::from_str(document.get());
+    deserializer.disable_recursion_limit();
+    let value = deserializer.deserialize_map(MembersVisitor)?;
+    deserializer.end()?;
+    Ok(value)
+}
+struct ArrayVisitor;
+impl<'de> Visitor<'de> for ArrayVisitor {
+    type Value = Vec<Arc<RawValue>>;
+    fn expecting(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a JSON array")
     }
-    Ok(document.root().as_str(budget)?.into_owned())
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut values = Vec::new();
+        while let Some(value) = seq.next_element()? {
+            values.push(value);
+        }
+        Ok(values)
+    }
+}
+fn raw_array(document: &RawValue) -> Result<Vec<Arc<RawValue>>, serde_json::Error> {
+    let mut deserializer = serde_json::Deserializer::from_str(document.get());
+    deserializer.disable_recursion_limit();
+    let value = deserializer.deserialize_seq(ArrayVisitor)?;
+    deserializer.end()?;
+    Ok(value)
 }

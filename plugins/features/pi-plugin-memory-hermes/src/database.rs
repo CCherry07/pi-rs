@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
 use crate::config::{char_len, char_prefix, char_suffix};
+use crate::parse_json;
 use crate::store::{MemoryCategory, MemoryIndexRecord, MemoryTarget, StoreError};
 
 const SCHEMA_VERSION: i64 = 4;
@@ -751,22 +752,22 @@ impl Database {
             .iter()
             .filter(|entry| matches!(entry.kind(), SessionEntryKind::Message))
             .filter_map(|entry| {
+                let raw = parse_json::<serde_json::Value>(entry.raw()).ok()?;
                 let message =
-                    serde_json::from_value::<Message>(entry.raw().get("message")?.clone()).ok()?;
+                    serde_json::from_value::<Message>(raw.get("message")?.clone()).ok()?;
                 indexed_message(
                     entry.id().to_string(),
-                    entry
-                        .raw()
-                        .get("timestamp")
+                    raw.get("timestamp")
                         .and_then(timestamp_value)
                         .unwrap_or_else(|| iso(0)),
                     &message,
                 )
             })
             .collect::<Vec<_>>();
-        let started_at = snapshot
-            .raw_header()
-            .get("createdAt")
+        let header = parse_json::<serde_json::Value>(snapshot.raw_header()).ok();
+        let started_at = header
+            .as_ref()
+            .and_then(|header| header.get("createdAt"))
             .and_then(timestamp_value)
             .unwrap_or_else(|| iso(0));
         let result = self.replace_session(

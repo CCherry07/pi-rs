@@ -45,7 +45,7 @@ async fn nested_execution_remains_valid_with_empty_nested_catalog() {
     let tool = scoped.tool(&original.spec().name).unwrap();
     let (updates, _) = ToolUpdateSink::channel();
     assert!(
-        tool.execute(context, "nested-call".into(), json!({}), updates)
+        tool.execute(context, "nested-call".into(), raw(json!({})), updates)
             .await
             .is_ok()
     );
@@ -74,7 +74,7 @@ async fn retired_host_context_cannot_rebind_a_newly_granted_same_spec() {
     let tool = scoped.tool(&original.spec().name).unwrap();
     let (updates, _) = ToolUpdateSink::channel();
     let error = tool
-        .execute(retired, "retired".into(), json!({}), updates)
+        .execute(retired, "retired".into(), raw(json!({})), updates)
         .await
         .unwrap_err();
     assert!(error.to_string().contains("retired"));
@@ -83,7 +83,7 @@ async fn retired_host_context_cannot_rebind_a_newly_granted_same_spec() {
     let (_new_epoch, active) = host_context(&pool);
     let (updates, _) = ToolUpdateSink::channel();
     assert!(
-        tool.execute(active, "fresh".into(), json!({}), updates)
+        tool.execute(active, "fresh".into(), raw(json!({})), updates)
             .await
             .is_ok()
     );
@@ -109,7 +109,7 @@ async fn retired_resource_context_is_rejected_without_wire_or_recovery() {
         .execute(
             context,
             "retired-resource".into(),
-            json!({"server":"fixture","uri":"fixture://read"}),
+            raw(json!({"server":"fixture","uri":"fixture://read"})),
             updates,
         )
         .await
@@ -170,11 +170,16 @@ async fn ephemeral_context_uses_scoped_grants_without_parent_capabilities() {
     let denied = registry.scope_tool_execution(&[], "ephemeral deny");
     // The descriptor remains identical, but never grants preparation or execution.
     let denied = denied.tool(&name).unwrap();
-    assert!(denied.prepare_arguments(&context, json!({})).await.is_err());
+    assert!(
+        denied
+            .prepare_arguments(&context, raw(json!({})))
+            .await
+            .is_err()
+    );
     let (updates, _) = ToolUpdateSink::channel();
     assert!(
         denied
-            .execute(context.clone(), "denied".into(), json!({}), updates)
+            .execute(context.clone(), "denied".into(), raw(json!({})), updates,)
             .await
             .unwrap_err()
             .to_string()
@@ -188,7 +193,7 @@ async fn ephemeral_context_uses_scoped_grants_without_parent_capabilities() {
     let allowed = allowed.tool(&name).unwrap();
     let (updates, _) = ToolUpdateSink::channel();
     let result = allowed
-        .execute(context.clone(), "allowed".into(), json!({}), updates)
+        .execute(context.clone(), "allowed".into(), raw(json!({})), updates)
         .await;
     assert!(
         result.is_ok(),
@@ -202,7 +207,7 @@ async fn ephemeral_context_uses_scoped_grants_without_parent_capabilities() {
     epoch.retire();
     let (updates, _) = ToolUpdateSink::channel();
     let error = allowed
-        .execute(context, "retired".into(), json!({}), updates)
+        .execute(context, "retired".into(), raw(json!({})), updates)
         .await
         .unwrap_err();
     assert!(error.to_string().contains("retired"));

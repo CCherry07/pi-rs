@@ -19,7 +19,7 @@ use pi_session::{
     PreparedSessionGeneration, SessionEntry, SessionGenerationRequest, SessionHeader,
     SessionSetting, SessionSettingsWriter, SessionStore,
 };
-use pi_test_support::ScriptedProviderPlugin;
+use pi_test_support::{ScriptedProviderPlugin, raw_json_value};
 use serde_json::{Value, json};
 
 #[derive(Clone)]
@@ -255,7 +255,7 @@ impl Plugin for SessionControls {
                     .clone()
                     .unwrap_or_else(|| "summary".into()),
                 tokens_before: event.preparation.tokens_before,
-                details: Some(json!({"from":"plugin"})),
+                details: Some(raw_json_value(&json!({"from":"plugin"}))),
                 usage: None,
             }),
         }))
@@ -793,10 +793,9 @@ async fn session_controls_clone_non_message_entries_and_fork_only_user_messages(
         .await,
         json!({"cancelled":false})
     );
-    assert_eq!(
-        session.current().history().header().metadata.unwrap()["pi.coding-agent.parentSession"],
-        "parent.jsonl"
-    );
+    let metadata = session.current().history().header().metadata.unwrap();
+    let metadata: Value = serde_json::from_str(metadata.get()).unwrap();
+    assert_eq!(metadata["pi.coding-agent.parentSession"], "parent.jsonl");
     manager.shutdown().await.unwrap();
 }
 
@@ -846,7 +845,7 @@ async fn configuration_stays_in_history_and_native_updates_without_extra_rpc_ent
     );
 
     let id = current
-        .append_custom_entry("explicit", Some(json!({"keep":false})))
+        .append_custom_entry("explicit", Some(raw_json_value(&json!({"keep":false}))))
         .unwrap();
     let event = native.events.recv().await.unwrap();
     let wire = pi_rpc::json_wire::session_event_json(event.event, &current)
@@ -869,7 +868,7 @@ async fn custom_message_provenance_keeps_history_and_emits_only_message_lifecycl
         custom_type: "fixture".into(),
         content: pi_core::CustomMessageContent::Text("hello".into()),
         display: false,
-        details: Some(json!({"kept":false})),
+        details: Some(raw_json_value(&json!({"kept":false}))),
     }
     .into_message(42);
     let id = current.append_custom_message(message).unwrap();

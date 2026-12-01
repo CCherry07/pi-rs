@@ -16,7 +16,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use pi_core::{PluginId, ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
 use pi_plugin::{Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 
 pub const TOOL_SEARCH_TOOL_NAME: &str = "tool_search";
 pub const DEFAULT_TOOL_SEARCH_LIMIT: usize = 8;
@@ -61,14 +61,14 @@ impl Tool for ToolSearchTool {
             name: TOOL_SEARCH_TOOL_NAME.into(),
             label: TOOL_SEARCH_TOOL_NAME.into(),
             description: TOOL_SEARCH_DESCRIPTION.into(),
-            parameters: json!({
+            parameters: raw_json(json!({
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "description": "Search query for deferred tools."},
                     "limit": {"type": "number", "description": "Maximum number of tools to return. Defaults to 8."}
                 },
                 "required": ["query"]
-            }),
+            })),
             // A search changes the next request's active selection.
             execution_mode: ToolExecutionMode::Sequential,
             prompt_snippet: Some(
@@ -78,18 +78,19 @@ impl Tool for ToolSearchTool {
         }
     }
 
-    fn validate_arguments(&self, input: &Value) -> Result<(), ToolError> {
-        parse_input(input).map(|_| ())
+    fn validate_arguments(&self, input: &Arc<RawValue>) -> Result<(), ToolError> {
+        parse_input(&decode_input(input)?).map(|_| ())
     }
 
     async fn execute(
         &self,
         context: ToolContext,
         _tool_call_id: ToolCallId,
-        input: Value,
+        input: Arc<RawValue>,
         _updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
         context.signal().check().map_err(|_| ToolError::Aborted)?;
+        let input = decode_input(&input)?;
         let (query, limit) = parse_input(&input)?;
         let candidates = context.discoverable_tools();
         let documents = candidates
@@ -129,11 +130,23 @@ impl Tool for ToolSearchTool {
         context.signal().check().map_err(|_| ToolError::Aborted)?;
         Ok(ToolResult {
             structured_content: None,
-            details: Some(json!({"loaded": loaded})),
+            details: Some(raw_json(json!({"loaded": loaded}))),
             added_tool_names: Some(loaded),
             ..ToolResult::text(text)
         })
     }
+}
+
+fn decode_input(input: &RawValue) -> Result<Value, ToolError> {
+    serde_json::from_str(input.get())
+        .map_err(|error| ToolError::InvalidArguments(error.to_string()))
+}
+
+fn raw_json(value: Value) -> Arc<RawValue> {
+    pi_core::json::parse_raw_value(
+        &serde_json::to_vec(&value).expect("JSON values always serialize"),
+    )
+    .expect("serialized JSON value is valid")
 }
 
 fn parse_input(input: &Value) -> Result<(&str, usize), ToolError> {

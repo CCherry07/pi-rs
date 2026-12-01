@@ -144,12 +144,16 @@ fn block_tokens(blocks: &[ContentBlock], assistant: bool) -> u64 {
                 ContentBlock::Text(text) => text_chars(&text.text),
                 ContentBlock::Thinking(thinking) if assistant => text_chars(&thinking.thinking),
                 ContentBlock::ToolCall(call) if assistant => {
-                    text_chars(&call.name).saturating_add(text_chars(&call.arguments.to_string()))
+                    text_chars(&call.name).saturating_add(text_chars(json_text(&call.arguments)))
                 }
                 _ => 4_800,
             })
             .sum(),
     )
+}
+
+fn json_text(document: &serde_json::value::RawValue) -> &str {
+    document.get()
 }
 
 #[cfg(test)]
@@ -354,7 +358,7 @@ mod tests {
                 pi_core::TextContent::new(content.clone()),
             )]),
             display: false,
-            details: Some(serde_json::json!({"displayOnly": true})),
+            details: Some(pi_core::json::parse_raw_value(br#"{"displayOnly":true}"#).unwrap()),
             timestamp_ms: 7,
         })];
         let mut projected = request();

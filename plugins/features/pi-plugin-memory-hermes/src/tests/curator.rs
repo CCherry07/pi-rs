@@ -97,9 +97,9 @@ async fn curator_is_private_bounded_and_rolls_back_receipt_backed_changes() {
     let meta = Metadata::read(skill.path.parent().unwrap()).unwrap();
     assert_eq!(meta.patch_count, 1);
     let entries = session.history().load().unwrap().records.into_iter().filter(|record| {
-        let pi_session::LaneRecordEntry::Usage(usage) = &record.record else { return false; };
+        let pi_session::LaneRecordEntry::Usage(usage) = &*record.record else { return false; };
         matches!(&usage.attribution, pi_session::UsageAttribution::Adjustment { details: Some(details), .. }
-            if details.get("task") == Some(&json!("curator")))
+            if json_value(details).get("task") == Some(&json!("curator")))
     }).count();
     assert_eq!(entries, 1);
     let created = curator.root.join("rust-validation");
@@ -280,7 +280,7 @@ async fn project_curator_reads_writes_and_rolls_back_only_its_bound_scope() {
         })
         .collect::<Vec<_>>();
     assert_eq!(results.iter().filter(|r| r.is_error).count(), 3);
-    let index = results[0].details.as_ref().unwrap();
+    let index = json_value(results[0].details.as_ref().unwrap());
     assert_eq!(index["skills"].as_array().unwrap().len(), 1);
     assert_eq!(index["skills"][0]["skillId"], project_skill.id);
     assert!(

@@ -155,7 +155,7 @@ mod tests {
                 name: name.into(),
                 label: name.into(),
                 description: description.into(),
-                parameters: json!({}),
+                parameters: crate::raw(&json!({})),
                 output_schema: None,
                 constrained_sampling: None,
                 execution_mode: ToolExecutionMode::Parallel,

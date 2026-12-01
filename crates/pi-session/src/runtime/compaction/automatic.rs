@@ -64,9 +64,7 @@ impl AgentSession {
             .find(|entry| {
                 entry.messages.iter().any(|candidate| {
                     matches!(candidate.as_standard(),
-                Some(Message::Assistant(value)) if pi_core::json::semantically_equal_with_max_depth(
-                    value.as_ref(), message, crate::history::SESSION_JSON_MAX_DEPTH
-                ).expect("projected assistant messages pass bounded admission"))
+                Some(Message::Assistant(value)) if value.as_ref() == message)
                 })
             })
             .map(|entry| &entry.source_entry.id);
@@ -76,9 +74,7 @@ impl AgentSession {
                 branch.iter().rposition(|record| {
                     matches!(record.entry.as_ref(),
                 SessionEntry::Message(entry) if matches!(entry.message.as_standard(),
-                    Some(Message::Assistant(value)) if pi_core::json::semantically_equal_with_max_depth(
-                        value.as_ref(), message, crate::history::SESSION_JSON_MAX_DEPTH
-                    ).expect("journal assistant messages pass bounded admission")))
+                    Some(Message::Assistant(value)) if value.as_ref() == message))
                 })
             });
         let (projected, usage_matches, retained_for_explicit_recovery) = match source_index {

@@ -4,13 +4,13 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Weak};
 
 use pi_core::AbortSignal;
+#[cfg(test)]
 use rmcp::model::{ClientJsonRpcMessage, ClientRequest, GetExtensions};
+#[cfg(test)]
 use rmcp::transport::streamable_http_client::StreamableHttpError;
 
+use crate::peer::McpRecoveryBudget;
 use crate::supervisor::WeakMcpGenerationReadiness;
-
-mod http;
-pub(crate) use http::DispatchHttpClient;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum ConnectionMode {
@@ -33,6 +33,7 @@ pub(crate) enum OperationError {
     ConnectionUnavailable,
 }
 
+#[cfg(test)]
 impl OperationError {
     pub(crate) fn into_http<E: std::error::Error + Send + Sync + 'static>(
         self,
@@ -76,7 +77,7 @@ impl DispatchGate {
 pub(crate) struct LogicalOperation(Arc<OperationState>);
 
 struct OperationState {
-    spent: AtomicBool,
+    recovery: McpRecoveryBudget,
     cancelled: AtomicBool,
     signal: AbortSignal,
     authority: Option<WeakMcpGenerationReadiness>,
@@ -93,7 +94,7 @@ impl OperationGuard {
             .and_then(WeakMcpGenerationReadiness::retirement_signal);
         Self(LogicalOperation(Arc::new(OperationState {
             retirement,
-            spent: AtomicBool::new(false),
+            recovery: McpRecoveryBudget::default(),
             cancelled: AtomicBool::new(false),
             signal,
             authority,
@@ -136,11 +137,11 @@ impl LogicalOperation {
 
     pub(crate) fn try_recover(&self) -> Result<bool, OperationError> {
         self.check()?;
-        Ok(self
-            .0
-            .spent
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok())
+        Ok(self.0.recovery.try_spend())
+    }
+
+    pub(crate) fn recovery_budget(&self) -> McpRecoveryBudget {
+        self.0.recovery.clone()
     }
 }
 
@@ -160,10 +161,12 @@ impl RequestControl {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn attach(&self, request: &mut ClientRequest) {
         request.extensions_mut().insert(self.clone());
     }
 
+    #[cfg(test)]
     pub(crate) fn from_message(message: &ClientJsonRpcMessage) -> Option<Self> {
         let ClientJsonRpcMessage::Request(request) = message else {
             return None;
@@ -189,11 +192,13 @@ impl RequestControl {
             .check_completion()
     }
 
+    #[cfg(test)]
     pub(crate) fn try_recover(&self) -> Result<bool, OperationError> {
         self.check_dispatch()?;
         self.operation.try_recover()
     }
-}
 
-#[cfg(test)]
-mod tests;
+    pub(crate) fn recovery_budget(&self) -> McpRecoveryBudget {
+        self.operation.recovery_budget()
+    }
+}

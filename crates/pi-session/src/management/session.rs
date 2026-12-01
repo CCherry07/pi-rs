@@ -118,10 +118,7 @@ impl PiSession {
         let fresh_context = initial_context.is_none();
         let initial_state = resolve_isolated_initial_state(&parent, request.options)?;
         let allowed_tools = isolated_tool_scope(&parent, &initial_state.active_tools);
-        let parent_header = parent
-            .store()
-            .header_with_max_depth(crate::history::SESSION_JSON_MAX_DEPTH)
-            .map_err(SessionError::from)?;
+        let parent_header = parent.store().header();
         let parent_session_id = parent.store().id().to_owned();
         let path = isolated_session_path(&self.path());
         let acquired = Arc::clone(&manager)
@@ -146,10 +143,12 @@ impl PiSession {
         if fresh_context {
             let origin = crate::SessionEntry::Custom(crate::CustomEntry {
                 custom_type: crate::history::ISOLATED_ORIGIN_TYPE.into(),
-                data: Some(serde_json::Value::Object(serde_json::Map::from_iter([(
-                    "parentSessionId".to_string(),
-                    serde_json::Value::String(parent_session_id),
-                )]))),
+                data: Some(
+                    crate::raw_json::document(&serde_json::json!({
+                        "parentSessionId": parent_session_id,
+                    }))
+                    .map_err(MultiSessionManagerError::InvalidIsolatedRequest)?,
+                ),
             });
             if let Err(error) = child.current().store().append_session_record(origin) {
                 manager.close_session_tree_locked(&child).await?;

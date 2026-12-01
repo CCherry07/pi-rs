@@ -1,3 +1,0 @@
-# Exact repository-relative production source paths reviewed as finite shallow schemas.
-# Tests are excluded by the audit and do not belong here.
-# Task 11 migration targets must remain absent from this file.

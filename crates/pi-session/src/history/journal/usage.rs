@@ -173,13 +173,7 @@ mod tests {
     };
 
     fn message_entry(message: Message) -> SessionEntry {
-        SessionEntry::message(
-            AgentMessage::from_message_with_max_depth(
-                message,
-                crate::history::SESSION_JSON_MAX_DEPTH,
-            )
-            .unwrap(),
-        )
+        SessionEntry::message(AgentMessage::from_message(message).unwrap())
     }
 
     fn usage(input: u64, output: u64, cache_read: u64, cache_write: u64, cost: f64) -> Usage {
@@ -312,6 +306,7 @@ mod tests {
                 parent_id: None,
                 timestamp_ms: 1,
                 entry: Arc::new(assistant),
+                raw: None,
             })],
             records: vec![
                 adjustment("background-review", 5, 1, 0.5),

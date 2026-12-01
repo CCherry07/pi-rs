@@ -2,6 +2,7 @@
 use super::*;
 use crate::client::ConnectionUse;
 use crate::client::operation::OperationError;
+use crate::wire::RemoteTool;
 
 #[derive(Clone)]
 pub(crate) struct WeakConnectionSlot(pub(super) Weak<ConnectionSlot>);
@@ -15,7 +16,7 @@ impl OwnedConnectionSlot {
     pub(crate) fn ready(
         input: ConnectionInput,
         connection: Arc<McpConnection>,
-        tools: Vec<rmcp::model::Tool>,
+        tools: Vec<RemoteTool>,
     ) -> Self {
         // Preserve the former explicit recovery setup bound; do not inherit the broader
         // supervised opening budget merely because the attempt owner is shared.

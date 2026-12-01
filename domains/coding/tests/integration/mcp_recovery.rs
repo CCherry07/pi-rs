@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use crate::json_value;
 use pi_core::{AgentEvent, ContentBlock, Message, ToolSpec};
 use pi_session::{
     AgentSessionEvent, CreateSessionOptions, MultiSessionManager, SessionEntry, SessionStore,
@@ -32,8 +33,9 @@ fn tool_spec(session: &pi_session::AgentSession) -> ToolSpec {
 
 fn assert_spec(spec: &ToolSpec, changed: bool) {
     let remote = descriptor(changed);
-    assert_eq!(spec.parameters, remote["inputSchema"]);
+    assert_eq!(json_value(&spec.parameters), remote["inputSchema"]);
     let output = spec.output_schema.as_ref().expect("MCP result envelope");
+    let output = json_value(output);
     assert_eq!(
         output["properties"]["structuredContent"],
         remote["outputSchema"]
@@ -88,7 +90,7 @@ fn assert_single_pair(messages: &[Message], stale: bool) {
     );
     assert_eq!(calls[0].id.as_str(), CALL_ID);
     assert_eq!(calls[0].name, TOOL);
-    assert_eq!(calls[0].arguments, json!({"value":"original"}));
+    assert_eq!(json_value(&calls[0].arguments), json!({"value":"original"}));
     assert_eq!(results[0].tool_call_id, calls[0].id);
     assert_eq!(results[0].tool_name, TOOL);
     assert_eq!(results[0].is_error, stale);
@@ -121,7 +123,7 @@ fn assert_disk_pair(fixture: &Fixture, stale: bool) {
     let messages = document
         .entries
         .into_iter()
-        .filter_map(|record| match record.entry {
+        .filter_map(|record| match &*record.entry {
             SessionEntry::Message(entry) => entry.message.as_standard().cloned(),
             _ => None,
         })

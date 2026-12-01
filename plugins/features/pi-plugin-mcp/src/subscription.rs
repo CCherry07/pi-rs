@@ -1,21 +1,14 @@
-use std::sync::Weak;
+use serde_json::value::RawValue;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use pi_core::json::{JsonBudget, JsonDocument, JsonKind, JsonPolicy, JsonWriter};
+use serde::Deserialize;
 use tokio::sync::mpsc;
 
 use crate::peer::{McpNotification, McpPeer, McpPeerError, McpRequestHandle};
 use crate::protocol::{McpProtocolCodec, McpRequestId};
 
-const MIB: u64 = 1024 * 1024;
 const SUBSCRIPTION_ID_META_KEY: &str = "io.modelcontextprotocol/subscriptionId";
-
-static MCP_SUBSCRIPTION_JSON: JsonPolicy = JsonPolicy::new(
-    "mcp.subscription.control",
-    16 * MIB,
-    16 * MIB,
-    Duration::from_secs(30),
-);
 
 /// Notification categories requested or acknowledged by a long-lived MCP listen request.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -69,7 +62,7 @@ impl McpSubscriptionFilter {
 /// The terminal state of one active subscription.
 #[derive(Clone, Debug)]
 pub(crate) enum McpSubscriptionEnd {
-    Graceful(JsonDocument),
+    Graceful(Arc<RawValue>),
     Abrupt,
     Cancelled,
     Lagged { capacity: usize },
@@ -79,7 +72,7 @@ impl PartialEq for McpSubscriptionEnd {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Graceful(left), Self::Graceful(right)) => {
-                left.as_value_bytes() == right.as_value_bytes()
+                left.get().as_bytes() == right.get().as_bytes()
             }
             (Self::Abrupt, Self::Abrupt) | (Self::Cancelled, Self::Cancelled) => true,
             (Self::Lagged { capacity: left }, Self::Lagged { capacity: right }) => left == right,
@@ -121,10 +114,6 @@ impl PendingMcpSubscription {
             peer,
             armed: true,
         }
-    }
-
-    pub(crate) fn id(&self) -> &McpRequestId {
-        &self.id
     }
 
     pub(crate) async fn establish(
@@ -235,7 +224,7 @@ impl Drop for PendingMcpSubscription {
 
 enum Establishment {
     Notification(Option<McpNotification>),
-    Response(Result<JsonDocument, McpPeerError>),
+    Response(Result<Arc<RawValue>, McpPeerError>),
     Timeout,
 }
 
@@ -250,14 +239,11 @@ pub(crate) struct McpSubscription {
 }
 
 impl McpSubscription {
-    pub(crate) fn id(&self) -> &McpRequestId {
-        &self.id
-    }
-
     pub(crate) fn acknowledged(&self) -> &McpSubscriptionFilter {
         &self.acknowledged
     }
 
+    #[cfg(test)]
     pub(crate) fn end(&self) -> Option<&McpSubscriptionEnd> {
         self.end.as_ref()
     }
@@ -395,6 +381,7 @@ impl McpSubscription {
         }
     }
 
+    #[cfg(test)]
     pub(crate) async fn cancel(&mut self, reason: Option<String>) -> Result<(), McpPeerError> {
         let Some(mut request) = self.request.take() else {
             return Ok(());
@@ -447,74 +434,62 @@ impl Drop for McpSubscription {
 
 enum ActiveEvent {
     Notification(Option<McpNotification>),
-    Response(Result<JsonDocument, McpPeerError>),
+    Response(Result<Arc<RawValue>, McpPeerError>),
 }
 
-pub(crate) fn listen_params(filter: &McpSubscriptionFilter) -> Result<JsonDocument, McpPeerError> {
-    let budget = JsonBudget::start(&MCP_SUBSCRIPTION_JSON, None).map_err(protocol_error)?;
-    let mut writer = JsonWriter::new(budget);
-    writer.begin_object().map_err(protocol_error)?;
-    writer
-        .member_name("notifications")
-        .map_err(protocol_error)?;
-    write_filter(&mut writer, filter)?;
-    writer.end_object().map_err(protocol_error)?;
-    writer.finish().map_err(protocol_error)
-}
-
-fn write_filter(
-    writer: &mut JsonWriter,
-    filter: &McpSubscriptionFilter,
-) -> Result<(), McpPeerError> {
-    writer.begin_object().map_err(protocol_error)?;
-    for (name, value) in [
-        ("toolsListChanged", filter.tools_list_changed),
-        ("promptsListChanged", filter.prompts_list_changed),
-        ("resourcesListChanged", filter.resources_list_changed),
-    ] {
-        if let Some(value) = value {
-            writer.member_name(name).map_err(protocol_error)?;
-            writer.bool(value).map_err(protocol_error)?;
-        }
+pub(crate) fn listen_params(filter: &McpSubscriptionFilter) -> Result<Arc<RawValue>, McpPeerError> {
+    #[derive(serde::Serialize)]
+    struct Params<'a> {
+        #[serde(rename = "_meta")]
+        meta: &'a RawValue,
+        notifications: FilterRef<'a>,
     }
-    if let Some(uris) = &filter.resource_subscriptions {
-        writer
-            .member_name("resourceSubscriptions")
-            .map_err(protocol_error)?;
-        writer.begin_array().map_err(protocol_error)?;
-        for uri in uris {
-            writer.string(uri).map_err(protocol_error)?;
-        }
-        writer.end_array().map_err(protocol_error)?;
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct FilterRef<'a> {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tools_list_changed: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        prompts_list_changed: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        resources_list_changed: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        resource_subscriptions: Option<&'a [String]>,
     }
-    writer.end_object().map_err(protocol_error)
+    let request = crate::discovery::DiscoveryRequest::new();
+    let bytes = serde_json::to_vec(&Params {
+        meta: request.meta(),
+        notifications: FilterRef {
+            tools_list_changed: filter.tools_list_changed,
+            prompts_list_changed: filter.prompts_list_changed,
+            resources_list_changed: filter.resources_list_changed,
+            resource_subscriptions: filter.resource_subscriptions.as_deref(),
+        },
+    })
+    .map_err(|error| McpPeerError::Protocol(error.to_string()))?;
+    pi_core::json::parse_raw_value(&bytes).map_err(protocol_error)
 }
 
 pub(crate) fn decode_subscription_id(
-    params: Option<&JsonDocument>,
+    params: Option<&Arc<RawValue>>,
 ) -> Result<Option<McpRequestId>, McpPeerError> {
     let Some(params) = params else {
         return Ok(None);
     };
-    if params.root_kind() != JsonKind::Object {
+    if !params.get().starts_with('{') {
         return Ok(None);
     }
-    let mut budget = JsonBudget::start(&MCP_SUBSCRIPTION_JSON, None).map_err(protocol_error)?;
-    let meta = object_member(params, "_meta", &mut budget)?;
-    let Some(meta) = meta else {
+    let Some(meta) = object_member(params, "_meta")? else {
         return Ok(None);
     };
-    let id = object_member(&meta, SUBSCRIPTION_ID_META_KEY, &mut budget)?;
-    let id = id
+    object_member(&meta, SUBSCRIPTION_ID_META_KEY)?
         .as_ref()
         .map(|id| {
             McpProtocolCodec::standard()
                 .decode_request_id(id)
                 .map_err(|error| McpPeerError::Protocol(error.to_string()))
         })
-        .transpose()?;
-    budget.checkpoint().map_err(protocol_error)?;
-    Ok(id)
+        .transpose()
 }
 
 fn decode_acknowledgment(
@@ -524,178 +499,105 @@ fn decode_acknowledgment(
 ) -> Result<McpSubscriptionFilter, McpPeerError> {
     if notification.method() != "notifications/subscriptions/acknowledged" {
         return Err(McpPeerError::Protocol(
-            "notification received before subscription acknowledgment".to_owned(),
+            "notification received before subscription acknowledgment".into(),
         ));
     }
-    let id = decode_subscription_id(notification.params())?.ok_or_else(|| {
-        McpPeerError::Protocol("subscription acknowledgment missing ID".to_owned())
-    })?;
+    let id = decode_subscription_id(notification.params())?
+        .ok_or_else(|| McpPeerError::Protocol("subscription acknowledgment missing ID".into()))?;
     if !expected_id.matches_response(&id) {
         return Err(McpPeerError::Protocol(
-            "subscription acknowledgment ID mismatch".to_owned(),
+            "subscription acknowledgment ID mismatch".into(),
         ));
     }
     let params = notification.params().ok_or_else(|| {
-        McpPeerError::Protocol("subscription acknowledgment missing params".to_owned())
+        McpPeerError::Protocol("subscription acknowledgment missing params".into())
     })?;
-    let mut budget = JsonBudget::start(&MCP_SUBSCRIPTION_JSON, None).map_err(protocol_error)?;
-    let raw = object_member(params, "notifications", &mut budget)?.ok_or_else(|| {
-        McpPeerError::Protocol("subscription acknowledgment missing filter".to_owned())
+    let raw = object_member(params, "notifications")?.ok_or_else(|| {
+        McpPeerError::Protocol("subscription acknowledgment missing filter".into())
     })?;
-    let accepted = decode_filter(&raw, &mut budget)?;
+    let accepted = decode_filter(&raw)?;
     if !accepted.is_subset_of(requested) {
         return Err(McpPeerError::Protocol(
-            "subscription acknowledged an unrequested filter".to_owned(),
+            "subscription acknowledged an unrequested filter".into(),
         ));
     }
-    budget.checkpoint().map_err(protocol_error)?;
     Ok(accepted)
 }
 
-fn decode_filter(
-    document: &JsonDocument,
-    budget: &mut JsonBudget,
-) -> Result<McpSubscriptionFilter, McpPeerError> {
-    if document.root_kind() != JsonKind::Object {
+fn decode_filter(document: &Arc<RawValue>) -> Result<McpSubscriptionFilter, McpPeerError> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Filter {
+        tools_list_changed: Option<bool>,
+        prompts_list_changed: Option<bool>,
+        resources_list_changed: Option<bool>,
+        resource_subscriptions: Option<Vec<String>>,
+    }
+    if !document.get().starts_with('{') {
         return Err(McpPeerError::Protocol(
-            "subscription filter must be an object".to_owned(),
+            "subscription filter must be an object".into(),
         ));
     }
-    let mut tools = None;
-    let mut prompts = None;
-    let mut resources = None;
-    let mut subscriptions = None;
-    let mut cursor = document.object(budget).map_err(protocol_error)?;
-    while let Some((name, value)) = cursor.next_decoded_member().map_err(protocol_error)? {
-        let target = match name.as_str() {
-            "toolsListChanged" => &mut tools,
-            "promptsListChanged" => &mut prompts,
-            "resourcesListChanged" => &mut resources,
-            "resourceSubscriptions" => &mut subscriptions,
-            _ => continue,
-        };
-        if target.replace(value.share()).is_some() {
-            return Err(McpPeerError::Protocol(
-                "duplicate subscription filter field".to_owned(),
-            ));
-        }
-    }
-    drop(cursor);
-
-    let mut filter = McpSubscriptionFilter {
-        tools_list_changed: tools
-            .as_ref()
-            .map(|value| value.root().as_bool().map_err(protocol_error))
-            .transpose()?,
-        prompts_list_changed: prompts
-            .as_ref()
-            .map(|value| value.root().as_bool().map_err(protocol_error))
-            .transpose()?,
-        resources_list_changed: resources
-            .as_ref()
-            .map(|value| value.root().as_bool().map_err(protocol_error))
-            .transpose()?,
-        resource_subscriptions: None,
-    };
-    if let Some(raw) = subscriptions {
-        if raw.root_kind() != JsonKind::Array {
-            return Err(McpPeerError::Protocol(
-                "resourceSubscriptions must be an array".to_owned(),
-            ));
-        }
-        let mut values = Vec::new();
-        let mut array = raw.array(budget).map_err(protocol_error)?;
-        while let Some(value) = array.next_element().map_err(protocol_error)? {
-            values.push(value.share());
-        }
-        drop(array);
-        let mut uris = Vec::with_capacity(values.len());
-        for value in values {
-            uris.push(
-                value
-                    .root()
-                    .as_str(budget)
-                    .map_err(protocol_error)?
-                    .into_owned(),
-            );
-        }
-        filter.resource_subscriptions = Some(uris);
-    }
-    Ok(filter)
+    let mut de = serde_json::Deserializer::from_str(document.get());
+    de.disable_recursion_limit();
+    let filter =
+        Filter::deserialize(&mut de).map_err(|error| McpPeerError::Protocol(error.to_string()))?;
+    de.end()
+        .map_err(|error| McpPeerError::Protocol(error.to_string()))?;
+    Ok(McpSubscriptionFilter {
+        tools_list_changed: filter.tools_list_changed,
+        prompts_list_changed: filter.prompts_list_changed,
+        resources_list_changed: filter.resources_list_changed,
+        resource_subscriptions: filter.resource_subscriptions,
+    })
 }
 
 fn validate_final_result(
-    result: &JsonDocument,
+    result: &Arc<RawValue>,
     expected_id: &McpRequestId,
 ) -> Result<(), McpPeerError> {
-    let mut budget = JsonBudget::start(&MCP_SUBSCRIPTION_JSON, None).map_err(protocol_error)?;
-    let result_type = object_member(result, "resultType", &mut budget)?.ok_or_else(|| {
-        McpPeerError::Protocol("subscription final result missing resultType".to_owned())
+    let result_type = object_member(result, "resultType")?.ok_or_else(|| {
+        McpPeerError::Protocol("subscription final result missing resultType".into())
     })?;
-    if result_type
-        .root()
-        .as_str(&mut budget)
-        .map_err(protocol_error)?
-        != "complete"
+    if serde_json::from_str::<String>(result_type.get())
+        .ok()
+        .as_deref()
+        != Some("complete")
     {
         return Err(McpPeerError::Protocol(
-            "subscription final result is not complete".to_owned(),
+            "subscription final result is not complete".into(),
         ));
     }
-    let meta = object_member(result, "_meta", &mut budget)?.ok_or_else(|| {
-        McpPeerError::Protocol("subscription final result missing metadata".to_owned())
+    let meta = object_member(result, "_meta")?.ok_or_else(|| {
+        McpPeerError::Protocol("subscription final result missing metadata".into())
     })?;
-    let id = object_member(&meta, SUBSCRIPTION_ID_META_KEY, &mut budget)?
-        .ok_or_else(|| McpPeerError::Protocol("subscription final result missing ID".to_owned()))?;
+    let id = object_member(&meta, SUBSCRIPTION_ID_META_KEY)?
+        .ok_or_else(|| McpPeerError::Protocol("subscription final result missing ID".into()))?;
     let id = McpProtocolCodec::standard()
         .decode_request_id(&id)
         .map_err(|error| McpPeerError::Protocol(error.to_string()))?;
     if !expected_id.matches_response(&id) {
         return Err(McpPeerError::Protocol(
-            "subscription final result ID mismatch".to_owned(),
+            "subscription final result ID mismatch".into(),
         ));
     }
-    budget.checkpoint().map_err(protocol_error)
+    Ok(())
 }
 
-fn resource_uri(params: Option<&JsonDocument>) -> Result<String, McpPeerError> {
-    let params = params
-        .ok_or_else(|| McpPeerError::Protocol("resource update missing params".to_owned()))?;
-    let mut budget = JsonBudget::start(&MCP_SUBSCRIPTION_JSON, None).map_err(protocol_error)?;
-    let uri = object_member(params, "uri", &mut budget)?
-        .ok_or_else(|| McpPeerError::Protocol("resource update missing uri".to_owned()))?;
-    let uri = uri
-        .root()
-        .as_str(&mut budget)
-        .map_err(protocol_error)?
-        .into_owned();
-    budget.checkpoint().map_err(protocol_error)?;
-    Ok(uri)
+fn resource_uri(params: Option<&Arc<RawValue>>) -> Result<String, McpPeerError> {
+    let params =
+        params.ok_or_else(|| McpPeerError::Protocol("resource update missing params".into()))?;
+    let uri = object_member(params, "uri")?
+        .ok_or_else(|| McpPeerError::Protocol("resource update missing uri".into()))?;
+    serde_json::from_str(uri.get()).map_err(|error| McpPeerError::Protocol(error.to_string()))
 }
 
 fn object_member(
-    document: &JsonDocument,
+    document: &Arc<RawValue>,
     expected: &str,
-    budget: &mut JsonBudget,
-) -> Result<Option<JsonDocument>, McpPeerError> {
-    if document.root_kind() != JsonKind::Object {
-        return Err(McpPeerError::Protocol(format!(
-            "expected object while reading {expected}"
-        )));
-    }
-    let mut found = None;
-    let mut cursor = document.object(budget).map_err(protocol_error)?;
-    while let Some((name, value)) = cursor.next_decoded_member().map_err(protocol_error)? {
-        if name == expected {
-            if found.is_some() {
-                return Err(McpPeerError::Protocol(format!(
-                    "duplicate {expected} field"
-                )));
-            }
-            found = Some(value.share());
-        }
-    }
-    Ok(found)
+) -> Result<Option<Arc<RawValue>>, McpPeerError> {
+    crate::wire::member(document, expected)
+        .map_err(|error| McpPeerError::Protocol(error.to_string()))
 }
 
 fn protocol_error(error: pi_core::json::JsonError) -> McpPeerError {
@@ -710,7 +612,7 @@ mod tests {
     use std::time::Duration;
 
     use async_trait::async_trait;
-    use pi_core::json::JsonDocument;
+    use serde_json::value::RawValue;
 
     use super::*;
     use crate::peer::{
@@ -729,7 +631,7 @@ mod tests {
         async fn handle_request(
             &self,
             _request: McpServerRequest,
-        ) -> Result<JsonDocument, McpHandlerError> {
+        ) -> Result<Arc<RawValue>, McpHandlerError> {
             panic!("unexpected server request")
         }
 
@@ -1124,7 +1026,7 @@ mod tests {
         };
         assert_eq!(method, "notifications/cancelled");
         assert!(
-            std::str::from_utf8(params.unwrap().as_value_bytes())
+            std::str::from_utf8(params.unwrap().get().as_bytes())
                 .unwrap()
                 .contains(id_json(id))
         );
@@ -1136,7 +1038,7 @@ mod tests {
             .split("#[cfg(test)]")
             .next()
             .unwrap();
-        for forbidden in ["rmcp::", "serde_json::Value", "RawValue"] {
+        for forbidden in ["rmcp::", "serde_json::Value"] {
             assert!(
                 !source.contains(forbidden),
                 "forbidden dependency: {forbidden}"

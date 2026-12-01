@@ -6,6 +6,10 @@ use tokio::sync::Barrier;
 
 use super::*;
 
+fn raw_value(value: &serde_json::value::RawValue) -> Value {
+    serde_json::from_str(value.get()).unwrap()
+}
+
 fn text_of(result: &ToolResult) -> String {
     result
         .content
@@ -25,7 +29,7 @@ async fn script(code: &str) -> ToolResult {
         .execute(
             context,
             ToolCallId::new("script"),
-            json!({"code":code}),
+            super::raw(&json!({"code":code})),
             ToolUpdateSink::channel().0,
         )
         .await
@@ -99,13 +103,17 @@ async fn output_and_source_limits_are_enforced_without_losing_utf8_boundaries() 
     let result = script("// @options: {\"max_output_tokens\":2}\ntext('你好世界');").await;
     assert!(!result.is_error);
     assert!(text_of(&result).contains("你好世界"));
-    assert!(result.details.unwrap().get("fullOutputPath").is_none());
+    assert!(
+        raw_value(result.details.as_ref().unwrap())
+            .get("fullOutputPath")
+            .is_none()
+    );
     let framed =
         script("// @options: {\"max_output_tokens\":1}\nfor (let n=0; n<9999; n++) text('');")
             .await;
     assert!(!framed.is_error);
     assert!(text_of(&framed).len() < 500);
-    let path = framed.details.unwrap()["fullOutputPath"]
+    let path = raw_value(framed.details.as_ref().unwrap())["fullOutputPath"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -118,7 +126,8 @@ async fn output_and_source_limits_are_enforced_without_losing_utf8_boundaries() 
     let result = script("for (let n=0; n<100001; n++) text('');").await;
     assert!(result.is_error);
     assert!(text_of(&result).contains("100000 text(), image(), and console calls"));
-    if let Some(path) = result.details.unwrap()["fullOutputPath"].as_str() {
+    let details = raw_value(result.details.as_ref().unwrap());
+    if let Some(path) = details["fullOutputPath"].as_str() {
         std::fs::remove_file(path).unwrap();
     }
     for source in [
@@ -165,7 +174,7 @@ impl NestedToolExecutor for FakeExecutor {
     async fn execute(
         &self,
         name: &str,
-        arguments: Value,
+        arguments: Arc<serde_json::value::RawValue>,
         signal: AbortSignal,
     ) -> Result<NestedToolResult, ToolError> {
         let id = self.started.fetch_add(1, Ordering::SeqCst) + 1;
@@ -190,15 +199,18 @@ impl NestedToolExecutor for FakeExecutor {
                 structured_content: None,
             });
         }
+        let arguments: Value = crate::deserialize_json(arguments.get().as_bytes()).unwrap();
         let mut result = ToolResult::text(arguments["value"].as_str().unwrap_or("text"));
         result.usage = Some(Usage {
             output: 2,
             total_tokens: 2,
             ..Usage::default()
         });
-        let structured_content = (name == "structured").then(
-            || json!({"content":[{"type":"text","text":"raw"}],"structuredContent":arguments}),
-        );
+        let structured_content = (name == "structured").then(|| {
+            super::raw(
+                &json!({"content":[{"type":"text","text":"raw"}],"structuredContent":arguments}),
+            )
+        });
         Ok(NestedToolResult {
             call_id: ToolCallId::new(format!("script/{id}")),
             result,
@@ -215,8 +227,8 @@ fn fake_context(signal: AbortSignal, executor: Arc<dyn NestedToolExecutor>) -> T
                 name: name.into(),
                 label: name.into(),
                 description: format!("{name} test tool"),
-                parameters: json!({"type":"object","properties":{"value":{"type":"string"}}}),
-                output_schema: (name == "structured").then(|| json!({"type":"object","properties":{"content":{"type":"array"},"structuredContent":{"type":"object"}}})),
+                parameters: super::raw(&json!({"type":"object","properties":{"value":{"type":"string"}}})),
+                output_schema: (name == "structured").then(|| super::raw(&json!({"type":"object","properties":{"content":{"type":"array"},"structuredContent":{"type":"object"}}}))),
                 constrained_sampling: None,
                 execution_mode: ToolExecutionMode::Parallel,
                 prompt_snippet: None,
@@ -237,7 +249,7 @@ impl NestedToolExecutor for CancellationFinalizer {
     async fn execute(
         &self,
         name: &str,
-        _arguments: Value,
+        _arguments: Arc<serde_json::value::RawValue>,
         signal: AbortSignal,
     ) -> Result<NestedToolResult, ToolError> {
         let mut result = if name == "wait" {
@@ -281,7 +293,7 @@ async fn script_exit_and_timeout_drain_cancelled_pipelines_and_their_usage() {
             .execute(
                 fake_context(signal, executor.clone()),
                 ToolCallId::new("script"),
-                json!({"code":code}),
+                super::raw(&json!({"code":code})),
                 ToolUpdateSink::channel().0,
             )
             .await
@@ -289,7 +301,10 @@ async fn script_exit_and_timeout_drain_cancelled_pipelines_and_their_usage() {
         assert_eq!(result.is_error, expected_error, "{}", text_of(&result));
         assert_eq!(executor.finalized.load(Ordering::SeqCst), 1);
         assert_eq!(result.usage.unwrap().output, expected_usage);
-        assert_eq!(result.details.unwrap()["calls"][0]["status"], "cancelled");
+        assert_eq!(
+            raw_value(result.details.as_ref().unwrap())["calls"][0]["status"],
+            "cancelled"
+        );
     }
 }
 
@@ -305,13 +320,13 @@ async fn bridges_parallel_json_calls_structured_results_errors_and_usage() {
         .execute(
             fake_context(signal, executor),
             ToolCallId::new("script"),
-            json!({"code":r#"
+            super::raw(&json!({"code":r#"
       const values = await Promise.allSettled([tools.read({value:'hello'}), tools.structured({})]);
       text(values);
       text(await describeTool('read'));
       text(await searchTools('read'));
       text(ALL_TOOLS.length);
-    "#}),
+    "#})),
             ToolUpdateSink::channel().0,
         )
         .await
@@ -320,7 +335,7 @@ async fn bridges_parallel_json_calls_structured_results_errors_and_usage() {
     assert!(text_of(&result).contains("hello"));
     assert!(text_of(&result).contains("structuredContent"));
     assert_eq!(
-        result.details.as_ref().unwrap()["calls"]
+        raw_value(result.details.as_ref().unwrap())["calls"]
             .as_array()
             .unwrap()
             .len(),
@@ -338,7 +353,9 @@ async fn bridges_parallel_json_calls_structured_results_errors_and_usage() {
         .execute(
             fake_context(signal, executor),
             ToolCallId::new("script"),
-            json!({"code":"try { await tools.fail({}); } catch (e) { text(e.message); }"}),
+            super::raw(
+                &json!({"code":"try { await tools.fail({}); } catch (e) { text(e.message); }"}),
+            ),
             ToolUpdateSink::channel().0,
         )
         .await
@@ -348,7 +365,7 @@ async fn bridges_parallel_json_calls_structured_results_errors_and_usage() {
 }
 
 #[tokio::test]
-async fn near_limit_json_round_trips_through_tool_arguments_results_and_store_writes() {
+async fn deep_json_round_trips_through_tool_arguments_results_and_store_writes() {
     let (_abort, signal) = AbortHandle::new();
     let executor = Arc::new(FakeExecutor {
         barrier: None,
@@ -359,7 +376,7 @@ async fn near_limit_json_round_trips_through_tool_arguments_results_and_store_wr
         .execute(
             fake_context(signal, executor),
             ToolCallId::new("deep-roundtrip"),
-            json!({"code":r#"
+            super::raw(&json!({"code":r#"
                 let deep = "tool-leaf";
                 for (let index = 0; index < 511; index++) deep = {next: deep};
                 const echoed = await tools.structured({deep});
@@ -375,7 +392,7 @@ async fn near_limit_json_round_trips_through_tool_arguments_results_and_store_wr
                 depth = 0;
                 while (node && typeof node === "object") { depth++; node = node.next; }
                 text({depth, leaf: node});
-            "#}),
+            "#})),
             ToolUpdateSink::channel().0,
         )
         .await
@@ -401,7 +418,7 @@ async fn aborting_script_drops_pending_nested_tools() {
             .execute(
                 context,
                 ToolCallId::new("script"),
-                json!({"code":"text('waiting'); await tools.wait({});"}),
+                super::raw(&json!({"code":"text('waiting'); await tools.wait({});"})),
                 ToolUpdateSink::channel().0,
             )
             .await
@@ -419,7 +436,10 @@ async fn aborting_script_drops_pending_nested_tools() {
     assert!(result.is_error);
     assert!(cancelled.load(Ordering::SeqCst));
     assert!(text_of(&result).contains("waiting"));
-    assert_eq!(result.details.unwrap()["calls"][0]["status"], "cancelled");
+    assert_eq!(
+        raw_value(result.details.as_ref().unwrap())["calls"][0]["status"],
+        "cancelled"
+    );
 }
 
 #[tokio::test]
@@ -435,14 +455,17 @@ async fn successful_return_cancels_unawaited_calls_without_artificial_call_quota
         .execute(
             fake_context(signal, executor),
             ToolCallId::new("script"),
-            json!({"code":"tools.wait({}); return 'complete';"}),
+            super::raw(&json!({"code":"tools.wait({}); return 'complete';"})),
             ToolUpdateSink::channel().0,
         )
         .await
         .unwrap();
     assert!(!result.is_error, "{}", text_of(&result));
     assert!(cancelled.load(Ordering::SeqCst));
-    assert_eq!(result.details.unwrap()["calls"][0]["status"], "cancelled");
+    assert_eq!(
+        raw_value(result.details.as_ref().unwrap())["calls"][0]["status"],
+        "cancelled"
+    );
 
     let (_abort, signal) = AbortHandle::new();
     let executor = Arc::new(FakeExecutor {
@@ -450,7 +473,7 @@ async fn successful_return_cancels_unawaited_calls_without_artificial_call_quota
         started: AtomicUsize::new(0),
         cancelled: Arc::new(AtomicBool::new(false)),
     });
-    let result = codemode_tool().execute(fake_context(signal, executor.clone()), ToolCallId::new("script"), json!({"code":"const results = await Promise.allSettled(Array.from({length:130}, () => tools.read({}))); text(results.filter(x => x.status === 'rejected').length);"}), ToolUpdateSink::channel().0).await.unwrap();
+    let result = codemode_tool().execute(fake_context(signal, executor.clone()), ToolCallId::new("script"), super::raw(&json!({"code":"const results = await Promise.allSettled(Array.from({length:130}, () => tools.read({}))); text(results.filter(x => x.status === 'rejected').length);"})), ToolUpdateSink::channel().0).await.unwrap();
     assert!(!result.is_error, "{}", text_of(&result));
     assert_eq!(executor.started.load(Ordering::SeqCst), 130);
     assert!(text_of(&result).ends_with('0'));
@@ -552,7 +575,7 @@ fn codemode_loadout_changes_actual_registered_declarations_without_mutating_the_
             &self,
             _context: ToolContext,
             _id: ToolCallId,
-            _input: Value,
+            _input: Arc<serde_json::value::RawValue>,
             _updates: ToolUpdateSink,
         ) -> Result<ToolResult, ToolError> {
             unreachable!("rendering declarations cannot execute tools")
@@ -668,7 +691,7 @@ async fn unicode_store_limits_count_json_characters_not_bytes() {
 
 #[test]
 fn input_schema_allows_additional_fields() {
-    assert!(parse_input(&json!({"code":"return 1", "ignored":true})).is_ok());
+    assert!(parse_input(&super::raw(&json!({"code":"return 1", "ignored":true}))).is_ok());
 }
 
 async fn with_context_and_workers(
@@ -725,7 +748,10 @@ async fn admission_failures_are_tool_results_and_never_start_the_script() {
     );
     assert!(text.contains("The script did not start."));
     assert!(!text.contains("must not run"));
-    assert_eq!(result.details.unwrap(), json!({"calls":[]}));
+    assert_eq!(
+        raw_value(result.details.as_ref().unwrap()),
+        json!({"calls":[]})
+    );
     let (abort, signal) = AbortHandle::new();
     abort.abort();
     let result = with_workers("return 1", workers.clone(), signal).await;
@@ -782,7 +808,7 @@ async fn plain_codemode_has_no_models_but_configured_feature_exposes_them() {
     .execute(
         ToolContext::standalone(std::env::temp_dir(), signal),
         ToolCallId::new("models-test"),
-        json!({"code":"return typeof models.getModelsOfType"}),
+        super::raw(&json!({"code":"return typeof models.getModelsOfType"})),
         ToolUpdateSink::channel().0,
     )
     .await
@@ -808,7 +834,9 @@ async fn model_named_tools_stay_in_the_tool_dispatch_scope() {
         .execute(
             context,
             ToolCallId::new("tool-model-name"),
-            json!({"code":"return await tools.models_getModelsOfType({value:'tool'});"}),
+            super::raw(
+                &json!({"code":"return await tools.models_getModelsOfType({value:'tool'});"}),
+            ),
             ToolUpdateSink::channel().0,
         )
         .await
@@ -816,7 +844,8 @@ async fn model_named_tools_stay_in_the_tool_dispatch_scope() {
     assert!(!result.is_error, "{}", text_of(&result));
     assert!(text_of(&result).ends_with("tool"));
     assert_eq!(executor.started.load(Ordering::SeqCst), 1);
-    let calls = &result.details.as_ref().unwrap()["calls"];
+    let details = raw_value(result.details.as_ref().unwrap());
+    let calls = &details["calls"];
     assert_eq!(calls[0]["name"], "models.getModelsOfType");
     assert!(calls[0].get("cost").is_none());
 }
@@ -840,19 +869,22 @@ async fn caught_terminal_signals_cannot_start_more_tools() {
             .execute(
                 fake_context(signal, executor.clone()),
                 ToolCallId::new("terminal"),
-                json!({"code":code}),
+                super::raw(&json!({"code":code})),
                 ToolUpdateSink::channel().0,
             )
             .await
             .unwrap();
         assert_eq!(result.is_error, failed, "{}", text_of(&result));
         assert_eq!(executor.started.load(Ordering::SeqCst), 0);
-        assert_eq!(result.details.unwrap()["calls"], json!([]));
+        assert_eq!(
+            raw_value(result.details.as_ref().unwrap())["calls"],
+            json!([])
+        );
     }
 }
 
 #[tokio::test]
-async fn deep_call_cancellation_and_overlimit_arguments_leave_the_next_worker_healthy() {
+async fn deep_call_cancellation_and_arguments_leave_the_next_worker_healthy() {
     let workers = Arc::new(workers::Workers::new(|| 1));
     let cancelled = Arc::new(AtomicBool::new(false));
     let executor = Arc::new(FakeExecutor {
@@ -875,7 +907,10 @@ async fn deep_call_cancellation_and_overlimit_arguments_leave_the_next_worker_he
     .await;
     assert!(!result.is_error, "{}", text_of(&result));
     assert!(cancelled.load(Ordering::SeqCst));
-    assert_eq!(result.details.unwrap()["calls"][0]["status"], "cancelled");
+    assert_eq!(
+        raw_value(result.details.as_ref().unwrap())["calls"][0]["status"],
+        "cancelled"
+    );
 
     let (_abort, signal) = AbortHandle::new();
     let result = with_context_and_workers(
@@ -888,9 +923,8 @@ async fn deep_call_cancellation_and_overlimit_arguments_leave_the_next_worker_he
         fake_context(signal, executor.clone()),
     )
     .await;
-    assert!(result.is_error);
-    assert!(text_of(&result).contains("JSON nesting depth exceeds the limit of 512"));
-    assert_eq!(executor.started.load(Ordering::SeqCst), 2);
+    assert!(!result.is_error, "{}", text_of(&result));
+    assert_eq!(executor.started.load(Ordering::SeqCst), 3);
 
     let (_abort, signal) = AbortHandle::new();
     let next = tokio::time::timeout(
@@ -903,12 +937,11 @@ async fn deep_call_cancellation_and_overlimit_arguments_leave_the_next_worker_he
 }
 
 #[tokio::test]
-async fn bridge_decode_and_overlimit_failures_settle_and_release_the_worker() {
+async fn bridge_decode_failures_settle_and_release_the_worker() {
     let workers = Arc::new(workers::Workers::new(|| 1));
     for code in [
         "return String.fromCharCode(0xd800)",
         "store(String.fromCharCode(0xd800),1); return 1",
-        "let x=0; for(let i=0;i<513;i++)x={x}; store('deep',x); return 1",
     ] {
         let (abort, signal) = AbortHandle::new();
         let result = tokio::time::timeout(
@@ -931,7 +964,7 @@ async fn bridge_decode_and_overlimit_failures_settle_and_release_the_worker() {
     }
     let (_abort, signal) = AbortHandle::new();
     let result = with_workers(
-        "let x=0;for(let i=0;i<600;i++)x={x};return x",
+        "let x=0;for(let i=0;i<600;i++)x={x};store('deep',x);return x",
         workers,
         signal,
     )
@@ -940,9 +973,8 @@ async fn bridge_decode_and_overlimit_failures_settle_and_release_the_worker() {
 }
 
 #[test]
-fn raw_store_values_within_byte_budget_survive_selected_branch_reload_and_disk_resume() {
+fn raw_store_values_survive_selected_branch_reload_and_disk_resume() {
     let bridge = raw_bridge::RawBridge::current();
-    let policy = store::transaction::TransactionPolicy::injected(64 * 1024, 256, 512, 128 * 1024);
     let value = |leaf: &str| {
         let mut raw = serde_json::to_string(leaf).unwrap();
         for _ in 0..1024 {
@@ -960,7 +992,7 @@ fn raw_store_values_within_byte_budget_survive_selected_branch_reload_and_disk_r
         );
         (
             raw,
-            store::transaction::encode_transaction(id, &writes, policy).unwrap(),
+            store::transaction::encode_transaction(id, &writes).unwrap(),
         )
     };
 
@@ -970,15 +1002,15 @@ fn raw_store_values_within_byte_budget_survive_selected_branch_reload_and_disk_r
     side_branch.extend(side_transaction);
 
     let reloaded_base = base_branch.clone();
-    let base_store = store::transaction::replay_transactions(&reloaded_base, policy).unwrap();
-    assert_eq!(base_store["deep"].as_value_bytes(), base_raw.as_bytes());
+    let base_store = store::transaction::replay_transactions(&reloaded_base).unwrap();
+    assert_eq!(base_store["deep"].get().as_bytes(), base_raw.as_bytes());
 
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("codemode-current-transactions.jsonl");
-    let write_branch = |branch: &[pi_core::json::JsonDocument]| {
+    let write_branch = |branch: &[std::sync::Arc<serde_json::value::RawValue>]| {
         let mut bytes = Vec::new();
         for record in branch {
-            bytes.extend_from_slice(record.as_value_bytes());
+            bytes.extend_from_slice(record.get().as_bytes());
             bytes.push(b'\n');
         }
         std::fs::write(&path, bytes).unwrap();
@@ -992,14 +1024,14 @@ fn raw_store_values_within_byte_budget_survive_selected_branch_reload_and_disk_r
     };
 
     write_branch(&base_branch);
-    let reopened_base = store::transaction::replay_transactions(&reopen(), policy).unwrap();
-    assert_eq!(reopened_base["deep"].as_value_bytes(), base_raw.as_bytes());
+    let reopened_base = store::transaction::replay_transactions(&reopen()).unwrap();
+    assert_eq!(reopened_base["deep"].get().as_bytes(), base_raw.as_bytes());
 
     let reloaded_side = side_branch.clone();
-    let side_store = store::transaction::replay_transactions(&reloaded_side, policy).unwrap();
-    assert_eq!(side_store["deep"].as_value_bytes(), side_raw.as_bytes());
+    let side_store = store::transaction::replay_transactions(&reloaded_side).unwrap();
+    assert_eq!(side_store["deep"].get().as_bytes(), side_raw.as_bytes());
 
     write_branch(&side_branch);
-    let reopened_side = store::transaction::replay_transactions(&reopen(), policy).unwrap();
-    assert_eq!(reopened_side["deep"].as_value_bytes(), side_raw.as_bytes());
+    let reopened_side = store::transaction::replay_transactions(&reopen()).unwrap();
+    assert_eq!(reopened_side["deep"].get().as_bytes(), side_raw.as_bytes());
 }

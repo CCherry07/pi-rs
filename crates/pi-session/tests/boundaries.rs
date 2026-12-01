@@ -14,6 +14,10 @@ use serde_json::json;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+fn raw_json(value: serde_json::Value) -> Arc<serde_json::value::RawValue> {
+    Arc::from(serde_json::value::to_raw_value(&value).unwrap())
+}
+
 type Turn = dyn Fn(TurnEndEvent) -> BoundaryResult + Send + Sync;
 type Settle = dyn Fn(AgentBeforeSettleEvent) -> BoundaryResult + Send + Sync;
 struct BoundaryPlugin {
@@ -249,7 +253,7 @@ impl Plugin for SideEffectBoundary {
         if self.index == 0 {
             context
                 .session
-                .append_entry("side-effect", Some(json!({"value": 1})))?;
+                .append_entry("side-effect", Some(raw_json(json!({"value": 1}))))?;
             return Err(PluginError::Hook {
                 source_path: None,
                 plugin_id: self.id(),
@@ -640,7 +644,7 @@ async fn editing_retained_messages_after_repeated_compaction_keeps_provenance() 
                 retained_tail,
                 retained_entry_ids: vec![],
                 tokens_before: 10,
-                details: Some(json!("opaque plugin metadata")),
+                details: Some(raw_json(json!("opaque plugin metadata"))),
                 usage: None,
             })
             .await
@@ -783,7 +787,7 @@ fn content_edits_preserve_wire_metadata_and_reject_cross_branch_batches() {
         pi_session::SessionHeader::new("s", dir.path()),
     )
     .unwrap();
-    let original = pi_session::AgentMessage::custom(json!({"role":"user","content":"original","timestamp":1,"signature":"signed","extra":{"version":9}})).unwrap();
+    let original = pi_session::AgentMessage::custom(raw_json(json!({"role":"user","content":"original","timestamp":1,"signature":"signed","extra":{"version":9}}))).unwrap();
     let target = log
         .append_session_record(SessionEntry::Message(pi_session::MessageEntry {
             message: original.clone(),
@@ -794,8 +798,7 @@ fn content_edits_preserve_wire_metadata_and_reject_cross_branch_batches() {
         target_id: target.id.clone(),
         replacement: replacement("changed"),
     };
-    let projected =
-        serde_json::to_value(edit.apply_with_max_depth(&original, 1024).unwrap().unwrap()).unwrap();
+    let projected = serde_json::to_value(edit.apply(&original).unwrap().unwrap()).unwrap();
     assert_eq!(projected["signature"], "signed");
     assert_eq!(projected["extra"], json!({"version":9}));
     log.move_lane(pi_session::MAIN_LANE, None).unwrap();
@@ -842,7 +845,7 @@ async fn tool_results_are_durable_and_editable_before_the_next_provider_request(
         ScriptedTurn::ToolCalls(vec![pi_core::ToolCall::new(
             "call",
             "echo",
-            json!({"text":"secret"}),
+            raw_json(json!({"text":"secret"})),
         )]),
         ScriptedTurn::Text("done".into()),
     ]);

@@ -224,7 +224,9 @@ mod tests {
                 name: name.into(),
                 label: name.into(),
                 description: format!("Run {name}."),
-                parameters: json!({"type":"object","properties":{"path":{"type":"string","description":"Path to inspect."}},"required":["path"]}),
+                parameters: crate::raw(
+                    &json!({"type":"object","properties":{"path":{"type":"string","description":"Path to inspect."}},"required":["path"]}),
+                ),
                 output_schema: None,
                 constrained_sampling: None,
                 execution_mode: ToolExecutionMode::Parallel,

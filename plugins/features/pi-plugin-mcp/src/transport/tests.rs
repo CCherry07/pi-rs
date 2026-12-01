@@ -1,3 +1,5 @@
+use serde_json::value::RawValue;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -5,7 +7,6 @@ use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::Response;
 use futures::StreamExt;
-use pi_core::json::{JsonBudget, JsonDocument, JsonPolicy};
 use tokio_util::sync::CancellationToken;
 
 use super::encode_outbound;
@@ -20,16 +21,14 @@ use crate::service::McpService;
 
 use super::test_support as support;
 
-static TEST_JSON: JsonPolicy = JsonPolicy::new(
-    "mcp.transport.test",
-    16 * 1024 * 1024,
-    16 * 1024 * 1024,
-    Duration::from_secs(5),
-);
+fn document(raw: &str) -> Arc<RawValue> {
+    pi_core::json::parse_raw_value(raw.as_bytes()).unwrap()
+}
 
-fn document(raw: &str) -> JsonDocument {
-    let mut budget = JsonBudget::start(&TEST_JSON, None).unwrap();
-    JsonDocument::parse_owned(raw.as_bytes().to_vec(), &mut budget).unwrap()
+fn legacy_initialize_result() -> Arc<RawValue> {
+    document(
+        r#"{"protocolVersion":"2025-11-25","capabilities":{},"serverInfo":{"name":"fixture","version":"1"}}"#,
+    )
 }
 
 fn request_head(body: &Bytes) -> Option<(McpRequestId, String)> {
@@ -40,7 +39,7 @@ fn request_head(body: &Bytes) -> Option<(McpRequestId, String)> {
     }
 }
 
-fn json_response(id: McpRequestId, result: JsonDocument, session: &str) -> Response {
+fn json_response(id: McpRequestId, result: Arc<RawValue>, session: &str) -> Response {
     let body = encode_outbound(&McpOutbound::Response {
         id,
         result,
@@ -328,7 +327,7 @@ async fn common_stream_is_replaced_when_session_rotates() {
                             let body = std::str::from_utf8(&body).unwrap();
                             if body.contains(r#""method":"initialize""#) {
                                 let mut response = Response::new(Body::from(
-                                    r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2026-07-28"}}"#,
+                                    r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{},"serverInfo":{"name":"fixture","version":"1"}}}"#,
                                 ));
                                 response.headers_mut().insert(
                                     header::CONTENT_TYPE,
@@ -448,7 +447,7 @@ async fn common_stream_replays_auth_once_and_cleanup_reuses_the_latest_token() {
                             let body = std::str::from_utf8(&body).unwrap();
                             if body.contains(r#""method":"initialize""#) {
                                 let mut response = Response::new(Body::from(
-                                    r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2026-07-28"}}"#,
+                                    r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{},"serverInfo":{"name":"fixture","version":"1"}}}"#,
                                 ));
                                 response.headers_mut().insert(
                                     header::CONTENT_TYPE,
@@ -550,7 +549,7 @@ async fn common_stream_resumes_from_the_latest_event_id() {
                             let body = std::str::from_utf8(&body).unwrap();
                             if body.contains(r#""method":"initialize""#) {
                                 let mut response = Response::new(Body::from(
-                                    r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2026-07-28"}}"#,
+                                    r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{},"serverInfo":{"name":"fixture","version":"1"}}}"#,
                                 ));
                                 response.headers_mut().insert(
                                     header::CONTENT_TYPE,
@@ -654,7 +653,7 @@ async fn common_get_405_disables_the_stream_without_closing_the_transport() {
                                     .unwrap();
                             };
                             let result = if method == "initialize" {
-                                document(r#"{"protocolVersion":"2026-07-28"}"#)
+                                legacy_initialize_result()
                             } else {
                                 document("{}")
                             };
@@ -738,11 +737,7 @@ async fn common_stream_retries_transient_open_and_body_failures() {
                                     .body(Body::empty())
                                     .unwrap();
                             };
-                            json_response(
-                                id,
-                                document(r#"{"protocolVersion":"2026-07-28"}"#),
-                                "session-1",
-                            )
+                            json_response(id, legacy_initialize_result(), "session-1")
                         }
                         Method::GET => {
                             let attempt =
@@ -837,7 +832,7 @@ async fn response_stream_resumes_and_ignores_tail_failure_after_the_answer() {
                                     .unwrap();
                             }
                             let result = if method == "initialize" {
-                                document(r#"{"protocolVersion":"2026-07-28"}"#)
+                                legacy_initialize_result()
                             } else {
                                 document("{}")
                             };
@@ -957,7 +952,7 @@ async fn resumed_response_get_pins_server_request_responses_to_its_opening_sessi
                                         == 0;
                                     json_response(
                                         id,
-                                        document(r#"{"protocolVersion":"2026-07-28"}"#),
+                                        legacy_initialize_result(),
                                         if first {
                                             "initial-session"
                                         } else {
@@ -980,7 +975,7 @@ async fn resumed_response_get_pins_server_request_responses_to_its_opening_sessi
                                     .unwrap(),
                                 McpIncoming::Response { id, result, .. } => {
                                     assert_eq!(id.string_value(), Some("roots"));
-                                    assert_eq!(result.as_value_bytes(), br#"{"roots":[]}"#);
+                                    assert_eq!(result.get().as_bytes(), br#"{"roots":[]}"#);
                                     *response_session.lock().unwrap() = headers
                                         .get("mcp-session-id")
                                         .and_then(|value| value.to_str().ok())
@@ -1098,7 +1093,7 @@ async fn resumed_response_get_pins_server_request_responses_to_its_opening_sessi
     );
     assert_eq!(
         response_protocol.lock().unwrap().as_deref(),
-        Some("2026-07-28")
+        Some("2025-11-25")
     );
     service.close(Duration::from_secs(1)).await.unwrap();
     server.abort();
@@ -1177,7 +1172,7 @@ async fn setup_ping_uses_the_response_stream_opening_session() {
                             let ping = b"data: {\"jsonrpc\":\"2.0\",\"id\":\"setup-ping\",\"method\":\"ping\"}\n\n".to_vec();
                             let response = encode_outbound(&McpOutbound::Response {
                                 id,
-                                result: document(r#"{"protocolVersion":"2026-07-28"}"#),
+                                result: legacy_initialize_result(),
                                 origin: None,
                             })
                             .unwrap();
@@ -1268,12 +1263,14 @@ async fn modern_private_transport_emits_cached_raw_standard_headers_and_protocol
                             let message = McpProtocolCodec::standard().decode(body.to_vec()).unwrap();
                             match message {
                                 McpIncoming::Request { id, method, .. }
-                                    if method == "initialize" =>
+                                    if method == "server/discover" =>
                                 {
-                                    assert!(!headers.contains_key("mcp-method"));
+                                    assert_eq!(headers["mcp-method"], "server/discover");
                                     json_response(
                                         id,
-                                        document(r#"{"protocolVersion":"2026-07-28"}"#),
+                                        document(
+                                            r#"{"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{"tools":{}}}"#,
+                                        ),
                                         "modern-session",
                                     )
                                 }
@@ -1327,8 +1324,8 @@ async fn modern_private_transport_emits_cached_raw_standard_headers_and_protocol
     );
 
     service
-        .initialize(
-            document(r#"{"clientInfo":{"name":"test","version":"1"}}"#),
+        .discover(
+            crate::discovery::DiscoveryRequest::new(),
             Duration::from_secs(1),
         )
         .await
@@ -1403,11 +1400,7 @@ async fn malformed_response_sse_reports_the_error_and_continues() {
                             .body(Body::from(events))
                             .unwrap();
                     }
-                    json_response(
-                        id,
-                        document(r#"{"protocolVersion":"2026-07-28"}"#),
-                        "session-1",
-                    )
+                    json_response(id, legacy_initialize_result(), "session-1")
                 }
                 Method::GET => Response::builder()
                     .status(StatusCode::METHOD_NOT_ALLOWED)
@@ -1483,11 +1476,7 @@ async fn cancelled_response_does_not_open_a_resume_get_after_token_wait() {
                                     .body(Body::from("id: response-1\n\n"))
                                     .unwrap();
                             }
-                            json_response(
-                                id,
-                                document(r#"{"protocolVersion":"2026-07-28"}"#),
-                                "session-1",
-                            )
+                            json_response(id, legacy_initialize_result(), "session-1")
                         }
                         Method::GET if headers.contains_key("last-event-id") => {
                             resume_gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1599,7 +1588,7 @@ async fn delayed_older_headers_cannot_restore_an_obsolete_session() {
                                 _ => "session-new",
                             };
                             let result = if method == "initialize" {
-                                document(r#"{"protocolVersion":"2026-07-28"}"#)
+                                legacy_initialize_result()
                             } else {
                                 document("{}")
                             };
@@ -1694,7 +1683,7 @@ impl McpPeerHandler for GatedRootsHandler {
     async fn handle_request(
         &self,
         request: McpServerRequest,
-    ) -> Result<JsonDocument, McpHandlerError> {
+    ) -> Result<Arc<RawValue>, McpHandlerError> {
         assert_eq!(request.method(), "roots/list");
         *self.origin.lock().unwrap() = request.origin().cloned();
         self.entered.add_permits(1);
@@ -1712,7 +1701,7 @@ impl McpPeerHandler for TestHandler {
     async fn handle_request(
         &self,
         _request: McpServerRequest,
-    ) -> Result<JsonDocument, McpHandlerError> {
+    ) -> Result<Arc<RawValue>, McpHandlerError> {
         panic!("unexpected server request")
     }
 
@@ -1732,7 +1721,7 @@ impl McpPeerHandler for BlockingNotificationHandler {
     async fn handle_request(
         &self,
         _request: McpServerRequest,
-    ) -> Result<JsonDocument, McpHandlerError> {
+    ) -> Result<Arc<RawValue>, McpHandlerError> {
         panic!("unexpected server request")
     }
 
@@ -2261,6 +2250,7 @@ fn outbound_codec_preserves_raw_leaves_and_exact_ids() {
                 method: "tools/call".to_owned(),
                 params: Some(document(r#"{"deep":[[[{"opaque":1}]]]}"#)),
                 dispatch: CancellationToken::new(),
+                recovery: None,
             },
             br#"{"jsonrpc":"2.0","id":42,"method":"tools/call","params":{"deep":[[[{"opaque":1}]]]}}"#.as_slice(),
         ),

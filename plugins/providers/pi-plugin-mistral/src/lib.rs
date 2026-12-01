@@ -27,31 +27,15 @@ use pi_provider::{
 use pi_utils::time::unix_timestamp_ms as now_ms;
 use serde_json::{Value, json};
 
-#[allow(dead_code)] // Private Stage 2 adapter; production wiring is deferred to Task 11.
 mod raw_payload_adapter {
-    use std::time::{Duration, Instant};
+    use std::sync::Arc;
 
-    use pi_core::json::{JsonBudget, JsonDocument, JsonPolicy};
+    use pi_core::json::parse_raw_value;
     use pi_plugin::ProviderError;
+    use serde_json::value::RawValue;
 
-    const MIB: u64 = 1024 * 1024;
-    static PAYLOAD: JsonPolicy = JsonPolicy::new(
-        "provider.raw.mistral.payload",
-        512 * MIB,
-        0,
-        Duration::from_secs(60),
-    );
-
-    /// Admits the exact bytes emitted by the adjacent Stage 2 projector.
-    /// Task 11 moves typed construction behind this byte-first boundary.
-    pub(super) fn build_request(
-        encoded: Vec<u8>,
-        inherited_deadline: Option<Instant>,
-    ) -> Result<JsonDocument, ProviderError> {
-        let mut budget = JsonBudget::start(&PAYLOAD, inherited_deadline)
-            .map_err(|error| ProviderError::Protocol(error.to_string()))?;
-        JsonDocument::parse_owned(encoded, &mut budget)
-            .map_err(|error| ProviderError::Protocol(error.to_string()))
+    pub(super) fn build_request(encoded: Vec<u8>) -> Result<Arc<RawValue>, ProviderError> {
+        parse_raw_value(&encoded).map_err(|error| ProviderError::Protocol(error.to_string()))
     }
 }
 
@@ -260,9 +244,12 @@ impl Provider for MistralCompatibleProvider {
             .map(mistral_endpoint)
             .unwrap_or_else(|| mistral_endpoint(&self.config.base_url));
         let headers = self.headers(&request);
-        let payload = context
-            .before_provider_request(&signal, request_body(&request)?)
-            .await?;
+        let body = request_body(&request)?;
+        let payload =
+            raw_payload_adapter::build_request(serde_json::to_vec(&body).map_err(|error| {
+                ProviderError::Failure(format!("failed to encode Mistral request: {error}"))
+            })?)?;
+        let payload = context.before_provider_request(&signal, payload).await?;
         let response = post_json_with_provider_hooks(
             self.transport.as_ref(),
             &context,
@@ -325,11 +312,13 @@ pub fn request_body(request: &ProviderRequest) -> Result<Value, ProviderError> {
             .model_spec
             .as_ref()
             .and_then(|model| model.compat.as_ref())
+            .and_then(|compat| serde_json::from_str::<Value>(compat.get()).ok())
             .and_then(|compat| compat["supportsStrictMode"].as_bool())
             .unwrap_or(false);
         payload["tools"]=Value::Array(request.tools.iter().map(|tool|{
             let strict=pi_provider::resolve_json_schema_sampling(tool,supports).map_err(ProviderError::Protocol)?;
-            Ok(json!({"type":"function","function":{"name":tool.name,"description":tool.description,"parameters":strict.as_ref().unwrap_or(&tool.parameters),"strict":strict.is_some()}}))
+            let parameters: Value=serde_json::from_str(tool.parameters.get()).map_err(|error|ProviderError::Protocol(error.to_string()))?;
+            Ok(json!({"type":"function","function":{"name":tool.name,"description":tool.description,"parameters":strict.as_ref().unwrap_or(&parameters),"strict":strict.is_some()}}))
         }).collect::<Result<Vec<_>,ProviderError>>()?);
     }
     if let Some(max_tokens) = request.max_output_tokens {
@@ -363,7 +352,13 @@ pub fn request_body(request: &ProviderRequest) -> Result<Value, ProviderError> {
         }
     }
     if let Value::Object(payload) = &mut payload {
-        payload.extend(request.sampling_params.clone());
+        for (name, value) in &request.sampling_params {
+            payload.insert(
+                name.clone(),
+                serde_json::from_str(value.get())
+                    .map_err(|error| ProviderError::Protocol(error.to_string()))?,
+            );
+        }
     }
     Ok(payload)
 }
@@ -377,7 +372,7 @@ fn project_message(
         Message::System(_) => None,
         Message::User(message) => project_user_blocks(&message.content, supports_images),
         Message::Custom(message) => {
-            project_user_blocks(&message.content.to_blocks(), supports_images)
+            project_user_blocks(&message.content.clone().into_blocks(), supports_images)
         }
         Message::Assistant(message) => {
             let mut content = Vec::new();
@@ -975,6 +970,10 @@ mod tests {
 
     use super::*;
 
+    fn raw(value: Value) -> Arc<serde_json::value::RawValue> {
+        pi_core::json::parse_raw_value(&serde_json::to_vec(&value).unwrap()).unwrap()
+    }
+
     #[derive(Default)]
     struct RotatingSource {
         value: Mutex<Option<ProviderCredential>>,
@@ -1010,7 +1009,7 @@ mod tests {
             &self,
             _: &str,
             _: &BTreeMap<String, String>,
-            _: &Value,
+            _: &std::sync::Arc<serde_json::value::RawValue>,
             _: AbortSignal,
         ) -> Result<HttpResponse, TransportError> {
             self.0.fetch_add(1, Ordering::SeqCst);
@@ -1036,13 +1035,13 @@ mod tests {
             &self,
             url: &str,
             headers: &BTreeMap<String, String>,
-            body: &Value,
+            body: &std::sync::Arc<serde_json::value::RawValue>,
             _signal: AbortSignal,
         ) -> Result<HttpResponse, TransportError> {
             *self.capture.lock().unwrap() = Capture {
                 url: url.to_string(),
                 headers: headers.clone(),
-                body: body.clone(),
+                body: serde_json::from_slice(body.get().as_bytes()).unwrap(),
             };
             Ok(HttpResponse {
                 status: 200,
@@ -1068,7 +1067,7 @@ mod tests {
                 name: "read".to_string(),
                 label: "Read".to_string(),
                 description: "Read a file".to_string(),
-                parameters: json!({"type":"object","properties":{"path":{"type":"string"}}}),
+                parameters: raw(json!({"type":"object","properties":{"path":{"type":"string"}}})),
                 execution_mode: pi_core::ToolExecutionMode::Parallel,
                 prompt_snippet: None,
                 prompt_guidelines: Vec::new(),
@@ -1139,7 +1138,7 @@ mod tests {
             strict: pi_core::ToolSchemaStrict::Require,
         });
         assert!(request_body(&request).is_err());
-        request.model_spec.as_mut().unwrap().compat = Some(json!({"supportsStrictMode":true}));
+        request.model_spec.as_mut().unwrap().compat = Some(raw(json!({"supportsStrictMode":true})));
         let body = request_body(&request).unwrap();
         assert_eq!(body["tools"][0]["function"]["strict"], true);
         assert_eq!(

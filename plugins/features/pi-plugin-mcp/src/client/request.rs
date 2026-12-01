@@ -1,17 +1,18 @@
 //! Logical operations over frozen callable views and exact connection owners.
+
+use serde_json::value::RawValue;
+use std::sync::Arc;
+
 use super::*;
-use crate::http_client::HttpError;
+use crate::peer::{McpHttpFailure, McpPeerError, McpRequestHandle};
 use crate::supervisor::{
     ConnectionAdmission, OwnedConnectionSlot, WeakConnectionSlot, WeakMcpGenerationReadiness,
 };
+use crate::wire::{RawRequest, RemoteTool};
 use operation::{LogicalOperation, OperationError, OperationGuard, RequestControl};
-use rmcp::service::{RequestHandle, ServiceError};
-
-#[cfg(test)]
-mod tests;
 
 pub(super) struct CallableGrant {
-    remote: McpToolSpec,
+    remote: RemoteTool,
     spec: ToolSpec,
     policy: McpServerPolicy,
 }
@@ -82,17 +83,13 @@ impl ConnectionBinding {
         use crate::supervisor::ConnectionReadiness;
         match self.slot().readiness() {
             ConnectionReadiness::Ready(_) | ConnectionReadiness::Connecting => None,
-            ConnectionReadiness::Disconnected(inventory) => {
-                // Observe the exact current slot, not the frozen view's original transport.
-                // Its existing capture already enforces redaction and diagnostic bounds.
-                Some(
-                    inventory
-                        .connection
-                        .handler
-                        .stderr
-                        .message("Connection closed"),
-                )
-            }
+            ConnectionReadiness::Disconnected(inventory) => Some(
+                inventory
+                    .connection
+                    .handler
+                    .stderr
+                    .message("Connection closed"),
+            ),
             ConnectionReadiness::Failed(error) => Some(error.to_string()),
             ConnectionReadiness::Retired => Some("Connection closed".into()),
         }
@@ -100,8 +97,6 @@ impl ConnectionBinding {
 }
 
 impl McpToolSet {
-    /// Attach only after the final naming/quarantine pass. Grants are immutable executable-view
-    /// data; raw supervisor slots never own or infer policy from names.
     pub(crate) fn with_supervision(
         &self,
         authority: WeakMcpGenerationReadiness,
@@ -222,16 +217,11 @@ impl ConnectedServer {
     pub(crate) async fn request(
         &self,
         context: &ToolContext,
-        request: ClientRequest,
+        request: RawRequest,
         tool: &str,
         updates: &ToolUpdateSink,
-    ) -> Result<ServerResult, McpRequestError> {
-        let resource = matches!(
-            request,
-            ClientRequest::ReadResourceRequest(_)
-                | ClientRequest::ListResourcesRequest(_)
-                | ClientRequest::ListResourceTemplatesRequest(_)
-        );
+    ) -> Result<Arc<RawValue>, McpRequestError> {
+        let resource = request.is_resource();
         let mut operation = self.operation(context);
         loop {
             match operation.request(request.clone(), tool, updates).await {
@@ -257,10 +247,6 @@ impl RequestOperation<'_> {
         }
         match self.context.session.tools() {
             Ok(specs) => Ok(Some(specs)),
-            // Ephemeral Agents deliberately have no parent-session capabilities. Their
-            // ScopedTool has already admitted this exact callable; missing optional host
-            // inventory is not retirement and cannot substitute for that dispatch grant.
-            // The generation lease, transport gate and run cancellation still apply.
             Err(pi_plugin::PluginContextError::Unbound) => Ok(None),
             Err(_) => Err(McpRequestError::Control(OperationError::AuthorityRetired)),
         }
@@ -268,14 +254,13 @@ impl RequestOperation<'_> {
 
     async fn connection(
         &mut self,
-        request: &ClientRequest,
+        request: &RawRequest,
     ) -> Result<Arc<McpConnection>, McpRequestError> {
         let control = self.control();
         control.check().map_err(McpRequestError::Control)?;
         let Some(view) = &self.server.binding else {
             return Ok(self.server.connection.clone());
         };
-        // A retired host context cannot start shared setup, even for a resource helper.
         drop(self.host_tools()?);
         if self.admission.is_none() {
             self.admission = Some(tokio::select! {
@@ -289,28 +274,24 @@ impl RequestOperation<'_> {
         control.check().map_err(McpRequestError::Control)?;
         let specs = self.host_tools()?;
         let admission = self.admission.as_ref().expect("admitted connection");
-        if let ClientRequest::CallToolRequest(call) = request {
+        if request.is_tool_call() {
+            let remote_name = request
+                .remote_name
+                .as_deref()
+                .ok_or(McpRequestError::Control(OperationError::InventoryChanged))?;
             let grant = view
                 .grants
-                .get(call.params.name.as_ref())
+                .get(remote_name)
                 .ok_or(McpRequestError::Control(OperationError::InventoryChanged))?;
             if grant.policy != self.server.policy
-                || grant.policy.exposure_for(call.params.name.as_ref()) == McpExposure::Hidden
-            {
-                return Err(McpRequestError::Control(OperationError::InventoryChanged));
-            }
-            // Descriptor membership is additional evidence, not the host's grant. The grant was
-            // already enforced by the original ScopedTool/host admission; internal recovery keeps
-            // that exact ToolContext/RunId/frozen callable, never a newly looked-up executable.
-            if specs.is_some_and(|specs| !specs.contains(&grant.spec)) {
-                return Err(McpRequestError::Control(OperationError::InventoryChanged));
-            }
-            if !Arc::ptr_eq(&self.server.connection, &admission.inventory.connection)
-                && !admission
-                    .inventory
-                    .tools
-                    .iter()
-                    .any(|remote| remote == &grant.remote)
+                || grant.policy.exposure_for(remote_name) == McpExposure::Hidden
+                || specs.is_some_and(|specs| !specs.contains(&grant.spec))
+                || !Arc::ptr_eq(&self.server.connection, &admission.inventory.connection)
+                    && !admission
+                        .inventory
+                        .tools
+                        .iter()
+                        .any(|remote| remote == &grant.remote)
             {
                 return Err(McpRequestError::Control(OperationError::InventoryChanged));
             }
@@ -319,26 +300,25 @@ impl RequestOperation<'_> {
                 .inventory
                 .connection
                 .metadata()
-                .is_some_and(|info| info.capabilities.resources.is_some())
+                .capabilities()
+                .resources()
         {
             return Err(McpRequestError::Control(OperationError::InventoryChanged));
         }
         Ok(admission.inventory.connection.clone())
     }
 
-    /// One SDK request. Aggregate pagination calls this repeatedly under the same operation and
-    /// transport admission, and handles recovery OUTSIDE the complete page loop.
     pub(crate) async fn request(
         &mut self,
-        request: ClientRequest,
+        request: RawRequest,
         tool: &str,
         updates: &ToolUpdateSink,
-    ) -> Result<ServerResult, McpRequestError> {
+    ) -> Result<Arc<RawValue>, McpRequestError> {
         let error = match self.request_once(request, tool, updates).await {
             Ok(result) => return Ok(result),
             Err(error) => error,
         };
-        let Some(challenge) = error.http().and_then(auth_challenge) else {
+        let Some((challenge, requires_sign_in)) = error.auth_challenge() else {
             return Err(error);
         };
         self.control().check().map_err(McpRequestError::Control)?;
@@ -352,16 +332,15 @@ impl RequestOperation<'_> {
         let required = McpAuthorizationRequired {
             server: self.server.name.clone(),
             provider: connection.provider_auth.clone(),
-            static_authorization: false,
-            challenge: challenge.map(str::to_owned),
+            static_authorization: !requires_sign_in,
+            challenge,
         };
-        // Terminal auth guidance applies to both APIs, but the needs-auth lifecycle
-        // belongs to supervised Coding connections, not standalone explicit pools.
-        if let Some(slot) = self
-            .server
-            .binding
-            .as_ref()
-            .and_then(ConnectionBinding::supervised_slot)
+        if !required.static_authorization
+            && let Some(slot) = self
+                .server
+                .binding
+                .as_ref()
+                .and_then(ConnectionBinding::supervised_slot)
         {
             slot.require_authorization(connection, required.clone())
                 .map_err(McpRequestError::Control)?;
@@ -374,12 +353,14 @@ impl RequestOperation<'_> {
 
     async fn request_once(
         &mut self,
-        mut request: ClientRequest,
+        request: RawRequest,
         tool: &str,
         updates: &ToolUpdateSink,
-    ) -> Result<ServerResult, McpRequestError> {
+    ) -> Result<Arc<RawValue>, McpRequestError> {
         let connection = self.connection(&request).await?;
-        let control = self.control();
+        let logical = self.control();
+        let control = RequestControl::new(logical.clone(), &connection.dispatch);
+        control.check_dispatch().map_err(McpRequestError::Control)?;
         let usage = match connection.admit() {
             Ok(usage) => usage,
             Err(_) if self.server.binding.is_none() => {
@@ -390,20 +371,19 @@ impl RequestOperation<'_> {
             }
             Err(error) => return Err(McpRequestError::Control(error)),
         };
-        if self.server.binding.is_some() {
-            RequestControl::new(self.control(), &connection.dispatch).attach(&mut request);
-        }
         let mut progress = connection.handler.progress.subscribe();
         let handle = tokio::select! {
             biased;
             () = self.context.signal().wait() => return Err(McpRequestError::Aborted),
-            () = control.wait_retired() => return Err(McpRequestError::Control(OperationError::AuthorityRetired)),
+            () = logical.wait_retired() => return Err(McpRequestError::Control(OperationError::AuthorityRetired)),
             () = tokio::time::sleep_until(self.deadline) => return Err(McpRequestError::Timeout(self.server.policy.timeout)),
-            result = connection.peer.send_cancellable_request(request, Default::default()) => match result {
-                Ok(handle) => handle,
-                Err(error) => return Err(connection.request_error(error).await),
-            },
+            result = connection.peer.request_with_recovery(
+                request.method,
+                Some(request.params),
+                control.recovery_budget(),
+            ) => result.map_err(McpRequestError::Peer)?,
         };
+        let progress_token = handle.id().as_bytes().to_vec();
         let mut active = ActiveRequest {
             handle: Some(handle),
             usage: Some(usage),
@@ -415,7 +395,7 @@ impl RequestOperation<'_> {
                     active.cancel().await;
                     return Err(McpRequestError::Aborted);
                 }
-                () = control.wait_retired() => {
+                () = logical.wait_retired() => {
                     active.cancel().await;
                     return Err(McpRequestError::Control(OperationError::AuthorityRetired));
                 }
@@ -423,28 +403,24 @@ impl RequestOperation<'_> {
                     active.cancel().await;
                     return Err(McpRequestError::Timeout(self.server.policy.timeout));
                 }
-                result = &mut active.handle.as_mut().expect("active SDK handle").rx => {
+                result = active.handle.as_mut().expect("active request").receive() => {
                     active.handle.take();
-                    // A dropped SDK response sender is itself a closed-transport result.
-                    // Do not let `?` bypass stderr settlement and disconnect diagnostics.
-                    return match result.unwrap_or(Err(ServiceError::TransportClosed)) {
-                        Ok(result) => {
-                            self.deadline = tokio::time::Instant::now() + self.server.policy.timeout;
-                            Ok(result)
-                        }
-                        Err(error) => Err(connection.request_error(error).await),
-                    };
+                    control.check_completion().map_err(McpRequestError::Control)?;
+                    return result.map_err(|error| connection.request_error(error));
                 }
                 notification = progress.recv() => {
                     if let Ok(notification) = notification
-                        && notification.progress_token == active.handle.as_ref().expect("active SDK handle").progress_token
+                        && notification.progress_token == progress_token
                     {
                         self.deadline = tokio::time::Instant::now() + self.server.policy.timeout;
                         let text = notification.message.unwrap_or_else(|| match notification.total {
                             Some(total) => format!("Progress {}/{total}", notification.progress),
                             None => format!("Progress {}", notification.progress),
                         });
-                        updates.send(ToolUpdate { content: vec![ContentBlock::Text(TextContent::new(text))], details: Some(serde_json::json!({"server": self.server.name, "tool": tool})) });
+                        let _ = updates.send(ToolUpdate {
+                            content: vec![ContentBlock::Text(TextContent::new(text))],
+                            details: Some(progress_details(&self.server.name, tool)),
+                        });
                     }
                 }
             }
@@ -459,13 +435,16 @@ impl RequestOperation<'_> {
         let Some(view) = &self.server.binding else {
             return Ok(false);
         };
-        let expired = matches!(error.http(), Some(HttpError::SessionExpired));
-        // Standalone pools share exact replacement ownership, not Coding's resource
-        // retry policy. Session expiry still uses the common one-attempt allowance.
+        let expired = matches!(error.http(), Some(McpHttpFailure::SessionExpired));
         let transient = resource
             && view.supervised_slot().is_some()
-            && matches!(error.http(), Some(HttpError::Client(error))
-                if error.status().is_some_and(retry::transient_status));
+            && matches!(
+                error.http(),
+                Some(McpHttpFailure::Status {
+                    transient: true,
+                    ..
+                })
+            );
         if !expired && !transient {
             return Ok(false);
         }
@@ -494,57 +473,39 @@ impl RequestOperation<'_> {
 }
 
 impl McpConnection {
-    async fn request_error(&self, error: ServiceError) -> McpRequestError {
-        let error = McpRequestError::from_service(error);
-        // The response channel can close before the peer publishes its closed flag.
-        // Typed transport closure is sufficient; auth/HTTP/control failures stay typed.
-        if matches!(&error, McpRequestError::Service(cause)
-            if matches!(cause, ServiceError::TransportClosed)
-                || (self.is_closed() && error.http().is_none()))
+    fn request_error(&self, error: McpPeerError) -> McpRequestError {
+        if matches!(error, McpPeerError::Closed | McpPeerError::TransportClosed)
+            || self.is_closed() && !matches!(error, McpPeerError::Http(_))
         {
-            self.handler.stderr.finish().await;
             return McpRequestError::Disconnected(self.handler.stderr.message("Connection closed"));
         }
-        error
+        McpRequestError::Peer(error)
     }
 }
 
 impl McpRequestError {
-    pub(super) fn from_service(error: ServiceError) -> Self {
-        let http = match &error {
-            ServiceError::TransportSend(transport) => {
-                crate::http_client::transport_error(transport.error.as_ref())
-            }
-            _ => None,
-        };
-        // Stream provenance prevents application replay/auth handoff, not cancellation.
-        let control_cause = http.map(|error| match error {
-            HttpError::Client(client) => client.response_stream_cause().unwrap_or(error),
-            _ => error,
-        });
-        if let Some(HttpError::Io(io)) = control_cause
-            && let Some(cause) = io
-                .get_ref()
-                .and_then(|cause| cause.downcast_ref::<OperationError>())
-        {
-            return Self::Control(*cause);
-        }
-        Self::Service(error)
-    }
-
-    fn http(&self) -> Option<&HttpError> {
+    fn http(&self) -> Option<&McpHttpFailure> {
         match self {
             Self::AuthorizationRequired { source, .. } => source.http(),
-            Self::Service(ServiceError::TransportSend(error)) => {
-                crate::http_client::transport_error(error.error.as_ref())
-            }
+            Self::Peer(McpPeerError::Http(error)) => Some(error),
             _ => None,
         }
+    }
+
+    fn auth_challenge(&self) -> Option<(Option<String>, bool)> {
+        let McpHttpFailure::Authentication {
+            challenge,
+            requires_sign_in,
+        } = self.http()?
+        else {
+            return None;
+        };
+        Some((challenge.clone(), *requires_sign_in))
     }
 }
 
 struct ActiveRequest {
-    handle: Option<RequestHandle<RoleClient>>,
+    handle: Option<McpRequestHandle>,
     usage: Option<ConnectionUse>,
 }
 
@@ -575,4 +536,9 @@ impl Drop for ActiveRequest {
             self.cleanup();
         }
     }
+}
+
+fn progress_details(server: &str, tool: &str) -> Arc<RawValue> {
+    let bytes = serde_json::to_vec(&serde_json::json!({"server": server, "tool": tool})).unwrap();
+    pi_core::json::parse_raw_value(&bytes).unwrap()
 }

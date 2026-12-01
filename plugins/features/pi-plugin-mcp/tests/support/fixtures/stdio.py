@@ -70,7 +70,7 @@ if mode in (
             "jsonrpc": "2.0",
             "id": request["id"],
             "result": {
-                "protocolVersion": "2026-07-28",
+                "protocolVersion": "2025-11-25",
                 "capabilities": {},
                 "serverInfo": {"name": "lifecycle-parity", "version": "1"},
             },
@@ -149,7 +149,7 @@ if mode == "parity":
                 sys.stdout.write("x" * 1025 + "\n")
                 send({"jsonrpc": "2.0", "method": "notifications/message", "params": {"level": "info", "data": "parity"}})
                 result = {
-                    "protocolVersion": "2026-07-28",
+                    "protocolVersion": "2025-11-25",
                     "capabilities": {},
                     "serverInfo": {"name": "parity", "version": "1"},
                 }
@@ -174,7 +174,7 @@ for line in sys.stdin:
         continue
     if method == "initialize":
         result = {
-            "protocolVersion": "2026-07-28",
+            "protocolVersion": "2025-11-25",
             "capabilities": {"tools": {}, "logging": {}},
             "serverInfo": {"name": "diagnostics-fixture", "version": "1"},
         }

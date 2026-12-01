@@ -239,7 +239,7 @@ impl DetachedCompactor {
                 let spec = tool.spec();
                 estimate_text(&spec.name)
                     + estimate_text(&spec.description)
-                    + estimate_text(&spec.parameters.to_string())
+                    + estimate_text(json_text(&spec.parameters))
                     + 16
             })
             .sum::<u64>();
@@ -319,7 +319,7 @@ fn estimate_blocks(blocks: &[ContentBlock]) -> u64 {
             ContentBlock::Text(text) => estimate_text(&text.text),
             ContentBlock::Thinking(thinking) => estimate_text(&thinking.thinking),
             ContentBlock::ToolCall(call) => {
-                estimate_text(&call.arguments.to_string()) + estimate_text(&call.name) + 16
+                estimate_text(json_text(&call.arguments)) + estimate_text(&call.name) + 16
             }
             ContentBlock::Image(_) => 1_024,
         })
@@ -360,13 +360,17 @@ fn serialize_message(message: &Message) -> String {
                 "CALL {} ({}): {}",
                 call.name,
                 call.id,
-                bound_text(&call.arguments.to_string(), 1_500)
+                bound_text(json_text(&call.arguments), 1_500)
             )),
             ContentBlock::Image(_) => parts.push("[Image omitted from summary input]".into()),
             _ => {}
         }
     }
     format!("{role}: {}", parts.join("\n"))
+}
+
+fn json_text(document: &serde_json::value::RawValue) -> &str {
+    document.get()
 }
 
 fn bound_text(text: &str, limit: usize) -> String {

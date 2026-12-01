@@ -16,6 +16,10 @@ use pi_session::{
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn, TestToolsPlugin};
 use serde_json::json;
 
+fn raw_json(value: serde_json::Value) -> Arc<serde_json::value::RawValue> {
+    Arc::from(serde_json::value::to_raw_value(&value).unwrap())
+}
+
 fn text_turn_with_usage(text: &str, input_tokens: u64) -> ScriptedTurn {
     ScriptedTurn::Events(vec![
         StreamEvent::Start {
@@ -84,7 +88,7 @@ async fn threshold_compaction_between_tool_turns_resumes_with_composed_turn_cont
         ScriptedTurn::ToolCalls(vec![ToolCall::new(
             "call-large",
             "echo",
-            json!({ "text": "x".repeat(4_000) }),
+            raw_json(json!({ "text": "x".repeat(4_000) })),
         )]),
         text_turn_with_usage("finished after compaction", 100),
     ]);
@@ -182,7 +186,7 @@ async fn failed_in_run_compaction_is_best_effort_and_does_not_stop_the_agent() {
         ScriptedTurn::ToolCalls(vec![ToolCall::new(
             "call-large",
             "echo",
-            json!({ "text": "x".repeat(4_000) }),
+            raw_json(json!({ "text": "x".repeat(4_000) })),
         )]),
         ScriptedTurn::Error("summary unavailable".to_string()),
         text_turn_with_usage("finished without compaction", 100),
@@ -257,7 +261,7 @@ async fn permanent_turn_control_does_not_keep_a_dropped_session_alive() {
         ScriptedTurn::ToolCalls(vec![ToolCall::new(
             "call-after-session-drop",
             "echo",
-            json!({ "text": "still running" }),
+            raw_json(json!({ "text": "still running" })),
         )]),
         ScriptedTurn::Text("finished through base control".to_string()),
     ]);

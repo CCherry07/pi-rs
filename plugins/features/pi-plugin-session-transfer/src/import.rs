@@ -9,17 +9,19 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use pi_core::{ProviderId, Usage, UsageCost};
 use serde::Serialize;
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value, json, value::RawValue};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use pi_session::{
     AgentMessage, BranchSummaryEntry, CompactionEntry, CustomEntry, CustomMessageEntry, HeaderKind,
     MAIN_LANE, MessageEntry, ModelChangeEntry, SESSION_SCHEMA_VERSION, SessionEntry, SessionError,
-    SessionFact, SessionHeader, SessionMutation, SessionRecord, SessionStore, ThinkingLevelEntry,
+    SessionFact, SessionHeader, SessionMutation, SessionRecord, SessionStore, SharedSessionRecord,
+    ThinkingLevelEntry,
 };
 
 const LEGACY_HEADER_TYPE: &str = "session";
@@ -149,14 +151,15 @@ fn migrate_legacy(source: &Path, destination: &Path, version: u32) -> Result<usi
         let parent_id = optional_string(raw, "parentId")?.map(str::to_string);
         let timestamp_ms = legacy_timestamp(raw, "timestamp")?;
         let entry = convert_entry(raw, &converted_by_id)?;
-        let record = SessionRecord {
+        let record = Arc::new(SessionRecord {
             id,
             seq,
             parent_id,
             timestamp_ms,
-            entry,
-        };
-        converted_by_id.insert(record.id.clone(), record.clone());
+            entry: Arc::new(entry),
+            raw: None,
+        });
+        converted_by_id.insert(record.id.clone(), Arc::clone(&record));
         mutations.push(SessionMutation::Entry { lane: None, record });
         seq = seq.saturating_add(1);
         collect_fact(raw, &mut facts)?;
@@ -298,7 +301,11 @@ fn convert_header(value: &Value, version: u32) -> Result<SessionHeader, SessionE
         created_at: legacy_timestamp(value, "timestamp")?,
         cwd: PathBuf::from(require_string(value, "cwd")?),
         parent_session_id: None,
-        metadata: Some(metadata),
+        metadata: Some(
+            serde_json::value::to_raw_value(&metadata)
+                .map(Arc::from)
+                .map_err(|error| SessionError::InvalidPayload(error.to_string()))?,
+        ),
     })
 }
 
@@ -323,7 +330,7 @@ fn validate_legacy_tree(entries: &[Value]) -> Result<(), SessionError> {
 
 fn convert_entry(
     raw: &Value,
-    converted_by_id: &HashMap<String, SessionRecord>,
+    converted_by_id: &HashMap<String, SharedSessionRecord>,
 ) -> Result<SessionEntry, SessionError> {
     let entry_type = require_string(raw, "type")?;
     match entry_type {
@@ -333,7 +340,7 @@ fn convert_entry(
             })?;
             normalize_agent_message(&mut message)?;
             Ok(SessionEntry::Message(MessageEntry {
-                message: AgentMessage::custom(message)?,
+                message: AgentMessage::custom(raw_json(&message)?)?,
                 terminate: false,
             }))
         }
@@ -368,7 +375,7 @@ fn convert_entry(
                 retained_tail,
                 summary: require_string(raw, "summary")?.to_string(),
                 tokens_before: require_u64(raw, "tokensBefore")?,
-                details: raw.get("details").cloned(),
+                details: raw.get("details").map(raw_json).transpose()?,
                 usage: raw
                     .get("usage")
                     .filter(|value| !value.is_null())
@@ -380,12 +387,12 @@ fn convert_entry(
             from_hook: optional_bool(raw, "fromHook")?,
             from_id: require_string(raw, "fromId")?.to_string(),
             summary: require_string(raw, "summary")?.to_string(),
-            details: raw.get("details").cloned(),
+            details: raw.get("details").map(raw_json).transpose()?,
             usage: raw.get("usage").map(parse_usage).transpose()?,
         })),
         "custom" => Ok(SessionEntry::Custom(CustomEntry {
             custom_type: require_string(raw, "customType")?.to_string(),
-            data: raw.get("data").cloned(),
+            data: raw.get("data").map(raw_json).transpose()?,
         })),
         "custom_message" => Ok(SessionEntry::CustomMessage(CustomMessageEntry {
             custom_type: require_string(raw, "customType")?.to_string(),
@@ -394,21 +401,21 @@ fn convert_entry(
             )
             .map_err(|error| SessionError::InvalidPayload(error.to_string()))?,
             display: raw.get("display").and_then(Value::as_bool).unwrap_or(false),
-            details: raw.get("details").cloned(),
+            details: raw.get("details").map(raw_json).transpose()?,
         })),
-        "label" | "session_info" => Ok(legacy_metadata_entry(entry_type, raw)),
+        "label" | "session_info" => legacy_metadata_entry(entry_type, raw),
         other => Ok(SessionEntry::Custom(CustomEntry {
             custom_type: format!("{LEGACY_UNKNOWN_PREFIX}.{other}"),
-            data: Some(raw.clone()),
+            data: Some(raw_json(raw)?),
         })),
     }
 }
 
-fn legacy_metadata_entry(entry_type: &str, raw: &Value) -> SessionEntry {
-    SessionEntry::Custom(CustomEntry {
+fn legacy_metadata_entry(entry_type: &str, raw: &Value) -> Result<SessionEntry, SessionError> {
+    Ok(SessionEntry::Custom(CustomEntry {
         custom_type: format!("{LEGACY_UNKNOWN_PREFIX}.{entry_type}"),
-        data: Some(raw.clone()),
-    })
+        data: Some(raw_json(raw)?),
+    }))
 }
 
 fn collect_fact(raw: &Value, facts: &mut Vec<SessionFact>) -> Result<(), SessionError> {
@@ -427,7 +434,7 @@ fn collect_fact(raw: &Value, facts: &mut Vec<SessionFact>) -> Result<(), Session
 
 fn retained_tail(
     compaction: &Value,
-    converted_by_id: &HashMap<String, SessionRecord>,
+    converted_by_id: &HashMap<String, SharedSessionRecord>,
 ) -> Result<(Vec<AgentMessage>, Vec<Option<String>>), SessionError> {
     let Some(first_kept) = optional_string(compaction, "firstKeptEntryId")? else {
         return Ok((Vec::new(), Vec::new()));
@@ -463,9 +470,12 @@ fn retained_tail(
     for entry in pi_session::project_session_entries(
         &path,
         &pi_session::SessionContextBuildOptions::default(),
-    ) {
+    )? {
         if retained.contains(entry.source_entry.id.as_str())
-            && !matches!(entry.source_entry.entry, SessionEntry::Compaction(_))
+            && !matches!(
+                entry.source_entry.entry.as_ref(),
+                SessionEntry::Compaction(_)
+            )
         {
             for message in entry.messages {
                 ids.push(Some(entry.source_entry.id.clone()));
@@ -474,6 +484,13 @@ fn retained_tail(
         }
     }
     Ok((messages, ids))
+}
+
+fn raw_json(value: &Value) -> Result<Arc<RawValue>, SessionError> {
+    let bytes = serde_json::to_vec(value)
+        .map_err(|error| SessionError::InvalidPayload(error.to_string()))?;
+    pi_core::json::parse_raw_value(&bytes)
+        .map_err(|error| SessionError::InvalidPayload(error.to_string()))
 }
 
 fn normalize_agent_message(value: &mut Value) -> Result<(), SessionError> {
@@ -725,7 +742,8 @@ mod tests {
                 .cloned()
                 .collect::<Vec<_>>(),
             &SessionContextBuildOptions::default(),
-        );
+        )
+        .unwrap();
 
         assert_eq!(
             report.source_format,
@@ -736,7 +754,7 @@ mod tests {
             document.entries[1].parent_id.as_deref(),
             Some("legacy-00000001")
         );
-        let SessionEntry::Compaction(compaction) = &document.entries[2].entry else {
+        let SessionEntry::Compaction(compaction) = &*document.entries[2].entry else {
             panic!("checkpoint")
         };
         assert_eq!(
@@ -821,7 +839,7 @@ mod tests {
             let original = fs::read(&source).unwrap();
             import_session_file(&source, &destination).unwrap();
             let (_, document) = SessionStore::open(&destination).unwrap();
-            let SessionEntry::Compaction(compaction) = &document.entries.last().unwrap().entry
+            let SessionEntry::Compaction(compaction) = &*document.entries.last().unwrap().entry
             else {
                 panic!("checkpoint")
             };
@@ -858,7 +876,7 @@ mod tests {
         import_session_file(&source, &destination).unwrap();
         let (store, document) = SessionStore::open(&destination).unwrap();
         let record = document.entries.last().unwrap();
-        let SessionEntry::Compaction(compaction) = &record.entry else {
+        let SessionEntry::Compaction(compaction) = &*record.entry else {
             panic!("checkpoint")
         };
         assert_eq!(

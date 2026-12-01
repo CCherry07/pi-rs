@@ -5,8 +5,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use pi_core::{AbortSignal, json::JsonDocument};
+use pi_core::AbortSignal;
 use rquickjs::{Context, Ctx, Exception, Function, Object, Runtime, context::EvalOptions};
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -24,17 +25,12 @@ pub(crate) const MEMORY_LIMIT: usize = 256 * 1024 * 1024;
 pub(crate) const STACK_LIMIT: usize = 1024 * 1024;
 /// Native stack reserved for each bounded codemode worker thread.
 pub(crate) const WORKER_STACK_SIZE: usize = 8 * 1024 * 1024;
-/// Maximum object/array nesting accepted for one caller-controlled bridge value.
-pub(crate) const MAX_BRIDGE_VALUE_DEPTH: usize = 512;
-/// Fixed headroom for host envelopes around an accepted value.
-pub(crate) const MAX_BRIDGE_DOCUMENT_DEPTH: usize = MAX_BRIDGE_VALUE_DEPTH + 32;
-
 pub(crate) struct Request {
     pub id: u32,
     pub name: String,
     pub arguments: Value,
     #[allow(dead_code)]
-    pub raw_arguments: JsonDocument,
+    pub raw_arguments: Arc<RawValue>,
     pub arguments_json: Option<String>,
     pub model_operation: Option<ModelOperation>,
     pub discovery: bool,
@@ -43,16 +39,14 @@ pub(crate) struct Request {
 pub(crate) struct Reply {
     pub id: u32,
     /// None represents JavaScript undefined, distinct from JSON null.
-    pub result: Result<Option<JsonDocument>, String>,
+    pub result: Result<Option<Arc<RawValue>>, String>,
 }
 
 #[derive(Default)]
 pub(crate) struct Outcome {
     /// Already formatted script/timeout/sandbox error, without the call summary.
     pub error: Option<String>,
-    pub writes: Option<Value>,
-    #[allow(dead_code)]
-    pub raw_writes: Option<StoreWrites>,
+    pub writes: Option<StoreWrites>,
 }
 
 struct State {
@@ -92,7 +86,6 @@ pub(crate) fn execute(input: VmInput) -> Outcome {
                 },
             ),
             writes: None,
-            raw_writes: None,
         },
     }
 }
@@ -115,29 +108,12 @@ fn optional_string(value: &rquickjs::Value<'_>) -> rquickjs::Result<Option<Strin
         .map(Some)
 }
 
-fn parse_writes(raw: &str) -> Result<(Value, StoreWrites), String> {
-    // The writes envelope is shallow. Each JSON-text value receives the complete logical value
-    // budget independently, so bridge and session wrappers cannot reduce the accepted depth.
-    let raw_writes = RawBridge::current()
+fn parse_writes(raw: &str) -> Result<StoreWrites, String> {
+    // The writes envelope is shallow. Each JSON-text value is captured as raw JSON
+    // without constructing a recursive DOM.
+    RawBridge::current()
         .capture_store_writes(raw)
-        .map_err(|error| error.to_string())?;
-    let entries: Vec<Vec<String>> = serde_json::from_str(raw).map_err(|error| error.to_string())?;
-    let mut set = serde_json::Map::new();
-    let mut delete = Vec::new();
-    for entry in entries {
-        match entry.as_slice() {
-            [key] => delete.push(key.clone()),
-            [key, value] => {
-                set.insert(
-                    key.clone(),
-                    pi_core::json::from_str_with_max_depth(value, MAX_BRIDGE_VALUE_DEPTH)
-                        .map_err(|error| error.to_string())?,
-                );
-            }
-            _ => return Err("Invalid store writes".into()),
-        }
-    }
-    Ok((json!({"set":set,"delete":delete}), raw_writes))
+        .map_err(|error| error.to_string())
 }
 
 fn script_error(raw: &str) -> String {
@@ -211,21 +187,22 @@ fn execute_inner(input: &VmInput) -> Result<Outcome, String> {
                                     host_error(&format!("Invalid tool arguments: {error}"))
                                 })?
                                 .arguments;
-                            let arguments = arguments_json
-                                .as_deref()
-                                .map(|json| {
-                                    pi_core::json::from_str_with_max_depth(
-                                        json,
-                                        MAX_BRIDGE_VALUE_DEPTH,
-                                    )
-                                })
-                                .transpose()
-                                .map_err(|e| host_error(&format!("Invalid tool arguments: {e}")))?
-                                .unwrap_or(Value::Null);
                             let model_operation = if kind == "global" {
                                 name.strip_prefix("models.").and_then(ModelOperation::parse)
                             } else {
                                 None
+                            };
+                            let arguments = if model_operation.is_some() {
+                                arguments_json
+                                    .as_deref()
+                                    .map(|json| crate::deserialize_json(json.as_bytes()))
+                                    .transpose()
+                                    .map_err(|e| {
+                                        host_error(&format!("Invalid tool arguments: {e}"))
+                                    })?
+                                    .unwrap_or(Value::Null)
+                            } else {
+                                Value::Null
                             };
                             let discovery = kind == "global" && model_operation.is_none();
                             if kind == "call" && !catalog.contains(&name) {
@@ -258,13 +235,13 @@ fn execute_inner(input: &VmInput) -> Result<Outcome, String> {
                         "done" => {
                             let ok = a.as_bool().unwrap_or(false);
                             let payload = optional_string(&b)?;
-                            let (writes, raw_writes) = if ok {
-                                let (writes, raw_writes) =
+                            let writes = if ok {
+                                Some(
                                     parse_writes(&optional_string(&c)?.unwrap_or_default())
-                                        .map_err(|error| host_error(&error))?;
-                                (Some(writes), Some(raw_writes))
+                                        .map_err(|error| host_error(&error))?,
+                                )
                             } else {
-                                (None, None)
+                                None
                             };
                             if ok && let Some(payload) = payload.as_deref() {
                                 // Returned values cross JSON first, unlike text(). JSON strings
@@ -287,7 +264,6 @@ fn execute_inner(input: &VmInput) -> Result<Outcome, String> {
                                 error: (!ok)
                                     .then(|| script_error(payload.as_deref().unwrap_or("{}"))),
                                 writes,
-                                raw_writes,
                             });
                             complete.store(true, Ordering::Relaxed);
                         }
@@ -307,7 +283,6 @@ fn execute_inner(input: &VmInput) -> Result<Outcome, String> {
                             describe_error(&ctx, error)
                         )),
                         writes: None,
-                        raw_writes: None,
                     });
                     complete.store(true, Ordering::Relaxed);
                 }
@@ -334,12 +309,8 @@ fn execute_inner(input: &VmInput) -> Result<Outcome, String> {
         let store: serde_json::Map<String, Value> = input
             .store
             .iter()
-            .map(|(key, value)| {
-                std::str::from_utf8(value.as_value_bytes())
-                    .map(|json| (key.clone(), Value::String(json.to_owned())))
-                    .map_err(|error| Exception::throw_message(&ctx, &error.to_string()))
-            })
-            .collect::<Result<_, _>>()?;
+            .map(|(key, value)| (key.clone(), Value::String(value.get().to_owned())))
+            .collect();
         let api: Object = prelude.call((
             bridge,
             input.catalog.declarations.as_str(),
@@ -414,13 +385,7 @@ fn execute_inner(input: &VmInput) -> Result<Outcome, String> {
                         let api = api.clone().restore(&ctx)?;
                         let settle: Function = api.get("settle")?;
                         let (ok, payload) = match reply.result {
-                            Ok(value) => (
-                                true,
-                                value.map(|value| {
-                                    String::from_utf8(value.as_value_bytes().to_vec())
-                                        .expect("validated JSON is UTF-8")
-                                }),
-                            ),
+                            Ok(value) => (true, value.map(|value| value.get().to_owned())),
                             Err(error) => (false, Some(error)),
                         };
                         settle.call::<_, ()>((reply.id, ok, payload))

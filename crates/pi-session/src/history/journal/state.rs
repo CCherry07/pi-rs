@@ -861,6 +861,7 @@ impl SessionState {
                 parent_id: entry.parent_id.clone(),
                 timestamp_ms: entry.timestamp_ms,
                 entry: Arc::clone(&entry.entry),
+                raw: entry.raw.clone(),
             });
             mutations.push(SessionMutation::Entry { lane: None, record });
             seq = seq.saturating_add(1);
@@ -1015,13 +1016,7 @@ mod tests {
         let SessionEntry::Custom(custom) = record.entry.as_ref() else {
             panic!("expected custom entry");
         };
-        custom
-            .data
-            .as_ref()
-            .and_then(|data| data.get("payload"))
-            .and_then(serde_json::Value::as_str)
-            .expect("payload text")
-            .as_ptr() as usize
+        custom.data.as_ref().expect("payload JSON").get().as_ptr() as usize
     }
 
     #[test]
@@ -1037,8 +1032,11 @@ mod tests {
                     timestamp_ms: 1,
                     entry: Arc::new(SessionEntry::Custom(CustomEntry {
                         custom_type: "benchmark".to_string(),
-                        data: Some(json!({ "payload": "x".repeat(4_096) })),
+                        data: Some(crate::test_raw_json(
+                            json!({ "payload": "x".repeat(4_096) }),
+                        )),
                     })),
+                    raw: None,
                 }),
             })
             .unwrap();
@@ -1077,8 +1075,11 @@ mod tests {
                     timestamp_ms: 1,
                     entry: Arc::new(SessionEntry::Custom(CustomEntry {
                         custom_type: "payload".to_string(),
-                        data: Some(json!({ "payload": "x".repeat(4_096) })),
+                        data: Some(crate::test_raw_json(
+                            json!({ "payload": "x".repeat(4_096) }),
+                        )),
                     })),
+                    raw: None,
                 }),
             })
             .unwrap();
@@ -1105,6 +1106,7 @@ mod tests {
                         custom_type: "payload".to_string(),
                         data: None,
                     })),
+                    raw: None,
                 }),
             })
             .unwrap();
@@ -1144,6 +1146,7 @@ mod tests {
                         custom_type: "root".to_string(),
                         data: None,
                     })),
+                    raw: None,
                 }),
             },
             SessionMutation::Lane {
@@ -1162,6 +1165,7 @@ mod tests {
                         custom_type: "child".to_string(),
                         data: None,
                     })),
+                    raw: None,
                 }),
             },
             SessionMutation::Fact {
@@ -1196,6 +1200,7 @@ mod tests {
                     custom_type: "duplicate".to_string(),
                     data: None,
                 })),
+                raw: None,
             }),
         }];
         assert!(matches!(

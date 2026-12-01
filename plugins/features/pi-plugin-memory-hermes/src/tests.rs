@@ -5,7 +5,7 @@ use pi_core::{
 };
 use pi_plugin::{EphemeralSessionStatus, ToolContext, ToolUpdateSink};
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
-use serde_json::json;
+use serde_json::{Value, json, value::RawValue};
 
 #[path = "tests/curator.rs"]
 mod curator_integration;
@@ -101,7 +101,15 @@ fn switching_between_same_named_checkouts_rebinds_project_skills() {
 }
 
 fn call(name: &str, args: serde_json::Value) -> ScriptedTurn {
-    ScriptedTurn::ToolCalls(vec![ToolCall::new(format!("private-{name}"), name, args)])
+    ScriptedTurn::ToolCalls(vec![ToolCall::new(
+        format!("private-{name}"),
+        name,
+        raw_json(&args),
+    )])
+}
+
+fn json_value(raw: &RawValue) -> Value {
+    parse_json(raw).expect("test raw JSON must decode")
 }
 fn create() -> ScriptedTurn {
     call(
@@ -362,7 +370,7 @@ async fn automatic_review_compacts_long_history_and_only_adds_parent_usage_accou
         .records
         .iter()
         .filter_map(|record| {
-            let pi_session::LaneRecordEntry::Usage(usage) = &record.record else {
+            let pi_session::LaneRecordEntry::Usage(usage) = &*record.record else {
                 return None;
             };
             let pi_session::UsageAttribution::Adjustment {
@@ -372,6 +380,7 @@ async fn automatic_review_compacts_long_history_and_only_adds_parent_usage_accou
             else {
                 return None;
             };
+            let details = json_value(details);
             (details.get("task") == Some(&json!("background_review"))).then_some((usage, details))
         })
         .collect::<Vec<_>>();
@@ -434,6 +443,7 @@ async fn consolidation_failure_cap_spans_tool_iterations_and_resets_for_a_new_re
             Message::ToolResult(result) if result.tool_name == "memory" => result.details.as_ref(),
             _ => None,
         })
+        .map(|raw| json_value(raw))
         .collect::<Vec<_>>();
     assert_eq!(failures.len(), 4);
     assert!(
@@ -441,7 +451,7 @@ async fn consolidation_failure_cap_spans_tool_iterations_and_resets_for_a_new_re
             .iter()
             .all(|result| result.get("done") != Some(&json!(true)))
     );
-    let terminal = failures[3];
+    let terminal = &failures[3];
     assert_eq!(terminal["success"], false);
     assert_eq!(terminal["done"], true);
     assert!(terminal["error"].as_str().unwrap().contains("4 times"));
@@ -466,6 +476,7 @@ async fn consolidation_failure_cap_spans_tool_iterations_and_resets_for_a_new_re
             _ => None,
         })
         .unwrap();
+    let next_failure = json_value(next_failure);
     assert!(next_failure.get("done") != Some(&json!(true)));
     assert!(next_failure.get("current_entries").is_some());
     session.shutdown().await;
@@ -643,6 +654,7 @@ async fn memory_failure_budget_is_shared_across_targets_but_not_between_invocati
             Message::ToolResult(r) => r.details.as_ref(),
             _ => None,
         })
+        .map(|raw| json_value(raw))
         .collect::<Vec<_>>();
     assert_eq!(results.len(), 5);
     for index in [0, 1, 2, 4] {
@@ -845,7 +857,7 @@ async fn manual_refine_bypasses_automatic_gate_records_usage_and_reports_verbose
     let recorded = document
         .records
         .iter()
-        .filter_map(|record| match &record.record {
+        .filter_map(|record| match &*record.record {
             pi_session::LaneRecordEntry::Usage(usage) => Some(usage),
             _ => None,
         })
@@ -856,14 +868,18 @@ async fn manual_refine_bypasses_automatic_gate_records_usage_and_reports_verbose
     assert_eq!(recorded[0].usage.cache_read, 30);
     assert_eq!(recorded[0].usage.cache_write, 5);
     assert!((recorded[0].usage.cost.total - 0.20).abs() < f64::EPSILON);
-    assert!(matches!(
-        &recorded[0].attribution,
-        pi_session::UsageAttribution::Adjustment { details: Some(details), .. }
-            if details["task"] == "background_review"
-                && details["apiCalls"] == 2
-                && details["provider"] == "scripted"
-                && details["model"] == "test"
-    ));
+    let pi_session::UsageAttribution::Adjustment {
+        details: Some(details),
+        ..
+    } = &recorded[0].attribution
+    else {
+        panic!("review usage must include adjustment details")
+    };
+    let details = json_value(details);
+    assert_eq!(details["task"], "background_review");
+    assert_eq!(details["apiCalls"], 2);
+    assert_eq!(details["provider"], "scripted");
+    assert_eq!(details["model"], "test");
     let notices = std::iter::from_fn(|| subscription.events.try_recv().ok())
         .filter_map(|event| match event.event {
             pi_session::AgentSessionEvent::PluginNotice { message, .. } => Some(message),
@@ -1001,12 +1017,14 @@ async fn manual_refine_records_completed_usage_when_a_later_review_call_fails() 
     let (usage, details) = document
         .records
         .iter()
-        .find_map(|record| match &record.record {
+        .find_map(|record| match &*record.record {
             pi_session::LaneRecordEntry::Usage(usage) => match &usage.attribution {
                 pi_session::UsageAttribution::Adjustment {
                     details: Some(details),
                     ..
-                } if details["task"] == "background_review" => Some((&usage.usage, details)),
+                } if json_value(details)["task"] == "background_review" => {
+                    Some((&usage.usage, json_value(details)))
+                }
                 _ => None,
             },
             _ => None,
@@ -1332,7 +1350,7 @@ async fn review_state_is_released_on_every_exit_path_and_does_not_authorize_the_
             })
             .collect::<Vec<_>>();
         assert_ne!(
-            receipts[0].details.as_ref().unwrap().get("done"),
+            json_value(receipts[0].details.as_ref().unwrap()).get("done"),
             Some(&json!(true)),
             "{mode} leaked the preceding failure budget"
         );
@@ -1341,7 +1359,7 @@ async fn review_state_is_released_on_every_exit_path_and_does_not_authorize_the_
             "{mode} leaked a read witness or depended on the origin label"
         );
         assert!(
-            receipts[1].details.as_ref().unwrap()["error"]
+            json_value(receipts[1].details.as_ref().unwrap())["error"]
                 .as_str()
                 .unwrap()
                 .contains("Read-before-write")
@@ -1409,12 +1427,13 @@ async fn overlapping_reviews_share_storage_but_not_failure_counts_or_read_witnes
             _ => None,
         })
         .collect::<Vec<_>>();
-    assert!(
-        receipts[..3]
-            .iter()
-            .all(|receipt| receipt.details.as_ref().unwrap().get("done") != Some(&json!(true)))
+    assert!(receipts[..3].iter().all(|receipt| {
+        json_value(receipt.details.as_ref().unwrap()).get("done") != Some(&json!(true))
+    }));
+    assert_eq!(
+        json_value(receipts[3].details.as_ref().unwrap())["done"],
+        true
     );
-    assert_eq!(receipts[3].details.as_ref().unwrap()["done"], true);
     assert!(
         receipts[4].is_error,
         "another in-flight review's reads must not authorize this one"
@@ -1537,14 +1556,14 @@ async fn unified_memory_batches_are_atomic_and_overflow_stays_in_current_agent()
         .registries()
         .tool("memory")
         .unwrap();
-    let execute = |input| {
+    let execute = |input: Value| {
         let tool = tool.clone();
         let cwd = root.path().to_path_buf();
         async move {
             tool.execute(
                 ToolContext::standalone(cwd, AbortHandle::new().1),
                 ToolCallId::new("memory"),
-                input,
+                raw_json(&input),
                 ToolUpdateSink::channel().0,
             )
             .await
@@ -1561,7 +1580,11 @@ async fn unified_memory_batches_are_atomic_and_overflow_stays_in_current_agent()
     assert_eq!(before, plugin.store.entries(MemoryTarget::Memory).unwrap());
     let failed = execute(json!({"action":"add","content":"x".repeat(100)})).await;
     assert!(failed.is_error);
-    assert!(failed.details.unwrap().get("current_entries").is_some());
+    assert!(
+        json_value(&failed.details.unwrap())
+            .get("current_entries")
+            .is_some()
+    );
     assert!(!execute(json!({"operations":[{"action":"remove","old_text":"prefers"},{"action":"add","content":"concise replies"}]})).await.is_error);
 }
 

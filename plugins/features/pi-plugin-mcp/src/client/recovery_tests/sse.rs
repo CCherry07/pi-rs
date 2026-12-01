@@ -129,7 +129,7 @@ fn call(pool: &McpToolSet, remote: &str, lane: &str) -> Call {
         tool.execute(
             context,
             format!("call-{lane}").into(),
-            json!({"lane":lane}),
+            raw(json!({"lane":lane})),
             updates,
         )
         .await

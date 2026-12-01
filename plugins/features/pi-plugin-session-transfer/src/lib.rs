@@ -395,7 +395,7 @@ mod tests {
         SessionBeforeSwitchResult, SessionError, SessionGenerationFactory,
         SessionGenerationRequest, SessionPluginContext, SessionShutdownEvent, SessionStartEvent,
     };
-    use pi_test_support::ScriptedProviderPlugin;
+    use pi_test_support::{ScriptedProviderPlugin, raw_json_value};
 
     use super::*;
 
@@ -448,7 +448,7 @@ mod tests {
                 region_id: "dialog".into(),
                 node_id: "value".into(),
                 event: pi_plugin::UiInteraction::Submit {
-                    value: (if self.answer { 0 } else { 1 }).into(),
+                    value: raw_json_value(&(if self.answer { 0 } else { 1 })),
                 },
                 snapshot: pi_plugin::UiSurfaceSnapshot::default(),
                 revision: frame.revision,

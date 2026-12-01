@@ -8,8 +8,8 @@ use pi_core::{PluginId, ToolCallId, ToolResult, ToolSpec};
 use pi_plugin::{Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
 use pi_plugin_bash::{BashToolOptions, execute_shell_tool, shell_tool_spec};
 use pi_shell::ShellConfiguration;
-use pi_tool_support::{execution, require_str};
-use serde_json::Value;
+use pi_tool_support::{execution, json_value, raw_json, require_str};
+use serde_json::{Value, value::RawValue};
 
 const UTF8_OUTPUT_PREFIX: &str =
     "try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {}\n";
@@ -79,7 +79,7 @@ impl Tool for PowerShellTool {
         &self,
         context: ToolContext,
         _id: ToolCallId,
-        input: Value,
+        input: Arc<RawValue>,
         updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
         execute_powershell(&PowerShellToolOptions::default(), context, input, updates).await
@@ -96,7 +96,7 @@ impl Tool for ConfiguredPowerShellTool {
         &self,
         context: ToolContext,
         _id: ToolCallId,
-        input: Value,
+        input: Arc<RawValue>,
         updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
         execute_powershell(&self.options, context, input, updates).await
@@ -115,9 +115,10 @@ fn powershell_spec(expose_session_environment: bool) -> ToolSpec {
 async fn execute_powershell(
     options: &PowerShellToolOptions,
     context: ToolContext,
-    mut input: Value,
+    input: Arc<RawValue>,
     updates: ToolUpdateSink,
 ) -> Result<ToolResult, ToolError> {
+    let mut input = json_value(&input)?;
     let command = require_str(&input, "command")?;
     let configuration = resolve_powershell()?;
     input["command"] = Value::String(prepare_command(&configuration.executable, command));
@@ -125,7 +126,14 @@ async fn execute_powershell(
         expose_session_environment: options.expose_session_environment,
         ..Default::default()
     };
-    execute_shell_tool(&options, Some(configuration), context, input, updates).await
+    execute_shell_tool(
+        &options,
+        Some(configuration),
+        context,
+        raw_json(input),
+        updates,
+    )
+    .await
 }
 
 fn prepare_command(executable: &Path, command: &str) -> String {
@@ -274,17 +282,15 @@ mod tests {
     #[test]
     fn declaration_uses_shell_contract_and_configurable_environment_guidance() {
         let spec = PowerShellTool.spec();
+        let parameters = json_value(&spec.parameters).unwrap();
         assert_eq!(spec.name, "powershell");
         assert_eq!(
             spec.prompt_snippet.as_deref(),
             Some("Execute PowerShell commands")
         );
-        assert_eq!(spec.parameters["properties"]["timeout"]["type"], "number");
-        assert!(
-            spec.output_schema.unwrap()["properties"]
-                .get("exit_code")
-                .is_some()
-        );
+        assert_eq!(parameters["properties"]["timeout"]["type"], "number");
+        let output_schema = json_value(spec.output_schema.as_ref().unwrap()).unwrap();
+        assert!(output_schema["properties"].get("exit_code").is_some());
         assert_eq!(
             spec.constrained_sampling,
             Some(pi_core::ConstrainedSampling::JsonSchema {
@@ -456,9 +462,9 @@ mod tests {
             .execute(
                 ToolContext::standalone(directory.path().into(), signal),
                 ToolCallId::new("powershell-utf8"),
-                serde_json::json!({
+                raw_json(serde_json::json!({
                     "command":"Write-Output 'héllo €'; Get-ExecutionPolicy -Scope Process"
-                }),
+                })),
                 updates,
             )
             .await
@@ -554,7 +560,7 @@ mod tests {
             .execute(
                 ToolContext::standalone(directory.path().into(), signal),
                 ToolCallId::new("powershell"),
-                json!({"command":"Write-Output ok"}),
+                raw_json(json!({"command":"Write-Output ok"})),
                 updates,
             )
             .await

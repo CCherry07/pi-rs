@@ -17,8 +17,8 @@ use crate::history::{
     LanePointer, LaneRecord, LaneRecordEntry, LogItem, MAIN_LANE, MessageEntry, NewLaneRecord,
     ProvisionedEntry, RecordQuery, SESSION_SCHEMA_VERSION, SessionContext,
     SessionContextBuildOptions, SessionDocument, SessionEntry, SessionFact, SessionHeader,
-    SessionMutation, SessionRecord, SessionStats, SessionWireError, SharedLaneRecord,
-    SharedSessionEntry, SharedSessionRecord, build_session_context, next_unique_id, now_ms,
+    SessionMutation, SessionRecord, SessionStats, SharedLaneRecord, SharedSessionEntry,
+    SharedSessionRecord, build_session_context, next_unique_id, now_ms,
 };
 
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
@@ -39,8 +39,7 @@ impl IntoJournalMessage for AgentMessage {
 
 impl IntoJournalMessage for Message {
     fn into_journal_message(self) -> Result<AgentMessage, HistoryError> {
-        AgentMessage::from_message_with_max_depth(self, crate::history::SESSION_JSON_MAX_DEPTH)
-            .map_err(HistoryError::from)
+        AgentMessage::from_message(self).map_err(HistoryError::from)
     }
 }
 
@@ -207,17 +206,7 @@ impl SessionStore {
             modified_at,
             source_format: SESSION_SCHEMA_VERSION,
             parent_session_id: header.parent_session_id.clone(),
-            metadata: header
-                .metadata
-                .as_ref()
-                .map(|metadata| {
-                    pi_core::json::clone_with_max_depth(
-                        metadata,
-                        crate::history::SESSION_JSON_MAX_DEPTH,
-                    )
-                })
-                .transpose()
-                .expect("stored session metadata passed bounded admission"),
+            metadata: header.metadata.clone(),
         };
         Self {
             inner: Arc::new(SessionStoreInner {
@@ -239,23 +228,11 @@ impl SessionStore {
     }
 
     pub fn header(&self) -> SessionHeader {
-        self.header_with_max_depth(crate::history::SESSION_JSON_MAX_DEPTH)
-            .expect("stored session header passed bounded admission")
-    }
-
-    pub fn header_with_max_depth(&self, max_depth: usize) -> Result<SessionHeader, HistoryError> {
-        let encoded = pi_core::json::to_vec_with_max_depth(&self.inner.header, max_depth)
-            .map_err(|error| HistoryError::InvalidPayload(error.to_string()))?;
-        pi_core::json::from_slice_with_max_depth(&encoded, max_depth)
-            .map_err(|error| HistoryError::InvalidPayload(error.to_string()))
+        self.inner.header.clone()
     }
 
     pub fn metadata(&self) -> Result<JsonlSessionMetadata, HistoryError> {
-        let mut metadata = pi_core::json::clone_with_max_depth(
-            &self.inner.metadata,
-            crate::history::SESSION_JSON_MAX_DEPTH,
-        )
-        .map_err(|error| HistoryError::InvalidPayload(error.to_string()))?;
+        let mut metadata = self.inner.metadata.clone();
         if self.is_materialized() {
             metadata.modified_at = file_modified_at(&self.inner.path)?;
         }
@@ -327,8 +304,7 @@ impl SessionStore {
     }
 
     pub fn load(&self) -> Result<SessionDocument, HistoryError> {
-        let header = self.header_with_max_depth(crate::history::SESSION_JSON_MAX_DEPTH)?;
-        Ok(self.state().document(header))
+        Ok(self.state().document(self.header()))
     }
 
     /// Returns a revision-stable immutable document shared by all readers.
@@ -336,8 +312,7 @@ impl SessionStore {
     /// incrementally, or materializes a new document if readers still hold the
     /// previous view. Reads at the same revision clone only the [`Arc`].
     pub fn shared_document(&self) -> Result<Arc<SessionDocument>, HistoryError> {
-        let header = self.header_with_max_depth(crate::history::SESSION_JSON_MAX_DEPTH)?;
-        Ok(self.state().shared_document(header))
+        Ok(self.state().shared_document(self.header()))
     }
 
     pub fn main_branch_snapshot(&self) -> Result<Vec<SessionMutation>, HistoryError> {
@@ -410,6 +385,7 @@ impl SessionStore {
             parent_id,
             timestamp_ms,
             entry: normalize_entry_for_commit(&provisioned.entry, timestamp_ms)?,
+            raw: None,
         });
         let mutation = SessionMutation::Entry {
             lane: Some(lane.to_string()),
@@ -473,7 +449,7 @@ impl SessionStore {
     pub fn append_custom_entry(
         &self,
         custom_type: impl Into<String>,
-        data: Option<Value>,
+        data: Option<Arc<RawValue>>,
     ) -> Result<String, HistoryError> {
         self.append(SessionEntry::Custom(crate::history::CustomEntry {
             custom_type: custom_type.into(),
@@ -563,6 +539,7 @@ impl SessionStore {
                 parent_id,
                 timestamp_ms,
                 entry,
+                raw: None,
             });
             let mutation = SessionMutation::Entry {
                 lane: Some(MAIN_LANE.to_string()),
@@ -826,8 +803,12 @@ impl SessionStore {
             timestamp_ms: now_ms(),
             entry: Arc::new(SessionEntry::Custom(crate::history::CustomEntry {
                 custom_type: format!("pi.coding-agent.legacy.{kind}"),
-                data: Some(Value::Object(data)),
+                data: Some(
+                    crate::raw_json::document(&Value::Object(data))
+                        .map_err(HistoryError::InvalidPayload)?,
+                ),
             })),
+            raw: None,
         });
         self.commit_mutations(
             &mut state,
@@ -878,7 +859,7 @@ impl SessionStore {
             ));
         }
         if let Some(tools) = self.inner.header.initial_active_tools()? {
-            header.set_initial_active_tools(tools);
+            header.set_initial_active_tools(tools)?;
         }
         validate_header(&header)?;
         let path = path.into();
@@ -895,7 +876,7 @@ impl SessionStore {
             };
             let message = entry
                 .message
-                .compact_replay_source_with_max_depth(crate::history::SESSION_JSON_MAX_DEPTH)
+                .compact_replay_source()
                 .map_err(HistoryError::from)?;
             if entry.message.ptr_eq(&message) {
                 continue;
@@ -910,6 +891,7 @@ impl SessionStore {
                 parent_id: record.parent_id.clone(),
                 timestamp_ms: record.timestamp_ms,
                 entry,
+                raw: record.raw.clone(),
             });
         }
         let mut validation_state = SessionState::default();
@@ -1032,21 +1014,27 @@ enum TailRepair {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum EntryMutationKind {
+enum MutationKind {
     Entry,
+    Record,
+    Lane,
+    Fact,
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum MessageEntryKind {
-    Message,
+struct MutationHead {
+    kind: MutationKind,
+}
+
+#[derive(Deserialize)]
+struct EntryHead {
+    #[serde(rename = "type")]
+    entry_type: crate::history::SessionEntryType,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct RawMessageMutation<'a> {
-    #[serde(rename = "kind")]
-    _kind: EntryMutationKind,
+struct EntryMutationFields {
     seq: u64,
     #[serde(
         default,
@@ -1061,54 +1049,464 @@ struct RawMessageMutation<'a> {
     parent_id: Option<String>,
     #[serde(rename = "timestamp", with = "crate::history::types::iso_timestamp_ms")]
     timestamp_ms: i64,
-    #[serde(rename = "type")]
-    _entry_type: MessageEntryKind,
-    #[serde(borrow)]
-    message: &'a RawValue,
-    #[serde(default)]
-    terminate: bool,
 }
 
-impl RawMessageMutation<'_> {
-    fn into_mutation(self, source: Arc<Vec<u8>>) -> Result<SessionMutation, SessionWireError> {
-        let source_start = source.as_ptr() as usize;
-        let message_start = self.message.get().as_ptr() as usize;
-        let start = message_start.checked_sub(source_start).ok_or_else(|| {
-            SessionWireError::InvalidPayload(
-                "agent message is outside the session source buffer".to_string(),
-            )
-        })?;
-        let end = start.checked_add(self.message.get().len()).ok_or_else(|| {
-            SessionWireError::InvalidPayload("agent message source range overflowed".to_string())
-        })?;
-        if end > source.len() {
-            return Err(SessionWireError::InvalidPayload(
-                "agent message is outside the session source buffer".to_string(),
-            ));
-        }
-        Ok(SessionMutation::Entry {
-            lane: self.lane,
-            record: Arc::new(SessionRecord {
-                id: self.id,
-                seq: self.seq,
-                parent_id: self.parent_id,
-                timestamp_ms: self.timestamp_ms,
-                entry: Arc::new(SessionEntry::Message(MessageEntry {
-                    message: AgentMessage::from_shared_raw_json_with_max_depth(
-                        source,
-                        start..end,
-                        crate::history::SESSION_JSON_MAX_DEPTH,
-                    )?,
-                    terminate: self.terminate,
-                })),
-            }),
-        })
+#[derive(Deserialize)]
+struct RecordHead {
+    #[serde(rename = "type")]
+    record_type: crate::history::LaneRecordType,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RecordMutationFields {
+    id: String,
+    seq: u64,
+    lane: String,
+    #[serde(rename = "timestamp", with = "crate::history::types::iso_timestamp_ms")]
+    timestamp_ms: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProvisionedEntryHead {
+    id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum UsageCause {
+    Assistant,
+    Compaction,
+    BranchSummary,
+    DeferredFetch,
+    Tool,
+    Hook,
+    Adjustment,
+}
+
+#[derive(Deserialize)]
+struct UsageHead {
+    cause: UsageCause,
+    usage: crate::history::SessionUsage,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AttemptUsageFields {
+    run_id: String,
+    entry_id: String,
+    attempt: u32,
+    stop_reason: crate::history::SessionStopReason,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ToolUsageFields {
+    run_id: String,
+    entry_id: String,
+    tool_call_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HookUsageFields {
+    run_id: String,
+    entry_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AdjustmentUsageFields {
+    #[serde(default)]
+    run_id: Option<String>,
+    #[serde(default)]
+    entry_id: Option<String>,
+    #[serde(default)]
+    details: Option<Arc<RawValue>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OperationStartedFields {
+    source_leaf_id: Option<String>,
+    intent: Arc<RawValue>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RunIntentFields {
+    original_prompt: Vec<AgentMessage>,
+    initial_messages: Vec<Arc<RawValue>>,
+    #[serde(default)]
+    system_prompt_override: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_raw_object")]
+    resume_data: Option<Arc<RawValue>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CompactionIntentFields {
+    #[serde(default)]
+    custom_instructions: Option<String>,
+    result_entry_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NavigationIntentFields {
+    target_id: Option<String>,
+    summarize: bool,
+    #[serde(default)]
+    custom_instructions: Option<String>,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    summary_entry_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AbortRequestedFields {
+    run_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OperationFinishedFields {
+    run_id: String,
+    outcome: crate::history::OperationOutcome,
+    #[serde(default)]
+    error: Option<crate::history::OperationError>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StepAttemptFields {
+    run_id: String,
+    step: crate::history::StepKind,
+    attempt: u32,
+    result_entry_id: String,
+    #[serde(default)]
+    compaction_reason: Option<crate::history::CompactionReason>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ToolStartedFields {
+    run_id: String,
+    assistant_entry_id: String,
+    tool_index: usize,
+    tool_call_id: String,
+    tool_name: String,
+    #[serde(deserialize_with = "deserialize_raw_object")]
+    effective_args: Arc<RawValue>,
+    result_entry_id: String,
+    replay: crate::history::ToolReplay,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct QueueEnqueuedFields {
+    queue: crate::history::QueueKind,
+    #[serde(default)]
+    run_id: Option<String>,
+    target: Arc<RawValue>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct QueueCancelledFields {
+    #[serde(default)]
+    run_id: Option<String>,
+    entry_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WriteDeferredFields {
+    run_id: String,
+    target: Arc<RawValue>,
+}
+
+fn deserialize_raw<T>(raw: &RawValue) -> Result<T, serde_json::Error>
+where
+    T: serde::de::DeserializeOwned,
+{
+    deserialize_shallow(raw.get().as_bytes())
+}
+
+fn deserialize_optional_raw_object<'de, D>(
+    deserializer: D,
+) -> Result<Option<Arc<RawValue>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<Arc<RawValue>>::deserialize(deserializer)?
+        .map(validate_raw_object)
+        .transpose()
+}
+
+fn deserialize_raw_object<'de, D>(deserializer: D) -> Result<Arc<RawValue>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    validate_raw_object(Arc::<RawValue>::deserialize(deserializer)?)
+}
+
+fn validate_raw_object<E>(value: Arc<RawValue>) -> Result<Arc<RawValue>, E>
+where
+    E: serde::de::Error,
+{
+    if pi_core::json::raw_value_kind(&value) != pi_core::json::JsonKind::Object {
+        return Err(E::custom("expected a JSON object"));
     }
+    Ok(value)
+}
+
+fn decode_session_entry(raw: &RawValue) -> Result<SessionEntry, serde_json::Error> {
+    let head: EntryHead = deserialize_raw(raw)?;
+    match head.entry_type {
+        crate::history::SessionEntryType::Message => {
+            deserialize_raw(raw).map(SessionEntry::Message)
+        }
+        crate::history::SessionEntryType::CustomMessage => {
+            deserialize_raw(raw).map(SessionEntry::CustomMessage)
+        }
+        crate::history::SessionEntryType::ModelChange => {
+            deserialize_raw(raw).map(SessionEntry::ModelChange)
+        }
+        crate::history::SessionEntryType::ThinkingLevelChange => {
+            deserialize_raw(raw).map(SessionEntry::ThinkingLevelChange)
+        }
+        crate::history::SessionEntryType::ActiveToolsChange => {
+            deserialize_raw(raw).map(SessionEntry::ActiveToolsChange)
+        }
+        crate::history::SessionEntryType::Compaction => {
+            deserialize_raw(raw).map(SessionEntry::Compaction)
+        }
+        crate::history::SessionEntryType::BranchSummary => {
+            deserialize_raw(raw).map(SessionEntry::BranchSummary)
+        }
+        crate::history::SessionEntryType::Custom => deserialize_raw(raw).map(SessionEntry::Custom),
+        crate::history::SessionEntryType::ContextEdit => {
+            deserialize_raw(raw).map(SessionEntry::ContextEdit)
+        }
+    }
+}
+
+fn decode_provisioned_entry(raw: &RawValue) -> Result<ProvisionedEntry, serde_json::Error> {
+    let head: ProvisionedEntryHead = deserialize_raw(raw)?;
+    Ok(ProvisionedEntry {
+        id: head.id,
+        entry: Arc::new(decode_session_entry(raw)?),
+    })
+}
+
+fn decode_operation_intent(
+    raw: &RawValue,
+) -> Result<crate::history::OperationIntent, serde_json::Error> {
+    #[derive(Deserialize)]
+    struct Head {
+        kind: crate::history::OperationKind,
+    }
+
+    match deserialize_raw::<Head>(raw)?.kind {
+        crate::history::OperationKind::Run => {
+            let fields: RunIntentFields = deserialize_raw(raw)?;
+            let initial_messages = fields
+                .initial_messages
+                .iter()
+                .map(|message| decode_provisioned_entry(message))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(crate::history::OperationIntent::Run {
+                original_prompt: fields.original_prompt,
+                initial_messages,
+                system_prompt_override: fields.system_prompt_override,
+                resume_data: fields.resume_data,
+            })
+        }
+        crate::history::OperationKind::Compaction => {
+            let fields: CompactionIntentFields = deserialize_raw(raw)?;
+            Ok(crate::history::OperationIntent::Compaction {
+                custom_instructions: fields.custom_instructions,
+                result_entry_id: fields.result_entry_id,
+            })
+        }
+        crate::history::OperationKind::Navigation => {
+            let fields: NavigationIntentFields = deserialize_raw(raw)?;
+            Ok(crate::history::OperationIntent::Navigation {
+                target_id: fields.target_id,
+                summarize: fields.summarize,
+                custom_instructions: fields.custom_instructions,
+                label: fields.label,
+                summary_entry_id: fields.summary_entry_id,
+            })
+        }
+    }
+}
+
+fn decode_usage_record(raw: &RawValue) -> Result<crate::history::UsageRecord, serde_json::Error> {
+    let head: UsageHead = deserialize_raw(raw)?;
+    let attribution = match head.cause {
+        UsageCause::Assistant => {
+            let fields: AttemptUsageFields = deserialize_raw(raw)?;
+            crate::history::UsageAttribution::Assistant {
+                run_id: fields.run_id,
+                entry_id: fields.entry_id,
+                attempt: fields.attempt,
+                stop_reason: fields.stop_reason,
+            }
+        }
+        UsageCause::Compaction => {
+            let fields: AttemptUsageFields = deserialize_raw(raw)?;
+            crate::history::UsageAttribution::Compaction {
+                run_id: fields.run_id,
+                entry_id: fields.entry_id,
+                attempt: fields.attempt,
+                stop_reason: fields.stop_reason,
+            }
+        }
+        UsageCause::BranchSummary => {
+            let fields: AttemptUsageFields = deserialize_raw(raw)?;
+            crate::history::UsageAttribution::BranchSummary {
+                run_id: fields.run_id,
+                entry_id: fields.entry_id,
+                attempt: fields.attempt,
+                stop_reason: fields.stop_reason,
+            }
+        }
+        UsageCause::DeferredFetch => {
+            let fields: AttemptUsageFields = deserialize_raw(raw)?;
+            crate::history::UsageAttribution::DeferredFetch {
+                run_id: fields.run_id,
+                entry_id: fields.entry_id,
+                attempt: fields.attempt,
+                stop_reason: fields.stop_reason,
+            }
+        }
+        UsageCause::Tool => {
+            let fields: ToolUsageFields = deserialize_raw(raw)?;
+            crate::history::UsageAttribution::Tool {
+                run_id: fields.run_id,
+                entry_id: fields.entry_id,
+                tool_call_id: fields.tool_call_id,
+            }
+        }
+        UsageCause::Hook => {
+            let fields: HookUsageFields = deserialize_raw(raw)?;
+            crate::history::UsageAttribution::Hook {
+                run_id: fields.run_id,
+                entry_id: fields.entry_id,
+            }
+        }
+        UsageCause::Adjustment => {
+            let fields: AdjustmentUsageFields = deserialize_raw(raw)?;
+            crate::history::UsageAttribution::Adjustment {
+                run_id: fields.run_id,
+                entry_id: fields.entry_id,
+                details: fields.details,
+            }
+        }
+    };
+    Ok(crate::history::UsageRecord {
+        usage: head.usage,
+        attribution,
+    })
+}
+
+fn decode_lane_record_entry(raw: &RawValue) -> Result<LaneRecordEntry, serde_json::Error> {
+    let head: RecordHead = deserialize_raw(raw)?;
+    match head.record_type {
+        crate::history::LaneRecordType::OperationStarted => {
+            let fields: OperationStartedFields = deserialize_raw(raw)?;
+            Ok(LaneRecordEntry::OperationStarted {
+                source_leaf_id: fields.source_leaf_id,
+                intent: decode_operation_intent(&fields.intent)?,
+            })
+        }
+        crate::history::LaneRecordType::AbortRequested => {
+            let fields: AbortRequestedFields = deserialize_raw(raw)?;
+            Ok(LaneRecordEntry::AbortRequested {
+                run_id: fields.run_id,
+            })
+        }
+        crate::history::LaneRecordType::OperationFinished => {
+            let fields: OperationFinishedFields = deserialize_raw(raw)?;
+            Ok(LaneRecordEntry::OperationFinished {
+                run_id: fields.run_id,
+                outcome: fields.outcome,
+                error: fields.error,
+            })
+        }
+        crate::history::LaneRecordType::StepAttempt => {
+            let fields: StepAttemptFields = deserialize_raw(raw)?;
+            Ok(LaneRecordEntry::StepAttempt {
+                run_id: fields.run_id,
+                step: fields.step,
+                attempt: fields.attempt,
+                result_entry_id: fields.result_entry_id,
+                compaction_reason: fields.compaction_reason,
+            })
+        }
+        crate::history::LaneRecordType::ToolStarted => {
+            let fields: ToolStartedFields = deserialize_raw(raw)?;
+            Ok(LaneRecordEntry::ToolStarted {
+                run_id: fields.run_id,
+                assistant_entry_id: fields.assistant_entry_id,
+                tool_index: fields.tool_index,
+                tool_call_id: fields.tool_call_id,
+                tool_name: fields.tool_name,
+                effective_args: fields.effective_args,
+                result_entry_id: fields.result_entry_id,
+                replay: fields.replay,
+            })
+        }
+        crate::history::LaneRecordType::QueueEnqueued => {
+            let fields: QueueEnqueuedFields = deserialize_raw(raw)?;
+            Ok(LaneRecordEntry::QueueEnqueued {
+                queue: fields.queue,
+                run_id: fields.run_id,
+                target: decode_provisioned_entry(&fields.target)?,
+            })
+        }
+        crate::history::LaneRecordType::QueueCancelled => {
+            let fields: QueueCancelledFields = deserialize_raw(raw)?;
+            Ok(LaneRecordEntry::QueueCancelled {
+                run_id: fields.run_id,
+                entry_id: fields.entry_id,
+            })
+        }
+        crate::history::LaneRecordType::WriteDeferred => {
+            let fields: WriteDeferredFields = deserialize_raw(raw)?;
+            Ok(LaneRecordEntry::WriteDeferred {
+                run_id: fields.run_id,
+                target: decode_provisioned_entry(&fields.target)?,
+            })
+        }
+        crate::history::LaneRecordType::Usage => {
+            decode_usage_record(raw).map(LaneRecordEntry::Usage)
+        }
+    }
+}
+
+pub(crate) fn decode_session_record(
+    raw: Arc<RawValue>,
+) -> Result<SessionRecord, serde_json::Error> {
+    let fields: EntryMutationFields = deserialize_raw(&raw)?;
+    let entry = decode_session_entry(&raw)?;
+    Ok(SessionRecord {
+        id: fields.id,
+        seq: fields.seq,
+        parent_id: fields.parent_id,
+        timestamp_ms: fields.timestamp_ms,
+        entry: Arc::new(entry),
+        raw: Some(raw),
+    })
 }
 
 enum MutationDecodeError {
     Json(serde_json::Error),
-    Wire(SessionWireError),
 }
 
 impl MutationDecodeError {
@@ -1119,42 +1517,92 @@ impl MutationDecodeError {
     fn message(self) -> String {
         match self {
             Self::Json(error) => error.to_string(),
-            Self::Wire(error) => error.to_string(),
+        }
+    }
+}
+
+pub(crate) fn decode_mutation_raw(
+    raw: Arc<RawValue>,
+) -> Result<SessionMutation, serde_json::Error> {
+    let head: MutationHead = deserialize_raw(&raw)?;
+    match head.kind {
+        MutationKind::Entry => {
+            let fields: EntryMutationFields = deserialize_raw(&raw)?;
+            let lane = fields.lane;
+            Ok(SessionMutation::Entry {
+                lane,
+                record: Arc::new(decode_session_record(raw)?),
+            })
+        }
+        MutationKind::Record => {
+            let fields: RecordMutationFields = deserialize_raw(&raw)?;
+            let record = decode_lane_record_entry(&raw)?;
+            Ok(SessionMutation::Record {
+                record: Arc::new(LaneRecord {
+                    id: fields.id,
+                    seq: fields.seq,
+                    lane: fields.lane,
+                    timestamp_ms: fields.timestamp_ms,
+                    record: Arc::new(record),
+                }),
+            })
+        }
+        MutationKind::Lane => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct LaneFields {
+                seq: u64,
+                lane: String,
+                #[serde(
+                    deserialize_with = "crate::history::types::required_nullable::deserialize"
+                )]
+                leaf_id: Option<String>,
+            }
+            let fields: LaneFields = deserialize_raw(&raw)?;
+            Ok(SessionMutation::Lane {
+                seq: fields.seq,
+                lane: fields.lane,
+                leaf_id: fields.leaf_id,
+            })
+        }
+        MutationKind::Fact => {
+            #[derive(Deserialize)]
+            struct FactFields {
+                seq: u64,
+                #[serde(flatten)]
+                fact: crate::history::SessionFact,
+            }
+            let fields: FactFields = deserialize_raw(&raw)?;
+            Ok(SessionMutation::Fact {
+                seq: fields.seq,
+                fact: fields.fact,
+            })
         }
     }
 }
 
 fn decode_mutation(
     line: &[u8],
-    source: &Arc<Vec<u8>>,
+    _source: &Arc<[u8]>,
 ) -> Result<SessionMutation, MutationDecodeError> {
-    // serde emits the internally tagged `kind` first, as does current Pi's
-    // JSONL writer. Route non-entry mutations directly to the generic decoder
-    // so operation-heavy sessions do not parse every record twice. Files with
-    // alternate valid whitespace or field ordering retain the generic path.
-    if line.starts_with(br#"{"kind":"entry","#) {
-        match pi_core::json::from_slice_with_max_depth::<RawMessageMutation<'_>>(
-            line,
-            crate::history::SESSION_JSON_MAX_DEPTH,
-        ) {
-            Ok(message) => message
-                .into_mutation(Arc::clone(source))
-                .map_err(MutationDecodeError::Wire),
-            Err(_) => pi_core::json::from_slice_with_max_depth(
-                line,
-                crate::history::SESSION_JSON_MAX_DEPTH,
-            )
-            .map_err(MutationDecodeError::Json),
-        }
-    } else {
-        pi_core::json::from_slice_with_max_depth(line, crate::history::SESSION_JSON_MAX_DEPTH)
-            .map_err(MutationDecodeError::Json)
-    }
+    let raw: Arc<RawValue> = deserialize_shallow(line).map_err(MutationDecodeError::Json)?;
+    decode_mutation_raw(raw).map_err(MutationDecodeError::Json)
+}
+
+fn deserialize_shallow<'de, T>(line: &'de [u8]) -> Result<T, serde_json::Error>
+where
+    T: Deserialize<'de>,
+{
+    let mut deserializer = serde_json::Deserializer::from_slice(line);
+    deserializer.disable_recursion_limit();
+    let value = T::deserialize(serde_stacker::Deserializer::new(&mut deserializer))?;
+    deserializer.end()?;
+    Ok(value)
 }
 
 fn decode_mutations_parallel(
     lines: &[&[u8]],
-    source: &Arc<Vec<u8>>,
+    source: &Arc<[u8]>,
     mode: ReadMode,
 ) -> Vec<Result<SessionMutation, MutationDecodeError>> {
     let workers = std::thread::available_parallelism()
@@ -1228,7 +1676,7 @@ impl ReadMode {
     fn decode(
         self,
         line: &[u8],
-        source: &Arc<Vec<u8>>,
+        source: &Arc<[u8]>,
     ) -> Result<SessionMutation, MutationDecodeError> {
         if matches!(self, Self::Transcript)
             && let Ok(custom) = super::transcript::decode_custom_mutation(line)
@@ -1243,7 +1691,7 @@ fn load_file_for(
     path: &Path,
     mode: ReadMode,
 ) -> Result<(SessionHeader, SessionState, TailRepair), HistoryError> {
-    let bytes = Arc::new(std::fs::read(path)?);
+    let bytes: Arc<[u8]> = Arc::from(std::fs::read(path)?);
     if bytes.is_empty() {
         return Err(HistoryError::MissingHeader);
     }
@@ -1255,27 +1703,7 @@ fn load_file_for(
     let Some(header_line) = lines.first() else {
         return Err(HistoryError::MissingHeader);
     };
-    let header_value: Value = pi_core::json::from_slice_with_max_depth(
-        header_line,
-        crate::history::SESSION_JSON_MAX_DEPTH,
-    )
-    .map_err(|error| HistoryError::InvalidJson {
-        line: 1,
-        message: error.to_string(),
-    })?;
-    if !header_value.is_object() {
-        return Err(HistoryError::MissingHeader);
-    }
-    validate_header_json_shape(&header_value, 1)?;
-    let header: SessionHeader = pi_core::json::from_slice_with_max_depth(
-        header_line,
-        crate::history::SESSION_JSON_MAX_DEPTH,
-    )
-    .map_err(|error| HistoryError::InvalidJson {
-        line: 1,
-        message: error.to_string(),
-    })?;
-    validate_header(&header)?;
+    let header = decode_header_line(header_line, 1)?;
 
     let mutation_count = lines.len().saturating_sub(1);
     let (entry_capacity, record_capacity) = replay_capacities(&lines[1..]);
@@ -1346,18 +1774,41 @@ fn validate_ambiguous_optional_fields(
     let Some(field) = field else {
         return Ok(());
     };
-    let value: Value = pi_core::json::from_slice_with_max_depth(
-        line_bytes,
-        crate::history::SESSION_JSON_MAX_DEPTH,
-    )
-    .map_err(|error| HistoryError::InvalidJson {
+    #[derive(Deserialize)]
+    struct LaneField {
+        #[serde(
+            default,
+            deserialize_with = "crate::history::types::strict_optional::deserialize"
+        )]
+        lane: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct NameField {
+        #[serde(
+            default,
+            deserialize_with = "crate::history::types::strict_optional::deserialize"
+        )]
+        name: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct LabelField {
+        #[serde(
+            default,
+            deserialize_with = "crate::history::types::strict_optional::deserialize"
+        )]
+        label: Option<String>,
+    }
+
+    let result = match field {
+        "lane" => deserialize_shallow::<LaneField>(line_bytes).map(|field| field.lane),
+        "name" => deserialize_shallow::<NameField>(line_bytes).map(|field| field.name),
+        "label" => deserialize_shallow::<LabelField>(line_bytes).map(|field| field.label),
+        _ => unreachable!("optional field match is exhaustive"),
+    };
+    let _ = result.map_err(|error| HistoryError::InvalidJson {
         line,
         message: error.to_string(),
     })?;
-    let object = value
-        .as_object()
-        .ok_or_else(|| invalid_json_shape(line, "is not a JSON object"))?;
-    optional_json_string(object, field, line)?;
     Ok(())
 }
 
@@ -1377,73 +1828,25 @@ pub(crate) fn validate_header(header: &SessionHeader) -> Result<(), HistoryError
     Ok(())
 }
 
-pub(crate) fn validate_header_json_shape(value: &Value, line: usize) -> Result<(), HistoryError> {
-    let object = value
-        .as_object()
-        .ok_or_else(|| invalid_json_shape(line, "is not a header"))?;
-    if object.get("kind").and_then(Value::as_str) != Some("header") {
-        return Err(invalid_json_shape(line, "is not a header"));
-    }
-    if object.get("version").and_then(Value::as_u64) != Some(u64::from(SESSION_SCHEMA_VERSION)) {
-        return Err(invalid_json_shape(line, "has unsupported session version"));
-    }
-    require_json_string(object, "id", line)?;
-    require_safe_integer(object.get("createdAt"), line, "createdAt", true)?;
-    require_json_string(object, "cwd", line)?;
-    optional_json_string(object, "parentSessionId", line)?;
-    if let Some(metadata) = object.get("metadata")
-        && !metadata.is_object()
-    {
-        return Err(invalid_json_shape(line, "has invalid metadata"));
-    }
-    Ok(())
-}
-
-fn require_json_string<'a>(
-    object: &'a serde_json::Map<String, Value>,
-    field: &str,
+pub(crate) fn decode_header_line(
+    line_bytes: &[u8],
     line: usize,
-) -> Result<&'a str, HistoryError> {
-    object
-        .get(field)
-        .and_then(Value::as_str)
-        .ok_or_else(|| invalid_json_shape(line, format!("has invalid {field}")))
-}
-
-/// Returns true only when the optional property is present and valid.
-fn optional_json_string(
-    object: &serde_json::Map<String, Value>,
-    field: &str,
-    line: usize,
-) -> Result<bool, HistoryError> {
-    match object.get(field) {
-        None => Ok(false),
-        Some(Value::String(_)) => Ok(true),
-        Some(_) => Err(invalid_json_shape(line, format!("has invalid {field}"))),
+) -> Result<SessionHeader, HistoryError> {
+    let raw: Arc<RawValue> =
+        deserialize_shallow(line_bytes).map_err(|error| HistoryError::InvalidJson {
+            line,
+            message: error.to_string(),
+        })?;
+    if pi_core::json::raw_value_kind(&raw) != pi_core::json::JsonKind::Object {
+        return Err(HistoryError::MissingHeader);
     }
-}
-
-fn require_safe_integer(
-    value: Option<&Value>,
-    line: usize,
-    field: &str,
-    allow_zero: bool,
-) -> Result<(), HistoryError> {
-    let valid = value
-        .and_then(Value::as_u64)
-        .is_some_and(|value| value <= MAX_SAFE_INTEGER && (allow_zero || value > 0));
-    if valid {
-        Ok(())
-    } else {
-        Err(invalid_json_shape(line, format!("has invalid {field}")))
-    }
-}
-
-fn invalid_json_shape(line: usize, message: impl Into<String>) -> HistoryError {
-    HistoryError::InvalidJson {
-        line,
-        message: message.into(),
-    }
+    let header: SessionHeader =
+        deserialize_raw(&raw).map_err(|error| HistoryError::InvalidJson {
+            line,
+            message: error.to_string(),
+        })?;
+    validate_header(&header)?;
+    Ok(header)
 }
 
 fn validate_mutation_shape(mutation: &SessionMutation, line: usize) -> Result<(), HistoryError> {
@@ -1470,12 +1873,10 @@ fn validate_mutation_shape(mutation: &SessionMutation, line: usize) -> Result<()
 }
 
 fn encode_json_line<T: Serialize>(value: &T, line: usize) -> Result<Vec<u8>, HistoryError> {
-    let mut encoded =
-        pi_core::json::to_vec_with_max_depth(value, crate::history::SESSION_JSON_MAX_DEPTH)
-            .map_err(|error| HistoryError::InvalidJson {
-                line,
-                message: error.to_string(),
-            })?;
+    let mut encoded = serde_json::to_vec(value).map_err(|error| HistoryError::InvalidJson {
+        line,
+        message: error.to_string(),
+    })?;
     encoded.push(b'\n');
     Ok(encoded)
 }
@@ -1542,9 +1943,7 @@ pub fn normalize_entry_for_commit(
         return Ok(Arc::clone(entry));
     }
 
-    let mut normalized: SessionEntry =
-        pi_core::json::clone_with_max_depth(entry.as_ref(), crate::history::SESSION_JSON_MAX_DEPTH)
-            .map_err(|error| HistoryError::InvalidPayload(error.to_string()))?;
+    let mut normalized = entry.as_ref().clone();
     let SessionEntry::Compaction(compaction) = &mut normalized else {
         unreachable!("bounded copy preserves the session entry variant");
     };
@@ -1554,7 +1953,7 @@ pub fn normalize_entry_for_commit(
         .expect("checked compaction system message");
     compaction.system_message = Some(
         system
-            .with_timestamp_with_max_depth(timestamp_ms, crate::history::SESSION_JSON_MAX_DEPTH)
+            .with_timestamp(timestamp_ms)
             .map_err(HistoryError::from)?,
     );
     Ok(Arc::new(normalized))
@@ -1580,13 +1979,7 @@ mod tests {
     }
 
     fn message_entry(message: Message) -> SessionEntry {
-        SessionEntry::message(
-            AgentMessage::from_message_with_max_depth(
-                message,
-                crate::history::SESSION_JSON_MAX_DEPTH,
-            )
-            .unwrap(),
-        )
+        SessionEntry::message(AgentMessage::from_message(message).unwrap())
     }
 
     fn writer_state(store: &SessionStore) -> (bool, usize) {
@@ -1942,10 +2335,10 @@ mod tests {
         let created = SessionStore::create(&path, header()).unwrap();
         let first = created
             .append_message(
-                AgentMessage::custom(serde_json::json!({
+                AgentMessage::custom(crate::test_raw_json(serde_json::json!({
                     "role": "user", "content": [{"type":"text","text":"first"}],
                     "timestamp": 1, "extension": {"keep": [1, 2, 3]}
-                }))
+                })))
                 .unwrap(),
             )
             .unwrap();
@@ -1958,6 +2351,15 @@ mod tests {
             .unwrap();
         created.create_lane("worker", Some(&first)).unwrap();
         drop(created);
+        let mut lines = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let mut first_entry: Value = serde_json::from_str(&lines[1]).unwrap();
+        first_entry["futureEntryExtension"] = serde_json::json!({"keep": [1, 2, 3]});
+        lines[1] = serde_json::to_string(&first_entry).unwrap();
+        std::fs::write(&path, format!("{}\n", lines.join("\n"))).unwrap();
         let source = SessionStore::open_handle(&path).unwrap();
         for (index, options) in [
             ForkOptions::Tree,
@@ -1973,6 +2375,18 @@ mod tests {
             let fork = source.fork(&destination, header(), &options).unwrap();
             let actual = fork.load().unwrap();
             let persisted = SessionStore::read(&destination).unwrap();
+            let persisted_first: Value = std::fs::read_to_string(&destination)
+                .unwrap()
+                .lines()
+                .nth(1)
+                .map(serde_json::from_str)
+                .transpose()
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                persisted_first["futureEntryExtension"],
+                serde_json::json!({"keep": [1, 2, 3]})
+            );
             assert_eq!(actual.entries, persisted.entries);
             assert_eq!(actual.log, persisted.log);
             assert_eq!(actual.labels, persisted.labels);
@@ -2126,8 +2540,11 @@ mod tests {
                 message_entry(Message::User(UserMessage::text("third", 3))),
             ])
             .unwrap();
-            log.append_custom_entry("checkpoint", Some(serde_json::json!({"version": 1})))
-                .unwrap();
+            log.append_custom_entry(
+                "checkpoint",
+                Some(crate::test_raw_json(serde_json::json!({"version": 1}))),
+            )
+            .unwrap();
             check();
             log.create_lane("worker", Some(&root)).unwrap();
             check();
@@ -2205,31 +2622,7 @@ mod tests {
     }
 
     #[test]
-    fn replayed_messages_share_the_immutable_file_source() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("session.jsonl");
-        let log = SessionStore::create(&path, header()).unwrap();
-        log.append_batch([
-            message_entry(Message::User(UserMessage::text("first", 1))),
-            message_entry(Message::User(UserMessage::text("second", 2))),
-        ])
-        .unwrap();
-        drop(log);
-
-        let reopened = SessionStore::open_handle(&path).unwrap();
-        let entries = reopened.branch_entries().unwrap();
-        let SessionEntry::Message(first) = entries[0].entry.as_ref() else {
-            panic!("expected message entry");
-        };
-        let SessionEntry::Message(second) = entries[1].entry.as_ref() else {
-            panic!("expected message entry");
-        };
-
-        assert!(first.message.shares_replay_source_with(&second.message));
-    }
-
-    #[test]
-    fn parallel_replay_preserves_order_shared_source_and_torn_tail_repair() {
+    fn parallel_replay_preserves_order_and_torn_tail_repair() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("large-session.jsonl");
         let log = SessionStore::create(&path, header()).unwrap();
@@ -2267,12 +2660,6 @@ mod tests {
                     if user.content.iter().any(|block| matches!(block,
                         pi_core::ContentBlock::Text(text) if text.text.starts_with("2047:"))))
         ));
-        let (SessionEntry::Message(first), SessionEntry::Message(last)) =
-            (entries[0].entry.as_ref(), entries[2_047].entry.as_ref())
-        else {
-            panic!("expected message entries");
-        };
-        assert!(first.message.shares_replay_source_with(&last.message));
         assert!(std::fs::read(&path).unwrap().ends_with(b"\n"));
     }
 
@@ -2447,7 +2834,7 @@ mod tests {
             "timestamp": 9,
             "futureField": {"keep": true}
         });
-        log.append_message(AgentMessage::custom(wire.clone()).unwrap())
+        log.append_message(AgentMessage::custom(crate::test_raw_json(wire.clone())).unwrap())
             .unwrap();
 
         let (_, document) = SessionStore::open(&path).unwrap();

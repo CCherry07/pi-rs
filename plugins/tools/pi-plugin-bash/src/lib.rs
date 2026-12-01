@@ -8,10 +8,10 @@ use async_trait::async_trait;
 use pi_core::{ContentBlock, TextContent, ToolCallId, ToolResult, ToolSpec, ToolUpdate};
 use pi_plugin::{Tool, ToolContext, ToolError, ToolUpdateSink};
 use pi_shell::{MAX_OUTPUT_BYTES, MAX_OUTPUT_LINES, ShellChunk, ShellRequest, TruncatedBy};
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 
 use pi_tool_support::with_prompt;
-use pi_tool_support::{execution, invalid, require_str, spec};
+use pi_tool_support::{execution, invalid, json_value, raw_json, require_str, spec};
 
 pub struct BashPlugin;
 pub struct BashTool;
@@ -94,7 +94,7 @@ impl Tool for BashTool {
         &self,
         context: ToolContext,
         _id: ToolCallId,
-        input: Value,
+        input: Arc<RawValue>,
         updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
         execute_shell_tool(&BashToolOptions::default(), None, context, input, updates).await
@@ -125,7 +125,7 @@ pub fn shell_tool_spec(
     if !expose_session_environment {
         tool.prompt_guidelines.clear();
     }
-    tool.output_schema = Some(json!({
+    tool.output_schema = Some(raw_json(json!({
         "type":"object", "properties":{
             "output":{"type":"string","description":"Combined stdout and stderr, possibly truncated"},
             "truncated":{"type":"boolean"},
@@ -133,7 +133,7 @@ pub fn shell_tool_spec(
             "full_output_error":{"type":"string","description":"Why the full output could not be saved, when truncated and saving failed"},
             "exit_code":{"type":"number"}, "wall_time_seconds":{"type":"number"}
         }, "required":["output","truncated","exit_code","wall_time_seconds"]
-    }));
+    })));
     tool.constrained_sampling = Some(pi_core::ConstrainedSampling::JsonSchema {
         strict: pi_core::ToolSchemaStrict::Prefer,
     });
@@ -154,7 +154,7 @@ impl Tool for ConfiguredBashTool {
         &self,
         context: ToolContext,
         _id: ToolCallId,
-        input: Value,
+        input: Arc<RawValue>,
         updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
         execute_shell_tool(&self.options, None, context, input, updates).await
@@ -167,9 +167,10 @@ pub async fn execute_shell_tool(
     options: &BashToolOptions,
     configuration: Option<pi_shell::ShellConfiguration>,
     context: ToolContext,
-    input: Value,
+    input: Arc<RawValue>,
     updates: ToolUpdateSink,
 ) -> Result<ToolResult, ToolError> {
+    let input = json_value(&input)?;
     let command = require_str(&input, "command")?;
     let timeout = match input.get("timeout") {
         None | Some(Value::Null) => None,
@@ -187,7 +188,7 @@ pub async fn execute_shell_tool(
             Some(Duration::from_secs_f64(seconds))
         }
     };
-    updates.send(ToolUpdate {
+    let _ = updates.send(ToolUpdate {
         content: Vec::new(),
         details: None,
     });
@@ -205,7 +206,7 @@ pub async fn execute_shell_tool(
             if let Ok(mut state) = callback_state.lock()
                 && let Some(snapshot) = state.push(&chunk.text)
             {
-                update_sink.send(ToolUpdate {
+                let _ = update_sink.send(ToolUpdate {
                     content: vec![ContentBlock::Text(TextContent::new(snapshot))],
                     details: None,
                 });
@@ -229,7 +230,7 @@ pub async fn execute_shell_tool(
             "(no output)"
         },
     );
-    updates.send(ToolUpdate {
+    let _ = updates.send(ToolUpdate {
         content: vec![ContentBlock::Text(TextContent::new(output.clone()))],
         details: details.clone(),
     });
@@ -279,7 +280,7 @@ pub async fn execute_shell_tool(
     }
     let mut tool_result = ToolResult::text(output);
     tool_result.details = details;
-    tool_result.structured_content = Some(structured_output);
+    tool_result.structured_content = Some(raw_json(structured_output));
     tool_result.is_error = exit_code != 0;
     Ok(tool_result)
 }
@@ -421,9 +422,9 @@ fn format_output(result: &pi_shell::ShellResult, empty_text: &str) -> String {
     output
 }
 
-fn bash_details(result: &pi_shell::ShellResult) -> Option<Value> {
+fn bash_details(result: &pi_shell::ShellResult) -> Option<Arc<RawValue>> {
     let truncation = result.truncation.as_ref()?;
-    Some(json!({
+    Some(raw_json(json!({
         "truncation": {
             "content": truncation.content,
             "truncated": true,
@@ -441,7 +442,7 @@ fn bash_details(result: &pi_shell::ShellResult) -> Option<Value> {
             "maxBytes": MAX_OUTPUT_BYTES,
         },
         "fullOutputPath": result.full_output_path,
-    }))
+    })))
 }
 
 fn format_size(bytes: usize) -> String {
@@ -462,6 +463,10 @@ mod tests {
         ModelsContextAccess, PluginContextEpoch, PluginContextResult, SessionContextAccess,
         UiContextAccess,
     };
+
+    fn decoded(value: &Arc<RawValue>) -> Value {
+        json_value(value).unwrap()
+    }
 
     struct SessionMetadata {
         file: Option<PathBuf>,
@@ -527,7 +532,7 @@ mod tests {
             let result = BashTool.execute(
                 context.clone(),
                 ToolCallId::new("environment"),
-                json!({"command":"printf '%s\\n' \"$PI_SESSION_ID\" \"$PI_SESSION_FILE\" \"$PI_PROVIDER\" \"$PI_MODEL\" \"$PI_REASONING_LEVEL\""}),
+                raw_json(json!({"command":"printf '%s\\n' \"$PI_SESSION_ID\" \"$PI_SESSION_FILE\" \"$PI_PROVIDER\" \"$PI_MODEL\" \"$PI_REASONING_LEVEL\""})),
                 updates,
             ).await.unwrap();
             let expected = format!(
@@ -587,7 +592,7 @@ mod tests {
             .execute(
                 ToolContext::standalone(dir.path().to_path_buf(), signal),
                 ToolCallId::new("1"),
-                json!({"command":"i=0; while [ $i -lt 10000 ]; do echo line-$i; i=$((i+1)); done"}),
+                raw_json(json!({"command":"i=0; while [ $i -lt 10000 ]; do echo line-$i; i=$((i+1)); done"})),
                 updates,
             )
             .await
@@ -598,16 +603,15 @@ mod tests {
         };
         assert!(text.contains("line-9999"));
         assert!(text.len() <= pi_shell::MAX_OUTPUT_BYTES + 300);
-        let full_output_path = result
-            .details
-            .as_ref()
-            .and_then(|details| details.get("fullOutputPath"))
+        let details = decoded(result.details.as_ref().unwrap());
+        let full_output_path = details
+            .get("fullOutputPath")
             .and_then(Value::as_str)
             .unwrap();
         let full_output = std::fs::read_to_string(full_output_path).unwrap();
         assert!(full_output.contains("line-0\n"));
         assert!(full_output.contains("line-9999\n"));
-        let structured = result.structured_content.as_ref().unwrap();
+        let structured = decoded(result.structured_content.as_ref().unwrap());
         assert_eq!(structured["output"], full_output);
         assert_eq!(structured["truncated"], false);
         assert!(structured.get("full_output_path").is_none());
@@ -623,7 +627,7 @@ mod tests {
             .execute(
                 ToolContext::standalone(dir.path().to_path_buf(), signal),
                 ToolCallId::new("1"),
-                json!({"command":"printf hello; printf error >&2; exit 7"}),
+                raw_json(json!({"command":"printf hello; printf error >&2; exit 7"})),
                 updates,
             )
             .await
@@ -636,7 +640,7 @@ mod tests {
         assert!(text.contains("error"));
         assert!(text.contains("code 7"));
         assert!(result.is_error);
-        let structured = result.structured_content.unwrap();
+        let structured = decoded(result.structured_content.as_ref().unwrap());
         assert_eq!(structured["exit_code"], 7);
         assert_eq!(structured["truncated"], false);
         assert!(
@@ -657,7 +661,7 @@ mod tests {
             .execute(
                 ToolContext::standalone(directory.path().into(), signal),
                 ToolCallId::new("simple"),
-                json!({"command":"echo 'test output'"}),
+                raw_json(json!({"command":"echo 'test output'"})),
                 updates,
             )
             .await
@@ -667,7 +671,10 @@ mod tests {
             ContentBlock::Text(text) if text.text == "test output\n"
         ));
         assert!(result.details.is_none());
-        assert_eq!(result.structured_content.as_ref().unwrap()["exit_code"], 0);
+        assert_eq!(
+            decoded(result.structured_content.as_ref().unwrap())["exit_code"],
+            0
+        );
     }
 
     #[tokio::test]
@@ -679,7 +686,7 @@ mod tests {
             .execute(
                 ToolContext::standalone(directory.path().into(), signal.clone()),
                 ToolCallId::new("failed"),
-                json!({"command":"echo out; exit 3"}),
+                raw_json(json!({"command":"echo out; exit 3"})),
                 updates,
             )
             .await
@@ -689,18 +696,16 @@ mod tests {
             &failed.content[0],
             ContentBlock::Text(text) if text.text == "out\n\n\nCommand exited with code 3"
         ));
-        assert_eq!(
-            failed.structured_content.as_ref().unwrap()["output"],
-            "out\n"
-        );
-        assert_eq!(failed.structured_content.as_ref().unwrap()["exit_code"], 3);
+        let failed_structured = decoded(failed.structured_content.as_ref().unwrap());
+        assert_eq!(failed_structured["output"], "out\n");
+        assert_eq!(failed_structured["exit_code"], 3);
 
         let (updates, _) = ToolUpdateSink::channel();
         let empty = BashTool
             .execute(
                 ToolContext::standalone(directory.path().into(), signal),
                 ToolCallId::new("empty"),
-                json!({"command":"true"}),
+                raw_json(json!({"command":"true"})),
                 updates,
             )
             .await
@@ -709,11 +714,9 @@ mod tests {
             &empty.content[0],
             ContentBlock::Text(text) if text.text == "(no output)"
         ));
-        assert_eq!(empty.structured_content.as_ref().unwrap()["output"], "");
-        assert_eq!(
-            empty.structured_content.as_ref().unwrap()["truncated"],
-            false
-        );
+        let empty_structured = decoded(empty.structured_content.as_ref().unwrap());
+        assert_eq!(empty_structured["output"], "");
+        assert_eq!(empty_structured["truncated"], false);
     }
 
     #[cfg(unix)]
@@ -722,8 +725,8 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let (_, signal) = AbortHandle::new();
         let (updates, _) = ToolUpdateSink::channel();
-        let result = BashTool.execute(ToolContext::standalone(directory.path().into(), signal), ToolCallId::new("large"), json!({"command":"printf head; head -c 1100000 /dev/zero | tr '\\0' x; printf tail"}), updates).await.unwrap();
-        let structured = result.structured_content.unwrap();
+        let result = BashTool.execute(ToolContext::standalone(directory.path().into(), signal), ToolCallId::new("large"), raw_json(json!({"command":"printf head; head -c 1100000 /dev/zero | tr '\\0' x; printf tail"})), updates).await.unwrap();
+        let structured = decoded(result.structured_content.as_ref().unwrap());
         let output = structured["output"].as_str().unwrap();
         assert_eq!(structured["truncated"], true);
         assert!(output.starts_with("head"));
@@ -745,7 +748,9 @@ mod tests {
                 .execute(
                     ToolContext::standalone(directory.path().into(), signal.clone()),
                     ToolCallId::new(format!("signal-{name}")),
-                    json!({"command":format!("printf 'before-kill\\n'; kill -{name} $$")}),
+                    raw_json(
+                        json!({"command":format!("printf 'before-kill\\n'; kill -{name} $$")}),
+                    ),
                     updates,
                 )
                 .await
@@ -756,7 +761,10 @@ mod tests {
                 ContentBlock::Text(text)
                     if text.text == format!("before-kill\n\n\nCommand exited with code {exit_code}")
             ));
-            assert_eq!(result.structured_content.unwrap()["exit_code"], exit_code);
+            assert_eq!(
+                decoded(result.structured_content.as_ref().unwrap())["exit_code"],
+                exit_code
+            );
         }
     }
 
@@ -769,7 +777,7 @@ mod tests {
             .execute(
                 ToolContext::standalone(dir.path().to_path_buf(), signal),
                 ToolCallId::new("1"),
-                json!({"command":""}),
+                raw_json(json!({"command":""})),
                 updates,
             )
             .await
@@ -779,10 +787,7 @@ mod tests {
         );
         assert!(result.details.is_none());
         assert_eq!(
-            BashTool
-                .spec()
-                .parameters
-                .pointer("/properties/timeout/type"),
+            decoded(&BashTool.spec().parameters).pointer("/properties/timeout/type"),
             Some(&Value::String("number".to_string()))
         );
     }
@@ -800,7 +805,7 @@ mod tests {
                 ToolCallId::new("background"),
                 // Builtins avoid making post-exit output depend on interpreter
                 // startup or spawning a sleep process before the 100ms grace.
-                json!({"command":"(: > started; i=0; while [ $i -lt 500 ]; do printf tick; j=0; while [ $j -lt 1000 ]; do j=$((j+1)); done; i=$((i+1)); done) & while [ ! -f started ]; do :; done; exit 7", "timeout":0.3}),
+                raw_json(json!({"command":"(: > started; i=0; while [ $i -lt 500 ]; do printf tick; j=0; while [ $j -lt 1000 ]; do j=$((j+1)); done; i=$((i+1)); done) & while [ ! -f started ]; do :; done; exit 7", "timeout":0.3})),
                 updates,
             ),
         )
@@ -831,7 +836,7 @@ mod tests {
             .execute(
                 ToolContext::standalone(directory.path().into(), signal),
                 ToolCallId::new("timeout"),
-                json!({"command":"sleep 1", "timeout":0.05}),
+                raw_json(json!({"command":"sleep 1", "timeout":0.05})),
                 updates,
             )
             .await
@@ -851,7 +856,7 @@ mod tests {
             .execute(
                 ToolContext::standalone(dir.path().to_path_buf(), signal),
                 ToolCallId::new("1"),
-                json!({"command":"sleep 1","timeout":0.05}),
+                raw_json(json!({"command":"sleep 1","timeout":0.05})),
                 updates,
             )
             .await
@@ -870,10 +875,10 @@ mod tests {
             .execute(
                 ToolContext::standalone(directory.path().into(), timeout_signal),
                 ToolCallId::new("timeout-output"),
-                json!({
+                raw_json(json!({
                     "command":"i=1; while [ $i -le 3000 ]; do echo $i; i=$((i+1)); done; sleep 30",
                     "timeout":0.5
-                }),
+                })),
                 updates,
             )
             .await
@@ -896,9 +901,9 @@ mod tests {
                 .execute(
                     ToolContext::standalone(cwd, abort_signal),
                     ToolCallId::new("abort-output"),
-                    json!({
+                    raw_json(json!({
                         "command":"i=1; while [ $i -le 3000 ]; do echo $i; i=$((i+1)); done; touch ready; sleep 30"
-                    }),
+                    })),
                     updates,
                 )
                 .await
@@ -931,7 +936,7 @@ mod tests {
             .execute(
                 ToolContext::standalone(missing_cwd.clone(), signal.clone()),
                 ToolCallId::new("cwd"),
-                json!({"command":"echo test"}),
+                raw_json(json!({"command":"echo test"})),
                 updates,
             )
             .await
@@ -949,7 +954,7 @@ mod tests {
         .execute(
             ToolContext::standalone(directory.path().into(), signal),
             ToolCallId::new("shell"),
-            json!({"command":"echo test"}),
+            raw_json(json!({"command":"echo test"})),
             updates,
         )
         .await
@@ -1005,7 +1010,7 @@ mod tests {
             .execute(
                 ToolContext::standalone(directory.path().into(), signal),
                 ToolCallId::new("cwd"),
-                json!({"command":"printf marker > ctx-cwd-marker"}),
+                raw_json(json!({"command":"printf marker > ctx-cwd-marker"})),
                 updates,
             )
             .await
@@ -1091,7 +1096,7 @@ console.log("child-exiting");
             BashTool.execute(
                 ToolContext::standalone(directory.path().into(), signal),
                 ToolCallId::new("windows-inherited-handles"),
-                json!({"command":command}),
+                raw_json(json!({"command":command})),
                 updates,
             ),
         )
@@ -1117,7 +1122,7 @@ console.log("child-exiting");
         .execute(
             ToolContext::standalone(dir.path().to_path_buf(), signal),
             ToolCallId::new("1"),
-            json!({"command":"printf '%s' \"$configured_value\""}),
+            raw_json(json!({"command":"printf '%s' \"$configured_value\""})),
             updates,
         )
         .await
@@ -1140,7 +1145,7 @@ console.log("child-exiting");
         .execute(
             ToolContext::standalone(directory.path().into(), signal),
             ToolCallId::new("prefix-output"),
-            json!({"command":"echo command-output"}),
+            raw_json(json!({"command":"echo command-output"})),
             updates,
         )
         .await
@@ -1164,7 +1169,7 @@ console.log("child-exiting");
         .execute(
             ToolContext::standalone(dir.path().to_path_buf(), signal),
             ToolCallId::new("1"),
-            json!({"command":"printf '%s' \"$0\""}),
+            raw_json(json!({"command":"printf '%s' \"$0\""})),
             updates,
         )
         .await

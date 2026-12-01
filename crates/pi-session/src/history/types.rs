@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use pi_core::{Usage, UsageCost};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_json::{Map, Value};
+use serde::{Deserialize, Serialize, de::DeserializeOwned, ser::SerializeMap};
+use serde_json::{Map, Value, value::RawValue};
 
 use super::projection::SessionContext;
 
@@ -57,7 +57,7 @@ pub enum HeaderKind {
     Header,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionHeader {
     pub kind: HeaderKind,
@@ -73,10 +73,22 @@ pub struct SessionHeader {
     pub parent_session_id: Option<String>,
     #[serde(
         default,
-        deserialize_with = "strict_optional::deserialize",
+        deserialize_with = "deserialize_present_raw_object",
         skip_serializing_if = "Option::is_none"
     )]
-    pub metadata: Option<Map<String, Value>>,
+    pub metadata: Option<Arc<RawValue>>,
+}
+
+impl PartialEq for SessionHeader {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind
+            && self.version == other.version
+            && self.id == other.id
+            && self.created_at == other.created_at
+            && self.cwd == other.cwd
+            && self.parent_session_id == other.parent_session_id
+            && optional_raw_eq(&self.metadata, &other.metadata)
+    }
 }
 
 const INITIAL_TOOL_SELECTION: &str = "pi-rs.initialToolSelection";
@@ -90,15 +102,11 @@ struct InitialToolSelection {
 
 impl SessionHeader {
     pub(crate) fn initial_active_tools(&self) -> Result<Option<Vec<String>>, HistoryError> {
-        let Some(value) = self
-            .metadata
-            .as_ref()
-            .and_then(|m| m.get(INITIAL_TOOL_SELECTION))
-        else {
+        let Some(value) = self.metadata_field(INITIAL_TOOL_SELECTION)? else {
             return Ok(None);
         };
         let selection: InitialToolSelection =
-            deserialize_json_value(value, "initial tool selection")?;
+            deserialize_raw_value(&value, "initial tool selection")?;
         if selection.schema_version != 1 {
             return Err(HistoryError::InvalidPayload(
                 "unsupported initial tool selection schemaVersion".into(),
@@ -107,18 +115,20 @@ impl SessionHeader {
         Ok(Some(selection.active_tool_names))
     }
 
-    pub(crate) fn set_initial_active_tools(&mut self, tools: Vec<String>) {
-        self.metadata.get_or_insert_with(Map::new).insert(
-            INITIAL_TOOL_SELECTION.into(),
-            pi_core::json::to_value_with_max_depth(
+    pub(crate) fn set_initial_active_tools(
+        &mut self,
+        tools: Vec<String>,
+    ) -> Result<(), HistoryError> {
+        self.set_metadata_field(
+            INITIAL_TOOL_SELECTION,
+            Some(serialize_raw_value(
                 &InitialToolSelection {
                     schema_version: 1,
                     active_tool_names: tools,
                 },
-                crate::history::SESSION_JSON_MAX_DEPTH,
-            )
-            .expect("initial tool selection contains only strings"),
-        );
+                "initial tool selection",
+            )?),
+        )
     }
 
     pub(crate) fn with_initial_tools(
@@ -133,19 +143,23 @@ impl SessionHeader {
 
     /// Reads a full saved workspace, falling back only when metadata is absent.
     pub fn workspace(&self) -> Result<pi_core::WorkspaceSpec, crate::history::HistoryError> {
-        let Some(value) = self
-            .metadata
-            .as_ref()
-            .and_then(|m| m.get("pi-rs.workspace"))
-        else {
+        let Some(value) = self.metadata_field("pi-rs.workspace")? else {
             return Ok(pi_core::WorkspaceSpec::from_cwd(&self.cwd));
         };
-        if value.get("schemaVersion").and_then(Value::as_u64) != Some(1) {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct WorkspaceMetadataHead {
+            schema_version: u32,
+        }
+        if deserialize_raw_value::<WorkspaceMetadataHead>(&value, "workspace metadata")?
+            .schema_version
+            != 1
+        {
             return Err(crate::history::HistoryError::InvalidPayload(
                 "unsupported workspace schemaVersion".into(),
             ));
         }
-        let spec: pi_core::WorkspaceSpec = deserialize_json_value(value, "workspace metadata")?;
+        let spec: pi_core::WorkspaceSpec = deserialize_raw_value(&value, "workspace metadata")?;
         if spec.cwd() != self.cwd {
             return Err(crate::history::HistoryError::InvalidPayload(
                 "workspace executionDir disagrees with session cwd".into(),
@@ -163,16 +177,13 @@ impl SessionHeader {
                 "workspace executionDir disagrees with session cwd".into(),
             ));
         }
-        let mut value = pi_core::json::to_value_with_max_depth(
-            workspace,
-            crate::history::SESSION_JSON_MAX_DEPTH,
-        )
-        .map_err(|error| crate::history::HistoryError::InvalidPayload(error.to_string()))?;
+        let mut value = serde_json::to_value(workspace)
+            .map_err(|error| crate::history::HistoryError::InvalidPayload(error.to_string()))?;
         value["schemaVersion"] = Value::from(1);
-        self.metadata
-            .get_or_insert_with(Map::new)
-            .insert("pi-rs.workspace".into(), value);
-        Ok(())
+        self.set_metadata_field(
+            "pi-rs.workspace",
+            Some(serialize_raw_value(&value, "workspace metadata")?),
+        )
     }
 
     pub fn new(id: impl Into<String>, cwd: impl Into<PathBuf>) -> Self {
@@ -186,19 +197,159 @@ impl SessionHeader {
             metadata: None,
         }
     }
+
+    pub(crate) fn metadata_from_map(
+        metadata: Option<Map<String, Value>>,
+    ) -> Result<Option<Arc<RawValue>>, HistoryError> {
+        metadata
+            .map(|metadata| serialize_raw_value(&metadata, "session metadata"))
+            .transpose()
+    }
+
+    pub(crate) fn set_metadata_value<T: Serialize>(
+        &mut self,
+        key: &str,
+        value: Option<&T>,
+    ) -> Result<(), HistoryError> {
+        Self::update_metadata_value(&mut self.metadata, key, value)
+    }
+
+    pub(crate) fn update_metadata_value<T: Serialize>(
+        metadata: &mut Option<Arc<RawValue>>,
+        key: &str,
+        value: Option<&T>,
+    ) -> Result<(), HistoryError> {
+        let value = value
+            .map(|value| serialize_raw_value(value, "session metadata value"))
+            .transpose()?;
+        Self::update_metadata_field(metadata, key, value)
+    }
+
+    fn metadata_field(&self, key: &str) -> Result<Option<Arc<RawValue>>, HistoryError> {
+        let Some(metadata) = &self.metadata else {
+            return Ok(None);
+        };
+        let fields: RawObject = deserialize_raw_value(metadata, "session metadata")?;
+        Ok(fields
+            .0
+            .into_iter()
+            .find_map(|(name, value)| (name == key).then_some(value)))
+    }
+
+    fn set_metadata_field(
+        &mut self,
+        key: &str,
+        value: Option<Arc<RawValue>>,
+    ) -> Result<(), HistoryError> {
+        Self::update_metadata_field(&mut self.metadata, key, value)
+    }
+
+    fn update_metadata_field(
+        metadata: &mut Option<Arc<RawValue>>,
+        key: &str,
+        value: Option<Arc<RawValue>>,
+    ) -> Result<(), HistoryError> {
+        let was_present = metadata.is_some();
+        let mut fields: RawObject = metadata
+            .as_deref()
+            .map(|metadata| deserialize_raw_value(metadata, "session metadata"))
+            .transpose()?
+            .unwrap_or_default();
+        fields.0.retain(|(name, _)| name != key);
+        if let Some(value) = value {
+            fields.0.push((key.to_string(), value));
+        } else if !was_present {
+            return Ok(());
+        }
+        *metadata = Some(serialize_raw_value(&fields, "session metadata")?);
+        Ok(())
+    }
 }
 
-fn deserialize_json_value<T: DeserializeOwned>(
-    value: &Value,
+fn deserialize_raw_value<T: DeserializeOwned>(
+    value: &RawValue,
     description: &str,
 ) -> Result<T, HistoryError> {
-    let encoded =
-        pi_core::json::to_vec_with_max_depth(value, crate::history::SESSION_JSON_MAX_DEPTH)
-            .map_err(|error| {
-                HistoryError::InvalidPayload(format!("invalid {description}: {error}"))
-            })?;
-    pi_core::json::from_slice_with_max_depth(&encoded, crate::history::SESSION_JSON_MAX_DEPTH)
+    let mut deserializer = serde_json::Deserializer::from_str(value.get());
+    deserializer.disable_recursion_limit();
+    let value = T::deserialize(serde_stacker::Deserializer::new(&mut deserializer))
+        .map_err(|error| HistoryError::InvalidPayload(format!("invalid {description}: {error}")))?;
+    deserializer
+        .end()
+        .map_err(|error| HistoryError::InvalidPayload(format!("invalid {description}: {error}")))?;
+    Ok(value)
+}
+
+fn serialize_raw_value<T: Serialize + ?Sized>(
+    value: &T,
+    description: &str,
+) -> Result<Arc<RawValue>, HistoryError> {
+    serde_json::value::to_raw_value(value)
+        .map(Arc::from)
         .map_err(|error| HistoryError::InvalidPayload(format!("invalid {description}: {error}")))
+}
+
+#[derive(Default)]
+struct RawObject(Vec<(String, Arc<RawValue>)>);
+
+impl<'de> Deserialize<'de> for RawObject {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = RawObject;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut fields = Vec::<(String, Arc<RawValue>)>::new();
+                while let Some((key, value)) = map.next_entry::<String, Arc<RawValue>>()? {
+                    if let Some((_, previous)) = fields.iter_mut().find(|(name, _)| *name == key) {
+                        *previous = value;
+                    } else {
+                        fields.push((key, value));
+                    }
+                }
+                Ok(RawObject(fields))
+            }
+        }
+
+        deserializer.deserialize_map(Visitor)
+    }
+}
+
+impl Serialize for RawObject {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (key, value) in &self.0 {
+            map.serialize_entry(key, value)?;
+        }
+        map.end()
+    }
+}
+
+fn deserialize_present_raw_object<'de, D>(
+    deserializer: D,
+) -> Result<Option<Arc<RawValue>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Arc::<RawValue>::deserialize(deserializer)?;
+    if pi_core::json::raw_value_kind(&value) != pi_core::json::JsonKind::Object {
+        return Err(serde::de::Error::custom("expected a JSON object"));
+    }
+    Ok(Some(value))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -209,7 +360,7 @@ pub enum OperationKind {
     Navigation,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(
     tag = "kind",
     rename_all = "snake_case",
@@ -222,7 +373,8 @@ pub enum OperationIntent {
         #[serde(skip_serializing_if = "Option::is_none")]
         system_prompt_override: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        resume_data: Option<HashMap<String, Value>>,
+        #[serde(default, deserialize_with = "deserialize_optional_raw_object")]
+        resume_data: Option<Arc<RawValue>>,
     },
     Compaction {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -239,6 +391,65 @@ pub enum OperationIntent {
         #[serde(skip_serializing_if = "Option::is_none")]
         summary_entry_id: Option<String>,
     },
+}
+
+impl PartialEq for OperationIntent {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Run {
+                    original_prompt: left_prompt,
+                    initial_messages: left_messages,
+                    system_prompt_override: left_override,
+                    resume_data: left_resume,
+                },
+                Self::Run {
+                    original_prompt: right_prompt,
+                    initial_messages: right_messages,
+                    system_prompt_override: right_override,
+                    resume_data: right_resume,
+                },
+            ) => {
+                left_prompt == right_prompt
+                    && left_messages == right_messages
+                    && left_override == right_override
+                    && optional_raw_eq(left_resume, right_resume)
+            }
+            (
+                Self::Compaction {
+                    custom_instructions: left_instructions,
+                    result_entry_id: left_result,
+                },
+                Self::Compaction {
+                    custom_instructions: right_instructions,
+                    result_entry_id: right_result,
+                },
+            ) => left_instructions == right_instructions && left_result == right_result,
+            (
+                Self::Navigation {
+                    target_id: left_target,
+                    summarize: left_summarize,
+                    custom_instructions: left_instructions,
+                    label: left_label,
+                    summary_entry_id: left_summary,
+                },
+                Self::Navigation {
+                    target_id: right_target,
+                    summarize: right_summarize,
+                    custom_instructions: right_instructions,
+                    label: right_label,
+                    summary_entry_id: right_summary,
+                },
+            ) => {
+                left_target == right_target
+                    && left_summarize == right_summarize
+                    && left_instructions == right_instructions
+                    && left_label == right_label
+                    && left_summary == right_summary
+            }
+            _ => false,
+        }
+    }
 }
 
 impl OperationIntent {
@@ -332,7 +543,7 @@ impl From<&Usage> for SessionUsage {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(
     tag = "cause",
     rename_all = "snake_case",
@@ -378,8 +589,119 @@ pub enum UsageAttribution {
         #[serde(skip_serializing_if = "Option::is_none")]
         entry_id: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        details: Option<Value>,
+        details: Option<Arc<RawValue>>,
     },
+}
+
+impl PartialEq for UsageAttribution {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Assistant {
+                    run_id: left_run,
+                    entry_id: left_entry,
+                    attempt: left_attempt,
+                    stop_reason: left_reason,
+                },
+                Self::Assistant {
+                    run_id: right_run,
+                    entry_id: right_entry,
+                    attempt: right_attempt,
+                    stop_reason: right_reason,
+                },
+            )
+            | (
+                Self::Compaction {
+                    run_id: left_run,
+                    entry_id: left_entry,
+                    attempt: left_attempt,
+                    stop_reason: left_reason,
+                },
+                Self::Compaction {
+                    run_id: right_run,
+                    entry_id: right_entry,
+                    attempt: right_attempt,
+                    stop_reason: right_reason,
+                },
+            )
+            | (
+                Self::BranchSummary {
+                    run_id: left_run,
+                    entry_id: left_entry,
+                    attempt: left_attempt,
+                    stop_reason: left_reason,
+                },
+                Self::BranchSummary {
+                    run_id: right_run,
+                    entry_id: right_entry,
+                    attempt: right_attempt,
+                    stop_reason: right_reason,
+                },
+            )
+            | (
+                Self::DeferredFetch {
+                    run_id: left_run,
+                    entry_id: left_entry,
+                    attempt: left_attempt,
+                    stop_reason: left_reason,
+                },
+                Self::DeferredFetch {
+                    run_id: right_run,
+                    entry_id: right_entry,
+                    attempt: right_attempt,
+                    stop_reason: right_reason,
+                },
+            ) => {
+                left_run == right_run
+                    && left_entry == right_entry
+                    && left_attempt == right_attempt
+                    && left_reason == right_reason
+            }
+            (
+                Self::Tool {
+                    run_id: left_run,
+                    entry_id: left_entry,
+                    tool_call_id: left_call,
+                },
+                Self::Tool {
+                    run_id: right_run,
+                    entry_id: right_entry,
+                    tool_call_id: right_call,
+                },
+            ) => left_run == right_run && left_entry == right_entry && left_call == right_call,
+            (
+                Self::Hook {
+                    run_id: left_run,
+                    entry_id: left_entry,
+                },
+                Self::Hook {
+                    run_id: right_run,
+                    entry_id: right_entry,
+                },
+            ) => left_run == right_run && left_entry == right_entry,
+            (
+                Self::Adjustment {
+                    run_id: left_run,
+                    entry_id: left_entry,
+                    details: left_details,
+                },
+                Self::Adjustment {
+                    run_id: right_run,
+                    entry_id: right_entry,
+                    details: right_details,
+                },
+            ) => {
+                left_run == right_run
+                    && left_entry == right_entry
+                    && match (left_details, right_details) {
+                        (Some(left), Some(right)) => left.get() == right.get(),
+                        (None, None) => true,
+                        _ => false,
+                    }
+            }
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -390,7 +712,7 @@ pub struct UsageRecord {
     pub attribution: UsageAttribution,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(
     tag = "type",
     rename_all = "snake_case",
@@ -424,7 +746,8 @@ pub enum LaneRecordEntry {
         tool_index: usize,
         tool_call_id: String,
         tool_name: String,
-        effective_args: Map<String, Value>,
+        #[serde(deserialize_with = "deserialize_raw_object")]
+        effective_args: Arc<RawValue>,
         result_entry_id: String,
         replay: ToolReplay,
     },
@@ -444,6 +767,163 @@ pub enum LaneRecordEntry {
         target: ProvisionedEntry,
     },
     Usage(UsageRecord),
+}
+
+impl PartialEq for LaneRecordEntry {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::OperationStarted {
+                    source_leaf_id: left_source,
+                    intent: left_intent,
+                },
+                Self::OperationStarted {
+                    source_leaf_id: right_source,
+                    intent: right_intent,
+                },
+            ) => left_source == right_source && left_intent == right_intent,
+            (Self::AbortRequested { run_id: left }, Self::AbortRequested { run_id: right }) => {
+                left == right
+            }
+            (
+                Self::OperationFinished {
+                    run_id: left_run,
+                    outcome: left_outcome,
+                    error: left_error,
+                },
+                Self::OperationFinished {
+                    run_id: right_run,
+                    outcome: right_outcome,
+                    error: right_error,
+                },
+            ) => {
+                left_run == right_run && left_outcome == right_outcome && left_error == right_error
+            }
+            (
+                Self::StepAttempt {
+                    run_id: left_run,
+                    step: left_step,
+                    attempt: left_attempt,
+                    result_entry_id: left_result,
+                    compaction_reason: left_reason,
+                },
+                Self::StepAttempt {
+                    run_id: right_run,
+                    step: right_step,
+                    attempt: right_attempt,
+                    result_entry_id: right_result,
+                    compaction_reason: right_reason,
+                },
+            ) => {
+                left_run == right_run
+                    && left_step == right_step
+                    && left_attempt == right_attempt
+                    && left_result == right_result
+                    && left_reason == right_reason
+            }
+            (
+                Self::ToolStarted {
+                    run_id: left_run,
+                    assistant_entry_id: left_assistant,
+                    tool_index: left_index,
+                    tool_call_id: left_call,
+                    tool_name: left_name,
+                    effective_args: left_args,
+                    result_entry_id: left_result,
+                    replay: left_replay,
+                },
+                Self::ToolStarted {
+                    run_id: right_run,
+                    assistant_entry_id: right_assistant,
+                    tool_index: right_index,
+                    tool_call_id: right_call,
+                    tool_name: right_name,
+                    effective_args: right_args,
+                    result_entry_id: right_result,
+                    replay: right_replay,
+                },
+            ) => {
+                left_run == right_run
+                    && left_assistant == right_assistant
+                    && left_index == right_index
+                    && left_call == right_call
+                    && left_name == right_name
+                    && left_args.get() == right_args.get()
+                    && left_result == right_result
+                    && left_replay == right_replay
+            }
+            (
+                Self::QueueEnqueued {
+                    queue: left_queue,
+                    run_id: left_run,
+                    target: left_target,
+                },
+                Self::QueueEnqueued {
+                    queue: right_queue,
+                    run_id: right_run,
+                    target: right_target,
+                },
+            ) => left_queue == right_queue && left_run == right_run && left_target == right_target,
+            (
+                Self::QueueCancelled {
+                    run_id: left_run,
+                    entry_id: left_entry,
+                },
+                Self::QueueCancelled {
+                    run_id: right_run,
+                    entry_id: right_entry,
+                },
+            ) => left_run == right_run && left_entry == right_entry,
+            (
+                Self::WriteDeferred {
+                    run_id: left_run,
+                    target: left_target,
+                },
+                Self::WriteDeferred {
+                    run_id: right_run,
+                    target: right_target,
+                },
+            ) => left_run == right_run && left_target == right_target,
+            (Self::Usage(left), Self::Usage(right)) => left == right,
+            _ => false,
+        }
+    }
+}
+
+fn deserialize_optional_raw_object<'de, D>(
+    deserializer: D,
+) -> Result<Option<Arc<RawValue>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<Arc<RawValue>>::deserialize(deserializer)?
+        .map(validate_raw_object)
+        .transpose()
+}
+
+fn deserialize_raw_object<'de, D>(deserializer: D) -> Result<Arc<RawValue>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    validate_raw_object(Arc::<RawValue>::deserialize(deserializer)?)
+}
+
+fn validate_raw_object<E>(value: Arc<RawValue>) -> Result<Arc<RawValue>, E>
+where
+    E: serde::de::Error,
+{
+    if pi_core::json::raw_value_kind(&value) != pi_core::json::JsonKind::Object {
+        return Err(E::custom("expected a JSON object"));
+    }
+    Ok(value)
+}
+
+fn optional_raw_eq(left: &Option<Arc<RawValue>>, right: &Option<Arc<RawValue>>) -> bool {
+    match (left, right) {
+        (Some(left), Some(right)) => left.get() == right.get(),
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 impl LaneRecordEntry {
@@ -548,7 +1028,7 @@ pub enum SessionFact {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(
     tag = "kind",
     rename_all = "snake_case",
@@ -568,7 +1048,6 @@ pub enum SessionMutation {
     Lane {
         seq: u64,
         lane: String,
-        #[serde(deserialize_with = "required_nullable::deserialize")]
         leaf_id: Option<String>,
     },
     Fact {
@@ -576,6 +1055,13 @@ pub enum SessionMutation {
         #[serde(flatten)]
         fact: SessionFact,
     },
+}
+
+impl<'de> Deserialize<'de> for SessionMutation {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = Arc::<RawValue>::deserialize(deserializer)?;
+        crate::history::journal::decode_mutation_raw(raw).map_err(serde::de::Error::custom)
+    }
 }
 
 impl SessionMutation {
@@ -699,7 +1185,7 @@ pub struct SessionTranscript {
     pub usage: Usage,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JsonlSessionMetadata {
     pub id: String,
     pub created_at: i64,
@@ -708,7 +1194,20 @@ pub struct JsonlSessionMetadata {
     pub modified_at: f64,
     pub source_format: u32,
     pub parent_session_id: Option<String>,
-    pub metadata: Option<Map<String, Value>>,
+    pub metadata: Option<Arc<RawValue>>,
+}
+
+impl PartialEq for JsonlSessionMetadata {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.created_at == other.created_at
+            && self.cwd == other.cwd
+            && self.path == other.path
+            && self.modified_at == other.modified_at
+            && self.source_format == other.source_format
+            && self.parent_session_id == other.parent_session_id
+            && optional_raw_eq(&self.metadata, &other.metadata)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -749,7 +1248,7 @@ mod tests {
             created_at: 1_700_000_000_000,
             cwd: "/workspace/project".into(),
             parent_session_id: Some("parent".to_string()),
-            metadata: Some(serde_json::from_value(json!({"owner": "agent"})).unwrap()),
+            metadata: Some(crate::test_raw_json(json!({"owner": "agent"}))),
         };
         assert_eq!(
             serde_json::to_value(header).unwrap(),
@@ -773,8 +1272,9 @@ mod tests {
                 timestamp_ms: 1_700_000_000_123,
                 entry: Arc::new(SessionEntry::Custom(CustomEntry {
                     custom_type: "note".to_string(),
-                    data: Some(json!({"text": "hello"})),
+                    data: Some(crate::test_raw_json(json!({"text": "hello"}))),
                 })),
+                raw: None,
             }),
         };
         assert_eq!(
@@ -823,16 +1323,20 @@ mod tests {
             })
         );
 
-        let legacy_numeric: SessionMutation = serde_json::from_value(json!({
-            "kind": "entry",
-            "lane": "main",
-            "type": "custom",
-            "id": "legacy-entry",
-            "seq": 4,
-            "parentId": null,
-            "timestamp": 1_700_000_000_125_i64,
-            "customType": "legacy"
-        }))
+        let legacy_numeric: SessionMutation = serde_json::from_str(
+            &json!({
+                "kind": "entry",
+                "lane": "main",
+                "type": "custom",
+                "id": "legacy-entry",
+                "seq": 4,
+                "parentId": null,
+                "timestamp": 1_700_000_000_125_i64,
+                "customType": "legacy",
+                "data": {"text": "hello"}
+            })
+            .to_string(),
+        )
         .unwrap();
         let SessionMutation::Entry { record, .. } = legacy_numeric else {
             panic!("expected entry mutation");
@@ -851,25 +1355,16 @@ mod tests {
 
     #[test]
     fn decodes_typescript_user_string_content_and_v4_message_entry() {
-        let mutation: SessionMutation = serde_json::from_value(json!({
-            "kind": "entry",
-            "lane": "main",
-            "type": "message",
-            "id": "message",
-            "seq": 1,
-            "parentId": null,
-            "timestamp": 10,
-            "message": {"role": "user", "content": "hello", "timestamp": 9}
-        }))
-        .unwrap();
-        let SessionMutation::Entry { record, .. } = mutation else {
-            panic!("expected entry mutation")
-        };
-        let SessionEntry::Message(message) = record.entry.as_ref() else {
-            panic!("expected message entry")
-        };
+        fn decode(value: &serde_json::Value) -> AgentMessage {
+            let encoded = serde_json::to_vec(value).unwrap();
+            serde_json::from_slice(&encoded).unwrap()
+        }
+
+        let message = decode(&json!({
+            "role": "user", "content": "hello", "timestamp": 9
+        }));
         assert!(matches!(
-            message.message.as_standard(),
+            message.as_standard(),
             Some(Message::User(UserMessage { content, timestamp_ms: 9 })) if content.len() == 1
         ));
 
@@ -881,7 +1376,7 @@ mod tests {
             "details": {"source": "plugin"},
             "timestamp": 11
         });
-        let decoded: AgentMessage = serde_json::from_value(extension.clone()).unwrap();
+        let decoded = decode(&extension);
         assert_eq!(decoded.role(), "custom");
         assert_eq!(serde_json::to_value(decoded).unwrap(), extension);
 
@@ -891,7 +1386,7 @@ mod tests {
             "timestamp": 12,
             "futureField": {"preserved": true}
         });
-        let decoded: AgentMessage = serde_json::from_value(future_standard.clone()).unwrap();
+        let decoded = decode(&future_standard);
         assert!(matches!(decoded.as_standard(), Some(Message::User(_))));
         assert_eq!(serde_json::to_value(decoded).unwrap(), future_standard);
     }
@@ -904,15 +1399,18 @@ mod tests {
             (json!("1970-01-01T00:00:00.123Z"), 123),
             (json!("1970-01-01T01:00:00+01:00"), 0),
         ] {
-            let mutation: SessionMutation = serde_json::from_value(json!({
-                "kind": "entry",
-                "type": "custom",
-                "id": "timestamp-entry",
-                "seq": 1,
-                "parentId": null,
-                "timestamp": timestamp,
-                "customType": "timestamp-test"
-            }))
+            let mutation: SessionMutation = serde_json::from_str(
+                &json!({
+                    "kind": "entry",
+                    "type": "custom",
+                    "id": "timestamp-entry",
+                    "seq": 1,
+                    "parentId": null,
+                    "timestamp": timestamp,
+                    "customType": "timestamp-test"
+                })
+                .to_string(),
+            )
             .unwrap();
             let SessionMutation::Entry { record, .. } = mutation else {
                 panic!("expected entry mutation");

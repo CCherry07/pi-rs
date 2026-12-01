@@ -22,7 +22,27 @@ use pi_plugin::{
 };
 use pi_plugin_codemode::{CodemodeOptions, ConfiguredCodemodePlugin};
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
+
+fn raw(value: Value) -> Arc<RawValue> {
+    pi_core::json::parse_raw_value(&serde_json::to_vec(&value).unwrap()).unwrap()
+}
+
+fn deserialize<T>(bytes: &[u8]) -> T
+where
+    T: for<'de> Deserialize<'de>,
+{
+    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
+    deserializer.disable_recursion_limit();
+    let value = T::deserialize(serde_stacker::Deserializer::new(&mut deserializer)).unwrap();
+    deserializer.end().unwrap();
+    value
+}
+
+fn value(raw: &RawValue) -> Value {
+    deserialize(raw.get().as_bytes())
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -79,18 +99,21 @@ impl NestedToolExecutor for Executor {
     async fn execute(
         &self,
         name: &str,
-        arguments: Value,
+        arguments: Arc<RawValue>,
         _signal: AbortSignal,
     ) -> Result<NestedToolResult, ToolError> {
         let id = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+        let arguments = value(&arguments);
         let (result, structured_content) = match name {
             "structured" | "deep_roundtrip" => (
                 ToolResult::text("structured fallback"),
-                Some(json!({"value":arguments.get("value").unwrap_or(&Value::Null)})),
+                Some(raw(
+                    json!({"value":arguments.get("value").unwrap_or(&Value::Null)}),
+                )),
             ),
             "structured_fail" => (
                 ToolResult::error("structured failure"),
-                Some(json!({"isError":true})),
+                Some(raw(json!({"isError":true}))),
             ),
             "fail" => (ToolResult::error("tool rejected"), None),
             _ => (
@@ -251,6 +274,7 @@ fn normalize_result(result: ToolResult, case: &Case) -> Value {
         }
     }
     let details = result.details.expect("codemode must return details");
+    let details = value(&details);
     let calls = details["calls"]
         .as_array()
         .unwrap()
@@ -287,11 +311,7 @@ fn normalize_result(result: ToolResult, case: &Case) -> Value {
 
 #[tokio::test]
 async fn current_codemode_behavior() {
-    let fixture: Fixture = pi_core::json::from_str_with_max_depth(
-        include_str!("fixtures/current-behavior.json"),
-        1024,
-    )
-    .unwrap();
+    let fixture: Fixture = deserialize(include_bytes!("fixtures/current-behavior.json"));
     assert_eq!(fixture.oracle_revision.len(), 40);
     assert!(
         fixture
@@ -315,8 +335,8 @@ async fn current_codemode_behavior() {
                         name: tool.name.clone(),
                         label: tool.name.clone(),
                         description: tool.description.clone(),
-                        parameters: tool.parameters.clone(),
-                        output_schema: tool.output_schema.clone(),
+                        parameters: raw(tool.parameters.clone()),
+                        output_schema: tool.output_schema.clone().map(raw),
                         constrained_sampling: None,
                         execution_mode: ToolExecutionMode::Parallel,
                         prompt_snippet: None,
@@ -367,7 +387,7 @@ async fn current_codemode_behavior() {
             tool.execute(
                 context,
                 ToolCallId::new("oracle"),
-                input,
+                raw(input),
                 ToolUpdateSink::channel().0,
             ),
         )

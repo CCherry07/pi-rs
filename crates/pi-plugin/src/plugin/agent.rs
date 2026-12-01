@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::value::RawValue;
 
 use super::boundary::*;
 use super::diagnostics::{PluginDiagnostic, PluginDiagnosticSink, PluginError};
@@ -316,18 +316,18 @@ pub struct MessageEndPatch {
     pub message: Option<Message>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct ToolExecutionStartEvent {
     pub tool_call_id: ToolCallId,
     pub tool_name: String,
-    pub args: Value,
+    pub args: Arc<RawValue>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct ToolExecutionUpdateEvent {
     pub tool_call_id: ToolCallId,
     pub tool_name: String,
-    pub args: Value,
+    pub args: Arc<RawValue>,
     pub partial_result: ToolResult,
 }
 
@@ -367,15 +367,15 @@ pub trait ContextHookBatch: Send + Sync {
 pub struct ToolCallEvent {
     pub assistant_message: AssistantMessage,
     pub tool_call: ToolCall,
-    pub validated_args: Value,
+    pub validated_args: Arc<RawValue>,
     pub context: Arc<crate::AgentContext>,
     /// The owning call for nested execution; absent for model-issued calls.
     pub parent_tool_call_id: Option<ToolCallId>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default)]
 pub struct ToolCallPatch {
-    pub arguments: Option<Value>,
+    pub arguments: Option<Arc<RawValue>>,
     pub block: Option<ToolCallBlock>,
 }
 
@@ -389,7 +389,7 @@ pub struct ToolCallBlock {
 pub struct ToolResultEvent {
     pub assistant_message: AssistantMessage,
     pub tool_call: ToolCall,
-    pub validated_args: Value,
+    pub validated_args: Arc<RawValue>,
     pub result: ToolResult,
     pub context: Arc<crate::AgentContext>,
     /// The run's abort signal settled this call before its tool returned, so
@@ -400,12 +400,12 @@ pub struct ToolResultEvent {
     pub parent_tool_call_id: Option<ToolCallId>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default)]
 pub struct ToolResultPatch {
     pub content: Option<Vec<ContentBlock>>,
     /// Replacing content without this field drops potentially stale structured output.
-    pub structured_content: Option<Value>,
-    pub details: Option<Value>,
+    pub structured_content: Option<Arc<RawValue>>,
+    pub details: Option<Arc<RawValue>>,
     pub usage: Option<Usage>,
     pub added_tool_names: Option<Vec<String>>,
     pub is_error: Option<bool>,
@@ -1284,7 +1284,7 @@ impl PluginDriver {
         cwd: &std::path::Path,
         signal: &AbortSignal,
         event: ToolResultEvent,
-    ) -> ToolResult {
+    ) -> std::result::Result<ToolResult, PluginError> {
         let mut result = event.result;
         for registered in self.interested_plugins(AgentHook::ToolResult) {
             let current_event = ToolResultEvent {
@@ -1308,7 +1308,7 @@ impl PluginDriver {
                 Err(error) => self.record_error(registered, AgentHook::ToolResult, error),
             }
         }
-        result
+        Ok(result)
     }
 }
 

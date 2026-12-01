@@ -28,7 +28,7 @@ const DEFAULT_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 #[derive(Debug)]
 pub(crate) enum StdioDiagnostic {
     Oversized,
-    Malformed(String),
+    Malformed(#[allow(dead_code)] String),
     Incomplete,
 }
 
@@ -46,10 +46,6 @@ pub(crate) struct StdioLineDecoder {
 }
 
 impl StdioLineDecoder {
-    pub(crate) fn new() -> Self {
-        Self::with_limit(DEFAULT_MAX_LINE_BYTES)
-    }
-
     pub(crate) fn with_limit(limit: usize) -> Self {
         assert!(limit > 0, "MCP stdio line limit must be non-zero");
         Self {
@@ -170,6 +166,7 @@ impl StdioTransport {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn with_close_timeout(mut self, timeout: Duration) -> Self {
         self.close_timeout = timeout;
         self
@@ -185,17 +182,20 @@ impl StdioTransport {
         self
     }
 
+    #[cfg(test)]
     pub(crate) fn with_inherit_env(mut self, inherit_env: bool) -> Self {
         self.inherit_env = inherit_env;
         self
     }
 
+    #[cfg(test)]
     pub(crate) fn with_max_line_bytes(mut self, max_line_bytes: usize) -> Self {
         assert!(max_line_bytes > 0, "MCP stdio line limit must be non-zero");
         self.max_line_bytes = max_line_bytes;
         self
     }
 
+    #[cfg(test)]
     pub(crate) fn with_diagnostics(mut self, diagnostics: DiagnosticSink) -> Self {
         self.diagnostics = Some(diagnostics);
         self
@@ -206,6 +206,7 @@ impl StdioTransport {
         self
     }
 
+    #[cfg(test)]
     pub(crate) fn with_started(mut self, started: oneshot::Sender<u32>) -> Self {
         self.started = Some(started);
         self

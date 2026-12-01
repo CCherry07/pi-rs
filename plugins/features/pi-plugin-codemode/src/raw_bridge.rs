@@ -1,121 +1,39 @@
 use std::fmt::{Display, Formatter};
-use std::time::Duration;
+use std::sync::Arc;
 
-use pi_core::json::{JsonBudget, JsonDocument, JsonPolicy, JsonWriter};
-use serde_json::{Map, Value};
+use pi_core::json::parse_raw_value;
+use serde::Serialize;
+use serde_json::value::RawValue;
 
-use crate::store::transaction::{CodemodeStore, StoreWrites};
-
-const MIB: u64 = 1024 * 1024;
-
-static VALUE: JsonPolicy = JsonPolicy::new(
-    "codemode raw bridge value",
-    512 * MIB,
-    512 * MIB,
-    Duration::from_secs(10),
-);
-static STORE_VALUE: JsonPolicy = JsonPolicy::new(
-    "codemode raw bridge stored value",
-    786_432,
-    786_432,
-    Duration::from_secs(10),
-);
-static SINGLE_INPUT_FRAME: JsonPolicy = JsonPolicy::new(
-    "codemode raw bridge single-input frame",
-    528 * MIB,
-    528 * MIB,
-    Duration::from_secs(10),
-);
-static RESULT_HOOK_FRAME: JsonPolicy = JsonPolicy::new(
-    "codemode raw bridge result-hook frame",
-    1_040 * MIB,
-    1_040 * MIB,
-    Duration::from_secs(10),
-);
-
-#[derive(Clone, Copy)]
-pub(crate) struct RawBridgePolicies {
-    value: &'static JsonPolicy,
-    store_value: &'static JsonPolicy,
-    single_input_frame: &'static JsonPolicy,
-    result_hook_frame: &'static JsonPolicy,
-}
-
-impl RawBridgePolicies {
-    const CURRENT: Self = Self {
-        value: &VALUE,
-        store_value: &STORE_VALUE,
-        single_input_frame: &SINGLE_INPUT_FRAME,
-        result_hook_frame: &RESULT_HOOK_FRAME,
-    };
-
-    #[cfg(test)]
-    pub(crate) const fn injected(
-        value: &'static JsonPolicy,
-        store_value: &'static JsonPolicy,
-        single_input_frame: &'static JsonPolicy,
-        result_hook_frame: &'static JsonPolicy,
-    ) -> Self {
-        Self {
-            value,
-            store_value,
-            single_input_frame,
-            result_hook_frame,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct RawBridgeLimits {
-    pub value_bytes: u64,
-    pub single_input_frame_bytes: u64,
-    pub result_hook_frame_bytes: u64,
-}
+use crate::store::transaction::StoreWrites;
 
 #[derive(Clone)]
 pub(crate) struct RawCall {
     pub id: u32,
     pub name: String,
-    pub arguments: JsonDocument,
+    pub arguments: Arc<RawValue>,
 }
 
 #[derive(Clone)]
 pub(crate) struct RawReply {
     pub id: u32,
-    pub value: Option<JsonDocument>,
+    pub value: Option<Arc<RawValue>>,
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct RawBridge {
-    policies: RawBridgePolicies,
-}
+pub(crate) struct RawBridge;
 
 impl RawBridge {
     pub(crate) const fn current() -> Self {
-        Self {
-            policies: RawBridgePolicies::CURRENT,
-        }
+        Self
     }
 
-    #[cfg(test)]
-    pub(crate) const fn with_policies(policies: RawBridgePolicies) -> Self {
-        Self { policies }
+    pub(crate) fn capture_value(self, raw: &str) -> Result<Arc<RawValue>, RawBridgeError> {
+        self.parse(raw.as_bytes())
     }
 
-    pub(crate) fn limits(self) -> RawBridgeLimits {
-        RawBridgeLimits {
-            value_bytes: self.policies.value.max_input_bytes,
-            single_input_frame_bytes: self.policies.single_input_frame.max_output_bytes,
-            result_hook_frame_bytes: self.policies.result_hook_frame.max_output_bytes,
-        }
-    }
-
-    pub(crate) fn capture_value(self, raw: &str) -> Result<JsonDocument, RawBridgeError> {
-        self.parse(raw.as_bytes().to_vec(), self.policies.value)
-    }
-
-    pub(crate) fn capture_store_value(self, raw: &str) -> Result<JsonDocument, RawBridgeError> {
-        self.parse(raw.as_bytes().to_vec(), self.policies.store_value)
+    pub(crate) fn capture_store_value(self, raw: &str) -> Result<Arc<RawValue>, RawBridgeError> {
+        self.parse(raw.as_bytes())
     }
 
     pub(crate) fn capture_call(
@@ -157,75 +75,57 @@ impl RawBridge {
         Ok(writes)
     }
 
-    pub(crate) fn capture_compat_store(
-        self,
-        values: &Map<String, Value>,
-    ) -> Result<CodemodeStore, RawBridgeError> {
-        values
-            .iter()
-            .map(|(key, value)| {
-                let mut writer =
-                    JsonWriter::new(JsonBudget::start(self.policies.store_value, None)?);
-                writer.serde_value(value)?;
-                Ok((key.clone(), writer.finish()?))
-            })
-            .collect()
-    }
-
     pub(crate) fn build_single_input_frame(
         self,
         call: &RawCall,
-        context: &JsonDocument,
-    ) -> Result<JsonDocument, RawBridgeError> {
-        let mut writer =
-            JsonWriter::new(JsonBudget::start(self.policies.single_input_frame, None)?);
-        writer.begin_object()?;
-        writer.member_name("id")?;
-        writer.number_lexeme(&call.id.to_string())?;
-        writer.member_name("name")?;
-        writer.string(&call.name)?;
-        writer.member_name("arguments")?;
-        writer.raw_value(call.arguments.root())?;
-        writer.member_name("context")?;
-        writer.raw_value(context.root())?;
-        writer.end_object()?;
-        Ok(writer.finish()?)
+        context: &Arc<RawValue>,
+    ) -> Result<Arc<RawValue>, RawBridgeError> {
+        #[derive(Serialize)]
+        struct Frame<'a> {
+            id: u32,
+            name: &'a str,
+            arguments: &'a RawValue,
+            context: &'a RawValue,
+        }
+        self.serialize(&Frame {
+            id: call.id,
+            name: &call.name,
+            arguments: &call.arguments,
+            context,
+        })
     }
 
     pub(crate) fn build_result_hook_frame(
         self,
         call: &RawCall,
         reply: &RawReply,
-    ) -> Result<JsonDocument, RawBridgeError> {
+    ) -> Result<Arc<RawValue>, RawBridgeError> {
         if reply.id != call.id {
             return Err(RawBridgeError::new("raw reply id does not match call id"));
         }
-        let mut writer = JsonWriter::new(JsonBudget::start(self.policies.result_hook_frame, None)?);
-        writer.begin_object()?;
-        writer.member_name("id")?;
-        writer.number_lexeme(&call.id.to_string())?;
-        writer.member_name("name")?;
-        writer.string(&call.name)?;
-        writer.member_name("arguments")?;
-        writer.raw_value(call.arguments.root())?;
-        writer.member_name("result")?;
-        match &reply.value {
-            Some(value) => writer.raw_value(value.root())?,
-            None => writer.null()?,
+        #[derive(Serialize)]
+        struct Frame<'a> {
+            id: u32,
+            name: &'a str,
+            arguments: &'a RawValue,
+            result: Option<&'a RawValue>,
         }
-        writer.end_object()?;
-        Ok(writer.finish()?)
+        self.serialize(&Frame {
+            id: call.id,
+            name: &call.name,
+            arguments: &call.arguments,
+            result: reply.value.as_deref(),
+        })
     }
 
-    fn parse(
-        self,
-        bytes: Vec<u8>,
-        policy: &'static JsonPolicy,
-    ) -> Result<JsonDocument, RawBridgeError> {
-        Ok(JsonDocument::parse_owned(
-            bytes,
-            &mut JsonBudget::start(policy, None)?,
-        )?)
+    fn parse(self, bytes: &[u8]) -> Result<Arc<RawValue>, RawBridgeError> {
+        Ok(parse_raw_value(bytes)?)
+    }
+
+    fn serialize<T: Serialize>(self, value: &T) -> Result<Arc<RawValue>, RawBridgeError> {
+        let bytes =
+            serde_json::to_vec(value).map_err(|error| RawBridgeError::new(error.to_string()))?;
+        Ok(parse_raw_value(&bytes)?)
     }
 }
 
@@ -254,62 +154,7 @@ impl From<pi_core::json::JsonError> for RawBridgeError {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
-    use pi_core::json::JsonPolicy;
-
-    use super::{RawBridge, RawBridgePolicies};
-
-    #[test]
-    fn codemode_raw_frame_policies_account_for_complete_outer_frames() {
-        let production = RawBridge::current().limits();
-        assert_eq!(production.value_bytes, 512 * 1024 * 1024);
-        assert_eq!(production.single_input_frame_bytes, 528 * 1024 * 1024);
-        assert_eq!(production.result_hook_frame_bytes, 1_040 * 1024 * 1024);
-
-        static VALUE: JsonPolicy =
-            JsonPolicy::new("raw bridge reduced value", 256, 256, Duration::from_secs(5));
-        static STORE: JsonPolicy =
-            JsonPolicy::new("raw bridge reduced store", 256, 256, Duration::from_secs(5));
-        static FRAME: JsonPolicy =
-            JsonPolicy::new("raw bridge reduced frame", 512, 512, Duration::from_secs(5));
-        let bridge =
-            RawBridge::with_policies(RawBridgePolicies::injected(&VALUE, &STORE, &FRAME, &FRAME));
-        let call = bridge
-            .capture_call(7, "nested", Some(r#"{"x":1}"#))
-            .unwrap();
-        let context = bridge.capture_value(r#"{"cwd":"/tmp"}"#).unwrap();
-        let result_value = format!(r#"{{"content":["{}"]}}"#, "x".repeat(64));
-        let result = bridge.capture_reply(7, Some(&result_value)).unwrap();
-        let single = bridge.build_single_input_frame(&call, &context).unwrap();
-        let result_hook = bridge.build_result_hook_frame(&call, &result).unwrap();
-        assert!(result_hook.as_document_bytes().len() > single.as_document_bytes().len());
-
-        let single_limit = Box::leak(Box::new(JsonPolicy::new(
-            "raw bridge exact single",
-            single.as_document_bytes().len() as u64 - 1,
-            single.as_document_bytes().len() as u64 - 1,
-            Duration::from_secs(5),
-        )));
-        let result_limit = Box::leak(Box::new(JsonPolicy::new(
-            "raw bridge exact result",
-            result_hook.as_document_bytes().len() as u64 - 1,
-            result_hook.as_document_bytes().len() as u64 - 1,
-            Duration::from_secs(5),
-        )));
-        let constrained = RawBridge::with_policies(RawBridgePolicies::injected(
-            &VALUE,
-            &STORE,
-            single_limit,
-            result_limit,
-        ));
-        assert!(
-            constrained
-                .build_single_input_frame(&call, &context)
-                .is_err()
-        );
-        assert!(constrained.build_result_hook_frame(&call, &result).is_err());
-    }
+    use super::RawBridge;
 
     #[test]
     fn raw_values_deeper_than_513_levels_cross_the_private_bridge() {
@@ -323,9 +168,9 @@ mod tests {
         let call = bridge.capture_call(1, "deep", Some(&raw)).unwrap();
         let reply = bridge.capture_reply(1, Some(&raw)).unwrap();
         let store = bridge.capture_store_value(&raw).unwrap();
-        assert_eq!(call.arguments.as_value_bytes(), raw.as_bytes());
-        assert_eq!(reply.value.unwrap().as_value_bytes(), raw.as_bytes());
-        assert_eq!(store.as_value_bytes(), raw.as_bytes());
+        assert_eq!(call.arguments.get(), raw);
+        assert_eq!(reply.value.unwrap().get(), raw);
+        assert_eq!(store.get(), raw);
     }
 
     #[test]
@@ -334,11 +179,9 @@ mod tests {
         let writes = bridge
             .capture_store_writes(r#"[["a","1"],["a"],["a","2"],["b","3"],["b"]]"#)
             .unwrap();
-        let policy = crate::store::transaction::TransactionPolicy::injected(1024, 128, 256, 1024);
-        let records =
-            crate::store::transaction::encode_transaction("writes", &writes, policy).unwrap();
-        let store = crate::store::transaction::replay_transactions(&records, policy).unwrap();
+        let records = crate::store::transaction::encode_transaction("writes", &writes).unwrap();
+        let store = crate::store::transaction::replay_transactions(&records).unwrap();
         assert_eq!(store.keys().map(String::as_str).collect::<Vec<_>>(), ["a"]);
-        assert_eq!(store["a"].as_value_bytes(), b"2");
+        assert_eq!(store["a"].get(), "2");
     }
 }

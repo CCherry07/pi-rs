@@ -705,7 +705,7 @@ impl Agent {
 
     pub fn render_system_prompt_options(
         &self,
-        options: serde_json::Value,
+        options: Arc<serde_json::value::RawValue>,
     ) -> Result<String, AgentError> {
         let state = self
             .runtime()

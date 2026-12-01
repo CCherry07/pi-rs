@@ -137,7 +137,7 @@ impl AgentSession {
         );
         header.metadata = options.header_metadata.take();
         header.set_workspace(runtime.workspace().spec())?;
-        header.set_initial_active_tools(desired_tools);
+        header.set_initial_active_tools(desired_tools)?;
         header.parent_session_id = options.parent_session_id.clone();
         runtime.agent().set_session_id(Some(header.id.clone()));
         let store = if options.in_memory {
@@ -215,7 +215,7 @@ impl AgentSession {
         mut options: AgentSessionOptions,
         recovery: SessionRecoveryPlan,
     ) -> Result<PreparedAgentSession, SessionError> {
-        let header = store.header_with_max_depth(crate::history::SESSION_JSON_MAX_DEPTH)?;
+        let header = store.header();
         if header.workspace()? != *runtime.workspace().spec() {
             return Err(SessionError::Runtime(
                 "runtime workspace differs from saved session workspace".into(),
@@ -301,7 +301,7 @@ impl AgentSession {
             Arc::clone(&tool_selection),
         ));
         let plugin_driver = runtime.plugin_driver();
-        let header = store.header_with_max_depth(crate::history::SESSION_JSON_MAX_DEPTH)?;
+        let header = store.header();
         let session_dispatch_context = SessionDispatchContext {
             identity: session_identity(&header, store.path().to_path_buf()),
             generation: runtime.generation(),
@@ -514,11 +514,7 @@ pub(crate) fn runtime_message_converter() -> pi_agent::ConvertToLlm {
     pi_agent::ConvertToLlm::new(|messages| async move {
         messages
             .into_iter()
-            .map(|message| {
-                message
-                    .into_provider_message_with_max_depth(crate::history::SESSION_JSON_MAX_DEPTH)
-                    .expect("session context messages pass bounded projection validation")
-            })
+            .map(|message| message.into_provider_message())
             .collect()
     })
 }

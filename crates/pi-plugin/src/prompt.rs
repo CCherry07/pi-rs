@@ -1,12 +1,12 @@
 //! Domain-neutral, run-local system prompt rendering.
 use pi_core::{Message, PromptContribution, SystemMessage};
-use serde_json::Value;
+use serde_json::value::RawValue;
 use std::sync::Arc;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct RenderedSystemPrompt {
     pub text: String,
-    pub options: Value,
+    pub options: Arc<RawValue>,
     /// Complete ordered sections, including their presentation delimiters.
     pub sections: Option<Vec<(String, String)>>,
     /// A forced leading prompt is projected onto requests, never persisted.
@@ -16,21 +16,33 @@ pub struct RenderedSystemPrompt {
     pub contributions: Vec<PromptContribution>,
 }
 
+impl PartialEq for RenderedSystemPrompt {
+    fn eq(&self, other: &Self) -> bool {
+        self.text == other.text
+            && crate::raw_codec::document_eq(&self.options, &other.options)
+            && self.sections == other.sections
+            && self.forced == other.forced
+            && self.active_tools == other.active_tools
+            && self.hidden_tools == other.hidden_tools
+            && self.contributions == other.contributions
+    }
+}
+
 /// A prepared generation supplies its own option schema and rendering policy.
 pub trait SystemPromptResolver: Send + Sync {
     fn render(
         &self,
         active_tools: &[String],
-        options: Option<&Value>,
+        options: Option<&Arc<RawValue>>,
     ) -> Result<RenderedSystemPrompt, String>;
     fn render_selection(
         &self,
         active_tools: &[String],
-        options: &Value,
+        options: &Arc<RawValue>,
     ) -> Result<RenderedSystemPrompt, String> {
         self.render(active_tools, Some(options))
     }
-    fn force_options(&self, _options: &Value, _text: &str) -> Option<Value> {
+    fn force_options(&self, _options: &Arc<RawValue>, _text: &str) -> Option<Arc<RawValue>> {
         None
     }
 }
@@ -71,7 +83,7 @@ impl RunSystemPrompt {
     pub fn text(&self) -> &str {
         self.text_override.as_deref().unwrap_or(&self.rendered.text)
     }
-    pub fn options(&self) -> &Value {
+    pub fn options(&self) -> &Arc<RawValue> {
         &self.rendered.options
     }
     pub fn active_tools(&self) -> &[String] {
@@ -89,7 +101,7 @@ impl RunSystemPrompt {
     pub fn has_sections(&self) -> bool {
         self.rendered.sections.is_some()
     }
-    pub fn with_options(&self, options: Value) -> Result<Self, String> {
+    pub fn with_options(&self, options: Arc<RawValue>) -> Result<Self, String> {
         let rendered = self.resolver.render(self.active_tools(), Some(&options))?;
         Ok(Self {
             resolver: Arc::clone(&self.resolver),

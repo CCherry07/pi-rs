@@ -18,31 +18,15 @@ use pi_provider::{
 };
 use serde_json::{Value, json};
 
-#[allow(dead_code)] // Private Stage 2 adapter; production wiring is deferred to Task 11.
 mod raw_payload_adapter {
-    use std::time::{Duration, Instant};
+    use std::sync::Arc;
 
-    use pi_core::json::{JsonBudget, JsonDocument, JsonPolicy};
+    use pi_core::json::parse_raw_value;
     use pi_plugin::ProviderError;
+    use serde_json::value::RawValue;
 
-    const MIB: u64 = 1024 * 1024;
-    static PAYLOAD: JsonPolicy = JsonPolicy::new(
-        "provider.raw.xai.payload",
-        512 * MIB,
-        0,
-        Duration::from_secs(60),
-    );
-
-    /// Admits the exact bytes emitted by the adjacent Stage 2 projector.
-    /// Task 11 moves typed construction behind this byte-first boundary.
-    pub(super) fn build_request(
-        encoded: Vec<u8>,
-        inherited_deadline: Option<Instant>,
-    ) -> Result<JsonDocument, ProviderError> {
-        let mut budget = JsonBudget::start(&PAYLOAD, inherited_deadline)
-            .map_err(|error| ProviderError::Protocol(error.to_string()))?;
-        JsonDocument::parse_owned(encoded, &mut budget)
-            .map_err(|error| ProviderError::Protocol(error.to_string()))
+    pub(super) fn build_request(encoded: Vec<u8>) -> Result<Arc<RawValue>, ProviderError> {
+        parse_raw_value(&encoded).map_err(|error| ProviderError::Protocol(error.to_string()))
     }
 }
 
@@ -185,9 +169,12 @@ impl Provider for XAiProvider {
     ) -> Result<ProviderStream, ProviderError> {
         let headers = self.headers(&request)?;
         let grammar = pi_plugin_openai::responses::grammar_properties(&request)?;
-        let payload = context
-            .before_provider_request(&signal, xai_request_body(&request)?)
-            .await?;
+        let body = xai_request_body(&request)?;
+        let payload =
+            raw_payload_adapter::build_request(serde_json::to_vec(&body).map_err(|error| {
+                ProviderError::Failure(format!("failed to encode xAI request: {error}"))
+            })?)?;
+        let payload = context.before_provider_request(&signal, payload).await?;
         let endpoint = request
             .model_spec
             .as_ref()

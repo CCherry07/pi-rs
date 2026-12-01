@@ -1288,7 +1288,10 @@ pub(super) fn latest_context_usage(messages: &[Message]) -> pi_session::ContextU
         &messages
             .iter()
             .cloned()
-            .map(pi_session::AgentMessage::from)
+            .map(|message| {
+                pi_session::AgentMessage::from_message(message)
+                    .expect("runtime messages fit the session wire format")
+            })
             .collect::<Vec<_>>(),
     )
 }
@@ -1433,7 +1436,7 @@ pub(super) fn discover_session_choices(
                 .entries
                 .iter()
                 .find_map(|record| {
-                    let pi_session::SessionEntry::Message(entry) = &record.entry else {
+                    let pi_session::SessionEntry::Message(entry) = record.entry.as_ref() else {
                         return None;
                     };
                     let Message::User(user) = entry.message.as_standard()? else {

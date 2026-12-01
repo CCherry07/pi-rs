@@ -3,6 +3,7 @@
 extern crate self as pi_plugin;
 #[doc(hidden)]
 pub use async_trait::async_trait as __plugin_async_trait;
+pub use pi_core::json::{JsonError, JsonErrorKind, JsonKind};
 pub use pi_core::{
     AbortError, AbortHandle, AbortSignal, AgentContext, AgentEvent, AnyModelSpec, AssistantMessage,
     AssistantStream, AssistantStreamId, AssistantStreamView, ClassifierAnswer,
@@ -44,7 +45,7 @@ pub use plugin::{
     BeforeProviderRequestEvent, BoundaryCompaction, BoundaryContextPreview, BoundaryResult,
     BoundaryState, CommandContextParts, CommandModelsContext, CommandSessionContext,
     CompactOptions, ContextEvent, ContextHookBatch, ContextParts, ContextPatch, ContextUsage,
-    DirectCompletionRequest, EphemeralCompactionOptions, EphemeralSessionOutcome,
+    CustomEntryInput, DirectCompletionRequest, EphemeralCompactionOptions, EphemeralSessionOutcome,
     EphemeralSessionRequest, EphemeralSessionStatus, ForkOptions, ForkPosition, InputContext,
     InputEvent, InputPatch, InputSource, InputStreamingBehavior, IsolatedContextMode,
     IsolatedFollowUp, IsolatedFollowUpReceipt, IsolatedForkPoint, IsolatedMessageDelivery,

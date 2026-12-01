@@ -29,8 +29,7 @@ pub use session_adapter::{
 };
 
 fn clone_compaction(compaction: &CompactionEntry) -> Result<CompactionEntry, SessionError> {
-    pi_core::json::clone_with_max_depth(compaction, crate::history::SESSION_JSON_MAX_DEPTH)
-        .map_err(|error| SessionError::InvalidPayload(error.to_string()))
+    Ok(compaction.clone())
 }
 
 #[cfg(test)]

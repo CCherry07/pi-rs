@@ -4,7 +4,7 @@ use std::{fmt, path::PathBuf, sync::Arc};
 
 use pi_core::{ToolSpec, WorkspaceSnapshot};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::value::RawValue;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -73,7 +73,7 @@ pub struct PromptContext<'a> {
 pub struct PromptOutput {
     pub system_prompt: String,
     /// Domain-defined, serialized inspection data, for example JS extension queries.
-    pub options: Option<Value>,
+    pub options: Option<Arc<RawValue>>,
     pub sections: Option<Vec<(String, String)>>,
     pub active_tools: Option<Vec<String>>,
     pub forced: bool,
@@ -97,7 +97,7 @@ pub trait SystemPromptRenderer: Send + Sync {
     fn render_options(
         &self,
         _context: PromptContext<'_>,
-        _options: &Value,
+        _options: &Arc<RawValue>,
     ) -> Result<PromptOutput, String> {
         Err("This system prompt does not expose mutable rendering options".into())
     }
@@ -105,11 +105,11 @@ pub trait SystemPromptRenderer: Send + Sync {
     fn render_selected_options(
         &self,
         context: PromptContext<'_>,
-        _options: &Value,
+        _options: &Arc<RawValue>,
     ) -> Result<PromptOutput, String> {
         self.render(context)
     }
-    fn force_options(&self, _options: &Value, _text: &str) -> Option<Value> {
+    fn force_options(&self, _options: &Arc<RawValue>, _text: &str) -> Option<Arc<RawValue>> {
         None
     }
 }
@@ -128,7 +128,7 @@ pub struct PreparedSystemPrompt {
     /// Frozen source fragments, attributed only when present in the final request.
     pub prompt_contributions: Vec<pi_core::PromptContribution>,
     renderer: Arc<dyn SystemPromptRenderer>,
-    pub resource_options: Option<Value>,
+    pub resource_options: Option<Arc<RawValue>>,
     pub diagnostics: Vec<ResourceDiagnostic>,
 }
 
@@ -169,7 +169,7 @@ impl GenerationPromptResolver {
     fn render_with(
         &self,
         active: &[String],
-        options: Option<&Value>,
+        options: Option<&Arc<RawValue>>,
         replace_selection: bool,
     ) -> Result<pi_plugin::RenderedSystemPrompt, String> {
         let available = self.registries.all_tool_specs();
@@ -217,7 +217,9 @@ impl GenerationPromptResolver {
             contributions.extend(output.contributions);
             return Ok(pi_plugin::RenderedSystemPrompt {
                 text: output.system_prompt,
-                options: output.options.unwrap_or(Value::Null),
+                options: output.options.unwrap_or_else(|| {
+                    pi_core::json::parse_raw_value(b"null").expect("static JSON is valid")
+                }),
                 sections: output.sections,
                 forced: output.forced,
                 active_tools: selection,
@@ -233,18 +235,18 @@ impl pi_plugin::SystemPromptResolver for GenerationPromptResolver {
     fn render(
         &self,
         active_tools: &[String],
-        options: Option<&Value>,
+        options: Option<&Arc<RawValue>>,
     ) -> Result<pi_plugin::RenderedSystemPrompt, String> {
         self.render_with(active_tools, options, false)
     }
     fn render_selection(
         &self,
         active_tools: &[String],
-        options: &Value,
+        options: &Arc<RawValue>,
     ) -> Result<pi_plugin::RenderedSystemPrompt, String> {
         self.render_with(active_tools, Some(options), true)
     }
-    fn force_options(&self, options: &Value, text: &str) -> Option<Value> {
+    fn force_options(&self, options: &Arc<RawValue>, text: &str) -> Option<Arc<RawValue>> {
         self.prompt.renderer.force_options(options, text)
     }
 }

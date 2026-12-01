@@ -242,14 +242,11 @@ impl UiComponent for TextEntry {
                 node_id,
                 event: crate::UiInteraction::Submit { value },
                 ..
-            } if node_id == "value" => UiComponentUpdate::Complete(
-                value
-                    .as_str()
-                    .ok_or_else(|| {
-                        PluginContextError::Failed("UI text result is not a string".into())
-                    })?
-                    .to_owned(),
-            ),
+            } if node_id == "value" => {
+                UiComponentUpdate::Complete(crate::raw_codec::root_string(&value).map_err(
+                    |_| PluginContextError::Failed("UI text result is not a string".into()),
+                )?)
+            }
             UiSurfaceEvent::Interaction {
                 event: crate::UiInteraction::Cancel,
                 ..
@@ -290,7 +287,7 @@ impl UiComponent for MultiSelection {
                 event: crate::UiInteraction::Submit { value },
                 ..
             } if node_id == "multi-select" => {
-                UiComponentUpdate::Complete(serde_json::from_value(value).map_err(|error| {
+                UiComponentUpdate::Complete(serde_json::from_str(value.get()).map_err(|error| {
                     PluginContextError::Failed(format!("invalid multi-selection result: {error}"))
                 })?)
             }
@@ -369,8 +366,8 @@ impl UiComponent for Selection {
                 event: UiInteraction::Submit { value },
                 ..
             } if node_id == "value" => {
-                let selected = value
-                    .as_u64()
+                let selected = crate::raw_codec::root_u64(&value)
+                    .ok()
                     .and_then(|value| usize::try_from(value).ok())
                     .filter(|index| *index < self.options.len())
                     .ok_or_else(|| {

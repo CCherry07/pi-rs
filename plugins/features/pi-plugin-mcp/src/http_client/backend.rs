@@ -7,6 +7,7 @@ use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 
 pub(super) const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
 const SESSION_HEADER: &str = "mcp-session-id";
+const PROTOCOL_HEADER: &str = "mcp-protocol-version";
 
 use super::sse::SseError;
 
@@ -15,6 +16,7 @@ pub(crate) type HttpStream = BoxStream<'static, Result<sse_stream::Sse, SseError
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct HttpMetadata {
     pub(crate) session: Option<String>,
+    pub(crate) protocol: Option<String>,
 }
 
 pub(crate) type HttpMetadataObserver = Arc<dyn Fn(&HttpMetadata) + Send + Sync>;
@@ -58,7 +60,7 @@ pub(crate) struct ByteDeleteRequest {
 }
 
 pub(crate) enum BytePostResponse {
-    Accepted(HttpMetadata),
+    Accepted(#[allow(dead_code)] HttpMetadata),
     Json(BoundedHttpBody, HttpMetadata),
     Sse(HttpStream, HttpMetadata),
 }
@@ -96,6 +98,7 @@ pub(crate) enum HttpBackendError {
 }
 
 impl HttpBackendError {
+    #[cfg(test)]
     pub(crate) fn status(&self) -> Option<StatusCode> {
         match self {
             Self::Request(error) => error.status(),
@@ -303,6 +306,12 @@ fn response_metadata(response: &reqwest::Response) -> HttpMetadata {
         session: response
             .headers()
             .get(SESSION_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned),
+        protocol: response
+            .headers()
+            .get(PROTOCOL_HEADER)
             .and_then(|value| value.to_str().ok())
             .filter(|value| !value.is_empty())
             .map(str::to_owned),

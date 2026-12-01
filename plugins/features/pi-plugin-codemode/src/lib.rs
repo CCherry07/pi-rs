@@ -30,6 +30,8 @@ use pi_plugin::{
     NestedToolResult, Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolLoadout,
     ToolLoadoutChanges, ToolUpdateSink,
 };
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
 use catalog::Catalog;
@@ -111,7 +113,9 @@ impl Tool for CodemodeTool {
             name: CODEMODE_TOOL_NAME.into(),
             label: CODEMODE_TOOL_NAME.into(),
             description: prompt::description(&[], &self.options),
-            parameters: json!({"type":"object","properties":{"code":{"type":"string","description":"Raw JavaScript source."}},"required":["code"]}),
+            parameters: raw(
+                &json!({"type":"object","properties":{"code":{"type":"string","description":"Raw JavaScript source."}},"required":["code"]}),
+            ),
             output_schema: None,
             constrained_sampling: Some(ConstrainedSampling::Grammar {
                 variants: [(GrammarFormat::OpenAiLark, CODEMODE_SOURCE_GRAMMAR.into())].into(),
@@ -139,7 +143,7 @@ impl Tool for CodemodeTool {
         true
     }
 
-    fn validate_arguments(&self, input: &Value) -> Result<(), ToolError> {
+    fn validate_arguments(&self, input: &Arc<RawValue>) -> Result<(), ToolError> {
         parse_input(input).map(|_| ())
     }
 
@@ -147,14 +151,12 @@ impl Tool for CodemodeTool {
         &self,
         context: ToolContext,
         id: ToolCallId,
-        input: Value,
+        input: Arc<RawValue>,
         updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
         let source = parse_input(&input)?;
         let catalog = Arc::new(Catalog::new(context.nested_tools()).map_err(ToolError::Execution)?);
-        let store = RawBridge::current()
-            .capture_compat_store(&store::read(&context)?)
-            .map_err(|error| ToolError::Execution(error.to_string()))?;
+        let store = store::read(&context)?;
         run(
             context,
             id,
@@ -172,15 +174,30 @@ impl Tool for CodemodeTool {
     }
 }
 
-fn parse_input(input: &Value) -> Result<Source, ToolError> {
-    let fields = input
-        .as_object()
-        .ok_or_else(|| ToolError::InvalidArguments("expected {code: string}".into()))?;
-    let code = fields
-        .get("code")
-        .and_then(Value::as_str)
-        .ok_or_else(|| ToolError::InvalidArguments("code must be a string".into()))?;
-    Source::parse(code).map_err(ToolError::InvalidArguments)
+fn parse_input(input: &RawValue) -> Result<Source, ToolError> {
+    #[derive(Deserialize)]
+    struct Input {
+        code: String,
+    }
+    let mut deserializer = serde_json::Deserializer::from_str(input.get());
+    deserializer.disable_recursion_limit();
+    let input = Input::deserialize(&mut deserializer)
+        .map_err(|_| ToolError::InvalidArguments("expected {code: string}".into()))?;
+    deserializer
+        .end()
+        .map_err(|_| ToolError::InvalidArguments("expected {code: string}".into()))?;
+    Source::parse(&input.code).map_err(ToolError::InvalidArguments)
+}
+
+fn deserialize_json<T>(bytes: &[u8]) -> Result<T, serde_json::Error>
+where
+    T: for<'de> Deserialize<'de>,
+{
+    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
+    deserializer.disable_recursion_limit();
+    let value = T::deserialize(serde_stacker::Deserializer::new(&mut deserializer))?;
+    deserializer.end()?;
+    Ok(value)
 }
 
 struct CancelOnDrop(AbortHandle);
@@ -241,7 +258,7 @@ async fn run(
                     "Script error:\n{error}\n\nThe script did not start."
                 ))),
             ],
-            details: Some(json!({"calls":[]})),
+            details: Some(raw(&json!({"calls":[]}))),
             is_error: true,
             ..ToolResult::text("")
         });
@@ -290,14 +307,12 @@ async fn run(
             Ok(worker) => worker.join().unwrap_or_else(|_| Outcome {
                 error: Some("Script sandbox failed: Script worker panicked".into()),
                 writes: None,
-                raw_writes: None,
             }),
             Err(error) => Outcome {
                 error: Some(format!(
                     "Script sandbox failed: Script worker failed: {error}"
                 )),
                 writes: None,
-                raw_writes: None,
             },
         }
     });
@@ -311,8 +326,8 @@ async fn run(
     let mut outcome = loop {
         tokio::select! {
             biased;
-            _ = context.signal().wait() => break Outcome { error: Some("Script aborted: Execution aborted".into()), writes: None, raw_writes: None },
-            _ = wait_until(deadline) => break Outcome { error: Some(vm::timeout_error(timeout)), writes: None, raw_writes: None },
+            _ = context.signal().wait() => break Outcome { error: Some("Script aborted: Execution aborted".into()), writes: None },
+            _ = wait_until(deadline) => break Outcome { error: Some(vm::timeout_error(timeout)), writes: None },
             Some(request) = requests.recv() => {
                 if request.discovery {
                     let result = catalog.query(&request.name, request.arguments_json.as_deref().unwrap_or("[]"))
@@ -354,7 +369,7 @@ async fn run(
                     let result = match model_request {
                         Some(Ok(request)) => model_calls.execute(&context, call_id, request, signal, &generated_images).await,
                         Some(Err(error)) => Err(error),
-                        None => context.execute_tool(&request.name, request.arguments, signal).await,
+                        None => context.execute_tool(&request.name, request.raw_arguments, signal).await,
                     };
                     (index, request.id, started.elapsed().as_millis(), model, result)
                 });
@@ -379,7 +394,7 @@ async fn run(
                 let result = capture_reply_result(request_id, result);
                 let _ = replies_tx.send(Reply { id: request_id, result });
             }
-            finished = &mut worker => break finished.unwrap_or_else(|error| Outcome { error: Some(format!("Script sandbox failed: Script worker failed: {error}")), writes: None, raw_writes: None }),
+            finished = &mut worker => break finished.unwrap_or_else(|error| Outcome { error: Some(format!("Script sandbox failed: Script worker failed: {error}")), writes: None }),
         }
     };
     // The select drains queued requests and polls their pipelines before VM
@@ -453,7 +468,7 @@ async fn run(
     Ok(ToolResult {
         structured_content: None,
         content,
-        details: Some(details),
+        details: Some(raw(&details)),
         usage,
         added_tool_names: None,
         is_error: outcome.error.is_some(),
@@ -482,8 +497,12 @@ fn record_completion(
             let model_result = model
                 .then_some(&nested.structured_content)
                 .and_then(Option::as_ref)
-                .and_then(|payload| payload.get("value"));
-            if let Some(message) = model_result.and_then(|value| value["errorMessage"].as_str()) {
+                .and_then(|payload| deserialize_json::<Value>(payload.get().as_bytes()).ok())
+                .and_then(|payload| payload.get("value").cloned());
+            if let Some(message) = model_result
+                .as_ref()
+                .and_then(|value| value["errorMessage"].as_str())
+            {
                 call["error"] = json!(preview(message, 500));
             }
             if model {
@@ -526,9 +545,9 @@ fn record_completion(
 }
 
 fn publish(updates: &ToolUpdateSink, calls: &[Value]) {
-    updates.send(ToolUpdate {
+    let _ = updates.send(ToolUpdate {
         content: Vec::new(),
-        details: Some(json!({"calls":calls})),
+        details: Some(raw(&json!({"calls":calls}))),
     });
 }
 
@@ -554,7 +573,7 @@ fn text_of(result: &ToolResult) -> String {
 fn capture_reply_result(
     id: u32,
     result: Result<Option<String>, String>,
-) -> Result<Option<pi_core::json::JsonDocument>, String> {
+) -> Result<Option<Arc<serde_json::value::RawValue>>, String> {
     result.and_then(|value| {
         RawBridge::current()
             .capture_reply(id, value.as_deref())
@@ -568,17 +587,22 @@ fn project(nested: Result<NestedToolResult, ToolError>) -> Result<String, String
         ToolError::InvalidArguments(message) | ToolError::Execution(message) => message,
         other => other.to_string(),
     })?;
-    let value = if let Some(structured) = nested.structured_content {
-        structured
-    } else {
+    if let Some(structured) = nested.structured_content {
+        return Ok(structured.get().to_owned());
+    }
+    let value = {
         let text = text_of(&nested.result);
         if nested.result.is_error {
             return Err(text);
         }
         Value::String(text)
     };
-    pi_core::json::to_string_with_max_depth(&value, vm::MAX_BRIDGE_DOCUMENT_DEPTH)
-        .map_err(|error| error.to_string())
+    serde_json::to_string(&value).map_err(|error| error.to_string())
+}
+
+fn raw(value: &impl Serialize) -> Arc<RawValue> {
+    let bytes = serde_json::to_vec(value).expect("codemode JSON serialization");
+    pi_core::json::parse_raw_value(&bytes).expect("serialized codemode JSON is valid")
 }
 
 fn add_usage(total: &mut Option<Usage>, next: Option<&Usage>) {

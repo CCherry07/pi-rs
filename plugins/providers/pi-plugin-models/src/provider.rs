@@ -29,7 +29,6 @@ use pi_plugin_openai::{
 #[cfg(test)]
 use pi_provider::ReqwestTransport;
 use pi_provider::{HttpTransport, insert_header};
-use serde_json::Value;
 
 use crate::config::{PreparedModel, PreparedOverride, PreparedProvider};
 use crate::resolver::{ConfigValueResolver, ResolveError};
@@ -142,11 +141,11 @@ impl ModelsJsonProvider {
             if let Some(env) = credential
                 .as_ref()
                 .and_then(|value| value.metadata.get("env"))
-                .and_then(Value::as_object)
+                .and_then(|value| {
+                    serde_json::from_str::<BTreeMap<String, String>>(value.get()).ok()
+                })
             {
-                provider_env.extend(env.iter().filter_map(|(key, value)| {
-                    value.as_str().map(|value| (key.clone(), value.to_owned()))
-                }));
+                provider_env.extend(env);
             }
             if api_key.is_none()
                 && model.is_some_and(|model| model.spec.api == "openai-decisions")
@@ -393,8 +392,12 @@ impl Provider for ModelsJsonProvider {
             };
             for name in ["CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_GATEWAY_ID"] {
                 if base_url.is_some_and(|url| url.contains(&format!("{{{name}}}"))) {
-                    let configured_env = credential.as_ref().and_then(|value| value.metadata.get("env")).and_then(|env| env.get(name)).and_then(Value::as_str);
-                    let value = configured_env.map(str::to_owned).or_else(|| std::env::var(name).ok());
+                    let configured_env = credential
+                        .as_ref()
+                        .and_then(|value| value.metadata.get("env"))
+                        .and_then(|value| serde_json::from_str::<BTreeMap<String, String>>(value.get()).ok())
+                        .and_then(|env| env.get(name).cloned());
+                    let value = configured_env.or_else(|| std::env::var(name).ok());
                     if value.is_none_or(|value| value.is_empty()) { return false; }
                 }
             }
@@ -650,6 +653,10 @@ mod tests {
 
     use super::*;
 
+    fn raw(value: serde_json::Value) -> Arc<serde_json::value::RawValue> {
+        pi_core::json::parse_raw_value(&serde_json::to_vec(&value).unwrap()).unwrap()
+    }
+
     struct CapturingProvider {
         request: Arc<Mutex<Option<ProviderRequest>>>,
     }
@@ -701,7 +708,7 @@ mod tests {
             &self,
             url: &str,
             headers: &BTreeMap<String, String>,
-            body: &serde_json::Value,
+            body: &std::sync::Arc<serde_json::value::RawValue>,
             _signal: AbortSignal,
         ) -> Result<HttpResponse, TransportError> {
             *self
@@ -710,7 +717,7 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = CapturedHttpRequest {
                 url: url.to_string(),
                 headers: headers.clone(),
-                body: Some(body.clone()),
+                body: Some(serde_json::from_slice(body.get().as_bytes()).unwrap()),
             };
             Ok(HttpResponse {
                 status: 200,
@@ -842,7 +849,7 @@ mod tests {
         spec.reasoning = true;
         spec.max_tokens = 4_096;
         spec.sampling_params
-            .insert("temperature".to_string(), json!(0.2));
+            .insert("temperature".to_string(), raw(json!(0.2)));
         spec.thinking_level_map
             .insert("high".to_string(), Some("medium".to_string()));
         let configured = PreparedProvider {
@@ -914,7 +921,7 @@ mod tests {
         assert_eq!(request.headers["X-Model"], "model");
         assert_eq!(request.headers["X-Request"], "request");
         assert_eq!(request.max_output_tokens, Some(4_096));
-        assert_eq!(request.sampling_params["temperature"], 0.2);
+        assert_eq!(request.sampling_params["temperature"].get(), "0.2");
         assert!(!request.sampling_params.contains_key("reasoning_effort"));
         assert_eq!(
             request.model_spec.as_ref().unwrap().thinking_level_map["high"].as_deref(),
@@ -931,7 +938,7 @@ mod tests {
             ANTHROPIC_MESSAGES_API,
         );
         spec.reasoning = true;
-        spec.compat = Some(json!({"forceAdaptiveThinking": true}));
+        spec.compat = Some(raw(json!({"forceAdaptiveThinking": true})));
         let configured = PreparedProvider {
             id: ProviderId::new("custom-provider"),
             name: None,
@@ -1020,7 +1027,7 @@ mod tests {
         );
         spec.reasoning = true;
         spec.sampling_params
-            .insert("temperature".to_string(), json!(0.3));
+            .insert("temperature".to_string(), raw(json!(0.3)));
         let configured = PreparedProvider {
             id: ProviderId::new("custom-xai"),
             name: None,
@@ -1211,7 +1218,7 @@ mod tests {
             let mut spec = ModelSpec::new("custom", "custom-model", "Custom Model", api);
             spec.base_url = Some(base_url.to_string());
             spec.sampling_params
-                .insert("temperature".to_string(), json!(0.25));
+                .insert("temperature".to_string(), raw(json!(0.25)));
             let configured = PreparedProvider {
                 id: ProviderId::new("custom"),
                 name: None,

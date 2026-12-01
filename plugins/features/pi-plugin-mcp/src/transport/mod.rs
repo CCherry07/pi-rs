@@ -1,7 +1,5 @@
+use serde_json::value::RawValue;
 use std::sync::Arc;
-use std::time::Duration;
-
-use pi_core::json::{JsonBudget, JsonPolicy, JsonWriter};
 
 pub(crate) use crate::peer::{InboundAdmission, McpResponseOrigin};
 use crate::peer::{McpOutbound, McpPeerError};
@@ -9,27 +7,25 @@ use crate::protocol::{McpIncoming, McpRequestId};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-const MIB: u64 = 1024 * 1024;
-
-static MCP_TRANSPORT_JSON: JsonPolicy = JsonPolicy::new(
-    "mcp.transport.output",
-    16 * MIB,
-    16 * MIB,
-    Duration::from_secs(30),
-);
-
 #[derive(Debug)]
-pub(crate) struct McpTransportIncoming {
-    pub(crate) message: McpIncoming,
-    pub(crate) associated_request: Option<McpRequestId>,
-    pub(crate) authority: Option<CancellationToken>,
-    pub(crate) admission: Option<oneshot::Sender<Result<InboundAdmission, McpPeerError>>>,
-    pub(crate) origin: Option<McpResponseOrigin>,
+pub(crate) enum McpTransportIncoming {
+    Message {
+        message: McpIncoming,
+        associated_request: Option<McpRequestId>,
+        authority: Option<CancellationToken>,
+        admission: Option<oneshot::Sender<Result<InboundAdmission, McpPeerError>>>,
+        origin: Option<McpResponseOrigin>,
+    },
+    RequestFailure {
+        request: McpRequestId,
+        error: McpPeerError,
+    },
 }
 
 impl McpTransportIncoming {
+    #[cfg(test)]
     pub(crate) fn associated(message: McpIncoming, request: McpRequestId) -> Self {
-        Self {
+        Self::Message {
             message,
             associated_request: Some(request),
             authority: None,
@@ -39,7 +35,7 @@ impl McpTransportIncoming {
     }
 
     pub(crate) fn unassociated(message: McpIncoming) -> Self {
-        Self {
+        Self::Message {
             message,
             associated_request: None,
             authority: None,
@@ -48,6 +44,7 @@ impl McpTransportIncoming {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn authoritative(
         message: McpIncoming,
         associated_request: Option<McpRequestId>,
@@ -59,7 +56,7 @@ impl McpTransportIncoming {
     ) {
         let (admission, receiver) = oneshot::channel();
         (
-            Self {
+            Self::Message {
                 message,
                 associated_request,
                 authority: Some(authority),
@@ -68,6 +65,10 @@ impl McpTransportIncoming {
             },
             receiver,
         )
+    }
+
+    pub(crate) fn request_failure(request: McpRequestId, error: McpPeerError) -> Self {
+        Self::RequestFailure { request, error }
     }
 }
 
@@ -78,73 +79,60 @@ impl From<McpIncoming> for McpTransportIncoming {
 }
 
 pub(crate) fn encode_outbound(outbound: &McpOutbound) -> Result<Arc<[u8]>, McpPeerError> {
-    let budget = JsonBudget::start(&MCP_TRANSPORT_JSON, None)
-        .map_err(|error| McpPeerError::Protocol(error.to_string()))?;
-    let mut writer = JsonWriter::new(budget);
-    writer.begin_object().map_err(protocol_error)?;
-    writer.member_name("jsonrpc").map_err(protocol_error)?;
-    writer.string("2.0").map_err(protocol_error)?;
-    match outbound {
-        McpOutbound::Request {
-            id, method, params, ..
-        } => {
-            write_id(&mut writer, id)?;
-            write_method_params(&mut writer, method, params.as_ref())?;
-        }
-        McpOutbound::Notification { method, params } => {
-            write_method_params(&mut writer, method, params.as_ref())?;
-        }
-        McpOutbound::Response { id, result, .. } => {
-            write_id(&mut writer, id)?;
-            writer.member_name("result").map_err(protocol_error)?;
-            writer.raw_value(result.root()).map_err(protocol_error)?;
-        }
-        McpOutbound::Error { id, error, .. } => {
-            write_id(&mut writer, id)?;
-            writer.member_name("error").map_err(protocol_error)?;
-            writer.begin_object().map_err(protocol_error)?;
-            writer.member_name("code").map_err(protocol_error)?;
-            writer
-                .number_lexeme(&error.code().to_string())
-                .map_err(protocol_error)?;
-            writer.member_name("message").map_err(protocol_error)?;
-            writer.string(error.message()).map_err(protocol_error)?;
-            if let Some(data) = error.data() {
-                writer.member_name("data").map_err(protocol_error)?;
-                writer.raw_value(data.root()).map_err(protocol_error)?;
+    use serde::ser::SerializeMap;
+    use serde::{Serialize, Serializer};
+
+    struct Outbound<'a>(&'a McpOutbound);
+    impl Serialize for Outbound<'_> {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let mut map = serializer.serialize_map(None)?;
+            map.serialize_entry("jsonrpc", "2.0")?;
+            match self.0 {
+                McpOutbound::Request {
+                    id, method, params, ..
+                } => {
+                    map.serialize_entry("id", id.raw())?;
+                    map.serialize_entry("method", method)?;
+                    if let Some(params) = params {
+                        map.serialize_entry("params", params)?;
+                    }
+                }
+                McpOutbound::Notification { method, params } => {
+                    map.serialize_entry("method", method)?;
+                    if let Some(params) = params {
+                        map.serialize_entry("params", params)?;
+                    }
+                }
+                McpOutbound::Response { id, result, .. } => {
+                    map.serialize_entry("id", id.raw())?;
+                    map.serialize_entry("result", result)?;
+                }
+                McpOutbound::Error { id, error, .. } => {
+                    #[derive(Serialize)]
+                    struct Error<'a> {
+                        code: i32,
+                        message: &'a str,
+                        #[serde(skip_serializing_if = "Option::is_none")]
+                        data: Option<&'a RawValue>,
+                    }
+                    map.serialize_entry("id", id.raw())?;
+                    map.serialize_entry(
+                        "error",
+                        &Error {
+                            code: error.code(),
+                            message: error.message(),
+                            data: error.data().map(AsRef::as_ref),
+                        },
+                    )?;
+                }
             }
-            writer.end_object().map_err(protocol_error)?;
+            map.end()
         }
     }
-    writer.end_object().map_err(protocol_error)?;
-    let document = writer.finish().map_err(protocol_error)?;
-    Ok(Arc::from(document.as_value_bytes()))
-}
 
-fn write_id(
-    writer: &mut JsonWriter,
-    id: &crate::protocol::McpRequestId,
-) -> Result<(), McpPeerError> {
-    writer.member_name("id").map_err(protocol_error)?;
-    writer.raw_value(id.raw().root()).map_err(protocol_error)
-}
-
-fn write_method_params(
-    writer: &mut JsonWriter,
-    method: &str,
-    params: Option<&pi_core::json::JsonDocument>,
-) -> Result<(), McpPeerError> {
-    writer.member_name("method").map_err(protocol_error)?;
-    writer.string(method).map_err(protocol_error)?;
-    if let Some(params) = params {
-        writer.member_name("params").map_err(protocol_error)?;
-        writer.raw_value(params.root()).map_err(protocol_error)?;
-    }
-    Ok(())
-}
-
-fn protocol_error(error: pi_core::json::JsonError) -> McpPeerError {
-    McpPeerError::Protocol(error.to_string())
+    let bytes = serde_json::to_vec(&Outbound(outbound))
+        .map_err(|error| McpPeerError::Protocol(error.to_string()))?;
+    Ok(Arc::from(bytes))
 }
 
 mod http;
@@ -152,6 +140,8 @@ mod http_auth;
 #[cfg(test)]
 mod m8_parity;
 mod stdio;
+pub(crate) use http::HttpTransport;
+pub(crate) use stdio::StdioTransport;
 #[cfg(test)]
 #[path = "../../tests/support/mod.rs"]
 mod test_support;

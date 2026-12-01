@@ -6,8 +6,6 @@ use crate::history::{
     HistoryError, JsonlSessionMetadata, SESSION_SCHEMA_VERSION, SessionHeader, now_ms,
 };
 
-use super::jsonl::{validate_header, validate_header_json_shape};
-
 const PARALLEL_LOOKUP_MIN_FILES: usize = 128;
 const MAX_LOOKUP_WORKERS: usize = 4;
 
@@ -178,14 +176,7 @@ fn read_header_for_listing(path: &Path) -> Option<SessionHeader> {
     let mut line = String::new();
     BufReader::new(file).read_line(&mut line).ok()?;
     let line = line.trim_end_matches(['\r', '\n']);
-    let value: serde_json::Value =
-        pi_core::json::from_str_with_max_depth(line, crate::history::SESSION_JSON_MAX_DEPTH)
-            .ok()?;
-    validate_header_json_shape(&value, 1).ok()?;
-    let header: SessionHeader =
-        pi_core::json::from_str_with_max_depth(line, crate::history::SESSION_JSON_MAX_DEPTH)
-            .ok()?;
-    validate_header(&header).ok().map(|()| header)
+    super::jsonl::decode_header_line(line.as_bytes(), 1).ok()
 }
 
 pub fn validate_session_id(id: &str) -> Result<(), HistoryError> {

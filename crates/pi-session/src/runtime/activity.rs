@@ -186,11 +186,7 @@ impl SessionActivity {
         let wire = if display == text {
             agent_message(clone_message(&message)?)?
         } else {
-            AgentMessage::with_display_text_with_max_depth(
-                clone_message(&message)?,
-                display,
-                crate::history::SESSION_JSON_MAX_DEPTH,
-            )?
+            AgentMessage::with_display_text(clone_message(&message)?, display)?
         };
         self.begin_run(generation, vec![(message, wire, display.to_owned())])
     }
@@ -314,11 +310,7 @@ impl SessionActivity {
         let wire = if display_text == text {
             agent_message(clone_message(&message)?)?
         } else {
-            AgentMessage::with_display_text_with_max_depth(
-                clone_message(&message)?,
-                &display_text,
-                crate::history::SESSION_JSON_MAX_DEPTH,
-            )?
+            AgentMessage::with_display_text(clone_message(&message)?, &display_text)?
         };
         self.enqueue(
             agent,
@@ -1056,24 +1048,17 @@ fn clone_message(message: &Message) -> Result<Message, SessionError> {
         Message::Assistant(message) => Ok(Message::Assistant(Arc::clone(message))),
         Message::ToolResult(message) => Ok(Message::ToolResult(Arc::clone(message))),
         Message::Custom(message) => Ok(Message::Custom(Arc::clone(message))),
-        Message::System(_) | Message::User(_) => {
-            pi_core::json::clone_with_max_depth(message, crate::history::SESSION_JSON_MAX_DEPTH)
-                .map_err(|error| SessionError::InvalidPayload(error.to_string()))
-        }
+        Message::System(_) | Message::User(_) => Ok(message.clone()),
     }
 }
 
 fn agent_message(message: Message) -> Result<AgentMessage, SessionError> {
-    AgentMessage::from_message_with_max_depth(message, crate::history::SESSION_JSON_MAX_DEPTH)
-        .map_err(Into::into)
+    AgentMessage::from_message(message).map_err(Into::into)
 }
 
 fn shared_entry_for_message(message: &Message) -> Result<SharedSessionEntry, SessionError> {
     let entry = match message {
-        Message::Custom(custom) => SessionEntry::clone_custom_message(
-            custom.as_ref(),
-            crate::history::SESSION_JSON_MAX_DEPTH,
-        )?,
+        Message::Custom(custom) => SessionEntry::clone_custom_message(custom.as_ref()),
         message => SessionEntry::message(agent_message(clone_message(message)?)?),
     };
     Ok(Arc::new(entry))
@@ -1109,13 +1094,8 @@ fn message_display_text(message: &Message) -> String {
         .join("\n")
 }
 
-fn admitted_semantic_eq<T: serde::Serialize>(left: &T, right: &T) -> bool {
-    pi_core::json::semantically_equal_with_max_depth(
-        left,
-        right,
-        crate::history::SESSION_JSON_MAX_DEPTH,
-    )
-    .expect("pending messages pass bounded admission")
+fn admitted_semantic_eq<T: PartialEq>(left: &T, right: &T) -> bool {
+    left == right
 }
 
 fn pending_message_matches(pending: &PendingSessionMessage, message: &Message) -> bool {
@@ -1211,10 +1191,7 @@ fn pending_session_message(
             (message, display_text)
         }
         SessionEntry::CustomMessage(custom) => {
-            let message = custom.to_message_with_max_depth(
-                timestamp_ms.unwrap_or_else(now_ms),
-                crate::history::SESSION_JSON_MAX_DEPTH,
-            )?;
+            let message = custom.to_message(timestamp_ms.unwrap_or_else(now_ms));
             let display_text = message_display_text(&message);
             (message, display_text)
         }

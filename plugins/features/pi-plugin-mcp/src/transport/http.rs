@@ -1,3 +1,4 @@
+use serde_json::value::RawValue;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
@@ -7,7 +8,7 @@ use std::time::Duration;
 use base64::Engine;
 use futures::StreamExt;
 use http::{HeaderName, HeaderValue};
-use pi_core::json::{JsonBudget, JsonDocument, JsonKind, JsonPolicy};
+use pi_core::json::JsonKind;
 use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -17,7 +18,7 @@ use crate::http_client::{
     RawHttpClient, RawHttpError, RawPostResponse,
 };
 use crate::peer::{
-    InboundAdmission, McpHandlerError, McpOutbound, McpPeerChannels, McpPeerError,
+    InboundAdmission, McpHandlerError, McpHttpFailure, McpOutbound, McpPeerChannels, McpPeerError,
     McpResponseOrigin,
 };
 use crate::protocol::{McpIncoming, McpProtocolCodec, McpProtocolError, McpRequestId};
@@ -26,18 +27,10 @@ pub(crate) use super::http_auth::HttpAuth;
 use super::http_auth::{AnonymousAuth, AuthAcquisition, OAuthAuth, ProviderAuth, StaticAuth};
 use super::{McpTransportIncoming, encode_outbound};
 
-const MIB: u64 = 1024 * 1024;
 const DEFAULT_MAX_CONCURRENT_REQUESTS: usize = 16;
 const DEFAULT_CONTROL_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_STREAM_RETRIES: usize = 5;
 const MAX_STREAM_RETRY_DELAY: Duration = Duration::from_secs(30);
-
-static HTTP_HEADER_JSON: JsonPolicy = JsonPolicy::new(
-    "mcp.transport.http.headers",
-    16 * MIB,
-    16 * MIB,
-    Duration::from_secs(30),
-);
 
 type HttpDiagnosticSink = Arc<dyn Fn(&McpProtocolError) + Send + Sync>;
 type ResponseTail = Pin<Box<dyn Future<Output = Result<(), McpPeerError>> + Send>>;
@@ -51,6 +44,7 @@ struct HttpState {
     next_sequence: u64,
     metadata_sequence: u64,
     tool_headers: ToolHeaderCache,
+    retired: bool,
 }
 
 struct PreparedDispatch {
@@ -126,6 +120,7 @@ impl HttpTransport {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn with_auth(mut self, auth: Arc<dyn HttpAuth>) -> Self {
         self.auth = auth;
         self
@@ -136,6 +131,7 @@ impl HttpTransport {
         self
     }
 
+    #[cfg(test)]
     pub(crate) fn with_max_event_bytes(mut self, max_event_bytes: usize) -> Self {
         assert!(max_event_bytes > 0, "MCP HTTP event limit must be non-zero");
         self.max_event_bytes = max_event_bytes;
@@ -161,11 +157,13 @@ impl HttpTransport {
         self
     }
 
+    #[cfg(test)]
     pub(crate) fn with_diagnostics(mut self, diagnostics: HttpDiagnosticSink) -> Self {
         self.diagnostics = Some(diagnostics);
         self
     }
 
+    #[cfg(test)]
     pub(crate) fn with_max_concurrent_requests(mut self, max_concurrent_requests: usize) -> Self {
         assert!(
             max_concurrent_requests > 0,
@@ -274,12 +272,28 @@ impl HttpTransport {
                 }
                 outbound = channels.data_rx.recv(), if sends.len() < max_concurrent_requests => {
                     let Some(outbound) = outbound else { break };
+                    let request = match &outbound {
+                        McpOutbound::Request { id, .. } => Some(id.clone()),
+                        _ => None,
+                    };
                     let shared = shared.clone();
-                    sends.spawn(async move { shared.dispatch_outbound(outbound).await });
+                    sends.spawn(async move {
+                        match shared.dispatch_outbound(outbound).await {
+                            Err(error) if request.is_some() => {
+                                shared
+                                    .fail_request(request.expect("checked request"), error)
+                                    .await
+                            }
+                            result => result,
+                        }
+                    });
                 }
             }
         }
         cancellation.cancel();
+        if let Ok(mut state) = shared.state.lock() {
+            state.retired = true;
+        }
         controls.abort_all();
         sends.abort_all();
         streams.abort_all();
@@ -326,21 +340,25 @@ impl HttpShared {
         self: &Arc<Self>,
         outbound: McpOutbound,
     ) -> Result<(), McpPeerError> {
-        let (associated, dispatch, method, response_origin) = match &outbound {
+        let (associated, dispatch, recovery, method, response_origin) = match &outbound {
             McpOutbound::Request {
                 id,
                 method,
                 dispatch,
+                recovery,
                 ..
             } => (
                 Some(id.clone()),
                 Some(dispatch.clone()),
+                recovery.clone(),
                 Some(method.as_str()),
                 None,
             ),
-            McpOutbound::Notification { method, .. } => (None, None, Some(method.as_str()), None),
+            McpOutbound::Notification { method, .. } => {
+                (None, None, None, Some(method.as_str()), None)
+            }
             McpOutbound::Response { origin, .. } | McpOutbound::Error { origin, .. } => {
-                (None, None, None, origin.clone())
+                (None, None, None, None, origin.clone())
             }
         };
         if dispatch
@@ -410,6 +428,12 @@ impl HttpShared {
                     return Ok(());
                 }
                 Err(RawHttpError::Backend(error)) if !replayed && auth_recoverable(&error) => {
+                    if recovery
+                        .as_ref()
+                        .is_some_and(|recovery| !recovery.try_spend())
+                    {
+                        return Err(map_backend_error_for_auth(error, self.auth.as_ref()));
+                    }
                     if dispatch
                         .as_ref()
                         .is_some_and(CancellationToken::is_cancelled)
@@ -422,7 +446,7 @@ impl HttpShared {
                         return Ok(());
                     };
                     if !recovered {
-                        return Err(map_backend_error(error));
+                        return Err(map_backend_error_for_auth(error, self.auth.as_ref()));
                     }
                     if dispatch
                         .as_ref()
@@ -432,7 +456,9 @@ impl HttpShared {
                     }
                     replayed = true;
                 }
-                Err(error) => return Err(map_raw_error(error)),
+                Err(error) => {
+                    return Err(map_raw_error(error, self.auth.as_ref()));
+                }
             }
         }
     }
@@ -487,9 +513,10 @@ impl HttpShared {
                 let shared = self.clone();
                 let dispatch = dispatch.cloned();
                 let method = method.map(str::to_owned);
+                let failed_request = request.clone();
                 self.tail_tx
                     .send(Box::pin(async move {
-                        shared
+                        let result = shared
                             .deliver_response_stream(
                                 stream,
                                 request,
@@ -497,7 +524,11 @@ impl HttpShared {
                                 method.as_deref(),
                                 origin,
                             )
-                            .await
+                            .await;
+                        match result {
+                            Err(error) => shared.fail_request(failed_request, error).await,
+                            Ok(()) => Ok(()),
+                        }
                     }))
                     .map_err(|_| McpPeerError::TransportClosed)?;
             }
@@ -904,11 +935,13 @@ impl HttpShared {
                         return Ok(());
                     };
                     if !recovered {
-                        return Err(map_backend_error(error));
+                        return Err(map_backend_error_for_auth(error, self.auth.as_ref()));
                     }
                     replayed = true;
                 }
-                Err(error) => return Err(map_raw_error(error)),
+                Err(error) => {
+                    return Err(map_raw_error(error, self.auth.as_ref()));
+                }
             }
         }
     }
@@ -937,7 +970,7 @@ impl HttpShared {
         origin: Option<McpResponseOrigin>,
     ) -> Result<InboundAdmission, McpPeerError> {
         let (admission_tx, admission_rx) = tokio::sync::oneshot::channel();
-        let incoming = McpTransportIncoming {
+        let incoming = McpTransportIncoming::Message {
             message,
             associated_request: associated,
             authority: authority.cloned(),
@@ -971,6 +1004,17 @@ impl HttpShared {
         }
     }
 
+    async fn fail_request(
+        &self,
+        request: McpRequestId,
+        error: McpPeerError,
+    ) -> Result<(), McpPeerError> {
+        self.inbound
+            .send(McpTransportIncoming::request_failure(request, error))
+            .await
+            .map_err(|_| McpPeerError::TransportClosed)
+    }
+
     async fn admit_incoming(
         &self,
         message: McpIncoming,
@@ -979,10 +1023,23 @@ impl HttpShared {
         origin: Option<McpResponseOrigin>,
         method: Option<&str>,
     ) -> Result<InboundAdmission, McpPeerError> {
+        let discovery_error = match (&method, &message) {
+            (Some("server/discover"), McpIncoming::Error { error, .. }) => Some(error.clone()),
+            _ => None,
+        };
+        let associated_request = associated.clone();
         let observed = message.clone();
         let admission = self
             .send_incoming(message, associated, authority, origin)
             .await?;
+        if admission == InboundAdmission::Dropped
+            && let Some(request) = associated_request
+            && let Some(error) = discovery_error
+        {
+            self.fail_request(request, McpPeerError::UncorrelatedRemote(Box::new(error)))
+                .await?;
+            return Ok(InboundAdmission::CorrelatedCompletion);
+        }
         if admission == InboundAdmission::CorrelatedCompletion {
             self.observe_protocol(method, &observed);
         }
@@ -1057,9 +1114,18 @@ impl HttpShared {
         let McpIncoming::Response { result, .. } = incoming else {
             return;
         };
-        if method == Some("initialize")
-            && let Ok(Some(version)) = string_member(result, "protocolVersion")
-        {
+        let version = match method {
+            Some("server/discover") => crate::discovery::DiscoveryResult::decode(result.clone())
+                .ok()
+                .map(|result| result.selected_version().to_owned()),
+            Some("initialize") => {
+                crate::discovery::DiscoveryResult::from_initialize(result.clone())
+                    .ok()
+                    .map(|result| result.selected_version().to_owned())
+            }
+            _ => None,
+        };
+        if let Some(version) = version {
             let replacement = self.state.lock().ok().and_then(|mut state| {
                 if state.protocol.as_deref() == Some(&version) {
                     return None;
@@ -1070,6 +1136,9 @@ impl HttpShared {
             });
             if let Some(replacement) = replacement {
                 self.common.send_replace(Some(replacement));
+            }
+            if method == Some("server/discover") {
+                self.start_common();
             }
         }
         if method == Some("tools/list")
@@ -1212,7 +1281,7 @@ impl StreamFailure {
         match error {
             StreamOpenError::Raw(error) => Self {
                 retryable: raw_stream_error_retryable(&error),
-                message: map_raw_error(error).to_string(),
+                message: map_raw_error_without_auth(error).to_string(),
             },
             StreamOpenError::Peer(error) => Self {
                 message: error.to_string(),
@@ -1259,15 +1328,17 @@ fn response_origin(opening: &McpResponseOrigin, metadata: &HttpMetadata) -> McpR
             .as_deref()
             .map(Arc::<str>::from)
             .or_else(|| opening.session().cloned()),
-        opening.protocol().map(str::to_owned),
+        metadata
+            .protocol
+            .as_deref()
+            .filter(|protocol| *protocol == crate::discovery::MCP_PROTOCOL_VERSION)
+            .map(str::to_owned)
+            .or_else(|| opening.protocol().map(str::to_owned)),
     )
 }
 
-fn empty_result() -> Result<JsonDocument, McpPeerError> {
-    let mut budget = JsonBudget::start(&HTTP_HEADER_JSON, None)
-        .map_err(|error| McpPeerError::Protocol(error.to_string()))?;
-    JsonDocument::parse_owned(b"{}".to_vec(), &mut budget)
-        .map_err(|error| McpPeerError::Protocol(error.to_string()))
+fn empty_result() -> Result<Arc<RawValue>, McpPeerError> {
+    pi_core::json::parse_raw_value(b"{}").map_err(|error| McpPeerError::Protocol(error.to_string()))
 }
 
 fn message_answers(message: &McpIncoming, request: &McpRequestId) -> bool {
@@ -1290,18 +1361,33 @@ fn capture_metadata(
     sequence: u64,
     metadata: &HttpMetadata,
 ) {
-    let Some(session) = metadata.session.as_deref() else {
+    if metadata.session.is_none() && metadata.protocol.is_none() {
         return;
-    };
+    }
     let replacement = state.lock().ok().and_then(|mut state| {
-        if sequence < state.metadata_sequence {
+        if state.retired || sequence < state.metadata_sequence {
             return None;
         }
         state.metadata_sequence = sequence;
-        if state.session.as_deref() == Some(session) {
+        let protocol = metadata
+            .protocol
+            .as_deref()
+            .filter(|protocol| *protocol == crate::discovery::MCP_PROTOCOL_VERSION)
+            .map(str::to_owned);
+        let session = metadata.session.as_deref();
+        if session.is_none_or(|session| state.session.as_deref() == Some(session))
+            && protocol
+                .as_ref()
+                .is_none_or(|protocol| state.protocol.as_ref() == Some(protocol))
+        {
             return None;
         }
-        state.session = Some(Arc::from(session));
+        if let Some(session) = session {
+            state.session = Some(Arc::from(session));
+        }
+        if let Some(protocol) = protocol {
+            state.protocol = Some(protocol);
+        }
         state.tool_headers = ToolHeaderCache::default();
         state.common_started.then(|| common_state(&state))
     });
@@ -1327,20 +1413,72 @@ fn auth_recoverable(error: &HttpBackendError) -> bool {
     )
 }
 
-fn map_raw_error(error: RawHttpError) -> McpPeerError {
+fn map_raw_error(error: RawHttpError, auth: &dyn HttpAuth) -> McpPeerError {
     match error {
-        RawHttpError::Backend(error) => map_backend_error(error),
+        RawHttpError::Backend(error) => map_backend_error_for_auth(error, auth),
         RawHttpError::Protocol(error) => McpPeerError::Protocol(error.to_string()),
     }
 }
 
-fn map_backend_error(error: HttpBackendError) -> McpPeerError {
+fn map_raw_error_without_auth(error: RawHttpError) -> McpPeerError {
     match error {
+        RawHttpError::Backend(error) => map_backend_error(error, false),
+        RawHttpError::Protocol(error) => McpPeerError::Protocol(error.to_string()),
+    }
+}
+
+fn map_backend_error_for_auth(error: HttpBackendError, auth: &dyn HttpAuth) -> McpPeerError {
+    let insufficient_scope = matches!(
+        &error,
         HttpBackendError::Authentication {
             insufficient_scope: true,
             ..
-        } => McpPeerError::Transport("MCP authorization requires sign-in".to_owned()),
-        error => McpPeerError::Transport(error.to_string()),
+        }
+    );
+    map_backend_error(error, auth.rejection_requires_sign_in(insufficient_scope))
+}
+
+fn map_backend_error(error: HttpBackendError, requires_sign_in: bool) -> McpPeerError {
+    match error {
+        HttpBackendError::Authentication { challenge, .. } => {
+            McpPeerError::Http(Arc::new(McpHttpFailure::Authentication {
+                challenge,
+                requires_sign_in,
+            }))
+        }
+        HttpBackendError::SessionExpired => {
+            McpPeerError::Http(Arc::new(McpHttpFailure::SessionExpired))
+        }
+        HttpBackendError::Status { status, .. } => {
+            McpPeerError::Http(Arc::new(McpHttpFailure::Status {
+                status: status.as_u16(),
+                transient: matches!(status.as_u16(), 408 | 429)
+                    || status.is_server_error() && status != http::StatusCode::NOT_IMPLEMENTED,
+            }))
+        }
+        HttpBackendError::Request(error) => {
+            let status = error.status();
+            let transient = status.is_some_and(|status| {
+                matches!(status.as_u16(), 408 | 429)
+                    || status.is_server_error() && status != http::StatusCode::NOT_IMPLEMENTED
+            }) || error.is_connect()
+                || error.is_timeout()
+                || error.is_request()
+                || error.is_body();
+            McpPeerError::Http(Arc::new(match status {
+                Some(status) => McpHttpFailure::Status {
+                    status: status.as_u16(),
+                    transient,
+                },
+                None => McpHttpFailure::Network { transient },
+            }))
+        }
+        HttpBackendError::InvalidHeader
+        | HttpBackendError::MissingReply
+        | HttpBackendError::UnsupportedContentType
+        | HttpBackendError::BodyLimit { .. } => {
+            McpPeerError::Http(Arc::new(McpHttpFailure::Protocol))
+        }
     }
 }
 
@@ -1350,11 +1488,17 @@ fn protocol_headers(
     outbound: Option<&McpOutbound>,
     tools: &ToolHeaderCache,
 ) -> HashMap<HeaderName, HeaderValue> {
-    let Some(protocol) = protocol else {
+    let protocol = protocol
+        .map(str::to_owned)
+        .or_else(|| setup_protocol(outbound));
+    if let Some(protocol) = protocol
+        .as_deref()
+        .and_then(|protocol| HeaderValue::from_str(protocol).ok())
+    {
+        headers.insert(HeaderName::from_static("mcp-protocol-version"), protocol);
+    }
+    if protocol.as_deref() != Some(crate::discovery::MCP_PROTOCOL_VERSION) {
         return headers;
-    };
-    if let Ok(value) = HeaderValue::from_str(protocol) {
-        headers.insert(HeaderName::from_static("mcp-protocol-version"), value);
     }
     let method = match outbound {
         Some(McpOutbound::Request { method, .. })
@@ -1395,14 +1539,10 @@ fn protocol_headers(
         let Ok(Some(value)) = document_member(&arguments, &rule.property) else {
             continue;
         };
-        let text = match value.root_kind() {
-            JsonKind::String => value
-                .root()
-                .as_str(&mut header_budget())
-                .ok()
-                .map(|value| value.into_owned()),
-            JsonKind::Number => value.root().number_lexeme().ok().map(str::to_owned),
-            JsonKind::Bool => value.root().as_bool().ok().map(|value| value.to_string()),
+        let text = match crate::wire::raw_kind(&value) {
+            JsonKind::String => serde_json::from_str(value.get()).ok(),
+            JsonKind::Number => Some(value.get().to_owned()),
+            JsonKind::Bool => Some(value.get().to_owned()),
             JsonKind::Null | JsonKind::Array | JsonKind::Object => None,
         };
         if let Some(text) = text {
@@ -1410,6 +1550,19 @@ fn protocol_headers(
         }
     }
     headers
+}
+
+fn setup_protocol(outbound: Option<&McpOutbound>) -> Option<String> {
+    let (method, params) = match outbound? {
+        McpOutbound::Request { method, params, .. }
+        | McpOutbound::Notification { method, params } => (method.as_str(), params.as_ref()),
+        McpOutbound::Response { .. } | McpOutbound::Error { .. } => return None,
+    };
+    match method {
+        "server/discover" => Some(crate::discovery::MCP_PROTOCOL_VERSION.to_owned()),
+        "initialize" => params.and_then(crate::discovery::initialize_protocol_version),
+        _ => None,
+    }
 }
 
 fn encoded_header(value: &str) -> HeaderValue {
@@ -1430,67 +1583,44 @@ fn encoded_header(value: &str) -> HeaderValue {
     value
 }
 
-fn header_budget() -> JsonBudget {
-    JsonBudget::start(&HTTP_HEADER_JSON, None).expect("static header JSON budget")
-}
-
 fn document_member(
-    document: &JsonDocument,
+    document: &Arc<RawValue>,
     expected: &str,
-) -> Result<Option<JsonDocument>, McpPeerError> {
-    if document.root_kind() != JsonKind::Object {
+) -> Result<Option<Arc<RawValue>>, McpPeerError> {
+    if crate::wire::raw_kind(document) != JsonKind::Object {
         return Ok(None);
     }
-    let mut budget = header_budget();
-    let mut cursor = document
-        .object(&mut budget)
-        .map_err(|error| McpPeerError::Protocol(error.to_string()))?;
-    while let Some((name, value)) = cursor
-        .next_decoded_member()
+    for (name, value) in crate::wire::raw_members(document)
         .map_err(|error| McpPeerError::Protocol(error.to_string()))?
     {
         if name == expected {
-            return Ok(Some(value.share()));
+            return Ok(Some(value));
         }
     }
     Ok(None)
 }
 
-fn string_member(document: &JsonDocument, expected: &str) -> Result<Option<String>, McpPeerError> {
+fn string_member(document: &Arc<RawValue>, expected: &str) -> Result<Option<String>, McpPeerError> {
     let found = document_member(document, expected)?;
-    let mut budget = header_budget();
     found
         .as_ref()
         .map(|value| {
-            value
-                .root()
-                .as_str(&mut budget)
-                .map(|value| value.into_owned())
+            serde_json::from_str(value.get())
                 .map_err(|error| McpPeerError::Protocol(error.to_string()))
         })
         .transpose()
 }
 
 impl ToolHeaderCache {
-    fn observe_tools_result(&mut self, result: &JsonDocument) -> Result<(), McpPeerError> {
+    fn observe_tools_result(&mut self, result: &Arc<RawValue>) -> Result<(), McpPeerError> {
         let Some(tools) = document_member(result, "tools")? else {
             return Ok(());
         };
-        if tools.root_kind() != JsonKind::Array {
+        if crate::wire::raw_kind(&tools) != JsonKind::Array {
             return Ok(());
         }
-        let mut budget = header_budget();
-        let mut cursor = tools
-            .array(&mut budget)
+        let entries = crate::wire::raw_array(&tools)
             .map_err(|error| McpPeerError::Protocol(error.to_string()))?;
-        let mut entries = Vec::new();
-        while let Some(tool) = cursor
-            .next_element()
-            .map_err(|error| McpPeerError::Protocol(error.to_string()))?
-        {
-            entries.push(tool.share());
-        }
-        drop(cursor);
         let mut updates = Vec::new();
         for tool in entries {
             let Ok(Some(name)) = string_member(&tool, "name") else {
@@ -1512,25 +1642,15 @@ impl ToolHeaderCache {
     }
 }
 
-fn parameter_rules(schema: &JsonDocument) -> Result<Option<Vec<ParamHeaderRule>>, McpPeerError> {
+fn parameter_rules(schema: &Arc<RawValue>) -> Result<Option<Vec<ParamHeaderRule>>, McpPeerError> {
     let Some(properties) = document_member(schema, "properties")? else {
         return Ok(Some(Vec::new()));
     };
-    if properties.root_kind() != JsonKind::Object {
+    if crate::wire::raw_kind(&properties) != JsonKind::Object {
         return Ok(Some(Vec::new()));
     }
-    let mut budget = header_budget();
-    let mut cursor = properties
-        .object(&mut budget)
+    let property_documents = crate::wire::raw_members(&properties)
         .map_err(|error| McpPeerError::Protocol(error.to_string()))?;
-    let mut property_documents = Vec::new();
-    while let Some((property, schema)) = cursor
-        .next_decoded_member()
-        .map_err(|error| McpPeerError::Protocol(error.to_string()))?
-    {
-        property_documents.push((property, schema.share()));
-    }
-    drop(cursor);
     let mut rules = Vec::new();
     let mut seen = HashSet::new();
     for (property, property_schema) in property_documents {
@@ -1540,9 +1660,7 @@ fn parameter_rules(schema: &JsonDocument) -> Result<Option<Vec<ParamHeaderRule>>
         let Some(annotation) = document_member(&property_schema, "x-mcp-header")? else {
             continue;
         };
-        let mut budget = header_budget();
-        let annotation_root = annotation.root();
-        let Ok(annotation) = annotation_root.as_str(&mut budget) else {
+        let Ok(annotation) = serde_json::from_str::<String>(annotation.get()) else {
             return Ok(None);
         };
         let Ok(normalized) = HeaderName::from_bytes(annotation.as_bytes()) else {
@@ -1566,24 +1684,18 @@ fn parameter_rules(schema: &JsonDocument) -> Result<Option<Vec<ParamHeaderRule>>
     Ok(Some(rules))
 }
 
-fn nested_annotation(document: &JsonDocument) -> Result<bool, McpPeerError> {
-    if document.root_kind() != JsonKind::Object {
+fn nested_annotation(document: &Arc<RawValue>) -> Result<bool, McpPeerError> {
+    if crate::wire::raw_kind(document) != JsonKind::Object {
         return Ok(false);
     }
-    let mut budget = header_budget();
-    let mut cursor = document
-        .object(&mut budget)
-        .map_err(|error| McpPeerError::Protocol(error.to_string()))?;
     let mut children = Vec::new();
-    while let Some((name, value)) = cursor
-        .next_decoded_member()
+    for (name, value) in crate::wire::raw_members(document)
         .map_err(|error| McpPeerError::Protocol(error.to_string()))?
     {
         if name != "x-mcp-header" {
-            children.push(value.share());
+            children.push(value);
         }
     }
-    drop(cursor);
     for child in children {
         if contains_annotation(&child)? {
             return Ok(true);
@@ -1592,35 +1704,25 @@ fn nested_annotation(document: &JsonDocument) -> Result<bool, McpPeerError> {
     Ok(false)
 }
 
-fn contains_annotation(document: &JsonDocument) -> Result<bool, McpPeerError> {
-    let mut budget = header_budget();
+fn contains_annotation(document: &Arc<RawValue>) -> Result<bool, McpPeerError> {
     let mut pending = vec![document.clone()];
     while let Some(document) = pending.pop() {
-        match document.root_kind() {
+        match crate::wire::raw_kind(&document) {
             JsonKind::Object => {
-                let mut cursor = document
-                    .object(&mut budget)
-                    .map_err(|error| McpPeerError::Protocol(error.to_string()))?;
-                while let Some((name, value)) = cursor
-                    .next_decoded_member()
+                for (name, value) in crate::wire::raw_members(&document)
                     .map_err(|error| McpPeerError::Protocol(error.to_string()))?
                 {
                     if name == "x-mcp-header" {
                         return Ok(true);
                     }
-                    pending.push(value.share());
+                    pending.push(value);
                 }
             }
             JsonKind::Array => {
-                let mut cursor = document
-                    .array(&mut budget)
-                    .map_err(|error| McpPeerError::Protocol(error.to_string()))?;
-                while let Some(value) = cursor
-                    .next_element()
-                    .map_err(|error| McpPeerError::Protocol(error.to_string()))?
-                {
-                    pending.push(value.share());
-                }
+                pending.extend(
+                    crate::wire::raw_array(&document)
+                        .map_err(|error| McpPeerError::Protocol(error.to_string()))?,
+                );
             }
             JsonKind::Null | JsonKind::Bool | JsonKind::Number | JsonKind::String => {}
         }
@@ -1646,16 +1748,53 @@ mod direct_tests {
         }
     }
 
-    static TEST_JSON: JsonPolicy = JsonPolicy::new(
-        "mcp.transport.http.test",
-        16 * MIB,
-        16 * MIB,
-        Duration::from_secs(5),
-    );
+    fn document(raw: String) -> Arc<RawValue> {
+        pi_core::json::parse_raw_value(raw.as_bytes()).unwrap()
+    }
 
-    fn document(raw: String) -> JsonDocument {
-        let mut budget = JsonBudget::start(&TEST_JSON, None).unwrap();
-        JsonDocument::parse_owned(raw.into_bytes(), &mut budget).unwrap()
+    #[test]
+    fn fresh_transport_headers_use_only_the_protocol_owned_by_setup_request() {
+        assert!(HttpState::default().protocol.is_none());
+        let tools = ToolHeaderCache::default();
+        let discover = McpOutbound::Notification {
+            method: "server/discover".into(),
+            params: None,
+        };
+        assert_eq!(
+            setup_protocol(Some(&discover)).as_deref(),
+            Some(crate::discovery::MCP_PROTOCOL_VERSION)
+        );
+        let discover_headers = protocol_headers(HashMap::new(), None, Some(&discover), &tools);
+        assert_eq!(
+            discover_headers
+                .get(&HeaderName::from_static("mcp-protocol-version"))
+                .and_then(|value| value.to_str().ok()),
+            Some(crate::discovery::MCP_PROTOCOL_VERSION)
+        );
+        assert_eq!(
+            discover_headers[&HeaderName::from_static("mcp-method")],
+            "server/discover"
+        );
+
+        let initialize = McpOutbound::Notification {
+            method: "initialize".into(),
+            params: Some(document(r#"{"protocolVersion":"2025-11-25"}"#.to_owned())),
+        };
+        let initialize_headers = protocol_headers(HashMap::new(), None, Some(&initialize), &tools);
+        assert_eq!(
+            initialize_headers[&HeaderName::from_static("mcp-protocol-version")],
+            "2025-11-25"
+        );
+        assert!(!initialize_headers.contains_key(&HeaderName::from_static("mcp-method")));
+
+        let ping = McpOutbound::Notification {
+            method: "ping".into(),
+            params: None,
+        };
+        assert!(
+            !protocol_headers(HashMap::new(), None, Some(&ping), &tools)
+                .contains_key(&HeaderName::from_static("mcp-protocol-version"))
+        );
     }
 
     #[test]
@@ -1726,8 +1865,10 @@ mod direct_tests {
         });
         tokio::spawn(async move {
             let incoming = inbound_rx.recv().await.unwrap();
-            incoming
-                .admission
+            let McpTransportIncoming::Message { admission, .. } = incoming else {
+                panic!("expected protocol message")
+            };
+            admission
                 .unwrap()
                 .send(Ok(InboundAdmission::Dropped))
                 .unwrap();

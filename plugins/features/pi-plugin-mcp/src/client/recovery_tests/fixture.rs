@@ -66,7 +66,7 @@ impl Drop for Fixture {
 }
 
 fn remote(name: &str, read_only: bool) -> McpToolSpec {
-    serde_json::from_value(json!({"name":name,"description":"frozen description","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":read_only}})).unwrap()
+    McpToolSpec::decode(raw(json!({"name":name,"description":"frozen description","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":read_only}}))).unwrap()
 }
 
 impl Fixture {
@@ -293,11 +293,7 @@ async fn endpoint(
         .unwrap_or("")
         .to_owned();
     match message["method"].as_str().unwrap() {
-        "server/discover" => Json(
-            json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"legacy fixture"}}),
-        )
-        .into_response(),
-        "initialize" => {
+        "server/discover" => {
             let epoch = state.starts.fetch_add(1, Ordering::AcqRel) + 1;
             if epoch > 1 && state.hold_init.load(Ordering::Acquire) {
                 state.init_entered.add_permits(1);
@@ -305,7 +301,7 @@ async fn endpoint(
             }
             let mut response = result(
                 id,
-                json!({"protocolVersion":"2025-03-26","capabilities":{"tools":{},"resources":{}},"serverInfo":{"name":"fixture","version":"1"},"instructions":format!("instructions-{epoch}")}),
+                json!({"resultType":"server","supportedVersions":["2026-07-28"],"capabilities":{"tools":{},"resources":{}},"instructions":format!("instructions-{epoch}"),"_meta":{"io.modelcontextprotocol/serverInfo":{"name":"fixture","version":"1"}}}),
             );
             response.headers_mut().insert(
                 "mcp-session-id",
@@ -315,7 +311,14 @@ async fn endpoint(
         }
         "tools/list" => {
             state.lists.fetch_add(1, Ordering::AcqRel);
-            result(id, json!({"tools":state.tools.lock().unwrap().clone()}))
+            let tools = state
+                .tools
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|tool| serde_json::from_str::<Value>(tool.raw().get()).unwrap())
+                .collect::<Vec<_>>();
+            result(id, json!({"tools":tools}))
         }
         "tools/call" => {
             let name = message["params"]["name"].as_str().unwrap().to_owned();

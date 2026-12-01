@@ -12,7 +12,7 @@ use pi_session::SessionGenerationOverlay;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
-use super::{now_ms, tool_kind};
+use super::{now_ms, raw_json_value, tool_kind};
 
 #[cfg(test)]
 mod tests;
@@ -74,7 +74,7 @@ impl Plugin for PermissionGate {
                     .title(event.tool_call.name.clone())
                     .kind(tool_kind(&event.tool_call.name))
                     .status(acp::ToolCallStatus::Pending)
-                    .raw_input(event.validated_args),
+                    .raw_input(raw_json_value(&event.validated_args)),
             ),
             deadline,
             deadline_ms: now_ms()

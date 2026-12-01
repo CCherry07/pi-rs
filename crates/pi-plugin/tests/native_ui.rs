@@ -1,8 +1,16 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use pi_core::json::parse_raw_value;
 use pi_plugin::prelude::*;
+use serde::Serialize;
+use serde_json::value::RawValue;
 use tokio::sync::{mpsc, oneshot};
+
+fn document(value: &impl Serialize) -> Arc<RawValue> {
+    parse_raw_value(&serde_json::to_vec(value).expect("test value must encode as JSON"))
+        .expect("test value must be valid JSON")
+}
 
 struct Access {
     frames: mpsc::UnboundedSender<(UiSurfaceFrame, oneshot::Sender<UiSurfaceEvent>)>,
@@ -95,12 +103,12 @@ impl UiComponent for Component {
                 event: UiInteraction::Change { value },
                 ..
             } => UiComponentUpdate::Continue(vec![UiCommand::Product(UiProductCommand::Title {
-                title: value.as_str().unwrap().into(),
+                title: serde_json::from_str(value.get()).unwrap(),
             })]),
             UiSurfaceEvent::Interaction {
                 event: UiInteraction::Submit { value },
                 ..
-            } => UiComponentUpdate::Complete(value.as_str().unwrap().into()),
+            } => UiComponentUpdate::Complete(serde_json::from_str(value.get()).unwrap()),
             UiSurfaceEvent::Interaction {
                 event: UiInteraction::Cancel,
                 ..
@@ -173,7 +181,7 @@ async fn native_component_uses_shared_frames_orders_effects_and_closes_once() {
         .send(interaction(
             second.revision,
             UiInteraction::Change {
-                value: "updated".into(),
+                value: document(&"updated"),
             },
         ))
         .unwrap();
@@ -199,7 +207,7 @@ async fn native_component_uses_shared_frames_orders_effects_and_closes_once() {
         .send(interaction(
             third.revision,
             UiInteraction::Submit {
-                value: "你好".into(),
+                value: document(&"你好"),
             },
         ))
         .unwrap();
@@ -332,7 +340,7 @@ async fn stale_document_events_do_not_invoke_current_component_callbacks() {
         .send(interaction(
             0,
             UiInteraction::Submit {
-                value: "stale".into(),
+                value: document(&"stale"),
             },
         ))
         .unwrap();
@@ -342,7 +350,7 @@ async fn stale_document_events_do_not_invoke_current_component_callbacks() {
         .send(interaction(
             current.revision,
             UiInteraction::Submit {
-                value: "current".into(),
+                value: document(&"current"),
             },
         ))
         .unwrap();
@@ -361,7 +369,7 @@ fn declarative_wire_uses_semantic_nodes_and_events() {
     let encoded = serde_json::to_value(interaction(
         7,
         UiInteraction::Submit {
-            value: "名字".into(),
+            value: document(&"名字"),
         },
     ))
     .unwrap();
@@ -444,7 +452,9 @@ async fn document_revision_changes_only_when_component_description_changes() {
     response
         .send(interaction(
             unchanged.revision,
-            UiInteraction::Submit { value: 1.into() },
+            UiInteraction::Submit {
+                value: parse_raw_value(b"1").unwrap(),
+            },
         ))
         .unwrap();
     assert_eq!(task.await.unwrap().unwrap(), Some(1));
@@ -532,7 +542,9 @@ async fn standard_selector_uses_shared_nodes_and_returns_validated_index() {
         .send(UiSurfaceEvent::Interaction {
             region_id: "dialog".into(),
             node_id: "value".into(),
-            event: UiInteraction::Submit { value: 1.into() },
+            event: UiInteraction::Submit {
+                value: parse_raw_value(b"1").unwrap(),
+            },
             snapshot: UiSurfaceSnapshot::default(),
             revision: frame.revision,
         })
@@ -586,7 +598,7 @@ async fn native_text_and_multi_selection_helpers_use_shared_nodes() {
             region_id: "dialog".into(),
             node_id: "value".into(),
             event: UiInteraction::Submit {
-                value: "Ada".into(),
+                value: document(&"Ada"),
             },
             snapshot: UiSurfaceSnapshot::default(),
             revision: frame.revision,
@@ -638,7 +650,7 @@ async fn native_text_and_multi_selection_helpers_use_shared_nodes() {
             region_id: "multi-select-dialog".into(),
             node_id: "multi-select".into(),
             event: UiInteraction::Submit {
-                value: serde_json::to_value(&expected).unwrap(),
+                value: document(&expected),
             },
             snapshot: UiSurfaceSnapshot::default(),
             revision: frame.revision,

@@ -175,37 +175,11 @@ fn corruption(
     }
 }
 
-#[derive(Serialize)]
-struct ProvisionedEntryRef<'a> {
-    id: &'a str,
-    #[serde(flatten)]
-    entry: &'a SessionEntry,
-}
-
 fn provisioned_entries_match(
     entry: &SessionRecord,
     target: &ProvisionedEntry,
 ) -> Result<bool, RecordLogCorruption> {
-    pi_core::json::semantically_equal_with_max_depth(
-        &ProvisionedEntryRef {
-            id: &entry.id,
-            entry: entry.entry.as_ref(),
-        },
-        &ProvisionedEntryRef {
-            id: &target.id,
-            entry: target.entry.as_ref(),
-        },
-        crate::history::SESSION_JSON_MAX_DEPTH,
-    )
-    .map_err(|error| {
-        corruption(
-            RecordLogCorruptionReason::ProvisionedEntryMismatch,
-            format!(
-                "could not compare provisioned entry {} with its intent: {error}",
-                target.id
-            ),
-        )
-    })
+    Ok(entry.id == target.id && entry.entry.as_ref() == target.entry.as_ref())
 }
 
 fn validate_exact_provisioned_entry(
@@ -755,15 +729,7 @@ fn derive_tool_batch(
     let mut tool_calls = Vec::new();
     for content in &assistant.content {
         if let pi_core::ContentBlock::ToolCall(call) = content {
-            tool_calls.push(
-                pi_core::json::clone_with_max_depth(call, crate::history::SESSION_JSON_MAX_DEPTH)
-                    .map_err(|error| {
-                    corruption(
-                        RecordLogCorruptionReason::ToolCallMismatch,
-                        format!("could not copy tool call for reduction: {error}"),
-                    )
-                })?,
-            );
+            tool_calls.push(call.clone());
         }
     }
     let mut starts = HashMap::<usize, &SharedLaneRecord>::new();
@@ -1041,28 +1007,21 @@ pub fn reduce_lane_operation(
 
     let newest_own_entry = own_entries.last();
     let newest_own = derive_newest_own(newest_own_entry);
-    let deferred = match newest_own_entry.and_then(|entry| {
-        let SessionEntry::Message(message_entry) = entry.entry.as_ref() else {
-            return None;
-        };
-        match message_entry.message.as_standard() {
-            Some(Message::Assistant(message)) if message.stop_reason == StopReason::Deferred => {
-                message.deferred.as_ref()
+    let deferred = newest_own_entry
+        .and_then(|entry| {
+            let SessionEntry::Message(message_entry) = entry.entry.as_ref() else {
+                return None;
+            };
+            match message_entry.message.as_standard() {
+                Some(Message::Assistant(message))
+                    if message.stop_reason == StopReason::Deferred =>
+                {
+                    message.deferred.as_ref()
+                }
+                _ => None,
             }
-            _ => None,
-        }
-    }) {
-        Some(deferred) => Some(
-            pi_core::json::clone_with_max_depth(deferred, crate::history::SESSION_JSON_MAX_DEPTH)
-                .map_err(|error| {
-                corruption(
-                    RecordLogCorruptionReason::InvalidDeferredHandle,
-                    format!("could not copy deferred handle for reduction: {error}"),
-                )
-            })?,
-        ),
-        None => None,
-    };
+        })
+        .cloned();
     let targets = match intent {
         OperationIntent::Compaction {
             result_entry_id, ..
@@ -1150,14 +1109,7 @@ pub fn reduce_lane_operation(
         &entries_by_id,
         &deferred_write_ids,
     )?;
-    let intent =
-        pi_core::json::clone_with_max_depth(intent, crate::history::SESSION_JSON_MAX_DEPTH)
-            .map_err(|error| {
-                corruption(
-                    RecordLogCorruptionReason::UnknownOperation,
-                    format!("could not copy operation intent for reduction: {error}"),
-                )
-            })?;
+    let intent = intent.clone();
 
     Ok((
         LaneState {
@@ -1191,7 +1143,7 @@ mod tests {
         AssistantMessage, ContentBlock, DeferredHandle, ModelId, ProviderId, StopReason,
         TextContent, ToolCall, ToolCallId, ToolResultMessage, Usage, UserMessage,
     };
-    use serde_json::{Map, Value, json};
+    use serde_json::{Value, json};
 
     use super::*;
     use crate::history::{
@@ -1200,8 +1152,7 @@ mod tests {
     };
 
     fn agent_message(message: Message) -> AgentMessage {
-        AgentMessage::from_message_with_max_depth(message, crate::history::SESSION_JSON_MAX_DEPTH)
-            .unwrap()
+        AgentMessage::from_message(message).unwrap()
     }
 
     fn user_target(id: &str, text: &str) -> ProvisionedEntry {
@@ -1269,6 +1220,7 @@ mod tests {
             parent_id: parent.map(str::to_string),
             timestamp_ms: i64::try_from(seq).unwrap(),
             entry: Arc::clone(&target.entry),
+            raw: None,
         })
     }
 
@@ -1382,10 +1334,6 @@ mod tests {
         .map(|_| ())
     }
 
-    fn assert_reduction_corruption(input: RecordLogSlice, expected: RecordLogCorruptionReason) {
-        assert_eq!(reduce_slice(input).unwrap_err().reason, expected);
-    }
-
     fn nested_json(depth: usize) -> Value {
         (0..depth).fold(Value::Null, |value, _| Value::Array(vec![value]))
     }
@@ -1400,7 +1348,7 @@ mod tests {
             .deferred
             .as_mut()
             .unwrap()
-            .data = Some(data);
+            .data = Some(crate::test_raw_json(data));
         ProvisionedEntry {
             id: id.to_string(),
             entry: Arc::new(SessionEntry::message(agent_message(message))),
@@ -1564,7 +1512,7 @@ mod tests {
             vec![ContentBlock::ToolCall(ToolCall::new(
                 "call-1",
                 "tool-1",
-                json!({}),
+                crate::test_raw_json(json!({})),
             ))],
             StopReason::ToolUse,
         );
@@ -1579,7 +1527,7 @@ mod tests {
                     tool_index: 0,
                     tool_call_id: call_id.to_string(),
                     tool_name: "tool-1".to_string(),
-                    effective_args: Map::new(),
+                    effective_args: crate::test_raw_json(json!({})),
                     result_entry_id: result_id.to_string(),
                     replay: ToolReplay::Never,
                 },
@@ -1634,8 +1582,16 @@ mod tests {
     }
 
     #[test]
-    fn reducer_owned_deep_values_are_bounded_and_stack_safe() {
+    fn reducer_owned_deep_raw_values_are_stack_safe() {
+        let raw_depth = 100_000;
         let valid_depth = 512;
+        let mut resume = String::with_capacity(raw_depth * 2 + 10);
+        resume.push_str("{\"deep\":");
+        resume.extend(std::iter::repeat_n('[', raw_depth));
+        resume.push('0');
+        resume.extend(std::iter::repeat_n(']', raw_depth));
+        resume.push('}');
+        let resume = pi_core::json::parse_raw_value(resume.as_bytes()).unwrap();
 
         let operation = lane_record(
             "run-1",
@@ -1646,10 +1602,7 @@ mod tests {
                     original_prompt: Vec::new(),
                     initial_messages: Vec::new(),
                     system_prompt_override: None,
-                    resume_data: Some(HashMap::from([(
-                        "deep".to_string(),
-                        nested_json(valid_depth),
-                    )])),
+                    resume_data: Some(resume),
                 },
             },
         );
@@ -1660,7 +1613,7 @@ mod tests {
             vec![ContentBlock::ToolCall(ToolCall::new(
                 "call-1",
                 "tool-1",
-                nested_json(valid_depth),
+                crate::test_raw_json(nested_json(valid_depth)),
             ))],
             StopReason::ToolUse,
         );
@@ -1689,72 +1642,6 @@ mod tests {
             vec![persisted(&deferred, 3, None)],
         ))
         .unwrap();
-    }
-
-    #[test]
-    fn reducer_owned_overdeep_values_report_deterministic_corruption() {
-        let invalid_depth = crate::history::SESSION_JSON_MAX_DEPTH + 1;
-        assert_reduction_corruption(
-            slice(
-                vec![lane_record(
-                    "run-1",
-                    1,
-                    LaneRecordEntry::OperationStarted {
-                        source_leaf_id: None,
-                        intent: OperationIntent::Run {
-                            original_prompt: Vec::new(),
-                            initial_messages: Vec::new(),
-                            system_prompt_override: None,
-                            resume_data: Some(HashMap::from([(
-                                "deep".to_string(),
-                                nested_json(invalid_depth),
-                            )])),
-                        },
-                    },
-                )],
-                Vec::new(),
-            ),
-            RecordLogCorruptionReason::UnknownOperation,
-        );
-
-        let assistant_tools = assistant_target(
-            "assistant-tools",
-            vec![ContentBlock::ToolCall(ToolCall::new(
-                "call-1",
-                "tool-1",
-                nested_json(invalid_depth),
-            ))],
-            StopReason::ToolUse,
-        );
-        assert_reduction_corruption(
-            slice(
-                vec![
-                    run_started(1, Vec::new()),
-                    attempt(
-                        "attempt",
-                        2,
-                        StepKind::Assistant,
-                        1,
-                        &assistant_tools.id,
-                        None,
-                    ),
-                ],
-                vec![persisted(&assistant_tools, 3, None)],
-            ),
-            RecordLogCorruptionReason::ToolCallMismatch,
-        );
-
-        let deferred = deferred_target("deferred", nested_json(invalid_depth));
-        assert_reduction_corruption(
-            slice(
-                vec![
-                    run_started(1, Vec::new()),
-                    attempt("attempt", 2, StepKind::Assistant, 1, &deferred.id, None),
-                ],
-                vec![persisted(&deferred, 3, None)],
-            ),
-            RecordLogCorruptionReason::InvalidDeferredHandle,
-        );
     }
 
     #[test]
@@ -1812,6 +1699,7 @@ mod tests {
                     provider: ProviderId::new("persisted"),
                     model_id: ModelId::new("model"),
                 })),
+                raw: None,
             }),
             Arc::new(SessionRecord {
                 id: "tools".to_string(),
@@ -1821,6 +1709,7 @@ mod tests {
                 entry: Arc::new(SessionEntry::ActiveToolsChange(ActiveToolsEntry {
                     active_tool_names: vec!["read".to_string()],
                 })),
+                raw: None,
             }),
         ];
         let result = reduce_lane_state(&LaneReductionInput {
@@ -1871,7 +1760,7 @@ mod tests {
             vec![ContentBlock::ToolCall(ToolCall::new(
                 "call-1",
                 "tool-1",
-                json!({}),
+                crate::test_raw_json(json!({})),
             ))],
             StopReason::ToolUse,
         );
@@ -1912,7 +1801,7 @@ mod tests {
                     tool_index: 0,
                     tool_call_id: "call-1".to_string(),
                     tool_name: "tool-1".to_string(),
-                    effective_args: Map::new(),
+                    effective_args: crate::test_raw_json(json!({})),
                     result_entry_id: tool_result.id.clone(),
                     replay: ToolReplay::Never,
                 },

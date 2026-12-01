@@ -42,9 +42,9 @@ struct CustomMutation<'a> {
     data: Option<&'a RawValue>,
 }
 
-pub(super) fn decode_custom_mutation(line: &[u8]) -> Result<SessionMutation, serde_json::Error> {
+pub(super) fn decode_custom_mutation(line: &[u8]) -> Result<SessionMutation, String> {
     let custom: CustomMutation<'_> =
-        pi_core::json::from_slice_with_max_depth(line, crate::history::SESSION_JSON_MAX_DEPTH)?;
+        serde_json::from_slice(line).map_err(|error| error.to_string())?;
     // Native provenance participates in the default context. All other custom
     // state is for extension projectors/runtime restoration, never display.
     // RawValue scans JSON syntax without allocating the opaque payload tree.
@@ -54,12 +54,7 @@ pub(super) fn decode_custom_mutation(line: &[u8]) -> Result<SessionMutation, ser
     ) {
         custom
             .data
-            .map(|data| {
-                pi_core::json::from_str_with_max_depth(
-                    data.get(),
-                    crate::history::SESSION_JSON_MAX_DEPTH,
-                )
-            })
+            .map(|data| crate::raw_json::document_from_bytes(data.get().as_bytes().to_vec()))
             .transpose()?
     } else {
         None
@@ -75,6 +70,7 @@ pub(super) fn decode_custom_mutation(line: &[u8]) -> Result<SessionMutation, ser
                 custom_type: custom.custom_type,
                 data,
             })),
+            raw: None,
         }),
     })
 }

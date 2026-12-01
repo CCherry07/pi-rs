@@ -60,7 +60,7 @@ impl SetupPingFixture {
                                         Ok::<_, Infallible>(format!(
                                             "data: {}\n\n",
                                             json!({"jsonrpc":"2.0","id":id,"result":{
-                                                "protocolVersion":"2026-07-28",
+                                                "protocolVersion":"2025-11-25",
                                                 "capabilities":{},
                                                 "serverInfo":{"name":"setup-parity","version":"1"}
                                             }})
@@ -137,7 +137,7 @@ impl HeaderFailureFixture {
                                 Some("initialize") => json_response(
                                     &message["id"],
                                     json!({
-                                        "protocolVersion":"2026-07-28",
+                                        "protocolVersion":"2025-11-25",
                                         "capabilities":{},
                                         "serverInfo":{"name":"headers-first","version":"1"}
                                     }),
@@ -220,6 +220,15 @@ impl ModernHeadersFixture {
                         Method::POST => {
                             let message: Value = serde_json::from_slice(&body).unwrap();
                             match message.get("method").and_then(Value::as_str) {
+                                Some("server/discover") => json_response(
+                                    &message["id"],
+                                    json!({
+                                        "resultType":"complete",
+                                        "supportedVersions":["2026-07-28"],
+                                        "capabilities":{"tools":{}}
+                                    }),
+                                    "modern-session",
+                                ),
                                 Some("initialize") => json_response(
                                     &message["id"],
                                     json!({

@@ -16,7 +16,9 @@ use pi_provider::{
 use pi_utils::time::unix_timestamp_ms as now_ms;
 
 use crate::config::{OpenAiCompatibleConfig, OpenAiConfig, validate_config};
-use crate::request::{ResolvedOpenAiCompletionsCompat, affinity_headers, request_body};
+use crate::request::{
+    ResolvedOpenAiCompletionsCompat, affinity_headers, raw_payload_adapter, request_body,
+};
 use crate::stream::{ChunkState, consume_json};
 
 const API_NAME: &str = "openai-completions";
@@ -94,9 +96,12 @@ impl Provider for OpenAiCompatibleProvider {
             .and_then(|model| model.base_url.as_deref())
             .map(completions_endpoint)
             .unwrap_or_else(|| self.endpoint());
-        let payload = context
-            .before_provider_request(&signal, request_body(&request)?)
-            .await?;
+        let body = request_body(&request)?;
+        let payload =
+            raw_payload_adapter::build_request(serde_json::to_vec(&body).map_err(|error| {
+                ProviderError::Failure(format!("failed to encode OpenAI request: {error}"))
+            })?)?;
+        let payload = context.before_provider_request(&signal, payload).await?;
         let response = post_json_with_provider_hooks(
             self.transport.as_ref(),
             &context,
@@ -271,10 +276,15 @@ mod tests {
         PluginError, ProviderPlugin, ProviderPluginContext, ProviderPluginDriver,
     };
     use pi_provider::{HttpResponse, TransportError};
+    use serde_json::value::RawValue;
     use serde_json::{Value, json};
 
     use super::*;
     use pi_core::{ModelId, ThinkingLevel};
+
+    fn raw(value: Value) -> Arc<RawValue> {
+        pi_core::json::parse_raw_value(&serde_json::to_vec(&value).unwrap()).unwrap()
+    }
 
     struct CapturingTransport {
         body: Mutex<Option<Value>>,
@@ -289,7 +299,7 @@ mod tests {
             &self,
             _url: &str,
             _headers: &BTreeMap<String, String>,
-            _body: &Value,
+            _body: &std::sync::Arc<serde_json::value::RawValue>,
             _signal: AbortSignal,
         ) -> Result<HttpResponse, TransportError> {
             let body = r#"{"error":{"message":"API key is invalid","type":"invalid_request_error","code":"invalid_api_key","unknown":"preserved"}}"#;
@@ -308,13 +318,14 @@ mod tests {
             &self,
             _url: &str,
             headers: &BTreeMap<String, String>,
-            body: &Value,
+            body: &std::sync::Arc<serde_json::value::RawValue>,
             _signal: AbortSignal,
         ) -> Result<HttpResponse, TransportError> {
             *self
                 .body
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(body.clone());
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(serde_json::from_slice(body.get().as_bytes()).unwrap());
             *self
                 .headers
                 .lock()
@@ -342,13 +353,13 @@ mod tests {
             &self,
             context: ProviderPluginContext,
             event: BeforeProviderRequestEvent,
-        ) -> std::result::Result<Option<Value>, PluginError> {
+        ) -> std::result::Result<Option<Arc<RawValue>>, PluginError> {
             assert_eq!(context.generation(), 3);
             assert_eq!(context.provider_id(), &ProviderId::new("custom"));
             assert_eq!(context.model_id(), &ModelId::new("model"));
-            let mut payload = event.payload;
+            let mut payload: Value = serde_json::from_str(event.payload.get()).unwrap();
             payload["hooked"] = json!(true);
-            Ok(Some(payload))
+            Ok(Some(raw(payload)))
         }
 
         async fn before_provider_headers(

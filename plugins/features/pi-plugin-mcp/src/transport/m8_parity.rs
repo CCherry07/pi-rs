@@ -1,10 +1,10 @@
+use serde_json::value::RawValue;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use http::{HeaderValue, StatusCode, header};
-use pi_core::json::{JsonBudget, JsonDocument, JsonPolicy};
 
 use super::http::HttpTransport;
 use super::stdio::{StdioDiagnostic, StdioLineDecoder, StdioLineEvent, StdioTransport};
@@ -14,13 +14,6 @@ use crate::service::McpService;
 
 use super::test_support as support;
 
-static TEST_JSON: JsonPolicy = JsonPolicy::new(
-    "mcp.transport.m8-parity",
-    16 * 1024 * 1024,
-    16 * 1024 * 1024,
-    Duration::from_secs(5),
-);
-
 struct TestHandler;
 
 #[async_trait]
@@ -28,7 +21,7 @@ impl McpPeerHandler for TestHandler {
     async fn handle_request(
         &self,
         _request: McpServerRequest,
-    ) -> Result<JsonDocument, McpHandlerError> {
+    ) -> Result<Arc<RawValue>, McpHandlerError> {
         panic!("unexpected server request")
     }
 
@@ -37,9 +30,8 @@ impl McpPeerHandler for TestHandler {
     async fn handle_notification(&self, _notification: McpNotification) {}
 }
 
-fn document(raw: &str) -> JsonDocument {
-    let mut budget = JsonBudget::start(&TEST_JSON, None).unwrap();
-    JsonDocument::parse_owned(raw.as_bytes().to_vec(), &mut budget).unwrap()
+fn document(raw: &str) -> Arc<RawValue> {
+    pi_core::json::parse_raw_value(raw.as_bytes()).unwrap()
 }
 
 fn service(transport: HttpTransport) -> McpService {
@@ -125,7 +117,13 @@ async fn shared_modern_header_transcript_matches_current_and_private_transports(
 
     let private = support::differential::ModernHeadersFixture::spawn().await;
     let service = service(HttpTransport::new(private.server.url.clone().into()));
-    initialize(&service).await;
+    service
+        .discover(
+            crate::discovery::DiscoveryRequest::new(),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
     service
         .peer()
         .request("tools/list", None)

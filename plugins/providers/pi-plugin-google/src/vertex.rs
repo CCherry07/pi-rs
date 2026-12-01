@@ -439,9 +439,13 @@ impl Provider for GoogleVertexCompatibleProvider {
         let credentials = self.credentials(&signal).await?;
         let endpoint = self.endpoint(&request, &credentials)?;
         let headers = self.headers(&request, &credentials);
-        let payload = context
-            .before_provider_request(&signal, request_body(&request)?)
-            .await?;
+        let body = request_body(&request)?;
+        let payload = super::raw_payload_adapter::build_request(
+            serde_json::to_vec(&body).map_err(|error| {
+                ProviderError::Failure(format!("failed to encode Google Vertex request: {error}"))
+            })?,
+        )?;
+        let payload = context.before_provider_request(&signal, payload).await?;
         let response = post_json_with_provider_hooks(
             self.transport.as_ref(),
             &context,
@@ -628,7 +632,7 @@ fn with_ambient_vertex_credential(
         environment.extend(credential_environment(Some(&credential)));
         credential
             .metadata
-            .insert("env".to_string(), serde_json::json!(environment));
+            .insert("env".to_string(), raw_json(&environment));
         return Some(credential);
     }
     let config = GoogleVertexCompatibleConfig::from_values(None, ambient.clone()).ok()?;
@@ -640,7 +644,7 @@ fn with_ambient_vertex_credential(
     ready.then(|| pi_provider::ProviderCredential {
         secret: config.api_key.unwrap_or_default(),
         kind: pi_provider::CredentialKind::ApiKey,
-        metadata: BTreeMap::from([("env".to_string(), serde_json::json!(ambient))]),
+        metadata: BTreeMap::from([("env".to_string(), raw_json(&ambient))]),
     })
 }
 
@@ -659,8 +663,15 @@ fn credential_environment(
 ) -> BTreeMap<String, String> {
     credential
         .and_then(|credential| credential.metadata.get("env"))
-        .and_then(|environment| serde_json::from_value(environment.clone()).ok())
+        .and_then(|environment| serde_json::from_str(environment.get()).ok())
         .unwrap_or_default()
+}
+
+fn raw_json(value: &BTreeMap<String, String>) -> Arc<serde_json::value::RawValue> {
+    pi_core::json::parse_raw_value(
+        &serde_json::to_vec(value).expect("credential metadata always serializes"),
+    )
+    .expect("serialized credential metadata is valid JSON")
 }
 
 fn ambient_environment() -> BTreeMap<String, String> {
@@ -823,7 +834,7 @@ mod tests {
             &self,
             _: &str,
             _: &BTreeMap<String, String>,
-            _: &Value,
+            _: &std::sync::Arc<serde_json::value::RawValue>,
             _: AbortSignal,
         ) -> Result<HttpResponse, TransportError> {
             self.0.fetch_add(1, Ordering::SeqCst);
@@ -846,13 +857,13 @@ mod tests {
             &self,
             url: &str,
             headers: &BTreeMap<String, String>,
-            body: &Value,
+            body: &std::sync::Arc<serde_json::value::RawValue>,
             _signal: AbortSignal,
         ) -> Result<HttpResponse, TransportError> {
             *self.0.lock().unwrap() = Capture {
                 url: url.to_string(),
                 headers: headers.clone(),
-                body: body.clone(),
+                body: serde_json::from_slice(body.get().as_bytes()).unwrap(),
             };
             Ok(HttpResponse {
                 status: 200,
@@ -888,11 +899,14 @@ mod tests {
             kind: CredentialKind::ApiKey,
             metadata: BTreeMap::from([(
                 "env".into(),
-                serde_json::json!({
-                    "GOOGLE_CLOUD_PROJECT": "project",
-                    "GOOGLE_CLOUD_LOCATION": "us-central1",
-                    "GOOGLE_APPLICATION_CREDENTIALS": credentials_path,
-                }),
+                raw_json(&BTreeMap::from([
+                    ("GOOGLE_CLOUD_PROJECT".into(), "project".into()),
+                    ("GOOGLE_CLOUD_LOCATION".into(), "us-central1".into()),
+                    (
+                        "GOOGLE_APPLICATION_CREDENTIALS".into(),
+                        credentials_path.to_string_lossy().into_owned(),
+                    ),
+                ])),
             )]),
         };
 

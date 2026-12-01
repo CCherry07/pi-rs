@@ -11,8 +11,12 @@ use pi_core::{
 use pi_plugin::{
     Plugin, RegisterContext, RegistriesBuilder, Tool, ToolContext, ToolError, ToolUpdateSink,
 };
-use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
-use serde_json::{Value, json};
+use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn, raw_json_value};
+use serde_json::{Value, json, value::RawValue};
+
+fn json_value(raw: &RawValue) -> Value {
+    serde_json::from_str(raw.get()).expect("test raw JSON must decode")
+}
 
 fn strict_tools() -> Vec<Arc<dyn Tool>> {
     vec![
@@ -71,11 +75,11 @@ fn builtin_strict_sampling_is_independent_of_the_experimental_environment() {
         assert_eq!(spec.constrained_sampling, None, "{}", spec.name);
     }
     assert_eq!(
-        pi_plugin_read::ReadTool.spec().parameters["required"],
+        json_value(&pi_plugin_read::ReadTool.spec().parameters)["required"],
         json!(["path"])
     );
     assert_eq!(
-        pi_plugin_bash::BashTool.spec().parameters["required"],
+        json_value(&pi_plugin_bash::BashTool.spec().parameters)["required"],
         json!(["command"])
     );
 }
@@ -93,12 +97,12 @@ impl Tool for NonStrictTool {
     async fn prepare_arguments(
         &self,
         context: &ToolContext,
-        args: Value,
-    ) -> Result<Value, ToolError> {
+        args: Arc<RawValue>,
+    ) -> Result<Arc<RawValue>, ToolError> {
         self.0.prepare_arguments(context, args).await
     }
 
-    fn validate_arguments(&self, args: &Value) -> Result<(), ToolError> {
+    fn validate_arguments(&self, args: &Arc<RawValue>) -> Result<(), ToolError> {
         self.0.validate_arguments(args)
     }
 
@@ -106,7 +110,7 @@ impl Tool for NonStrictTool {
         &self,
         context: ToolContext,
         id: ToolCallId,
-        args: Value,
+        args: Arc<RawValue>,
         updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
         self.0.execute(context, id, args, updates).await
@@ -151,12 +155,12 @@ async fn explicit_sampling_opt_out_preserves_tool_contract_and_execution() {
     let arguments = edit
         .prepare_arguments(
             &context,
-            json!({"path":"sample.txt", "oldText":"still", "newText":"always"}),
+            raw_json_value(&json!({"path":"sample.txt", "oldText":"still", "newText":"always"})),
         )
         .await
         .unwrap();
     assert_eq!(
-        arguments["edits"],
+        json_value(&arguments)["edits"],
         json!([{"oldText":"still", "newText":"always"}])
     );
     edit.validate_arguments(&arguments).unwrap();
@@ -169,7 +173,7 @@ async fn explicit_sampling_opt_out_preserves_tool_contract_and_execution() {
         .execute(
             context,
             ToolCallId::new("read"),
-            json!({"path":"sample.txt"}),
+            raw_json_value(&json!({"path":"sample.txt"})),
             updates,
         )
         .await

@@ -41,12 +41,8 @@ impl crate::history::SessionDocument {
                 return None;
             };
             (custom.custom_type == ORIGIN_CUSTOM_TYPE).then_some(())?;
-            custom
-                .data
-                .as_ref()?
-                .get("parentSessionId")?
-                .as_str()
-                .map(str::to_owned)
+            let data: serde_json::Value = serde_json::from_str(custom.data.as_ref()?.get()).ok()?;
+            data.get("parentSessionId")?.as_str().map(str::to_owned)
         }))
     }
 
@@ -76,12 +72,7 @@ pub(crate) fn read_seed(entry: &SessionEntry) -> Option<IsolatedContextSeed> {
     if custom.custom_type != CUSTOM_TYPE {
         return None;
     }
-    let encoded = pi_core::json::to_vec_with_max_depth(
-        custom.data.as_ref()?,
-        crate::history::SESSION_JSON_MAX_DEPTH,
-    )
-    .ok()?;
-    pi_core::json::from_slice_with_max_depth(&encoded, crate::history::SESSION_JSON_MAX_DEPTH).ok()
+    serde_json::from_str(custom.data.as_ref()?.get()).ok()
 }
 
 /// MessageEnd persistence is awaited before tool dispatch. Even if earlier
@@ -99,9 +90,7 @@ pub fn fork_entries<'a>(
                 SessionEntry::Message(entry)
                     if matches!(
                         entry.message.as_standard(),
-                        Some(Message::Assistant(value)) if pi_core::json::semantically_equal_with_max_depth(
-                            value.as_ref(), assistant.as_ref(), crate::history::SESSION_JSON_MAX_DEPTH
-                        ).expect("isolated fork messages pass bounded admission")
+                        Some(Message::Assistant(value)) if value.as_ref() == assistant.as_ref()
                     )
             )
         })
@@ -144,10 +133,10 @@ mod tests {
         let record = log
             .append_session_record(SessionEntry::Custom(crate::history::CustomEntry {
                 custom_type: CUSTOM_TYPE.into(),
-                data: Some(serde_json::json!({
+                data: Some(crate::test_raw_json(serde_json::json!({
                     "parentSessionId": "parent",
                     "messages": [],
-                })),
+                }))),
             }))
             .unwrap();
         let document = log.load().unwrap();
@@ -165,14 +154,14 @@ mod tests {
     #[test]
     fn recent_turns_start_at_a_user_boundary_and_keep_complete_groups() {
         let user = |text| {
-            AgentMessage::from_message_with_max_depth(
-                Message::User(pi_core::UserMessage::text(text, 0)),
-                crate::history::SESSION_JSON_MAX_DEPTH,
-            )
+            AgentMessage::from_message(Message::User(pi_core::UserMessage::text(text, 0))).unwrap()
+        };
+        let note = |text| {
+            AgentMessage::custom(crate::test_raw_json(
+                serde_json::json!({"role":"note","text":text}),
+            ))
             .unwrap()
         };
-        let note =
-            |text| AgentMessage::custom(serde_json::json!({"role":"note","text":text})).unwrap();
         let messages = vec![
             note("leading context"),
             user("one"),

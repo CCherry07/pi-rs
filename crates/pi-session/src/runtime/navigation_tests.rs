@@ -27,7 +27,7 @@ impl Plugin for TreeHook {
         Ok(Some(SessionBeforeTreeResult {
             summary: Some(pi_plugin::SessionTreeSummary {
                 summary: "plugin summary".into(),
-                details: Some(serde_json::json!({"source":"plugin"})),
+                details: Some(crate::test_raw_json(serde_json::json!({"source":"plugin"}))),
                 usage: None,
             }),
             label: Some("plugin label".into()),

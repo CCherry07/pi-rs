@@ -16,31 +16,15 @@ use pi_utils::time::unix_timestamp_ms as now_ms;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-#[allow(dead_code)] // Private Stage 2 adapter; production wiring is deferred to Task 11.
-mod raw_payload_adapter {
-    use std::time::{Duration, Instant};
+pub(crate) mod raw_payload_adapter {
+    use std::sync::Arc;
 
-    use pi_core::json::{JsonBudget, JsonDocument, JsonPolicy};
+    use pi_core::json::parse_raw_value;
     use pi_plugin::ProviderError;
+    use serde_json::value::RawValue;
 
-    const MIB: u64 = 1024 * 1024;
-    static PAYLOAD: JsonPolicy = JsonPolicy::new(
-        "provider.raw.anthropic.payload",
-        512 * MIB,
-        0,
-        Duration::from_secs(60),
-    );
-
-    /// Admits the exact bytes emitted by the adjacent Stage 2 projector.
-    /// Task 11 moves typed construction behind this byte-first boundary.
-    pub(super) fn build_request(
-        encoded: Vec<u8>,
-        inherited_deadline: Option<Instant>,
-    ) -> Result<JsonDocument, ProviderError> {
-        let mut budget = JsonBudget::start(&PAYLOAD, inherited_deadline)
-            .map_err(|error| ProviderError::Protocol(error.to_string()))?;
-        JsonDocument::parse_owned(encoded, &mut budget)
-            .map_err(|error| ProviderError::Protocol(error.to_string()))
+    pub(crate) fn build_request(encoded: Vec<u8>) -> Result<Arc<RawValue>, ProviderError> {
+        parse_raw_value(&encoded).map_err(|error| ProviderError::Protocol(error.to_string()))
     }
 }
 
@@ -103,7 +87,7 @@ pub(crate) fn compatibility(request: &ProviderRequest) -> ResolvedAnthropicMessa
         .model_spec
         .as_ref()
         .and_then(|model| model.compat.clone())
-        .and_then(|value| serde_json::from_value::<AnthropicMessagesCompat>(value).ok())
+        .and_then(|value| serde_json::from_str::<AnthropicMessagesCompat>(value.get()).ok())
         .unwrap_or_default();
     let default_tool_references = request.model_spec.as_ref().is_some_and(|model| {
         if model.provider.as_str() != "anthropic" || model.id.as_str().contains("haiku") {
@@ -254,7 +238,7 @@ pub fn request_body(
         && request.thinking_level == pi_core::ThinkingLevel::Off
         && let Some(temperature) = request.sampling_params.get("temperature")
     {
-        body["temperature"] = temperature.clone();
+        body["temperature"] = raw_value(temperature)?;
     }
     if cache_retention(request) != CacheRetention::None {
         let cache_control = if cache_retention(request) == CacheRetention::Long
@@ -294,7 +278,8 @@ fn tool_value(
         anthropic_unsupported,
     )
     .map_err(ProviderError::Protocol)?;
-    let schema = strict.as_ref().unwrap_or(&tool.parameters);
+    let parameters = raw_value(&tool.parameters)?;
+    let schema = strict.as_ref().unwrap_or(&parameters);
     let mut input = json!({"type":"object","properties":schema.get("properties").cloned().unwrap_or_else(||json!({})),"required":schema.get("required").cloned().unwrap_or_else(||json!([]))});
     for key in ["additionalProperties", "$defs", "definitions"] {
         if let Some(value) = schema.get(key) {
@@ -470,7 +455,8 @@ fn project_message(
             "role": "user",
             "content": message
                 .content
-                .to_blocks()
+                .clone()
+                .into_blocks()
                 .iter()
                 .filter_map(project_user_block)
                 .collect::<Vec<_>>()
@@ -529,6 +515,10 @@ fn project_message(
             projected
         }
     }
+}
+
+fn raw_value(value: &serde_json::value::RawValue) -> Result<Value, ProviderError> {
+    serde_json::from_str(value.get()).map_err(|error| ProviderError::Protocol(error.to_string()))
 }
 
 fn project_user_block(block: &ContentBlock) -> Option<Value> {
@@ -899,6 +889,10 @@ mod tests {
     use super::*;
     use pi_core::{ModelId, ThinkingLevel, ToolExecutionMode, ToolSpec, UserMessage};
 
+    fn raw(value: &impl serde::Serialize) -> std::sync::Arc<serde_json::value::RawValue> {
+        pi_core::json::parse_raw_value(&serde_json::to_vec(value).unwrap()).unwrap()
+    }
+
     #[test]
     fn strict_schema_rejects_anthropic_keywords_and_preserves_non_strict_definitions() {
         let request = ProviderRequest {
@@ -921,7 +915,9 @@ mod tests {
             name: "read".into(),
             label: String::new(),
             description: String::new(),
-            parameters: json!({"type":"object","properties":{"line":{"type":"integer","minimum":1}}}),
+            parameters: raw(
+                &json!({"type":"object","properties":{"line":{"type":"integer","minimum":1}}}),
+            ),
             output_schema: None,
             constrained_sampling: Some(pi_core::ConstrainedSampling::JsonSchema {
                 strict: pi_core::ToolSchemaStrict::Prefer,
@@ -942,9 +938,12 @@ mod tests {
                 .contains("minimum")
         );
         tool.constrained_sampling = None;
-        tool.parameters = json!({"type":"object","properties":{"value":{"$ref":"#/$defs/value"}},"$defs":{"value":{"type":"string"}},"additionalProperties":false,"anyOf":[]});
+        tool.parameters = raw(
+            &json!({"type":"object","properties":{"value":{"$ref":"#/$defs/value"}},"$defs":{"value":{"type":"string"}},"additionalProperties":false,"anyOf":[]}),
+        );
         let body = tool_value(&tool, AnthropicMode::Standard, &compat, false).unwrap();
-        assert_eq!(body["input_schema"]["$defs"], tool.parameters["$defs"]);
+        let parameters: Value = serde_json::from_str(tool.parameters.get()).unwrap();
+        assert_eq!(body["input_schema"]["$defs"], parameters["$defs"]);
         assert_eq!(body["input_schema"]["additionalProperties"], false);
         assert!(body["input_schema"].get("anyOf").is_none());
     }
@@ -958,7 +957,7 @@ mod tests {
             "anthropic-messages",
         );
         model.reasoning = true;
-        model.compat = Some(json!({"forceAdaptiveThinking": true}));
+        model.compat = Some(raw(&json!({"forceAdaptiveThinking": true})));
         let request = ProviderRequest {
             model: ModelId::new("claude-sonnet-4-6"),
             model_spec: Some(model),
@@ -970,7 +969,7 @@ mod tests {
                 name: "read".to_string(),
                 label: "Read".to_string(),
                 description: "read".to_string(),
-                parameters: json!({"type": "object"}),
+                parameters: raw(&json!({"type": "object"})),
                 execution_mode: ToolExecutionMode::Parallel,
                 prompt_snippet: None,
                 prompt_guidelines: Vec::new(),

@@ -1,26 +1,27 @@
 use std::sync::Arc;
 
-use pi_core::json::{
-    from_str_with_max_depth, semantically_equal_with_max_depth, to_value_with_max_depth,
-    to_vec_with_max_depth,
-};
+use pi_core::json::parse_raw_value;
 use pi_core::session::{
     AgentMessage, ContextEditEntry, ContextEditReplacement, ModelChangeEntry,
     ProjectedSessionEntry, ProvisionedEntry, SessionEntry, SessionRecord,
 };
 use pi_core::{ContentBlock, CustomMessage, CustomMessageContent, Message, ToolCall};
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::value::RawValue;
 
 const DEEP_VALUE_DEPTH: usize = 512;
-const DEEP_MESSAGE_MAX_DEPTH: usize = DEEP_VALUE_DEPTH + 8;
 
-fn nested_value(depth: usize) -> Value {
-    from_str_with_max_depth(
-        &format!("{}0{}", "[".repeat(depth), "]".repeat(depth)),
-        depth,
-    )
-    .unwrap()
+fn nested_document(depth: usize) -> Arc<RawValue> {
+    parse_raw_value(format!("{}0{}", "[".repeat(depth), "]".repeat(depth)).as_bytes()).unwrap()
+}
+
+#[test]
+fn serde_agent_message_preserves_raw_extension_bytes() {
+    let raw = br#"{"role":"extension","unknown" : { "x" : 1, "x" : 2 }}"#;
+
+    let message: AgentMessage = serde_json::from_slice(raw).unwrap();
+
+    assert_eq!(message.as_custom().unwrap().get().as_bytes(), raw);
 }
 
 fn custom_tool_message(argument_depth: usize) -> Message {
@@ -29,7 +30,7 @@ fn custom_tool_message(argument_depth: usize) -> Message {
         content: CustomMessageContent::Blocks(vec![ContentBlock::ToolCall(ToolCall::new(
             "call-depth",
             "depth_tool",
-            nested_value(argument_depth),
+            nested_document(argument_depth),
         ))]),
         display: false,
         details: None,
@@ -88,6 +89,7 @@ fn shared_entry_and_record_serialize_as_existing_flattened_wire() {
         parent_id: Some("entry-0".into()),
         timestamp_ms: 1,
         entry,
+        raw: None,
     };
 
     assert_eq!(serde_json::to_vec(&provisioned).unwrap(), owned_provisioned);
@@ -106,6 +108,7 @@ fn provisioned_and_record_views_share_the_entry_allocation() {
         parent_id: None,
         timestamp_ms: 1,
         entry: Arc::clone(&entry),
+        raw: None,
     });
 
     let provisioned = record.provisioned();
@@ -128,39 +131,29 @@ fn deep_custom_message_round_trips_without_recursive_content_or_details_clone() 
                 CustomMessage {
                     custom_type: "deep-extension".into(),
                     content: CustomMessageContent::Blocks(vec![ContentBlock::ToolCall(
-                        ToolCall::new("call-1", "deep_tool", nested_value(DEEP_VALUE_DEPTH)),
+                        ToolCall::new("call-1", "deep_tool", nested_document(DEEP_VALUE_DEPTH)),
                     )]),
                     display: true,
-                    details: Some(nested_value(DEEP_VALUE_DEPTH)),
+                    details: Some(nested_document(DEEP_VALUE_DEPTH)),
                     timestamp_ms: 41,
                 };
 
-            let entry =
-                SessionEntry::clone_custom_message(&message, DEEP_MESSAGE_MAX_DEPTH).unwrap();
+            let entry = SessionEntry::clone_custom_message(&message);
             let SessionEntry::CustomMessage(entry) = entry else {
                 panic!("custom messages must create custom_message entries");
             };
-            let rebuilt = entry
-                .to_message_with_max_depth(42, DEEP_MESSAGE_MAX_DEPTH)
-                .unwrap();
+            let rebuilt = entry.to_message(42);
 
             let Message::Custom(rebuilt_custom) = &rebuilt else {
                 panic!("custom_message entries must rebuild custom messages");
             };
             assert_eq!(rebuilt_custom.timestamp_ms, 42);
-            assert!(
-                semantically_equal_with_max_depth(
-                    rebuilt_custom.details.as_ref().unwrap(),
-                    message.details.as_ref().unwrap(),
-                    DEEP_VALUE_DEPTH,
-                )
-                .unwrap()
+            assert_eq!(
+                rebuilt_custom.details.as_ref().unwrap().get(),
+                message.details.as_ref().unwrap().get()
             );
 
-            let Message::User(projected) = rebuilt
-                .into_provider_message_with_max_depth(DEEP_MESSAGE_MAX_DEPTH)
-                .unwrap()
-            else {
+            let Message::User(projected) = rebuilt.into_provider_message() else {
                 panic!("custom messages must project to provider user messages");
             };
             let ContentBlock::ToolCall(projected_call) = &projected.content[0] else {
@@ -172,13 +165,9 @@ fn deep_custom_message_round_trips_without_recursive_content_or_details_clone() 
             let ContentBlock::ToolCall(original_call) = &original_blocks[0] else {
                 panic!("the fixture uses a tool call");
             };
-            assert!(
-                semantically_equal_with_max_depth(
-                    &projected_call.arguments,
-                    &original_call.arguments,
-                    DEEP_VALUE_DEPTH,
-                )
-                .unwrap()
+            assert_eq!(
+                projected_call.arguments.get(),
+                original_call.arguments.get()
             );
         })
         .unwrap()
@@ -187,31 +176,27 @@ fn deep_custom_message_round_trips_without_recursive_content_or_details_clone() 
 }
 
 #[test]
-fn shared_custom_provider_projection_accepts_512_and_rejects_513() {
+fn shared_custom_provider_projection_accepts_deep_raw_arguments() {
     std::thread::Builder::new()
         .stack_size(2 * 1024 * 1024)
         .spawn(|| {
-            // The projected blocks array and tool-call object contribute two containers.
             let accepted = custom_tool_message(510);
             let accepted_owner = accepted.clone();
             let Message::Custom(shared) = &accepted else {
                 panic!("the fixture must be custom");
             };
             assert_eq!(Arc::strong_count(shared), 2);
-            assert!(accepted.into_provider_message_with_max_depth(512).is_ok());
+            assert!(matches!(accepted.into_provider_message(), Message::User(_)));
             drop(accepted_owner);
 
-            let rejected = custom_tool_message(511);
-            let rejected_owner = rejected.clone();
-            let Message::Custom(shared) = &rejected else {
+            let deeper = custom_tool_message(4_096);
+            let deeper_owner = deeper.clone();
+            let Message::Custom(shared) = &deeper else {
                 panic!("the fixture must be custom");
             };
             assert_eq!(Arc::strong_count(shared), 2);
-            let error = rejected
-                .into_provider_message_with_max_depth(512)
-                .unwrap_err();
-            assert!(error.to_string().contains("limit of 512"));
-            drop(rejected_owner);
+            assert!(matches!(deeper.into_provider_message(), Message::User(_)));
+            drop(deeper_owner);
         })
         .unwrap()
         .join()
@@ -219,19 +204,15 @@ fn shared_custom_provider_projection_accepts_512_and_rejects_513() {
 }
 
 #[test]
-fn custom_message_to_agent_conversion_accepts_512_and_rejects_513() {
+fn custom_message_to_agent_conversion_accepts_deep_raw_arguments() {
     std::thread::Builder::new()
         .stack_size(2 * 1024 * 1024)
         .spawn(|| {
-            // The custom-message object, blocks array, and tool-call object contribute three
-            // containers around the argument value.
-            let accepted =
-                AgentMessage::from_message_with_max_depth(custom_tool_message(509), 512).unwrap();
+            let accepted = AgentMessage::from_message(custom_tool_message(509)).unwrap();
             assert_eq!(accepted.role(), "custom");
 
-            let error = AgentMessage::from_message_with_max_depth(custom_tool_message(510), 512)
-                .unwrap_err();
-            assert!(error.to_string().contains("limit of 512"));
+            let deeper = AgentMessage::from_message(custom_tool_message(4_096)).unwrap();
+            assert_eq!(deeper.role(), "custom");
         })
         .unwrap()
         .join()
@@ -239,22 +220,22 @@ fn custom_message_to_agent_conversion_accepts_512_and_rejects_513() {
 }
 
 #[test]
-fn borrowed_custom_content_clone_accepts_512_and_rejects_513() {
+fn borrowed_custom_content_clone_is_depth_independent_for_raw_arguments() {
     std::thread::Builder::new()
         .stack_size(2 * 1024 * 1024)
         .spawn(|| {
-            // The content wrapper contributes two containers (the blocks array and tool-call
-            // object), so these fixtures exercise exact total wire depths 512 and 513.
             let accepted = CustomMessageContent::Blocks(vec![ContentBlock::ToolCall(
-                ToolCall::new("accepted", "depth", nested_value(510)),
+                ToolCall::new("accepted", "depth", nested_document(510)),
             )]);
-            let rejected = CustomMessageContent::Blocks(vec![ContentBlock::ToolCall(
-                ToolCall::new("rejected", "depth", nested_value(511)),
-            )]);
+            let deeper = CustomMessageContent::Blocks(vec![ContentBlock::ToolCall(ToolCall::new(
+                "deeper",
+                "depth",
+                nested_document(4_096),
+            ))]);
 
-            let blocks = accepted.to_blocks_with_max_depth(512).unwrap();
+            let blocks = accepted.to_blocks();
             assert_eq!(blocks.len(), 1);
-            assert!(rejected.to_blocks_with_max_depth(512).is_err());
+            assert_eq!(deeper.to_blocks().len(), 1);
         })
         .unwrap()
         .join()
@@ -266,42 +247,21 @@ fn deep_context_edit_preserves_unknown_message_extensions() {
     std::thread::Builder::new()
         .stack_size(2 * 1024 * 1024)
         .spawn(|| {
-            let mut raw = json!({
-                "role": "assistant",
-                "content": [{"type": "text", "text": "before"}],
-                "api": "test-api",
-                "provider": "test-provider",
-                "model": "test-model",
-                "usage": {
-                    "input": 1,
-                    "output": 2,
-                    "cacheRead": 3,
-                    "cacheWrite": 4,
-                    "totalTokens": 10,
-                    "cost": {
-                        "input": 0.1,
-                        "output": 0.2,
-                        "cacheRead": 0.3,
-                        "cacheWrite": 0.4,
-                        "total": 1.0
-                    }
-                },
-                "stopReason": "stop",
-                "timestamp": 7,
-                "providerExtension": {"trace": "keep-me"}
-            });
-            raw.as_object_mut().unwrap().insert(
-                "unknownDeepExtension".into(),
-                nested_value(DEEP_VALUE_DEPTH),
-            );
-            let bytes = to_vec_with_max_depth(&raw, DEEP_MESSAGE_MAX_DEPTH).unwrap();
-            let len = bytes.len();
-            let message = AgentMessage::from_shared_raw_json_with_max_depth(
-                Arc::new(bytes),
-                0..len,
-                DEEP_MESSAGE_MAX_DEPTH,
+            let nested = nested_document(DEEP_VALUE_DEPTH);
+            let bytes = format!(
+                concat!(
+                    r#"{{"role":"assistant","content":[{{"type":"text","text":"before"}}],"#,
+                    r#""api":"test-api","provider":"test-provider","model":"test-model","#,
+                    r#""usage":{{"input":1,"output":2,"cacheRead":3,"cacheWrite":4,"totalTokens":10,"#,
+                    r#""cost":{{"input":0.1,"output":0.2,"cacheRead":0.3,"cacheWrite":0.4,"total":1.0}}}},"#,
+                    r#""stopReason":"stop","timestamp":7,"providerExtension":{{"trace":"keep-me"}},"#,
+                    r#""unknownDeepExtension":{}}}"#
+                ),
+                nested.get()
             )
-            .unwrap();
+            .into_bytes();
+            let len = bytes.len();
+            let message = AgentMessage::from_shared_raw_json(Arc::from(bytes), 0..len).unwrap();
             let edit = ContextEditEntry {
                 target_id: "entry-1".into(),
                 replacement: Some(ContextEditReplacement {
@@ -309,35 +269,13 @@ fn deep_context_edit_preserves_unknown_message_extensions() {
                 }),
             };
 
-            let edited = edit
-                .apply_with_max_depth(&message, DEEP_MESSAGE_MAX_DEPTH)
-                .unwrap()
-                .unwrap();
+            let edited = edit.apply(&message).unwrap().unwrap();
             assert!(!edited.shares_replay_source_with(&message));
 
-            let mut edited_value =
-                to_value_with_max_depth(&edited, DEEP_MESSAGE_MAX_DEPTH).unwrap();
-            assert_eq!(
-                edited_value["content"],
-                json!([{"type": "text", "text": "after"}])
-            );
-            assert_eq!(
-                edited_value["providerExtension"],
-                json!({"trace": "keep-me"})
-            );
-            let preserved = edited_value
-                .as_object_mut()
-                .unwrap()
-                .remove("unknownDeepExtension")
-                .unwrap();
-            assert!(
-                semantically_equal_with_max_depth(
-                    &preserved,
-                    &nested_value(DEEP_VALUE_DEPTH),
-                    DEEP_VALUE_DEPTH,
-                )
-                .unwrap()
-            );
+            let edited = serde_json::to_string(&edited).unwrap();
+            assert!(edited.contains(r#""content":[{"type":"text","text":"after"}]"#));
+            assert!(edited.contains(r#""providerExtension":{"trace":"keep-me"}"#));
+            assert!(edited.contains(&format!(r#""unknownDeepExtension":{}"#, nested.get())));
         })
         .unwrap()
         .join()

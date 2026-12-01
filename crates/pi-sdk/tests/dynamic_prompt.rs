@@ -6,7 +6,9 @@ use pi_sdk::{
     AgentHarness, AgentHarnessBuilder, ModelSelection, PreparedSystemPrompt, PromptContext,
     PromptOutput, SystemPrompt, WorkspaceSnapshot, WorkspaceSpec,
 };
-use pi_test_support::{ScriptedProvider, ScriptedProviderPlugin, ScriptedTurn, TestToolsPlugin};
+use pi_test_support::{
+    ScriptedProvider, ScriptedProviderPlugin, ScriptedTurn, TestToolsPlugin, raw_json_value,
+};
 use serde_json::json;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -80,12 +82,15 @@ impl Domain {
                                     tools.join(","),
                                     context.workspace.cwd().display()
                                 ),
-                                options: Some(json!({"policy": policy, "tools": tools})),
+                                options: Some(raw_json_value(
+                                    &json!({"policy": policy, "tools": tools}),
+                                )),
                                 ..Default::default()
                             })
                         });
-                    prepared.resource_options =
-                        Some(json!({"policyFile": workspace.cwd().join("policy.txt")}));
+                    prepared.resource_options = Some(raw_json_value(
+                        &json!({"policyFile": workspace.cwd().join("policy.txt")}),
+                    ));
                     Ok(prepared)
                 },
             ))
@@ -137,10 +142,10 @@ async fn first_render_uses_registered_tools_or_the_exact_explicit_selection() {
         assert!(!expected.is_empty());
         assert_eq!(domain.rendered.lock().unwrap()[0].tools, expected);
         assert_eq!(domain.rendered.lock().unwrap().len(), 1);
-        assert_eq!(
-            session.current().catalog().prompt_options().unwrap()["tools"],
-            json!(expected)
-        );
+        let options: serde_json::Value =
+            serde_json::from_str(session.current().catalog().prompt_options().unwrap().get())
+                .unwrap();
+        assert_eq!(options["tools"], json!(expected));
         assert_eq!(domain.prepares.load(Ordering::SeqCst), 1);
         assert_eq!(domain.registrations.load(Ordering::SeqCst), 1);
         if expected.len() == 2 {
@@ -202,10 +207,9 @@ async fn frozen_prompt_inputs_survive_tool_changes_and_turns_until_reload() {
     for request in domain.requests(0) {
         assert!(request.system_prompt.starts_with("version-1;"));
     }
-    assert_eq!(
-        session.current().catalog().prompt_options().unwrap()["tools"],
-        json!(["echo"])
-    );
+    let options: serde_json::Value =
+        serde_json::from_str(session.current().catalog().prompt_options().unwrap().get()).unwrap();
+    assert_eq!(options["tools"], json!(["echo"]));
 
     session.reload().await.unwrap();
     assert_eq!(domain.prepares.load(Ordering::SeqCst), 2);
@@ -506,14 +510,15 @@ async fn accepted_recovery_writes_determine_first_render_without_mutating_a_reje
         id: "interrupted-run".into(),
         lane: MAIN_LANE.into(),
         record: LaneRecordEntry::OperationStarted {
-            source_leaf_id: Some(anchor.id),
+            source_leaf_id: Some(anchor.id.clone()),
             intent: OperationIntent::Run {
                 original_prompt: Vec::new(),
                 initial_messages: Vec::new(),
                 system_prompt_override: None,
                 resume_data: None,
             },
-        },
+        }
+        .into(),
     })
     .unwrap();
     log.append_record(NewLaneRecord {
@@ -525,9 +530,11 @@ async fn accepted_recovery_writes_determine_first_render_without_mutating_a_reje
                 id: "recovered-selection".into(),
                 entry: SessionEntry::ActiveToolsChange(ActiveToolsEntry {
                     active_tool_names: vec!["delay".into()],
-                }),
+                })
+                .into(),
             },
-        },
+        }
+        .into(),
     })
     .unwrap();
     let saved = std::fs::read(&path).unwrap();

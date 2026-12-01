@@ -308,7 +308,7 @@ fn result(
             ..ToolResult::text("")
         },
         // The envelope preserves undefined for an unknown catalogue entry.
-        structured_content: Some(json!({"found":value.is_some(), "value":value})),
+        structured_content: Some(crate::raw(&json!({"found":value.is_some(), "value":value}))),
     }
 }
 

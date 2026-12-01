@@ -586,28 +586,39 @@ impl Plugin for SkillsPlugin {
             || self.catalog.all_for_prompt(),
             |projector| projector.project(&event, &self.catalog),
         );
-        if let Some(state) = &event.prompt_state
-            && state.options().get("skills").is_some()
-        {
-            let entries = projection
-                .skills()
-                .iter()
-                .map(|skill| {
-                    let mut entry = SkillPromptEntry::from(skill);
-                    if let Some(source) = self.catalog.command_sources.get(&skill.file_path) {
-                        entry.source_info =
-                            serde_json::to_value(source).unwrap_or(serde_json::Value::Null);
-                    }
-                    entry
-                })
-                .collect::<Vec<_>>();
-            let mut options = state.options().clone();
-            options["skills"] = serde_json::to_value(entries)
+        if let Some(state) = &event.prompt_state {
+            let mut deserializer = serde_json::Deserializer::from_str(state.options().get());
+            deserializer.disable_recursion_limit();
+            let mut options =
+                serde_json::Value::deserialize(serde_stacker::Deserializer::new(&mut deserializer))
+                    .map_err(|error| PluginError::Failure(error.to_string()))?;
+            deserializer
+                .end()
                 .map_err(|error| PluginError::Failure(error.to_string()))?;
-            return Ok(BeforeAgentStartPatch {
-                prompt_state: Some(state.with_options(options).map_err(PluginError::Failure)?),
-                ..Default::default()
-            });
+            if options.get("skills").is_some() {
+                let entries = projection
+                    .skills()
+                    .iter()
+                    .map(|skill| {
+                        let mut entry = SkillPromptEntry::from(skill);
+                        if let Some(source) = self.catalog.command_sources.get(&skill.file_path) {
+                            entry.source_info =
+                                serde_json::to_value(source).unwrap_or(serde_json::Value::Null);
+                        }
+                        entry
+                    })
+                    .collect::<Vec<_>>();
+                options["skills"] = serde_json::to_value(entries)
+                    .map_err(|error| PluginError::Failure(error.to_string()))?;
+                let options = Arc::from(
+                    serde_json::value::to_raw_value(&options)
+                        .map_err(|error| PluginError::Failure(error.to_string()))?,
+                );
+                return Ok(BeforeAgentStartPatch {
+                    prompt_state: Some(state.with_options(options).map_err(PluginError::Failure)?),
+                    ..Default::default()
+                });
+            }
         }
         let hidden = event
             .prompt_state

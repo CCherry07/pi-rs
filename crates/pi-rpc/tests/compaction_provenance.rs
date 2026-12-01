@@ -7,7 +7,7 @@ use pi_session::{
     AgentMessage, AgentSession, AgentSessionEvent, AgentSessionOptions, ForkOptions, SessionEntry,
     SessionHeader, SessionRecord, SessionStore,
 };
-use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
+use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn, raw_json_value};
 use serde_json::{Value, json};
 
 #[tokio::test]
@@ -41,7 +41,7 @@ async fn current_oracle_invisible_cut_survives_live_persisted_rpc_replay_and_for
         let store =
             SessionStore::create(&path, SessionHeader::new(name, directory.path())).unwrap();
         let records: Vec<SessionRecord> =
-            serde_json::from_value(case["rustEntries"].clone()).unwrap();
+            serde_json::from_str(&serde_json::to_string(&case["rustEntries"]).unwrap()).unwrap();
         for mut record in records {
             if let SessionEntry::Message(message) = std::sync::Arc::make_mut(&mut record.entry)
                 && message.message.role() == "assistant"
@@ -49,7 +49,7 @@ async fn current_oracle_invisible_cut_survives_live_persisted_rpc_replay_and_for
                 let mut value = serde_json::to_value(&message.message).unwrap();
                 value["provider"] = json!("scripted");
                 value["model"] = json!("test");
-                message.message = AgentMessage::custom(value).unwrap();
+                message.message = AgentMessage::custom(raw_json_value(&value)).unwrap();
             }
             store
                 .append_entry(record.provisioned(), pi_session::MAIN_LANE)

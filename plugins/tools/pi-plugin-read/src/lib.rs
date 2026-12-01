@@ -10,9 +10,10 @@ use pi_core::{
 use pi_media::image::{ImagePolicy, detect_mime_type, process_image};
 use pi_plugin::{Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
 use pi_tool_support::{
-    execution, hashline_tag, optional_number, require_str, resolve_read_path, spec, with_prompt,
+    execution, hashline_tag, json_value, optional_number, raw_json, require_str, resolve_read_path,
+    spec, with_prompt,
 };
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 pub struct ReadPlugin;
@@ -98,13 +99,13 @@ impl Tool for ReadTool {
             "Read file contents",
             ["Use read to examine files instead of cat or sed."],
         );
-        tool.output_schema = Some(json!({"anyOf":[
+        tool.output_schema = Some(raw_json(json!({"anyOf":[
             {"type":"string"},
             {"type":"object","properties":{
                 "type":{"const":"image","type":"string"},
                 "data":{"type":"string"},"mimeType":{"type":"string"},"note":{"type":"string"}
             },"required":["type","data","mimeType","note"]}
-        ]}));
+        ]})));
         tool.constrained_sampling = Some(pi_core::ConstrainedSampling::JsonSchema {
             strict: pi_core::ToolSchemaStrict::Prefer,
         });
@@ -115,7 +116,7 @@ impl Tool for ReadTool {
         &self,
         context: ToolContext,
         id: ToolCallId,
-        input: Value,
+        input: Arc<RawValue>,
         updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
         execute_read(true, false, None, context, id, input, updates).await
@@ -127,7 +128,10 @@ impl Tool for ConfiguredReadTool {
     fn spec(&self) -> ToolSpec {
         let mut spec = ReadTool.spec();
         if self.hashline {
-            spec.parameters["properties"]["hashline"] = json!({"type":"boolean"});
+            let mut parameters =
+                json_value(&spec.parameters).expect("read tool parameters are valid JSON");
+            parameters["properties"]["hashline"] = json!({"type":"boolean"});
+            spec.parameters = raw_json(parameters);
         }
         spec
     }
@@ -136,7 +140,7 @@ impl Tool for ConfiguredReadTool {
         &self,
         context: ToolContext,
         id: ToolCallId,
-        input: Value,
+        input: Arc<RawValue>,
         updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
         execute_read(
@@ -158,9 +162,10 @@ async fn execute_read(
     fallback_resize_options: Option<ModelImageResizeOptions>,
     context: ToolContext,
     _id: ToolCallId,
-    input: Value,
+    input: Arc<RawValue>,
     _updates: ToolUpdateSink,
 ) -> Result<ToolResult, ToolError> {
+    let input = json_value(&input)?;
     context.signal().check().map_err(|_| ToolError::Aborted)?;
     let requested = require_str(&input, "path")?;
     let path = resolve_read_path(context.cwd(), requested)?;
@@ -203,7 +208,7 @@ async fn execute_read(
                 };
                 let note = format!("Read image file [{mime}]\n{message}");
                 let mut result = ToolResult::text(note.clone());
-                result.structured_content = Some(Value::String(note));
+                result.structured_content = Some(raw_json(Value::String(note)));
                 return Ok(result);
             }
         };
@@ -213,13 +218,13 @@ async fn execute_read(
             note.push_str(&processed.hints.join("\n"));
         }
         let mut result = ToolResult::text(note.clone());
-        result.structured_content = Some(json!({
+        result.structured_content = Some(raw_json(json!({
             "type":"image", "data":processed.content.data,
             "mimeType":processed.content.mime_type, "note":note,
-        }));
+        })));
         result.content.push(ContentBlock::Image(processed.content));
         if let Some(model) = model.filter(|model| !model.input.contains(&ModelInput::Image)) {
-            result.details = Some(json!({"imageUnsupportedByModel": model.id}));
+            result.details = Some(raw_json(json!({"imageUnsupportedByModel": model.id})));
         }
         return Ok(result);
     }
@@ -408,7 +413,7 @@ fn render_text_result(
     let truncation = selected.truncation;
     let mut details = None;
     let mut output = if truncation.first_line_exceeds_limit {
-        details = Some(json!({"truncation": truncation.to_json()}));
+        details = Some(raw_json(json!({"truncation": truncation.to_json()})));
         format!(
             "[Line {offset} is {}, exceeds {} limit. Use bash: sed -n '{offset}p' {requested} | head -c {MAX_OUTPUT_BYTES}]",
             format_size(selected.first_line_bytes),
@@ -430,7 +435,7 @@ fn render_text_result(
                 format_size(MAX_OUTPUT_BYTES)
             ));
         }
-        details = Some(json!({"truncation": truncation.to_json()}));
+        details = Some(raw_json(json!({"truncation": truncation.to_json()})));
         output
     } else {
         truncation.content.clone()
@@ -446,7 +451,7 @@ fn render_text_result(
         ));
     }
     let mut result = ToolResult::text(output.clone());
-    result.structured_content = Some(Value::String(output));
+    result.structured_content = Some(raw_json(Value::String(output)));
     result.details = details;
     Ok(result)
 }
@@ -820,6 +825,14 @@ mod tests {
     };
     use tokio::io::ReadBuf;
 
+    fn decoded(value: &Arc<RawValue>) -> Value {
+        json_value(value).unwrap()
+    }
+
+    fn decoded_optional(value: &Option<Arc<RawValue>>) -> Option<Value> {
+        value.as_ref().map(decoded)
+    }
+
     struct ChunkedReader {
         bytes: Vec<u8>,
         position: usize,
@@ -905,18 +918,20 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         std::fs::write(directory.path().join("a.txt"), "one\ntwo").unwrap();
         assert!(
-            ReadTool.spec().parameters["properties"]
+            decoded(&ReadTool.spec().parameters)["properties"]
                 .get("hashline")
                 .is_none()
         );
         assert!(
-            ConfiguredReadTool {
-                resize_options: None,
-                auto_resize_images: true,
-                hashline: true
-            }
-            .spec()
-            .parameters["properties"]
+            decoded(
+                &ConfiguredReadTool {
+                    resize_options: None,
+                    auto_resize_images: true,
+                    hashline: true,
+                }
+                .spec()
+                .parameters,
+            )["properties"]
                 .get("hashline")
                 .is_some()
         );
@@ -928,12 +943,15 @@ mod tests {
             .execute(
                 ToolContext::standalone(directory.path().into(), signal),
                 ToolCallId::new("read"),
-                json!({"path":"a.txt","hashline":true}),
+                raw_json(json!({"path":"a.txt","hashline":true})),
                 updates,
             )
             .await
             .unwrap();
-        assert_eq!(result.structured_content, Some(json!("one\ntwo")));
+        assert_eq!(
+            decoded_optional(&result.structured_content),
+            Some(json!("one\ntwo"))
+        );
         assert!(matches!(&result.content[0], ContentBlock::Text(text) if text.text == "one\ntwo"));
     }
 
@@ -950,7 +968,7 @@ mod tests {
             .execute(
                 ToolContext::standalone(dir.path().to_path_buf(), signal),
                 ToolCallId::new("1"),
-                json!({"path":"a.png"}),
+                raw_json(json!({"path":"a.png"})),
                 updates,
             )
             .await
@@ -962,7 +980,7 @@ mod tests {
             unreachable!()
         };
         assert_eq!(
-            result.structured_content,
+            decoded_optional(&result.structured_content),
             Some(json!({
                 "type":"image", "data":image.data, "mimeType":"image/png", "note":"Read image file [image/png]",
             }))
@@ -996,7 +1014,7 @@ mod tests {
                 .execute(
                     ToolContext::standalone(cwd, signal),
                     ToolCallId::new("1"),
-                    json!({"path":"wide.png"}),
+                    raw_json(json!({"path":"wide.png"})),
                     updates,
                 )
                 .await
@@ -1067,7 +1085,7 @@ mod tests {
                 .execute(
                     ToolContext::standalone(directory.path().to_path_buf(), signal),
                     ToolCallId::new("range"),
-                    json!({"path":"range.txt", "offset":offset, "limit":limit}),
+                    raw_json(json!({"path":"range.txt", "offset":offset, "limit":limit})),
                     updates,
                 )
                 .await
@@ -1113,7 +1131,7 @@ mod tests {
                 .execute(
                     ToolContext::standalone(directory.path().to_path_buf(), signal),
                     ToolCallId::new("window"),
-                    input,
+                    raw_json(input),
                     updates,
                 )
                 .await
@@ -1162,7 +1180,7 @@ mod tests {
         .execute(
             ToolContext::standalone(dir.path().to_path_buf(), signal),
             ToolCallId::new("1"),
-            json!({"path":"a.txt","offset":2,"limit":1,"hashline":true}),
+            raw_json(json!({"path":"a.txt","offset":2,"limit":1,"hashline":true})),
             updates,
         )
         .await
@@ -1196,7 +1214,7 @@ mod tests {
             .execute(
                 ToolContext::standalone(dir.path().to_path_buf(), signal),
                 ToolCallId::new("1"),
-                json!({"path":"a.txt"}),
+                raw_json(json!({"path":"a.txt"})),
                 updates,
             )
             .await
@@ -1224,7 +1242,7 @@ mod tests {
             .execute(
                 ToolContext::standalone(directory.path().to_path_buf(), signal),
                 ToolCallId::new("cwd"),
-                json!({"path":"ctx-cwd-read.txt"}),
+                raw_json(json!({"path":"ctx-cwd-read.txt"})),
                 updates,
             )
             .await
@@ -1251,7 +1269,7 @@ mod tests {
             .execute(
                 ToolContext::standalone(cwd, signal),
                 ToolCallId::new("1"),
-                json!({"path":target}),
+                raw_json(json!({"path":target})),
                 updates,
             )
             .await
@@ -1272,7 +1290,7 @@ mod tests {
             .execute(
                 ToolContext::standalone(dir.path().to_path_buf(), signal),
                 ToolCallId::new("1"),
-                json!({"path":"a.txt"}),
+                raw_json(json!({"path":"a.txt"})),
                 updates,
             )
             .await
@@ -1283,11 +1301,10 @@ mod tests {
         };
         assert!(text.contains("exceeds 50.0KB limit"));
         assert!(text.contains("head -c 51200"));
+        let details = decoded(result.details.as_ref().unwrap());
         assert_eq!(
-            result
-                .details
-                .as_ref()
-                .and_then(|details| details.pointer("/truncation/truncatedBy"))
+            details
+                .pointer("/truncation/truncatedBy")
                 .and_then(Value::as_str),
             Some("bytes")
         );
@@ -1307,7 +1324,7 @@ mod tests {
             .execute(
                 ToolContext::standalone(dir.path().to_path_buf(), signal),
                 ToolCallId::new("1"),
-                json!({"path":"large.txt"}),
+                raw_json(json!({"path":"large.txt"})),
                 updates,
             )
             .await
@@ -1320,7 +1337,8 @@ mod tests {
         assert!(text.contains("Line 2000"));
         assert!(!text.contains("Line 2001"));
         assert!(text.ends_with("[Showing lines 1-2000 of 2500. Use offset=2001 to continue.]"));
-        let truncation = &result.details.as_ref().unwrap()["truncation"];
+        let details = decoded(result.details.as_ref().unwrap());
+        let truncation = &details["truncation"];
         assert_eq!(truncation["truncated"], true);
         assert_eq!(truncation["truncatedBy"], "lines");
         assert_eq!(truncation["totalLines"], 2_500);
@@ -1357,7 +1375,7 @@ mod tests {
             .execute(
                 ToolContext::standalone(dir.path().to_path_buf(), signal),
                 ToolCallId::new("1"),
-                json!({"path":"a.txt","offset":2,"limit":2}),
+                raw_json(json!({"path":"a.txt","offset":2,"limit":2})),
                 updates,
             )
             .await
@@ -1389,7 +1407,7 @@ mod tests {
             .execute(
                 ToolContext::standalone(dir.path().to_path_buf(), signal),
                 ToolCallId::new("1"),
-                json!({"path":"a.bmp"}),
+                raw_json(json!({"path":"a.bmp"})),
                 updates,
             )
             .await
@@ -1620,7 +1638,7 @@ mod tests {
             ReadTool.execute(
                 ToolContext::standalone(directory.path().to_path_buf(), signal),
                 ToolCallId::new("fifo"),
-                json!({"path":"stream.fifo"}),
+                raw_json(json!({"path":"stream.fifo"})),
                 updates,
             ),
         )
@@ -1647,7 +1665,7 @@ mod tests {
             .execute(
                 ToolContext::standalone(directory.path().to_path_buf(), signal),
                 ToolCallId::new("aborted"),
-                json!({"path":"missing.txt"}),
+                raw_json(json!({"path":"missing.txt"})),
                 updates,
             )
             .await
@@ -1728,7 +1746,7 @@ mod tests {
                 .execute(
                     ToolContext::standalone(directory.path().to_path_buf(), signal),
                     ToolCallId::new("error"),
-                    input,
+                    raw_json(input),
                     updates,
                 )
                 .await
@@ -1758,7 +1776,7 @@ mod tests {
                 .execute(
                     ToolContext::standalone(directory.path().to_path_buf(), signal),
                     ToolCallId::new(path),
-                    json!({"path":path}),
+                    raw_json(json!({"path":path})),
                     updates,
                 )
                 .await
@@ -1787,12 +1805,12 @@ mod tests {
             .execute(
                 ToolContext::standalone(directory.path().to_path_buf(), signal),
                 ToolCallId::new("bytes"),
-                json!({"path":"large-bytes.txt"}),
+                raw_json(json!({"path":"large-bytes.txt"})),
                 updates,
             )
             .await
             .unwrap();
-        let details = result.details.as_ref().unwrap();
+        let details = decoded(result.details.as_ref().unwrap());
         assert_eq!(details["truncation"]["truncatedBy"], "bytes");
         assert_eq!(details["truncation"]["totalBytes"], content.len());
         let ContentBlock::Text(output) = &result.content[0] else {

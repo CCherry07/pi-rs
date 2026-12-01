@@ -4,8 +4,9 @@ use crate::{
     AssistantMessage, AssistantStream, Message, StreamEvent, ToolCallId, ToolResult,
     ToolResultMessage,
 };
+use serde_json::value::RawValue;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub enum AgentEvent {
     AgentStart,
     AgentEnd {
@@ -29,12 +30,12 @@ pub enum AgentEvent {
     ToolExecutionStart {
         tool_call_id: ToolCallId,
         tool_name: String,
-        args: serde_json::Value,
+        args: Arc<RawValue>,
     },
     ToolExecutionUpdate {
         tool_call_id: ToolCallId,
         tool_name: String,
-        args: serde_json::Value,
+        args: Arc<RawValue>,
         partial_result: ToolResult,
     },
     ToolExecutionEnd {

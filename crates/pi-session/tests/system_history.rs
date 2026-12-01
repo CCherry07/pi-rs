@@ -1,6 +1,11 @@
 use pi_core::{Message, SystemMessage, session::AgentMessage};
 use pi_session::{SessionHeader, SessionStore};
 use serde_json::json;
+use std::sync::Arc;
+
+fn raw_json(value: serde_json::Value) -> Arc<serde_json::value::RawValue> {
+    Arc::from(serde_json::value::to_raw_value(&value).unwrap())
+}
 
 #[test]
 fn system_and_provider_effort_survive_jsonl_without_duplicating_tool_results() {
@@ -10,12 +15,12 @@ fn system_and_provider_effort_survive_jsonl_without_duplicating_tool_results() {
         SessionStore::create(&path, SessionHeader::new("history", directory.path())).unwrap();
     let assistant = json!({"role":"assistant","content":[{"type":"toolCall","id":"call|fc_1","name":"lookup","arguments":{}}],"provider":"openai","api":"openai-responses","model":"model","providerThinkingLevel":"high","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"toolUse","timestamp":2,"futureField":{"keep":true}});
     store
-        .append_message(AgentMessage::custom(assistant.clone()).unwrap())
+        .append_message(AgentMessage::custom(raw_json(assistant.clone())).unwrap())
         .unwrap();
     store
         .append_message(Message::System(SystemMessage::text("after tools", 3)))
         .unwrap();
-    store.append_message(AgentMessage::custom(json!({"role":"toolResult","toolCallId":"call|fc_1","toolName":"lookup","content":[],"isError":false,"timestamp":4})).unwrap()).unwrap();
+    store.append_message(AgentMessage::custom(raw_json(json!({"role":"toolResult","toolCallId":"call|fc_1","toolName":"lookup","content":[],"isError":false,"timestamp":4}))).unwrap()).unwrap();
     drop(store);
     let (_, document) = SessionStore::open(&path).unwrap();
     let context = document.context().unwrap();

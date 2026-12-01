@@ -357,8 +357,8 @@ impl UiComponent for FeaturesEditor {
                 event: UiInteraction::Change { value },
                 ..
             } if node_id == "feature-options" => {
-                let index = value
-                    .as_u64()
+                let index = serde_json::from_str::<u64>(value.get())
+                    .ok()
                     .and_then(|index| usize::try_from(index).ok())
                     .filter(|index| *index < LABELS.len())
                     .ok_or_else(|| {

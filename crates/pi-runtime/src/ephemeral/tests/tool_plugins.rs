@@ -5,6 +5,26 @@ use pi_plugin::{
     InputEvent, InputPatch, ToolCallBlock, ToolCallEvent, ToolCallPatch, ToolResultEvent,
     ToolResultPatch, TurnEndEvent, TurnStartEvent,
 };
+use pi_test_support::raw_json_member;
+
+fn value_member(input: &Arc<RawValue>) -> Result<Arc<RawValue>, ToolError> {
+    raw_json_member(input, "value")
+        .map_err(|error| ToolError::InvalidArguments(error.to_string()))?
+        .ok_or_else(|| ToolError::InvalidArguments("value is required".into()))
+}
+
+fn value_wire(input: &Arc<RawValue>) -> Result<String, ToolError> {
+    let value = value_member(input)?;
+    Ok(std::str::from_utf8(value.get().as_bytes())
+        .expect("validated JSON is UTF-8")
+        .to_owned())
+}
+
+fn string_value(input: &Arc<RawValue>) -> Result<String, ToolError> {
+    let value = value_member(input)?;
+    serde_json::from_str(value.get())
+        .map_err(|error| ToolError::InvalidArguments(error.to_string()))
+}
 
 #[derive(Default)]
 struct Trace(Mutex<Vec<(RunId, String)>>);
@@ -29,7 +49,9 @@ impl Tool for HookTool {
             name: self.name.into(),
             label: self.name.into(),
             description: "Hook test".into(),
-            parameters: json!({"type":"object","properties":{"value":{"type":"string"}},"required":["value"]}),
+            parameters: raw_json(
+                r#"{"type":"object","properties":{"value":{"type":"string"}},"required":["value"]}"#,
+            ),
             execution_mode: ToolExecutionMode::Sequential,
             prompt_snippet: None,
             prompt_guidelines: Vec::new(),
@@ -39,35 +61,33 @@ impl Tool for HookTool {
     async fn prepare_arguments(
         &self,
         context: &ToolContext,
-        args: Value,
-    ) -> Result<Value, ToolError> {
+        args: Arc<RawValue>,
+    ) -> Result<Arc<RawValue>, ToolError> {
         self.trace.record(
             context.run_id().unwrap(),
-            format!("prepare:{}:{}", self.name, args["value"]),
+            format!("prepare:{}:{}", self.name, value_wire(&args)?),
         );
         Ok(args)
     }
 
-    fn validate_arguments(&self, args: &Value) -> Result<(), ToolError> {
-        if args.get("value").is_some_and(Value::is_string) {
-            Ok(())
-        } else {
-            Err(ToolError::InvalidArguments("value must be a string".into()))
-        }
+    fn validate_arguments(&self, args: &Arc<RawValue>) -> Result<(), ToolError> {
+        string_value(args)
+            .map(drop)
+            .map_err(|_| ToolError::InvalidArguments("value must be a string".into()))
     }
 
     async fn execute(
         &self,
         context: ToolContext,
         _: ToolCallId,
-        args: Value,
+        args: Arc<RawValue>,
         _: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
         assert!(context.session.id().is_err());
         assert!(context.models.current().is_err());
         self.trace.record(
             context.run_id().unwrap(),
-            format!("execute:{}:{}", self.name, args["value"]),
+            format!("execute:{}:{}", self.name, value_wire(&args)?),
         );
         Ok(ToolResult::text("original result"))
     }
@@ -137,34 +157,43 @@ impl Plugin for PrivatePlugin {
         assert!(context.models.current().is_err());
         self.0.record(
             context.run_id(),
-            format!("call:{}", event.validated_args["value"]),
+            format!(
+                "call:{}",
+                value_wire(&event.validated_args)
+                    .map_err(|error| PluginError::Failure(error.to_string()))?
+            ),
         );
-        Ok(match event.validated_args["value"].as_str().unwrap() {
-            "patch" => ToolCallPatch {
-                arguments: Some(json!({"value":"patched"})),
-                ..ToolCallPatch::default()
+        Ok(
+            match string_value(&event.validated_args)
+                .map_err(|error| PluginError::Failure(error.to_string()))?
+                .as_str()
+            {
+                "patch" => ToolCallPatch {
+                    arguments: Some(raw_json(r#"{"value":"patched"}"#)),
+                    ..ToolCallPatch::default()
+                },
+                "invalid-patch" => ToolCallPatch {
+                    arguments: Some(raw_json(r#"{"value":42}"#)),
+                    ..ToolCallPatch::default()
+                },
+                "block" => ToolCallPatch {
+                    block: Some(ToolCallBlock {
+                        reason: "private guard denied this".into(),
+                        terminate: false,
+                    }),
+                    ..ToolCallPatch::default()
+                },
+                "error" => {
+                    return Err(PluginError::Hook {
+                        source_path: None,
+                        plugin_id: self.id(),
+                        hook: "tool_call",
+                        message: "private hook failure".into(),
+                    });
+                }
+                _ => ToolCallPatch::default(),
             },
-            "invalid-patch" => ToolCallPatch {
-                arguments: Some(json!({"value":42})),
-                ..ToolCallPatch::default()
-            },
-            "block" => ToolCallPatch {
-                block: Some(ToolCallBlock {
-                    reason: "private guard denied this".into(),
-                    terminate: false,
-                }),
-                ..ToolCallPatch::default()
-            },
-            "error" => {
-                return Err(PluginError::Hook {
-                    source_path: None,
-                    plugin_id: self.id(),
-                    hook: "tool_call",
-                    message: "private hook failure".into(),
-                });
-            }
-            _ => ToolCallPatch::default(),
-        })
+        )
     }
 
     async fn tool_result(
@@ -174,7 +203,11 @@ impl Plugin for PrivatePlugin {
     ) -> Result<ToolResultPatch, PluginError> {
         self.0.record(
             context.run_id(),
-            format!("result:{}", event.validated_args["value"]),
+            format!(
+                "result:{}",
+                value_wire(&event.validated_args)
+                    .map_err(|error| PluginError::Failure(error.to_string()))?
+            ),
         );
         assert_eq!(
             event.result.content,
@@ -291,7 +324,7 @@ async fn private_plugins_receive_normal_agent_hooks_in_order_without_parent_or_s
         ScriptedTurn::ToolCalls(vec![ToolCall::new(
             "patch",
             "allowed",
-            json!({"value":"patch"}),
+            raw_json(r#"{"value":"patch"}"#),
         )]),
         ScriptedTurn::Text("done".into()),
     ]);
@@ -376,12 +409,16 @@ async fn explicit_tool_hooks_share_execution_identity_and_preserve_guards_and_in
     let trace = Arc::new(Trace::default());
     let scripted = ScriptedProviderPlugin::scripted([
         ScriptedTurn::ToolCalls(vec![
-            ToolCall::new("patch", "allowed", json!({"value":"patch"})),
-            ToolCall::new("block", "allowed", json!({"value":"block"})),
-            ToolCall::new("invalid-patch", "allowed", json!({"value":"invalid-patch"})),
-            ToolCall::new("invalid-input", "allowed", json!({"value":42})),
-            ToolCall::new("hook-error", "allowed", json!({"value":"error"})),
-            ToolCall::new("scope", "forbidden", json!({"value":"patch"})),
+            ToolCall::new("patch", "allowed", raw_json(r#"{"value":"patch"}"#)),
+            ToolCall::new("block", "allowed", raw_json(r#"{"value":"block"}"#)),
+            ToolCall::new(
+                "invalid-patch",
+                "allowed",
+                raw_json(r#"{"value":"invalid-patch"}"#),
+            ),
+            ToolCall::new("invalid-input", "allowed", raw_json(r#"{"value":42}"#)),
+            ToolCall::new("hook-error", "allowed", raw_json(r#"{"value":"error"}"#)),
+            ToolCall::new("scope", "forbidden", raw_json(r#"{"value":"patch"}"#)),
         ]),
         ScriptedTurn::Text("done".into()),
     ]);

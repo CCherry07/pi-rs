@@ -245,7 +245,7 @@ async fn navigation_compaction_and_branch_summary_refresh_the_public_snapshot() 
             from_hook: None,
             system_message: None,
             summary: "compacted root".into(),
-            retained_tail: vec![AgentMessage::from_message_with_max_depth(tail, 1024).unwrap()],
+            retained_tail: vec![AgentMessage::from_message(tail).unwrap()],
             retained_entry_ids: Vec::new(),
             tokens_before: 100,
             details: None,

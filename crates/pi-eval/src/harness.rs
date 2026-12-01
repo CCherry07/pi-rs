@@ -10,6 +10,8 @@ use pi_plugin::{
 };
 use pi_session::{MultiSessionManager, PromptOutcome, SessionGenerationOverlay};
 use pi_utils::time::unix_timestamp_ms as now_ms;
+use serde::Deserialize;
+use serde_json::{Value, value::RawValue};
 
 use crate::model::EVAL_RUN_SCHEMA_VERSION;
 use crate::snapshot::{changes, copy_fixture, snapshot_workspace};
@@ -569,7 +571,7 @@ fn observe(
                     transcript.push(EvalTranscriptEvent::ToolCall {
                         id: call.id.to_string(),
                         name: call.name,
-                        arguments: call.arguments,
+                        arguments: raw_json_value(&call.arguments),
                     });
                 }
             }
@@ -577,12 +579,12 @@ fn observe(
                 tool_call_id: message.tool_call_id.to_string(),
                 name: message.tool_name.clone(),
                 content: content_text(&message.content),
-                details: message.details.clone(),
+                details: message.details.as_deref().map(raw_json_value),
                 is_error: message.is_error,
             }),
             Message::Custom(message) => transcript.push(EvalTranscriptEvent::Custom {
                 custom_type: message.custom_type.clone(),
-                content: content_text(&message.content.to_blocks()),
+                content: content_text(&message.content.clone().into_blocks()),
             }),
         }
     }
@@ -594,6 +596,12 @@ fn observe(
         usage,
         errors: Vec::new(),
     }
+}
+
+fn raw_json_value(raw: &RawValue) -> Value {
+    let mut deserializer = serde_json::Deserializer::from_str(raw.get());
+    deserializer.disable_recursion_limit();
+    Value::deserialize(&mut deserializer).expect("validated raw JSON deserializes as a value")
 }
 
 fn content_text(content: &[ContentBlock]) -> String {

@@ -7,7 +7,11 @@ use pi_session::{
     SessionRecord, SharedSessionRecord, build_session_context,
 };
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, value::RawValue};
+
+fn raw_json(value: Value) -> Arc<RawValue> {
+    Arc::from(serde_json::value::to_raw_value(&value).unwrap())
+}
 
 fn corpus() -> Value {
     serde_json::from_str(include_str!("fixtures/rpc-compaction-oracle.json")).unwrap()
@@ -27,6 +31,7 @@ fn record(value: &Value, seq: u64, entry: SessionEntry) -> SharedSessionRecord {
             .unwrap()
             .timestamp,
         entry: Arc::new(entry),
+        raw: None,
     })
 }
 
@@ -42,7 +47,9 @@ fn compaction_replay_matches_legacy_system_snapshot_summary_and_retained_tail() 
                 record(
                     value,
                     i as u64 + 1,
-                    SessionEntry::message(AgentMessage::custom(value["message"].clone()).unwrap()),
+                    SessionEntry::message(
+                        AgentMessage::custom(raw_json(value["message"].clone())).unwrap(),
+                    ),
                 )
             })
             .collect();
@@ -94,6 +101,7 @@ fn compaction_replay_matches_legacy_system_snapshot_summary_and_retained_tail() 
                         serde_json::from_value(serde_json::json!({"content":"edited"})).unwrap(),
                     ),
                 })),
+                raw: None,
             }));
             let edited = build_session_context(&entries, &Default::default()).unwrap();
             let user = edited
@@ -118,7 +126,7 @@ async fn live_compaction_captures_the_current_system_snapshot_at_its_committed_t
     let fixture = corpus();
     for message in fixture["systemFold"]["messages"].as_array().unwrap() {
         store
-            .append_message(AgentMessage::custom(message.clone()).unwrap())
+            .append_message(AgentMessage::custom(raw_json(message.clone())).unwrap())
             .unwrap();
     }
     store

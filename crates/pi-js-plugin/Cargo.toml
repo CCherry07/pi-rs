@@ -13,6 +13,7 @@ pi-core.workspace = true
 pi-utils.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+serde_stacker.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 uuid = { version = "1.18.1", features = ["v7"] }

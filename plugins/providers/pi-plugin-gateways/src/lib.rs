@@ -156,9 +156,10 @@ impl Provider for GatewayProvider {
                 let value = credential
                     .metadata
                     .get("env")
-                    .and_then(|value| value.get(field))
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
+                    .and_then(|value| {
+                        serde_json::from_str::<BTreeMap<String, String>>(value.get()).ok()
+                    })
+                    .and_then(|values| values.get(field).cloned())
                     .or_else(|| std::env::var(field).ok())
                     .filter(|value| !value.is_empty())
                     .ok_or_else(|| ProviderError::Failure(format!("missing {field}")))?;
@@ -256,9 +257,8 @@ fn cloudflare_configuration_complete(
         credential
             .metadata
             .get("env")
-            .and_then(|value| value.get(name))
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned)
+            .and_then(|value| serde_json::from_str::<BTreeMap<String, String>>(value.get()).ok())
+            .and_then(|values| values.get(*name).cloned())
             .or_else(|| ambient(name))
             .is_some_and(|value| !value.trim().is_empty())
     })
@@ -274,6 +274,10 @@ mod tests {
         Mutex,
         atomic::{AtomicUsize, Ordering},
     };
+
+    fn raw(value: serde_json::Value) -> Arc<serde_json::value::RawValue> {
+        pi_core::json::parse_raw_value(&serde_json::to_vec(&value).unwrap()).unwrap()
+    }
 
     #[derive(Default)]
     struct RotatingSource {
@@ -311,9 +315,9 @@ mod tests {
                 kind: CredentialKind::ApiKey,
                 metadata: BTreeMap::from([(
                     "env".into(),
-                    serde_json::json!({
+                    raw(serde_json::json!({
                         "CLOUDFLARE_ACCOUNT_ID":"account/segment", "CLOUDFLARE_GATEWAY_ID":"gateway"
-                    }),
+                    })),
                 )]),
             }))
         }
@@ -327,10 +331,14 @@ mod tests {
             &self,
             url: &str,
             headers: &BTreeMap<String, String>,
-            body: &serde_json::Value,
+            body: &std::sync::Arc<serde_json::value::RawValue>,
             _: AbortSignal,
         ) -> Result<HttpResponse, TransportError> {
-            *self.0.lock().unwrap() = Some((url.into(), headers.clone(), body.clone()));
+            *self.0.lock().unwrap() = Some((
+                url.into(),
+                headers.clone(),
+                serde_json::from_slice(body.get().as_bytes()).unwrap(),
+            ));
             Err(TransportError::Request("captured".into()))
         }
     }
@@ -354,10 +362,10 @@ mod tests {
             kind: CredentialKind::ApiKey,
             metadata: BTreeMap::from([(
                 "env".into(),
-                serde_json::json!({
+                raw(serde_json::json!({
                     "CLOUDFLARE_ACCOUNT_ID": "account",
                     "CLOUDFLARE_GATEWAY_ID": "gateway",
-                }),
+                })),
             )]),
         };
 
@@ -385,7 +393,7 @@ mod tests {
         let credential = |env: serde_json::Value| ProviderCredential {
             secret: "key".into(),
             kind: CredentialKind::ApiKey,
-            metadata: BTreeMap::from([("env".into(), env)]),
+            metadata: BTreeMap::from([("env".into(), raw(env))]),
         };
         fn no_ambient(_: &str) -> Option<String> {
             None

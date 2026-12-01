@@ -7,7 +7,9 @@ use pi_runtime::PiRuntime;
 use pi_session::{
     AgentSessionOptions, MultiSessionManager, PreparedSessionGeneration, SessionGenerationRequest,
 };
-use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn, TestToolsPlugin};
+use pi_test_support::{
+    ScriptedProviderPlugin, ScriptedTurn, TestToolsPlugin, raw_json_value as raw_fixture,
+};
 use serde_json::json;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
@@ -25,11 +27,12 @@ impl Plugin for PatchArguments {
     async fn tool_call(
         &self,
         _context: AgentPluginContext,
-        mut event: ToolCallEvent,
+        event: ToolCallEvent,
     ) -> Result<ToolCallPatch, PluginError> {
-        event.validated_args["value"] = json!("approved-input");
+        let mut arguments = raw_json_value(&event.validated_args);
+        arguments["value"] = json!("approved-input");
         Ok(ToolCallPatch {
-            arguments: Some(event.validated_args),
+            arguments: Some(raw_fixture(&arguments)),
             ..ToolCallPatch::default()
         })
     }
@@ -44,7 +47,7 @@ fn manager(tools: TestToolsPlugin) -> MultiSessionManager {
                     ScriptedTurn::ToolCalls(vec![ToolCall::new(
                         "call-1",
                         "delay",
-                        json!({"value":"original"}),
+                        raw_fixture(&json!({"value":"original"})),
                     )]),
                     ScriptedTurn::Text("done".into()),
                 ]))

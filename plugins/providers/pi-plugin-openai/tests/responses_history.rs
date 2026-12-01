@@ -4,9 +4,18 @@ use pi_core::{AbortHandle, AbortSignal, Message, ModelSpec, ThinkingLevel, UserM
 use pi_plugin::{Provider, ProviderCallContext, ProviderRequest};
 use pi_plugin_openai::{OpenAiCompatibleConfig, OpenAiResponsesCompatibleProvider};
 use pi_provider::{HttpResponse, HttpTransport, TransportError};
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+
+fn raw(value: Value) -> Arc<RawValue> {
+    pi_core::json::parse_raw_value(&serde_json::to_vec(&value).unwrap()).unwrap()
+}
+
+fn value(raw: &RawValue) -> Value {
+    serde_json::from_str(raw.get()).unwrap()
+}
 
 struct Transport {
     payload: Mutex<Option<Value>>,
@@ -18,10 +27,11 @@ impl HttpTransport for Transport {
         &self,
         _: &str,
         _: &BTreeMap<String, String>,
-        body: &Value,
+        body: &std::sync::Arc<serde_json::value::RawValue>,
         _: AbortSignal,
     ) -> Result<HttpResponse, TransportError> {
-        *self.payload.lock().unwrap() = Some(body.clone());
+        *self.payload.lock().unwrap() =
+            Some(serde_json::from_slice(body.get().as_bytes()).unwrap());
         let bytes = self
             .events
             .iter()
@@ -40,8 +50,9 @@ fn request(messages: Vec<Message>, level: ThinkingLevel) -> ProviderRequest {
     let mut model = ModelSpec::new("openai", "model", "Model", "openai-responses");
     model.reasoning = true;
     model.base_url = Some("https://api.openai.com/v1".into());
-    model.compat =
-        Some(json!({"supportsMidConvoEffort":true, "supportsMidConvoSystemMessages":true}));
+    model.compat = Some(raw(
+        json!({"supportsMidConvoEffort":true, "supportsMidConvoSystemMessages":true}),
+    ));
     ProviderRequest {
         model: model.id.clone(),
         model_spec: Some(model),
@@ -366,7 +377,7 @@ async fn system_updates_stay_in_place_or_fold_sections_without_becoming_user_mes
             ThinkingLevel::Off,
         );
         request.model_spec.as_mut().unwrap().compat =
-            Some(json!({"supportsMidConvoSystemMessages":supported}));
+            Some(raw(json!({"supportsMidConvoSystemMessages":supported})));
         let (body, _) = run(request, "sk-fixture", text_events()).await;
         let input = body["input"].as_array().unwrap();
         assert_eq!(input.len(), if supported { 4 } else { 3 });
@@ -425,7 +436,7 @@ async fn effort_changes_preserve_previous_request_prefix_and_stamp_only_managed_
     ] {
         let mut request = request(vec![user("one"), restored.clone(), user("two")], level);
         request.model_spec.as_mut().unwrap().compat =
-            Some(json!({"supportsMidConvoEffort":enabled}));
+            Some(raw(json!({"supportsMidConvoEffort":enabled})));
         let (body, answer) = run(request, key, text_events()).await;
         assert!(answer.provider_thinking_level.is_none());
         assert!(
@@ -451,7 +462,9 @@ fn grammar_tool() -> pi_core::ToolSpec {
         name: "execute".into(),
         label: "Execute".into(),
         description: "Execute source".into(),
-        parameters: json!({"type":"object","properties":{"source":{"type":"string"}},"required":["source"]}),
+        parameters: raw(
+            json!({"type":"object","properties":{"source":{"type":"string"}},"required":["source"]}),
+        ),
         output_schema: None,
         constrained_sampling: Some(pi_core::ConstrainedSampling::Grammar {
             variants: BTreeMap::from([(
@@ -470,7 +483,8 @@ async fn grammar_stream_and_replay_preserve_raw_input_and_custom_item_ids() {
     let source = "text(\"你好\");\nreturn `done`";
     let mut initial = request(vec![user("run")], ThinkingLevel::Off);
     initial.tools = vec![grammar_tool()];
-    initial.model_spec.as_mut().unwrap().compat = Some(json!({"supportsOpenAIGrammarTools":true}));
+    initial.model_spec.as_mut().unwrap().compat =
+        Some(raw(json!({"supportsOpenAIGrammarTools":true})));
     let added = json!({"type":"custom_tool_call","id":"ctc_1","call_id":"call_1","name":"execute","input":""});
     let mut completed = added.clone();
     completed["input"] = json!(source);
@@ -485,12 +499,15 @@ async fn grammar_stream_and_replay_preserve_raw_input_and_custom_item_ids() {
     assert_eq!(body["tools"][0]["type"], "custom");
     assert_eq!(body["tools"][0]["format"]["syntax"], "lark");
     assert_eq!(answer.tool_calls()[0].id.as_str(), "call_1|ctc_1");
-    assert_eq!(answer.tool_calls()[0].arguments, json!({"source":source}));
+    assert_eq!(
+        value(&answer.tool_calls()[0].arguments),
+        json!({"source":source})
+    );
     initial.messages.push(Message::assistant(answer));
     initial.messages.push(serde_json::from_value(json!({"role":"toolResult","toolCallId":"call_1|ctc_1","toolName":"execute","content":[{"type":"text","text":"done"}],"isError":false,"timestamp":3})).unwrap());
     for enabled in [true, false] {
         initial.model_spec.as_mut().unwrap().compat =
-            Some(json!({"supportsOpenAIGrammarTools":enabled}));
+            Some(raw(json!({"supportsOpenAIGrammarTools":enabled})));
         let (body, _) = run(initial.clone(), "sk-fixture", text_events()).await;
         let input = body["input"].as_array().unwrap();
         let call = &input[1];
@@ -527,7 +544,8 @@ async fn grammar_stream_and_replay_preserve_raw_input_and_custom_item_ids() {
 async fn grammar_final_only_empty_input_closes_to_valid_json() {
     let mut initial = request(vec![user("run")], ThinkingLevel::Off);
     initial.tools = vec![grammar_tool()];
-    initial.model_spec.as_mut().unwrap().compat = Some(json!({"supportsOpenAIGrammarTools":true}));
+    initial.model_spec.as_mut().unwrap().compat =
+        Some(raw(json!({"supportsOpenAIGrammarTools":true})));
     let completed = json!({"type":"custom_tool_call","id":"ctc_1","call_id":"call_1","name":"execute","input":""});
     let (_, answer) = run(
         initial,
@@ -538,19 +556,24 @@ async fn grammar_final_only_empty_input_closes_to_valid_json() {
         ],
     )
     .await;
-    assert_eq!(answer.tool_calls()[0].arguments, json!({"source":""}));
+    assert_eq!(
+        value(&answer.tool_calls()[0].arguments),
+        json!({"source":""})
+    );
 }
 
 #[tokio::test]
 async fn strict_tools_convert_safely_and_required_support_fails_before_http() {
     let mut initial = request(vec![user("run")], ThinkingLevel::Off);
     let mut tool = grammar_tool();
-    tool.parameters = json!({"type":"object","properties":{"source":{"type":"string"},"limit":{"type":"integer"}},"required":["source"]});
+    tool.parameters = raw(
+        json!({"type":"object","properties":{"source":{"type":"string"},"limit":{"type":"integer"}},"required":["source"]}),
+    );
     tool.constrained_sampling = Some(pi_core::ConstrainedSampling::JsonSchema {
         strict: pi_core::ToolSchemaStrict::Prefer,
     });
     initial.tools = vec![tool];
-    initial.model_spec.as_mut().unwrap().compat = Some(json!({"supportsStrictMode":true}));
+    initial.model_spec.as_mut().unwrap().compat = Some(raw(json!({"supportsStrictMode":true})));
     let (body, _) = run(initial.clone(), "sk-fixture", text_events()).await;
     let tool = &body["tools"][0];
     assert_eq!(tool["strict"], true);
@@ -566,12 +589,11 @@ async fn strict_tools_convert_safely_and_required_support_fails_before_http() {
         tool["parameters"]["properties"]["limit"]["anyOf"][1],
         json!({"type":"null"})
     );
-    assert!(
-        initial.tools[0].parameters["properties"]["limit"]
-            .get("anyOf")
-            .is_none()
-    );
-    initial.tools[0].parameters["additionalProperties"] = json!(true);
+    let parameters = value(&initial.tools[0].parameters);
+    assert!(parameters["properties"]["limit"].get("anyOf").is_none());
+    let mut parameters = parameters;
+    parameters["additionalProperties"] = json!(true);
+    initial.tools[0].parameters = raw(parameters);
     let (body, _) = run(initial.clone(), "sk-fixture", text_events()).await;
     assert_eq!(body["tools"][0]["strict"], false);
     initial.tools[0].constrained_sampling = Some(pi_core::ConstrainedSampling::JsonSchema {
@@ -579,7 +601,7 @@ async fn strict_tools_convert_safely_and_required_support_fails_before_http() {
     });
     let error = pi_plugin_openai::responses::request_body(&initial).unwrap_err();
     assert!(error.to_string().contains("additionalProperties"));
-    initial.model_spec.as_mut().unwrap().compat = Some(json!({"supportsStrictMode":false}));
+    initial.model_spec.as_mut().unwrap().compat = Some(raw(json!({"supportsStrictMode":false})));
     assert!(
         pi_plugin_openai::responses::request_body(&initial)
             .unwrap_err()

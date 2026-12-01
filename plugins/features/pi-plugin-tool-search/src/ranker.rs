@@ -92,8 +92,10 @@ pub fn create_tool_search_document(
     namespace: Option<&ToolNamespace>,
 ) -> ToolSearchDocument {
     let mut parts = vec![tool.description.clone()];
-    let mut seen = HashSet::from([&tool.parameters as *const Value]);
-    schema_text(&tool.parameters, &tool.parameters, &mut parts, &mut seen);
+    let parameters: Value = serde_json::from_str(tool.parameters.get())
+        .expect("ToolSpec parameters contain validated JSON");
+    let mut seen = HashSet::from([&parameters as *const Value]);
+    schema_text(&parameters, &parameters, &mut parts, &mut seen);
     ToolSearchDocument {
         name: tool.name.clone(),
         text: parts

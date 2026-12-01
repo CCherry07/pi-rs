@@ -7,6 +7,7 @@ use globset::GlobBuilder;
 use pi_core::{ModelId, ModelSelection, ModelSpec, PluginId, ProviderId, ThinkingLevel};
 use pi_plugin::ScopedModel;
 use pi_runtime::PiRuntime;
+use serde_json::value::RawValue;
 
 use crate::{
     CompactionSettings, SessionCompactionPolicy, SessionContextBuildOptions, SessionError,
@@ -61,7 +62,7 @@ pub struct AgentSessionOptions {
     /// Exact adapter-provided ID for a new session.
     pub session_id: Option<String>,
     /// Extra metadata for a new header; workspace metadata is supplied by the runtime.
-    pub header_metadata: Option<serde_json::Map<String, serde_json::Value>>,
+    pub header_metadata: Option<Arc<RawValue>>,
     /// Optional generation-local shell execution adapter. Shell shorthand is
     /// unavailable unless the product explicitly supplies an executor.
     pub shell_executor: Option<Arc<dyn SessionShellExecutor>>,

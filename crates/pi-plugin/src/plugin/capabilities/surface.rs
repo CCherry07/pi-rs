@@ -1,7 +1,9 @@
 //! Declarative plugin UI. The frontend owns layout, editing, focus and terminal rendering.
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 
 /// Stable identity plus semantic content. IDs retain frontend state across document revisions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -469,13 +471,23 @@ impl UiSurfaceFrame {
 }
 
 /// A semantic transcript row and its content identity, used by presentation callbacks.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UiTranscriptItem {
     pub index: usize,
     pub fingerprint: String,
-    pub payload: serde_json::Value,
+    pub payload: Arc<RawValue>,
 }
+
+impl PartialEq for UiTranscriptItem {
+    fn eq(&self, other: &Self) -> bool {
+        self.index == other.index
+            && self.fingerprint == other.fingerprint
+            && crate::raw_codec::document_eq(&self.payload, &other.payload)
+    }
+}
+
+impl Eq for UiTranscriptItem {}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -612,7 +624,7 @@ pub struct UiMouseResult {
 }
 
 /// Semantic control notifications and requests to plugin-owned custom components.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(
     tag = "type",
     rename_all = "camelCase",
@@ -620,10 +632,10 @@ pub struct UiMouseResult {
 )]
 pub enum UiInteraction {
     Change {
-        value: serde_json::Value,
+        value: Arc<RawValue>,
     },
     Submit {
-        value: serde_json::Value,
+        value: Arc<RawValue>,
     },
     Activate,
     Cancel,
@@ -643,6 +655,42 @@ pub enum UiInteraction {
         event: UiMouseEvent,
     },
 }
+
+impl PartialEq for UiInteraction {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Change { value: left }, Self::Change { value: right })
+            | (Self::Submit { value: left }, Self::Submit { value: right }) => {
+                crate::raw_codec::document_eq(left, right)
+            }
+            (Self::Activate, Self::Activate) | (Self::Cancel, Self::Cancel) => true,
+            (Self::Shortcut { key: left }, Self::Shortcut { key: right }) => left == right,
+            (Self::CustomInput { data: left }, Self::CustomInput { data: right }) => left == right,
+            (
+                Self::CustomMouse {
+                    id: left_id,
+                    instance_id: left_instance,
+                    target: left_target,
+                    event: left_event,
+                },
+                Self::CustomMouse {
+                    id: right_id,
+                    instance_id: right_instance,
+                    target: right_target,
+                    event: right_event,
+                },
+            ) => {
+                left_id == right_id
+                    && left_instance == right_instance
+                    && left_target == right_target
+                    && left_event == right_event
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Eq for UiInteraction {}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(

@@ -173,9 +173,7 @@ impl StreamAssembler {
                     signature,
                     ended: false,
                     ..
-                } if raw_arguments.is_empty()
-                    || serde_json::from_str::<serde_json::Value>(raw_arguments).is_ok() =>
-                {
+                } if raw_arguments.is_empty() || parse_tool_arguments(raw_arguments).is_ok() => {
                     Some(StreamEvent::ToolCallEnd {
                         content_index,
                         thought_signature: signature.clone(),
@@ -572,11 +570,11 @@ impl StreamAssemblerState {
                         // Tool arguments are commonly split in the middle of a
                         // JSON token. Partial snapshots remain observable without
                         // pretending incomplete bytes are valid arguments.
-                        serde_json::Value::Null
+                        pi_core::json::parse_raw_value(b"null").expect("static JSON is valid")
                     } else if raw_arguments.is_empty() {
-                        serde_json::json!({})
+                        pi_core::json::parse_raw_value(b"{}").expect("static JSON is valid")
                     } else {
-                        serde_json::from_str(raw_arguments).map_err(|error| {
+                        parse_tool_arguments(raw_arguments).map_err(|error| {
                             AssemblerError::InvalidToolArguments {
                                 tool: name.clone(),
                                 message: error.to_string(),
@@ -620,12 +618,19 @@ impl StreamAssemblerState {
     }
 }
 
+fn parse_tool_arguments(
+    raw: &str,
+) -> Result<Arc<serde_json::value::RawValue>, pi_core::json::JsonError> {
+    pi_core::json::parse_raw_value(raw.as_bytes())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use pi_core::{
         ContentMetadata, DeferredHandle, ModelId, ProviderId, ResponseMetadataPatch, ToolCallId,
     };
+    use pi_test_support::{RawValueExt, raw_json};
 
     fn metadata() -> ResponseMetadata {
         ResponseMetadata::new(
@@ -718,7 +723,11 @@ mod tests {
 
         let message = assembler.finish().unwrap();
         assert_eq!(message.content.len(), 2);
-        assert_eq!(message.tool_calls()[0].arguments["text"], "ok");
+        assert!(
+            message.tool_calls()[0]
+                .arguments
+                .wire_eq(&raw_json(r#"{"text":"ok"}"#))
+        );
     }
 
     #[test]
@@ -783,7 +792,7 @@ mod tests {
                     usage: None,
                     response_model: Some("resolved-model".to_string()),
                     response_id: Some("response-1".to_string()),
-                    diagnostics: Some(vec![serde_json::json!({"code":"retry"})]),
+                    diagnostics: Some(vec![raw_json(r#"{"code":"retry"}"#)]),
                     deferred: Some(DeferredHandle {
                         provider: ProviderId::new("scripted"),
                         model_id: ModelId::new("test"),
@@ -791,7 +800,7 @@ mod tests {
                         id: "deferred-1".to_string(),
                         expires_at: Some(10),
                         poll_after_ms: Some(20),
-                        data: Some(serde_json::json!({"cursor":"next"})),
+                        data: Some(raw_json(r#"{"cursor":"next"}"#)),
                     }),
                     raw_stop_reason: Some("completed".to_string()),
                     end_turn: Some(true),
@@ -858,10 +867,9 @@ mod tests {
         let message = assembler.finish().unwrap();
         assert_eq!(message.response_model.as_deref(), Some("resolved-model"));
         assert_eq!(message.response_id.as_deref(), Some("response-1"));
-        assert_eq!(
-            message.diagnostics,
-            Some(vec![serde_json::json!({"code":"retry"})])
-        );
+        assert!(message.diagnostics.as_ref().is_some_and(|diagnostics| {
+            diagnostics.len() == 1 && diagnostics[0].wire_eq(&raw_json(r#"{"code":"retry"}"#))
+        }));
         assert_eq!(message.deferred.as_ref().unwrap().id, "deferred-1");
         assert_eq!(message.raw_stop_reason.as_deref(), Some("completed"));
         assert_eq!(message.end_turn, Some(true));
@@ -980,7 +988,11 @@ mod tests {
             .unwrap();
 
         let snapshot = assembler.snapshot().unwrap();
-        assert!(snapshot.tool_calls()[0].arguments.is_null());
+        assert!(
+            snapshot.tool_calls()[0]
+                .arguments
+                .wire_eq(&raw_json("null"))
+        );
         assert_eq!(snapshot.stop_reason, StopReason::Pending);
     }
 

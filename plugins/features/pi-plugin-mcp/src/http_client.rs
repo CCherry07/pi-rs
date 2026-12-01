@@ -4,46 +4,61 @@
 //! or schedules. Ordered JSON member dispatch belongs to the sole private worker.
 //! Remaining session-rotation races stay tracked separately from the implemented response capture.
 mod backend;
+#[cfg(test)]
 mod error;
+#[cfg(test)]
 mod post;
 mod raw;
 mod sse;
+#[cfg(test)]
 mod stream;
 
 pub(crate) use backend::{
     ByteDeleteRequest, BytePostRequest, ByteStreamRequest, HttpBackendError, HttpMetadata,
     HttpStream as RawHttpStream,
 };
+#[cfg(test)]
 pub(crate) use error::{AuthRejection, NetworkErrorFlags, PiHttpClientError};
+#[cfg(test)]
 pub(crate) use post::{JsonMessageIter, JsonMessages, PostRequest, PostResponse};
 pub(crate) use raw::{RawHttpClient, RawHttpError, RawPostResponse};
 pub(crate) use sse::SseError;
 #[cfg(test)]
 pub(crate) use sse::bounded_chunks as bounded_sse_chunks;
+#[cfg(test)]
 pub(crate) use stream::{HttpClient, HttpStream, StreamRequest, StreamResponse};
 
+#[cfg(test)]
 use std::collections::HashMap;
+#[cfg(test)]
 use std::sync::Arc;
 
+#[cfg(test)]
 use futures::{StreamExt, stream::BoxStream};
 #[cfg(test)]
 use http::{HeaderMap, Method, header};
+#[cfg(test)]
 use http::{HeaderName, HeaderValue, StatusCode};
+#[cfg(test)]
 use rmcp::model::{ClientJsonRpcMessage, ClientRequest, ProtocolVersion};
+#[cfg(test)]
 use rmcp::transport::streamable_http_client::{
     StreamableHttpClient, StreamableHttpClientTransportConfig, StreamableHttpError,
     StreamableHttpPostResponse,
 };
 
+#[cfg(test)]
 use crate::client::operation::RequestControl;
 
 #[cfg(test)]
 use backend::{MAX_JSON_BYTES, observed_insufficient_scope, scope_challenge};
 
+#[cfg(test)]
 pub(crate) type HttpError = StreamableHttpError<PiHttpClientError>;
 
 /// The sole HTTP worker shares the original typed failure among recovery waiters.
 /// Accept direct backend errors too; never reconstruct status from formatted text.
+#[cfg(test)]
 pub(crate) fn transport_error<'a>(
     error: &'a (dyn std::error::Error + 'static),
 ) -> Option<&'a HttpError> {
@@ -51,26 +66,33 @@ pub(crate) fn transport_error<'a>(
         .downcast_ref::<HttpError>()
         .or_else(|| error.downcast_ref::<Arc<HttpError>>().map(AsRef::as_ref))
 }
+#[cfg(test)]
 const SESSION_HEADER: &str = "mcp-session-id";
 
+#[cfg(test)]
 pub(crate) type DispatchProvider = Arc<dyn Fn() -> HttpDispatch + Send + Sync>;
+#[cfg(test)]
 pub(crate) type SessionObserver = Arc<dyn Fn(&str, Option<&ProtocolVersion>) + Send + Sync>;
 
+#[cfg(test)]
 pub(crate) struct HttpDispatch {
     pub(crate) session: Option<Arc<str>>,
     pub(crate) version: Option<ProtocolVersion>,
     pub(crate) headers: HashMap<HeaderName, HeaderValue>,
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy)]
 enum RequestOrigin {
     DiscoverUnattached,
     Other,
 }
 
+#[cfg(test)]
 #[derive(Clone, Default)]
 pub(crate) struct PiHttpClient(backend::HttpBackend);
 
+#[cfg(test)]
 impl PiHttpClient {
     pub(crate) fn new() -> Self {
         Self::default()
@@ -99,20 +121,24 @@ impl PiHttpClient {
     }
 }
 
+#[cfg(test)]
 fn has_session_header(headers: &HashMap<HeaderName, HeaderValue>) -> bool {
     headers
         .keys()
         .any(|name| name.as_str().eq_ignore_ascii_case(SESSION_HEADER))
 }
 
+#[cfg(test)]
 fn client_error(error: PiHttpClientError) -> HttpError {
     StreamableHttpError::Client(error)
 }
 
+#[cfg(test)]
 fn network_error(error: reqwest::Error) -> HttpError {
     client_error(error.into())
 }
 
+#[cfg(test)]
 fn backend_error(error: backend::HttpBackendError) -> HttpError {
     match error {
         backend::HttpBackendError::Request(error) => network_error(error),
@@ -150,6 +176,7 @@ fn backend_error(error: backend::HttpBackendError) -> HttpError {
     }
 }
 
+#[cfg(test)]
 fn compat_sse_error(error: SseError) -> sse_stream::Error {
     let error = match error {
         SseError::Network(error) => PiHttpClientError::request(error),
@@ -160,10 +187,12 @@ fn compat_sse_error(error: SseError) -> sse_stream::Error {
     sse_stream::Error::Body(Box::new(error))
 }
 
+#[cfg(test)]
 pub(crate) fn compat_sse_stream(body: backend::HttpStream) -> stream::HttpStream {
     body.map(|item| item.map_err(compat_sse_error)).boxed()
 }
 
+#[cfg(test)]
 impl StreamableHttpClient for PiHttpClient {
     type Error = PiHttpClientError;
 

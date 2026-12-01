@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 pub use supervised::McpServerReadiness;
 
-use crate::config::{MAX_CONFIG_BYTES, McpConfigContext, McpConfigEntry, parse_document};
+use crate::config::{
+    MAX_CONFIG_BYTES, McpConfigContext, McpConfigEntry, parse_document, parse_extension_entry,
+};
 use crate::policy::{McpExposure, McpServerPolicy};
 use crate::{
     McpClientAuth, McpOAuthCredentialStore, McpOAuthError, McpOAuthRedirect, McpOAuthSignIn,
@@ -19,6 +21,7 @@ use futures::future::join_all;
 use pi_core::AbortSignal;
 use pi_plugin::Plugin;
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
@@ -64,15 +67,22 @@ pub struct McpLibrary {
 #[derive(Clone)]
 pub struct McpExtensionServerDefinition {
     pub name: String,
-    pub config: Value,
+    pub config: Arc<RawValue>,
     pub source: PathBuf,
 }
 
 impl McpExtensionServerDefinition {
-    pub fn new(name: impl Into<String>, config: Value, source: impl Into<PathBuf>) -> Self {
+    pub fn new(
+        name: impl Into<String>,
+        config: impl Serialize,
+        source: impl Into<PathBuf>,
+    ) -> Self {
         Self {
             name: name.into(),
-            config,
+            config: Arc::from(
+                serde_json::value::to_raw_value(&config)
+                    .expect("MCP extension configuration must serialize"),
+            ),
             source: source.into(),
         }
     }
@@ -342,14 +352,7 @@ impl McpLibrary {
                     server.name
                 ));
             }
-            let mut document = Map::new();
-            document.insert(server.name.clone(), server.config);
-            let mut parsed =
-                parse_document(&json!({"mcpServers": Value::Object(document)}).to_string())?
-                    .servers;
-            let config = parsed
-                .pop()
-                .ok_or_else(|| format!("MCP server {} was not parsed", server.name))?;
+            let config = parse_extension_entry(&server.name, &server.config)?;
             entries.push(Entry {
                 scope: McpScope::Extension,
                 management_scope: McpScope::Extension,
@@ -1462,6 +1465,30 @@ fn io_error(error: std::io::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extension_definition_retains_raw_open_json_until_library_validation() {
+        let config = pi_core::json::parse_raw_value(
+            br#"{"command":"extension","opaque":{"spacing" : [1, 2]}}"#,
+        )
+        .unwrap();
+        let definition = McpExtensionServerDefinition {
+            name: "docs".into(),
+            config: config.clone(),
+            source: "/extensions/docs.ts".into(),
+        };
+        assert_eq!(definition.config.get(), config.get());
+
+        let dir = tempfile::tempdir().unwrap();
+        let library = McpLibrary::new(dir.path(), None, false)
+            .with_configured_servers(false)
+            .with_extension_servers([definition])
+            .unwrap();
+        assert_eq!(
+            library.generation_entries().unwrap()[0].config.name(),
+            "docs"
+        );
+    }
 
     #[test]
     fn extension_servers_are_generation_local_and_configured_namespaces_take_precedence() {

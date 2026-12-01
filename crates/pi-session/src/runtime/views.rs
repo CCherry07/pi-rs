@@ -158,11 +158,11 @@ impl<'a> SessionCatalog<'a> {
         self.runtime.resource_diagnostics()
     }
 
-    pub fn prompt_options(&self) -> Option<serde_json::Value> {
+    pub fn prompt_options(&self) -> Option<Arc<serde_json::value::RawValue>> {
         self.runtime.prompt_options()
     }
 
-    pub fn resource_options(&self) -> Option<serde_json::Value> {
+    pub fn resource_options(&self) -> Option<Arc<serde_json::value::RawValue>> {
         self.runtime.resource_options()
     }
 }
@@ -203,12 +203,6 @@ impl<'a> SessionHistory<'a> {
 
     pub fn header(&self) -> SessionHeader {
         self.store.header()
-    }
-
-    pub fn header_with_max_depth(&self, max_depth: usize) -> Result<SessionHeader, SessionError> {
-        self.store
-            .header_with_max_depth(max_depth)
-            .map_err(Into::into)
     }
 
     pub fn metadata(&self) -> Result<JsonlSessionMetadata, SessionError> {

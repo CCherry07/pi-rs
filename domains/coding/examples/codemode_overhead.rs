@@ -15,9 +15,9 @@ use pi_core::{
 use pi_plugin::{Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
 use pi_plugin_codemode::CodemodePlugin;
 use pi_runtime::PiRuntime;
-use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
+use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn, raw_json_value};
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 
 const WARM_SAMPLES: usize = 20;
 
@@ -36,7 +36,9 @@ impl Tool for SyntheticTool {
             name: "synthetic".into(),
             label: "Synthetic read".into(),
             description: "Return a fixed-size payload after an optional delay.".into(),
-            parameters: json!({"type":"object","properties":{"index":{"type":"integer"}},"required":["index"]}),
+            parameters: raw_json_value(
+                &json!({"type":"object","properties":{"index":{"type":"integer"}},"required":["index"]}),
+            ),
             execution_mode: ToolExecutionMode::Parallel,
             prompt_snippet: None,
             prompt_guidelines: Vec::new(),
@@ -47,12 +49,14 @@ impl Tool for SyntheticTool {
         &self,
         _context: ToolContext,
         _id: ToolCallId,
-        input: Value,
+        input: Arc<RawValue>,
         _updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
         if self.delay_ms > 0 {
             tokio::time::sleep(Duration::from_millis(self.delay_ms)).await;
         }
+        let input: Value = serde_json::from_str(input.get())
+            .map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
         Ok(ToolResult::text(format!(
             "item-{}:{}",
             input["index"],
@@ -91,7 +95,11 @@ impl Mode {
     fn turns(self, calls: usize) -> Vec<ScriptedTurn> {
         let calls: Vec<_> = (0..calls)
             .map(|index| {
-                ToolCall::new(format!("call-{index}"), "synthetic", json!({"index":index}))
+                ToolCall::new(
+                    format!("call-{index}"),
+                    "synthetic",
+                    raw_json_value(&json!({"index":index})),
+                )
             })
             .collect();
         let mut turns = match self {
@@ -103,9 +111,9 @@ impl Mode {
             Self::CodemodeParallel => vec![ScriptedTurn::ToolCalls(vec![ToolCall::new(
                 "outer",
                 "codemode",
-                json!({"code":format!(
+                raw_json_value(&json!({"code":format!(
                     "const values = await Promise.all(Array.from({{length:{}}}, (_, index) => tools.synthetic({{index}}))); text(values.map(value => value.slice(0, 6)));", calls.len()
-                )}),
+                )})),
             )])],
         };
         turns.push(ScriptedTurn::Text("done".into()));

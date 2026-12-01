@@ -100,17 +100,20 @@ impl AgentSession {
                 return Err(error);
             }
         };
-        let message = AgentMessage::custom(serde_json::json!({
-            "role": "bashExecution",
-            "command": command,
-            "output": result.output.clone(),
-            "exitCode": result.exit_code,
-            "cancelled": result.cancelled,
-            "truncated": result.truncated,
-            "fullOutputPath": result.full_output_path,
-            "timestamp": now_ms(),
-            "excludeFromContext": options.exclude_from_context,
-        }))?;
+        let message = AgentMessage::custom(
+            crate::raw_json::document(&serde_json::json!({
+                "role": "bashExecution",
+                "command": command,
+                "output": result.output.clone(),
+                "exitCode": result.exit_code,
+                "cancelled": result.cancelled,
+                "truncated": result.truncated,
+                "fullOutputPath": result.full_output_path,
+                "timestamp": now_ms(),
+                "excludeFromContext": options.exclude_from_context,
+            }))
+            .map_err(SessionError::InvalidPayload)?,
+        )?;
         let entry = SessionEntry::message(message);
         if let Err(error) = self.context_updates.append_from(
             entry,

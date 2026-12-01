@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -21,6 +23,23 @@ pub enum StoredCredential {
         #[serde(flatten)]
         extra: BTreeMap<String, serde_json::Value>,
     },
+}
+
+pub(crate) fn raw_metadata(
+    metadata: &BTreeMap<String, serde_json::Value>,
+) -> BTreeMap<String, Arc<RawValue>> {
+    metadata
+        .iter()
+        .map(|(key, value)| {
+            (
+                key.clone(),
+                Arc::from(
+                    serde_json::value::to_raw_value(value)
+                        .expect("credential metadata values serialize as JSON"),
+                ),
+            )
+        })
+        .collect()
 }
 
 impl StoredCredential {
@@ -260,7 +279,7 @@ impl pi_provider::CredentialSource for StoredCredentialSource {
             Some(ProviderCredential {
                 secret,
                 kind,
-                metadata,
+                metadata: raw_metadata(&metadata),
             })
         }))
     }
@@ -304,7 +323,7 @@ impl pi_provider::CredentialSource for StoredCredentialSource {
             Some(ProviderCredential {
                 secret,
                 kind,
-                metadata,
+                metadata: raw_metadata(&metadata),
             })
         }))
     }
@@ -376,7 +395,7 @@ impl StoredCredentialSource {
             return Ok(Some(ProviderCredential {
                 secret,
                 kind,
-                metadata,
+                metadata: raw_metadata(&metadata),
             }));
         }
         Ok(None)
@@ -529,6 +548,7 @@ async fn refresh_credential(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::json_value;
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -572,7 +592,7 @@ mod tests {
             let credential = source.resolve(&signal).await.unwrap().unwrap();
             assert_eq!(credential.secret, expected);
             assert_eq!(
-                credential.metadata["env"]["CLOUDFLARE_ACCOUNT_ID"],
+                json_value(credential.metadata.get("env").unwrap())["CLOUDFLARE_ACCOUNT_ID"],
                 "saved-account"
             );
         }

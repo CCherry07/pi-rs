@@ -58,7 +58,7 @@ impl HttpParityFixture {
                                     "initialize" => json_response(
                                         message.get("id").unwrap(),
                                         json!({
-                                            "protocolVersion": "2026-07-28",
+                                            "protocolVersion": "2025-11-25",
                                             "capabilities": {},
                                             "serverInfo": {"name": "parity", "version": "1"}
                                         }),

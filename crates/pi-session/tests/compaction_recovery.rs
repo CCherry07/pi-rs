@@ -1,6 +1,10 @@
 //! Current Pi automatic-compaction behavior at the durable Session boundary.
 use std::sync::{Arc, Mutex};
 
+fn raw_json(value: serde_json::Value) -> Arc<serde_json::value::RawValue> {
+    Arc::from(serde_json::value::to_raw_value(&value).unwrap())
+}
+
 use pi_core::{Message, ModelSpec, PluginId, StopReason, StreamEvent, Usage};
 use pi_plugin::Plugin;
 use pi_runtime::PiRuntime;
@@ -250,7 +254,7 @@ async fn completed_assistant_tool_turn_resets_the_recovery_budget() {
             ScriptedTurn::ToolCalls(vec![pi_core::ToolCall::new(
                 "call",
                 "echo",
-                serde_json::json!({"text":"done"}),
+                raw_json(serde_json::json!({"text":"done"})),
             )]),
             response(
                 StopReason::Length,

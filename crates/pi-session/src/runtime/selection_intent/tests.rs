@@ -11,7 +11,7 @@ use pi_core::{AgentEvent, PluginId, ToolCallId, ToolResult, ToolSpec};
 use pi_plugin::{Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
 use pi_runtime::PiRuntime;
 use pi_test_support::{ScriptedProvider, ScriptedProviderPlugin, ScriptedTurn};
-use serde_json::{Value, json};
+use serde_json::{json, value::RawValue};
 
 use crate::{
     ActiveToolsEntry, AgentSession, AgentSessionOptions, CreateSessionOptions, ForkPosition,
@@ -45,7 +45,7 @@ impl Tool for NamedTool {
             name: self.0.into(),
             label: self.0.into(),
             description: self.0.into(),
-            parameters: json!({"type":"object"}),
+            parameters: crate::test_raw_json(json!({"type":"object"})),
             output_schema: None,
             constrained_sampling: None,
             execution_mode: pi_core::ToolExecutionMode::Parallel,
@@ -58,7 +58,7 @@ impl Tool for NamedTool {
         &self,
         _context: ToolContext,
         _id: ToolCallId,
-        _input: Value,
+        _input: Arc<RawValue>,
         _updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
         Ok(ToolResult::text(self.0))
@@ -415,7 +415,9 @@ fn historical_candidates_include_header_all_branches_lanes_and_accepted_recovery
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("draft.jsonl");
     let mut header = SessionHeader::new("history-candidates", dir.path());
-    header.set_initial_active_tools(vec!["initial".into(), "duplicate".into()]);
+    header
+        .set_initial_active_tools(vec!["initial".into(), "duplicate".into()])
+        .unwrap();
     let store = SessionStore::create_deferred(&path, header).unwrap();
     let selection = |names: &[&str]| {
         SessionEntry::ActiveToolsChange(ActiveToolsEntry {
@@ -447,10 +449,10 @@ fn historical_candidates_include_header_all_branches_lanes_and_accepted_recovery
     assert_eq!(store.leaf_id(), before_leaf);
     assert!(!path.exists());
 
-    let user = AgentMessage::from_message_with_max_depth(
-        pi_core::Message::User(pi_core::UserMessage::text("interrupted", 1)),
-        crate::history::SESSION_JSON_MAX_DEPTH,
-    )
+    let user = AgentMessage::from_message(pi_core::Message::User(pi_core::UserMessage::text(
+        "interrupted",
+        1,
+    )))
     .unwrap();
     store
         .append_record(NewLaneRecord {

@@ -13,7 +13,7 @@ use pi_plugin::{
 };
 use pi_plugin_models::{ModelsPlugin, ModelsPluginOptions};
 use pi_provider::{HttpResponse, HttpTransport, TransportError};
-use serde_json::{Value, json};
+use serde_json::json;
 
 #[derive(Default)]
 struct Capture {
@@ -26,7 +26,7 @@ impl HttpTransport for Capture {
         &self,
         url: &str,
         headers: &BTreeMap<String, String>,
-        _: &Value,
+        _: &std::sync::Arc<serde_json::value::RawValue>,
         _: AbortSignal,
     ) -> Result<HttpResponse, TransportError> {
         self.requests

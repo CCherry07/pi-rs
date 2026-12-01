@@ -1,14 +1,15 @@
 //! Shared bounded session memory for providers with strict-tool request limits.
 
 use std::collections::{HashSet, VecDeque};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use futures::StreamExt;
 use pi_core::{ConstrainedSampling, StreamEvent, ToolSchemaStrict, ToolSpec};
 use pi_plugin::ProviderStream;
-use serde_json::Value;
+use serde_json::value::RawValue;
 
 const MAX_SESSIONS: usize = 10_000;
+const PROVIDER_DIAGNOSTIC_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Default)]
 struct Sessions {
@@ -91,11 +92,15 @@ pub fn is_strict_tool_limit_error(message: &str) -> bool {
 /// Attach fallback evidence to the initial message metadata, before content begins.
 pub fn with_provider_diagnostic(
     stream: ProviderStream,
-    diagnostic: Option<Value>,
+    diagnostic: Option<Arc<RawValue>>,
 ) -> ProviderStream {
     let Some(diagnostic) = diagnostic else {
         return stream;
     };
+    assert!(
+        diagnostic.get().len() <= PROVIDER_DIAGNOSTIC_BYTES,
+        "provider diagnostic exceeds byte limit"
+    );
     Box::pin(stream.map(move |event| {
         event.map(|mut event| {
             if let StreamEvent::Start { metadata } = &mut event {

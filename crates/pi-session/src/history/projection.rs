@@ -5,7 +5,8 @@ use pi_core::{
     ContentBlock, Message, ModelId, ProviderId, StopReason, ToolCallId, ToolResultMessage,
     UserMessage,
 };
-use serde_json::{Value, json};
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::{json, value::RawValue};
 
 use crate::history::ProjectedSessionEntry;
 use crate::history::{
@@ -97,13 +98,8 @@ fn session_entry_to_context_messages_inner(
             }
         }
         SessionEntry::CustomMessage(message) => {
-            let message = message
-                .to_message_with_max_depth(record.timestamp_ms, super::SESSION_JSON_MAX_DEPTH)
-                .map_err(HistoryError::from)?;
-            vec![
-                AgentMessage::from_message_with_max_depth(message, super::SESSION_JSON_MAX_DEPTH)
-                    .map_err(HistoryError::from)?,
-            ]
+            let message = message.to_message(record.timestamp_ms);
+            vec![AgentMessage::from_message(message).map_err(HistoryError::from)?]
         }
         SessionEntry::Compaction(compaction) => {
             let prefix = 1 + usize::from(compaction.system_message.is_some());
@@ -112,26 +108,32 @@ fn session_entry_to_context_messages_inner(
                 messages.push(system.as_message().clone());
             }
             messages.push(
-                AgentMessage::custom(json!({
+                AgentMessage::custom(
+                    crate::raw_json::document(&json!({
                     "role": "compactionSummary",
                     "summary": compaction.summary,
                     "tokensBefore": compaction.tokens_before,
                     "timestamp": record.timestamp_ms,
-                }))
-                .expect("built-in compaction summary is a valid agent message"),
+                    }))
+                    .map_err(HistoryError::InvalidPayload)?,
+                )
+                .map_err(HistoryError::from)?,
             );
             messages.extend(compaction.retained_tail.clone());
             messages
         }
         SessionEntry::BranchSummary(summary) if !summary.summary.is_empty() => {
             vec![
-                AgentMessage::custom(json!({
+                AgentMessage::custom(
+                    crate::raw_json::document(&json!({
                     "role": "branchSummary",
                     "summary": summary.summary,
                     "fromId": summary.from_id,
                     "timestamp": record.timestamp_ms,
-                }))
-                .expect("built-in branch summary is a valid agent message"),
+                    }))
+                    .map_err(HistoryError::InvalidPayload)?,
+                )
+                .map_err(HistoryError::from)?,
             ]
         }
         SessionEntry::Custom(_) if crate::history::provenance::is_seed(&record.entry) => {
@@ -341,7 +343,7 @@ pub fn project_session_entries(
                     .unwrap_or(record);
                 let messages = match id.as_deref().and_then(|id| edits.get(id)) {
                     Some(edit) => edit
-                        .apply_with_max_depth(&message, super::SESSION_JSON_MAX_DEPTH)
+                        .apply(&message)
                         .map_err(HistoryError::from)?
                         .into_iter()
                         .collect(),
@@ -362,10 +364,7 @@ pub fn project_session_entries(
             if let Some(edit) = edits.get(record.id.as_str()) {
                 let mut edited = Vec::with_capacity(messages.len());
                 for message in &messages {
-                    if let Some(message) = edit
-                        .apply_with_max_depth(message, super::SESSION_JSON_MAX_DEPTH)
-                        .map_err(HistoryError::from)?
-                    {
+                    if let Some(message) = edit.apply(message).map_err(HistoryError::from)? {
                         edited.push(message);
                     }
                 }
@@ -557,11 +556,8 @@ pub fn validate_context_edit(
             entry.message.clone()
         }
         SessionEntry::CustomMessage(entry) => {
-            let message = entry
-                .to_message_with_max_depth(target.timestamp_ms, super::SESSION_JSON_MAX_DEPTH)
-                .map_err(HistoryError::from)?;
-            AgentMessage::from_message_with_max_depth(message, super::SESSION_JSON_MAX_DEPTH)
-                .map_err(HistoryError::from)?
+            let message = entry.to_message(target.timestamp_ms);
+            AgentMessage::from_message(message).map_err(HistoryError::from)?
         }
         _ => {
             return Err(HistoryError::InvalidEntry(format!(
@@ -570,12 +566,7 @@ pub fn validate_context_edit(
             )));
         }
     };
-    if edit.replacement.is_some()
-        && edit
-            .apply_with_max_depth(&message, super::SESSION_JSON_MAX_DEPTH)
-            .map_err(HistoryError::from)?
-            .is_none()
-    {
+    if edit.replacement.is_some() && edit.apply(&message).map_err(HistoryError::from)?.is_none() {
         return Err(HistoryError::InvalidEntry(
             "invalid context edit content for target role".into(),
         ));
@@ -671,26 +662,55 @@ fn append_missing_tool_results(
     }));
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CustomMessageProjection {
+    role: String,
+    summary: Option<String>,
+    content: Option<Arc<RawValue>>,
+    #[serde(rename = "timestamp")]
+    timestamp_ms: Option<i64>,
+    command: Option<String>,
+    output: Option<String>,
+    cancelled: Option<bool>,
+    exit_code: Option<i64>,
+    truncated: Option<bool>,
+    full_output_path: Option<String>,
+    exclude_from_context: Option<bool>,
+    #[serde(rename = "details")]
+    _details: Option<Arc<RawValue>>,
+}
+
+fn custom_message_projection(value: &RawValue) -> Option<CustomMessageProjection> {
+    deserialize_projection_field(value)
+}
+
+fn deserialize_projection_field<T: DeserializeOwned>(value: &RawValue) -> Option<T> {
+    let mut deserializer = serde_json::Deserializer::from_str(value.get());
+    deserializer.disable_recursion_limit();
+    let value = T::deserialize(&mut deserializer).ok()?;
+    deserializer.end().ok()?;
+    Some(value)
+}
+
 fn validate_projector_message(message: &AgentMessage) -> Result<(), HistoryError> {
-    pi_core::json::to_vec_with_max_depth(message, super::SESSION_JSON_MAX_DEPTH)
-        .map_err(|error| HistoryError::InvalidPayload(error.to_string()))?;
+    serde_json::to_vec(message).map_err(|error| HistoryError::InvalidPayload(error.to_string()))?;
     if let Some(message) = message.as_standard() {
-        let message = pi_core::json::clone_with_max_depth(message, super::SESSION_JSON_MAX_DEPTH)
-            .map_err(|error| HistoryError::InvalidPayload(error.to_string()))?;
-        message
-            .into_provider_message_with_max_depth(super::SESSION_JSON_MAX_DEPTH)
-            .map_err(|error| HistoryError::InvalidPayload(error.to_string()))?;
+        message.clone().into_provider_message();
         return Ok(());
     }
-    let Some(value) = message.as_custom() else {
+    let Some(raw) = message.as_custom() else {
         return Ok(());
     };
-    let role = value.get("role").and_then(Value::as_str);
-    let intentionally_omitted = role == Some("bashExecution")
-        && value.get("excludeFromContext") == Some(&Value::Bool(true));
+    let projection = custom_message_projection(raw).ok_or_else(|| {
+        HistoryError::InvalidPayload("custom projector produced invalid JSON".to_string())
+    })?;
+    let role = projection.role.as_str();
+    let intentionally_omitted =
+        role == "bashExecution" && projection.exclude_from_context == Some(true);
     let requires_conversion = matches!(
         role,
-        Some("branchSummary" | "compactionSummary" | "custom" | "bashExecution")
+        "branchSummary" | "compactionSummary" | "custom" | "bashExecution"
     );
     if requires_conversion
         && !intentionally_omitted
@@ -705,58 +725,43 @@ fn validate_projector_message(message: &AgentMessage) -> Result<(), HistoryError
 
 pub fn agent_message_to_provider_message(message: &AgentMessage) -> Option<Message> {
     if let Some(message) = message.as_standard() {
-        let message = pi_core::json::clone_with_max_depth(message, super::SESSION_JSON_MAX_DEPTH)
-            .expect("session messages pass bounded admission");
-        return Some(
-            message
-                .into_provider_message_with_max_depth(super::SESSION_JSON_MAX_DEPTH)
-                .expect("session messages pass bounded provider projection validation"),
-        );
+        return Some(message.clone().into_provider_message());
     }
-    let value = message.as_custom()?;
-    match value.get("role").and_then(Value::as_str)? {
+    let projection = custom_message_projection(message.as_custom()?)?;
+    match projection.role.as_str() {
         "branchSummary" => Some(Message::User(UserMessage::text(
             format!(
                 "{BRANCH_SUMMARY_PREFIX}{}{BRANCH_SUMMARY_SUFFIX}",
-                value.get("summary")?.as_str()?
+                projection.summary?
             ),
-            json_timestamp(value)?,
+            projection.timestamp_ms?,
         ))),
         "compactionSummary" => Some(Message::User(UserMessage::text(
             format!(
                 "{COMPACTION_SUMMARY_PREFIX}{}{COMPACTION_SUMMARY_SUFFIX}",
-                value.get("summary")?.as_str()?
+                projection.summary?
             ),
-            json_timestamp(value)?,
+            projection.timestamp_ms?,
         ))),
         "custom" => {
-            let content = match value.get("content")? {
-                Value::String(text) => {
-                    vec![ContentBlock::Text(pi_core::TextContent::new(text.clone()))]
+            let content = projection.content?;
+            let content = match pi_core::json::raw_value_kind(&content) {
+                pi_core::json::JsonKind::String => {
+                    let text: String = deserialize_projection_field(&content)?;
+                    vec![ContentBlock::Text(pi_core::TextContent::new(text))]
                 }
-                Value::Array(_) => {
-                    let encoded = pi_core::json::to_vec_with_max_depth(
-                        value.get("content")?,
-                        super::SESSION_JSON_MAX_DEPTH,
-                    )
-                    .ok()?;
-                    pi_core::json::from_slice_with_max_depth(
-                        &encoded,
-                        super::SESSION_JSON_MAX_DEPTH,
-                    )
-                    .ok()?
-                }
+                pi_core::json::JsonKind::Array => deserialize_projection_field(&content)?,
                 _ => return None,
             };
             Some(Message::User(UserMessage {
                 content,
-                timestamp_ms: json_timestamp(value)?,
+                timestamp_ms: projection.timestamp_ms?,
             }))
         }
-        "bashExecution" if value.get("excludeFromContext") == Some(&Value::Bool(true)) => None,
+        "bashExecution" if projection.exclude_from_context == Some(true) => None,
         "bashExecution" => Some(Message::User(UserMessage::text(
-            bash_execution_to_text(value)?,
-            json_timestamp(value)?,
+            bash_execution_to_text(&projection)?,
+            projection.timestamp_ms?,
         ))),
         _ => None,
     }
@@ -764,33 +769,19 @@ pub fn agent_message_to_provider_message(message: &AgentMessage) -> Option<Messa
 
 pub fn agent_message_to_runtime_message(message: &AgentMessage) -> Option<Message> {
     if let Some(message) = message.as_standard() {
-        return Some(
-            pi_core::json::clone_with_max_depth(message, super::SESSION_JSON_MAX_DEPTH)
-                .expect("session messages pass bounded admission"),
-        );
+        return Some(message.clone());
     }
-    let value = message.as_custom()?;
-    if value.get("role").and_then(Value::as_str) == Some("custom") {
-        let encoded =
-            pi_core::json::to_vec_with_max_depth(value, super::SESSION_JSON_MAX_DEPTH).ok()?;
-        return pi_core::json::from_slice_with_max_depth(&encoded, super::SESSION_JSON_MAX_DEPTH)
-            .ok();
+    let raw = message.as_custom()?;
+    let projection = custom_message_projection(raw)?;
+    if projection.role == "custom" {
+        return deserialize_projection_field(raw);
     }
     agent_message_to_provider_message(message)
 }
 
-fn json_timestamp(value: &Value) -> Option<i64> {
-    value.get("timestamp")?.as_i64().or_else(|| {
-        value
-            .get("timestamp")?
-            .as_u64()
-            .and_then(|timestamp| i64::try_from(timestamp).ok())
-    })
-}
-
-fn bash_execution_to_text(value: &Value) -> Option<String> {
-    let command = value.get("command")?.as_str()?;
-    let output = value.get("output")?.as_str()?;
+fn bash_execution_to_text(value: &CustomMessageProjection) -> Option<String> {
+    let command = value.command.as_deref()?;
+    let output = value.output.as_deref()?;
     let mut text = format!("Ran `{command}`\n");
     if output.is_empty() {
         text.push_str("(no output)");
@@ -799,15 +790,15 @@ fn bash_execution_to_text(value: &Value) -> Option<String> {
         text.push_str(output);
         text.push_str("\n```");
     }
-    if value.get("cancelled").and_then(Value::as_bool) == Some(true) {
+    if value.cancelled == Some(true) {
         text.push_str("\n\n(command cancelled)");
-    } else if let Some(exit_code) = value.get("exitCode").and_then(Value::as_i64)
+    } else if let Some(exit_code) = value.exit_code
         && exit_code != 0
     {
         text.push_str(&format!("\n\nCommand exited with code {exit_code}"));
     }
-    if value.get("truncated").and_then(Value::as_bool) == Some(true)
-        && let Some(path) = value.get("fullOutputPath").and_then(Value::as_str)
+    if value.truncated == Some(true)
+        && let Some(path) = value.full_output_path.as_deref()
     {
         text.push_str(&format!("\n\n[Output truncated. Full output: {path}]"));
     }
@@ -821,18 +812,10 @@ impl SessionDocument {
             .filter_map(|record| match record.entry.as_ref() {
                 SessionEntry::Message(message) => Some(message.message.clone()),
                 SessionEntry::CustomMessage(message) => {
-                    let message = message
-                        .to_message_with_max_depth(
-                            record.timestamp_ms,
-                            super::SESSION_JSON_MAX_DEPTH,
-                        )
-                        .expect("persisted custom message passed session admission");
+                    let message = message.to_message(record.timestamp_ms);
                     Some(
-                        AgentMessage::from_message_with_max_depth(
-                            message,
-                            super::SESSION_JSON_MAX_DEPTH,
-                        )
-                        .expect("persisted custom message passed session admission"),
+                        AgentMessage::from_message(message)
+                            .expect("persisted custom message passed session admission"),
                     )
                 }
                 _ => None,
@@ -954,12 +937,12 @@ mod tests {
             parent_id: parent_id.map(str::to_string),
             timestamp_ms: i64::try_from(seq).unwrap(),
             entry: Arc::new(entry),
+            raw: None,
         })
     }
 
     fn agent_message(message: Message) -> AgentMessage {
-        AgentMessage::from_message_with_max_depth(message, crate::history::SESSION_JSON_MAX_DEPTH)
-            .unwrap()
+        AgentMessage::from_message(message).unwrap()
     }
 
     fn user(text: &str) -> AgentMessage {
@@ -992,7 +975,11 @@ mod tests {
         agent_message(Message::assistant(AssistantMessage {
             duration_ms: None,
             thinking_level: None,
-            content: vec![ContentBlock::ToolCall(ToolCall::new(id, name, json!({})))],
+            content: vec![ContentBlock::ToolCall(ToolCall::new(
+                id,
+                name,
+                crate::test_raw_json(json!({})),
+            ))],
             provider_thinking_level: None,
             api: "openai-completions".to_string(),
             provider: ProviderId::new("openai"),
@@ -1225,7 +1212,7 @@ mod tests {
                 Some("deferred"),
                 SessionEntry::Custom(CustomEntry {
                     custom_type: "note".to_string(),
-                    data: Some(json!("project me")),
+                    data: Some(crate::test_raw_json(json!("project me"))),
                 }),
             ),
         ];
@@ -1238,7 +1225,7 @@ mod tests {
                     custom
                         .data
                         .as_ref()
-                        .and_then(|value| value.as_str())
+                        .and_then(|value| serde_json::from_str::<String>(value.get()).ok())
                         .unwrap()
                 ))]
             }),
@@ -1264,13 +1251,13 @@ mod tests {
             "note".to_string(),
             Arc::new(|_, _, _| {
                 vec![
-                    AgentMessage::custom(json!({
+                    AgentMessage::custom(crate::test_raw_json(json!({
                         "role": "custom",
                         "customType": "notice",
                         "content": {"not": "valid custom content"},
                         "display": false,
                         "timestamp": 1
-                    }))
+                    })))
                     .unwrap(),
                 ]
             }),
@@ -1282,15 +1269,15 @@ mod tests {
 
     #[test]
     fn default_provider_projection_matches_pi_custom_and_bash_messages() {
-        let custom = AgentMessage::custom(json!({
+        let custom = AgentMessage::custom(crate::test_raw_json(json!({
             "role": "custom",
             "customType": "notice",
             "content": "visible",
             "display": true,
             "timestamp": 5
-        }))
+        })))
         .unwrap();
-        let bash = AgentMessage::custom(json!({
+        let bash = AgentMessage::custom(crate::test_raw_json(json!({
             "role": "bashExecution",
             "command": "pwd",
             "output": "/repo",
@@ -1298,9 +1285,9 @@ mod tests {
             "cancelled": false,
             "truncated": false,
             "timestamp": 6
-        }))
+        })))
         .unwrap();
-        let hidden = AgentMessage::custom(json!({
+        let hidden = AgentMessage::custom(crate::test_raw_json(json!({
             "role": "bashExecution",
             "command": "secret",
             "output": "hidden",
@@ -1308,7 +1295,7 @@ mod tests {
             "truncated": false,
             "excludeFromContext": true,
             "timestamp": 7
-        }))
+        })))
         .unwrap();
         let context = SessionContext {
             messages: vec![custom, bash, hidden],
@@ -1330,7 +1317,7 @@ mod tests {
             custom_type: "fixture-context".to_string(),
             content: CustomMessageContent::Text("injected context".to_string()),
             display: false,
-            details: Some(json!({"source": "fixture"})),
+            details: Some(crate::test_raw_json(json!({"source": "fixture"}))),
         });
         let wire = serde_json::to_value(&entry).unwrap();
         assert_eq!(wire["type"], "custom_message");
@@ -1346,7 +1333,10 @@ mod tests {
             &context.runtime_messages()[0],
             Message::Custom(message)
                 if message.custom_type == "fixture-context"
-                    && message.details == Some(json!({"source": "fixture"}))
+                    && message.details.as_ref().is_some_and(|details| {
+                        serde_json::from_str::<serde_json::Value>(details.get()).unwrap()
+                            == json!({"source": "fixture"})
+                    })
         ));
         assert!(matches!(
             &context.provider_messages()[0],

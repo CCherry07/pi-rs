@@ -40,11 +40,11 @@ pub use agent::{
 };
 pub use capabilities::{
     CommandContextParts, CommandModelsContext, CommandSessionContext, CompactOptions, ContextParts,
-    ContextUsage, DirectCompletionRequest, EphemeralCompactionOptions, EphemeralSessionOutcome,
-    EphemeralSessionRequest, EphemeralSessionStatus, ForkOptions, ForkPosition,
-    IsolatedContextMode, IsolatedFollowUp, IsolatedFollowUpReceipt, IsolatedForkPoint,
-    IsolatedMessageDelivery, IsolatedMessageReceipt, IsolatedSessionHandle, IsolatedSessionId,
-    IsolatedSessionOptions, IsolatedSessionOutcome, IsolatedSessionRequest,
+    ContextUsage, CustomEntryInput, DirectCompletionRequest, EphemeralCompactionOptions,
+    EphemeralSessionOutcome, EphemeralSessionRequest, EphemeralSessionStatus, ForkOptions,
+    ForkPosition, IsolatedContextMode, IsolatedFollowUp, IsolatedFollowUpReceipt,
+    IsolatedForkPoint, IsolatedMessageDelivery, IsolatedMessageReceipt, IsolatedSessionHandle,
+    IsolatedSessionId, IsolatedSessionOptions, IsolatedSessionOutcome, IsolatedSessionRequest,
     IsolatedSessionTurnHandle, IsolatedSessionTurnId, MessageDelivery, ModelsContext,
     ModelsContextAccess, NavigateTreeOptions, NewSessionOptions, NoticeLevel, PluginContext,
     PluginContextEpoch, PluginContextError, PluginContextHandle, PluginContextReplacement,

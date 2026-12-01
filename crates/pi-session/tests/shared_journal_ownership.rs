@@ -2,7 +2,6 @@ use std::sync::Arc;
 
 use pi_agent::AgentOptions;
 use pi_core::Usage;
-use pi_core::json::to_value_with_max_depth;
 use pi_runtime::PiRuntime;
 use pi_session::{
     AgentMessage, AgentSession, AgentSessionEvent, AgentSessionOptions, BranchQuery,
@@ -15,6 +14,10 @@ use pi_session::{
 use pi_test_support::ScriptedProviderPlugin;
 use serde_json::{Map, Value, json};
 
+fn raw_json(value: Value) -> Arc<serde_json::value::RawValue> {
+    Arc::from(serde_json::value::to_raw_value(&value).unwrap())
+}
+
 fn deep_object(depth: usize) -> Value {
     let mut value = json!({"leaf": true});
     for index in (0..depth).rev() {
@@ -25,10 +28,50 @@ fn deep_object(depth: usize) -> Value {
     value
 }
 
+fn deep_raw_object(depth: usize) -> Arc<serde_json::value::RawValue> {
+    let mut encoded = String::with_capacity(depth * 2 + 10);
+    encoded.push_str("{\"deep\":");
+    encoded.extend(std::iter::repeat_n('[', depth));
+    encoded.push('0');
+    encoded.extend(std::iter::repeat_n(']', depth));
+    encoded.push('}');
+    pi_core::json::parse_raw_value(encoded.as_bytes()).unwrap()
+}
+
+#[test]
+fn replay_preserves_deep_header_metadata_and_main_lane_custom_data() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("deep-open-json.jsonl");
+    let deep = deep_raw_object(10_000);
+    let mut header = SessionHeader::new("deep-open-json", directory.path());
+    header.metadata = Some(Arc::clone(&deep));
+    let store = SessionStore::create(&path, header).unwrap();
+    store
+        .append_custom_entry("deep", Some(Arc::clone(&deep)))
+        .unwrap();
+
+    let replayed = SessionStore::read(&path).unwrap();
+    assert_eq!(replayed.header.metadata.unwrap().get(), deep.get());
+    let entry = replayed
+        .entries
+        .iter()
+        .find(|record| {
+            matches!(
+                record.entry.as_ref(),
+                SessionEntry::Custom(custom) if custom.custom_type == "deep"
+            )
+        })
+        .unwrap();
+    let SessionEntry::Custom(custom) = entry.entry.as_ref() else {
+        panic!("expected custom entry");
+    };
+    assert_eq!(custom.data.as_ref().unwrap().get(), deep.get());
+}
+
 fn custom_entry(custom_type: &str, data: Value) -> SharedSessionEntry {
     Arc::new(SessionEntry::Custom(CustomEntry {
         custom_type: custom_type.to_string(),
-        data: Some(data),
+        data: Some(raw_json(data)),
     }))
 }
 
@@ -60,7 +103,7 @@ async fn append_shares_one_record_across_mutation_state_document_query_projectio
     let mut events = session.subscribe().events;
 
     let committed = session
-        .append_custom_record("deep", Some(deep_object(512)))
+        .append_custom_record("deep", Some(raw_json(deep_object(512))))
         .unwrap();
     let published = loop {
         let event = events.recv().await.unwrap().event;
@@ -136,12 +179,9 @@ async fn append_shares_one_record_across_mutation_state_document_query_projectio
 #[test]
 fn lane_append_shares_one_record_across_mutation_state_document_and_query() {
     let directory = tempfile::tempdir().unwrap();
-    let store = SessionStore::create(
-        directory.path().join("lane.jsonl"),
-        SessionHeader::new("lane", directory.path()),
-    )
-    .unwrap();
-    let assistant = AgentMessage::custom(json!({
+    let path = directory.path().join("lane.jsonl");
+    let store = SessionStore::create(&path, SessionHeader::new("lane", directory.path())).unwrap();
+    let assistant = AgentMessage::custom(raw_json(json!({
         "role": "assistant",
         "content": [{"type": "toolCall", "id": "call-1", "name": "deep", "arguments": {}}],
         "provider": "scripted",
@@ -150,9 +190,10 @@ fn lane_append_shares_one_record_across_mutation_state_document_and_query() {
         "usage": Usage::default(),
         "stopReason": "toolUse",
         "timestamp": 1
-    }))
+    })))
     .unwrap();
     let assistant_id = store.append_message(assistant).unwrap();
+    let deep_open_data = deep_raw_object(100_000);
     store
         .append_record(NewLaneRecord {
             id: "run-1".into(),
@@ -163,14 +204,11 @@ fn lane_append_shares_one_record_across_mutation_state_document_and_query() {
                     original_prompt: Vec::new(),
                     initial_messages: Vec::new(),
                     system_prompt_override: None,
-                    resume_data: None,
+                    resume_data: Some(Arc::clone(&deep_open_data)),
                 },
             }),
         })
         .unwrap();
-    let Value::Object(effective_args) = deep_object(512) else {
-        unreachable!()
-    };
     let committed = store
         .append_record(NewLaneRecord {
             id: "tool-1".into(),
@@ -181,7 +219,7 @@ fn lane_append_shares_one_record_across_mutation_state_document_and_query() {
                 tool_index: 0,
                 tool_call_id: "call-1".into(),
                 tool_name: "deep".into(),
-                effective_args,
+                effective_args: Arc::clone(&deep_open_data),
                 result_entry_id: "result-1".into(),
                 replay: ToolReplay::Never,
             }),
@@ -215,6 +253,38 @@ fn lane_append_shares_one_record_across_mutation_state_document_and_query() {
         .find(|record| record.id == committed.id)
         .unwrap();
     assert!(Arc::ptr_eq(&committed, &from_query));
+
+    let replayed = SessionStore::read(&path).unwrap();
+    let replayed_run = replayed
+        .records
+        .iter()
+        .find(|record| record.id == "run-1")
+        .unwrap();
+    let LaneRecordEntry::OperationStarted {
+        intent:
+            OperationIntent::Run {
+                resume_data: Some(replayed_resume),
+                ..
+            },
+        ..
+    } = replayed_run.record.as_ref()
+    else {
+        panic!("expected run operation record")
+    };
+    assert_eq!(replayed_resume.get(), deep_open_data.get());
+    let replayed = replayed
+        .records
+        .iter()
+        .find(|record| record.id == committed.id)
+        .unwrap();
+    let LaneRecordEntry::ToolStarted {
+        effective_args: replayed_args,
+        ..
+    } = replayed.record.as_ref()
+    else {
+        panic!("expected tool_started record")
+    };
+    assert_eq!(replayed_args.get(), deep_open_data.get());
 }
 
 #[test]
@@ -306,8 +376,8 @@ fn fork_detaches_replay_backing_without_mutating_the_source() {
     assert!(!Arc::ptr_eq(&source_record, &fork_record));
     assert!(!Arc::ptr_eq(&source_record.entry, &fork_record.entry));
     assert_eq!(
-        to_value_with_max_depth(&source_entry.message, 1024).unwrap(),
-        to_value_with_max_depth(&fork_entry.message, 1024).unwrap()
+        serde_json::to_value(&source_entry.message).unwrap(),
+        serde_json::to_value(&fork_entry.message).unwrap()
     );
     assert!(
         source_entry
@@ -330,7 +400,10 @@ fn queued_compaction_timestamp_binding_keeps_the_draft_immutable() {
     )
     .unwrap();
     let snapshot = SystemMessageSnapshot::new(
-        AgentMessage::custom(json!({"role":"system", "content":"system", "timestamp":7})).unwrap(),
+        AgentMessage::custom(raw_json(
+            json!({"role":"system", "content":"system", "timestamp":7}),
+        ))
+        .unwrap(),
     )
     .unwrap();
     let draft = Arc::new(SessionEntry::Compaction(CompactionEntry {
@@ -363,23 +436,21 @@ fn queued_compaction_timestamp_binding_keeps_the_draft_immutable() {
     let SessionEntry::Compaction(committed_compaction) = committed.entry.as_ref() else {
         unreachable!()
     };
-    let draft_timestamp = to_value_with_max_depth(
+    let draft_timestamp = serde_json::to_value(
         draft_compaction
             .system_message
             .as_ref()
             .unwrap()
             .as_message(),
-        1024,
     )
     .unwrap()["timestamp"]
         .as_i64();
-    let committed_timestamp = to_value_with_max_depth(
+    let committed_timestamp = serde_json::to_value(
         committed_compaction
             .system_message
             .as_ref()
             .unwrap()
             .as_message(),
-        1024,
     )
     .unwrap()["timestamp"]
         .as_i64();
@@ -395,6 +466,7 @@ fn custom_record(id: &str, seq: u64, data: Value) -> Arc<SessionRecord> {
         parent_id: None,
         timestamp_ms: 1,
         entry: custom_entry("semantic", data),
+        raw: None,
     })
 }
 
@@ -430,50 +502,11 @@ fn reordered_nested_object(reverse: bool) -> Value {
 }
 
 #[test]
-fn reducer_matches_reordered_nested_object_keys() {
+fn reducer_distinguishes_reordered_nested_object_keys() {
     let actual = custom_record("entry", 1, reordered_nested_object(false));
     let target = ProvisionedEntry {
         id: "entry".into(),
         entry: custom_entry("semantic", reordered_nested_object(true)),
-    };
-    let queued = queued_record("queue", 2, target);
-    validate_record_log(&RecordLogSlice {
-        lane: MAIN_LANE.into(),
-        open_operations: Vec::new(),
-        records: vec![queued],
-        entries: vec![actual],
-    })
-    .unwrap();
-}
-
-#[test]
-fn custom_projector_depth_failure_propagates_from_context_projection() {
-    let record = custom_record("entry", 1, json!({"value": true}));
-    let mut options = SessionContextBuildOptions::default();
-    options.entry_projectors.insert(
-        "semantic".into(),
-        Arc::new(|_, _, _| {
-            vec![
-                AgentMessage::custom(json!({
-                    "role": "custom",
-                    "content": "deep",
-                    "details": deep_object(1100),
-                    "timestamp": 1
-                }))
-                .unwrap(),
-            ]
-        }),
-    );
-    let error = project_session_entries(&[record], &options).unwrap_err();
-    assert!(error.to_string().contains("depth"));
-}
-
-#[test]
-fn reducer_projection_failure_is_corruption_not_equality() {
-    let actual = custom_record("entry", 1, deep_object(1100));
-    let target = ProvisionedEntry {
-        id: "entry".into(),
-        entry: custom_entry("semantic", deep_object(1100)),
     };
     let queued = queued_record("queue", 2, target);
     let error = validate_record_log(&RecordLogSlice {
@@ -490,6 +523,47 @@ fn reducer_projection_failure_is_corruption_not_equality() {
 }
 
 #[test]
+fn custom_projector_ignores_deep_open_details_during_context_projection() {
+    let record = custom_record("entry", 1, json!({"value": true}));
+    let mut options = SessionContextBuildOptions::default();
+    options.entry_projectors.insert(
+        "semantic".into(),
+        Arc::new(|_, _, _| {
+            vec![
+                AgentMessage::custom(raw_json(json!({
+                    "role": "custom",
+                    "content": "deep",
+                    "details": deep_object(1100),
+                    "timestamp": 1
+                })))
+                .unwrap(),
+            ]
+        }),
+    );
+    let projected = project_session_entries(&[record], &options).unwrap();
+    assert_eq!(projected.len(), 1);
+    assert_eq!(projected[0].messages.len(), 1);
+    assert_eq!(projected[0].messages[0].role(), "custom");
+}
+
+#[test]
+fn reducer_validates_matching_deep_records() {
+    let actual = custom_record("entry", 1, deep_object(1100));
+    let target = ProvisionedEntry {
+        id: "entry".into(),
+        entry: custom_entry("semantic", deep_object(1100)),
+    };
+    let queued = queued_record("queue", 2, target);
+    validate_record_log(&RecordLogSlice {
+        lane: MAIN_LANE.into(),
+        open_operations: Vec::new(),
+        records: vec![queued],
+        entries: vec![actual],
+    })
+    .unwrap();
+}
+
+#[test]
 fn final_deep_record_owner_drops_on_a_two_megabyte_stack() {
     std::thread::Builder::new()
         .name("deep-record-drop".into())
@@ -502,6 +576,7 @@ fn final_deep_record_owner_drops_on_a_two_megabyte_stack() {
                 parent_id: None,
                 timestamp_ms: 1,
                 entry,
+                raw: None,
             });
             drop(record);
         })

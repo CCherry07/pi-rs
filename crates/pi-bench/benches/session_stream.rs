@@ -8,8 +8,8 @@ use pi_core::{
 };
 use pi_runtime::PiRuntime;
 use pi_session::{
-    AgentSession, AgentSessionOptions, CompactionSettings, SessionEntry, SessionHeader,
-    SessionStore,
+    AgentMessage, AgentSession, AgentSessionOptions, CompactionSettings, SessionEntry,
+    SessionHeader, SessionStore,
 };
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 use tempfile::TempDir;
@@ -71,7 +71,7 @@ impl Fixture {
             SessionStore::create(&path, SessionHeader::new("bench-stream", directory.path()))?;
         let payload = "x".repeat(PAYLOAD_BYTES);
         log.append_batch((0..history_messages).map(|index| {
-            SessionEntry::message(Message::User(UserMessage::text(
+            session_entry(Message::User(UserMessage::text(
                 format!("history-{index}:{payload}"),
                 index as i64,
             )))
@@ -124,4 +124,10 @@ impl Fixture {
             session,
         })
     }
+}
+
+fn session_entry(message: Message) -> SessionEntry {
+    SessionEntry::message(
+        AgentMessage::from_message(message).expect("benchmark standard message must be valid"),
+    )
 }

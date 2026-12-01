@@ -5,6 +5,12 @@ use pi_plugin::{BeforeAgentStartEvent, RegistriesBuilder, ToolContext, ToolUpdat
 use pi_plugin_mcp::{McpServerConfig, McpToolSet};
 use serde_json::json;
 
+fn raw(value: serde_json::Value) -> std::sync::Arc<serde_json::value::RawValue> {
+    std::sync::Arc::from(
+        serde_json::value::to_raw_value(&value).expect("test values serialize as JSON"),
+    )
+}
+
 #[tokio::test]
 #[ignore = "requires an installed cua-driver and its local daemon"]
 async fn cua_driver_mcp_discovers_guidance_and_executes_read_only_tools() {
@@ -54,7 +60,7 @@ async fn cua_driver_mcp_discovers_guidance_and_executes_read_only_tools() {
             .execute(
                 ToolContext::standalone(cwd.clone(), signal.clone()),
                 name.into(),
-                arguments,
+                raw(arguments),
                 updates,
             )
             .await

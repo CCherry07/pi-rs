@@ -13,7 +13,10 @@ use super::{
     Curator, Report, metadata,
     scope::{self, Target},
 };
-use crate::{config::HermesMemoryConfig, execution::HermesRuns, review_plugin::HermesReviewPlugin};
+use crate::{
+    config::HermesMemoryConfig, execution::HermesRuns, parse_json,
+    review_plugin::HermesReviewPlugin,
+};
 
 #[derive(Debug, Clone)]
 pub(super) enum Request {
@@ -343,7 +346,8 @@ async fn run(
                         let Message::ToolResult(result) = message else {
                             return None;
                         };
-                        let details = result.details.as_ref()?;
+                        let details =
+                            parse_json::<serde_json::Value>(result.details.as_deref()?).ok()?;
                         if result.is_error || details.get("_change")?.as_str()? != "Skill create" {
                             return None;
                         }

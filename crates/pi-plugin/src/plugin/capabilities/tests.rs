@@ -4,14 +4,14 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use async_trait::async_trait;
-use serde_json::Value;
-
 use super::*;
 use crate::{
     AbortHandle, AssistantMessage, ContentBlock, CustomMessageContent, Message, ModelId,
     ProviderId, StopReason, TextContent, Usage, UserMessage,
 };
+use async_trait::async_trait;
+use pi_core::json::parse_raw_value;
+use serde_json::value::RawValue;
 
 struct StaticAccess {
     notices: Mutex<Vec<(NoticeLevel, String)>>,
@@ -55,7 +55,9 @@ impl UiContextAccess for StaticAccess {
         Ok(pi_plugin::UiSurfaceEvent::Interaction {
             region_id: "dialog".into(),
             node_id: "value".into(),
-            event: pi_plugin::UiInteraction::Submit { value: 0.into() },
+            event: pi_plugin::UiInteraction::Submit {
+                value: parse_raw_value(b"0").unwrap(),
+            },
             snapshot: pi_plugin::UiSurfaceSnapshot::default(),
             revision: frame.revision,
         })
@@ -72,7 +74,7 @@ impl SessionContextAccess for StaticAccess {
             None,
             42,
             SessionEntryKind::Custom,
-            serde_json::json!({"id": "entry-1", "type": "custom", "future": true}),
+            parse_raw_value(br#"{"id":"entry-1","type":"custom","future":true}"#).unwrap(),
         )
         .expect("fixture entry raw value is within the plugin depth bound");
         Ok(SessionSnapshot::new(
@@ -85,7 +87,7 @@ impl SessionContextAccess for StaticAccess {
             vec![entry.clone()],
             vec![entry],
             BTreeMap::from([("entry-1".to_string(), "checkpoint".to_string())]),
-            serde_json::json!({"id": "session-1", "future": true}),
+            parse_raw_value(br#"{"id":"session-1","future":true}"#).unwrap(),
         ))
     }
 
@@ -105,8 +107,8 @@ impl SessionContextAccess for StaticAccess {
         Ok(Some("demo".to_string()))
     }
 
-    fn session_entries(&self) -> PluginContextResult<Vec<Value>> {
-        Ok(vec![serde_json::json!({ "id": "entry-1" })])
+    fn session_entries(&self) -> PluginContextResult<Vec<Arc<RawValue>>> {
+        Ok(vec![parse_raw_value(br#"{"id":"entry-1"}"#).unwrap()])
     }
 
     async fn complete(
@@ -201,7 +203,7 @@ async fn retired_model_operations_reject_before_validating_requests() {
     epoch.retire();
     let (_, signal) = AbortHandle::new();
     let classifier = crate::ClassifierContext {
-        state: serde_json::Map::new(),
+        state: Default::default(),
         images: Vec::new(),
         questions: Default::default(),
     };
@@ -287,8 +289,14 @@ async fn typed_context_calls_the_plugin_contract_without_json_round_trips() {
     assert_eq!(snapshot.leaf().unwrap().id(), "entry-1");
     assert_eq!(snapshot.leaf().unwrap().kind(), &SessionEntryKind::Custom);
     assert_eq!(snapshot.label("entry-1"), Some("checkpoint"));
-    assert_eq!(snapshot.raw_header()["future"], true);
-    assert_eq!(snapshot.leaf().unwrap().raw()["future"], true);
+    assert_eq!(
+        snapshot.raw_header().get().as_bytes(),
+        br#"{"id":"session-1","future":true}"#
+    );
+    assert_eq!(
+        snapshot.leaf().unwrap().raw().get().as_bytes(),
+        br#"{"id":"entry-1","type":"custom","future":true}"#
+    );
 
     let (_, signal) = AbortHandle::new();
     let direct = context

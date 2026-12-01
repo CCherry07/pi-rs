@@ -17,51 +17,15 @@ use pi_provider::{
 };
 use serde_json::Value;
 
-#[allow(dead_code)] // Private Stage 2 adapter; production wiring is deferred to Task 11.
 mod raw_payload_adapter {
-    use std::time::{Duration, Instant};
+    use std::sync::Arc;
 
-    use pi_core::json::{JsonBudget, JsonDocument, JsonPolicy};
+    use pi_core::json::parse_raw_value;
     use pi_plugin::ProviderError;
+    use serde_json::value::RawValue;
 
-    const MIB: u64 = 1024 * 1024;
-    static PAYLOAD: JsonPolicy = JsonPolicy::new(
-        "provider.raw.model-operations.payload",
-        512 * MIB,
-        0,
-        Duration::from_secs(60),
-    );
-
-    pub(super) fn system_one(
-        encoded: Vec<u8>,
-        image_opt_in: bool,
-        inherited_deadline: Option<Instant>,
-    ) -> Result<(JsonDocument, bool), ProviderError> {
-        Ok((admit(encoded, inherited_deadline)?, image_opt_in))
-    }
-
-    pub(super) fn decisions(
-        encoded: Vec<u8>,
-        inherited_deadline: Option<Instant>,
-    ) -> Result<JsonDocument, ProviderError> {
-        admit(encoded, inherited_deadline)
-    }
-
-    pub(super) fn images(
-        encoded: Vec<u8>,
-        inherited_deadline: Option<Instant>,
-    ) -> Result<JsonDocument, ProviderError> {
-        admit(encoded, inherited_deadline)
-    }
-
-    fn admit(
-        encoded: Vec<u8>,
-        inherited_deadline: Option<Instant>,
-    ) -> Result<JsonDocument, ProviderError> {
-        let mut budget = JsonBudget::start(&PAYLOAD, inherited_deadline)
-            .map_err(|error| ProviderError::Protocol(error.to_string()))?;
-        JsonDocument::parse_owned(encoded, &mut budget)
-            .map_err(|error| ProviderError::Protocol(error.to_string()))
+    pub(super) fn admit(encoded: Vec<u8>) -> Result<Arc<RawValue>, ProviderError> {
+        parse_raw_value(&encoded).map_err(|error| ProviderError::Protocol(error.to_string()))
     }
 }
 
@@ -103,6 +67,12 @@ impl OperationClient<'_> {
         observe: bool,
     ) -> Result<Value, ProviderError> {
         let result = async {
+            let payload =
+                raw_payload_adapter::admit(serde_json::to_vec(&payload).map_err(|error| {
+                    ProviderError::Failure(format!(
+                        "failed to encode model operation request: {error}"
+                    ))
+                })?)?;
             let payload = if observe {
                 self.context
                     .before_provider_request(&self.signal, payload)

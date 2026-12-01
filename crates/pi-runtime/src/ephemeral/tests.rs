@@ -16,8 +16,8 @@ use pi_plugin::{
     ProviderRegisterContext, ProviderRequest, ProviderStream, RegisterContext, Tool, ToolContext,
     ToolError, ToolUpdateSink,
 };
-use pi_test_support::{ScriptedProvider, ScriptedProviderPlugin, ScriptedTurn};
-use serde_json::{Value, json};
+use pi_test_support::{ScriptedProvider, ScriptedProviderPlugin, ScriptedTurn, raw_json};
+use serde_json::value::RawValue;
 
 use crate::{AgentOptions, PiRuntime};
 
@@ -55,7 +55,7 @@ impl Tool for ProbeTool {
             name: self.name.to_string(),
             label: self.name.to_string(),
             description: self.name.to_string(),
-            parameters: json!({"type":"object"}),
+            parameters: raw_json(r#"{"type":"object"}"#),
             execution_mode: ToolExecutionMode::Sequential,
             prompt_snippet: None,
             prompt_guidelines: Vec::new(),
@@ -65,7 +65,7 @@ impl Tool for ProbeTool {
         &self,
         context: ToolContext,
         _: ToolCallId,
-        _: Value,
+        _: Arc<RawValue>,
         _: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
         assert!(
@@ -115,8 +115,8 @@ async fn tool_loop_is_scoped_and_does_not_emit_parent_events_or_hooks() {
     let hooks = Arc::new(AtomicUsize::new(0));
     let scripted = ScriptedProviderPlugin::scripted([
         ScriptedTurn::ToolCalls(vec![
-            ToolCall::new("save", "allowed", json!({})),
-            ToolCall::new("escape", "forbidden", json!({})),
+            ToolCall::new("save", "allowed", raw_json("{}")),
+            ToolCall::new("escape", "forbidden", raw_json("{}")),
         ]),
         ScriptedTurn::Text("done".to_string()),
     ]);
@@ -293,7 +293,7 @@ async fn cancellation_and_timeout_return_completed_balanced_tool_receipts() {
     for mode in ["cancel", "timeout"] {
         let calls = Arc::new(AtomicUsize::new(0));
         let scripted = ScriptedProviderPlugin::scripted([
-            ScriptedTurn::ToolCalls(vec![ToolCall::new("saved", "allowed", json!({}))]),
+            ScriptedTurn::ToolCalls(vec![ToolCall::new("saved", "allowed", raw_json("{}"))]),
             ScriptedTurn::WaitForAbort,
         ]);
         let provider = scripted.provider();
@@ -391,7 +391,7 @@ async fn repeated_tool_calls_stop_at_the_iteration_budget() {
         ScriptedTurn::ToolCalls(vec![ToolCall::new(
             format!("{index}"),
             "missing",
-            json!({}),
+            raw_json("{}"),
         )])
     });
     let scripted = ScriptedProviderPlugin::scripted(turns);
@@ -449,8 +449,8 @@ fn compaction_request() -> EphemeralSessionRequest {
 
 fn review_tool_call() -> ScriptedTurn {
     ScriptedTurn::ToolCalls(vec![
-        ToolCall::new("one", "missing", json!({})),
-        ToolCall::new("two", "missing", json!({})),
+        ToolCall::new("one", "missing", raw_json("{}")),
+        ToolCall::new("two", "missing", raw_json("{}")),
     ])
 }
 
@@ -833,7 +833,7 @@ async fn inherited_history_uses_the_parents_message_converter() {
             convert_to_llm: Some(pi_agent::ConvertToLlm::new(|messages| async move {
                 messages
                     .into_iter()
-                    .map(|message| message.into_provider_message_with_max_depth(1024).unwrap())
+                    .map(Message::into_provider_message)
                     .collect()
             })),
             ..pi_agent::AgentConfigurationPatch::default()
@@ -860,7 +860,7 @@ async fn inherited_history_uses_the_parents_message_converter() {
 #[tokio::test]
 async fn cold_history_digest_preserves_the_tool_group_at_the_cut() {
     let scripted = ScriptedProviderPlugin::scripted([
-        ScriptedTurn::ToolCalls(vec![ToolCall::new("call", "missing", json!({}))]),
+        ScriptedTurn::ToolCalls(vec![ToolCall::new("call", "missing", raw_json("{}"))]),
         ScriptedTurn::Text("foreground done".into()),
         ScriptedTurn::Text("review done".into()),
     ]);

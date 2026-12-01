@@ -57,8 +57,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn agent_message(message: Message) -> AgentMessage {
-    AgentMessage::from_message_with_max_depth(message, crate::history::SESSION_JSON_MAX_DEPTH)
-        .unwrap()
+    AgentMessage::from_message(message).unwrap()
 }
 
 fn message_entry(message: Message) -> SessionEntry {
@@ -313,7 +312,9 @@ async fn extension_messages_and_entries_update_live_and_resumed_session_state() 
         custom_type: "fixture-context".to_string(),
         content: CustomMessageContent::Text("remember this".to_string()),
         display: true,
-        details: Some(serde_json::json!({"source": "extension"})),
+        details: Some(crate::test_raw_json(
+            serde_json::json!({"source": "extension"}),
+        )),
         timestamp_ms: now_ms(),
     };
 
@@ -322,15 +323,20 @@ async fn extension_messages_and_entries_update_live_and_resumed_session_state() 
         .set_session_name(Some("  Core\r\n\n session  ".to_string()))
         .unwrap();
     assert_eq!(session.snapshot().name.as_deref(), Some("Core  session"));
-    assert!(session.runtime().agent().state().messages.iter().any(
-        |message| matches!(message, Message::Custom(value)
-                if value.custom_type == custom.custom_type
-                    && value.content == custom.content
-                    && value.display == custom.display
-                    && value.details == custom.details)
-    ));
+    assert!(
+        session
+            .runtime()
+            .agent()
+            .state()
+            .messages
+            .iter()
+            .any(|message| matches!(message, Message::Custom(value) if value.as_ref() == &custom))
+    );
     let state_id = session
-        .append_custom_entry("fixture-state", Some(serde_json::json!({"count": 1})))
+        .append_custom_entry(
+            "fixture-state",
+            Some(crate::test_raw_json(serde_json::json!({"count": 1}))),
+        )
         .unwrap();
     session
         .set_label(&custom_id, Some("checkpoint".to_string()))
@@ -687,7 +693,9 @@ impl Plugin for BeforeStartInjectionPlugin {
                 custom_type: "fixture-context".to_string(),
                 content: CustomMessageContent::Text("injected context".to_string()),
                 display: false,
-                details: Some(serde_json::json!({"source": "fixture"})),
+                details: Some(crate::test_raw_json(
+                    serde_json::json!({"source": "fixture"}),
+                )),
                 timestamp_ms: 1,
             })],
         })
@@ -756,7 +764,10 @@ async fn before_agent_start_custom_messages_follow_the_user_and_persist_as_custo
         conversation[1].entry.as_ref(),
         SessionEntry::CustomMessage(message)
             if message.custom_type == "fixture-context"
-                && message.details == Some(serde_json::json!({"source": "fixture"}))
+                && message.details.as_ref().is_some_and(|details| {
+                    serde_json::from_str::<serde_json::Value>(details.get()).unwrap()
+                        == serde_json::json!({"source": "fixture"})
+                })
     ));
     assert!(matches!(
         &session.runtime().agent().state().messages[1],
@@ -1472,7 +1483,9 @@ async fn isolated_seed_is_deferred_and_does_not_bill_ancestor_responses() {
             .store()
             .append_session_record(SessionEntry::Custom(CustomEntry {
                 custom_type: crate::history::ISOLATED_CONTEXT_TYPE.into(),
-                data: Some(serde_json::json!({"messages": "corrupt"})),
+                data: Some(crate::test_raw_json(
+                    serde_json::json!({"messages": "corrupt"}),
+                )),
             }))
             .is_err()
     );
@@ -1912,7 +1925,7 @@ async fn open_reconciles_interrupted_run_from_reducer_without_replaying_side_eff
                     id: "accepted-entry".to_string(),
                     entry: Arc::new(SessionEntry::Custom(CustomEntry {
                         custom_type: "accepted".to_string(),
-                        data: Some(serde_json::json!({ "value": true })),
+                        data: Some(crate::test_raw_json(serde_json::json!({ "value": true }))),
                     })),
                 },
             }),

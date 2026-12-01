@@ -66,12 +66,7 @@ async fn reconnect_fences_old_notifications_and_both_epoch_and_connection_comple
     fixture.state.gate.add_permits(2);
     let replacement = ready(&supervisor, "server").await;
     assert_eq!(
-        replacement
-            .connection
-            .metadata()
-            .unwrap()
-            .instructions
-            .as_deref(),
+        replacement.connection.metadata().instructions(),
         Some("new instructions")
     );
     assert_eq!(fixture.state.initializes.load(Ordering::Acquire), 2);
@@ -82,19 +77,19 @@ async fn reconnect_fences_old_notifications_and_both_epoch_and_connection_comple
         old_epoch,
         &original.connection,
         99,
-        Ok(vec![tool("stale", "string")])
+        Ok(vec![remote_tool("stale", "string")])
     ));
     assert!(!new_slot.complete_refresh(
         epoch,
         &original.connection,
         99,
-        Ok(vec![tool("wrong_connection", "string")])
+        Ok(vec![remote_tool("wrong_connection", "string")])
     ));
     assert!(!new_slot.complete_refresh(
         epoch + 1,
         &replacement.connection,
         99,
-        Ok(vec![tool("wrong_epoch", "string")])
+        Ok(vec![remote_tool("wrong_epoch", "string")])
     ));
     assert_eq!(supervisor.revision(), baseline);
     assert_eq!(

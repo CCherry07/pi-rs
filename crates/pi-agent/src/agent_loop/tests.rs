@@ -19,7 +19,6 @@ use pi_core::{ToolCall, ToolCallId, ToolSpec, UsageCost};
 use pi_plugin::{
     Tool, ToolCallBlock, ToolCallPatch, ToolContext, ToolError, ToolResultPatch, ToolUpdateSink,
 };
-use serde_json::{Value, json};
 
 use super::*;
 use fixtures::*;
@@ -236,15 +235,17 @@ mod agent_loop_with_agent_message {
         );
         let outcome = harness.run("echo something").await;
 
-        assert_eq!(
-            *probe.executions.lock().unwrap(),
-            [json!({"value": "hello"})]
-        );
+        assert!(documents_wire_eq(
+            &probe.executions.lock().unwrap(),
+            &[value_arguments("hello")]
+        ));
         assert_eq!(*observed.lock().unwrap(), Some(usage));
         let events = harness.events.snapshot();
         assert!(events.iter().any(|event| matches!(event,
             AgentEvent::ToolExecutionStart { tool_call_id, tool_name, args }
-                if tool_call_id.as_str() == "tool-1" && tool_name == "echo" && args == &json!({"value": "hello"})
+                if tool_call_id.as_str() == "tool-1"
+                    && tool_name == "echo"
+                    && args.wire_eq(&value_arguments("hello"))
         )));
         assert!(events.iter().any(|event| matches!(event,
             AgentEvent::ToolExecutionEnd { is_error: false, result, .. }
@@ -253,7 +254,12 @@ mod agent_loop_with_agent_message {
         let results = tool_results(&outcome.new_messages);
         assert_eq!(results.len(), 1);
         assert_eq!(text(&results[0].content), "echoed: hello");
-        assert_eq!(results[0].details, Some(json!({"value": "hello"})));
+        assert!(
+            results[0]
+                .details
+                .as_ref()
+                .is_some_and(|details| details.wire_eq(&value_arguments("hello")))
+        );
         assert_eq!(results[0].usage, Some(patched_usage));
         assert!(!results[0].is_error);
         assert_eq!(
@@ -297,9 +303,9 @@ mod agent_loop_with_agent_message {
         let probe = Arc::new(ToolProbe::default());
         let hooks = Hooks {
             before: Some(Box::new(|event| {
-                assert_eq!(event.validated_args, json!({"value": "hello"}));
+                assert!(event.validated_args.wire_eq(&value_arguments("hello")));
                 ToolCallPatch {
-                    arguments: Some(json!({"value": 123})),
+                    arguments: Some(raw_json(r#"{"value":123}"#)),
                     block: None,
                 }
             })),
@@ -312,11 +318,14 @@ mod agent_loop_with_agent_message {
         );
         let outcome = harness.run("echo something").await;
 
-        assert_eq!(*probe.executions.lock().unwrap(), [json!({"value": 123})]);
-        assert_eq!(
-            *probe.validations.lock().unwrap(),
-            [json!({"value": "hello"})]
-        );
+        assert!(documents_wire_eq(
+            &probe.executions.lock().unwrap(),
+            &[raw_json(r#"{"value":123}"#)]
+        ));
+        assert!(documents_wire_eq(
+            &probe.validations.lock().unwrap(),
+            &[value_arguments("hello")]
+        ));
         assert_eq!(
             text(&tool_results(&outcome.new_messages)[0].content),
             "echoed: 123"
@@ -333,7 +342,9 @@ mod agent_loop_with_agent_message {
                     output_schema: None,
                     constrained_sampling: None,
                     name: "edit".to_string(),
-                    parameters: json!({"type": "object", "properties": {"edits": {"type": "array", "items": {"type": "object", "properties": {"oldText": {"type": "string"}, "newText": {"type": "string"}}, "required": ["oldText", "newText"]}}}, "required": ["edits"]}),
+                    parameters: raw_json(
+                        r#"{"type":"object","properties":{"edits":{"type":"array","items":{"type":"object","properties":{"oldText":{"type":"string"},"newText":{"type":"string"}},"required":["oldText","newText"]}}},"required":["edits"]}"#,
+                    ),
                     ..EchoTool::new(&self.0).spec()
                 }
             }
@@ -341,23 +352,20 @@ mod agent_loop_with_agent_message {
             async fn prepare_arguments(
                 &self,
                 _context: &ToolContext,
-                mut args: Value,
-            ) -> Result<Value, ToolError> {
-                if args["oldText"].is_string() && args["newText"].is_string() {
-                    let mut edits = args["edits"].as_array().cloned().unwrap_or_default();
-                    edits.push(json!({"oldText": args["oldText"], "newText": args["newText"]}));
-                    args = json!({"edits": edits});
-                }
-                Ok(args)
+                args: Arc<RawValue>,
+            ) -> Result<Arc<RawValue>, ToolError> {
+                let Ok(old_text) = string_member(&args, "oldText") else {
+                    return Ok(args);
+                };
+                let Ok(new_text) = string_member(&args, "newText") else {
+                    return Ok(args);
+                };
+                Ok(edit_arguments(&old_text, &new_text))
             }
 
-            fn validate_arguments(&self, args: &Value) -> Result<(), ToolError> {
+            fn validate_arguments(&self, args: &Arc<RawValue>) -> Result<(), ToolError> {
                 self.0.validations.lock().unwrap().push(args.clone());
-                if args["edits"].as_array().is_some_and(|edits| {
-                    edits
-                        .iter()
-                        .all(|edit| edit["oldText"].is_string() && edit["newText"].is_string())
-                }) {
+                if decoded_edits(args).is_ok() {
                     Ok(())
                 } else {
                     Err(ToolError::InvalidArguments(
@@ -370,18 +378,13 @@ mod agent_loop_with_agent_message {
                 &self,
                 _context: ToolContext,
                 _id: ToolCallId,
-                args: Value,
+                args: Arc<RawValue>,
                 _updates: ToolUpdateSink,
             ) -> Result<ToolResult, ToolError> {
-                self.0
-                    .executions
-                    .lock()
-                    .unwrap()
-                    .push(args["edits"].clone());
-                Ok(ToolResult::text(format!(
-                    "edited {}",
-                    args["edits"].as_array().unwrap().len()
-                )))
+                let edits = object_member(&args, "edits")?;
+                let count = decoded_edits(&args)?.len();
+                self.0.executions.lock().unwrap().push(edits);
+                Ok(ToolResult::text(format!("edited {}", count)))
             }
         }
         let probe = Arc::new(ToolProbe::default());
@@ -390,7 +393,7 @@ mod agent_loop_with_agent_message {
                 tool_response(vec![ToolCall::new(
                     "tool-1",
                     "edit",
-                    json!({"oldText": "before", "newText": "after"}),
+                    raw_json(r#"{"oldText":"before","newText":"after"}"#),
                 )]),
                 done(),
             ],
@@ -399,14 +402,14 @@ mod agent_loop_with_agent_message {
         );
         harness.run("edit something").await;
 
-        assert_eq!(
-            *probe.executions.lock().unwrap(),
-            [json!([{"oldText": "before", "newText": "after"}])]
-        );
-        assert_eq!(
-            *probe.validations.lock().unwrap(),
-            [json!({"edits": [{"oldText": "before", "newText": "after"}]})]
-        );
+        assert!(documents_wire_eq(
+            &probe.executions.lock().unwrap(),
+            &[raw_json(r#"[{"oldText":"before","newText":"after"}]"#,)]
+        ));
+        assert!(documents_wire_eq(
+            &probe.validations.lock().unwrap(),
+            &[edit_arguments("before", "after")]
+        ));
     }
 
     #[tokio::test]
@@ -510,10 +513,10 @@ mod agent_loop_with_agent_message {
         });
         harness.run("start").await;
 
-        assert_eq!(
-            *probe.executions.lock().unwrap(),
-            [json!({"value": "first"}), json!({"value": "second"})]
-        );
+        assert!(documents_wire_eq(
+            &probe.executions.lock().unwrap(),
+            &[value_arguments("first"), value_arguments("second")]
+        ));
         let events = harness.events.snapshot();
         let tool_errors: Vec<_> = events
             .iter()
@@ -557,8 +560,8 @@ mod agent_loop_with_agent_message {
         let harness = TestLoop::new(
             [
                 tool_response(vec![
-                    ToolCall::new("tool-1", "slow", json!({"value": "first"})),
-                    ToolCall::new("tool-2", "slow", json!({"value": "second"})),
+                    ToolCall::new("tool-1", "slow", value_arguments("first")),
+                    ToolCall::new("tool-2", "slow", value_arguments("second")),
                 ]),
                 done(),
             ],
@@ -613,8 +616,8 @@ mod agent_loop_with_agent_message {
         let harness = TestLoop::new(
             [
                 tool_response(vec![
-                    ToolCall::new("tool-1", "slow", json!({"value": "a"})),
-                    ToolCall::new("tool-2", "fast", json!({"value": "b"})),
+                    ToolCall::new("tool-1", "slow", value_arguments("a")),
+                    ToolCall::new("tool-2", "fast", value_arguments("b")),
                 ]),
                 done(),
             ],
@@ -746,10 +749,10 @@ mod agent_loop_with_agent_message {
         let outcome = harness.run("echo something").await;
 
         assert_eq!(harness.provider.requests().len(), 1);
-        assert_eq!(
-            *probe.executions.lock().unwrap(),
-            [json!({"value": "hello"})]
-        );
+        assert!(documents_wire_eq(
+            &probe.executions.lock().unwrap(),
+            &[value_arguments("hello")]
+        ));
         assert_eq!(queues.steering.load(Ordering::SeqCst), 1);
         assert_eq!(queues.follow_up.load(Ordering::SeqCst), 0);
         let snapshot = snapshot
@@ -857,9 +860,11 @@ mod agent_loop_with_agent_message {
         let hooks = Hooks {
             before: Some(Box::new(|event| ToolCallPatch {
                 arguments: None,
-                block: (event.validated_args["value"] == "first").then(|| ToolCallBlock {
-                    reason: "Blocked first".to_string(),
-                    terminate: true,
+                block: (string_value(&event.validated_args).unwrap() == "first").then(|| {
+                    ToolCallBlock {
+                        reason: "Blocked first".to_string(),
+                        terminate: true,
+                    }
                 }),
             })),
             ..Hooks::default()
@@ -872,10 +877,10 @@ mod agent_loop_with_agent_message {
         harness.config.tool_execution = ToolExecutionMode::Parallel;
         let outcome = harness.run("echo both").await;
 
-        assert_eq!(
-            *probe.executions.lock().unwrap(),
-            [json!({"value": "second"})]
-        );
+        assert!(documents_wire_eq(
+            &probe.executions.lock().unwrap(),
+            &[value_arguments("second")]
+        ));
         assert_eq!(harness.provider.requests().len(), 2);
         assert_eq!(outcome.stop, AgentLoopStop::Completed);
     }
@@ -932,10 +937,10 @@ mod agent_loop_with_agent_message {
 
         assert_eq!(harness.provider.requests().len(), 1);
         assert_eq!(outcome.stop, AgentLoopStop::TerminatedByTools);
-        assert_eq!(
-            *probe.executions.lock().unwrap(),
-            [json!({"value": "hello"})]
-        );
+        assert!(documents_wire_eq(
+            &probe.executions.lock().unwrap(),
+            &[value_arguments("hello")]
+        ));
     }
 }
 

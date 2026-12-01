@@ -155,7 +155,7 @@ async fn slow_connection_survives_cancelled_waiter_and_candidate_rebuild() {
     ));
     fixture.gate.add_permits(1);
     let inventory = ready(&supervisor, "slow").await;
-    assert_eq!(inventory.tools[0].name.as_ref(), "echo");
+    assert_eq!(inventory.tools[0].name.as_str(), "echo");
     assert!(supervisor.revision() > snapshot.revision);
     let next = supervisor.snapshot();
     let ConnectionReadiness::Ready(same) = &next.servers["slow"] else {

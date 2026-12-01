@@ -14,6 +14,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde::de::{MapAccess, Visitor};
 
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
 use crate::policy::{McpExposure, McpServerPolicy};
@@ -500,6 +501,32 @@ pub fn parse_document(content: &str) -> Result<ParsedMcpConfig, String> {
     })
 }
 
+pub(crate) fn parse_extension_entry(
+    name: &str,
+    config: &RawValue,
+) -> Result<McpConfigEntry, String> {
+    validate_server_name(name)?;
+    if config.get().len() as u64 > MAX_CONFIG_BYTES {
+        return Err(format!("MCP server {name}: configuration exceeds 1 MiB"));
+    }
+    let ordered = serde_json::from_str::<ExtensionToolExposureOrder>(config.get())
+        .map_err(|_| format!("MCP server {name} must be an object"))?
+        .tool_exposure
+        .unwrap_or_default()
+        .0;
+    let config: serde_json::Map<String, Value> = serde_json::from_str(config.get())
+        .map_err(|_| format!("MCP server {name} must be an object"))?;
+    if config
+        .get("toolExposure")
+        .is_some_and(|value| !value.is_object())
+    {
+        return Err(format!(
+            "MCP server {name}: toolExposure must map tool names to exposures"
+        ));
+    }
+    parse_entry(name, config, ordered)
+}
+
 pub(crate) fn validate_server_name(name: &str) -> Result<(), String> {
     if name.is_empty()
         || !name
@@ -810,6 +837,12 @@ struct ToolExposureOrderDocument {
 
 #[derive(Deserialize)]
 struct ToolExposureOrderEntry {
+    #[serde(rename = "toolExposure")]
+    tool_exposure: Option<OrderedExposures>,
+}
+
+#[derive(Default, Deserialize)]
+struct ExtensionToolExposureOrder {
     #[serde(rename = "toolExposure")]
     tool_exposure: Option<OrderedExposures>,
 }

@@ -122,7 +122,7 @@ mod tests {
             thinking_level: None,
             content: vec![
                 ContentBlock::Text(TextContent::new("keep parent reasoning")),
-                ContentBlock::ToolCall(ToolCall::new(id, name, json!({}))),
+                ContentBlock::ToolCall(ToolCall::new(id, name, crate::raw_json(&json!({})))),
             ],
             api: "test".into(),
             provider: "test".into(),

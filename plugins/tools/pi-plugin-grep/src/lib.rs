@@ -6,10 +6,10 @@ use pi_core::{PluginId, ToolCallId, ToolResult, ToolSpec};
 use pi_plugin::{Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
 use pi_tool_support::with_prompt;
 use pi_tool_support::{
-    execution, hashline_tag, invalid, optional_number, optional_result_limit, require_str,
-    resolve_to_cwd, spec, truncate_lines_by_bytes,
+    execution, hashline_tag, invalid, json_value, optional_number, optional_result_limit, raw_json,
+    require_str, resolve_to_cwd, spec, truncate_lines_by_bytes,
 };
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value, json, value::RawValue};
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::sync::Arc;
@@ -80,10 +80,10 @@ impl Tool for GrepTool {
         &self,
         context: ToolContext,
         _id: ToolCallId,
-        input: Value,
+        input: Arc<RawValue>,
         _updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
-        execute_grep(false, context, input).await
+        execute_grep(false, context, json_value(&input)?).await
     }
 }
 
@@ -92,7 +92,10 @@ impl Tool for ConfiguredGrepTool {
     fn spec(&self) -> ToolSpec {
         let mut spec = GrepTool.spec();
         if self.hashline {
-            spec.parameters["properties"]["hashline"] = json!({"type":"boolean"});
+            let mut parameters =
+                json_value(&spec.parameters).expect("grep tool parameters are valid JSON");
+            parameters["properties"]["hashline"] = json!({"type":"boolean"});
+            spec.parameters = raw_json(parameters);
         }
         spec
     }
@@ -101,10 +104,10 @@ impl Tool for ConfiguredGrepTool {
         &self,
         context: ToolContext,
         _id: ToolCallId,
-        input: Value,
+        input: Arc<RawValue>,
         _updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
-        execute_grep(self.hashline, context, input).await
+        execute_grep(self.hashline, context, json_value(&input)?).await
     }
 }
 
@@ -195,7 +198,7 @@ async fn execute_grep(
         text.push_str(&format!("\n\n[{}]", notices.join(". ")));
     }
     let mut tool_result = ToolResult::text(text);
-    tool_result.details = (!details.is_empty()).then_some(Value::Object(details));
+    tool_result.details = (!details.is_empty()).then(|| raw_json(Value::Object(details)));
     Ok(tool_result)
 }
 
@@ -453,17 +456,11 @@ mod tests {
     async fn hashline_output_requires_configured_extension() {
         let directory = tempfile::tempdir().unwrap();
         std::fs::write(directory.path().join("a.txt"), "needle").unwrap();
-        assert!(
-            GrepTool.spec().parameters["properties"]
-                .get("hashline")
-                .is_none()
-        );
+        let parameters = json_value(&GrepTool.spec().parameters).unwrap();
+        assert!(parameters["properties"].get("hashline").is_none());
         let tool = ConfiguredGrepTool { hashline: true };
-        assert!(
-            tool.spec().parameters["properties"]
-                .get("hashline")
-                .is_some()
-        );
+        let parameters = json_value(&tool.spec().parameters).unwrap();
+        assert!(parameters["properties"].get("hashline").is_some());
         let plain = run_grep(
             directory.path(),
             json!({"pattern":"needle","hashline":true}),
@@ -476,7 +473,7 @@ mod tests {
             .execute(
                 ToolContext::standalone(directory.path().into(), signal),
                 ToolCallId::new("grep"),
-                json!({"pattern":"needle","hashline":true}),
+                raw_json(json!({"pattern":"needle","hashline":true})),
                 updates,
             )
             .await
@@ -500,7 +497,7 @@ mod tests {
             .execute(
                 ToolContext::standalone(cwd.to_path_buf(), signal),
                 ToolCallId::new("test"),
-                input,
+                raw_json(input),
                 updates,
             )
             .await
@@ -518,6 +515,16 @@ mod tests {
         }
     }
 
+    fn result_details(result: &ToolResult) -> Value {
+        json_value(
+            result
+                .details
+                .as_ref()
+                .expect("tool result details are present"),
+        )
+        .unwrap()
+    }
+
     #[tokio::test]
     async fn searches_text_and_skips_ignored_files() {
         let dir = tempfile::tempdir().unwrap();
@@ -531,7 +538,7 @@ mod tests {
             .execute(
                 ToolContext::standalone(dir.path().to_path_buf(), signal),
                 ToolCallId::new("1"),
-                json!({"pattern":"hello"}),
+                raw_json(json!({"pattern":"hello"})),
                 updates,
             )
             .await
@@ -575,7 +582,7 @@ mod tests {
             .execute(
                 ToolContext::standalone(dir.path().into(), signal),
                 ToolCallId::new("grep"),
-                json!({"pattern":"needle", "hashline":true}),
+                raw_json(json!({"pattern":"needle", "hashline":true})),
                 updates,
             )
             .await
@@ -647,7 +654,7 @@ mod tests {
             result_text(&result),
             "a.txt-1- before\na.txt:2: needle one\na.txt-3- needle two\na.txt-4- after\n\n[1 matches limit reached. Use limit=2 for more, or refine pattern]"
         );
-        assert_eq!(result.details.as_ref().unwrap()["matchLimitReached"], 1);
+        assert_eq!(result_details(&result)["matchLimitReached"], 1);
     }
 
     #[tokio::test]
@@ -669,7 +676,7 @@ mod tests {
                 "😀".repeat(249)
             )
         );
-        assert_eq!(result.details.as_ref().unwrap()["linesTruncated"], true);
+        assert_eq!(result_details(&result)["linesTruncated"], true);
     }
 
     #[tokio::test]
@@ -695,7 +702,7 @@ mod tests {
                 "a".repeat(498)
             )
         );
-        assert_eq!(result.details.as_ref().unwrap()["linesTruncated"], true);
+        assert_eq!(result_details(&result)["linesTruncated"], true);
     }
 
     #[tokio::test]
@@ -747,7 +754,7 @@ mod tests {
             assert!(text.contains("before"));
             assert!(text.contains("after"));
             assert!(!text.contains("end"));
-            assert_eq!(result.details.as_ref().unwrap()["matchLimitReached"], 1);
+            assert_eq!(result_details(&result)["matchLimitReached"], 1);
         }
     }
 
@@ -762,7 +769,7 @@ mod tests {
 
         assert!(text.contains("... [truncated]"));
         assert!(text.contains("Some lines truncated to 500 chars"));
-        assert_eq!(result.details.as_ref().unwrap()["linesTruncated"], true);
+        assert_eq!(result_details(&result)["linesTruncated"], true);
     }
 
     #[tokio::test]
@@ -810,10 +817,7 @@ mod tests {
 
         assert!(text.len() < 52 * 1024);
         assert!(text.contains("50.0KB limit reached"));
-        assert_eq!(
-            result.details.as_ref().unwrap()["truncation"]["truncated"],
-            true
-        );
+        assert_eq!(result_details(&result)["truncation"]["truncated"], true);
     }
 
     #[tokio::test]
@@ -835,7 +839,7 @@ mod tests {
             result_text(&result),
             "context.txt-1- before\ncontext.txt:2: match one\ncontext.txt-3- after\n\n[1 matches limit reached. Use limit=2 for more, or refine pattern]"
         );
-        assert_eq!(result.details.as_ref().unwrap()["matchLimitReached"], 1);
+        assert_eq!(result_details(&result)["matchLimitReached"], 1);
     }
 
     #[tokio::test]
@@ -876,7 +880,7 @@ mod tests {
             result_text(&result).split("\n\n").next().unwrap(),
             "rg-context.txt-1- a\nrg-context.txt:2: match one\nrg-context.txt-3- b\nrg-context.txt:4: match two\nrg-context.txt-5- match three"
         );
-        assert_eq!(result.details.as_ref().unwrap()["matchLimitReached"], 2);
+        assert_eq!(result_details(&result)["matchLimitReached"], 2);
     }
 
     #[tokio::test]
@@ -896,7 +900,7 @@ mod tests {
         )
         .await;
         let text = result_text(&result);
-        let details = result.details.as_ref().unwrap();
+        let details = result_details(&result);
 
         assert!(
             text.contains("150 matches limit reached. Use limit=300 for more, or refine pattern")
@@ -918,10 +922,7 @@ mod tests {
         let result = run_grep(dir.path(), json!({"pattern":"x", "path":"x", "limit":1000})).await;
 
         assert!(result_text(&result).ends_with("\n\n[50.0KB limit reached]"));
-        assert_eq!(
-            result.details.as_ref().unwrap()["truncation"]["totalLines"],
-            105
-        );
+        assert_eq!(result_details(&result)["truncation"]["totalLines"], 105);
     }
 
     #[tokio::test]
@@ -1000,7 +1001,7 @@ mod tests {
             )
             .await;
             assert!(result_text(&over).contains("1 matches limit reached. Use limit=2 for more"));
-            assert_eq!(over.details.as_ref().unwrap()["matchLimitReached"], 1);
+            assert_eq!(result_details(&over)["matchLimitReached"], 1);
         }
 
         let fractional = run_grep(
@@ -1008,7 +1009,7 @@ mod tests {
             json!({"pattern":"match", "path":"exact-limit.txt", "limit":1.5}),
         )
         .await;
-        assert_eq!(fractional.details.as_ref().unwrap()["matchLimitReached"], 1);
+        assert_eq!(result_details(&fractional)["matchLimitReached"], 1);
     }
 
     #[tokio::test]

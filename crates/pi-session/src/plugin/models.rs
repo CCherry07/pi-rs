@@ -2,7 +2,8 @@ use super::context::{PiPluginContext, PluginProviderMutation, context_failed};
 use async_trait::async_trait;
 use pi_core::{ModelId, ProviderId, ThinkingLevel};
 use pi_plugin::{ModelsContextAccess, PluginContextError, PluginContextScope};
-use serde_json::Value;
+use serde_json::value::RawValue;
+use std::sync::Arc;
 
 #[async_trait]
 impl ModelsContextAccess for PiPluginContext {
@@ -113,7 +114,11 @@ impl ModelsContextAccess for PiPluginContext {
             .map_err(context_failed)
     }
 
-    fn register_provider(&self, name: String, config: Value) -> Result<(), PluginContextError> {
+    fn register_provider(
+        &self,
+        name: String,
+        config: Arc<RawValue>,
+    ) -> Result<(), PluginContextError> {
         self.stage_provider_mutation(PluginProviderMutation::Register { name, config })
     }
 

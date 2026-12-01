@@ -1,21 +1,20 @@
 use super::context::{
     PiPluginContext, PluginMcpMutation, context_failed, require_command, value, values,
 };
-use crate::{
-    MAIN_LANE, QueueKind, SessionDocument, SessionEntryType, SessionRecord, SharedSessionRecord,
-};
+use crate::{MAIN_LANE, QueueKind, SessionDocument, SessionEntryType, SharedSessionRecord};
 use async_trait::async_trait;
 use pi_core::{AbortSignal, AssistantMessage, CustomMessageContent, CustomMessageInput, Usage};
 use pi_plugin::{
-    CompactOptions, DirectCompletionRequest, ForkOptions, IsolatedFollowUpReceipt,
-    IsolatedMessageReceipt, IsolatedSessionId, IsolatedSessionOutcome, IsolatedSessionRequest,
-    IsolatedSessionTurnId, MessageDelivery, NavigateTreeOptions, NewSessionOptions, NoticeLevel,
-    PluginContextError, PluginContextReplacement, PluginContextScope, SendMessageOptions,
-    SendUserMessageOptions, SessionContextAccess, SessionEntryKind, SessionEntryView,
-    SessionSnapshot,
+    CompactOptions, CustomEntryInput, DirectCompletionRequest, ForkOptions,
+    IsolatedFollowUpReceipt, IsolatedMessageReceipt, IsolatedSessionId, IsolatedSessionOutcome,
+    IsolatedSessionRequest, IsolatedSessionTurnId, MessageDelivery, NavigateTreeOptions,
+    NewSessionOptions, NoticeLevel, PluginContextError, PluginContextReplacement,
+    PluginContextScope, SendMessageOptions, SendUserMessageOptions, SessionContextAccess,
+    SessionEntryKind, SessionEntryView, SessionSnapshot,
 };
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::json;
+use serde_json::value::RawValue;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -58,7 +57,7 @@ impl SessionContextAccess for PiPluginContext {
         let entries = document
             .entries
             .iter()
-            .map(|record| session_entry_view(record.as_ref()))
+            .map(|record| session_entry_view(Arc::clone(record)))
             .collect::<Result<Vec<_>, _>>()?;
         let entry_indices = entries
             .iter()
@@ -138,20 +137,21 @@ impl SessionContextAccess for PiPluginContext {
     fn system_prompt_options(
         &self,
         scope: PluginContextScope,
-    ) -> Result<Value, PluginContextError> {
+    ) -> Result<Arc<RawValue>, PluginContextError> {
         require_command(scope, "getSystemPromptOptions")?;
         let session = self.session()?;
         let runtime = session.runtime();
-        Ok(runtime
+        runtime
             .prompt_options()
-            .unwrap_or_else(|| json!({ "cwd": runtime.cwd() })))
+            .map(Ok)
+            .unwrap_or_else(|| value(json!({ "cwd": runtime.cwd() })))
     }
 
     fn session_cwd(&self) -> Result<PathBuf, PluginContextError> {
         self.cwd()
     }
 
-    fn render_system_prompt(&self, options: Value) -> Result<String, PluginContextError> {
+    fn render_system_prompt(&self, options: Arc<RawValue>) -> Result<String, PluginContextError> {
         self.session()?
             .runtime()
             .agent()
@@ -185,7 +185,7 @@ impl SessionContextAccess for PiPluginContext {
         Ok(self.session()?.store().leaf_id())
     }
 
-    fn session_leaf_entry(&self) -> Result<Option<Value>, PluginContextError> {
+    fn session_leaf_entry(&self) -> Result<Option<Arc<RawValue>>, PluginContextError> {
         let session = self.session()?;
         session
             .store()
@@ -196,7 +196,7 @@ impl SessionContextAccess for PiPluginContext {
             .transpose()
     }
 
-    fn session_entry(&self, id: &str) -> Result<Option<Value>, PluginContextError> {
+    fn session_entry(&self, id: &str) -> Result<Option<Arc<RawValue>>, PluginContextError> {
         self.session()?
             .store()
             .get_entry(id)
@@ -209,7 +209,10 @@ impl SessionContextAccess for PiPluginContext {
         Ok(self.session()?.store().label(id))
     }
 
-    fn session_branch(&self, from_id: Option<&str>) -> Result<Vec<Value>, PluginContextError> {
+    fn session_branch(
+        &self,
+        from_id: Option<&str>,
+    ) -> Result<Vec<Arc<RawValue>>, PluginContextError> {
         let (_, document) = self.document()?;
         let branch = document
             .branch_at(from_id.or_else(|| document.leaf_id(MAIN_LANE).ok().flatten()))
@@ -217,7 +220,7 @@ impl SessionContextAccess for PiPluginContext {
         values(branch)
     }
 
-    fn session_context_entries(&self) -> Result<Vec<Value>, PluginContextError> {
+    fn session_context_entries(&self) -> Result<Vec<Arc<RawValue>>, PluginContextError> {
         values(
             self.session()?
                 .history()
@@ -226,21 +229,17 @@ impl SessionContextAccess for PiPluginContext {
         )
     }
 
-    fn session_header(&self) -> Result<Value, PluginContextError> {
-        let header = self
-            .session()?
-            .store()
-            .header_with_max_depth(crate::history::SESSION_JSON_MAX_DEPTH)
-            .map_err(context_failed)?;
+    fn session_header(&self) -> Result<Arc<RawValue>, PluginContextError> {
+        let header = self.session()?.store().header();
         value(header)
     }
 
-    fn session_entries(&self) -> Result<Vec<Value>, PluginContextError> {
+    fn session_entries(&self) -> Result<Vec<Arc<RawValue>>, PluginContextError> {
         let (_, document) = self.document()?;
         values(&document.entries)
     }
 
-    fn session_tree(&self) -> Result<Vec<Value>, PluginContextError> {
+    fn session_tree(&self) -> Result<Vec<Arc<RawValue>>, PluginContextError> {
         let (_, document) = self.document()?;
         values(session_tree(&document))
     }
@@ -257,7 +256,7 @@ impl SessionContextAccess for PiPluginContext {
         &self,
         extension_path: String,
         name: String,
-        config: Value,
+        config: Arc<RawValue>,
     ) -> Result<(), PluginContextError> {
         self.stage_mcp_mutation(PluginMcpMutation::Register {
             extension_path,
@@ -345,18 +344,20 @@ impl SessionContextAccess for PiPluginContext {
         }
     }
 
-    fn append_entry(
+    fn append_entries(
         &self,
-        custom_type: String,
-        data: Option<Value>,
-    ) -> Result<(), PluginContextError> {
+        entries: Vec<CustomEntryInput>,
+    ) -> Result<Vec<String>, PluginContextError> {
         self.session()?
-            .append_custom_entry_from_plugin(custom_type, data)
-            .map_err(context_failed)?;
-        Ok(())
+            .append_custom_records_from_plugin(entries)
+            .map_err(context_failed)
     }
 
-    fn record_usage(&self, usage: Usage, details: Option<Value>) -> Result<(), PluginContextError> {
+    fn record_usage(
+        &self,
+        usage: Usage,
+        details: Option<Arc<RawValue>>,
+    ) -> Result<(), PluginContextError> {
         self.session()?
             .record_usage(usage, details)
             .map_err(context_failed)?;
@@ -621,7 +622,7 @@ impl SessionContextAccess for PiPluginContext {
     }
 }
 
-fn session_entry_view(record: &SessionRecord) -> Result<SessionEntryView, PluginContextError> {
+fn session_entry_view(record: SharedSessionRecord) -> Result<SessionEntryView, PluginContextError> {
     let kind = match record.entry.entry_type() {
         SessionEntryType::Message => SessionEntryKind::Message,
         SessionEntryType::CustomMessage => SessionEntryKind::CustomMessage,
@@ -633,14 +634,9 @@ fn session_entry_view(record: &SessionRecord) -> Result<SessionEntryView, Plugin
         SessionEntryType::Custom => SessionEntryKind::Custom,
         SessionEntryType::ContextEdit => SessionEntryKind::ContextEdit,
     };
-    SessionEntryView::new(
-        record.id.clone(),
-        record.parent_id.clone(),
-        record.timestamp_ms,
-        kind,
-        value(record)?,
-    )
-    .map_err(|error| PluginContextError::Failed(error.to_string()))
+    let raw = value(record.as_ref())?;
+    SessionEntryView::from_shared_record(record, kind, raw)
+        .map_err(|error| PluginContextError::Failed(error.to_string()))
 }
 
 fn custom_delivery(

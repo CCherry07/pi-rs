@@ -18,7 +18,7 @@ use pi_session::{
     SessionStore, ThinkingLevelEntry,
 };
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn, TestToolsPlugin};
-use serde_json::{Value, json};
+use serde_json::json;
 
 struct ConfigurationCatalog;
 
@@ -60,7 +60,9 @@ fn runtime_builder(cwd: &Path, provider: ScriptedProviderPlugin) -> PiRuntimeBui
                 }
                 Ok(PromptOutput {
                     system_prompt: tools.join(","),
-                    options: Some(json!({ "tools": tools })),
+                    options: Some(Arc::from(
+                        serde_json::value::to_raw_value(&json!({ "tools": tools })).unwrap(),
+                    )),
                     ..Default::default()
                 })
             }))
@@ -171,7 +173,7 @@ async fn initial_tool_selection_survives_resume_without_a_synthetic_history_chan
 struct Observation {
     snapshot: AgentSessionSnapshot,
     document: Arc<SessionDocument>,
-    prompt_options: Option<Value>,
+    prompt_options: Option<String>,
 }
 
 impl Observation {
@@ -179,7 +181,10 @@ impl Observation {
         Self {
             snapshot: session.snapshot(),
             document: session.history().shared_document().unwrap(),
-            prompt_options: session.catalog().prompt_options(),
+            prompt_options: session
+                .catalog()
+                .prompt_options()
+                .map(|options| options.get().to_string()),
         }
     }
 
@@ -201,7 +206,13 @@ impl Observation {
             &current.agent.messages,
             &self.snapshot.agent.messages
         ));
-        assert_eq!(session.catalog().prompt_options(), self.prompt_options);
+        assert_eq!(
+            session
+                .catalog()
+                .prompt_options()
+                .map(|options| options.get().to_string()),
+            self.prompt_options
+        );
         assert!(Arc::ptr_eq(
             &session.history().shared_document().unwrap(),
             &self.document,
@@ -248,8 +259,8 @@ async fn invalid_selection_or_prompt_render_leaves_configuration_journal_and_eve
     assert_eq!(session.snapshot().agent.active_tools, ["delay", "echo"]);
     assert_eq!(session.snapshot().agent.system_prompt, "delay,echo");
     assert_eq!(
-        session.catalog().prompt_options(),
-        Some(json!({"tools": ["delay", "echo"]}))
+        session.catalog().prompt_options().unwrap().get(),
+        r#"{"tools":["delay","echo"]}"#
     );
 }
 

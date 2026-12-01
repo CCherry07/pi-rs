@@ -17,10 +17,13 @@ impl HttpTransport for Capture {
         &self,
         _: &str,
         _: &BTreeMap<String, String>,
-        body: &Value,
+        body: &std::sync::Arc<serde_json::value::RawValue>,
         _: AbortSignal,
     ) -> Result<HttpResponse, TransportError> {
-        self.0.lock().unwrap().push(body.clone());
+        self.0
+            .lock()
+            .unwrap()
+            .push(serde_json::from_slice(body.get().as_bytes()).unwrap());
         Ok(HttpResponse {
             status: 200,
             content_type: Some("text/event-stream".into()),

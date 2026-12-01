@@ -441,6 +441,10 @@ mod tests {
     use pi_plugin_anthropic::AnthropicPlugin;
     use pi_runtime::{PiRuntime, SystemPrompt};
 
+    fn raw_value(value: &serde_json::value::RawValue) -> serde_json::Value {
+        serde_json::from_str(value.get()).unwrap()
+    }
+
     #[tokio::test]
     async fn catalog_request_uses_the_frozen_effective_routing_layer() {
         let directory = tempfile::tempdir().unwrap();
@@ -570,7 +574,7 @@ mod tests {
         assert_eq!(spec.name, "Generation 1 overridden");
         assert_eq!(spec.context_window, 32_000);
         assert_eq!(spec.max_tokens, 4_096);
-        assert_eq!(spec.sampling_params["temperature"], 0.2);
+        assert_eq!(spec.sampling_params["temperature"].get(), "0.2");
     }
 
     #[test]
@@ -728,15 +732,10 @@ mod tests {
         assert_eq!(sonnet.cost.output, 15.0);
         assert_eq!(sonnet.context_window, 123_456);
         assert_eq!(sonnet.max_tokens, 6_543);
-        assert_eq!(sonnet.sampling_params["top_p"], 0.8);
-        assert_eq!(
-            sonnet.compat.as_ref().unwrap()["forceAdaptiveThinking"],
-            true
-        );
-        assert_eq!(
-            sonnet.compat.as_ref().unwrap()["supportsLongCacheRetention"],
-            false
-        );
+        assert_eq!(sonnet.sampling_params["top_p"].get(), "0.8");
+        let compat = raw_value(sonnet.compat.as_ref().unwrap());
+        assert_eq!(compat["forceAdaptiveThinking"], true,);
+        assert_eq!(compat["supportsLongCacheRetention"], false,);
         assert_eq!(sonnet.base_url.as_deref(), Some("https://proxy.example/v1"));
         assert_eq!(custom.api, "anthropic-messages");
         assert_eq!(custom.base_url.as_deref(), Some("https://proxy.example/v1"));

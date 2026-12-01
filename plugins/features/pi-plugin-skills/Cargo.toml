@@ -12,7 +12,8 @@ async-trait.workspace = true
 pi-core.workspace = true
 pi-utils = { workspace = true, features = ["frontmatter"] }
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value", "unbounded_depth"] }
+serde_stacker.workspace = true
 
 sha2 = "0.10"
 tempfile = "3.21.0"

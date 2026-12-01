@@ -2,6 +2,7 @@
 //!
 //! Agent and Session hooks share one Plugin instance. Persistence stays in pi-session.
 
+use serde_json::value::RawValue;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -409,11 +410,23 @@ pub struct SessionBeforeTreeResult {
     pub label: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct SessionTreeSummary {
     pub summary: String,
-    pub details: Option<serde_json::Value>,
+    pub details: Option<Arc<RawValue>>,
     pub usage: Option<pi_core::Usage>,
+}
+
+impl PartialEq for SessionTreeSummary {
+    fn eq(&self, other: &Self) -> bool {
+        self.summary == other.summary
+            && match (&self.details, &other.details) {
+                (Some(left), Some(right)) => crate::raw_codec::document_eq(left, right),
+                (None, None) => true,
+                _ => false,
+            }
+            && self.usage == other.usage
+    }
 }
 
 define_hooks! {

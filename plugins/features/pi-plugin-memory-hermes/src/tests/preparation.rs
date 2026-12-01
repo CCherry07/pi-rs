@@ -249,7 +249,7 @@ async fn ordinary_runtime_factory_reloads_policy_and_retains_the_previous_genera
             tool.execute(
                 ToolContext::standalone(cwd, AbortHandle::new().1),
                 ToolCallId::new("prepare-memory"),
-                json!({"action":"add","content":"x".repeat(100)}),
+                raw_json(&json!({"action":"add","content":"x".repeat(100)})),
                 ToolUpdateSink::channel().0,
             )
             .await

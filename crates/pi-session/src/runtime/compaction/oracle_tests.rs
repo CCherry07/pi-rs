@@ -4,10 +4,7 @@ use super::*;
 use crate::build_session_context;
 use std::sync::Arc;
 
-use pi_core::{
-    Message,
-    session::{AgentMessage, SessionRecord},
-};
+use pi_core::{Message, session::AgentMessage};
 use serde_json::{Value, json};
 
 fn corpus() -> Value {
@@ -22,8 +19,7 @@ fn current_oracle_preparation_matches_projected_turns_edits_and_repeated_compact
     let fixture = corpus();
     let mut failures = Vec::new();
     for case in fixture["cases"].as_array().unwrap() {
-        let records = serde_json::from_value::<Vec<SessionRecord>>(case["rustEntries"].clone())
-            .unwrap()
+        let records = crate::test_session_records(&case["rustEntries"])
             .into_iter()
             .map(Arc::new)
             .collect::<Vec<_>>();

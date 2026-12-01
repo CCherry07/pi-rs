@@ -1,13 +1,14 @@
 //! Pi Coding summary prompts and file-operation metadata.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use pi_core::Message;
 use pi_session::{
     AgentMessage, CompactionPreparation, FileOperations, SessionCompactionPolicy, SessionEntry,
-    SessionRecord,
+    SharedSessionRecord,
 };
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 
 const SUMMARIZATION_PROMPT: &str = r#"The messages above are a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work.
 
@@ -119,17 +120,23 @@ impl SessionCompactionPolicy for CodingCompactionPolicy {
         BRANCH_SUMMARIZATION_PROMPT
     }
 
-    fn prepare(&self, path_entries: &[SessionRecord], preparation: &mut CompactionPreparation) {
+    fn prepare(
+        &self,
+        path_entries: &[SharedSessionRecord],
+        preparation: &mut CompactionPreparation,
+    ) {
         let mut file_ops = FileOperations::default();
-        if let Some(previous) = path_entries
-            .iter()
-            .rev()
-            .find_map(|record| match &record.entry {
-                SessionEntry::Compaction(previous) => Some(previous),
-                _ => None,
-            })
+        if let Some(previous) =
+            path_entries
+                .iter()
+                .rev()
+                .find_map(|record| match record.entry.as_ref() {
+                    SessionEntry::Compaction(previous) => Some(previous),
+                    _ => None,
+                })
             && previous.from_hook != Some(true)
             && let Some(details) = &previous.details
+            && let Ok(details) = serde_json::from_str::<Value>(details.get())
         {
             extend_string_set(&mut file_ops.read, details.get("readFiles"));
             extend_string_set(&mut file_ops.edited, details.get("modifiedFiles"));
@@ -146,14 +153,15 @@ impl SessionCompactionPolicy for CodingCompactionPolicy {
 
     fn prepare_branch(
         &self,
-        path_entries: &[SessionRecord],
+        path_entries: &[SharedSessionRecord],
         preparation: &mut CompactionPreparation,
     ) {
         let mut file_ops = FileOperations::default();
         for entry in path_entries {
-            if let SessionEntry::BranchSummary(summary) = &entry.entry
+            if let SessionEntry::BranchSummary(summary) = entry.entry.as_ref()
                 && summary.from_hook != Some(true)
                 && let Some(details) = &summary.details
+                && let Ok(details) = serde_json::from_str::<Value>(details.get())
             {
                 extend_string_set(&mut file_ops.read, details.get("readFiles"));
                 extend_string_set(&mut file_ops.edited, details.get("modifiedFiles"));
@@ -165,10 +173,18 @@ impl SessionCompactionPolicy for CodingCompactionPolicy {
         preparation.file_ops = file_ops;
     }
 
-    fn finalize(&self, preparation: &CompactionPreparation, summary: &mut String) -> Option<Value> {
+    fn finalize(
+        &self,
+        preparation: &CompactionPreparation,
+        summary: &mut String,
+    ) -> Option<Arc<RawValue>> {
         let (read_files, modified_files) = compute_file_lists(&preparation.file_ops);
         summary.push_str(&format_file_operations(&read_files, &modified_files));
-        Some(json!({ "readFiles": read_files, "modifiedFiles": modified_files }))
+        serde_json::value::to_raw_value(
+            &json!({ "readFiles": read_files, "modifiedFiles": modified_files }),
+        )
+        .ok()
+        .map(Arc::from)
     }
 }
 
@@ -192,7 +208,9 @@ fn extract_file_operations(message: &AgentMessage, file_ops: &mut FileOperations
         }
     } else if let Some(Message::Assistant(message)) = message.as_standard() {
         for call in message.tool_calls() {
-            add_file_operation(&call.name, &call.arguments, file_ops);
+            if let Ok(arguments) = serde_json::from_str::<Value>(call.arguments.get()) {
+                add_file_operation(&call.name, &arguments, file_ops);
+            }
         }
     }
 }
@@ -266,12 +284,17 @@ fn format_file_operations(read_files: &[String], modified_files: &[String]) -> S
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::{json_value, raw_json};
     use pi_core::{
         AssistantMessage, ContentBlock, ModelId, ProviderId, StopReason, ToolCall, Usage,
     };
     use pi_session::{CompactionEntry, CompactionSettings};
 
     use super::*;
+
+    fn from_json_value<T: serde::de::DeserializeOwned>(value: &Value) -> T {
+        serde_json::from_str(&serde_json::to_string(value).unwrap()).unwrap()
+    }
 
     #[test]
     fn current_oracle_file_metadata_and_summary_prompts() {
@@ -284,19 +307,12 @@ mod tests {
             if expected.is_null() {
                 continue;
             }
-            let records: Vec<SessionRecord> =
-                serde_json::from_value(case["rustEntries"].clone()).unwrap();
+            let records: Vec<SharedSessionRecord> = from_json_value(&case["rustEntries"]);
             let mut preparation = CompactionPreparation {
                 first_kept_entry_id: None,
-                messages_to_summarize: serde_json::from_value(
-                    expected["messagesToSummarize"].clone(),
-                )
-                .unwrap(),
-                turn_prefix_messages: serde_json::from_value(
-                    expected["turnPrefixMessages"].clone(),
-                )
-                .unwrap(),
-                retained_tail: serde_json::from_value(expected["retainedTail"].clone()).unwrap(),
+                messages_to_summarize: from_json_value(&expected["messagesToSummarize"]),
+                turn_prefix_messages: from_json_value(&expected["turnPrefixMessages"]),
+                retained_tail: from_json_value(&expected["retainedTail"]),
                 is_split_turn: expected["isSplitTurn"].as_bool().unwrap(),
                 tokens_before: expected["tokensBefore"].as_u64().unwrap(),
                 previous_summary: expected["previousSummary"].as_str().map(str::to_string),
@@ -314,9 +330,11 @@ mod tests {
                 assert_eq!(values, &expected, "{} {name}", case["name"]);
             }
             assert_eq!(
-                CodingCompactionPolicy
-                    .finalize(&preparation, &mut String::new())
-                    .unwrap(),
+                json_value(
+                    &CodingCompactionPolicy
+                        .finalize(&preparation, &mut String::new())
+                        .unwrap()
+                ),
                 expected["details"],
                 "{}",
                 case["name"]
@@ -345,7 +363,7 @@ mod tests {
                 let details = CodingCompactionPolicy
                     .finalize(&preparation, &mut result)
                     .unwrap();
-                assert_eq!(details, summary["details"]);
+                assert_eq!(json_value(&details), summary["details"]);
                 assert_eq!(result, summary["summary"]);
                 let prompt = if preparation.is_split_turn {
                     CodingCompactionPolicy.turn_prefix_prompt()
@@ -378,17 +396,20 @@ mod tests {
             .iter()
             .find(|case| case["name"] == "branch-hook-metadata-guard")
             .unwrap();
-        let mut entries: Vec<SessionRecord> =
-            serde_json::from_value(case["rustEntries"].clone()).unwrap();
+        let mut entries: Vec<SharedSessionRecord> = from_json_value(&case["rustEntries"]);
         // Give the hook distinct files so the guard cannot pass by deduplication.
-        if let SessionEntry::BranchSummary(hook) = &mut entries[1].entry {
-            hook.details =
-                Some(json!({"readFiles":["hook-only.md"],"modifiedFiles":["hook-only.rs"]}));
+        if let SessionEntry::BranchSummary(hook) = Arc::make_mut(
+            &mut Arc::get_mut(&mut entries[1])
+                .expect("fixture record must be uniquely owned")
+                .entry,
+        ) {
+            hook.details = Some(raw_json(
+                &json!({"readFiles":["hook-only.md"],"modifiedFiles":["hook-only.rs"]}),
+            ));
         }
         let mut preparation = CompactionPreparation {
             first_kept_entry_id: None,
-            messages_to_summarize: serde_json::from_value(case["expected"]["messages"].clone())
-                .unwrap(),
+            messages_to_summarize: from_json_value(&case["expected"]["messages"]),
             turn_prefix_messages: Vec::new(),
             retained_tail: Vec::new(),
             is_split_turn: false,
@@ -419,7 +440,7 @@ mod tests {
     }
 
     fn calls(tools: &[(&str, &str)]) -> AgentMessage {
-        Message::assistant(AssistantMessage {
+        let message = Message::assistant(AssistantMessage {
             duration_ms: None,
             thinking_level: None,
             content: tools
@@ -429,7 +450,7 @@ mod tests {
                     ContentBlock::ToolCall(ToolCall::new(
                         index.to_string(),
                         *name,
-                        json!({"path": path}),
+                        raw_json(&json!({"path": path})),
                     ))
                 })
                 .collect(),
@@ -447,8 +468,8 @@ mod tests {
             raw_stop_reason: None,
             end_turn: None,
             timestamp_ms: 0,
-        })
-        .into()
+        });
+        AgentMessage::from_message(message).unwrap()
     }
 
     #[test]
@@ -507,12 +528,12 @@ Keep each section concise. Preserve exact file paths, function names, and error 
 
     #[test]
     fn file_tracking_carries_previous_checkpoint_and_excludes_retained_tail() {
-        let previous = SessionRecord {
+        let previous = Arc::new(pi_session::SessionRecord {
             id: "checkpoint".to_string(),
             seq: 0,
             parent_id: None,
             timestamp_ms: 0,
-            entry: SessionEntry::Compaction(CompactionEntry {
+            entry: Arc::new(SessionEntry::Compaction(CompactionEntry {
                 first_kept_entry_id: None,
                 from_hook: None,
                 system_message: None,
@@ -520,13 +541,14 @@ Keep each section concise. Preserve exact file paths, function names, and error 
                 summary: "previous".to_string(),
                 retained_tail: Vec::new(),
                 tokens_before: 1_000,
-                details: Some(json!({
+                details: Some(raw_json(&json!({
                     "readFiles": ["README.md", "src/lib.rs"],
                     "modifiedFiles": ["Cargo.toml"],
-                })),
+                }))),
                 usage: None,
-            }),
-        };
+            })),
+            raw: None,
+        });
         let mut preparation = CompactionPreparation {
             first_kept_entry_id: None,
             messages_to_summarize: vec![calls(&[
@@ -549,7 +571,7 @@ Keep each section concise. Preserve exact file paths, function names, and error 
             .unwrap();
 
         assert_eq!(
-            details,
+            json_value(&details),
             json!({
                 "readFiles": ["README.md", "docs/guide.md"],
                 "modifiedFiles": ["Cargo.toml", "src/lib.rs", "src/new.rs"],
@@ -577,7 +599,7 @@ Keep each section concise. Preserve exact file paths, function names, and error 
             first_kept_entry_id: None,
             messages_to_summarize: vec![
                 calls(&[("read", ""), ("write", "direct.rs")]),
-                AgentMessage::custom(json!({
+                AgentMessage::custom(raw_json(&json!({
                     "role":"toolResult", "toolCallId":"script", "toolName":"codemode",
                     "content":[{"type":"text", "text":"done"}], "isError":false, "timestamp":0,
                     "nestedCalls":{"calls":[
@@ -589,7 +611,7 @@ Keep each section concise. Preserve exact file paths, function names, and error 
                         {"name":"read", "arguments":{"path":42}},
                         {"name":"lookup", "arguments":{"path":"not-a-file"}}
                     ]}
-                }))
+                })))
                 .unwrap(),
             ],
             turn_prefix_messages: Vec::new(),
@@ -602,11 +624,14 @@ Keep each section concise. Preserve exact file paths, function names, and error 
         };
         CodingCompactionPolicy.prepare(&[], &mut preparation);
         let mut summary = "checkpoint".to_string();
+        let details = CodingCompactionPolicy
+            .finalize(&preparation, &mut summary)
+            .unwrap();
         assert_eq!(
-            CodingCompactionPolicy.finalize(&preparation, &mut summary),
-            Some(json!({
+            json_value(&details),
+            json!({
                 "readFiles":["nested.md"], "modifiedFiles":["changed.rs", "created.rs", "direct.rs"]
-            }))
+            })
         );
         assert_eq!(
             summary,
@@ -635,16 +660,17 @@ Keep each section concise. Preserve exact file paths, function names, and error 
             let path = directory.path().join("session.jsonl");
             let store = SessionStore::create(&path, SessionHeader::new("oracle", directory.path()))
                 .unwrap();
-            let records: Vec<SessionRecord> =
-                serde_json::from_value(case["rustEntries"].clone()).unwrap();
-            for mut record in records {
-                if let SessionEntry::Message(message) = &mut record.entry
+            let records: Vec<SharedSessionRecord> = from_json_value(&case["rustEntries"]);
+            for record in records {
+                let mut record =
+                    Arc::try_unwrap(record).expect("fixture record must be uniquely owned");
+                if let SessionEntry::Message(message) = Arc::make_mut(&mut record.entry)
                     && message.message.role() == "assistant"
                 {
                     let mut value = serde_json::to_value(&message.message).unwrap();
                     value["provider"] = json!("scripted");
                     value["model"] = json!("test");
-                    message.message = AgentMessage::custom(value).unwrap();
+                    message.message = AgentMessage::custom(raw_json(&value)).unwrap();
                 }
                 store
                     .append_entry(record.provisioned(), pi_session::MAIN_LANE)
@@ -684,7 +710,7 @@ Keep each section concise. Preserve exact file paths, function names, and error 
                 summary["firstKeptEntryId"].as_str()
             );
             assert_eq!(result.summary, summary["summary"], "{}", case["name"]);
-            assert_eq!(result.details.unwrap(), summary["details"]);
+            assert_eq!(json_value(&result.details.unwrap()), summary["details"]);
             let requests = provider.requests();
             assert_eq!(requests.len(), expected_requests.len());
             for (request, expected) in requests.iter().zip(expected_requests) {
@@ -717,10 +743,10 @@ Keep each section concise. Preserve exact file paths, function names, and error 
         store
             .append_message(calls(&[("read", "over-budget.md")]))
             .unwrap();
-        store.append_message(AgentMessage::custom(json!({
+        store.append_message(AgentMessage::custom(raw_json(&json!({
             "role":"toolResult", "toolCallId":"0", "toolName":"read", "content":[{"type":"text","text":"result"}],
             "isError":false, "timestamp":1,
-        })).unwrap()).unwrap();
+        }))).unwrap()).unwrap();
         store
             .append_message(Message::User(pi_core::UserMessage::text("new", 2)))
             .unwrap();
@@ -756,14 +782,14 @@ Keep each section concise. Preserve exact file paths, function names, and error 
         let summary = document
             .entries
             .iter()
-            .find_map(|record| match &record.entry {
+            .find_map(|record| match &*record.entry {
                 SessionEntry::BranchSummary(summary) => Some(summary),
                 _ => None,
             })
             .unwrap();
         assert_eq!(
-            summary.details,
-            Some(json!({"readFiles":["over-budget.md"],"modifiedFiles":[]}))
+            json_value(summary.details.as_ref().unwrap()),
+            json!({"readFiles":["over-budget.md"],"modifiedFiles":[]})
         );
         let requests = provider.requests();
         let Message::User(prompt) = &requests.last().unwrap().messages[0] else {
@@ -795,7 +821,7 @@ Keep each section concise. Preserve exact file paths, function names, and error 
             ScriptedTurn::ToolCalls(vec![ToolCall::new(
                 "read-context",
                 "read",
-                json!({"path":"context.txt"}),
+                raw_json(&json!({"path":"context.txt"})),
             )]),
             ScriptedTurn::Text("branch answer".to_string()),
             ScriptedTurn::Text("branch checkpoint".to_string()),
@@ -831,14 +857,14 @@ Keep each section concise. Preserve exact file paths, function names, and error 
         let summary = document
             .entries
             .iter()
-            .find_map(|record| match &record.entry {
+            .find_map(|record| match &*record.entry {
                 SessionEntry::BranchSummary(summary) => Some(summary),
                 _ => None,
             })
             .unwrap();
         assert_eq!(
-            summary.details,
-            Some(json!({"readFiles":["context.txt"], "modifiedFiles":[]}))
+            json_value(summary.details.as_ref().unwrap()),
+            json!({"readFiles":["context.txt"], "modifiedFiles":[]})
         );
         assert_eq!(
             summary.summary,
@@ -869,7 +895,7 @@ Keep each section concise. Preserve exact file paths, function names, and error 
             ScriptedTurn::ToolCalls(vec![ToolCall::new(
                 "read-context",
                 "read",
-                json!({"path":"context.txt"}),
+                raw_json(&json!({"path":"context.txt"})),
             )]),
             ScriptedTurn::Text("Read the context and completed the work.".to_string()),
             ScriptedTurn::Text("Summary of the completed work.".to_string()),
@@ -907,8 +933,8 @@ Keep each section concise. Preserve exact file paths, function names, and error 
         let compacted = session.compact(None).await.unwrap();
 
         assert_eq!(
-            compacted.details,
-            Some(json!({ "readFiles": ["context.txt"], "modifiedFiles": [] }))
+            json_value(compacted.details.as_ref().unwrap()),
+            json!({ "readFiles": ["context.txt"], "modifiedFiles": [] })
         );
         assert!(
             compacted

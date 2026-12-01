@@ -8,6 +8,7 @@ use pi_plugin::{
 };
 
 use crate::execution::{HermesRunLease, HermesRunState, HermesRuns};
+use crate::parse_json;
 
 pub(crate) struct HermesReviewPlugin {
     runs: Arc<HermesRuns>,
@@ -94,7 +95,11 @@ impl Plugin for HermesReviewPlugin {
                 .review
                 .as_ref()
                 .expect("private review state")
-                .observe_read(&event.tool_call.name, event.validated_args);
+                .observe_read(
+                    &event.tool_call.name,
+                    parse_json(&event.validated_args)
+                        .map_err(|error| PluginError::Failure(error.to_string()))?,
+                );
         }
         Ok(ToolResultPatch::default())
     }

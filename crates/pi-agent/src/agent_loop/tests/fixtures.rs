@@ -15,11 +15,77 @@ use pi_plugin::{
     ToolResultPatch, ToolUpdateSink,
 };
 use pi_telemetry::TelemetryContext;
-use serde_json::{Value, json};
+pub use pi_test_support::{RawValueExt, raw_json};
+use pi_test_support::{raw_json_member, raw_json_value};
+pub use serde_json::value::RawValue;
 use tokio::sync::Notify;
 
 use super::super::*;
 use crate::EventError;
+
+pub fn value_arguments(value: &str) -> Arc<RawValue> {
+    raw_json_value(&serde_json::json!({ "value": value }))
+}
+
+pub fn object_member(input: &Arc<RawValue>, expected: &str) -> Result<Arc<RawValue>, ToolError> {
+    raw_json_member(input, expected)
+        .map_err(|error| ToolError::InvalidArguments(error.to_string()))?
+        .ok_or_else(|| ToolError::InvalidArguments(format!("{expected} is required")))
+}
+
+pub fn value_member(input: &Arc<RawValue>) -> Result<Arc<RawValue>, ToolError> {
+    object_member(input, "value")
+}
+
+pub fn string_member(input: &Arc<RawValue>, name: &str) -> Result<String, ToolError> {
+    let value = object_member(input, name)?;
+    serde_json::from_str(value.get())
+        .map_err(|error| ToolError::InvalidArguments(error.to_string()))
+}
+
+pub fn string_value(input: &Arc<RawValue>) -> Result<String, ToolError> {
+    let value = value_member(input)?;
+    serde_json::from_str(value.get())
+        .map_err(|error| ToolError::InvalidArguments(error.to_string()))
+}
+
+pub fn scalar_value_text(input: &Arc<RawValue>) -> Result<String, ToolError> {
+    let value = value_member(input)?;
+    Ok(serde_json::from_str::<String>(value.get()).unwrap_or_else(|_| value.get().to_owned()))
+}
+
+pub fn documents_wire_eq(left: &[Arc<RawValue>], right: &[Arc<RawValue>]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .all(|(left, right)| left.wire_eq(right))
+}
+
+pub fn edit_arguments(old_text: &str, new_text: &str) -> Arc<RawValue> {
+    raw_json_value(&serde_json::json!({
+        "edits": [{ "oldText": old_text, "newText": new_text }]
+    }))
+}
+
+pub fn decoded_edits(input: &Arc<RawValue>) -> Result<Vec<(String, String)>, ToolError> {
+    let input: serde_json::Value = serde_json::from_str(input.get())
+        .map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
+    input["edits"]
+        .as_array()
+        .ok_or_else(|| ToolError::InvalidArguments("edits must be an array".into()))?
+        .iter()
+        .map(|edit| {
+            let old_text = edit["oldText"]
+                .as_str()
+                .ok_or_else(|| ToolError::InvalidArguments("oldText must be a string".into()))?;
+            let new_text = edit["newText"]
+                .as_str()
+                .ok_or_else(|| ToolError::InvalidArguments("newText must be a string".into()))?;
+            Ok((old_text.to_owned(), new_text.to_owned()))
+        })
+        .collect()
+}
 
 pub fn user(text: &str) -> Message {
     Message::User(UserMessage::text(text, 1))
@@ -118,7 +184,7 @@ pub fn calls(values: &[&str]) -> AssistantMessage {
                 ToolCall::new(
                     format!("tool-{}", index + 1),
                     "echo",
-                    json!({"value": value}),
+                    value_arguments(value),
                 )
             })
             .collect(),
@@ -385,8 +451,8 @@ impl Plugin for Hooks {
 
 #[derive(Default)]
 pub struct ToolProbe {
-    pub executions: Mutex<Vec<Value>>,
-    pub validations: Mutex<Vec<Value>>,
+    pub executions: Mutex<Vec<Arc<RawValue>>>,
+    pub validations: Mutex<Vec<Arc<RawValue>>>,
     pub trace: Mutex<Vec<String>>,
     pub release_first: Notify,
 }
@@ -422,35 +488,31 @@ impl Tool for EchoTool {
             name: self.name.to_string(),
             label: self.name.to_string(),
             description: "Echo tool".to_string(),
-            parameters: json!({"type": "object", "properties": {"value": {"type": "string"}}, "required": ["value"]}),
+            parameters: raw_json(
+                r#"{"type":"object","properties":{"value":{"type":"string"}},"required":["value"]}"#,
+            ),
             execution_mode: self.mode,
             prompt_snippet: None,
             prompt_guidelines: Vec::new(),
         }
     }
 
-    fn validate_arguments(&self, input: &Value) -> Result<(), ToolError> {
+    fn validate_arguments(&self, input: &Arc<RawValue>) -> Result<(), ToolError> {
         self.probe.validations.lock().unwrap().push(input.clone());
-        if input.get("value").is_some_and(Value::is_string) {
-            Ok(())
-        } else {
-            Err(ToolError::InvalidArguments(
-                "value must be a string".to_string(),
-            ))
-        }
+        string_value(input)
+            .map(drop)
+            .map_err(|_| ToolError::InvalidArguments("value must be a string".to_string()))
     }
 
     async fn execute(
         &self,
         _context: ToolContext,
         _id: ToolCallId,
-        input: Value,
+        input: Arc<RawValue>,
         _updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
         self.probe.executions.lock().unwrap().push(input.clone());
-        let value = input["value"]
-            .as_str()
-            .map_or_else(|| input["value"].to_string(), str::to_string);
+        let value = scalar_value_text(&input)?;
         self.probe
             .trace
             .lock()

@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use serde_json::Value;
+use serde_json::value::RawValue;
 
 use super::capabilities::{
     ContextParts, ModelsContext, PluginContextEpoch, PluginContextHandle, SessionContext, UiContext,
@@ -112,9 +112,9 @@ impl ProviderPluginContext {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct BeforeProviderRequestEvent {
-    pub payload: Value,
+    pub payload: Arc<RawValue>,
 }
 
 /// Final provider HTTP headers immediately before transport dispatch.
@@ -274,7 +274,7 @@ pub trait ProviderPlugin: Send + Sync {
         &self,
         _context: ProviderPluginContext,
         _event: BeforeProviderRequestEvent,
-    ) -> std::result::Result<Option<Value>, PluginError> {
+    ) -> std::result::Result<Option<Arc<RawValue>>, PluginError> {
         Ok(None)
     }
 
@@ -376,8 +376,8 @@ impl ProviderPluginDriver {
         model_id: &ModelId,
         cwd: &std::path::Path,
         signal: &AbortSignal,
-        mut payload: Value,
-    ) -> std::result::Result<Value, PluginError> {
+        mut payload: Arc<RawValue>,
+    ) -> std::result::Result<Arc<RawValue>, PluginError> {
         for registered in &self.plugins {
             let context = self.context_epoch.context();
             let event = BeforeProviderRequestEvent {
@@ -524,6 +524,7 @@ impl ProviderPluginDriver {
 mod tests {
     use super::*;
     use crate::{AbortSignal, ModelId, ProviderError, ProviderRequest, ProviderStream};
+    use pi_core::json::parse_raw_value;
     use std::sync::Mutex;
 
     struct TestProvider(&'static str);
@@ -621,10 +622,15 @@ mod tests {
             &self,
             _context: ProviderPluginContext,
             event: BeforeProviderRequestEvent,
-        ) -> std::result::Result<Option<Value>, PluginError> {
-            let mut payload = event.payload;
-            payload[self.field] = Value::String(self.id.to_string());
-            Ok(Some(payload))
+        ) -> std::result::Result<Option<Arc<RawValue>>, PluginError> {
+            let mut payload = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(
+                event.payload.get(),
+            )
+            .map_err(|error| PluginError::Registration(error.to_string()))?;
+            payload.insert(self.field.into(), serde_json::Value::String(self.id.into()));
+            let encoded = serde_json::to_vec(&payload)
+                .map_err(|error| PluginError::Registration(error.to_string()))?;
+            Ok(Some(parse_raw_value(&encoded)?))
         }
     }
 
@@ -638,7 +644,7 @@ mod tests {
             &self,
             _context: ProviderPluginContext,
             _event: BeforeProviderRequestEvent,
-        ) -> std::result::Result<Option<Value>, PluginError> {
+        ) -> std::result::Result<Option<Arc<RawValue>>, PluginError> {
             Err(PluginError::Registration("intentional failure".to_string()))
         }
     }
@@ -810,19 +816,16 @@ mod tests {
                 &ModelId::new("model"),
                 std::path::Path::new("/project"),
                 &signal,
-                serde_json::json!({ "existing": true }),
+                parse_raw_value(br#"{ "existing": true }"#).unwrap(),
             )
             .await
             .unwrap();
 
-        assert_eq!(
-            payload,
-            serde_json::json!({
-                "existing": true,
-                "first": "first",
-                "second": "second"
-            })
-        );
+        assert!(crate::raw_codec::document_eq(
+            &payload,
+            &parse_raw_value(r#"{"existing":true,"first":"first","second":"second"}"#.as_bytes())
+                .unwrap()
+        ));
     }
 
     #[tokio::test]
@@ -848,15 +851,15 @@ mod tests {
                 &ModelId::new("model"),
                 std::path::Path::new("/workspace"),
                 &signal,
-                serde_json::json!({}),
+                parse_raw_value(b"{}").unwrap(),
             )
             .await
             .unwrap();
 
-        assert_eq!(
-            payload,
-            serde_json::json!({"first": "first", "second": "second"})
-        );
+        assert!(crate::raw_codec::document_eq(
+            &payload,
+            &parse_raw_value(r#"{"first":"first","second":"second"}"#.as_bytes()).unwrap()
+        ));
         assert!(driver.diagnostics().iter().any(|diagnostic| {
             diagnostic.plugin_id == PluginId::new("failing")
                 && diagnostic.hook == ProviderHook::BeforeProviderRequest.into()

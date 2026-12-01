@@ -5,6 +5,7 @@ mod oracle_tests;
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use pi_core::WorkspaceSnapshot;
 use pi_runtime::{
@@ -12,9 +13,24 @@ use pi_runtime::{
     SystemPromptRenderer,
 };
 use pi_utils::path::slash_path;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::value::RawValue;
 
 use crate::resources::{ResourceLoaderOptions, load_resources};
+
+fn parse_json<T: DeserializeOwned>(raw: &RawValue) -> Result<T, String> {
+    let mut deserializer = serde_json::Deserializer::from_str(raw.get());
+    deserializer.disable_recursion_limit();
+    let value = T::deserialize(&mut deserializer).map_err(|error| error.to_string())?;
+    deserializer.end().map_err(|error| error.to_string())?;
+    Ok(value)
+}
+
+fn raw_json<T: Serialize>(value: &T) -> Result<Arc<RawValue>, String> {
+    serde_json::value::to_raw_value(value)
+        .map(Arc::from)
+        .map_err(|error| error.to_string())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ContextFile {
@@ -361,7 +377,7 @@ impl SystemPromptFactory for CodingSystemPrompt {
             let loaded = load_resources(&resources);
             diagnostics.extend(loaded.diagnostics.clone());
             loaded.apply_to_prompt(&mut options);
-            Some(serde_json::to_value(resources).map_err(|error| error.to_string())?)
+            Some(raw_json(&resources)?)
         } else {
             None
         };
@@ -413,10 +429,9 @@ impl SystemPromptRenderer for CodingPromptRenderer {
     fn render_options(
         &self,
         context: PromptContext<'_>,
-        options: &serde_json::Value,
+        options: &Arc<RawValue>,
     ) -> Result<PromptOutput, String> {
-        let mut options: BuildSystemPromptOptions =
-            serde_json::from_value(options.clone()).map_err(|error| error.to_string())?;
+        let mut options: BuildSystemPromptOptions = parse_json(options)?;
         options.hidden_tools = context.hidden_tools.to_vec();
         render_options(options)
     }
@@ -424,22 +439,21 @@ impl SystemPromptRenderer for CodingPromptRenderer {
     fn render_selected_options(
         &self,
         context: PromptContext<'_>,
-        options: &serde_json::Value,
+        options: &Arc<RawValue>,
     ) -> Result<PromptOutput, String> {
-        let mut options: BuildSystemPromptOptions =
-            serde_json::from_value(options.clone()).map_err(|error| error.to_string())?;
+        let mut options: BuildSystemPromptOptions = parse_json(options)?;
         options.selected_tools = context.selected_tools.to_vec();
         options.hidden_tools = context.hidden_tools.to_vec();
         render_options(options)
     }
 
-    fn force_options(&self, options: &serde_json::Value, text: &str) -> Option<serde_json::Value> {
-        let mut options = options.clone();
+    fn force_options(&self, options: &Arc<RawValue>, text: &str) -> Option<Arc<RawValue>> {
+        let mut options = parse_json::<serde_json::Value>(options).ok()?;
         options.as_object_mut()?.insert(
             "forceSystemPrompt".into(),
             serde_json::Value::String(text.into()),
         );
-        Some(options)
+        raw_json(&options).ok()
     }
 }
 
@@ -459,12 +473,13 @@ fn render_options(options: BuildSystemPromptOptions) -> Result<PromptOutput, Str
         active_tools: Some(options.selected_tools.clone()),
         forced: options.force_system_prompt.is_some(),
         contributions: skills.contributions,
-        options: Some(serde_json::to_value(options).map_err(|error| error.to_string())?),
+        options: Some(raw_json(&options)?),
     })
 }
 
 #[cfg(test)]
 mod generation_tests {
+    use crate::test_support::{json_value, raw_json as test_raw_json};
     use pi_agent::AgentOptions;
     use pi_core::{Message, SystemMessage};
     use pi_runtime::PiRuntime;
@@ -731,7 +746,7 @@ mod generation_tests {
             .build()
             .unwrap();
         assert_eq!(
-            runtime.prompt_options().unwrap()["hiddenTools"],
+            json_value(&runtime.prompt_options().unwrap())["hiddenTools"],
             serde_json::json!(["read"])
         );
 
@@ -798,20 +813,20 @@ mod generation_tests {
         assert!(prompt.contains("global addendum"));
         assert!(!prompt.contains("untrusted project prompt"));
         assert!(prompt.contains(&format!("<cwd>\n{}\n</cwd>", cwd.display())));
-        let options = runtime.prompt_options().unwrap();
+        let options = json_value(&runtime.prompt_options().unwrap());
         assert_eq!(options["selectedTools"], serde_json::json!(["read"]));
         assert_eq!(options["cwd"], serde_json::json!(cwd));
         let mut edited_options = options;
         edited_options["selectedTools"] = serde_json::json!(["write", "read", "write", "missing"]);
         let edited_prompt = runtime
             .agent()
-            .render_system_prompt_options(edited_options)
+            .render_system_prompt_options(test_raw_json(&edited_options))
             .unwrap();
         assert!(edited_prompt.find("- read:").unwrap() < edited_prompt.find("- write:").unwrap());
         assert_eq!(edited_prompt.matches("- write:").count(), 1);
         assert_eq!(runtime.active_tools(), ["read"]);
         assert_eq!(
-            runtime.resource_options().unwrap()["cwd"],
+            json_value(&runtime.resource_options().unwrap())["cwd"],
             serde_json::json!(cwd)
         );
         assert!(runtime.resource_diagnostics().is_empty());
@@ -824,7 +839,7 @@ mod generation_tests {
         assert!(prompt.contains("original project rules"));
         assert!(!prompt.contains("updated project rules"));
         assert_eq!(
-            runtime.prompt_options().unwrap()["selectedTools"],
+            json_value(&runtime.prompt_options().unwrap())["selectedTools"],
             serde_json::json!(["write"])
         );
 

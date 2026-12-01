@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::json_value;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use pi_coding::{Config, Features, Pi};
@@ -610,9 +611,8 @@ async fn typed_catalog_classification_and_usage_use_registered_routing() {
             assert_eq!(request.body["questions"]["approved"]["type"], "noul");
         }
     }
-    let calls = result.details.as_ref().unwrap()["calls"]
-        .as_array()
-        .unwrap();
+    let details = json_value(result.details.as_ref().unwrap());
+    let calls = details["calls"].as_array().unwrap();
     assert_eq!(calls.len(), 2);
     for call in calls {
         assert_eq!(call["name"], "models.classify");
@@ -632,7 +632,7 @@ async fn typed_catalog_classification_and_usage_use_registered_routing() {
     let tool_results = history
         .entries
         .iter()
-        .filter_map(|record| match &record.entry {
+        .filter_map(|record| match &*record.entry {
             SessionEntry::Message(message) => match message.message.as_standard() {
                 Some(Message::ToolResult(result)) => Some(result),
                 _ => None,
@@ -778,7 +778,10 @@ async fn validation_rejects_before_remote_calls_and_unshown_images_have_a_remind
         ])
     );
     assert!(fixture.state.requests.lock().unwrap().is_empty());
-    assert_eq!(result.details.as_ref().unwrap()["calls"], json!([]));
+    assert_eq!(
+        json_value(result.details.as_ref().unwrap())["calls"],
+        json!([])
+    );
     let reminder = fixture
         .run(
             r#"
@@ -861,7 +864,8 @@ async fn returning_or_exiting_cancels_started_unawaited_model_calls() {
         assert!(!result.is_error, "{}", output(&result));
         assert_eq!(fixture.state.requests.lock().unwrap().len(), 2);
         assert_eq!(fixture.state.peak.load(Ordering::Acquire), 2);
-        let statuses = result.details.as_ref().unwrap()["calls"]
+        let details = json_value(result.details.as_ref().unwrap());
+        let statuses = details["calls"]
             .as_array()
             .unwrap()
             .iter()

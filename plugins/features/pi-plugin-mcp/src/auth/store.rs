@@ -152,6 +152,7 @@ impl StoredTokenRecord {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct StoredCredentialsRecord {
     client_id: String,
     token_response: Option<StoredTokenRecord>,
@@ -225,6 +226,7 @@ impl StoredCredentialsRecord {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct StoredAuthorizationRecord {
     pkce_verifier: SecretString,
     csrf_token: SecretString,
@@ -280,12 +282,24 @@ impl Default for AuthDocument {
 }
 
 impl AuthDocument {
+    pub(super) fn parse(bytes: &[u8]) -> Result<Self, serde_json::Error> {
+        let document: Self = serde_json::from_slice(bytes)?;
+        if document.has_current_version() {
+            Ok(document)
+        } else {
+            Err(<serde_json::Error as serde::de::Error>::custom(
+                "unsupported MCP credential document version",
+            ))
+        }
+    }
+
     pub(super) fn has_current_version(&self) -> bool {
         self.version == STORE_VERSION
     }
 }
 
 #[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct ServerAuthState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) credentials: Option<StoredCredentialsRecord>,
@@ -355,6 +369,52 @@ pub(super) const LATEST_DOCUMENT: &str = r#"{
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credential_document_rejects_missing_version() {
+        assert!(AuthDocument::parse(br#"{"servers":{}}"#).is_err());
+    }
+
+    #[test]
+    fn credential_document_rejects_non_v1_version() {
+        for version in [0, 2, u32::MAX] {
+            let raw = format!(r#"{{"version":{version},"servers":{{}}}}"#);
+            assert!(AuthDocument::parse(raw.as_bytes()).is_err(), "{version}");
+        }
+    }
+
+    #[test]
+    fn credential_document_rejects_unversioned_or_foreign_shapes() {
+        for raw in [
+            r#"{}"#,
+            r#"{"version":1,"servers":{},"foreign":true}"#,
+            r#"{"version":1,"servers":{"server":{"foreign":true}}}"#,
+            r#"{"version":1,"servers":{"server":{"credentials":{"client_id":"id","foreign":true}}}}"#,
+            r#"{"version":1,"servers":{"server":{"pending":{"state":{"pkce_verifier":"p","csrf_token":"c","created_at":1,"foreign":true}}}}}"#,
+        ] {
+            assert!(AuthDocument::parse(raw.as_bytes()).is_err(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn credential_document_v1_golden_round_trip_preserves_vendor_fields_and_pending_state() {
+        let document = AuthDocument::parse(LATEST_DOCUMENT.as_bytes()).unwrap();
+        let encoded = serde_json::to_vec_pretty(&document).unwrap();
+        let decoded = AuthDocument::parse(&encoded).unwrap();
+        let encoded_again = serde_json::to_vec_pretty(&decoded).unwrap();
+        assert_eq!(encoded, encoded_again);
+        let text = String::from_utf8(encoded).unwrap();
+        assert!(text.find("vendor_z").unwrap() < text.find("vendor_a").unwrap());
+        assert!(text.contains("pkce_verifier"));
+        assert!(text.contains("requested_scopes"));
+    }
+
+    #[test]
+    fn credential_document_version_one_round_trips_without_rmcp_projection() {
+        let document = AuthDocument::parse(LATEST_DOCUMENT.as_bytes()).unwrap();
+        let encoded = serde_json::to_vec(&document).unwrap();
+        assert!(AuthDocument::parse(&encoded).unwrap().has_current_version());
+    }
 
     #[test]
     fn latest_document_preserves_raw_vendor_values_and_order() {

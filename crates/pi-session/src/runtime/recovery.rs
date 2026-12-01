@@ -65,7 +65,7 @@ impl SessionRecoveryPlan {
         store: &SessionStore,
     ) -> Result<crate::RestoredSessionConfiguration, SessionError> {
         let mut active_tools = store.selected_active_tools()?;
-        let header = store.header_with_max_depth(crate::history::SESSION_JSON_MAX_DEPTH)?;
+        let header = store.header();
         let mut historical_selected_tool_names = header.initial_active_tools()?.unwrap_or_default();
         // The existing typed query filters before cloning: no message payloads
         // or complete document snapshots are needed for this policy preview.

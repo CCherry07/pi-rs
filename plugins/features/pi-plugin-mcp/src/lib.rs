@@ -13,26 +13,26 @@ pub mod config;
 mod credential_watch;
 mod diagnostics;
 mod directory;
+mod discovery;
+#[cfg(test)]
+mod discovery_cutover_tests;
 mod http_client;
+#[cfg(test)]
 mod http_transport;
 mod library;
 mod login;
 mod naming;
 mod output_schema;
-#[allow(dead_code)] // Prepared privately for the Task 11 pi-owned MCP cutover.
 mod peer;
 mod plugin;
 mod policy;
-#[allow(dead_code)] // Prepared privately for the Task 11 pi-owned MCP cutover.
 mod protocol;
 mod resources;
 mod result;
-#[allow(dead_code)] // Prepared privately for the Task 11 pi-owned MCP cutover.
 mod service;
-#[allow(dead_code)] // Prepared privately for the Task 11 pi-owned MCP cutover.
 mod subscription;
-#[allow(dead_code)] // Prepared privately for the Task 11 pi-owned MCP cutover.
 mod transport;
+mod wire;
 
 mod supervisor;
 

@@ -3278,8 +3278,6 @@ dependencies = [
  "indexmap 2.14.0",
  "serde",
  "serde_json",
- "serde_stacker",
- "struson",
  "thiserror 2.0.20",
  "time",
  "tokio",
@@ -3358,6 +3356,7 @@ dependencies = [
  "pi-utils",
  "serde",
  "serde_json",
+ "serde_stacker",
  "thiserror 2.0.20",
  "tokio",
  "uuid",
@@ -3512,6 +3511,7 @@ dependencies = [
  "ryu-js",
  "serde",
  "serde_json",
+ "serde_stacker",
  "tempfile",
  "tokio",
 ]
@@ -3934,6 +3934,7 @@ dependencies = [
  "pi-utils",
  "serde",
  "serde_json",
+ "serde_stacker",
  "sha2",
  "tempfile",
  "tokio",
@@ -4022,6 +4023,7 @@ dependencies = [
  "pi-core",
  "pi-plugin",
  "reqwest 0.12.28",
+ "serde",
  "serde_json",
  "thiserror 2.0.20",
  "tokio",
@@ -4043,6 +4045,7 @@ dependencies = [
  "rustix 1.1.4",
  "serde",
  "serde_json",
+ "serde_stacker",
  "tempfile",
  "time",
  "tokio",
@@ -4104,6 +4107,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "serde_stacker",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
@@ -4151,6 +4155,7 @@ dependencies = [
  "pi-core",
  "pi-plugin",
  "pi-utils",
+ "serde",
  "serde_json",
  "tokio",
 ]
@@ -5488,15 +5493,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
-]
-
-[[package]]
-name = "struson"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "60403e492d4ad35ffec98a0f4a2e8a3c67220a10ffc3e8503fc0c2206241af22"
-dependencies = [
- "thiserror 2.0.20",
 ]
 
 [[package]]

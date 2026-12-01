@@ -19,7 +19,8 @@ pi-telemetry.workspace = true
 pi-utils.workspace = true
 regex = "1"
 serde.workspace = true
-serde_json = { workspace = true, features = ["raw_value"] }
+serde_json = { workspace = true, features = ["raw_value", "unbounded_depth"] }
+serde_stacker.workspace = true
 thiserror.workspace = true
 tempfile = "3.21.0"
 tokio.workspace = true

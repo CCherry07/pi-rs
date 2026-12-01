@@ -20,8 +20,10 @@ pub fn resolve_json_schema_sampling_with(
     let Some(ConstrainedSampling::JsonSchema { strict }) = &tool.constrained_sampling else {
         return Ok(None);
     };
+    let parameters: Value = serde_json::from_str(tool.parameters.get())
+        .map_err(|error| format!("invalid tool parameter schema: {error}"))?;
     let converted = if supports {
-        make_strict_json_schema(&tool.parameters, &unsupported)
+        make_strict_json_schema(&parameters, &unsupported)
     } else {
         Err("strict tools are unsupported".into())
     };
@@ -212,7 +214,8 @@ pub fn resolve_grammar_sampling(
             .map(|definition| (format, definition))
     })
     .ok_or_else(|| fail("no supported grammar variant was provided"))?;
-    let schema = &tool.parameters;
+    let schema: Value = serde_json::from_str(tool.parameters.get())
+        .map_err(|error| fail(&format!("invalid tool parameter schema: {error}")))?;
     if schema["type"] != "object" {
         return Err(fail(
             "grammar constrained sampling requires an object parameter schema",

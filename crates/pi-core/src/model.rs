@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::value::RawValue;
 
 use crate::{DeferredHandle, ModelId, ProviderId, Usage, UsageCost};
 
@@ -144,13 +145,13 @@ pub struct ModelPromptCache {
 }
 
 /// Per-thinking-level request body fields; values remain provider-defined JSON.
-pub type ModelSamplingParamsByThinkingLevel = BTreeMap<String, BTreeMap<String, Value>>;
+pub type ModelSamplingParamsByThinkingLevel = BTreeMap<String, BTreeMap<String, Arc<RawValue>>>;
 
 /// Immutable model metadata contributed by a provider/catalog plugin.
 ///
 /// Routing credentials and resolved headers deliberately stay inside the
 /// provider adapter; snapshots are safe to expose to selectors and sessions.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelSpec {
     pub provider: ProviderId,
@@ -171,11 +172,35 @@ pub struct ModelSpec {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub thinking_level_map: BTreeMap<String, Option<String>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub sampling_params: BTreeMap<String, Value>,
+    pub sampling_params: BTreeMap<String, Arc<RawValue>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sampling_params_by_thinking_level: Option<ModelSamplingParamsByThinkingLevel>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub compat: Option<Value>,
+    pub compat: Option<Arc<RawValue>>,
+}
+
+impl PartialEq for ModelSpec {
+    fn eq(&self, other: &Self) -> bool {
+        self.provider == other.provider
+            && self.id == other.id
+            && self.name == other.name
+            && self.api == other.api
+            && self.base_url == other.base_url
+            && self.reasoning == other.reasoning
+            && self.input == other.input
+            && self.input_limits == other.input_limits
+            && self.prompt_cache == other.prompt_cache
+            && self.cost == other.cost
+            && self.context_window == other.context_window
+            && self.max_tokens == other.max_tokens
+            && self.thinking_level_map == other.thinking_level_map
+            && document_map_eq(&self.sampling_params, &other.sampling_params)
+            && option_nested_document_map_eq(
+                &self.sampling_params_by_thinking_level,
+                &other.sampling_params_by_thinking_level,
+            )
+            && option_document_eq(&self.compat, &other.compat)
+    }
 }
 
 impl ModelSpec {
@@ -468,7 +493,7 @@ impl std::str::FromStr for ThinkingLevel {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResponseMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -480,11 +505,29 @@ pub struct ResponseMetadata {
     pub timestamp_ms: i64,
     pub response_model: Option<String>,
     pub response_id: Option<String>,
-    pub diagnostics: Option<Vec<Value>>,
+    pub diagnostics: Option<Vec<Arc<RawValue>>>,
     pub deferred: Option<DeferredHandle>,
     pub raw_stop_reason: Option<String>,
     pub end_turn: Option<bool>,
 }
+
+impl PartialEq for ResponseMetadata {
+    fn eq(&self, other: &Self) -> bool {
+        self.provider_thinking_level == other.provider_thinking_level
+            && self.provider == other.provider
+            && self.model == other.model
+            && self.api == other.api
+            && self.timestamp_ms == other.timestamp_ms
+            && self.response_model == other.response_model
+            && self.response_id == other.response_id
+            && option_document_vec_eq(&self.diagnostics, &other.diagnostics)
+            && self.deferred == other.deferred
+            && self.raw_stop_reason == other.raw_stop_reason
+            && self.end_turn == other.end_turn
+    }
+}
+
+impl Eq for ResponseMetadata {}
 
 impl ResponseMetadata {
     pub fn new(
@@ -506,5 +549,60 @@ impl ResponseMetadata {
             raw_stop_reason: None,
             end_turn: None,
         }
+    }
+}
+
+fn option_document_eq(left: &Option<Arc<RawValue>>, right: &Option<Arc<RawValue>>) -> bool {
+    match (left, right) {
+        (Some(left), Some(right)) => left.get() == right.get(),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn option_document_vec_eq(
+    left: &Option<Vec<Arc<RawValue>>>,
+    right: &Option<Vec<Arc<RawValue>>>,
+) -> bool {
+    match (left, right) {
+        (Some(left), Some(right)) => {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right)
+                    .all(|(left, right)| left.get() == right.get())
+        }
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn document_map_eq(
+    left: &BTreeMap<String, Arc<RawValue>>,
+    right: &BTreeMap<String, Arc<RawValue>>,
+) -> bool {
+    left.len() == right.len()
+        && left.iter().all(|(name, left)| {
+            right
+                .get(name)
+                .is_some_and(|right| left.get() == right.get())
+        })
+}
+
+fn option_nested_document_map_eq(
+    left: &Option<ModelSamplingParamsByThinkingLevel>,
+    right: &Option<ModelSamplingParamsByThinkingLevel>,
+) -> bool {
+    match (left, right) {
+        (Some(left), Some(right)) => {
+            left.len() == right.len()
+                && left.iter().all(|(name, left)| {
+                    right
+                        .get(name)
+                        .is_some_and(|right| document_map_eq(left, right))
+                })
+        }
+        (None, None) => true,
+        _ => false,
     }
 }

@@ -643,7 +643,21 @@ async fn post(
         authorized
     });
     if method == "server/discover" {
-        return rejected(400, None);
+        let session = shared.change(|data| {
+            data.snapshot.initializations += 1;
+            let session = format!("session-{}", data.snapshot.initializations);
+            data.common.insert(session.clone(), CommonPhase::default());
+            session
+        });
+        return ([
+            ("mcp-session-id", session),
+            (
+                "mcp-protocol-version",
+                crate::discovery::MCP_PROTOCOL_VERSION.to_owned(),
+            ),
+        ], axum::Json(json!({"jsonrpc":"2.0","id":id,
+            "result":{"resultType":"server","supportedVersions":[crate::discovery::MCP_PROTOCOL_VERSION],
+            "capabilities":{"tools":{}},"_meta":{"io.modelcontextprotocol/serverInfo":{"name":"sse-fixture","version":"1"}}}}))).into_response();
     }
     if method == "initialize" {
         let session = shared.change(|data| {

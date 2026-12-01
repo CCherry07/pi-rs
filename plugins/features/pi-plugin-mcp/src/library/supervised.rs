@@ -145,7 +145,8 @@ impl McpLibrary {
                         inventory
                             .connection
                             .metadata()
-                            .and_then(|info| info.instructions.clone()),
+                            .instructions()
+                            .map(str::to_owned),
                     );
                     connections.push((
                         inventory.connection.clone(),

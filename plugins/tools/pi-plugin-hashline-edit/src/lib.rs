@@ -7,12 +7,12 @@ use async_trait::async_trait;
 use pi_core::{PluginId, ToolCallId, ToolResult, ToolSpec};
 use pi_plugin::{Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
 use pi_tool_support::{
-    MAX_WRITE_BYTES, execution, hashline_tag, invalid, require_str, resolve_to_cwd,
+    MAX_WRITE_BYTES, execution, hashline_tag, invalid, json_value, require_str, resolve_to_cwd,
     snapshot_and_atomic_replace, spec,
 };
 use regex::Regex;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 
 pub struct HashlineEditPlugin;
 pub struct HashlineEditTool;
@@ -78,9 +78,10 @@ impl Tool for HashlineEditTool {
         &self,
         context: ToolContext,
         _id: ToolCallId,
-        input: Value,
+        input: Arc<RawValue>,
         _updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
+        let input = json_value(&input)?;
         context.signal().check().map_err(|_| ToolError::Aborted)?;
         let requested = require_str(&input, "path")?;
         let edits: Vec<EditOp> = serde_json::from_value(
@@ -274,6 +275,7 @@ fn extract_lines(value: Option<&Value>) -> Vec<String> {
 mod tests {
     use super::*;
     use pi_core::AbortHandle;
+    use pi_tool_support::raw_json;
     #[test]
     fn operation_deserializes_known_values_and_rejects_unknown_values() {
         assert_eq!(
@@ -304,7 +306,7 @@ mod tests {
             .execute(
                 ToolContext::standalone(d.path().into(), signal),
                 ToolCallId::new("1"),
-                json!({"path":"a","edits":[{"op":"replace","pos":a,"lines":"ONE"},{"op":"append","pos":c,"lines":["four"]}]}),
+                raw_json(json!({"path":"a","edits":[{"op":"replace","pos":a,"lines":"ONE"},{"op":"append","pos":c,"lines":["four"]}]})),
                 updates,
             )
             .await
@@ -330,7 +332,7 @@ mod tests {
             .execute(
                 ToolContext::standalone(directory.path().into(), signal),
                 ToolCallId::new("stale"),
-                json!({"path":"stale.txt","edits":[{"op":"replace","pos":stale,"lines":"ONE"}]}),
+                raw_json(json!({"path":"stale.txt","edits":[{"op":"replace","pos":stale,"lines":"ONE"}]})),
                 updates,
             )
             .await

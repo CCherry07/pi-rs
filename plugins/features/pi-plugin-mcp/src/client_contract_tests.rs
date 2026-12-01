@@ -2,116 +2,179 @@ use super::*;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use rmcp::model::{
-    CallToolResponse, CallToolResult, ContentBlock as McpContentBlock, NumberOrString,
-    ProgressNotificationParam, ProgressToken, ServerCapabilities, ServerInfo,
-};
-use rmcp::service::RequestContext;
-use rmcp::{RoleServer, ServerHandler, ServiceExt};
-use serde_json::json;
+use pi_core::json::parse_raw_value;
+use serde_json::{Value, json};
 use tokio::sync::Notify;
+
+use crate::peer::McpOutbound;
+use crate::protocol::{McpProtocolCodec, McpRequestId};
+use crate::transport::McpTransportIncoming;
 
 #[derive(Clone, Default)]
 struct RequestProbe {
     cancelled: Arc<Notify>,
 }
 
-impl ServerHandler for RequestProbe {
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
-    }
-
-    #[allow(deprecated)] // This fixture verifies Pi's stable roots contract.
-    async fn call_tool(
-        &self,
-        request: CallToolRequestParams,
-        context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResponse, rmcp::ErrorData> {
-        match request.name.as_ref() {
-            "roots" => {
-                let roots = context.peer.list_roots().await.unwrap();
-                return Ok(CallToolResult::success(vec![McpContentBlock::text(
-                    serde_json::to_string(&roots).unwrap(),
-                )])
-                .into());
-            }
-            "progress" => {
-                let token = context.meta.get_progress_token().unwrap();
-                for step in 1..=5 {
-                    tokio::time::sleep(Duration::from_millis(80)).await;
-                    context
-                        .peer
-                        .notify_progress(
-                            ProgressNotificationParam::new(token.clone(), f64::from(step))
-                                .with_total(5.0)
-                                .with_message(format!("step {step}")),
-                        )
-                        .await
-                        .unwrap();
-                }
-                return Ok(CallToolResult::success(vec![McpContentBlock::text("done")]).into());
-            }
-            "unrelated-progress" => loop {
-                tokio::select! {
-                    () = context.ct.cancelled() => break,
-                    () = tokio::time::sleep(Duration::from_millis(40)) => {
-                        context.peer.notify_progress(ProgressNotificationParam::new(
-                            ProgressToken(NumberOrString::String("unrelated".into())),
-                            1.0,
-                        )).await.unwrap();
-                    }
-                }
-            },
-            _ => context.ct.cancelled().await,
-        }
-        self.cancelled.notify_one();
-        Ok(CallToolResult::success(Vec::new()).into())
-    }
+fn raw(value: Value) -> Arc<RawValue> {
+    parse_raw_value(value.to_string().as_bytes()).unwrap()
 }
 
-async fn memory_server(
-    probe: RequestProbe,
-    policy: McpServerPolicy,
-) -> (Arc<ConnectedServer>, tokio::task::JoinHandle<()>) {
-    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-    let task = tokio::spawn(async move {
-        probe
-            .serve(server_io)
-            .await
-            .unwrap()
-            .waiting()
-            .await
-            .unwrap();
-    });
+async fn memory_server(probe: RequestProbe, policy: McpServerPolicy) -> Arc<ConnectedServer> {
     let handler = McpClientHandler::new(policy.root.as_deref());
-    let service = handler.clone().serve(client_io).await.unwrap();
-    (
-        connected_server("fixture".into(), policy, handler, service),
-        task,
-    )
+    let service = McpService::start(Arc::new(handler.clone()), 16, 16, 16, {
+        move |mut channels, inbound, cancellation| async move {
+            loop {
+                let outbound = tokio::select! {
+                    () = cancellation.cancelled() => return Ok(()),
+                    outbound = channels.data_rx.recv() => outbound,
+                };
+                let Some(McpOutbound::Request {
+                    id,
+                    method,
+                    params,
+                    dispatch,
+                    ..
+                }) = outbound
+                else {
+                    continue;
+                };
+                assert_eq!(method, "tools/call");
+                let params: Value = serde_json::from_str(params.unwrap().get()).unwrap();
+                match params["name"].as_str().unwrap() {
+                    "wait" => {
+                        dispatch.cancelled().await;
+                        probe.cancelled.notify_one();
+                    }
+                    "unrelated-progress" => loop {
+                        tokio::select! {
+                            () = dispatch.cancelled() => {
+                                probe.cancelled.notify_one();
+                                break;
+                            }
+                            () = tokio::time::sleep(Duration::from_millis(40)) => {
+                                send_notification(
+                                    &inbound,
+                                    json!({"jsonrpc":"2.0","method":"notifications/progress","params":{
+                                        "progressToken":"unrelated","progress":1
+                                    }}),
+                                ).await;
+                            }
+                        }
+                    },
+                    "progress" => {
+                        let token: Value = serde_json::from_str(id.raw().get()).unwrap();
+                        for step in 1..=5 {
+                            tokio::time::sleep(Duration::from_millis(80)).await;
+                            send_notification(
+                                &inbound,
+                                json!({"jsonrpc":"2.0","method":"notifications/progress","params":{
+                                    "progressToken":token,"progress":step,"total":5,"message":format!("step {step}")
+                                }}),
+                            ).await;
+                        }
+                        send_response(
+                            &inbound,
+                            id,
+                            json!({
+                                "content":[{"type":"text","text":"done"}]
+                            }),
+                        )
+                        .await;
+                    }
+                    "roots" => {
+                        let request_id = "server-roots";
+                        send_notification(
+                            &inbound,
+                            json!({"jsonrpc":"2.0","id":request_id,"method":"roots/list","params":{}}),
+                        ).await;
+                        let roots = loop {
+                            let Some(outbound) = channels.control_rx.recv().await else {
+                                return Ok(());
+                            };
+                            if let McpOutbound::Response { id, result, .. } = outbound
+                                && id.string_value() == Some(request_id)
+                            {
+                                break result;
+                            }
+                        };
+                        send_response(
+                            &inbound,
+                            id,
+                            json!({
+                                "content":[{"type":"text","text":roots.get()}]
+                            }),
+                        )
+                        .await;
+                    }
+                    name => panic!("unexpected raw test tool {name}"),
+                }
+            }
+        }
+    });
+    let metadata = DiscoveryResult::decode(raw(json!({
+        "resultType":"server",
+        "supportedVersions":["2026-07-28"],
+        "capabilities":{"tools":{}},
+        "instructions":"Protocol contract fixture"
+    })))
+    .unwrap();
+    let connection = connected_transport("fixture".into(), None, metadata, handler, service);
+    ConnectedServer::new(connection, policy)
+}
+
+async fn send_notification(
+    inbound: &tokio::sync::mpsc::Sender<McpTransportIncoming>,
+    value: Value,
+) {
+    let message = McpProtocolCodec::standard()
+        .decode(value.to_string().into_bytes())
+        .unwrap();
+    inbound
+        .send(McpTransportIncoming::unassociated(message))
+        .await
+        .unwrap();
+}
+
+async fn send_response(
+    inbound: &tokio::sync::mpsc::Sender<McpTransportIncoming>,
+    id: McpRequestId,
+    result: Value,
+) {
+    let response = format!(
+        r#"{{"jsonrpc":"2.0","id":{},"result":{}}}"#,
+        id.raw().get(),
+        result
+    );
+    let message = McpProtocolCodec::standard()
+        .decode(response.into_bytes())
+        .unwrap();
+    inbound
+        .send(McpTransportIncoming::associated(message, id))
+        .await
+        .unwrap();
 }
 
 fn tool(server: Arc<ConnectedServer>, name: &str) -> McpTool {
     McpTool::new(
         server,
-        McpToolSpec::new(
-            name.to_owned(),
-            "Protocol contract fixture",
-            Arc::new(serde_json::Map::new()),
-        ),
+        McpToolSpec::decode(raw(json!({
+            "name":name,
+            "description":"Protocol contract fixture",
+            "inputSchema":{"type":"object"}
+        })))
+        .unwrap(),
         format!("mcp__fixture__{name}"),
     )
 }
 
-async fn close_memory_server(server: Arc<ConnectedServer>, task: tokio::task::JoinHandle<()>) {
+async fn close_memory_server(server: Arc<ConnectedServer>) {
     server.connection.close().await.unwrap();
-    task.await.unwrap();
 }
 
 #[tokio::test]
 async fn request_timeout_cancels_the_remote_operation() {
     let probe = RequestProbe::default();
-    let (server, task) = memory_server(
+    let server = memory_server(
         probe.clone(),
         McpServerPolicy {
             timeout: Duration::from_millis(180),
@@ -126,7 +189,7 @@ async fn request_timeout_cancels_the_remote_operation() {
         tool(server.clone(), "wait").execute(
             ToolContext::standalone(PathBuf::from("/tmp"), signal),
             "timeout".into(),
-            json!({}),
+            raw(json!({})),
             updates,
         ),
     )
@@ -136,12 +199,12 @@ async fn request_timeout_cancels_the_remote_operation() {
     tokio::time::timeout(Duration::from_secs(3), probe.cancelled.notified())
         .await
         .unwrap();
-    close_memory_server(server, task).await;
+    close_memory_server(server).await;
 }
 
 #[tokio::test]
 async fn matching_progress_extends_deadline_and_reaches_tool_updates() {
-    let (server, task) = memory_server(
+    let server = memory_server(
         RequestProbe::default(),
         McpServerPolicy {
             timeout: Duration::from_millis(250),
@@ -156,7 +219,7 @@ async fn matching_progress_extends_deadline_and_reaches_tool_updates() {
         tool(server.clone(), "progress").execute(
             ToolContext::standalone(PathBuf::from("/tmp"), signal),
             "progress".into(),
-            json!({}),
+            raw(json!({})),
             updates,
         ),
     )
@@ -173,16 +236,16 @@ async fn matching_progress_extends_deadline_and_reaches_tool_updates() {
         vec![ContentBlock::Text(TextContent::new("step 1"))]
     );
     assert_eq!(
-        first.details,
-        Some(json!({"server":"fixture","tool":"progress"}))
+        serde_json::from_str::<Value>(first.details.unwrap().get()).unwrap(),
+        json!({"server":"fixture","tool":"progress"})
     );
-    close_memory_server(server, task).await;
+    close_memory_server(server).await;
 }
 
 #[tokio::test]
 async fn another_requests_progress_neither_extends_timeout_nor_updates_the_tool() {
     let probe = RequestProbe::default();
-    let (server, task) = memory_server(
+    let server = memory_server(
         probe.clone(),
         McpServerPolicy {
             timeout: Duration::from_millis(180),
@@ -197,7 +260,7 @@ async fn another_requests_progress_neither_extends_timeout_nor_updates_the_tool(
         tool(server.clone(), "unrelated-progress").execute(
             ToolContext::standalone(PathBuf::from("/tmp"), signal),
             "unrelated".into(),
-            json!({}),
+            raw(json!({})),
             updates,
         ),
     )
@@ -208,14 +271,14 @@ async fn another_requests_progress_neither_extends_timeout_nor_updates_the_tool(
     tokio::time::timeout(Duration::from_secs(3), probe.cancelled.notified())
         .await
         .unwrap();
-    close_memory_server(server, task).await;
+    close_memory_server(server).await;
 }
 
 #[tokio::test]
 async fn server_receives_the_session_root_during_a_tool_request() {
     let directory = tempfile::tempdir().unwrap();
     let cwd = directory.path().join("session space");
-    let (server, task) = memory_server(
+    let server = memory_server(
         RequestProbe::default(),
         McpServerPolicy {
             root: Some(cwd.clone()),
@@ -229,7 +292,7 @@ async fn server_receives_the_session_root_during_a_tool_request() {
         .execute(
             ToolContext::standalone(PathBuf::from("/some-other-cwd"), signal),
             "roots".into(),
-            json!({}),
+            raw(json!({})),
             updates,
         )
         .await
@@ -245,7 +308,7 @@ async fn server_receives_the_session_root_during_a_tool_request() {
             "name":"session space"
         }])
     );
-    close_memory_server(server, task).await;
+    close_memory_server(server).await;
 }
 
 async fn http_catalog(
@@ -267,8 +330,12 @@ async fn http_catalog(
             let id = &request["id"];
             if id.is_null() { return http::StatusCode::ACCEPTED.into_response(); }
             let result = match request["method"].as_str().unwrap() {
-                "server/discover" => return axum::Json(json!({"jsonrpc":"2.0", "id":"legacy-only", "error":{"code":-32601,"message":"Method not found"}})).into_response(),
-                "initialize" => json!({"protocolVersion":"2025-03-26", "capabilities":if tools.is_some() { json!({"tools":{}}) } else { json!({"resources":{}}) }, "serverInfo":{"name":"fixture","version":"1"}}),
+                "server/discover" => json!({
+                    "resultType":"server",
+                    "supportedVersions":["2026-07-28"],
+                    "capabilities":if tools.is_some() { json!({"tools":{}}) } else { json!({"resources":{}}) },
+                    "_meta":{"io.modelcontextprotocol/serverInfo":{"name":"fixture","version":"1"}}
+                }),
                 "tools/list" => {
                     counter.fetch_add(1, Ordering::SeqCst);
                     json!({"tools":tools.unwrap_or_default().into_iter().map(|name| json!({"name":name,"inputSchema":{"type":"object"}})).collect::<Vec<_>>()})

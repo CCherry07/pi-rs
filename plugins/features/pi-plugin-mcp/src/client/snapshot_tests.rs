@@ -1,60 +1,58 @@
 use super::*;
-use rmcp::{ServerHandler, ServiceExt};
+use pi_core::json::parse_raw_value;
+use serde_json::{Value, json};
 
-#[derive(Clone)]
-struct ProjectionServer;
+use crate::peer::McpOutbound;
+use crate::protocol::McpProtocolCodec;
+use crate::transport::McpTransportIncoming;
 
-impl ServerHandler for ProjectionServer {
-    fn get_info(&self) -> rmcp::model::ServerInfo {
-        let mut info = rmcp::model::ServerInfo::new(
-            rmcp::model::ServerCapabilities::builder()
-                .enable_tools()
-                .enable_resources()
-                .build(),
-        );
-        info.instructions = Some("  Shared inventory instructions.  ".into());
-        info
-    }
-
-    async fn call_tool(
-        &self,
-        _: CallToolRequestParams,
-        _: rmcp::service::RequestContext<rmcp::RoleServer>,
-    ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
-        Ok(
-            rmcp::model::CallToolResult::success(vec![rmcp::model::ContentBlock::text(
-                "still connected",
-            )])
-            .into(),
-        )
-    }
+fn raw(value: Value) -> Arc<RawValue> {
+    parse_raw_value(value.to_string().as_bytes()).unwrap()
 }
 
-async fn connection(name: &str) -> (Arc<McpConnection>, tokio::task::JoinHandle<()>) {
-    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-    let task = tokio::spawn(async move {
-        ProjectionServer
-            .serve(server_io)
-            .await
-            .unwrap()
-            .waiting()
-            .await
-            .unwrap();
-    });
+async fn connection(name: &str) -> Arc<McpConnection> {
     let handler = McpClientHandler::new(None);
-    let service = handler.clone().serve(client_io).await.unwrap();
-    (
-        connected_transport(name.into(), None, handler, service),
-        task,
-    )
+    let service = McpService::start(Arc::new(handler.clone()), 8, 8, 8, {
+        move |mut channels, inbound, cancellation| async move {
+            loop {
+                let outbound = tokio::select! {
+                    () = cancellation.cancelled() => return Ok(()),
+                    outbound = channels.data_rx.recv() => outbound,
+                };
+                let Some(McpOutbound::Request { id, .. }) = outbound else {
+                    continue;
+                };
+                let response = format!(
+                    r#"{{"jsonrpc":"2.0","id":{},"result":{{"content":[{{"type":"text","text":"still connected"}}]}}}}"#,
+                    id.raw().get()
+                );
+                let message = McpProtocolCodec::standard()
+                    .decode(response.into_bytes())
+                    .unwrap();
+                inbound
+                    .send(McpTransportIncoming::associated(message, id))
+                    .await
+                    .unwrap();
+            }
+        }
+    });
+    let metadata = DiscoveryResult::decode(raw(json!({
+        "resultType":"server",
+        "supportedVersions":["2026-07-28"],
+        "capabilities":{"tools":{},"resources":{}},
+        "instructions":"  Shared inventory instructions.  "
+    })))
+    .unwrap();
+    connected_transport(name.into(), None, metadata, handler, service)
 }
 
 fn remote(name: &str) -> McpToolSpec {
-    McpToolSpec::new(
-        name.to_owned(),
-        "Original tool description",
-        Arc::new(serde_json::Map::new()),
-    )
+    McpToolSpec::decode(raw(json!({
+        "name":name,
+        "description":"Original tool description",
+        "inputSchema":{"type":"object"}
+    })))
+    .unwrap()
 }
 
 fn auth_required(name: &str) -> McpAuthorizationRequired {
@@ -68,7 +66,7 @@ fn auth_required(name: &str) -> McpAuthorizationRequired {
 
 #[tokio::test]
 async fn from_connections_freezes_inventory_policy_names_and_resource_metadata() {
-    let (connection, task) = connection("shared").await;
+    let connection = connection("shared").await;
     let mut inventory = vec![remote("echo"), remote("a-b"), remote("a_b")];
     let old_policy = McpServerPolicy {
         description: Some("Old generation".into()),
@@ -162,12 +160,11 @@ async fn from_connections_freezes_inventory_policy_names_and_resource_metadata()
     assert_eq!(old.tools(), old_tools);
     assert!(!connection.is_closed());
     connection.close().await.unwrap();
-    task.await.unwrap();
 }
 
 #[tokio::test]
 async fn quarantined_final_view_keeps_names_transport_and_original_pool_frozen() {
-    let (connection, task) = connection("shared").await;
+    let connection = connection("shared").await;
     for exposure in [
         McpExposure::Direct,
         McpExposure::Deferred,
@@ -253,7 +250,7 @@ async fn quarantined_final_view_keeps_names_transport_and_original_pool_frozen()
             .execute(
                 ToolContext::standalone(PathBuf::from("/tmp"), signal),
                 "call".into(),
-                serde_json::json!({}),
+                raw(json!({})),
                 updates,
             )
             .await
@@ -265,13 +262,12 @@ async fn quarantined_final_view_keeps_names_transport_and_original_pool_frozen()
         assert!(!connection.is_closed());
     }
     connection.close().await.unwrap();
-    task.await.unwrap();
 }
 
 #[tokio::test]
 async fn from_connections_rejects_collisions_without_closing_retained_transports() {
-    let (first, first_task) = connection("server-a").await;
-    let (alias, alias_task) = connection("server_a").await;
+    let first = connection("server-a").await;
+    let alias = connection("server_a").await;
     let policy = McpServerPolicy::direct();
     let offered = vec![remote("echo")];
     let old = McpToolSet::from_connections(
@@ -315,7 +311,7 @@ async fn from_connections_rejects_collisions_without_closing_retained_transports
         .execute(
             ToolContext::standalone(PathBuf::from("/tmp"), signal),
             "call".into(),
-            serde_json::json!({}),
+            raw(json!({})),
             updates,
         )
         .await
@@ -326,6 +322,4 @@ async fn from_connections_rejects_collisions_without_closing_retained_transports
     );
     first.close().await.unwrap();
     alias.close().await.unwrap();
-    first_task.await.unwrap();
-    alias_task.await.unwrap();
 }

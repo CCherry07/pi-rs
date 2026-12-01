@@ -39,6 +39,7 @@ impl SessionShellExecutor for CodingShellExecutor {
 
 #[cfg(all(test, unix))]
 mod tests {
+    use crate::test_support::{json_value, raw_json};
     use pi_agent::AgentOptions;
     use pi_core::{ModelId, ProviderId, WorkspaceSpec};
     use pi_runtime::PiRuntime;
@@ -101,7 +102,7 @@ mod tests {
             .execute(
                 ToolContext::standalone(directory.path().into(), signal),
                 ToolCallId::new("raw-shell-tool"),
-                serde_json::json!({"command": command}),
+                raw_json(&serde_json::json!({"command": command})),
                 updates,
             )
             .await
@@ -111,7 +112,7 @@ mod tests {
         };
         assert_eq!(text.text, "\x1b[31mred\x1b[0m\r\n");
         assert_eq!(
-            tool_result.structured_content.as_ref().unwrap()["output"],
+            json_value(tool_result.structured_content.as_ref().unwrap())["output"],
             "\x1b[31mred\x1b[0m\r\n"
         );
     }
@@ -162,7 +163,10 @@ mod tests {
             .into_iter()
             .find(|message| message.role() == "bashExecution")
             .unwrap();
-        assert_eq!(message.as_custom().unwrap()["command"], original);
+        assert_eq!(
+            json_value(message.as_custom().unwrap())["command"],
+            original
+        );
 
         session.prompt("hello").await.unwrap();
         session.shutdown().await;

@@ -2,12 +2,17 @@
 //! session lifecycle plugins.
 
 use std::collections::HashSet;
+use std::fmt;
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
-use crate::{CustomMessage, CustomMessageContent, Message, ModelId, ProviderId, Usage};
+use serde::de::DeserializeOwned;
+use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde_json::{Value, value::RawValue};
+use serde_json::value::RawValue;
+
+use crate::json::parse_raw_value;
+use crate::{CustomMessage, CustomMessageContent, Message, ModelId, ProviderId, Usage};
 
 #[allow(dead_code)]
 pub(crate) mod codec;
@@ -18,11 +23,27 @@ pub enum SessionWireError {
     InvalidPayload(String),
 }
 
-fn invalid_json_payload(error: serde_json::Error) -> SessionWireError {
+fn invalid_json_payload(error: impl fmt::Display) -> SessionWireError {
     SessionWireError::InvalidPayload(error.to_string())
 }
 
-/// Position of a fork relative to its selected history entry.
+fn parse_session_raw(bytes: &[u8]) -> Result<Arc<RawValue>, SessionWireError> {
+    parse_raw_value(bytes).map_err(invalid_json_payload)
+}
+
+fn deserialize_raw<T: DeserializeOwned>(raw: &RawValue) -> Result<T, SessionWireError> {
+    let mut de = serde_json::Deserializer::from_str(raw.get());
+    de.disable_recursion_limit();
+    let value = T::deserialize(&mut de).map_err(invalid_json_payload)?;
+    de.end().map_err(invalid_json_payload)?;
+    Ok(value)
+}
+
+fn serialize_raw<T: ?Sized + Serialize>(value: &T) -> Result<Arc<RawValue>, SessionWireError> {
+    let bytes = serde_json::to_vec(value).map_err(invalid_json_payload)?;
+    parse_session_raw(&bytes)
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ForkPosition {
@@ -31,8 +52,6 @@ pub enum ForkPosition {
     At,
 }
 
-/// Pi's extensible agent-level message. Standard provider messages retain
-/// their typed representation; extension-defined roles are preserved as JSON.
 #[derive(Debug, Clone)]
 pub struct AgentMessage(Arc<AgentMessageKind>);
 
@@ -40,75 +59,24 @@ pub struct AgentMessage(Arc<AgentMessageKind>);
 enum AgentMessageKind {
     Standard {
         message: Message,
-        original: Option<OriginalMessage>,
+        original: Option<Arc<RawValue>>,
         display_text_cache: OnceLock<Option<String>>,
     },
     Custom {
         role: String,
-        value: Value,
+        raw: Arc<RawValue>,
     },
 }
 
-enum OriginalMessage {
-    Value(Value),
-    SharedRaw {
-        source: Arc<Vec<u8>>,
-        range: Range<usize>,
-    },
-}
-
-impl std::fmt::Debug for OriginalMessage {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Value(value) => formatter.debug_tuple("Value").field(value).finish(),
-            Self::SharedRaw { source, range } => formatter
-                .debug_struct("SharedRaw")
-                .field("source_bytes", &source.len())
-                .field("range", range)
-                .finish(),
-        }
-    }
-}
-
-impl OriginalMessage {
-    fn shared_raw_str<'a>(source: &'a [u8], range: &Range<usize>) -> Option<&'a str> {
-        std::str::from_utf8(source.get(range.clone())?).ok()
-    }
-
-    fn display_text(&self) -> Option<String> {
-        match self {
-            Self::Value(value) => display_text_from_value(value),
-            Self::SharedRaw { source, range } => {
-                serde_json::from_str::<Value>(Self::shared_raw_str(source, range)?)
-                    .ok()
-                    .as_ref()
-                    .and_then(display_text_from_value)
-            }
-        }
-    }
-}
-
-fn display_text_from_value(value: &Value) -> Option<String> {
-    value
-        .as_object()
-        .and_then(|object| object.get("piRs"))
-        .and_then(Value::as_object)
-        .and_then(|metadata| metadata.get("displayText"))
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned)
+#[derive(Deserialize)]
+struct MessageHead {
+    role: String,
 }
 
 impl AgentMessage {
-    pub fn from_message_with_max_depth(
-        message: Message,
-        max_depth: usize,
-    ) -> Result<Self, SessionWireError> {
+    pub fn from_message(message: Message) -> Result<Self, SessionWireError> {
         match message {
-            message @ Message::Custom(_) => {
-                let value = crate::json::to_value_with_max_depth(&message, max_depth)
-                    .map_err(invalid_json_payload)?;
-                Self::custom(value)
-            }
+            message @ Message::Custom(_) => Self::custom(serialize_raw(&message)?),
             message => Ok(Self(Arc::new(AgentMessageKind::Standard {
                 message,
                 original: None,
@@ -117,90 +85,32 @@ impl AgentMessage {
         }
     }
 
-    pub fn custom(value: Value) -> Result<Self, SessionWireError> {
-        let role = value
-            .as_object()
-            .and_then(|object| object.get("role"))
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                SessionWireError::InvalidPayload(
-                    "agent custom message must be an object with a string role".to_string(),
-                )
-            })?
-            .to_string();
+    pub fn custom(raw: Arc<RawValue>) -> Result<Self, SessionWireError> {
+        let MessageHead { role } = deserialize_raw(raw.as_ref())?;
         if matches!(
             role.as_str(),
             "system" | "user" | "assistant" | "toolResult"
         ) {
-            // Deserialize through a borrowed Value so the original wire object
-            // can preserve unknown extensions without first cloning the whole
-            // nested message tree.
-            let message = Message::deserialize(&value)
-                .map_err(|error| SessionWireError::InvalidPayload(error.to_string()))?;
+            let message = deserialize_raw(raw.as_ref())?;
             Ok(Self(Arc::new(AgentMessageKind::Standard {
                 message,
-                original: Some(OriginalMessage::Value(value)),
+                original: Some(raw),
                 display_text_cache: OnceLock::new(),
             })))
         } else {
-            Ok(Self(Arc::new(AgentMessageKind::Custom { role, value })))
+            Ok(Self(Arc::new(AgentMessageKind::Custom { role, raw })))
         }
     }
 
     #[doc(hidden)]
     pub fn from_shared_raw_json(
-        source: Arc<Vec<u8>>,
+        source: Arc<[u8]>,
         range: Range<usize>,
     ) -> Result<Self, SessionWireError> {
-        let raw = OriginalMessage::shared_raw_str(&source, &range).ok_or_else(|| {
-            SessionWireError::InvalidPayload("agent message source range is invalid".to_string())
-        })?;
-        match serde_json::from_str::<Message>(raw) {
-            Ok(
-                message @ (Message::System(_)
-                | Message::User(_)
-                | Message::Assistant(_)
-                | Message::ToolResult(_)),
-            ) => Ok(Self(Arc::new(AgentMessageKind::Standard {
-                message,
-                original: Some(OriginalMessage::SharedRaw { source, range }),
-                display_text_cache: OnceLock::new(),
-            }))),
-            Ok(Message::Custom(_)) | Err(_) => {
-                let value = serde_json::from_str(raw)
-                    .map_err(|error| SessionWireError::InvalidPayload(error.to_string()))?;
-                Self::custom(value)
-            }
-        }
-    }
-
-    /// Stack-safe variant for a wire owner that has already chosen a finite document-depth policy.
-    #[doc(hidden)]
-    pub fn from_shared_raw_json_with_max_depth(
-        source: Arc<Vec<u8>>,
-        range: Range<usize>,
-        max_depth: usize,
-    ) -> Result<Self, SessionWireError> {
-        let raw = OriginalMessage::shared_raw_str(&source, &range).ok_or_else(|| {
-            SessionWireError::InvalidPayload("agent message source range is invalid".to_string())
-        })?;
-        match crate::json::from_str_with_max_depth::<Message>(raw, max_depth) {
-            Ok(
-                message @ (Message::System(_)
-                | Message::User(_)
-                | Message::Assistant(_)
-                | Message::ToolResult(_)),
-            ) => Ok(Self(Arc::new(AgentMessageKind::Standard {
-                message,
-                original: Some(OriginalMessage::SharedRaw { source, range }),
-                display_text_cache: OnceLock::new(),
-            }))),
-            Ok(Message::Custom(_)) | Err(_) => {
-                let value = crate::json::from_str_with_max_depth(raw, max_depth)
-                    .map_err(|error| SessionWireError::InvalidPayload(error.to_string()))?;
-                Self::custom(value)
-            }
-        }
+        let bytes = source
+            .get(range)
+            .ok_or_else(|| SessionWireError::InvalidPayload("invalid shared JSON range".into()))?;
+        Self::custom(parse_session_raw(bytes)?)
     }
 
     pub fn role(&self) -> &str {
@@ -232,14 +142,14 @@ impl AgentMessage {
     pub fn as_standard(&self) -> Option<&Message> {
         match self.0.as_ref() {
             AgentMessageKind::Standard { message, .. } => Some(message),
-            AgentMessageKind::Custom { .. } => None,
+            _ => None,
         }
     }
 
-    pub fn as_custom(&self) -> Option<&Value> {
+    pub fn as_custom(&self) -> Option<&Arc<RawValue>> {
         match self.0.as_ref() {
-            AgentMessageKind::Standard { .. } => None,
-            AgentMessageKind::Custom { value, .. } => Some(value),
+            AgentMessageKind::Custom { raw, .. } => Some(raw),
+            _ => None,
         }
     }
 
@@ -250,72 +160,36 @@ impl AgentMessage {
 
     #[doc(hidden)]
     pub fn shares_replay_source_with(&self, other: &Self) -> bool {
-        match (self.0.as_ref(), other.0.as_ref()) {
-            (
-                AgentMessageKind::Standard {
-                    original:
-                        Some(OriginalMessage::SharedRaw {
-                            source: left_source,
-                            ..
-                        }),
-                    ..
-                },
-                AgentMessageKind::Standard {
-                    original:
-                        Some(OriginalMessage::SharedRaw {
-                            source: right_source,
-                            ..
-                        }),
-                    ..
-                },
-            ) => Arc::ptr_eq(left_source, right_source),
-            _ => false,
+        matches!((self.wire_raw(), other.wire_raw()), (Some(a), Some(b)) if Arc::ptr_eq(a,b))
+    }
+
+    #[doc(hidden)]
+    pub fn compact_replay_source(&self) -> Result<Self, SessionWireError> {
+        match self.wire_raw() {
+            Some(raw) => Self::custom(parse_session_raw(raw.get().as_bytes())?),
+            None => Ok(self.clone()),
         }
     }
 
-    /// Detaches this message from a larger replay buffer without retaining or recursively
-    /// cloning the original source-backed message tree.
-    #[doc(hidden)]
-    pub fn compact_replay_source_with_max_depth(
-        &self,
-        max_depth: usize,
-    ) -> Result<Self, SessionWireError> {
-        let AgentMessageKind::Standard {
-            original: Some(OriginalMessage::SharedRaw { source, range }),
-            ..
-        } = self.0.as_ref()
-        else {
-            return Ok(self.clone());
-        };
-        let bytes = Arc::new(source[range.clone()].to_vec());
-        let range = 0..bytes.len();
-        Self::from_shared_raw_json_with_max_depth(bytes, range, max_depth)
-    }
-
-    pub fn with_display_text_with_max_depth(
+    pub fn with_display_text(
         message: Message,
         display_text: impl Into<String>,
-        max_depth: usize,
     ) -> Result<Self, SessionWireError> {
         if !matches!(message, Message::User(_)) {
             return Err(SessionWireError::InvalidPayload(
-                "display text can only annotate a user message".to_string(),
+                "display text can only annotate a user message".into(),
             ));
         }
-        let mut value = crate::json::to_value_with_max_depth(&message, max_depth)
-            .map_err(invalid_json_payload)?;
-        let object = value.as_object_mut().ok_or_else(|| {
-            SessionWireError::InvalidPayload("standard user message must be an object".to_string())
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Metadata {
+            display_text: String,
+        }
+        let raw = serialize_raw(&message)?;
+        let metadata = serialize_raw(&Metadata {
+            display_text: display_text.into(),
         })?;
-        object.insert(
-            "piRs".to_string(),
-            serde_json::json!({"displayText": display_text.into()}),
-        );
-        let bytes = Arc::new(
-            crate::json::to_vec_with_max_depth(&value, max_depth).map_err(invalid_json_payload)?,
-        );
-        let range = 0..bytes.len();
-        Self::from_shared_raw_json_with_max_depth(bytes, range, max_depth)
+        Self::custom(rewrite_object_member(&raw, "piRs", &metadata)?)
     }
 
     pub fn display_text(&self) -> Option<&str> {
@@ -325,9 +199,26 @@ impl AgentMessage {
                 display_text_cache,
                 ..
             } => display_text_cache
-                .get_or_init(|| original.as_ref().and_then(OriginalMessage::display_text))
+                .get_or_init(|| original.as_ref().and_then(display_text_from_raw))
                 .as_deref(),
             _ => None,
+        }
+    }
+
+    fn wire_raw(&self) -> Option<&Arc<RawValue>> {
+        match self.0.as_ref() {
+            AgentMessageKind::Standard { original, .. } => original.as_ref(),
+            AgentMessageKind::Custom { raw, .. } => Some(raw),
+        }
+    }
+
+    fn to_raw(&self) -> Result<Arc<RawValue>, SessionWireError> {
+        if let Some(raw) = self.wire_raw() {
+            return Ok(Arc::clone(raw));
+        }
+        match self.0.as_ref() {
+            AgentMessageKind::Standard { message, .. } => serialize_raw(message),
+            _ => unreachable!(),
         }
     }
 }
@@ -336,54 +227,208 @@ impl PartialEq for AgentMessage {
     fn eq(&self, other: &Self) -> bool {
         match (self.0.as_ref(), other.0.as_ref()) {
             (
-                AgentMessageKind::Standard { message: left, .. },
-                AgentMessageKind::Standard { message: right, .. },
-            ) => left == right,
-            (
-                AgentMessageKind::Custom { value: left, .. },
-                AgentMessageKind::Custom { value: right, .. },
-            ) => left == right,
+                AgentMessageKind::Standard { message: a, .. },
+                AgentMessageKind::Standard { message: b, .. },
+            ) => a == b,
+            (AgentMessageKind::Custom { raw: a, .. }, AgentMessageKind::Custom { raw: b, .. }) => {
+                a.get() == b.get()
+            }
             _ => false,
         }
     }
 }
 
 impl Serialize for AgentMessage {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self.0.as_ref() {
             AgentMessageKind::Standard {
                 message, original, ..
             } => match original {
-                Some(OriginalMessage::Value(value)) => value.serialize(serializer),
-                Some(OriginalMessage::SharedRaw { source, range }) => {
-                    let raw = OriginalMessage::shared_raw_str(source, range).ok_or_else(|| {
-                        serde::ser::Error::custom("agent message source range is invalid")
-                    })?;
-                    let raw: &RawValue = serde_json::from_str(raw).map_err(|error| {
-                        serde::ser::Error::custom(format!(
-                            "agent message source is no longer valid JSON: {error}"
-                        ))
-                    })?;
-                    raw.serialize(serializer)
-                }
+                Some(raw) => raw.serialize(serializer),
                 None => message.serialize(serializer),
             },
-            AgentMessageKind::Custom { value, .. } => value.serialize(serializer),
+            AgentMessageKind::Custom { raw, .. } => raw.serialize(serializer),
         }
     }
 }
-
 impl<'de> Deserialize<'de> for AgentMessage {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let value = Value::deserialize(deserializer)?;
-        Self::custom(value).map_err(serde::de::Error::custom)
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::custom(Arc::<RawValue>::deserialize(deserializer)?).map_err(serde::de::Error::custom)
     }
+}
+
+struct RawMember {
+    raw_name: String,
+    name: String,
+    value: Arc<RawValue>,
+}
+
+struct RawObject(Vec<RawMember>);
+
+fn raw_object(raw: &RawValue) -> Result<RawObject, SessionWireError> {
+    let bytes = raw.get().as_bytes();
+    if bytes.first() != Some(&b'{') {
+        return Err(SessionWireError::InvalidPayload(
+            "session value must be an object".into(),
+        ));
+    }
+    let mut offset = 1;
+    let mut members = Vec::new();
+    loop {
+        skip_whitespace(bytes, &mut offset);
+        if bytes.get(offset) == Some(&b'}') {
+            offset += 1;
+            break;
+        }
+        let name_start = offset;
+        let name_end = string_end(bytes, name_start)?;
+        let raw_name = std::str::from_utf8(&bytes[name_start..name_end])
+            .map_err(invalid_json_payload)?
+            .to_owned();
+        let name = serde_json::from_str(&raw_name).map_err(invalid_json_payload)?;
+        offset = name_end;
+        skip_whitespace(bytes, &mut offset);
+        if bytes.get(offset) != Some(&b':') {
+            return Err(SessionWireError::InvalidPayload(
+                "session object member is missing ':'".into(),
+            ));
+        }
+        offset += 1;
+        skip_whitespace(bytes, &mut offset);
+        let mut values =
+            serde_json::Deserializer::from_slice(&bytes[offset..]).into_iter::<Box<RawValue>>();
+        let value = values
+            .next()
+            .ok_or_else(|| SessionWireError::InvalidPayload("missing object value".into()))?
+            .map_err(invalid_json_payload)?;
+        offset += values.byte_offset();
+        members.push(RawMember {
+            raw_name,
+            name,
+            value: Arc::from(value),
+        });
+        skip_whitespace(bytes, &mut offset);
+        match bytes.get(offset) {
+            Some(b',') => offset += 1,
+            Some(b'}') => {
+                offset += 1;
+                break;
+            }
+            _ => {
+                return Err(SessionWireError::InvalidPayload(
+                    "invalid session object separator".into(),
+                ));
+            }
+        }
+    }
+    skip_whitespace(bytes, &mut offset);
+    if offset != bytes.len() {
+        return Err(SessionWireError::InvalidPayload(
+            "trailing session object data".into(),
+        ));
+    }
+    Ok(RawObject(members))
+}
+
+fn skip_whitespace(bytes: &[u8], offset: &mut usize) {
+    while bytes
+        .get(*offset)
+        .is_some_and(|byte| byte.is_ascii_whitespace())
+    {
+        *offset += 1;
+    }
+}
+
+fn string_end(bytes: &[u8], start: usize) -> Result<usize, SessionWireError> {
+    if bytes.get(start) != Some(&b'"') {
+        return Err(SessionWireError::InvalidPayload(
+            "session object member name must be a string".into(),
+        ));
+    }
+    let mut offset = start + 1;
+    while let Some(byte) = bytes.get(offset) {
+        match byte {
+            b'\\' => offset += 2,
+            b'"' => return Ok(offset + 1),
+            _ => offset += 1,
+        }
+    }
+    Err(SessionWireError::InvalidPayload(
+        "unterminated session object member name".into(),
+    ))
+}
+
+fn rewrite_object_member(
+    raw: &RawValue,
+    target: &str,
+    replacement: &RawValue,
+) -> Result<Arc<RawValue>, SessionWireError> {
+    let object = raw_object(raw)?;
+    let occurrences = object
+        .0
+        .iter()
+        .filter(|member| member.name == target)
+        .count();
+    if occurrences > 1 {
+        return Err(SessionWireError::InvalidPayload(format!(
+            "duplicate session object member: {target}"
+        )));
+    }
+    let mut output = Vec::with_capacity(raw.get().len() + replacement.get().len());
+    output.push(b'{');
+    let mut emitted = false;
+    for (index, member) in object.0.iter().enumerate() {
+        if index > 0 {
+            output.push(b',');
+        }
+        output.extend_from_slice(member.raw_name.as_bytes());
+        output.push(b':');
+        if member.name == target {
+            output.extend_from_slice(replacement.get().as_bytes());
+            emitted = true;
+        } else {
+            output.extend_from_slice(member.value.get().as_bytes());
+        }
+    }
+    if !emitted {
+        if !object.0.is_empty() {
+            output.push(b',');
+        }
+        output.extend_from_slice(
+            serde_json::to_string(target)
+                .map_err(invalid_json_payload)?
+                .as_bytes(),
+        );
+        output.push(b':');
+        output.extend_from_slice(replacement.get().as_bytes());
+    }
+    output.push(b'}');
+    parse_session_raw(&output)
+}
+fn display_text_from_raw(raw: &Arc<RawValue>) -> Option<String> {
+    let metadata = raw_object(raw)
+        .ok()?
+        .0
+        .into_iter()
+        .rev()
+        .find(|member| member.name == "piRs")?
+        .value;
+    raw_object(&metadata)
+        .ok()?
+        .0
+        .into_iter()
+        .rev()
+        .find(|member| member.name == "displayText")
+        .and_then(|member| deserialize_raw(member.value.as_ref()).ok())
+}
+fn raw_i64_member(raw: &RawValue, name: &str) -> Result<Option<i64>, SessionWireError> {
+    raw_object(raw)?
+        .0
+        .into_iter()
+        .rev()
+        .find(|member| member.name == name)
+        .map(|member| deserialize_raw(member.value.as_ref()))
+        .transpose()
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -439,28 +484,20 @@ impl SystemMessageSnapshot {
             _ => self
                 .0
                 .as_custom()
-                .and_then(|value| value.get("timestamp"))
-                .and_then(Value::as_i64),
+                .and_then(|raw| raw_i64_member(raw, "timestamp").ok().flatten()),
         }
     }
 
     /// Bind a newly appended checkpoint snapshot to its authoritative entry time.
     /// Existing replayed records are not rewritten.
-    pub fn with_timestamp_with_max_depth(
-        &self,
-        timestamp_ms: i64,
-        max_depth: usize,
-    ) -> Result<Self, SessionWireError> {
-        let mut value = crate::json::to_value_with_max_depth(&self.0, max_depth)
-            .map_err(invalid_json_payload)?;
-        value["timestamp"] = serde_json::json!(timestamp_ms);
-        let bytes = Arc::new(
-            crate::json::to_vec_with_max_depth(&value, max_depth).map_err(invalid_json_payload)?,
-        );
-        let range = 0..bytes.len();
-        Self::new(AgentMessage::from_shared_raw_json_with_max_depth(
-            bytes, range, max_depth,
-        )?)
+    pub fn with_timestamp(&self, timestamp_ms: i64) -> Result<Self, SessionWireError> {
+        let raw = self.0.to_raw()?;
+        let timestamp = serialize_raw(&timestamp_ms)?;
+        Self::new(AgentMessage::custom(rewrite_object_member(
+            &raw,
+            "timestamp",
+            &timestamp,
+        )?)?)
     }
 }
 
@@ -470,7 +507,7 @@ impl<'de> Deserialize<'de> for SystemMessageSnapshot {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompactionEntry {
     /// Exact source cut boundary, which may have no model-visible messages.
@@ -489,12 +526,26 @@ pub struct CompactionEntry {
     pub retained_entry_ids: Vec<Option<String>>,
     pub tokens_before: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub details: Option<Value>,
+    pub details: Option<Arc<RawValue>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+impl PartialEq for CompactionEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.first_kept_entry_id == other.first_kept_entry_id
+            && self.from_hook == other.from_hook
+            && self.system_message == other.system_message
+            && self.summary == other.summary
+            && self.retained_tail == other.retained_tail
+            && self.retained_entry_ids == other.retained_entry_ids
+            && self.tokens_before == other.tokens_before
+            && option_document_eq(&self.details, &other.details)
+            && self.usage == other.usage
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BranchSummaryEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -502,20 +553,36 @@ pub struct BranchSummaryEntry {
     pub from_id: String,
     pub summary: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub details: Option<Value>,
+    pub details: Option<Arc<RawValue>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+impl PartialEq for BranchSummaryEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.from_hook == other.from_hook
+            && self.from_id == other.from_id
+            && self.summary == other.summary
+            && option_document_eq(&self.details, &other.details)
+            && self.usage == other.usage
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CustomEntry {
     pub custom_type: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub data: Option<Value>,
+    pub data: Option<Arc<RawValue>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+impl PartialEq for CustomEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.custom_type == other.custom_type && option_document_eq(&self.data, &other.data)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CustomMessageEntry {
     pub custom_type: String,
@@ -524,24 +591,27 @@ pub struct CustomMessageEntry {
     #[serde(default)]
     pub display: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub details: Option<Value>,
+    pub details: Option<Arc<RawValue>>,
+}
+
+impl PartialEq for CustomMessageEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.custom_type == other.custom_type
+            && self.content == other.content
+            && self.display == other.display
+            && option_document_eq(&self.details, &other.details)
+    }
 }
 
 impl CustomMessageEntry {
-    pub fn to_message_with_max_depth(
-        &self,
-        timestamp_ms: i64,
-        max_depth: usize,
-    ) -> Result<Message, SessionWireError> {
-        let entry: Self =
-            crate::json::clone_with_max_depth(self, max_depth).map_err(invalid_json_payload)?;
-        Ok(Message::custom(CustomMessage {
-            custom_type: entry.custom_type,
-            content: entry.content,
-            display: entry.display,
-            details: entry.details,
+    pub fn to_message(&self, timestamp_ms: i64) -> Message {
+        Message::custom(CustomMessage {
+            custom_type: self.custom_type.clone(),
+            content: self.content.clone(),
+            display: self.display,
+            details: self.details.clone(),
             timestamp_ms,
-        }))
+        })
     }
 }
 
@@ -561,36 +631,28 @@ pub struct ContextEditReplacement {
 
 impl ContextEditEntry {
     /// Apply content only, retaining role, usage, signatures and unknown wire fields.
-    pub fn apply_with_max_depth(
-        &self,
-        message: &AgentMessage,
-        max_depth: usize,
-    ) -> Result<Option<AgentMessage>, SessionWireError> {
+    pub fn apply(&self, message: &AgentMessage) -> Result<Option<AgentMessage>, SessionWireError> {
         let Some(replacement) = self.replacement.as_ref() else {
             return Ok(None);
         };
-        let mut value = crate::json::to_value_with_max_depth(message, max_depth)
-            .map_err(invalid_json_payload)?;
+        let raw = message.to_raw()?;
         let content = match &replacement.content {
             CustomMessageContent::Text(text)
                 if matches!(message.role(), "assistant" | "toolResult") =>
             {
-                serde_json::json!([{ "type": "text", "text": text }])
+                CustomMessageContent::Blocks(vec![crate::ContentBlock::Text(
+                    crate::TextContent::new(text.clone()),
+                )])
             }
-            content => crate::json::to_value_with_max_depth(content, max_depth)
-                .map_err(invalid_json_payload)?,
+            content => content.clone(),
         };
-        value["content"] = content;
-        let bytes = Arc::new(
-            crate::json::to_vec_with_max_depth(&value, max_depth).map_err(invalid_json_payload)?,
-        );
-        let range = 0..bytes.len();
+        let content = serialize_raw(&content)?;
         // Journal admission validates content against the target role.
-        AgentMessage::from_shared_raw_json_with_max_depth(bytes, range, max_depth).map(Some)
+        AgentMessage::custom(rewrite_object_member(&raw, "content", &content)?).map(Some)
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SessionEntry {
     Message(MessageEntry),
@@ -602,6 +664,38 @@ pub enum SessionEntry {
     BranchSummary(BranchSummaryEntry),
     Custom(CustomEntry),
     ContextEdit(ContextEditEntry),
+}
+
+fn decode_session_entry(raw: &RawValue) -> Result<SessionEntry, SessionWireError> {
+    #[derive(Deserialize)]
+    struct EntryHead {
+        #[serde(rename = "type")]
+        entry_type: SessionEntryType,
+    }
+
+    let head: EntryHead = deserialize_raw(raw)?;
+    match head.entry_type {
+        SessionEntryType::Message => deserialize_raw(raw).map(SessionEntry::Message),
+        SessionEntryType::CustomMessage => deserialize_raw(raw).map(SessionEntry::CustomMessage),
+        SessionEntryType::ModelChange => deserialize_raw(raw).map(SessionEntry::ModelChange),
+        SessionEntryType::ThinkingLevelChange => {
+            deserialize_raw(raw).map(SessionEntry::ThinkingLevelChange)
+        }
+        SessionEntryType::ActiveToolsChange => {
+            deserialize_raw(raw).map(SessionEntry::ActiveToolsChange)
+        }
+        SessionEntryType::Compaction => deserialize_raw(raw).map(SessionEntry::Compaction),
+        SessionEntryType::BranchSummary => deserialize_raw(raw).map(SessionEntry::BranchSummary),
+        SessionEntryType::Custom => deserialize_raw(raw).map(SessionEntry::Custom),
+        SessionEntryType::ContextEdit => deserialize_raw(raw).map(SessionEntry::ContextEdit),
+    }
+}
+
+impl<'de> Deserialize<'de> for SessionEntry {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = Arc::<RawValue>::deserialize(deserializer)?;
+        decode_session_entry(&raw).map_err(serde::de::Error::custom)
+    }
 }
 
 impl SessionEntry {
@@ -621,13 +715,8 @@ impl SessionEntry {
         })
     }
 
-    pub fn clone_custom_message(
-        message: &CustomMessage,
-        max_depth: usize,
-    ) -> Result<Self, SessionWireError> {
-        crate::json::clone_with_max_depth(message, max_depth)
-            .map(Self::custom_message)
-            .map_err(invalid_json_payload)
+    pub fn clone_custom_message(message: &CustomMessage) -> Self {
+        Self::custom_message(message.clone())
     }
 
     pub fn entry_type(&self) -> SessionEntryType {
@@ -662,7 +751,7 @@ pub enum SessionEntryType {
 pub type SharedSessionEntry = Arc<SessionEntry>;
 pub type SharedSessionRecord = Arc<SessionRecord>;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProvisionedEntry {
     pub id: String,
@@ -670,17 +759,122 @@ pub struct ProvisionedEntry {
     pub entry: SharedSessionEntry,
 }
 
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+impl<'de> Deserialize<'de> for ProvisionedEntry {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Head {
+            id: String,
+        }
+
+        let raw = Arc::<RawValue>::deserialize(deserializer)?;
+        let head: Head = deserialize_raw(&raw).map_err(serde::de::Error::custom)?;
+        let entry = decode_session_entry(&raw).map_err(serde::de::Error::custom)?;
+        Ok(Self {
+            id: head.id,
+            entry: Arc::new(entry),
+        })
+    }
+}
+
+#[derive(Debug)]
 pub struct SessionRecord {
     pub id: String,
     pub seq: u64,
-    #[serde(deserialize_with = "super::required_nullable::deserialize")]
     pub parent_id: Option<String>,
-    #[serde(rename = "timestamp", with = "super::iso_timestamp_ms")]
     pub timestamp_ms: i64,
-    #[serde(flatten)]
     pub entry: SharedSessionEntry,
+    /// Exact authoritative Pi v4 physical entry record when replayed or committed.
+    #[doc(hidden)]
+    pub raw: Option<Arc<RawValue>>,
+}
+
+impl<'de> Deserialize<'de> for SessionRecord {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Fields {
+            id: String,
+            seq: u64,
+            #[serde(deserialize_with = "super::required_nullable::deserialize")]
+            parent_id: Option<String>,
+            #[serde(rename = "timestamp", with = "super::iso_timestamp_ms")]
+            timestamp_ms: i64,
+        }
+
+        let raw = Arc::<RawValue>::deserialize(deserializer)?;
+        let fields: Fields = deserialize_raw(&raw).map_err(serde::de::Error::custom)?;
+        let entry = decode_session_entry(&raw).map_err(serde::de::Error::custom)?;
+        Ok(Self {
+            id: fields.id,
+            seq: fields.seq,
+            parent_id: fields.parent_id,
+            timestamp_ms: fields.timestamp_ms,
+            entry: Arc::new(entry),
+            raw: None,
+        })
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionRecordKnown<'a> {
+    id: &'a str,
+    seq: u64,
+    parent_id: &'a Option<String>,
+    #[serde(rename = "timestamp", with = "super::iso_timestamp_ms")]
+    timestamp_ms: i64,
+    #[serde(flatten)]
+    entry: &'a SessionEntry,
+}
+
+impl Serialize for SessionRecord {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let known = serialize_raw(&SessionRecordKnown {
+            id: &self.id,
+            seq: self.seq,
+            parent_id: &self.parent_id,
+            timestamp_ms: self.timestamp_ms,
+            entry: self.entry.as_ref(),
+        })
+        .map_err(serde::ser::Error::custom)?;
+        let known = raw_object(&known).map_err(serde::ser::Error::custom)?;
+        let known_names = known
+            .0
+            .iter()
+            .map(|member| member.name.as_str())
+            .collect::<HashSet<_>>();
+        let unknown = self
+            .raw
+            .as_ref()
+            .map(|raw| raw_object(raw).map_err(serde::ser::Error::custom))
+            .transpose()?;
+        let unknown_len = unknown.as_ref().map_or(0, |object| object.0.len());
+        let mut map = serializer.serialize_map(Some(known.0.len() + unknown_len))?;
+        if let Some(unknown) = unknown {
+            for member in unknown.0 {
+                if matches!(member.name.as_str(), "kind" | "lane")
+                    || known_names.contains(member.name.as_str())
+                {
+                    continue;
+                }
+                map.serialize_entry(&member.name, member.value.as_ref())?;
+            }
+        }
+        for member in known.0 {
+            map.serialize_entry(&member.name, member.value.as_ref())?;
+        }
+        map.end()
+    }
+}
+
+impl PartialEq for SessionRecord {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.seq == other.seq
+            && self.parent_id == other.parent_id
+            && self.timestamp_ms == other.timestamp_ms
+            && self.entry == other.entry
+    }
 }
 
 /// Model-visible messages paired with their original journal entry.
@@ -696,6 +890,23 @@ impl SessionRecord {
         ProvisionedEntry {
             id: self.id.clone(),
             entry: Arc::clone(&self.entry),
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn raw_document(&self) -> Option<&Arc<RawValue>> {
+        self.raw.as_ref()
+    }
+
+    #[doc(hidden)]
+    pub fn with_raw_document(&self, raw: Arc<RawValue>) -> Self {
+        Self {
+            id: self.id.clone(),
+            seq: self.seq,
+            parent_id: self.parent_id.clone(),
+            timestamp_ms: self.timestamp_ms,
+            entry: Arc::clone(&self.entry),
+            raw: Some(raw),
         }
     }
 }
@@ -749,4 +960,12 @@ pub struct CompactionPreparation {
 
 fn is_false(value: &bool) -> bool {
     !value
+}
+
+fn option_document_eq(left: &Option<Arc<RawValue>>, right: &Option<Arc<RawValue>>) -> bool {
+    match (left, right) {
+        (Some(left), Some(right)) => left.get() == right.get(),
+        (None, None) => true,
+        _ => false,
+    }
 }

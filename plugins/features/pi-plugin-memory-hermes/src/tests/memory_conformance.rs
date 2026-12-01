@@ -39,7 +39,7 @@ async fn execute_memory_tool(
     tool.execute(
         ToolContext::standalone(root.to_path_buf(), AbortHandle::new().1),
         ToolCallId::new("memory-conformance"),
-        input,
+        raw_json(&input),
         ToolUpdateSink::channel().0,
     )
     .await
@@ -444,7 +444,7 @@ async fn memory_tool_aliases_and_poisoned_batches_match_hermes() {
     )
     .await;
     assert!(!added.is_error);
-    assert_eq!(added.details.as_ref().unwrap()["done"], true);
+    assert_eq!(json_value(added.details.as_ref().unwrap())["done"], true);
 
     let added_with_empty_batch = execute_memory_tool(
         root.path(),
@@ -528,7 +528,7 @@ async fn memory_tool_aliases_and_poisoned_batches_match_hermes() {
     )
     .await;
     assert!(malformed.is_error);
-    let details = malformed.details.unwrap();
+    let details = json_value(&malformed.details.unwrap());
     assert!(details.get("current_entries").is_some());
     assert!(details.get("usage").is_some());
     assert_eq!(plugin.store.entries(MemoryTarget::Memory).unwrap(), before);
@@ -561,7 +561,7 @@ async fn replacement_overflow_returns_entries_usage_and_retry_guidance() {
     )
     .await;
     assert!(overflow.is_error);
-    let details = overflow.details.unwrap();
+    let details = json_value(&overflow.details.unwrap());
     assert!(details.get("current_entries").is_some());
     assert!(details.get("usage").is_some());
     assert!(

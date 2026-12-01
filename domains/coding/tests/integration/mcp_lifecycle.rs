@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::raw_json;
 use async_trait::async_trait;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -478,9 +479,19 @@ async fn reload_reuses_transport_but_new_same_path_resume_and_fork_replace_it() 
         .prompt("persist a fork point")
         .await
         .unwrap();
-    let user_id = session.current().history().load().unwrap().entries.into_iter().find(|record| {
-        matches!(&record.entry, pi_session::SessionEntry::Message(message) if message.message.role() == "user")
-    }).expect("persisted user entry").id;
+    let user_id = session
+        .current()
+        .history()
+        .load()
+        .unwrap()
+        .entries
+        .into_iter()
+        .find(|record| {
+            matches!(&*record.entry, pi_session::SessionEntry::Message(message) if message.message.role() == "user")
+        })
+        .expect("persisted user entry")
+        .id
+        .clone();
     session
         .fork_session(user_id, ForkPosition::At)
         .await
@@ -762,7 +773,7 @@ async fn freshness_owner_drop_cancels_transport_despite_current_executable_snaps
         tool.execute(
             ToolContext::standalone(fixture.project.clone(), AbortHandle::new().1),
             "retained-call".into(),
-            json!({}),
+            raw_json(&json!({})),
             updates,
         )
     };

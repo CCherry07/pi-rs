@@ -2,6 +2,7 @@
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
+use crate::raw_json;
 use axum::{Json, Router, extract::State, routing::post};
 use pi_agent::AgentOptions;
 use pi_core::{Message, ModelSpec, StopReason, SystemMessage, ThinkingLevel, Usage, UserMessage};
@@ -28,8 +29,9 @@ impl ProviderPlugin for FixtureProvider {
             let mut model = ModelSpec::new("history-fixture", id, id, "openai-responses");
             model.reasoning = true;
             model.base_url = Some(self.0.clone());
-            model.compat =
-                Some(json!({"supportsMidConvoEffort":true,"supportsMidConvoSystemMessages":true}));
+            model.compat = Some(raw_json(
+                &json!({"supportsMidConvoEffort":true,"supportsMidConvoSystemMessages":true}),
+            ));
             context.register_model(model)?;
         }
         Ok(())

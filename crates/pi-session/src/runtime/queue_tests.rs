@@ -25,7 +25,9 @@ async fn queue_copies_accepted_deep_user_values_on_the_default_stack() {
     });
     let deep = Message::User(UserMessage {
         content: vec![ContentBlock::ToolCall(pi_core::ToolCall::new(
-            "call", "deep", arguments,
+            "call",
+            "deep",
+            crate::test_raw_json(arguments),
         ))],
         timestamp_ms: 2,
     });

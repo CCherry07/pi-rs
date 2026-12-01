@@ -1,3 +1,4 @@
+use serde_json::value::RawValue;
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,6 +10,7 @@ use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 use tokio_util::sync::CancellationToken;
 
+use crate::discovery::{DiscoveryRequest, DiscoveryResult};
 use crate::peer::{McpPeer, McpPeerChannels, McpPeerError, McpPeerHandler};
 use crate::transport::{InboundAdmission, McpTransportIncoming};
 
@@ -153,37 +155,48 @@ impl McpService {
         &self.peer
     }
 
+    #[cfg(test)]
     pub(crate) fn is_closed(&self) -> bool {
         self.completion.peek().is_some() || self.peer.is_closed()
     }
 
     pub(crate) async fn initialize(
         &self,
-        params: pi_core::json::JsonDocument,
+        params: Arc<RawValue>,
         timeout: Duration,
-    ) -> Result<pi_core::json::JsonDocument, McpPeerError> {
+    ) -> Result<Arc<RawValue>, McpPeerError> {
         let result = self
             .peer
             .request("initialize", Some(params))
             .await?
             .wait_with_timeout_without_cancellation(timeout)
             .await?;
-        self.peer.notify("notifications/initialized", None).await?;
+        crate::discovery::DiscoveryResult::from_initialize(result.clone())
+            .map_err(|error| McpPeerError::Protocol(error.to_string()))?;
+        self.peer
+            .notify(concat!("notifications/", "initialized"), None)
+            .await?;
         Ok(result)
     }
 
     pub(crate) async fn discover(
         &self,
-        params: pi_core::json::JsonDocument,
+        request: DiscoveryRequest,
         timeout: Duration,
-    ) -> Result<pi_core::json::JsonDocument, McpPeerError> {
-        self.peer
-            .request("server/discover", Some(params))
+    ) -> Result<DiscoveryResult, McpPeerError> {
+        let result = self
+            .peer
+            .request_without_progress("server/discover", Some(request.params().clone()))
             .await?
             .wait_with_timeout(timeout)
-            .await
+            .await?;
+        let result = DiscoveryResult::decode(result)
+            .map_err(|error| McpPeerError::Protocol(error.to_string()))?;
+        self.peer.set_request_meta(request.meta().clone());
+        Ok(result)
     }
 
+    #[cfg(test)]
     pub(crate) async fn wait(&self) -> Result<(), McpServiceError> {
         self.completion.clone().await
     }
@@ -209,13 +222,19 @@ async fn admit_incoming(
     peer: &Arc<McpPeer>,
     incoming: McpTransportIncoming,
 ) -> Result<(), McpPeerError> {
-    let McpTransportIncoming {
-        message,
-        associated_request,
-        authority,
-        admission,
-        origin,
-    } = incoming;
+    let (message, associated_request, authority, admission, origin) = match incoming {
+        McpTransportIncoming::Message {
+            message,
+            associated_request,
+            authority,
+            admission,
+            origin,
+        } => (message, associated_request, authority, admission, origin),
+        McpTransportIncoming::RequestFailure { request, error } => {
+            peer.fail_request(&request, error);
+            return Ok(());
+        }
+    };
     if authority
         .as_ref()
         .is_some_and(CancellationToken::is_cancelled)
@@ -258,9 +277,6 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use async_trait::async_trait;
-    use pi_core::json::{JsonBudget, JsonDocument, JsonPolicy};
-
     use super::*;
     use crate::peer::{
         McpHandlerError, McpNotification, McpOutbound, McpPeerError, McpPeerHandler,
@@ -268,17 +284,10 @@ mod tests {
     };
     use crate::protocol::{McpIncoming, McpProtocolCodec};
     use crate::subscription::McpSubscriptionFilter;
+    use async_trait::async_trait;
 
-    static TEST_JSON: JsonPolicy = JsonPolicy::new(
-        "mcp.service.test",
-        1024 * 1024,
-        1024 * 1024,
-        Duration::from_secs(5),
-    );
-
-    fn document(raw: &str) -> JsonDocument {
-        let mut budget = JsonBudget::start(&TEST_JSON, None).unwrap();
-        JsonDocument::parse_owned(raw.as_bytes().to_vec(), &mut budget).unwrap()
+    fn document(raw: &str) -> Arc<RawValue> {
+        pi_core::json::parse_raw_value(raw.as_bytes()).unwrap()
     }
 
     fn incoming(raw: String) -> McpIncoming {
@@ -295,7 +304,7 @@ mod tests {
         async fn handle_request(
             &self,
             _request: McpServerRequest,
-        ) -> Result<JsonDocument, McpHandlerError> {
+        ) -> Result<Arc<RawValue>, McpHandlerError> {
             panic!("unexpected request")
         }
 
@@ -315,7 +324,7 @@ mod tests {
                         McpOutbound::Request { id, method, .. } => {
                             seen.lock().unwrap().push(method.clone());
                             let result = if method == "initialize" {
-                                r#"{"protocolVersion":"2026-07-28","capabilities":{},"serverInfo":{"name":"fixture","version":"1"}}"#
+                                r#"{"protocolVersion":"2025-11-25","capabilities":{},"serverInfo":{"name":"fixture","version":"1"}}"#
                             } else {
                                 r#"{"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{}}"#
                             };
@@ -352,16 +361,19 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            std::str::from_utf8(initialized.as_value_bytes())
+            std::str::from_utf8(initialized.get().as_bytes())
                 .unwrap()
                 .contains("protocolVersion")
         );
         let discovered = service
-            .discover(document("{}"), Duration::from_secs(1))
+            .discover(
+                crate::discovery::DiscoveryRequest::new(),
+                Duration::from_secs(1),
+            )
             .await
             .unwrap();
         assert!(
-            std::str::from_utf8(discovered.as_value_bytes())
+            std::str::from_utf8(discovered.raw().get().as_bytes())
                 .unwrap()
                 .contains("supportedVersions")
         );
@@ -370,6 +382,60 @@ mod tests {
             ["initialize", "notifications/initialized", "server/discover"]
         );
         service.close(Duration::from_secs(1)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn invalid_initialize_result_does_not_publish_initialized() {
+        let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel();
+        let service = McpService::start(
+            Arc::new(Handler),
+            4,
+            4,
+            4,
+            move |mut channels, inbound, cancellation| async move {
+                while let Some(outbound) = channels.data_rx.recv().await {
+                    match outbound {
+                        McpOutbound::Request { id, method, .. } => {
+                            seen_tx.send(method).unwrap();
+                            inbound
+                                .send(
+                                    incoming(format!(
+                                        r#"{{"jsonrpc":"2.0","id":{},"result":{{"protocolVersion":"future","capabilities":{{}},"serverInfo":{{"name":"fixture","version":"1"}}}}}}"#,
+                                        std::str::from_utf8(id.as_bytes()).unwrap()
+                                    ))
+                                    .into(),
+                                )
+                                .await
+                                .unwrap();
+                        }
+                        McpOutbound::Notification { method, .. } => {
+                            seen_tx.send(method).unwrap();
+                        }
+                        _ => {}
+                    }
+                }
+                cancellation.cancelled().await;
+                Ok(())
+            },
+        );
+
+        assert!(matches!(
+            service
+                .initialize(
+                    document(r#"{"protocolVersion":"2025-11-25"}"#),
+                    Duration::from_secs(1),
+                )
+                .await,
+            Err(McpPeerError::Protocol(_))
+        ));
+        assert_eq!(seen_rx.recv().await.as_deref(), Some("initialize"));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), seen_rx.recv())
+                .await
+                .is_err(),
+            "invalid initialization must not publish notifications/initialized"
+        );
+        let _ = service.close(Duration::from_secs(1)).await;
     }
 
     #[tokio::test]
@@ -438,7 +504,7 @@ mod tests {
         let request = service.peer().request("tools/list", None).await.unwrap();
 
         let result = request.wait().await.unwrap();
-        assert_eq!(result.as_value_bytes(), br#"{"tools":[]}"#);
+        assert_eq!(result.get().as_bytes(), br#"{"tools":[]}"#);
         service.wait().await.unwrap();
     }
 
@@ -540,7 +606,7 @@ mod tests {
 
         let completed = service.peer().request("completed", None).await.unwrap();
         assert_eq!(
-            completed.wait().await.unwrap().as_value_bytes(),
+            completed.wait().await.unwrap().get().as_bytes(),
             br#"{"ordinal":1}"#
         );
         assert_eq!(
@@ -620,7 +686,7 @@ mod tests {
         async fn handle_request(
             &self,
             request: McpServerRequest,
-        ) -> Result<JsonDocument, McpHandlerError> {
+        ) -> Result<Arc<RawValue>, McpHandlerError> {
             self.started.notify_one();
             request.cancellation().cancelled().await;
             self.cancelled.notify_one();

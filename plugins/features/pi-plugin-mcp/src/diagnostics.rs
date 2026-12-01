@@ -1,6 +1,8 @@
 //! Private, best-effort server diagnostics. Never write to stdout/stderr or session journals.
 #![allow(deprecated)] // Logging is part of the pinned stable MCP contract.
 
+use serde_json::value::RawValue;
+
 mod stderr;
 #[cfg(test)]
 mod tests;
@@ -11,7 +13,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use fs2::FileExt;
-use rmcp::model::LoggingMessageNotificationParam;
 use time::OffsetDateTime;
 
 use crate::{McpOAuthConfig, McpTransport};
@@ -140,18 +141,14 @@ impl ServerLog {
         }
     }
 
-    pub(crate) fn write(&self, params: LoggingMessageNotificationParam) {
-        let line = format_message(&self.server, &params, OffsetDateTime::now_utc());
+    pub(crate) fn write_raw(&self, params: &Arc<RawValue>) {
+        let line = format_message(&self.server, params, OffsetDateTime::now_utc());
         // Diagnostics do not propagate errors, including rotation/permission/lock failures.
         let _ = append(&self.path, self.redactor.text(&line).as_bytes());
     }
 }
 
-fn format_message(
-    server: &str,
-    params: &LoggingMessageNotificationParam,
-    now: OffsetDateTime,
-) -> String {
+fn format_message(server: &str, params: &Arc<RawValue>, now: OffsetDateTime) -> String {
     let timestamp = format!(
         "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
         now.year(),
@@ -162,24 +159,33 @@ fn format_message(
         now.second(),
         now.millisecond()
     );
-    let level = serde_json::to_value(params.level)
-        .ok()
-        .and_then(|value| value.as_str().map(str::to_owned))
-        .unwrap_or_else(|| "info".into());
-    let logger = params
-        .logger
+    let level = string_member(params, "level").unwrap_or_else(|| "info".into());
+    let logger = string_member(params, "logger")
         .as_deref()
         .filter(|value| !value.is_empty())
         .map(|value| format!(" {value}:"))
         .unwrap_or_default();
-    let text = params
-        .data
-        .as_str()
-        .map(str::to_owned)
-        .unwrap_or_else(|| params.data.to_string())
+    let text = raw_member(params, "data")
+        .and_then(|data| {
+            if data.get().starts_with('"') {
+                serde_json::from_str(data.get()).ok()
+            } else {
+                Some(String::from_utf8_lossy(data.get().as_bytes()).into_owned())
+            }
+        })
+        .unwrap_or_default()
         .replace("\r\n", "\n")
         .replace('\n', "\n    ");
     format!("{timestamp} [{server}] {level}{logger} {text}\n")
+}
+
+fn raw_member(document: &Arc<RawValue>, target: &str) -> Option<Arc<RawValue>> {
+    crate::wire::member(document, target).ok().flatten()
+}
+
+fn string_member(document: &Arc<RawValue>, target: &str) -> Option<String> {
+    let value = raw_member(document, target)?;
+    serde_json::from_str(value.get()).ok()
 }
 
 fn private_file(path: &Path, append: bool) -> std::io::Result<std::fs::File> {

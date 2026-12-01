@@ -7,15 +7,14 @@ use async_trait::async_trait;
 use futures::future::join_all;
 use pi_core::{ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
 use pi_plugin::{Tool, ToolContext, ToolError, ToolUpdateSink};
-use rmcp::model::{
-    ClientRequest, ListResourceTemplatesRequest, ListResourcesRequest, PaginatedRequestParams,
-    ReadResourceRequest, ReadResourceRequestParams, ServerResult,
-};
+use rmcp::model::{ListResourceTemplatesResult, ListResourcesResult, ReadResourceResult};
 use serde::Serialize;
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
 use crate::client::{ConnectedServer, McpRequestError, RequestOperation};
 use crate::result::{project_resource_listing, project_resource_read};
+use crate::wire::RawRequest;
 
 pub(crate) const RESOURCE_TOOL_NAMES: [&str; 3] = [
     "list_mcp_resources",
@@ -134,7 +133,7 @@ pub(crate) fn create_resource_tools(mut servers: Vec<Arc<ConnectedServer>>) -> V
 
 #[async_trait]
 impl Tool for ResourceTool {
-    fn structured_output(&self, result: &ToolResult) -> Option<Value> {
+    fn structured_output(&self, result: &ToolResult) -> Option<Arc<RawValue>> {
         result.structured_content.clone()
     }
 
@@ -171,8 +170,10 @@ impl Tool for ResourceTool {
                 "additionalProperties":false
             })
         };
+        let parameters = raw_value(&parameters);
+        let output_schema = raw_value(&self.operation.output_schema());
         ToolSpec {
-            output_schema: Some(self.operation.output_schema()),
+            output_schema: Some(output_schema),
             constrained_sampling: None,
             name: name.into(),
             label: name.into(),
@@ -188,10 +189,12 @@ impl Tool for ResourceTool {
         &self,
         context: ToolContext,
         _tool_call_id: ToolCallId,
-        input: Value,
+        input: Arc<RawValue>,
         updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
         context.signal().check().map_err(|_| ToolError::Aborted)?;
+        let input: Value = serde_json::from_str(input.get())
+            .map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
         if !input.is_object() {
             return Err(ToolError::InvalidArguments(
                 "arguments must be a JSON object".into(),
@@ -206,17 +209,15 @@ impl Tool for ResourceTool {
             let response = server
                 .request(
                     &context,
-                    ClientRequest::ReadResourceRequest(ReadResourceRequest::new(
-                        ReadResourceRequestParams::new(uri),
-                    )),
+                    RawRequest::resource_read(uri)
+                        .map_err(|error| ToolError::InvalidArguments(error.to_string()))?,
                     self.operation.name(),
                     &updates,
                 )
                 .await
                 .map_err(|error| error.into_tool_error(&server.name))?;
-            let ServerResult::ReadResourceResult(result) = response else {
-                return Err(unexpected_response(&server.name));
-            };
+            let result: ReadResourceResult = serde_json::from_str(response.get())
+                .map_err(|_| unexpected_response(&server.name))?;
             // Like Pi, resource reads delegate URI validation to the server. Listing is not an ACL.
             return Ok(project_resource_read(&server.name, uri, result));
         }
@@ -346,16 +347,12 @@ async fn resource_page_once(
     cursor: Option<&str>,
     updates: &ToolUpdateSink,
 ) -> Result<ResourcePage, ResourcePageError> {
-    let params = PaginatedRequestParams::default().with_cursor(cursor.map(str::to_owned));
     let request = match operation {
-        ResourceOperation::List => {
-            ClientRequest::ListResourcesRequest(ListResourcesRequest::with_param(params))
-        }
-        ResourceOperation::Templates => ClientRequest::ListResourceTemplatesRequest(
-            ListResourceTemplatesRequest::with_param(params),
-        ),
+        ResourceOperation::List => RawRequest::resources_list(cursor),
+        ResourceOperation::Templates => RawRequest::resource_templates_list(cursor),
         ResourceOperation::Read => unreachable!("read does not paginate"),
-    };
+    }
+    .map_err(|error| ResourcePageError::Projection(ToolError::Execution(error.to_string())))?;
     let response = match request_operation
         .request(request, operation.name(), updates)
         .await
@@ -372,22 +369,38 @@ async fn resource_page_once(
         }
         Err(error) => return Err(ResourcePageError::Request(error)),
     };
-    let (items, next_cursor) = match (operation, response) {
-        (ResourceOperation::List, ServerResult::ListResourcesResult(result)) => (
-            listed_items(name, result.resources).map_err(ResourcePageError::Projection)?,
-            result.next_cursor,
-        ),
-        (ResourceOperation::Templates, ServerResult::ListResourceTemplatesResult(result)) => (
-            listed_items(name, result.resource_templates).map_err(ResourcePageError::Projection)?,
-            result.next_cursor,
-        ),
-        _ => return Err(ResourcePageError::Projection(unexpected_response(name))),
+    let (items, next_cursor) = match operation {
+        ResourceOperation::List => {
+            let result: ListResourcesResult = serde_json::from_str(response.get())
+                .map_err(|_| ResourcePageError::Projection(unexpected_response(name)))?;
+            (
+                listed_items(name, result.resources).map_err(ResourcePageError::Projection)?,
+                result.next_cursor,
+            )
+        }
+        ResourceOperation::Templates => {
+            let result: ListResourceTemplatesResult = serde_json::from_str(response.get())
+                .map_err(|_| ResourcePageError::Projection(unexpected_response(name)))?;
+            (
+                listed_items(name, result.resource_templates)
+                    .map_err(ResourcePageError::Projection)?,
+                result.next_cursor,
+            )
+        }
+        ResourceOperation::Read => unreachable!("read does not paginate"),
     };
     Ok(ResourcePage {
         items,
         next_cursor: next_cursor.filter(|cursor| !cursor.is_empty()),
         unsupported_templates: false,
     })
+}
+
+fn raw_value(value: &Value) -> Arc<RawValue> {
+    pi_core::json::parse_raw_value(
+        &serde_json::to_vec(value).expect("MCP resource values are valid JSON"),
+    )
+    .expect("serialized MCP resource values are valid JSON")
 }
 
 async fn all_resources(
@@ -508,6 +521,10 @@ fn is_mcp_app_resource(value: &Value) -> bool {
 mod tests {
     use super::*;
 
+    fn decoded(raw: Option<Arc<RawValue>>) -> Option<Value> {
+        raw.map(|value| serde_json::from_str(value.get()).unwrap())
+    }
+
     #[test]
     fn resource_output_schemas_describe_complete_pi_payloads() {
         // Oracle: extensions/mcp/resources.ts LIST*_OUTPUT_SCHEMA and READ_OUTPUT_SCHEMA.
@@ -535,7 +552,7 @@ mod tests {
                 json!({"type":"string"})
             };
             assert_eq!(
-                tool.spec().output_schema,
+                decoded(tool.spec().output_schema),
                 Some(json!({
                     "type":"object", "properties":{
                         "server":{"type":"string"}, "nextCursor":{"type":"string"},
@@ -552,7 +569,7 @@ mod tests {
             );
             let payload = json!({(key):[], "errors":[{"server":"docs","error":"unavailable"}]});
             assert_eq!(
-                tool.structured_output(&project_resource_listing(payload.clone())),
+                decoded(tool.structured_output(&project_resource_listing(payload.clone()))),
                 Some(payload)
             );
         }
@@ -561,7 +578,7 @@ mod tests {
             servers: Arc::new(Vec::new()),
         };
         assert_eq!(
-            read.spec().output_schema,
+            decoded(read.spec().output_schema),
             Some(json!({
                 "type":"object", "properties":{
                     "server":{"type":"string"}, "uri":{"type":"string"},
@@ -586,7 +603,7 @@ mod tests {
             .unwrap(),
         );
         assert_eq!(
-            read.structured_output(&result),
+            decoded(read.structured_output(&result)),
             Some(json!({
                 "server":"docs","uri":"doc://guide","contents":[
                     {"uri":"doc://guide","text":"Guide"},

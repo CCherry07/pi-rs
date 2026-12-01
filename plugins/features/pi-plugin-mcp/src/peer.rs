@@ -1,3 +1,4 @@
+use serde_json::value::RawValue;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -5,7 +6,8 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use pi_core::json::{JsonBudget, JsonDocument, JsonKind, JsonPolicy, JsonWriter};
+use pi_core::json::parse_raw_value;
+use serde::Serialize;
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -16,32 +18,23 @@ use crate::subscription::{
     listen_params,
 };
 
-const MIB: u64 = 1024 * 1024;
-const DEFAULT_CHANNEL_CAPACITY: usize = 64;
-
-static MCP_PEER_JSON: JsonPolicy = JsonPolicy::new(
-    "mcp.peer.control",
-    16 * MIB,
-    16 * MIB,
-    Duration::from_secs(30),
-);
-
 /// One outbound JSON-RPC message with arbitrary values retained as raw documents.
 #[derive(Clone, Debug)]
 pub(crate) enum McpOutbound {
     Request {
         id: McpRequestId,
         method: String,
-        params: Option<JsonDocument>,
+        params: Option<Arc<RawValue>>,
         dispatch: CancellationToken,
+        recovery: Option<McpRecoveryBudget>,
     },
     Notification {
         method: String,
-        params: Option<JsonDocument>,
+        params: Option<Arc<RawValue>>,
     },
     Response {
         id: McpRequestId,
-        result: JsonDocument,
+        result: Arc<RawValue>,
         origin: Option<McpResponseOrigin>,
     },
     Error {
@@ -49,6 +42,17 @@ pub(crate) enum McpOutbound {
         error: McpHandlerError,
         origin: Option<McpResponseOrigin>,
     },
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct McpRecoveryBudget(Arc<AtomicBool>);
+
+impl McpRecoveryBudget {
+    pub(crate) fn try_spend(&self) -> bool {
+        self.0
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,6 +120,8 @@ pub(crate) enum McpPeerError {
     TransportClosed,
     #[error("MCP transport failed: {0}")]
     Transport(String),
+    #[error("MCP HTTP transport failed")]
+    Http(Arc<McpHttpFailure>),
     #[error("MCP protocol failed: {0}")]
     Protocol(String),
     #[error("MCP request was cancelled")]
@@ -124,8 +130,8 @@ pub(crate) enum McpPeerError {
     Timeout,
     #[error("MCP remote error")]
     Remote(Box<McpErrorData>),
-    #[error("MCP peer handler failed: {0}")]
-    Handler(String),
+    #[error("MCP uncorrelated remote error")]
+    UncorrelatedRemote(Box<McpErrorData>),
     #[error("MCP subscription lagged at capacity {capacity}")]
     SubscriptionLagged { capacity: usize },
 }
@@ -137,20 +143,50 @@ impl PartialEq for McpPeerError {
             | (Self::TransportClosed, Self::TransportClosed)
             | (Self::Timeout, Self::Timeout) => true,
             (Self::Transport(left), Self::Transport(right))
-            | (Self::Protocol(left), Self::Protocol(right))
-            | (Self::Handler(left), Self::Handler(right)) => left == right,
+            | (Self::Protocol(left), Self::Protocol(right)) => left == right,
             (Self::Cancelled(left), Self::Cancelled(right)) => left == right,
+            (Self::Http(left), Self::Http(right)) => left == right,
             (
                 Self::SubscriptionLagged { capacity: left },
                 Self::SubscriptionLagged { capacity: right },
             ) => left == right,
-            (Self::Remote(left), Self::Remote(right)) => {
+            (Self::Remote(left), Self::Remote(right))
+            | (Self::UncorrelatedRemote(left), Self::UncorrelatedRemote(right)) => {
                 left.code() == right.code()
                     && left.message() == right.message()
-                    && left.raw().as_value_bytes() == right.raw().as_value_bytes()
+                    && left.raw().get().as_bytes() == right.raw().get().as_bytes()
             }
             _ => false,
         }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum McpHttpFailure {
+    Authentication {
+        challenge: Option<String>,
+        requires_sign_in: bool,
+    },
+    SessionExpired,
+    Status {
+        status: u16,
+        transient: bool,
+    },
+    Network {
+        transient: bool,
+    },
+    Protocol,
+}
+
+impl McpHttpFailure {
+    pub(crate) fn transient(&self) -> bool {
+        matches!(
+            self,
+            Self::Status {
+                transient: true,
+                ..
+            } | Self::Network { transient: true }
+        )
     }
 }
 
@@ -161,11 +197,11 @@ impl Eq for McpPeerError {}
 pub(crate) struct McpHandlerError {
     code: i32,
     message: String,
-    data: Option<JsonDocument>,
+    data: Option<Arc<RawValue>>,
 }
 
 impl McpHandlerError {
-    pub(crate) fn new(code: i32, message: impl Into<String>, data: Option<JsonDocument>) -> Self {
+    pub(crate) fn new(code: i32, message: impl Into<String>, data: Option<Arc<RawValue>>) -> Self {
         Self {
             code,
             message: message.into(),
@@ -181,21 +217,23 @@ impl McpHandlerError {
         &self.message
     }
 
-    pub(crate) fn data(&self) -> Option<&JsonDocument> {
+    pub(crate) fn data(&self) -> Option<&Arc<RawValue>> {
         self.data.as_ref()
     }
 }
 
 /// One inbound server request, including its service-lifetime cancellation token.
 #[derive(Clone, Debug)]
+#[allow(dead_code)]
 pub(crate) struct McpServerRequest {
     id: McpRequestId,
     method: String,
-    params: Option<JsonDocument>,
+    params: Option<Arc<RawValue>>,
     cancellation: CancellationToken,
     origin: Option<McpResponseOrigin>,
 }
 
+#[allow(dead_code)]
 impl McpServerRequest {
     pub(crate) fn id(&self) -> &McpRequestId {
         &self.id
@@ -205,7 +243,7 @@ impl McpServerRequest {
         &self.method
     }
 
-    pub(crate) fn params(&self) -> Option<&JsonDocument> {
+    pub(crate) fn params(&self) -> Option<&Arc<RawValue>> {
         self.params.as_ref()
     }
 
@@ -222,7 +260,7 @@ impl McpServerRequest {
 #[derive(Clone, Debug)]
 pub(crate) struct McpNotification {
     method: String,
-    params: Option<JsonDocument>,
+    params: Option<Arc<RawValue>>,
 }
 
 impl McpNotification {
@@ -230,7 +268,7 @@ impl McpNotification {
         &self.method
     }
 
-    pub(crate) fn params(&self) -> Option<&JsonDocument> {
+    pub(crate) fn params(&self) -> Option<&Arc<RawValue>> {
         self.params.as_ref()
     }
 }
@@ -240,14 +278,14 @@ pub(crate) trait McpPeerHandler: Send + Sync + 'static {
     async fn handle_request(
         &self,
         request: McpServerRequest,
-    ) -> Result<JsonDocument, McpHandlerError>;
+    ) -> Result<Arc<RawValue>, McpHandlerError>;
 
     async fn handle_progress(&self, notification: McpNotification);
 
     async fn handle_notification(&self, notification: McpNotification);
 }
 
-type PendingResult = Result<JsonDocument, McpPeerError>;
+type PendingResult = Result<Arc<RawValue>, McpPeerError>;
 
 struct PendingRequest {
     responder: oneshot::Sender<PendingResult>,
@@ -271,13 +309,10 @@ pub(crate) struct McpPeer {
     accepting: AtomicBool,
     closed: AtomicBool,
     terminal: Mutex<Option<McpPeerError>>,
+    request_meta: Mutex<Option<Arc<RawValue>>>,
 }
 
 impl McpPeer {
-    pub(crate) fn new(handler: Arc<dyn McpPeerHandler>) -> (Arc<Self>, McpPeerChannels) {
-        Self::with_capacities(handler, DEFAULT_CHANNEL_CAPACITY, DEFAULT_CHANNEL_CAPACITY)
-    }
-
     pub(crate) fn with_capacities(
         handler: Arc<dyn McpPeerHandler>,
         control_capacity: usize,
@@ -330,6 +365,7 @@ impl McpPeer {
                 accepting: AtomicBool::new(true),
                 closed: AtomicBool::new(false),
                 terminal: Mutex::new(None),
+                request_meta: Mutex::new(None),
             }),
             McpPeerChannels {
                 control_rx,
@@ -351,6 +387,11 @@ impl McpPeer {
         self.accepting.store(false, Ordering::Release);
     }
 
+    pub(crate) fn set_request_meta(&self, meta: Arc<RawValue>) {
+        *lock(&self.request_meta) = Some(meta);
+    }
+
+    #[cfg(test)]
     pub(crate) fn pending_len(&self) -> usize {
         lock(&self.pending).len()
     }
@@ -358,7 +399,35 @@ impl McpPeer {
     pub(crate) async fn request(
         self: &Arc<Self>,
         method: impl Into<String>,
-        params: Option<JsonDocument>,
+        params: Option<Arc<RawValue>>,
+    ) -> Result<McpRequestHandle, McpPeerError> {
+        self.request_with_options(method, params, true, None).await
+    }
+
+    pub(crate) async fn request_with_recovery(
+        self: &Arc<Self>,
+        method: impl Into<String>,
+        params: Option<Arc<RawValue>>,
+        recovery: McpRecoveryBudget,
+    ) -> Result<McpRequestHandle, McpPeerError> {
+        self.request_with_options(method, params, true, Some(recovery))
+            .await
+    }
+
+    pub(crate) async fn request_without_progress(
+        self: &Arc<Self>,
+        method: impl Into<String>,
+        params: Option<Arc<RawValue>>,
+    ) -> Result<McpRequestHandle, McpPeerError> {
+        self.request_with_options(method, params, false, None).await
+    }
+
+    async fn request_with_options(
+        self: &Arc<Self>,
+        method: impl Into<String>,
+        params: Option<Arc<RawValue>>,
+        progress: bool,
+        recovery: Option<McpRecoveryBudget>,
     ) -> Result<McpRequestHandle, McpPeerError> {
         {
             let _admission = lock(&self.admission);
@@ -386,11 +455,22 @@ impl McpPeer {
             );
         }
         let mut registration = PendingRegistration::new(Arc::downgrade(self), id.clone());
+        let request_meta = lock(&self.request_meta).clone();
+        let params = if progress || request_meta.is_some() {
+            Some(params_with_request_meta(
+                params,
+                request_meta.as_ref(),
+                progress.then_some(&id),
+            )?)
+        } else {
+            params
+        };
         let outbound = McpOutbound::Request {
             id: id.clone(),
             method: method.into(),
             params,
             dispatch,
+            recovery,
         };
         let permit = self.data_tx.reserve().await.map_err(|_| {
             registration.remove();
@@ -465,6 +545,7 @@ impl McpPeer {
             method: "subscriptions/listen".to_owned(),
             params: Some(params),
             dispatch,
+            recovery: None,
         });
         registration.disarm();
         let request = McpRequestHandle {
@@ -485,7 +566,7 @@ impl McpPeer {
     pub(crate) async fn notify(
         &self,
         method: impl Into<String>,
-        params: Option<JsonDocument>,
+        params: Option<Arc<RawValue>>,
     ) -> Result<(), McpPeerError> {
         {
             let _admission = lock(&self.admission);
@@ -505,11 +586,13 @@ impl McpPeer {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) async fn route(self: &Arc<Self>, incoming: McpIncoming) -> Result<(), McpPeerError> {
         self.route_transport(incoming, None, None).await?.finish();
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) async fn route_associated(
         self: &Arc<Self>,
         incoming: McpIncoming,
@@ -586,7 +669,7 @@ impl McpPeer {
         }
     }
 
-    pub(crate) async fn fail(&self, error: McpPeerError) {
+    pub(crate) fn fail_nowait(&self, error: McpPeerError) {
         {
             let mut terminal = lock(&self.terminal);
             if terminal.is_some() {
@@ -607,20 +690,20 @@ impl McpPeer {
         for (_, cancellation) in inbound {
             cancellation.cancel();
         }
+    }
+
+    pub(crate) async fn fail(&self, error: McpPeerError) {
+        self.fail_nowait(error);
         if let Some(task) = self.cancellation_task.lock().await.take() {
             let _ = task.await;
         }
-    }
-
-    pub(crate) async fn cancel_all(&self) {
-        self.fail(McpPeerError::Cancelled(None)).await;
     }
 
     fn route_request(
         self: &Arc<Self>,
         id: McpRequestId,
         method: String,
-        params: Option<JsonDocument>,
+        params: Option<Arc<RawValue>>,
         origin: Option<McpResponseOrigin>,
     ) -> Result<(), McpPeerError> {
         self.ensure_open()?;
@@ -670,7 +753,7 @@ impl McpPeer {
     async fn route_notification(
         &self,
         method: String,
-        params: Option<JsonDocument>,
+        params: Option<Arc<RawValue>>,
         associated_request: Option<&McpRequestId>,
     ) -> Result<(), McpPeerError> {
         let notification = McpNotification { method, params };
@@ -822,6 +905,12 @@ impl McpPeer {
         }
     }
 
+    pub(crate) fn fail_request(&self, id: &McpRequestId, error: McpPeerError) {
+        if let Some(dispatch) = self.complete_response(id, Err(error)) {
+            dispatch.cancel();
+        }
+    }
+
     async fn cancel_request(
         &self,
         id: &McpRequestId,
@@ -921,6 +1010,90 @@ impl McpPeer {
     }
 }
 
+fn progress_meta(id: &McpRequestId) -> Result<Arc<RawValue>, McpPeerError> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Meta<'a> {
+        progress_token: &'a RawValue,
+    }
+    raw_json(&Meta {
+        progress_token: id.raw(),
+    })
+}
+
+fn params_with_request_meta(
+    params: Option<Arc<RawValue>>,
+    request_meta: Option<&Arc<RawValue>>,
+    progress: Option<&McpRequestId>,
+) -> Result<Arc<RawValue>, McpPeerError> {
+    use serde::ser::SerializeMap;
+    use serde::{Serialize, Serializer};
+
+    struct RawObject<'a>(&'a [(String, Arc<RawValue>)]);
+
+    impl Serialize for RawObject<'_> {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let mut map = serializer.serialize_map(Some(self.0.len()))?;
+            for (key, value) in self.0 {
+                map.serialize_entry(key, value)?;
+            }
+            map.end()
+        }
+    }
+
+    struct Params<'a> {
+        members: &'a [(String, Arc<RawValue>)],
+        meta: RawObject<'a>,
+    }
+
+    impl Serialize for Params<'_> {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let mut map = serializer.serialize_map(Some(self.members.len() + 1))?;
+            for (key, value) in self.members {
+                map.serialize_entry(key, value)?;
+            }
+            map.serialize_entry("_meta", &self.meta)?;
+            map.end()
+        }
+    }
+
+    let params = match params {
+        Some(params) => params,
+        None => {
+            parse_raw_value(b"{}").map_err(|error| McpPeerError::Protocol(error.to_string()))?
+        }
+    };
+    let mut members = crate::wire::raw_members(&params)
+        .map_err(|error| McpPeerError::Protocol(error.to_string()))?;
+    let existing_meta = members
+        .iter()
+        .position(|(key, _)| key == "_meta")
+        .map(|index| members.remove(index).1);
+    let mut meta = existing_meta
+        .as_ref()
+        .map(|value| crate::wire::raw_members(value))
+        .transpose()
+        .map_err(|error| McpPeerError::Protocol(error.to_string()))?
+        .unwrap_or_default();
+    if let Some(request_meta) = request_meta {
+        let request_meta = crate::wire::raw_members(request_meta)
+            .map_err(|error| McpPeerError::Protocol(error.to_string()))?;
+        meta.retain(|(key, _)| !request_meta.iter().any(|(required, _)| required == key));
+        meta.extend(request_meta);
+    }
+    if let Some(id) = progress {
+        meta.retain(|(key, _)| key != "progressToken");
+        meta.extend(
+            crate::wire::raw_members(&progress_meta(id)?)
+                .map_err(|error| McpPeerError::Protocol(error.to_string()))?,
+        );
+    }
+    raw_json(&Params {
+        members: &members,
+        meta: RawObject(&meta),
+    })
+}
+
 pub(crate) struct McpRequestHandle {
     id: McpRequestId,
     receiver: Option<oneshot::Receiver<PendingResult>>,
@@ -933,6 +1106,7 @@ impl McpRequestHandle {
         &self.id
     }
 
+    #[cfg(test)]
     pub(crate) async fn wait(mut self) -> PendingResult {
         self.receive().await
     }
@@ -1065,74 +1239,41 @@ impl Drop for PendingRegistration {
 fn cancellation_params(
     id: &McpRequestId,
     reason: Option<&str>,
-) -> Result<JsonDocument, McpPeerError> {
-    let budget = JsonBudget::start(&MCP_PEER_JSON, None)
-        .map_err(|error| McpPeerError::Protocol(error.to_string()))?;
-    let mut writer = JsonWriter::new(budget);
-    writer
-        .begin_object()
-        .and_then(|()| writer.member_name("requestId"))
-        .and_then(|()| writer.raw_value(id_raw(id).root()))
-        .map_err(|error| McpPeerError::Protocol(error.to_string()))?;
-    if let Some(reason) = reason {
-        writer
-            .member_name("reason")
-            .and_then(|()| writer.string(reason))
-            .map_err(|error| McpPeerError::Protocol(error.to_string()))?;
+) -> Result<Arc<RawValue>, McpPeerError> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Params<'a> {
+        request_id: &'a RawValue,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<&'a str>,
     }
-    writer
-        .end_object()
-        .map_err(|error| McpPeerError::Protocol(error.to_string()))?;
-    writer
-        .finish()
-        .map_err(|error| McpPeerError::Protocol(error.to_string()))
+    raw_json(&Params {
+        request_id: id_raw(id),
+        reason,
+    })
 }
 
-fn id_raw(id: &McpRequestId) -> &JsonDocument {
+fn id_raw(id: &McpRequestId) -> &Arc<RawValue> {
     match id {
         McpRequestId::String { raw, .. } | McpRequestId::Number { raw, .. } => raw,
     }
 }
 
 pub(crate) fn decode_cancellation(
-    params: Option<&JsonDocument>,
+    params: Option<&Arc<RawValue>>,
 ) -> Result<(Option<McpRequestId>, Option<String>), McpPeerError> {
     let Some(params) = params else {
         return Ok((None, None));
     };
-    if params.root_kind() != JsonKind::Object {
+    if !params.get().starts_with('{') {
         return Err(McpPeerError::Protocol(
             "notifications/cancelled params must be an object".to_owned(),
         ));
     }
-    let mut budget = JsonBudget::start(&MCP_PEER_JSON, None)
+    let request_id = crate::wire::member(params, "requestId")
         .map_err(|error| McpPeerError::Protocol(error.to_string()))?;
-    let mut request_id = None;
-    let mut reason = None;
-    let mut cursor = params
-        .object(&mut budget)
+    let reason = crate::wire::member(params, "reason")
         .map_err(|error| McpPeerError::Protocol(error.to_string()))?;
-    while let Some((name, value)) = cursor
-        .next_decoded_member()
-        .map_err(|error| McpPeerError::Protocol(error.to_string()))?
-    {
-        match name.as_str() {
-            "requestId" if request_id.is_none() => request_id = Some(value.share()),
-            "requestId" => {
-                return Err(McpPeerError::Protocol(
-                    "duplicate cancellation requestId".to_owned(),
-                ));
-            }
-            "reason" if reason.is_none() => reason = Some(value.share()),
-            "reason" => {
-                return Err(McpPeerError::Protocol(
-                    "duplicate cancellation reason".to_owned(),
-                ));
-            }
-            _ => {}
-        }
-    }
-    drop(cursor);
     let request_id = request_id
         .as_ref()
         .map(|raw| {
@@ -1144,16 +1285,17 @@ pub(crate) fn decode_cancellation(
     let reason = reason
         .as_ref()
         .map(|raw| {
-            raw.root()
-                .as_str(&mut budget)
-                .map(|value| value.into_owned())
+            serde_json::from_str(raw.get())
                 .map_err(|error| McpPeerError::Protocol(error.to_string()))
         })
         .transpose()?;
-    budget
-        .checkpoint()
-        .map_err(|error| McpPeerError::Protocol(error.to_string()))?;
     Ok((request_id, reason))
+}
+
+fn raw_json(value: &impl Serialize) -> Result<Arc<RawValue>, McpPeerError> {
+    let bytes =
+        serde_json::to_vec(value).map_err(|error| McpPeerError::Protocol(error.to_string()))?;
+    parse_raw_value(&bytes).map_err(|error| McpPeerError::Protocol(error.to_string()))
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -1169,22 +1311,12 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use async_trait::async_trait;
-    use pi_core::json::{JsonBudget, JsonDocument, JsonPolicy};
-
     use super::*;
     use crate::protocol::{McpIncoming, McpProtocolCodec, McpRequestId};
+    use async_trait::async_trait;
 
-    static TEST_JSON: JsonPolicy = JsonPolicy::new(
-        "mcp.peer.test",
-        1024 * 1024,
-        1024 * 1024,
-        Duration::from_secs(5),
-    );
-
-    fn document(raw: &str) -> JsonDocument {
-        let mut budget = JsonBudget::start(&TEST_JSON, None).unwrap();
-        JsonDocument::parse_owned(raw.as_bytes().to_vec(), &mut budget).unwrap()
+    fn document(raw: &str) -> Arc<RawValue> {
+        pi_core::json::parse_raw_value(raw.as_bytes()).unwrap()
     }
 
     fn incoming(raw: &str) -> McpIncoming {
@@ -1205,7 +1337,7 @@ mod tests {
         async fn handle_request(
             &self,
             request: McpServerRequest,
-        ) -> Result<JsonDocument, McpHandlerError> {
+        ) -> Result<Arc<RawValue>, McpHandlerError> {
             self.requests
                 .lock()
                 .unwrap()
@@ -1217,7 +1349,7 @@ mod tests {
             self.progress
                 .lock()
                 .unwrap()
-                .push(notification.params().unwrap().as_value_bytes().to_vec());
+                .push(notification.params().unwrap().get().as_bytes().to_vec());
         }
 
         async fn handle_notification(&self, notification: McpNotification) {
@@ -1360,7 +1492,7 @@ mod tests {
         .await
         .unwrap();
         let result = success.wait().await.unwrap();
-        assert_eq!(result.as_value_bytes(), br#"{"tools":[]}"#);
+        assert_eq!(result.get().as_bytes(), br#"{"tools":[]}"#);
         assert_eq!(peer.pending_len(), 0);
 
         // A duplicate is ignored and cannot re-settle the completed request.
@@ -1386,7 +1518,7 @@ mod tests {
             panic!("expected remote error");
         };
         assert_eq!(remote.code(), -32601);
-        assert_eq!(remote.data().unwrap().as_value_bytes(), br#"{"deep":[1]}"#);
+        assert_eq!(remote.data().unwrap().get().as_bytes(), br#"{"deep":[1]}"#);
     }
 
     #[tokio::test]
@@ -1426,7 +1558,7 @@ mod tests {
             panic!("expected server-request response");
         };
         assert_eq!(id.string_value(), Some("roots"));
-        assert_eq!(result.as_value_bytes(), br#"{"roots":[]}"#);
+        assert_eq!(result.get().as_bytes(), br#"{"roots":[]}"#);
         assert_eq!(handler.progress.lock().unwrap().len(), 1);
         assert_eq!(
             handler.notifications.lock().unwrap().as_slice(),
@@ -1469,7 +1601,7 @@ mod tests {
             panic!("expected origin-pinned response")
         };
         assert_eq!(id.string_value(), Some("roots"));
-        assert_eq!(result.as_value_bytes(), br#"{"roots":[]}"#);
+        assert_eq!(result.get().as_bytes(), br#"{"roots":[]}"#);
         assert_eq!(response_origin, origin);
     }
 
@@ -1504,7 +1636,7 @@ mod tests {
         async fn handle_request(
             &self,
             _request: McpServerRequest,
-        ) -> Result<JsonDocument, McpHandlerError> {
+        ) -> Result<Arc<RawValue>, McpHandlerError> {
             Err(McpHandlerError::new(
                 -32602,
                 "invalid roots request",
@@ -1536,7 +1668,7 @@ mod tests {
         assert_eq!(id.string_value(), Some("roots"));
         assert_eq!(error.code(), -32602);
         assert_eq!(error.message(), "invalid roots request");
-        assert_eq!(error.data().unwrap().as_value_bytes(), br#"{"opaque":[1]}"#);
+        assert_eq!(error.data().unwrap().get().as_bytes(), br#"{"opaque":[1]}"#);
     }
 
     struct BlockingHandler {
@@ -1549,7 +1681,7 @@ mod tests {
         async fn handle_request(
             &self,
             request: McpServerRequest,
-        ) -> Result<JsonDocument, McpHandlerError> {
+        ) -> Result<Arc<RawValue>, McpHandlerError> {
             self.cancellation_tx
                 .send(request.cancellation().clone())
                 .unwrap();
@@ -1876,7 +2008,7 @@ mod tests {
         };
         assert_eq!(method, "notifications/cancelled");
         let params = params.unwrap();
-        let raw = std::str::from_utf8(params.as_value_bytes()).unwrap();
+        let raw = std::str::from_utf8(params.get().as_bytes()).unwrap();
         assert!(raw.contains(std::str::from_utf8(expected_id.as_bytes()).unwrap()));
         if let Some(reason) = expected_reason {
             assert!(raw.contains(reason));
@@ -1889,12 +2021,7 @@ mod tests {
             .split("#[cfg(test)]")
             .next()
             .unwrap();
-        for forbidden in [
-            "rmcp::",
-            "serde_json::Value",
-            "serde_json::value::Value",
-            "RawValue",
-        ] {
+        for forbidden in ["rmcp::", "serde_json::Value", "serde_json::value::Value"] {
             assert!(
                 !source.contains(forbidden),
                 "forbidden peer dependency: {forbidden}"

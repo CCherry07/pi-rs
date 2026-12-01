@@ -21,6 +21,8 @@ use pi_plugin::{
     AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, Plugin, PluginError,
     RegisterContext,
 };
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::value::RawValue;
 
 use crate::catalog::SubagentCatalog;
 use crate::config::load_max_depth;
@@ -32,6 +34,35 @@ pub use crate::catalog::{SubagentCatalogError, SubagentLoaderOptions};
 pub use crate::runtime::SubagentRuntime;
 pub use crate::skills::SubagentSkillPromptProjector;
 use pi_plugin::{SessionPluginContext, SessionShutdownEvent};
+
+fn raw_json<T>(value: &T) -> Arc<RawValue>
+where
+    T: Serialize + ?Sized,
+{
+    Arc::from(serde_json::value::to_raw_value(value).expect("JSON value serializes as raw JSON"))
+}
+
+fn parse_json<T>(raw: &RawValue) -> serde_json::Result<T>
+where
+    T: DeserializeOwned,
+{
+    let mut deserializer = serde_json::Deserializer::from_str(raw.get());
+    deserializer.disable_recursion_limit();
+    T::deserialize(&mut deserializer)
+}
+
+#[cfg(test)]
+mod raw_json_tests {
+    use serde_json::json;
+
+    #[test]
+    fn shared_raw_json_helpers_round_trip_typed_values() {
+        let raw = super::raw_json(&json!({"agentId":"child","state":"running"}));
+        let value: serde_json::Value = super::parse_json(&raw).unwrap();
+
+        assert_eq!(value, json!({"agentId":"child","state":"running"}));
+    }
+}
 
 /// First-party delegation policy layered over the product's generic isolated
 /// session capability.

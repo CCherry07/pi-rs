@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::json_value;
 use async_trait::async_trait;
 use pi_agent::AgentOptions;
 use pi_core::{AbortSignal, ModelId, PluginId, ProviderId, ToolSpec};
@@ -300,7 +301,7 @@ fn assert_inventory(specs: &[ToolSpec], changed: bool) {
         .find(|tool| tool.name == "mcp__fixture__edited")
         .unwrap();
     assert_eq!(
-        edited.parameters["properties"]["value"]["type"],
+        json_value(&edited.parameters)["properties"]["value"]["type"],
         if changed { "number" } else { "string" }
     );
 }

@@ -2,13 +2,14 @@
 #[path = "../src/raw_protocol.rs"]
 mod raw_protocol;
 
-use std::time::{Duration, Instant};
+use std::sync::Arc;
 
-use pi_core::json::JsonPolicy;
+use pi_core::json::raw_value_kind;
 use raw_protocol::{
     HookSnapshot, RawCallbackPresence, RawCallbackResult, RawInvocationFrameKind,
-    RawInvocationKind, RawJsFrameClass, RawJsPolicies, RawJsProtocol,
+    RawInvocationKind, RawJsProtocol,
 };
+use serde_json::value::RawValue;
 
 fn protocol() -> RawJsProtocol {
     RawJsProtocol::standard()
@@ -147,7 +148,7 @@ fn callback_undefined_is_absent_but_json_null_is_present() {
     assert_eq!(absent.as_value_bytes(), b"{}");
     assert!(matches!(
         protocol
-            .decode_callback_result(absent.as_document_bytes().to_vec())
+            .decode_callback_result(absent.as_value_bytes().to_vec())
             .unwrap(),
         RawCallbackResult::Absent
     ));
@@ -157,12 +158,12 @@ fn callback_undefined_is_absent_but_json_null_is_present() {
         .unwrap();
     assert_eq!(present.as_value_bytes(), br#"{"value":null}"#);
     match protocol
-        .decode_callback_result(present.as_document_bytes().to_vec())
+        .decode_callback_result(present.as_value_bytes().to_vec())
         .unwrap()
     {
         RawCallbackResult::Present(value) => {
-            assert_eq!(value.as_value_bytes(), b"null");
-            assert_eq!(value.root_kind(), pi_core::json::JsonKind::Null);
+            assert_eq!(value.get().as_bytes(), b"null");
+            assert_eq!(raw_value_kind(&value), pi_core::json::JsonKind::Null);
         }
         RawCallbackResult::Absent => panic!("present null must not decode as absence"),
     }
@@ -203,44 +204,18 @@ fn callback_replacements_retain_duplicate_names_whitespace_and_number_lexemes() 
         br#"{"value":{ "duplicate" : 1e+02, "duplicate":2, "escaped":"x\\ty" }}"#,
     );
     match protocol
-        .decode_callback_result(frame.as_document_bytes().to_vec())
+        .decode_callback_result(frame.as_value_bytes().to_vec())
         .unwrap()
     {
         RawCallbackResult::Present(decoded) => {
-            assert_eq!(decoded.as_value_bytes(), value.as_value_bytes());
+            assert_eq!(decoded.get().as_bytes(), value.get().as_bytes());
         }
         RawCallbackResult::Absent => panic!("callback value disappeared"),
     }
 }
 
 #[test]
-fn reduced_limits_fail_before_callback_dispatch_and_replacements_are_not_revalidated() {
-    static TINY_VALUE: JsonPolicy = JsonPolicy::new("tiny JS value", 4, 0, Duration::from_secs(10));
-    static TINY_CONTEXT: JsonPolicy =
-        JsonPolicy::new("tiny JS context", 4, 0, Duration::from_secs(10));
-    static TINY_OVERHEAD: JsonPolicy =
-        JsonPolicy::new("tiny JS overhead", 0, 32, Duration::from_secs(10));
-    static TINY_FRAME: JsonPolicy =
-        JsonPolicy::new("tiny JS frame", 32, 15, Duration::from_secs(10));
-    let tiny = RawJsProtocol::with_policies(RawJsPolicies::injected(
-        &TINY_VALUE,
-        &TINY_VALUE,
-        &TINY_VALUE,
-        &TINY_CONTEXT,
-        &TINY_OVERHEAD,
-        &TINY_FRAME,
-        &TINY_FRAME,
-        &TINY_FRAME,
-    ));
-    let error = tiny.parse_value(b"12345".to_vec()).unwrap_err();
-    assert!(error.to_string().contains("tiny JS value limit of 4 bytes"));
-
-    let one = tiny.parse_value(b"1".to_vec()).unwrap();
-    let two = tiny.parse_value(b"2".to_vec()).unwrap();
-    let error = tiny.build_prepare_payload(&one, &two).unwrap_err();
-    assert!(error.to_string().contains("tiny JS frame"));
-    assert!(error.to_string().contains("15"));
-
+fn malformed_callback_results_fail_before_dispatch() {
     let protocol = protocol();
     let mut called = false;
     let error = protocol
@@ -254,161 +229,11 @@ fn reduced_limits_fail_before_callback_dispatch_and_replacements_are_not_revalid
 
     let kind = protocol
         .dispatch_callback_result(br#"{"value":42}"#.to_vec(), |result| match result {
-            RawCallbackResult::Present(value) => value.root_kind(),
+            RawCallbackResult::Present(value) => raw_value_kind(&value),
             RawCallbackResult::Absent => panic!("replacement disappeared"),
         })
         .unwrap();
     assert_eq!(kind, pi_core::json::JsonKind::Number);
-}
-
-#[test]
-fn operation_policies_apply_reduced_codemode_limits_to_complete_outer_frames() {
-    let standard = RawJsProtocol::for_host(RawJsFrameClass::Standard).limits();
-    assert_eq!(standard.aggregate_frame_bytes, 512 * 1024 * 1024);
-    assert_eq!(standard.single_input_frame_bytes, 512 * 1024 * 1024);
-    assert_eq!(standard.tool_result_frame_bytes, 512 * 1024 * 1024);
-    let codemode = RawJsProtocol::for_host(RawJsFrameClass::CodemodeNested).limits();
-    assert_eq!(codemode.aggregate_frame_bytes, 512 * 1024 * 1024);
-    assert_eq!(codemode.single_input_frame_bytes, 528 * 1024 * 1024);
-    assert_eq!(codemode.tool_result_frame_bytes, 1_040 * 1024 * 1024);
-
-    static ARGUMENT: JsonPolicy =
-        JsonPolicy::new("reduced argument", 8, 0, Duration::from_secs(10));
-    static VALUE: JsonPolicy = JsonPolicy::new("reduced value", 24, 0, Duration::from_secs(10));
-    static RESULT: JsonPolicy = JsonPolicy::new("reduced result", 24, 0, Duration::from_secs(10));
-    static CONTEXT: JsonPolicy = JsonPolicy::new("reduced context", 4, 0, Duration::from_secs(10));
-    static OVERHEAD: JsonPolicy =
-        JsonPolicy::new("reduced overhead", 0, 256, Duration::from_secs(10));
-    static AGGREGATE: JsonPolicy =
-        JsonPolicy::new("reduced aggregate", 180, 180, Duration::from_secs(10));
-    static SINGLE: JsonPolicy =
-        JsonPolicy::new("reduced single", 240, 240, Duration::from_secs(10));
-    static RESULT_FRAME: JsonPolicy =
-        JsonPolicy::new("reduced result frame", 360, 360, Duration::from_secs(10));
-    let policies = RawJsPolicies::injected(
-        &ARGUMENT,
-        &VALUE,
-        &RESULT,
-        &CONTEXT,
-        &OVERHEAD,
-        &AGGREGATE,
-        &SINGLE,
-        &RESULT_FRAME,
-    );
-    let protocol = RawJsProtocol::with_policies(policies);
-    let input = protocol.parse_argument(br#"{"x":1}"#.to_vec()).unwrap();
-    let context = protocol.parse_context(b"{}".to_vec()).unwrap();
-    let prepare = protocol.build_prepare_payload(&input, &context).unwrap();
-    let prepare_invocation = protocol
-        .build_invocation(
-            "i",
-            "g",
-            "c",
-            RawInvocationKind::ToolPrepareArguments,
-            RawInvocationFrameKind::SingleInput,
-            &prepare,
-        )
-        .unwrap();
-    let prepare_operation = protocol
-        .build_invoke_operation(&prepare_invocation, RawInvocationFrameKind::SingleInput)
-        .unwrap();
-    assert!(prepare_operation.byte_len() as u64 <= SINGLE.max_output_bytes);
-
-    let result = protocol
-        .parse_result_envelope(br#"{"content":[]}"#.to_vec())
-        .unwrap();
-    let result_payload = protocol
-        .build_tool_result_event("c", "t", &input, &result)
-        .unwrap();
-    let result_invocation = protocol
-        .build_invocation(
-            "i",
-            "g",
-            "c",
-            RawInvocationKind::AgentHook,
-            RawInvocationFrameKind::ToolResult,
-            &result_payload,
-        )
-        .unwrap();
-    let result_operation = protocol
-        .build_invoke_operation(&result_invocation, RawInvocationFrameKind::ToolResult)
-        .unwrap();
-    assert!(result_operation.byte_len() as u64 > AGGREGATE.max_output_bytes);
-    assert!(result_operation.byte_len() as u64 <= RESULT_FRAME.max_output_bytes);
-
-    let small_single = Box::leak(Box::new(JsonPolicy::new(
-        "small outer single",
-        prepare_invocation.byte_len() as u64 + 8,
-        prepare_invocation.byte_len() as u64 + 8,
-        Duration::from_secs(10),
-    )));
-    let small = RawJsProtocol::with_policies(RawJsPolicies::injected(
-        &ARGUMENT,
-        &VALUE,
-        &RESULT,
-        &CONTEXT,
-        &OVERHEAD,
-        &AGGREGATE,
-        small_single,
-        &RESULT_FRAME,
-    ));
-    assert!(
-        small
-            .build_invoke_operation(&prepare_invocation, RawInvocationFrameKind::SingleInput)
-            .unwrap_err()
-            .to_string()
-            .contains("small outer single")
-    );
-
-    let oversized_id = "x".repeat(300);
-    let error = protocol
-        .build_invocation(
-            "i",
-            "g",
-            &oversized_id,
-            RawInvocationKind::Tool,
-            RawInvocationFrameKind::Aggregate,
-            &prepare,
-        )
-        .unwrap_err();
-    assert!(error.to_string().contains("reduced overhead"));
-
-    let expired = protocol.with_inherited_deadline(Some(Instant::now()));
-    let error = expired.build_prepare_payload(&input, &context).unwrap_err();
-    assert!(error.to_string().contains("deadline"));
-}
-
-#[test]
-fn context_and_framing_reserve_is_cumulative_across_the_outer_operation() {
-    static ARGUMENT: JsonPolicy =
-        JsonPolicy::new("cumulative argument", 8, 0, Duration::from_secs(10));
-    static VALUE: JsonPolicy = JsonPolicy::new("cumulative value", 32, 0, Duration::from_secs(10));
-    static CONTEXT: JsonPolicy =
-        JsonPolicy::new("cumulative context", 4, 0, Duration::from_secs(10));
-    static OVERHEAD: JsonPolicy =
-        JsonPolicy::new("cumulative overhead", 0, 130, Duration::from_secs(10));
-    static FRAME: JsonPolicy =
-        JsonPolicy::new("cumulative frame", 512, 512, Duration::from_secs(10));
-    let protocol = RawJsProtocol::with_policies(RawJsPolicies::injected(
-        &ARGUMENT, &VALUE, &VALUE, &CONTEXT, &OVERHEAD, &FRAME, &FRAME, &FRAME,
-    ));
-    let input = protocol.parse_argument(br#"{"x":1}"#.to_vec()).unwrap();
-    let context = protocol.parse_context(b"{}".to_vec()).unwrap();
-    let payload = protocol.build_prepare_payload(&input, &context).unwrap();
-    let invocation = protocol
-        .build_invocation(
-            "i",
-            "g",
-            "c",
-            RawInvocationKind::ToolPrepareArguments,
-            RawInvocationFrameKind::SingleInput,
-            &payload,
-        )
-        .unwrap();
-    let error = protocol
-        .build_invoke_operation(&invocation, RawInvocationFrameKind::SingleInput)
-        .unwrap_err();
-    assert!(error.to_string().contains("cumulative overhead"));
 }
 
 #[test]
@@ -418,9 +243,9 @@ fn fixture_pipeline_freezes_phase_order_and_never_revalidates_hook_replacements(
     let replacement = protocol.parse_value(b"42".to_vec()).unwrap();
     let mut phases = vec!["prepare"];
     let mut validations = 0;
-    let validate = |value: &pi_core::json::JsonDocument, count: &mut usize| {
+    let validate = |value: &Arc<RawValue>, count: &mut usize| {
         *count += 1;
-        assert_eq!(value.root_kind(), pi_core::json::JsonKind::Object);
+        assert_eq!(raw_value_kind(value), pi_core::json::JsonKind::Object);
     };
     validate(&original, &mut validations);
     phases.push("validate");
@@ -430,7 +255,7 @@ fn fixture_pipeline_freezes_phase_order_and_never_revalidates_hook_replacements(
     let mut active = &original;
     prepare_hooks.dispatch(|hook| {
         if hook == "prepare-2" {
-            assert_eq!(active.root_kind(), pi_core::json::JsonKind::Number);
+            assert_eq!(raw_value_kind(active), pi_core::json::JsonKind::Number);
         }
         phases.push(match hook {
             "prepare-1" => "prepare-hook-1",
@@ -440,7 +265,7 @@ fn fixture_pipeline_freezes_phase_order_and_never_revalidates_hook_replacements(
         active = &replacement;
     });
     phases.push("execute");
-    assert_eq!(active.root_kind(), pi_core::json::JsonKind::Number);
+    assert_eq!(raw_value_kind(active), pi_core::json::JsonKind::Number);
 
     let result_hooks = HookSnapshot::capture(&["result-1".into(), "result-2".into()]);
     phases.push("result-hook-snapshot");
@@ -508,11 +333,9 @@ fn deep_callback_values_and_protocol_source_are_value_free() {
 
     let source = include_str!("../src/raw_protocol.rs");
     assert!(!source.contains("serde_json::Value"));
-    assert!(!source.contains("serde_json::from_"));
     assert!(
         !source.contains("let raw_result_bytes = members.iter().try_fold"),
         "tool-result member accounting must stay in the budgeted cursor pass"
     );
-    assert!(source.contains("JsonDocument::parse_owned"));
-    assert!(source.contains("JsonWriter"));
+    assert!(source.contains("parse_raw_value"));
 }

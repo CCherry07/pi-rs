@@ -10,7 +10,9 @@ mod store_tests;
 #[cfg(test)]
 pub(crate) use refresh::sse_fixture;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+#[cfg(test)]
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::future::Future;
 use std::io::{Read, Write};
@@ -20,23 +22,31 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use fs2::FileExt;
+#[cfg(test)]
 use futures::stream::BoxStream;
+#[cfg(test)]
 use http::{HeaderName, HeaderValue};
 use pi_core::AbortSignal;
+#[cfg(test)]
 use rmcp::model::ClientJsonRpcMessage;
 use rmcp::transport::auth::{
     AuthError, AuthorizationManager, AuthorizationMetadata, AuthorizationRequest,
     AuthorizationSession, CredentialStore, OAuthClientConfig, StateStore, StoredAuthorizationState,
     StoredCredentials,
 };
+#[cfg(test)]
 use rmcp::transport::streamable_http_client::{
     SseError, StreamableHttpClient, StreamableHttpClientTransportConfig, StreamableHttpError,
     StreamableHttpPostResponse,
 };
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use sse_stream::Sse;
 
-use crate::client::operation::{ConnectionMode, RequestControl};
+use crate::client::operation::ConnectionMode;
+#[cfg(test)]
+use crate::client::operation::RequestControl;
+#[cfg(test)]
 use crate::http_client::{
     HttpClient, HttpError, PiHttpClient, PiHttpClientError, PostRequest, StreamRequest,
 };
@@ -481,12 +491,7 @@ fn read_auth_document(path: &Path) -> Result<AuthDocument, String> {
     if bytes.iter().all(u8::is_ascii_whitespace) {
         return Ok(AuthDocument::default());
     }
-    let document: AuthDocument =
-        serde_json::from_slice(&bytes).map_err(|_| "Invalid MCP OAuth credential store")?;
-    if !document.has_current_version() {
-        return Err("Unsupported MCP OAuth credential store version".into());
-    }
-    Ok(document)
+    AuthDocument::parse(&bytes).map_err(|_| "Invalid MCP OAuth credential store".into())
 }
 
 fn store_io(error: std::io::Error) -> String {
@@ -940,6 +945,7 @@ async fn new_authorization_manager(
     Ok((manager, Some(metadata)))
 }
 
+#[cfg(test)]
 #[derive(Clone)]
 pub(crate) struct ProviderAuthClient {
     inner: PiHttpClient,
@@ -948,6 +954,7 @@ pub(crate) struct ProviderAuthClient {
     last_token: Arc<Mutex<Option<String>>>,
 }
 
+#[cfg(test)]
 impl ProviderAuthClient {
     pub(crate) fn new(provider: String, resolver: Arc<dyn McpProviderTokenResolver>) -> Self {
         Self {
@@ -994,6 +1001,7 @@ impl ProviderAuthClient {
     }
 }
 
+#[cfg(test)]
 fn provider_response<T>(result: Result<T, HttpError>) -> Result<T, HttpError> {
     result.map_err(|error| match error {
         StreamableHttpError::Client(error) => {
@@ -1003,6 +1011,7 @@ fn provider_response<T>(result: Result<T, HttpError>) -> Result<T, HttpError> {
     })
 }
 
+#[cfg(test)]
 impl crate::http_client::HttpClient for ProviderAuthClient {
     async fn post(
         &self,
@@ -1022,6 +1031,7 @@ impl crate::http_client::HttpClient for ProviderAuthClient {
     }
 }
 
+#[cfg(test)]
 impl StreamableHttpClient for ProviderAuthClient {
     type Error = PiHttpClientError;
 

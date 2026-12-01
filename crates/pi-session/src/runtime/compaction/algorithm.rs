@@ -10,6 +10,8 @@ use pi_core::session::{
 };
 use pi_core::{AbortSignal, ContentBlock, Message, StopReason, ThinkingLevel, Usage, UsageCost};
 use serde_json::Value;
+use serde_json::value::RawValue;
+use std::sync::Arc;
 
 pub const SUMMARIZATION_SYSTEM_PROMPT: &str = r#"You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.
 
@@ -153,7 +155,7 @@ pub trait SessionCompactionPolicy: Send + Sync {
         &self,
         _preparation: &CompactionPreparation,
         _summary: &mut String,
-    ) -> Option<Value> {
+    ) -> Option<Arc<RawValue>> {
         None
     }
 }
@@ -320,11 +322,8 @@ pub fn estimate_tokens(message: &AgentMessage) -> u64 {
                     .sum::<usize>();
             // The lossless wrapper retains toolsAdded even when it is a newer
             // system-message extension than the provider-facing typed value.
-            let wire = pi_core::json::to_value_with_max_depth(
-                message,
-                crate::history::SESSION_JSON_MAX_DEPTH,
-            )
-            .expect("session messages pass bounded admission");
+            let wire =
+                serde_json::to_value(message).expect("session messages pass bounded admission");
             if let Some(tools) = wire.get("toolsAdded").filter(|value| !value.is_null()) {
                 chars += utf16_len(&json_text(tools));
             }
@@ -339,7 +338,7 @@ pub fn estimate_tokens(message: &AgentMessage) -> u64 {
                 ContentBlock::Thinking(thinking) => utf16_len(&thinking.thinking),
                 ContentBlock::Image(_) => 0,
                 ContentBlock::ToolCall(call) => {
-                    utf16_len(&call.name) + utf16_len(&json_text(&call.arguments))
+                    utf16_len(&call.name) + utf16_len(&raw_json_text(&call.arguments))
                 }
             })
             .sum(),
@@ -438,8 +437,9 @@ pub(super) fn format_conversation(messages: impl IntoIterator<Item = Message>) -
                     match block {
                         ContentBlock::Text(value) => text.push(value.text.clone()),
                         ContentBlock::ToolCall(call) => {
-                            let args = call.arguments.as_object().map_or_else(
-                                || json_text(&call.arguments),
+                            let arguments = raw_json_value(&call.arguments);
+                            let args = arguments.as_object().map_or_else(
+                                || json_text(&arguments),
                                 |arguments| {
                                     arguments
                                         .iter()
@@ -710,8 +710,15 @@ fn utf16_len(text: &str) -> usize {
 }
 
 fn json_text(value: &serde_json::Value) -> String {
-    pi_core::json::to_string_with_max_depth(value, crate::history::SESSION_JSON_MAX_DEPTH)
-        .expect("session values pass bounded admission")
+    serde_json::to_string(value).expect("session values serialize")
+}
+
+fn raw_json_value(value: &RawValue) -> Value {
+    serde_json::from_str(value.get()).expect("session values deserialize")
+}
+
+fn raw_json_text(value: &RawValue) -> String {
+    json_text(&raw_json_value(value))
 }
 
 fn content_chars(content: &[ContentBlock]) -> usize {
@@ -726,9 +733,10 @@ fn content_chars(content: &[ContentBlock]) -> usize {
 }
 
 fn custom_message_chars(message: &AgentMessage) -> usize {
-    let Some(value) = message.as_custom() else {
+    let Some(raw) = message.as_custom() else {
         return 0;
     };
+    let value = raw_json_value(raw);
     match message.role() {
         "custom" => value.get("content").map_or(0, json_content_chars),
         "bashExecution" => {

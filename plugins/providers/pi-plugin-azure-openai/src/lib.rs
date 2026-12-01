@@ -21,6 +21,18 @@ use pi_provider::{
     read_error_response,
 };
 
+mod raw_payload_adapter {
+    use std::sync::Arc;
+
+    use pi_core::json::parse_raw_value;
+    use pi_plugin::ProviderError;
+    use serde_json::value::RawValue;
+
+    pub(super) fn build_request(encoded: Vec<u8>) -> Result<Arc<RawValue>, ProviderError> {
+        parse_raw_value(&encoded).map_err(|error| ProviderError::Protocol(error.to_string()))
+    }
+}
+
 pub const AZURE_OPENAI_RESPONSES_API: &str = "azure-openai-responses";
 pub const AZURE_PROVIDER_ID: &str = "azure-openai-responses";
 const DEFAULT_API_VERSION: &str = "v1";
@@ -413,9 +425,12 @@ impl Provider for AzureOpenAiResponsesProvider {
             wire_request.model = deployment.clone().into();
         }
         let grammar = responses::grammar_properties(&wire_request)?;
-        let payload = context
-            .before_provider_request(&signal, responses::request_body(&wire_request)?)
-            .await?;
+        let body = responses::request_body(&wire_request)?;
+        let payload =
+            raw_payload_adapter::build_request(serde_json::to_vec(&body).map_err(|error| {
+                ProviderError::Failure(format!("failed to encode Azure OpenAI request: {error}"))
+            })?)?;
+        let payload = context.before_provider_request(&signal, payload).await?;
         let response = post_json_with_provider_hooks(
             self.transport.as_ref(),
             &context,
@@ -597,7 +612,7 @@ mod tests {
             &self,
             _: &str,
             _: &BTreeMap<String, String>,
-            _: &Value,
+            _: &std::sync::Arc<serde_json::value::RawValue>,
             _: AbortSignal,
         ) -> Result<HttpResponse, TransportError> {
             self.0.fetch_add(1, Ordering::SeqCst);
@@ -620,13 +635,13 @@ mod tests {
             &self,
             url: &str,
             headers: &BTreeMap<String, String>,
-            body: &Value,
+            body: &std::sync::Arc<serde_json::value::RawValue>,
             _signal: AbortSignal,
         ) -> Result<HttpResponse, TransportError> {
             *self.0.lock().unwrap() = Capture {
                 url: url.to_string(),
                 headers: headers.clone(),
-                body: body.clone(),
+                body: serde_json::from_slice(body.get().as_bytes()).unwrap(),
             };
             Ok(HttpResponse {
                 status: 200,

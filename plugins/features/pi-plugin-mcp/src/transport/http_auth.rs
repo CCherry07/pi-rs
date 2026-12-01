@@ -23,6 +23,10 @@ impl AuthAcquisition {
 
 #[async_trait]
 pub(crate) trait HttpAuth: Send + Sync + 'static {
+    fn rejection_requires_sign_in(&self, _insufficient_scope: bool) -> bool {
+        false
+    }
+
     async fn token(&self) -> Result<Option<String>, McpPeerError> {
         Ok(None)
     }
@@ -65,6 +69,10 @@ impl ProviderAuth {
 
 #[async_trait]
 impl HttpAuth for ProviderAuth {
+    fn rejection_requires_sign_in(&self, insufficient_scope: bool) -> bool {
+        !insufficient_scope
+    }
+
     async fn acquire(&self) -> Result<AuthAcquisition, McpPeerError> {
         let token =
             self.resolver.token(&self.provider).await.map_err(|_| {
@@ -86,6 +94,10 @@ impl OAuthAuth {
 
 #[async_trait]
 impl HttpAuth for OAuthAuth {
+    fn rejection_requires_sign_in(&self, _insufficient_scope: bool) -> bool {
+        true
+    }
+
     async fn acquire(&self) -> Result<AuthAcquisition, McpPeerError> {
         let opening = self.client.transport_acquire().await?;
         Ok(AuthAcquisition {

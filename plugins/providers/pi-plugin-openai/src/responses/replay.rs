@@ -188,7 +188,7 @@ pub(super) fn project(message: &Message, model: Option<&ModelSpec>, position: us
             json!({"type":"message","role":"user","content":input_content(&user.content,vision,false)}),
         ],
         Message::Custom(custom) => vec![
-            json!({"type":"message","role":"user","content":input_content(&custom.content.to_blocks(),vision,false)}),
+            json!({"type":"message","role":"user","content":input_content(&custom.content.clone().into_blocks(),vision,false)}),
         ],
         Message::Assistant(assistant) => {
             let same = model.is_some_and(|model| {

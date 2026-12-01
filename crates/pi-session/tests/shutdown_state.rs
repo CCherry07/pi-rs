@@ -13,7 +13,12 @@ use pi_session::{
     SessionShutdownEvent, SessionStartEvent, SessionStore,
 };
 use pi_test_support::ScriptedProviderPlugin;
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
+
+fn raw_json(value: Value) -> Arc<RawValue> {
+    Arc::from(serde_json::value::to_raw_value(&value).unwrap())
+}
 
 #[derive(Clone, Default)]
 struct CheckpointFactory {
@@ -35,11 +40,14 @@ impl Plugin for CheckpointPlugin {
         context: &SessionPluginContext,
         _event: &SessionStartEvent,
     ) -> Result<(), PluginError> {
-        self.0
-            .starts
-            .lock()
-            .unwrap()
-            .push(context.session.entries()?);
+        self.0.starts.lock().unwrap().push(
+            context
+                .session
+                .entries()?
+                .into_iter()
+                .map(|entry| serde_json::from_str(entry.get()).unwrap())
+                .collect(),
+        );
         Ok(())
     }
 
@@ -51,7 +59,7 @@ impl Plugin for CheckpointPlugin {
         if self.0.checkpoint {
             context
                 .session
-                .append_entry("checkpoint-fixture", Some(json!({"saved": true})))?;
+                .append_entry("checkpoint-fixture", Some(raw_json(json!({"saved": true}))))?;
         }
         context.session.record_usage(
             Usage {
@@ -59,7 +67,7 @@ impl Plugin for CheckpointPlugin {
                 total_tokens: 7,
                 ..Usage::default()
             },
-            Some(json!({"source": "shutdown-fixture"})),
+            Some(raw_json(json!({"source": "shutdown-fixture"}))),
         )?;
         if let Some(entered) = &self.0.pause_shutdown {
             entered.notify_one();

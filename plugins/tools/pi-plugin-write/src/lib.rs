@@ -4,8 +4,10 @@ use async_trait::async_trait;
 use pi_core::{PluginId, ToolCallId, ToolResult, ToolSpec};
 use pi_plugin::{Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
 use pi_tool_support::with_prompt;
-use pi_tool_support::{execution, require_str, resolve_to_cwd, spec, with_file_mutation_queue};
-use serde_json::{Value, json};
+use pi_tool_support::{
+    execution, json_value, require_str, resolve_to_cwd, spec, with_file_mutation_queue,
+};
+use serde_json::{json, value::RawValue};
 use std::sync::Arc;
 
 pub struct WritePlugin;
@@ -45,9 +47,10 @@ impl Tool for WriteTool {
         &self,
         context: ToolContext,
         _id: ToolCallId,
-        input: Value,
+        input: Arc<RawValue>,
         _updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
+        let input = json_value(&input)?;
         let requested = require_str(&input, "path")?.to_string();
         let content = require_str(&input, "content")?.to_string();
         let path = resolve_to_cwd(context.cwd(), &requested)?;
@@ -74,6 +77,7 @@ impl Tool for WriteTool {
 mod tests {
     use super::*;
     use pi_core::AbortHandle;
+    use pi_tool_support::raw_json;
     #[cfg(unix)]
     #[tokio::test]
     async fn writes_large_content_through_symlinks_without_replacing_the_target_inode() {
@@ -91,7 +95,7 @@ mod tests {
             .execute(
                 ToolContext::standalone(root.path().into(), signal),
                 ToolCallId::new("large"),
-                json!({"path":"alias", "content":content}),
+                raw_json(json!({"path":"alias", "content":content})),
                 updates,
             )
             .await
@@ -118,7 +122,7 @@ mod tests {
             .execute(
                 ToolContext::standalone(dir.path().into(), signal),
                 ToolCallId::new("1"),
-                json!({"path":"a/b.txt","content":"ok"}),
+                raw_json(json!({"path":"a/b.txt","content":"ok"})),
                 updates,
             )
             .await

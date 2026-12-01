@@ -5,31 +5,15 @@ use pi_plugin::{CacheRetention, ProviderRequest};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-#[allow(dead_code)] // Private Stage 2 adapter; production wiring is deferred to Task 11.
-mod raw_payload_adapter {
-    use std::time::{Duration, Instant};
+pub(crate) mod raw_payload_adapter {
+    use std::sync::Arc;
 
-    use pi_core::json::{JsonBudget, JsonDocument, JsonPolicy};
+    use pi_core::json::parse_raw_value;
     use pi_plugin::ProviderError;
+    use serde_json::value::RawValue;
 
-    const MIB: u64 = 1024 * 1024;
-    static PAYLOAD: JsonPolicy = JsonPolicy::new(
-        "provider.raw.openai-chat.payload",
-        512 * MIB,
-        0,
-        Duration::from_secs(60),
-    );
-
-    /// Admits the exact bytes emitted by the adjacent Stage 2 projector.
-    /// Task 11 moves typed construction behind this byte-first boundary.
-    pub(super) fn build_request(
-        encoded: Vec<u8>,
-        inherited_deadline: Option<Instant>,
-    ) -> Result<JsonDocument, ProviderError> {
-        let mut budget = JsonBudget::start(&PAYLOAD, inherited_deadline)
-            .map_err(|error| ProviderError::Protocol(error.to_string()))?;
-        JsonDocument::parse_owned(encoded, &mut budget)
-            .map_err(|error| ProviderError::Protocol(error.to_string()))
+    pub(crate) fn build_request(encoded: Vec<u8>) -> Result<Arc<RawValue>, ProviderError> {
+        parse_raw_value(&encoded).map_err(|error| ProviderError::Protocol(error.to_string()))
     }
 }
 
@@ -163,7 +147,7 @@ impl ResolvedOpenAiCompletionsCompat {
             .model_spec
             .as_ref()
             .and_then(|model| model.compat.clone())
-            .and_then(|value| serde_json::from_value::<OpenAiCompletionsCompat>(value).ok())
+            .and_then(|value| serde_json::from_str::<OpenAiCompletionsCompat>(value.get()).ok())
             .unwrap_or_default();
         Self {
             supports_store: configured.supports_store.unwrap_or(detected.supports_store),
@@ -353,7 +337,9 @@ pub(crate) fn request_body(request: &ProviderRequest) -> Result<Value, pi_plugin
     }
     // models.json samplingParams are deliberately last so configured keys win.
     if let Value::Object(body) = &mut body {
-        body.extend(request.sampling_params.clone());
+        for (name, value) in &request.sampling_params {
+            body.insert(name.clone(), raw_value(value)?);
+        }
     }
     Ok(body)
 }
@@ -439,7 +425,7 @@ fn messages(
                     messages.push(assistant_tool_bridge());
                 }
                 messages.push(json!({
-                    "role": "user", "content": user_content(&message.content.to_blocks())
+                    "role": "user", "content": user_content(&message.content.clone().into_blocks())
                 }));
                 last_was_tool_result = false;
             }
@@ -523,7 +509,8 @@ fn assistant_message(
     let calls = message.content.iter().filter_map(|block| match block {
         ContentBlock::ToolCall(call) => Some((|| {
             if let Some(property) = grammar.get(&call.name) {
-                let input = call.arguments.get(property).and_then(Value::as_str).ok_or_else(|| pi_plugin::ProviderError::Protocol(format!("Grammar tool call \"{}\" requires argument \"{property}\" to be a string.", call.name)))?;
+                let arguments = raw_value(&call.arguments)?;
+                let input = arguments.get(property).and_then(Value::as_str).ok_or_else(|| pi_plugin::ProviderError::Protocol(format!("Grammar tool call \"{}\" requires argument \"{property}\" to be a string.", call.name)))?;
                 Ok(json!({"id":call.id.as_str(),"type":"custom","custom":{"name":call.name,"input":input}}))
             } else {
                 Ok(json!({"id":call.id.as_str(),"type":"function","function":{"name":call.name,"arguments":call.arguments.to_string()}}))
@@ -621,11 +608,17 @@ fn tool_value(
     }
     let strict = pi_provider::resolve_json_schema_sampling(tool, compat.supports_strict_mode)
         .map_err(pi_plugin::ProviderError::Protocol)?;
-    let mut function = json!({"name":tool.name,"description":tool.description,"parameters":strict.as_ref().unwrap_or(&tool.parameters)});
+    let parameters = raw_value(&tool.parameters)?;
+    let mut function = json!({"name":tool.name,"description":tool.description,"parameters":strict.as_ref().unwrap_or(&parameters)});
     if compat.supports_strict_mode {
         function["strict"] = Value::Bool(strict.is_some());
     }
     Ok(json!({"type":"function","function":function}))
+}
+
+fn raw_value(value: &serde_json::value::RawValue) -> Result<Value, pi_plugin::ProviderError> {
+    serde_json::from_str(value.get())
+        .map_err(|error| pi_plugin::ProviderError::Protocol(error.to_string()))
 }
 
 fn user_content(blocks: &[ContentBlock]) -> Value {
@@ -1047,13 +1040,19 @@ mod tests {
     };
     use std::sync::Arc;
 
+    fn raw(value: Value) -> Arc<serde_json::value::RawValue> {
+        pi_core::json::parse_raw_value(&serde_json::to_vec(&value).unwrap()).unwrap()
+    }
+
     #[test]
     fn grammar_and_strict_tool_projection_follow_explicit_capabilities() {
         let mut tool = ToolSpec {
             name: "execute".into(),
             label: "Execute".into(),
             description: "Execute source".into(),
-            parameters: json!({"type":"object","properties":{"source":{"type":"string"}},"required":["source"]}),
+            parameters: raw(
+                json!({"type":"object","properties":{"source":{"type":"string"}},"required":["source"]}),
+            ),
             output_schema: None,
             constrained_sampling: Some(pi_core::ConstrainedSampling::Grammar {
                 variants: BTreeMap::from([(pi_core::GrammarFormat::OpenAiRegex, ".*".into())]),
@@ -1097,7 +1096,7 @@ mod tests {
             headers: Default::default(),
             sampling_params: std::collections::BTreeMap::from([(
                 "temperature".to_string(),
-                json!(0.4),
+                raw(json!(0.4)),
             )]),
             session_id: None,
             messages: vec![Message::User(pi_core::UserMessage {
@@ -1183,7 +1182,7 @@ mod tests {
         model
             .thinking_level_map
             .insert("high".to_string(), Some("provider-high".to_string()));
-        model.compat = Some(json!({
+        model.compat = Some(raw(json!({
             "supportsStore": false,
             "supportsDeveloperRole": false,
             "supportsReasoningEffort": false,
@@ -1199,7 +1198,7 @@ mod tests {
             "supportsStrictMode": false,
             "sendSessionAffinityHeaders": true,
             "sessionAffinityFormat": "openai-nosession"
-        }));
+        })));
         let request = ProviderRequest {
             model: ModelId::new("reasoning-model"),
             model_spec: Some(model),
@@ -1224,7 +1223,7 @@ mod tests {
                 name: "lookup".to_string(),
                 label: "Lookup".to_string(),
                 description: "lookup".to_string(),
-                parameters: json!({"type": "object"}),
+                parameters: raw(json!({"type": "object"})),
                 execution_mode: ToolExecutionMode::Parallel,
                 prompt_snippet: None,
                 prompt_guidelines: Vec::new(),
@@ -1269,7 +1268,7 @@ mod tests {
             "openai-completions",
         );
         model.reasoning = true;
-        model.compat = Some(json!({
+        model.compat = Some(raw(json!({
             "thinkingFormat": "chat-template",
             "chatTemplateKwargs": {
                 "enable_thinking": {"$var": "thinking.enabled"},
@@ -1277,7 +1276,7 @@ mod tests {
                 "budget": {"$var": "thinking.budget"},
                 "literal": 7
             }
-        }));
+        })));
         let request = ProviderRequest {
             model: ModelId::new("template-model"),
             model_spec: Some(model),

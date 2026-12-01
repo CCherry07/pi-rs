@@ -10,7 +10,8 @@ pub(super) fn payload(model_id: &str, context: &ClassifierContext) -> Result<Val
     if context.images.len() > 128 {
         return Err(failure("accepts at most 128 images"));
     }
-    let state = Value::Object(context.state.clone()).to_string();
+    let state =
+        serde_json::to_string(&context.state).map_err(|error| failure(error.to_string()))?;
     let input = if context.images.is_empty() {
         Value::String(state)
     } else {

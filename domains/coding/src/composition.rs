@@ -394,7 +394,7 @@ pub(crate) fn prepare_memory(
 mod tests {
     use super::*;
     use crate::dynamic_providers::DynamicProviderOverlay;
-    use crate::test_support::app_config;
+    use crate::test_support::{app_config, json_value};
     use pi_agent::QueueMode;
     use pi_core::{ThinkingBudgets, ThinkingLevel};
     use pi_session::{
@@ -704,8 +704,9 @@ mod tests {
             .into_iter()
             .find(|spec| spec.name == "spawn_agent")
             .expect("spawn_agent should be registered");
+        let parameters = json_value(&spec.parameters);
         assert_eq!(
-            spec.parameters["properties"]["agent"]["enum"],
+            parameters["properties"]["agent"]["enum"],
             serde_json::json!([
                 "scout",
                 "worker",
@@ -719,8 +720,8 @@ mod tests {
                 "delegate"
             ])
         );
-        assert!(spec.parameters.get("oneOf").is_none());
-        assert!(spec.parameters["properties"].get("stages").is_none());
+        assert!(parameters.get("oneOf").is_none());
+        assert!(parameters["properties"].get("stages").is_none());
     }
 
     #[tokio::test]
@@ -854,8 +855,9 @@ mod tests {
             .into_iter()
             .find(|spec| spec.name == "spawn_agent")
             .unwrap();
+        let trusted_parameters = json_value(&trusted_spec.parameters);
         assert!(
-            trusted_spec.parameters["properties"]["agent"]["enum"]
+            trusted_parameters["properties"]["agent"]["enum"]
                 .as_array()
                 .unwrap()
                 .contains(&serde_json::json!("project-scout"))
@@ -867,8 +869,9 @@ mod tests {
             .into_iter()
             .find(|spec| spec.name == "spawn_agent")
             .unwrap();
+        let untrusted_parameters = json_value(&untrusted_spec.parameters);
         assert!(
-            !untrusted_spec.parameters["properties"]["agent"]["enum"]
+            !untrusted_parameters["properties"]["agent"]["enum"]
                 .as_array()
                 .unwrap()
                 .contains(&serde_json::json!("project-scout"))

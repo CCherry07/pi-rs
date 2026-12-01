@@ -17,7 +17,12 @@ use pi_plugin::{
 use pi_runtime::{PiRuntime, PreparedSystemPrompt, PromptContext, PromptOutput, SystemPrompt};
 use pi_session::{AgentSession, AgentSessionOptions, CompactionSettings, SessionEntry};
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
+
+fn raw_json(value: Value) -> Arc<RawValue> {
+    Arc::from(serde_json::value::to_raw_value(&value).unwrap())
+}
 
 #[derive(Clone)]
 struct DiscoveryPlugin {
@@ -114,7 +119,7 @@ impl Tool for DiscoveryTool {
             name: self.name.into(),
             label: self.name.into(),
             description: self.name.into(),
-            parameters: json!({"type":"object"}),
+            parameters: raw_json(json!({"type":"object"})),
             execution_mode: ToolExecutionMode::Sequential,
             prompt_snippet: None,
             prompt_guidelines: Vec::new(),
@@ -125,7 +130,7 @@ impl Tool for DiscoveryTool {
         &self,
         context: ToolContext,
         _id: ToolCallId,
-        _input: Value,
+        _input: Arc<RawValue>,
         _updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
         self.observed.lock().unwrap().push(
@@ -237,8 +242,12 @@ async fn final_discoveries_change_next_request_and_persist_normal_loadouts() {
     let plugin = fixture(true, false);
     let observed = Arc::clone(&plugin.observed);
     let provider = ScriptedProviderPlugin::scripted([
-        ScriptedTurn::ToolCalls(vec![ToolCall::new("search", "discover", json!({}))]),
-        ScriptedTurn::ToolCalls(vec![ToolCall::new("use", "beta", json!({}))]),
+        ScriptedTurn::ToolCalls(vec![ToolCall::new(
+            "search",
+            "discover",
+            raw_json(json!({})),
+        )]),
+        ScriptedTurn::ToolCalls(vec![ToolCall::new("use", "beta", raw_json(json!({})))]),
         ScriptedTurn::Text("done".into()),
         ScriptedTurn::Text("another prompt".into()),
     ]);
@@ -319,7 +328,11 @@ async fn failed_results_do_not_activate_deferred_tools() {
         directory.path(),
         fixture(false, true),
         ScriptedProviderPlugin::scripted([
-            ScriptedTurn::ToolCalls(vec![ToolCall::new("search", "discover", json!({}))]),
+            ScriptedTurn::ToolCalls(vec![ToolCall::new(
+                "search",
+                "discover",
+                raw_json(json!({})),
+            )]),
             ScriptedTurn::Text("failed".into()),
         ]),
     );
@@ -351,8 +364,8 @@ async fn sequential_searches_see_prior_discoveries_in_the_same_batch() {
         plugin,
         ScriptedProviderPlugin::scripted([
             ScriptedTurn::ToolCalls(vec![
-                ToolCall::new("first", "discover", json!({})),
-                ToolCall::new("second", "discover", json!({})),
+                ToolCall::new("first", "discover", raw_json(json!({}))),
+                ToolCall::new("second", "discover", raw_json(json!({}))),
             ]),
             ScriptedTurn::Text("done".into()),
         ]),
@@ -412,7 +425,11 @@ async fn failed_discovery_write_restores_the_saved_selection_before_settlement()
     let path = directory.path().join("failed-write.jsonl");
     let backup = directory.path().join("saved.jsonl");
     let provider = ScriptedProviderPlugin::scripted([
-        ScriptedTurn::ToolCalls(vec![ToolCall::new("search", "discover", json!({}))]),
+        ScriptedTurn::ToolCalls(vec![ToolCall::new(
+            "search",
+            "discover",
+            raw_json(json!({})),
+        )]),
         ScriptedTurn::Text("must not request after failed persistence".into()),
     ]);
     let requests = provider.provider();
@@ -456,7 +473,11 @@ async fn a_failed_discovery_prompt_refresh_is_retried_before_the_next_provider_r
     let directory = tempfile::tempdir().unwrap();
     let fail_render = Arc::new(AtomicBool::new(true));
     let provider = ScriptedProviderPlugin::scripted([
-        ScriptedTurn::ToolCalls(vec![ToolCall::new("search", "discover", json!({}))]),
+        ScriptedTurn::ToolCalls(vec![ToolCall::new(
+            "search",
+            "discover",
+            raw_json(json!({})),
+        )]),
         ScriptedTurn::Text("loaded".into()),
         ScriptedTurn::Text("next".into()),
     ]);

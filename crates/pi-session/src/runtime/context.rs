@@ -213,9 +213,7 @@ impl ContextUpdates {
             })
             .collect::<Vec<_>>();
         let target = messages.iter().rposition(|(_, message)| {
-            matches!(message.as_standard(), Some(Message::Assistant(value)) if pi_core::json::semantically_equal_with_max_depth(
-                value.as_ref(), assistant, crate::history::SESSION_JSON_MAX_DEPTH
-            ).expect("projected assistant messages pass bounded admission"))
+            matches!(message.as_standard(), Some(Message::Assistant(value)) if value.as_ref() == assistant)
         }).or_else(|| messages.iter().rposition(|(_, message)| {
             matches!(message.as_standard(), Some(Message::Assistant(value))
                 if value.timestamp_ms == assistant.timestamp_ms
@@ -224,9 +222,7 @@ impl ContextUpdates {
         let Some(index) = target else {
             // Never repair only the live context: replay would resurrect the attempt.
             if self.runtime.agent().state().messages.iter().any(|message| {
-                matches!(message, Message::Assistant(value) if pi_core::json::semantically_equal_with_max_depth(
-                    value.as_ref(), assistant, crate::history::SESSION_JSON_MAX_DEPTH
-                ).expect("runtime assistant messages pass bounded admission"))
+                matches!(message, Message::Assistant(value) if value.as_ref() == assistant)
             }) {
                 return Err(SessionError::InvalidEntry(
                     "Cannot persist recovery omission because a projected message has no source entry".into(),
@@ -437,13 +433,7 @@ impl AgentSession {
         self.context_updates.append(
             SessionEntry::Custom(CustomEntry {
                 custom_type: crate::history::ISOLATED_CONTEXT_TYPE.to_string(),
-                data: Some(
-                    pi_core::json::to_value_with_max_depth(
-                        &seed,
-                        crate::history::SESSION_JSON_MAX_DEPTH,
-                    )
-                    .map_err(|error| SessionError::InvalidPayload(error.to_string()))?,
-                ),
+                data: Some(crate::raw_json::document(&seed).map_err(SessionError::InvalidPayload)?),
             }),
             ContextActivation::KeepConfiguration,
         )?;
@@ -456,7 +446,7 @@ impl AgentSession {
     pub fn append_custom_entry(
         &self,
         custom_type: impl Into<String>,
-        data: Option<serde_json::Value>,
+        data: Option<Arc<serde_json::value::RawValue>>,
     ) -> Result<String, SessionError> {
         self.append_custom_record(custom_type, data)
             .map(|record| record.id.clone())
@@ -469,7 +459,7 @@ impl AgentSession {
     pub fn append_custom_record(
         &self,
         custom_type: impl Into<String>,
-        data: Option<serde_json::Value>,
+        data: Option<Arc<serde_json::value::RawValue>>,
     ) -> Result<SharedSessionRecord, SessionError> {
         self.ensure_open()?;
         // Agent/tool callbacks run inside the prompt operation and need to
@@ -485,36 +475,56 @@ impl AgentSession {
         self.append_custom_record_from_plugin(custom_type, data)
     }
 
-    /// Plugin contexts are invoked inside the session's owning operation and
-    /// may journal extension state before that operation releases its gate.
-    /// Context epoch validation is the authorization boundary for this path.
-    pub(crate) fn append_custom_entry_from_plugin(
-        &self,
-        custom_type: impl Into<String>,
-        data: Option<serde_json::Value>,
-    ) -> Result<String, SessionError> {
-        self.append_custom_record_from_plugin(custom_type, data)
-            .map(|record| record.id.clone())
-    }
-
     pub(super) fn append_custom_record_from_plugin(
         &self,
         custom_type: impl Into<String>,
-        data: Option<serde_json::Value>,
+        data: Option<Arc<serde_json::value::RawValue>>,
     ) -> Result<SharedSessionRecord, SessionError> {
+        self.append_custom_record_batch_from_plugin(vec![pi_plugin::CustomEntryInput {
+            custom_type: custom_type.into(),
+            data,
+        }])
+        .map(|mut records| records.pop().expect("one entry was requested"))
+    }
+
+    pub(crate) fn append_custom_records_from_plugin(
+        &self,
+        entries: Vec<pi_plugin::CustomEntryInput>,
+    ) -> Result<Vec<String>, SessionError> {
+        self.append_custom_record_batch_from_plugin(entries)
+            .map(|records| {
+                records
+                    .into_iter()
+                    .map(|record| record.id.clone())
+                    .collect()
+            })
+    }
+
+    fn append_custom_record_batch_from_plugin(
+        &self,
+        entries: Vec<pi_plugin::CustomEntryInput>,
+    ) -> Result<Vec<SharedSessionRecord>, SessionError> {
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
         match self.lifecycle_state.load(Ordering::Acquire) {
             SESSION_OPEN | SESSION_SHUTTING_DOWN => {}
             SESSION_CLOSED => return Err(SessionError::Closed),
             _ => return Err(SessionError::Busy),
         }
-        let entry = SessionEntry::Custom(CustomEntry {
-            custom_type: custom_type.into(),
-            data,
-        });
-        let record = self.store.append_session_record(entry)?;
-        self.events
-            .publish_entry(record.clone(), crate::EntryAppendOrigin::Explicit);
-        Ok(record)
+        let records = self
+            .store
+            .append_batch_records(entries.into_iter().map(|entry| {
+                SessionEntry::Custom(CustomEntry {
+                    custom_type: entry.custom_type,
+                    data: entry.data,
+                })
+            }))?;
+        for record in &records {
+            self.events
+                .publish_entry(Arc::clone(record), crate::EntryAppendOrigin::Explicit);
+        }
+        Ok(records)
     }
 
     /// Adds usage from an auxiliary provider call without inserting anything
@@ -523,7 +533,7 @@ impl AgentSession {
     pub fn record_usage(
         &self,
         usage: Usage,
-        details: Option<serde_json::Value>,
+        details: Option<Arc<serde_json::value::RawValue>>,
     ) -> Result<String, SessionError> {
         if !self.usage_recording_open.load(Ordering::Acquire) {
             return Err(SessionError::Closed);
@@ -557,9 +567,7 @@ impl AgentSession {
         &self,
         message: CustomMessage,
     ) -> Result<String, SessionError> {
-        let entry =
-            SessionEntry::clone_custom_message(&message, crate::history::SESSION_JSON_MAX_DEPTH)
-                .map_err(|error| SessionError::InvalidPayload(error.to_string()))?;
+        let entry = SessionEntry::clone_custom_message(&message);
         let committed = self.context_updates.append_from(
             entry,
             ContextActivation::Restore,

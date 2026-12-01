@@ -1,5 +1,8 @@
 //! Stateful shared Rust controls. Descriptions never contain terminal coordinates or input bytes.
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use pi_plugin::{
@@ -12,13 +15,21 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, BorderType, Borders, Padding, Paragraph, Wrap},
 };
-use serde_json::json;
+use serde::Serialize;
+use serde_json::value::RawValue;
 
 use super::super::super::{
     UiPalette,
     components::{ComposerInput, SelectionList},
     markdown_theme,
 };
+
+fn raw_json<T: Serialize>(value: &T) -> Arc<RawValue> {
+    Arc::from(
+        serde_json::value::to_raw_value(value)
+            .expect("UI interaction values serialize as raw JSON"),
+    )
+}
 
 struct EditorState {
     multiline: bool,
@@ -232,14 +243,13 @@ impl MultiSelectState {
         let mut active_categories = self.active_categories.iter().cloned().collect::<Vec<_>>();
         active_categories.sort();
         UiInteraction::Submit {
-            value: serde_json::to_value(UiMultiSelectResponse {
+            value: raw_json(&UiMultiSelectResponse {
                 selected,
                 action_id,
                 query: self.query.clone(),
                 active_categories,
                 sort_mode: self.sort_mode,
-            })
-            .expect("multi-selection response serializes"),
+            }),
         }
     }
 
@@ -733,7 +743,7 @@ impl TreeRuntime {
                                 Some((
                                     id,
                                     UiInteraction::Change {
-                                        value: json!(state.list.selected()),
+                                        value: raw_json(&state.list.selected()),
                                     },
                                 )),
                             );
@@ -756,7 +766,7 @@ impl TreeRuntime {
                         Some((
                             id,
                             UiInteraction::Change {
-                                value: json!(state.list.selected()),
+                                value: raw_json(&state.list.selected()),
                             },
                         )),
                     );
@@ -798,7 +808,7 @@ impl TreeRuntime {
                     Some((
                         id,
                         UiInteraction::Change {
-                            value: json!(value),
+                            value: raw_json(&value),
                         },
                     )),
                 );
@@ -874,7 +884,7 @@ impl TreeRuntime {
                             Some((
                                 id,
                                 UiInteraction::Submit {
-                                    value: json!(before),
+                                    value: raw_json(&before),
                                 },
                             )),
                         );
@@ -892,7 +902,7 @@ impl TreeRuntime {
                         (
                             id,
                             UiInteraction::Change {
-                                value: json!(after),
+                                value: raw_json(&after),
                             },
                         )
                     }),
@@ -914,7 +924,7 @@ impl TreeRuntime {
                             Some((
                                 id,
                                 UiInteraction::Submit {
-                                    value: json!(before),
+                                    value: raw_json(&before),
                                 },
                             )),
                         );
@@ -928,7 +938,7 @@ impl TreeRuntime {
                         (
                             id,
                             UiInteraction::Change {
-                                value: json!(selected),
+                                value: raw_json(&selected),
                             },
                         )
                     }),

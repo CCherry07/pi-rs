@@ -6,7 +6,7 @@ use crate::history::{
 };
 
 fn validate_json(value: &impl serde::Serialize) -> Result<(), HistoryError> {
-    pi_core::json::to_vec_with_max_depth(value, crate::history::SESSION_JSON_MAX_DEPTH)
+    serde_json::to_vec(value)
         .map(|_| ())
         .map_err(|error| HistoryError::InvalidPayload(error.to_string()))
 }
@@ -226,11 +226,7 @@ mod tests {
     };
 
     fn agent_message(message: Message) -> crate::history::AgentMessage {
-        crate::history::AgentMessage::from_message_with_max_depth(
-            message,
-            crate::history::SESSION_JSON_MAX_DEPTH,
-        )
-        .unwrap()
+        crate::history::AgentMessage::from_message(message).unwrap()
     }
 
     fn shared_entry(entry: SessionEntry) -> crate::history::SharedSessionEntry {
@@ -283,7 +279,7 @@ mod tests {
                     id: "child".to_string(),
                     entry: shared_entry(SessionEntry::Custom(crate::history::CustomEntry {
                         custom_type: "note".to_string(),
-                        data: Some(serde_json::json!({"value": 1})),
+                        data: Some(crate::test_raw_json(serde_json::json!({"value": 1}))),
                     })),
                 },
                 "thread",
