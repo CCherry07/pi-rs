@@ -94,4 +94,13 @@
 - C03-04 uses a deterministic 2400×4800 PNG to exercise startup `@image` processing and raw MCP tool-result normalization. Both paths retain the original SHA-256 and prove the normalized MIME, 1000×2000 dimensions, coordinate hint, content order, and provider handoff.
 - Fresh gates passed with C03 16/16 through the real Rust product, manifest 19/19, syntax and diff checks, plus the complete planned tool and media package test set.
 - Baseline and formal C03 capture remain in Task 9B with the other reviewed hash-bound product shards.
-- Task 2: complete.
+- Task 2: complete (commit `fc09596`).
+
+## Deferred Task 3 completion
+
+- C04-01 exercises lazy materialization across quit-before-response, shell-only (`bash`), and first assistant response, proving no JSONL is written before the first assistant `message_end` on Rust and v4 header/lane/sequence integrity after materialization.
+- C04-02 exercises interrupted assistant omission (`interrupted-assistant-repair`) and dangling tool-call repair plus live tool-pair persistence before continuation (`interrupted-tool-pair-repair`). Executing C04-02 against the real Rust product exposed a real projection defect where `SessionContext::provider_messages()` and `runtime_message_converter()` replayed `StopReason::Aborted | StopReason::Error` assistant messages (and `repair_dangling_tool_calls` synthesized tool results for them).
+- Owning Rust regressions were observed RED and fixed in `crates/pi-session/src/history/projection.rs` and `crates/pi-session/src/runtime/lifecycle.rs`, keeping interrupted assistant entries in history/runtime state while omitting them from provider projection.
+- C04-03 exercises direct native v4 reopen via `switch_session`, proving retained path, restored model (`fixture-model-alt`) and thinking level (`high`), preserved unknown wire extensions and custom entries on disk and in `get_entries`, and strictly monotonic continuation from `nextSequence`.
+- Fresh gates passed: `pi-session --lib` 243/243, `boundaries` 15/15, `compaction_recovery` 16/16, `system_history` 1/1, `C04-persistence.test.mjs` 5/5, `manifest.test.mjs` 19/19, `cargo clippy -p pi-session --all-targets -- -D warnings`, `cargo fmt --all -- --check`, and `git diff --check`.
+- Task 3: complete.

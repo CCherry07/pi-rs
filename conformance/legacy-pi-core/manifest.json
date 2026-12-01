@@ -678,7 +678,8 @@
         }
       ],
       "fixtures": [
-        "session-history"
+        "session-history",
+        "provider-script"
       ],
       "driver": "product",
       "normalizers": [
@@ -724,7 +725,8 @@
         }
       ],
       "fixtures": [
-        "session-history"
+        "session-history",
+        "provider-script"
       ],
       "driver": "product",
       "normalizers": [
@@ -765,7 +767,8 @@
         }
       ],
       "fixtures": [
-        "session-history"
+        "session-history",
+        "provider-script"
       ],
       "driver": "product",
       "normalizers": [
