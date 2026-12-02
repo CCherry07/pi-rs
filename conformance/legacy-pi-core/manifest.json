@@ -1226,7 +1226,8 @@
         }
       ],
       "fixtures": [
-        "project-resources"
+        "model-catalog",
+        "provider-script"
       ],
       "driver": "product",
       "normalizers": [
