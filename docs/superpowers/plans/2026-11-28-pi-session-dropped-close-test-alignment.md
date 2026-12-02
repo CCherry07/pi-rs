@@ -129,7 +129,7 @@ Run:
 ```bash
 cargo fmt --all -- --check
 git diff --check
-node /Users/bytedance/Documents/pi-rs/.gitnexus/run.cjs detect-changes --scope all --repo pi-rs
+node .gitnexus/run.cjs detect-changes --scope all --repo .
 ```
 
 Expected: format and diff checks exit 0; GitNexus reports the two intended test symbols (plus the parent MCP worktree changes) and is not partial/truncated.

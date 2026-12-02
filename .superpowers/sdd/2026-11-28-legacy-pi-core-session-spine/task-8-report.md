@@ -114,7 +114,7 @@ The restart-correction working tree used this change-detection command.
 node .gitnexus/run.cjs detect-changes --scope all --repo .
 ```
 
-The command bound repository `pi-rs` at `/Users/bytedance/.t3/worktrees/pi-rs/feat-legacy-pi-core-con-4ae7b5c6a61e1514`. The worktree HEAD and index commit were both `53d761f91758a8c121105a7236bd8ad6bad98408`. The index was created at `2026-12-01T00:38:58.337Z`. Change detection completed without partial or truncated flags and reported 5 changed files, 43 changed symbols, 586 affected processes, and critical risk.
+The command bound repository `pi-rs` at the isolated feature worktree root. The worktree HEAD and index commit were both `53d761f91758a8c121105a7236bd8ad6bad98408`. The index was created at `2026-12-01T00:38:58.337Z`. Change detection completed without partial or truncated flags and reported 5 changed files, 43 changed symbols, 586 affected processes, and critical risk.
 
 The changed-symbol expansion included ordinary JavaScript helpers together with TypeScript names parsed from extension source strings in `C11-01.mjs`. Those strings contain extension-local command handlers and lifecycle callbacks. Scenario preparation writes them to temporary `.ts` files that execute as generated extension modules.
 

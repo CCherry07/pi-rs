@@ -1425,7 +1425,7 @@ readable real `index.d.ts`, and a valid local `tsc` symlink. No dependency resto
 change, installation, rollback or source change was performed to make the check pass.
 
 After the MCP processes exited, separately approved run `9ee180c0-a8bf-4a11-9e8c-77b2b2c15ad0`
-recorded cwd `/Users/bytedance/Documents/pi-rs`, branch `main`, HEAD
+recorded cwd `<repo-root>`, branch `main`, HEAD
 `202eb9a0b5524ee1a23f8016191db1ea70a59f47`, the current dirty status and eleven input hashes.
 Tools were Node **22.23.2**, npm **10.9.8**, cargo/rustc **1.98.0**. Exactly one
 `npm --prefix packages/pi run check` passed, followed serially by
@@ -1598,7 +1598,7 @@ excuse to change stack limits or weaken coverage.
 
 ## Main-worktree follow-up after integration
 
-The following evidence is from `/Users/bytedance/Documents/pi-rs`, starting at
+The following evidence is from `<repo-root>`, starting at
 `202eb9a0b5524ee1a23f8016191db1ea70a59f47`, not from a revived historical validation window.
 Prior failed runs, HOLDs and missing-evidence limitations above remain historical facts.
 
