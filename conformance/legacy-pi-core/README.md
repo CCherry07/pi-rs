@@ -7,11 +7,13 @@ cells use the current history format exposed by the pinned oracle revision decla
 
 ## Continuous integration
 
-The routine harness gate exercises the session-spine scenarios (`C02`, `C03`, `C04`, `C11`) and the
-shared manifest, normalization, receipt, sandbox, and lifecycle contracts.
+The routine harness gate validates `manifest.json` and exercises the session-spine (`C02`, `C03`,
+`C04`, `C11`) and composition (`C01`, `C05`, `C06`) scenarios alongside the shared manifest, CLI,
+normalization, receipt, sandbox, and lifecycle contracts.
 
 ```bash
-env -u PI_RS_NATIVE_BINDING node --test --test-concurrency=1 conformance/legacy-pi-core/test/{manifest,normalize,receipt,sandbox-process,lifecycle-control,C02-agent-turn,C03-tools,C04-persistence,C04-navigation-recovery,C11-lifecycle}.test.mjs
+node scripts/check-legacy-pi-core.mjs validate
+env -u PI_RS_NATIVE_BINDING node --test --test-concurrency=1 conformance/legacy-pi-core/test/{manifest,cli,normalize,receipt,sandbox-process,lifecycle-control,C01-launch-trust,C02-01,C02-agent-turn,C03-tools,C04-persistence,C04-navigation-recovery,C05-model-routing,C05-provider-auth,C05-provider-families,C06-prompts,C06-resources,C11-lifecycle}.test.mjs
 ```
 
 The platform matrix also verifies native v4 import behavior through the owning `pi-session` tests.
@@ -48,13 +50,16 @@ node conformance/legacy-pi-core/drivers/run.mjs formal \
 Use `capture` in place of `formal` to produce a review candidate from the pinned oracle. The same
 artifact identity checks apply to both modes.
 
-The current session-spine scenario modules are:
+The current implemented scenario modules are:
 
-- `C02-02` through `C02-04` for serial/parallel tool continuation, provider failure/retry classification, cancellation, and context overflow.
+- `C01-01` through `C01-04` for launch settings, project trust gating, offline/skill/extension flags, and workspace path semantics.
+- `C02-01` through `C02-04` for text streaming and terminal metadata, serial/parallel tool continuation, provider failure/retry classification, cancellation, and context overflow.
 - `C03-01` through `C03-04` for filesystem mutation and path forms, search ordering/context/truncation, shell lifecycle and cleanup, and image normalization.
 - `C04-01` through `C04-03` for lazy materialization, interrupted assistant and dangling tool-pair repair, and direct native v4 reopen.
 - `C04-05` for session navigation, labels, naming, resume, and fork behavior.
 - `C04-06` for compaction, queues, abort, retry, and recovery reduction.
+- `C05-01` through `C05-04` for model priority/routing, `models.json` custom routing and fake credentials, selection persistence across reopen, and provider protocol families (`fake-oauth`, Anthropic, OpenAI chat/responses, Google, Bedrock).
+- `C06-01` through `C06-03` for default/restricted/custom/appended/forced prompt composition, context file precedence and trust independence, and skill/template discovery, collisions, invocation, and generation reload isolation.
 - `C11-01` for failed preparation and ordered replacement transitions.
 - `C11-02` for manager and ownership-tree close behavior.
 - `C11-03` for dynamic mutation interleaving and generation cleanup.
