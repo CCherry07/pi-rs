@@ -169,6 +169,7 @@ fn generation(dispatcher: Arc<Dispatcher>, plugins: &[(&str, &[&str])]) -> JsPlu
             provider_registrations: Vec::new(),
             mcp_server_registrations: Vec::new(),
             session_plugins: Vec::new(),
+            discovered_resources: Default::default(),
             diagnostics: Vec::new(),
         },
         dispatcher,

@@ -87,6 +87,7 @@ fn driver(hook: &'static str, invalid: Option<Value>) -> (PluginDriver, Arc<Disp
             provider_registrations: vec![],
             mcp_server_registrations: vec![],
             session_plugins: vec![],
+            discovered_resources: Default::default(),
             diagnostics: vec![],
         },
         dispatcher.clone(),

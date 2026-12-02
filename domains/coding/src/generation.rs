@@ -6,7 +6,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use pi_js_package_manager::PackageManager as JsPackageManager;
-use pi_js_plugin::{JsGenerationRequest, JsPluginGeneration, JsPluginHost};
+use pi_js_plugin::{
+    JsGenerationRequest, JsPluginGeneration, JsPluginHost, JsResourceDiscoverReason,
+};
 use pi_plugin::{PluginContext, PresentationMode};
 use pi_plugin_manager::install::{
     InstallScope, PluginManager, PluginManagerOptions, PreparedPluginReconcile,
@@ -297,9 +299,38 @@ impl SessionGenerationFactory for ProductSessionFactory {
                     mcp_servers_changed: dynamic_mcp_candidate
                         .as_ref()
                         .is_some_and(DynamicMcpCandidate::has_changes),
+                    reason: if reloading {
+                        JsResourceDiscoverReason::Reload
+                    } else {
+                        JsResourceDiscoverReason::Startup
+                    },
+                    offline: config.offline,
                 })
                 .await
                 .map_err(|error| SessionError::Runtime(error.to_string()))?;
+            config.settings_skill_paths.extend(
+                manifest
+                    .discovered_resources
+                    .skill_paths
+                    .iter()
+                    .map(std::path::PathBuf::from),
+            );
+            config.settings_prompt_paths.extend(
+                manifest
+                    .discovered_resources
+                    .prompt_paths
+                    .iter()
+                    .map(std::path::PathBuf::from),
+            );
+            for diagnostic in &manifest.diagnostics {
+                config
+                    .settings_diagnostics
+                    .push(pi_runtime::ResourceDiagnostic {
+                        kind: pi_runtime::DiagnosticKind::Warning,
+                        message: diagnostic.message.clone(),
+                        path: std::path::PathBuf::from(&diagnostic.path),
+                    });
+            }
             Some((manifest, extension_labels))
         } else {
             None
@@ -600,6 +631,7 @@ mod tests {
         retired: Mutex<Vec<String>>,
         provider_registrations: Mutex<Vec<pi_js_plugin::JsProviderRegistration>>,
         mcp_server_registrations: Mutex<Vec<pi_js_plugin::JsMcpServerRegistration>>,
+        discovered_resources: Mutex<pi_js_plugin::JsDiscoveredResources>,
     }
 
     #[async_trait]
@@ -668,6 +700,7 @@ mod tests {
                 provider_registrations: self.provider_registrations.lock().unwrap().clone(),
                 mcp_server_registrations,
                 session_plugins: Vec::new(),
+                discovered_resources: self.discovered_resources.lock().unwrap().clone(),
                 diagnostics: Vec::new(),
             })
         }
@@ -1644,5 +1677,77 @@ command = "fixture-command"
         drop(session);
         drop(manager);
         assert_eq!(*host.retired.lock().unwrap(), ["js-1", "js-2"]);
+    }
+
+    #[tokio::test]
+    async fn resources_discover_paths_load_skills_and_prompts_on_startup_and_reload() {
+        let directory = tempfile::tempdir().unwrap();
+        let agent_dir = directory.path().join("agent");
+        let project = directory.path().join("project");
+        let discovered_skills = directory.path().join("ext-skills/demo-skill");
+        let discovered_prompts = directory.path().join("ext-prompts");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&discovered_skills).unwrap();
+        std::fs::create_dir_all(&discovered_prompts).unwrap();
+        std::fs::write(
+            discovered_skills.join("SKILL.md"),
+            "---\nname: discovered-skill\ndescription: Skill from resources_discover\n---\nInstructions.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            discovered_prompts.join("discovered-prompt.md"),
+            "---\ndescription: Prompt from resources_discover\n---\nRun discovered check.\n",
+        )
+        .unwrap();
+
+        let mut config = app_config(&agent_dir, None);
+        config.cwd = project.clone();
+        config.session_path = agent_dir.join("discover.jsonl");
+        config.trust_override = Some(true);
+        let (trust, _) = ProjectTrustService::new(
+            &agent_dir,
+            Some(true),
+            false,
+            pi_settings::DefaultProjectTrust::Ask,
+        )
+        .unwrap();
+        let host = Arc::new(RecordingJsHost::default());
+        *host.discovered_resources.lock().unwrap() = pi_js_plugin::JsDiscoveredResources {
+            skill_paths: vec![discovered_skills.display().to_string()],
+            prompt_paths: vec![discovered_prompts.display().to_string()],
+            theme_paths: Vec::new(),
+        };
+        let factory =
+            ProductSessionFactory::new(config.clone(), trust, SettingsManager::new(&agent_dir))
+                .with_plugin_context(PresentationMode::Tui, PluginContextBinding::new())
+                .with_js_plugin_host(host.clone());
+        let manager = MultiSessionManager::new(factory);
+        let session = manager
+            .create_session(pi_session::CreateSessionOptions::new(
+                &project,
+                &config.session_path,
+            ))
+            .await
+            .unwrap();
+
+        let commands = session
+            .current()
+            .catalog()
+            .command_specs()
+            .into_iter()
+            .map(|spec| spec.name)
+            .collect::<Vec<_>>();
+        assert!(commands.iter().any(|name| name == "skill:discovered-skill"));
+        assert!(commands.iter().any(|name| name == "discovered-prompt"));
+
+        session.reload().await.unwrap();
+        {
+            let requests = host.requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[0].reason, JsResourceDiscoverReason::Startup);
+            assert_eq!(requests[1].reason, JsResourceDiscoverReason::Reload);
+        }
+        manager.shutdown().await.unwrap();
     }
 }

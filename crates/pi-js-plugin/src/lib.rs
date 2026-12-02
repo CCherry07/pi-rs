@@ -167,7 +167,28 @@ pub struct JsGenerationManifest {
     #[serde(default)]
     pub session_plugins: Vec<JsSessionPluginManifest>,
     #[serde(default)]
+    pub discovered_resources: JsDiscoveredResources,
+    #[serde(default)]
     pub diagnostics: Vec<JsExtensionDiagnostic>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JsDiscoveredResources {
+    #[serde(default)]
+    pub skill_paths: Vec<String>,
+    #[serde(default)]
+    pub prompt_paths: Vec<String>,
+    #[serde(default)]
+    pub theme_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum JsResourceDiscoverReason {
+    #[default]
+    Startup,
+    Reload,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -257,6 +278,7 @@ pub struct JsExtensionDiagnostic {
 #[serde(rename_all = "camelCase")]
 pub enum JsExtensionSupportStatus {
     Inactive,
+    Error,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -280,6 +302,10 @@ pub struct JsGenerationRequest {
     pub mcp_server_mutations: Vec<JsMcpServerMutation>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub mcp_servers_changed: bool,
+    #[serde(default)]
+    pub reason: JsResourceDiscoverReason,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub offline: bool,
 }
 
 const fn default_output_pad() -> u8 {
@@ -491,6 +517,8 @@ mod wire_tests {
                 )]),
                 mcp_server_mutations: Vec::new(),
                 mcp_servers_changed: false,
+                reason: super::JsResourceDiscoverReason::Startup,
+                offline: false,
             },
         })
         .unwrap();
@@ -885,6 +913,7 @@ pub struct JsPluginGeneration {
     provider_plugins: Vec<Arc<dyn ProviderPlugin>>,
     provider_registrations: Vec<JsProviderRegistration>,
     mcp_server_registrations: Vec<JsMcpServerRegistration>,
+    discovered_resources: JsDiscoveredResources,
     diagnostics: Vec<JsExtensionDiagnostic>,
 }
 
@@ -908,6 +937,7 @@ impl JsPluginGeneration {
             provider_registrations,
             mcp_server_registrations,
             session_plugins,
+            discovered_resources,
             diagnostics,
         } = manifest;
         let lease = Arc::new(JsGenerationLease {
@@ -1144,6 +1174,7 @@ impl JsPluginGeneration {
             provider_plugins,
             provider_registrations,
             mcp_server_registrations,
+            discovered_resources,
             diagnostics,
         })
     }
@@ -1162,6 +1193,10 @@ impl JsPluginGeneration {
 
     pub fn mcp_server_registrations(&self) -> &[JsMcpServerRegistration] {
         &self.mcp_server_registrations
+    }
+
+    pub fn discovered_resources(&self) -> &JsDiscoveredResources {
+        &self.discovered_resources
     }
 
     pub fn diagnostics(&self) -> &[JsExtensionDiagnostic] {

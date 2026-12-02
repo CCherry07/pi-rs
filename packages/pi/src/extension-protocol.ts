@@ -20,6 +20,8 @@ const mcpServerMutationSchema = z.discriminatedUnion('type', [
   }),
 ])
 
+const resourceDiscoverReasonSchema = z.enum(['startup', 'reload'])
+
 const generationRequestSchema = z.strictObject({
   projectTrusted: z.boolean(),
   agentDir: z.string().default(getAgentDir()),
@@ -32,6 +34,8 @@ const generationRequestSchema = z.strictObject({
   flagValues: z.record(z.string(), z.union([z.boolean(), z.string()])).default({}),
   mcpServerMutations: z.array(mcpServerMutationSchema).default([]),
   mcpServersChanged: z.boolean().default(false),
+  reason: resourceDiscoverReasonSchema.default('startup'),
+  offline: z.boolean().default(false),
 })
 
 const invocationSchema = z.strictObject({
@@ -207,6 +211,12 @@ const mcpServerRegistrationManifestSchema = z.strictObject({
   config: jsonObjectSchema,
 })
 
+const discoveredResourcesSchema = z.strictObject({
+  skillPaths: z.array(z.string()).default([]),
+  promptPaths: z.array(z.string()).default([]),
+  themePaths: z.array(z.string()).default([]),
+})
+
 const generationManifestSchema = z.strictObject({
   generationId: z.string(),
   dynamicHooks: z.boolean().default(false),
@@ -232,12 +242,17 @@ const generationManifestSchema = z.strictObject({
       hooks: z.array(hookManifestSchema),
     }),
   ),
+  discoveredResources: discoveredResourcesSchema.default({
+    skillPaths: [],
+    promptPaths: [],
+    themePaths: [],
+  }),
   diagnostics: z.array(
     z.strictObject({
       pluginId: z.string(),
       path: z.string(),
       feature: z.string(),
-      status: z.literal('inactive'),
+      status: z.enum(['inactive', 'error']),
       message: z.string(),
     }),
   ).default([]),

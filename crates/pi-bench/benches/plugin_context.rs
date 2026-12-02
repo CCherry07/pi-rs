@@ -93,6 +93,7 @@ fn js_plugins(count: usize, dispatcher: Arc<EncodeOnlyDispatcher>) -> Vec<Arc<dy
             provider_registrations: Vec::new(),
             mcp_server_registrations: Vec::new(),
             session_plugins: Vec::new(),
+            discovered_resources: Default::default(),
             diagnostics: Vec::new(),
         },
         dispatcher,

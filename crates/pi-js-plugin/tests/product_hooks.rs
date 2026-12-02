@@ -85,6 +85,7 @@ fn driver(hooks: &[&str], dispatcher: Arc<Dispatcher>) -> PluginDriver {
                     })
                     .collect(),
             }],
+            discovered_resources: Default::default(),
             diagnostics: Vec::new(),
         },
         dispatcher,

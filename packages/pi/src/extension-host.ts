@@ -1,5 +1,5 @@
 import { createRequire } from 'node:module'
-import { basename, dirname, isAbsolute, join, relative } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 
 import { createJiti } from 'jiti'
 import { z } from 'zod'
@@ -230,10 +230,12 @@ const KNOWN_HOOKS = new Set([
   ...AGENT_HOOKS,
   ...PROVIDER_HOOKS,
   ...SESSION_HOOKS,
-  'model_select',
-  'thinking_level_select',
-  'user_bash',
 ])
+const resourcesDiscoverResultSchema = z.looseObject({
+  skillPaths: z.array(z.string()).optional(),
+  promptPaths: z.array(z.string()).optional(),
+  themePaths: z.array(z.string()).optional(),
+})
 
 type ExtensionContext = PiExtensionContext
 type ExtensionCommandContext = PiExtensionCommandContext
@@ -284,8 +286,14 @@ interface ExtensionDiagnostic {
   pluginId: string
   path: string
   feature: string
-  status: 'inactive'
+  status: 'inactive' | 'error'
   message: string
+}
+
+interface ResourcesDiscoverSubscription {
+  pluginId: string
+  path: string
+  handler: HookHandler
 }
 
 interface GenerationState {
@@ -301,6 +309,7 @@ interface GenerationState {
   registeredFlags: Map<string, 'boolean' | 'string'>
   initializing: boolean
   providerRegistrations: ProviderRegistrationManifest[]
+  resourcesDiscoverHooks: ResourcesDiscoverSubscription[]
   mcpServers: McpServerRegistry
   streams: Map<string, AssistantStreamState>
   nextCallbackId: number
@@ -767,6 +776,7 @@ export class ExtensionHost {
       registeredFlags: new Map(),
       initializing: true,
       providerRegistrations: [],
+      resourcesDiscoverHooks: [],
       mcpServers: new McpServerRegistry(),
       streams: new Map(),
       nextCallbackId: 0,
@@ -838,6 +848,67 @@ export class ExtensionHost {
 
       state.initializing = false
 
+      const discoveredSkillPaths: string[] = []
+      const discoveredPromptPaths: string[] = []
+      const discoveredThemePaths: string[] = []
+      const appendUniquePaths = (target: string[], entries: readonly string[] | undefined, baseDir: string): void => {
+        if (!entries?.length) return
+        for (const rawPath of entries) {
+          const resolved = isAbsolute(rawPath) || rawPath.startsWith('~')
+            ? rawPath
+            : resolve(baseDir, rawPath)
+          if (!target.includes(resolved)) target.push(resolved)
+        }
+      }
+      for (const subscription of [...state.resourcesDiscoverHooks]) {
+        const controller = new AbortController()
+        const ctx = this.#extensionContext(
+          { cwd: request.cwd },
+          generationId,
+          controller.signal,
+          undefined,
+          false,
+        )
+        try {
+          const rawResult = await state.ui.run(() =>
+            subscription.handler(
+              { type: 'resources_discover', cwd: request.cwd, reason: request.reason },
+              ctx,
+            ),
+          )
+          if (rawResult !== undefined && rawResult !== null) {
+            const parsed = parseExternal(
+              resourcesDiscoverResultSchema,
+              rawResult,
+              `pi.on("resources_discover") result (${subscription.path})`,
+            )
+            const extensionBaseDir = dirname(subscription.path)
+            appendUniquePaths(discoveredSkillPaths, parsed.skillPaths, extensionBaseDir)
+            appendUniquePaths(discoveredPromptPaths, parsed.promptPaths, extensionBaseDir)
+            appendUniquePaths(discoveredThemePaths, parsed.themePaths, extensionBaseDir)
+          }
+        } catch (error) {
+          diagnostics.push({
+            pluginId: subscription.pluginId,
+            path: subscription.path,
+            feature: 'pi.on("resources_discover")',
+            status: 'error',
+            message: callbackErrorMessage(error),
+          })
+        } finally {
+          controller.abort()
+        }
+      }
+      if (discoveredThemePaths.length > 0 && !diagnostics.some(d => d.feature === 'resources_discover.themePaths')) {
+        diagnostics.push({
+          pluginId: state.resourcesDiscoverHooks[0]?.pluginId ?? 'js:0',
+          path: discoveredThemePaths[0]!,
+          feature: 'resources_discover.themePaths',
+          status: 'inactive',
+          message: 'resources_discover.themePaths is recognized but custom JSON theme files are inactive in the pi-rs JavaScript host',
+        })
+      }
+
       return {
         generationId,
         dynamicHooks: true,
@@ -846,6 +917,11 @@ export class ExtensionHost {
         providerRegistrations: state.providerRegistrations,
         mcpServerRegistrations: state.mcpServers.list(),
         sessionPlugins,
+        discoveredResources: {
+          skillPaths: discoveredSkillPaths,
+          promptPaths: discoveredPromptPaths,
+          themePaths: discoveredThemePaths,
+        },
         diagnostics,
       }
     } catch (error) {
@@ -933,6 +1009,17 @@ export class ExtensionHost {
         this.#requireGeneration(generationId)
         const registeredHandler = parseExternal(callableSchema, value, `pi.on(\"${event}\") handler (${path})`)
         const handler: HookHandler = (eventValue, context) => callDynamic(registeredHandler, undefined, [eventValue, context])
+        if (event === 'resources_discover') {
+          const subscription: ResourcesDiscoverSubscription = { pluginId, path, handler }
+          state.resourcesDiscoverHooks.push(subscription)
+          let subscribed = true
+          return () => {
+            if (!subscribed) return
+            subscribed = false
+            const index = state.resourcesDiscoverHooks.indexOf(subscription)
+            if (index !== -1) state.resourcesDiscoverHooks.splice(index, 1)
+          }
+        }
         const mcpServersChange = event === 'mcp_servers_change'
         // Late MCP mutations publish a whole replacement generation. Deliver its complete registry
         // only after activation; ordinary reloads must not synthesize a change event.

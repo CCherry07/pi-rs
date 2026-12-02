@@ -2265,3 +2265,77 @@ test('actionable boundaries preserve in-place proposals even when a handler thro
   assert.deepEqual(await invoke(0), { entries: [{ type: 'context_edit', targetId: 'assistant-1', replacement: null }], __boundaryError: 'after mutation' })
   assert.deepEqual(await invoke(1), { entries: [{ type: 'custom_message', customType: 'verify', content: 'verify', display: false }], continue: true })
 })
+
+test('activates resources_discover hook with relative resolution, unsubscribe, error isolation, and reload reason', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'pi-resources-discover-'))
+  const nested = join(root, 'extensions')
+  await mkdir(nested, { recursive: true })
+  const extA = join(nested, 'a.ts')
+  const extB = join(nested, 'b.ts')
+  await writeFile(extA, `export default (pi: any) => {
+    const unsub = pi.on("resources_discover", () => ({
+      skillPaths: ["./ignored-after-unsub"],
+    }));
+    unsub();
+    pi.on("resources_discover", (event: any) => ({
+      skillPaths: ["./skills-rel", "/abs/skills"],
+      promptPaths: [\`./prompts-\${event.reason}\`],
+    }));
+  }`)
+  await writeFile(extB, `export default (pi: any) => {
+    pi.on("resources_discover", () => {
+      throw new Error("discover failed");
+    });
+    pi.on("resources_discover", () => ({
+      skillPaths: ["./skills-rel", "./extra-skills"],
+      promptPaths: ["./prompts-startup"],
+    }));
+  }`)
+
+  const host = new ExtensionHost()
+  const startupManifest = parseGenerationManifest(await host.dispatch(JSON.stringify({
+    type: 'prepareGeneration',
+    request: {
+      projectTrusted: true,
+      extensionPaths: [extA, extB],
+      mode: 'print',
+      cwd: root,
+      reason: 'startup',
+    },
+  })))
+
+  assert.deepEqual(startupManifest.discoveredResources, {
+    skillPaths: [join(nested, 'skills-rel'), '/abs/skills', join(nested, 'extra-skills')],
+    promptPaths: [join(nested, 'prompts-startup')],
+    themePaths: [],
+  })
+  assert.deepEqual(
+    startupManifest.diagnostics.map(diagnostic => ({
+      feature: diagnostic.feature,
+      status: diagnostic.status,
+      message: diagnostic.message,
+    })),
+    [{
+      feature: 'pi.on("resources_discover")',
+      status: 'error',
+      message: 'discover failed',
+    }],
+  )
+
+  const reloadManifest = parseGenerationManifest(await host.dispatch(JSON.stringify({
+    type: 'prepareGeneration',
+    request: {
+      projectTrusted: true,
+      extensionPaths: [extA],
+      mode: 'print',
+      cwd: root,
+      reason: 'reload',
+    },
+  })))
+  assert.deepEqual(reloadManifest.discoveredResources, {
+    skillPaths: [join(nested, 'skills-rel'), '/abs/skills'],
+    promptPaths: [join(nested, 'prompts-reload')],
+    themePaths: [],
+  })
+  assert.deepEqual(reloadManifest.diagnostics, [])
+})
