@@ -33,6 +33,7 @@ export class McpHttpServer {
   #options;
   #requests = [];
   #sessions = new Map();
+  #sessionHistory = [];
   #expiredSessions = new Set();
   #toolCalls = [];
   #resourceReads = [];
@@ -81,7 +82,7 @@ export class McpHttpServer {
   }
 
   sessions() {
-    return [...this.#sessions.keys()];
+    return this.#sessionHistory.slice();
   }
 
   toolCalls() {
@@ -272,6 +273,7 @@ export class McpHttpServer {
         const newSessionId = `c08-sess-${this.#nextSessionNum++}`;
         const negotiated = body?.params?.protocolVersion ?? "2025-03-26";
         this.#sessions.set(newSessionId, { protocolVersion: negotiated });
+        this.#sessionHistory.push(newSessionId);
         this.#sendRpcResult(res, newSessionId, negotiated, body.id, {
           protocolVersion: negotiated,
           capabilities: {
