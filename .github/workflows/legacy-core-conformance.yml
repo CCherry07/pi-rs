@@ -1,0 +1,132 @@
+name: Legacy Core Conformance (Formal)
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_nonce:
+        description: Optional explicit run nonce shared across all platform shards
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  LEGACY_ORACLE_REPO: earendil-works/pi
+  LEGACY_ORACLE_COMMIT: 2126569de40d5595dd3f41f7af126001f04c1de0
+  RUN_NONCE: ${{ inputs.run_nonce || format('{0}-{1}', github.run_id, github.run_attempt) }}
+
+jobs:
+  shard:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux
+            runner: ubuntu-24.04
+            rust_bin: target/debug/pi
+            napi_suffix: linux-x64-gnu
+          - platform: macos
+            runner: macos-15
+            rust_bin: target/debug/pi
+            napi_suffix: darwin-arm64
+          - platform: windows
+            runner: windows-2025
+            rust_bin: target/debug/pi.exe
+            napi_suffix: win32-x64-msvc
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout pi-rs candidate commit
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Checkout pinned Legacy Pi oracle
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.LEGACY_ORACLE_REPO }}
+          ref: ${{ env.LEGACY_ORACLE_COMMIT }}
+          path: legacy/pi
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: rustup show
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.22.3
+
+      - name: Install and build pinned Legacy Pi offline
+        working-directory: legacy/pi
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run build:offline
+
+      - name: Build Rust standalone CLI and Node/NAPI host from candidate commit
+        shell: bash
+        run: |
+          cargo build --locked -p pi-cli
+          (cd packages/pi && npm ci --ignore-scripts --no-audit --no-fund && env -u PI_RS_NATIVE_BINDING npm run build:native && npm run build)
+
+      - name: Validate conformance manifest and divergence register
+        shell: bash
+        run: |
+          node scripts/check-legacy-pi-core.mjs validate
+          env -u PI_RS_NATIVE_BINDING node --test --test-concurrency=1 conformance/legacy-pi-core/test/{manifest,cli,divergences,shards-baselines,network-sandbox}.test.mjs
+
+      - name: Execute isolated conformance suite for platform shard
+        shell: bash
+        env:
+          PI_OFFLINE: "1"
+          PI_SKIP_VERSION_CHECK: "1"
+          NO_PROXY: "127.0.0.1,localhost,::1"
+          HTTP_PROXY: ""
+          HTTPS_PROXY: ""
+          ALL_PROXY: ""
+        run: |
+          mkdir -p ".eval/project-checks/legacy-pi-core/shards/shard-${{ matrix.platform }}"
+          env -u PI_RS_NATIVE_BINDING node --test --test-concurrency=1 \
+            conformance/legacy-pi-core/test/{C01-launch-trust,C02-01,C02-agent-turn,C03-tools,C04-persistence,C04-navigation-recovery,C05-model-routing,C05-provider-auth,C05-provider-families,C06-prompts,C06-resources,C07-load-hooks,C07-patches-provider,C07-extension-ui,C07-reload-retirement,C07-exit-cleanup,C08-configured,C08-http-recovery,C08-oauth,C08-dynamic,C09-print-ndjson,C09-rpc,C09-acp,C11-lifecycle,C12-host-selection,C12-release}.test.mjs
+          if [ "${{ matrix.platform }}" != "windows" ]; then
+            env -u PI_RS_NATIVE_BINDING python3 -m unittest -v \
+              conformance/legacy-pi-core/test/pty_driver_test.py \
+              conformance/legacy-pi-core/test/C10_tui_test.py
+          fi
+
+      - name: Upload immutable platform shard receipts
+        uses: actions/upload-artifact@v4
+        with:
+          name: legacy-core-shard-${{ matrix.platform }}
+          path: .eval/project-checks/legacy-pi-core/shards/shard-${{ matrix.platform }}
+          if-no-files-found: warn
+          retention-days: 14
+
+  aggregate:
+    needs: shard
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.22.3
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: legacy-core-shard-*
+          path: .eval/project-checks/legacy-pi-core/shards
+
+      - name: Finalize formal shard aggregate when shard receipts are present
+        shell: bash
+        run: |
+          if find .eval/project-checks/legacy-pi-core/shards -name 'shard-receipt.json' | grep -q .; then
+            node scripts/check-legacy-pi-core.mjs finalize-shards \
+              --input .eval/project-checks/legacy-pi-core/shards \
+              --output .eval/project-checks/legacy-pi-core/formal-aggregate
+          else
+            echo "No shard-receipt.json files produced yet; skipping finalize-shards"
+          fi
