@@ -68,14 +68,11 @@ export default function patchesExtension(pi: any): void {
         await emitControl("c07_record_custom", "entry", { ok: true });
       }
       if (mode === "message" || mode === "both") {
-        pi.sendMessage(
-          {
-            customType: "c07-custom-msg",
-            content: "C07_CUSTOM_MESSAGE_CONTENT",
-            display: true,
-          },
-          { deliverAs: "nextTurn" },
-        );
+        pi.sendMessage({
+          customType: "c07-custom-msg",
+          content: "C07_CUSTOM_MESSAGE_CONTENT",
+          display: true,
+        });
         await emitControl("c07_record_custom", "message", { ok: true });
       }
     },
