@@ -72,6 +72,7 @@ export class McpHttpServer {
       serverName: options.serverName ?? "c08-http-fixture",
       requireBearerToken: options.requireBearerToken ?? null,
       oauthResourceMetadataUrl: options.oauthResourceMetadataUrl ?? null,
+      oauthIssuer: options.oauthIssuer ?? null,
       tools: options.tools ?? DEFAULT_TOOLS,
     });
     return instance;
@@ -178,6 +179,22 @@ export class McpHttpServer {
 
   #handle(req, res) {
     const url = new URL(req.url ?? "/", this.baseUrl);
+    if (
+      req.method === "GET" &&
+      this.#options.oauthIssuer &&
+      (url.pathname === "/.well-known/oauth-protected-resource" ||
+        url.pathname === "/.well-known/oauth-protected-resource/mcp")
+    ) {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          resource: this.url,
+          authorization_servers: [this.#options.oauthIssuer],
+          scopes_supported: ["mcp:read", "mcp:write"],
+        }),
+      );
+      return;
+    }
     if (url.pathname !== "/mcp") {
       res.writeHead(404, { "content-type": "application/json" });
       res.end(JSON.stringify({ error: "not found" }));
