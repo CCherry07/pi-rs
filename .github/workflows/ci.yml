@@ -86,10 +86,10 @@ jobs:
       - name: Validate legacy Pi core conformance manifest
         run: node scripts/check-legacy-pi-core.mjs validate
 
-      - name: Test session spine, composition, and extension conformance harness
+      - name: Test session spine, composition, extension, and MCP conformance harness
         shell: bash
         run: |
-          env -u PI_RS_NATIVE_BINDING node --test --test-concurrency=1 conformance/legacy-pi-core/test/{manifest,cli,normalize,receipt,sandbox-process,lifecycle-control,extension-fixtures,C01-launch-trust,C02-01,C02-agent-turn,C03-tools,C04-persistence,C04-navigation-recovery,C05-model-routing,C05-provider-auth,C05-provider-families,C06-prompts,C06-resources,C07-load-hooks,C07-patches-provider,C07-extension-ui,C07-reload-retirement,C07-exit-cleanup,C11-lifecycle}.test.mjs
+          env -u PI_RS_NATIVE_BINDING node --test --test-concurrency=1 conformance/legacy-pi-core/test/{manifest,cli,normalize,receipt,sandbox-process,lifecycle-control,extension-fixtures,mcp-fixtures,C01-launch-trust,C02-01,C02-agent-turn,C03-tools,C04-persistence,C04-navigation-recovery,C05-model-routing,C05-provider-auth,C05-provider-families,C06-prompts,C06-resources,C07-load-hooks,C07-patches-provider,C07-extension-ui,C07-reload-retirement,C07-exit-cleanup,C08-configured,C08-http-recovery,C08-oauth,C08-dynamic,C11-lifecycle}.test.mjs
 
   tool-platforms:
     strategy:

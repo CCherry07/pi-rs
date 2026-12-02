@@ -8,12 +8,13 @@ cells use the current history format exposed by the pinned oracle revision decla
 ## Continuous integration
 
 The routine harness gate validates `manifest.json` and exercises the session-spine (`C02`, `C03`,
-`C04`, `C11`), composition (`C01`, `C05`, `C06`), and extension (`C07`) scenarios alongside the
-shared manifest, CLI, normalization, receipt, sandbox, lifecycle, and extension-fixture contracts.
+`C04`, `C11`), composition (`C01`, `C05`, `C06`), extension (`C07`), and MCP (`C08`) scenarios
+alongside the shared manifest, CLI, normalization, receipt, sandbox, lifecycle, extension-fixture,
+and MCP-fixture contracts.
 
 ```bash
 node scripts/check-legacy-pi-core.mjs validate
-env -u PI_RS_NATIVE_BINDING node --test --test-concurrency=1 conformance/legacy-pi-core/test/{manifest,cli,normalize,receipt,sandbox-process,lifecycle-control,extension-fixtures,C01-launch-trust,C02-01,C02-agent-turn,C03-tools,C04-persistence,C04-navigation-recovery,C05-model-routing,C05-provider-auth,C05-provider-families,C06-prompts,C06-resources,C07-load-hooks,C07-patches-provider,C07-extension-ui,C07-reload-retirement,C07-exit-cleanup,C11-lifecycle}.test.mjs
+env -u PI_RS_NATIVE_BINDING node --test --test-concurrency=1 conformance/legacy-pi-core/test/{manifest,cli,normalize,receipt,sandbox-process,lifecycle-control,extension-fixtures,mcp-fixtures,C01-launch-trust,C02-01,C02-agent-turn,C03-tools,C04-persistence,C04-navigation-recovery,C05-model-routing,C05-provider-auth,C05-provider-families,C06-prompts,C06-resources,C07-load-hooks,C07-patches-provider,C07-extension-ui,C07-reload-retirement,C07-exit-cleanup,C08-configured,C08-http-recovery,C08-oauth,C08-dynamic,C11-lifecycle}.test.mjs
 ```
 
 The platform matrix also verifies native v4 import behavior through the owning `pi-session` tests.
@@ -61,6 +62,7 @@ The current implemented scenario modules are:
 - `C05-01` through `C05-04` for model priority/routing, `models.json` custom routing and fake credentials, selection persistence across reopen, and provider protocol families (`fake-oauth`, Anthropic, OpenAI chat/responses, Google, Bedrock).
 - `C06-01` through `C06-03` for default/restricted/custom/appended/forced prompt composition, context file precedence and trust independence, and skill/template discovery, collisions, invocation, and generation reload isolation.
 - `C07-01` through `C07-05` for JS/TS extension loading, tool/command/agent/session hooks, standalone JS rejection, input/tool-result patches, custom entries/messages, extension provider registration, Node-hosted UI dialogs/widgets, reload/rollback/stale-context retirement, and RPC EOF/process-exit cleanup with secret-safe diagnostics.
+- `C08-01` through `C08-07` for configured stdio/HTTP JSON/SSE MCP servers, path/header semantics, partial startup, exposure policy, schema projection, HTTP protocol/session/recovery/no-tool-replay/expiry/shutdown cleanup, OAuth login/storage/logout/refresh/crash recovery without token leakage, and dynamic extension MCP lifecycle.
 - `C11-01` for failed preparation and ordered replacement transitions.
 - `C11-02` for manager and ownership-tree close behavior.
 - `C11-03` for dynamic mutation interleaving and generation cleanup.
