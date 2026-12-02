@@ -1,0 +1,2 @@
+# Python >=3.10,<3.14 PTY screen emulator dependency pin.
+pyte==0.8.2
