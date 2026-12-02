@@ -1,0 +1,104 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pi-rs.dev/schemas/legacy-pi-core/divergence.schema.json",
+  "title": "Legacy Pi Core Approved Product Divergence Register",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "entries"],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "entries": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/divergenceEntry"
+      }
+    }
+  },
+  "$defs": {
+    "cellSelector": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["scenarioId", "variantId", "endpoint", "platform"],
+      "properties": {
+        "scenarioId": {
+          "type": "string",
+          "pattern": "^C(?:0[1-9]|1[0-2])-[0-9]{2}$"
+        },
+        "variantId": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]*$"
+        },
+        "endpoint": {
+          "enum": ["legacy-node", "rust-standalone", "rust-node", "rust-acp"]
+        },
+        "platform": {
+          "enum": ["linux", "macos", "windows"]
+        }
+      }
+    },
+    "divergenceEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "status",
+        "cells",
+        "legacyBehavior",
+        "rustBehavior",
+        "userConsequence",
+        "rationale",
+        "migrationGuidance",
+        "owner",
+        "approvalDate",
+        "approvalReference",
+        "docsPaths",
+        "regressionPaths",
+        "reopenConditions"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^LPCD-[0-9]{4}$"
+        },
+        "status": {
+          "enum": ["active", "reopened", "retired"]
+        },
+        "cells": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/cellSelector"
+          }
+        },
+        "legacyBehavior": { "type": "string", "minLength": 1 },
+        "rustBehavior": { "type": "string", "minLength": 1 },
+        "userConsequence": { "type": "string", "minLength": 1 },
+        "rationale": { "type": "string", "minLength": 1 },
+        "migrationGuidance": { "type": "string", "minLength": 1 },
+        "owner": { "type": "string", "minLength": 1 },
+        "approvalDate": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "approvalReference": { "type": "string", "minLength": 1 },
+        "docsPaths": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "regressionPaths": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "reopenConditions": { "type": "string", "minLength": 1 },
+        "expiresAt": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        }
+      }
+    }
+  }
+}

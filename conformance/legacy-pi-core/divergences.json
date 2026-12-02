@@ -1,0 +1,257 @@
+{
+  "schemaVersion": 1,
+  "entries": [
+    {
+      "id": "LPCD-0001",
+      "status": "active",
+      "cells": [
+        { "scenarioId": "C07-01", "variantId": "standalone-native-operation", "endpoint": "rust-standalone", "platform": "linux" },
+        { "scenarioId": "C07-01", "variantId": "standalone-native-operation", "endpoint": "rust-standalone", "platform": "macos" },
+        { "scenarioId": "C07-01", "variantId": "standalone-js-rejection", "endpoint": "rust-standalone", "platform": "linux" },
+        { "scenarioId": "C07-01", "variantId": "standalone-js-rejection", "endpoint": "rust-standalone", "platform": "macos" },
+        { "scenarioId": "C07-01", "variantId": "standalone-js-rejection", "endpoint": "rust-standalone", "platform": "windows" }
+      ],
+      "legacyBehavior": "Legacy Pi runs exclusively on Node.js and executes JS/TS extensions directly in-process.",
+      "rustBehavior": "The standalone Rust binary runs native Rust plugins without embedding a JS runtime and rejects JS/TS extension sources with actionable @pi-rs/cli Node-host guidance.",
+      "userConsequence": "Users who need JavaScript/TypeScript extensions run @pi-rs/cli (Node + NAPI host); users who only need native capabilities can use the zero-Node standalone binary.",
+      "rationale": "Keeps the standalone Rust binary fast, self-contained, and free of embedded JS runtimes while preserving full JS extension parity in @pi-rs/cli.",
+      "migrationGuidance": "Invoke @pi-rs/cli (or ./scripts/pi-dev in a source checkout) when using JS/TS extensions, or pass --no-extensions for standalone native execution.",
+      "owner": "pi-rs-maintainers",
+      "approvalDate": "2026-11-28",
+      "approvalReference": "docs/superpowers/specs/2026-11-28-legacy-pi-core-scenario-conformance-design.md#c07-javascript-extension-lifecycle",
+      "docsPaths": [
+        "docs/superpowers/specs/2026-11-28-legacy-pi-core-scenario-conformance-design.md",
+        "docs/legacy-pi-core-divergences.md"
+      ],
+      "regressionPaths": [
+        "conformance/legacy-pi-core/test/C07-load-hooks.test.mjs"
+      ],
+      "reopenConditions": "Reopen if pi-rs embeds a JS runtime into the standalone binary or changes the standalone JS extension diagnostic."
+    },
+    {
+      "id": "LPCD-0002",
+      "status": "active",
+      "cells": [
+        { "scenarioId": "C09-03", "variantId": "acp-stable-v1-setup", "endpoint": "rust-acp", "platform": "linux" },
+        { "scenarioId": "C09-03", "variantId": "acp-transient-mcp", "endpoint": "rust-acp", "platform": "linux" },
+        { "scenarioId": "C09-03", "variantId": "acp-permission-prompt", "endpoint": "rust-acp", "platform": "linux" },
+        { "scenarioId": "C09-03", "variantId": "acp-cancellation", "endpoint": "rust-acp", "platform": "linux" },
+        { "scenarioId": "C09-03", "variantId": "acp-cleanup", "endpoint": "rust-acp", "platform": "linux" }
+      ],
+      "legacyBehavior": "Legacy Pi does not ship an Agent Client Protocol (--acp) stdio server.",
+      "rustBehavior": "pi-rs ships an additive --acp v1 JSON-RPC stdio server with transient MCP injection, optional permission prompts, cancellation, and EOF cleanup.",
+      "userConsequence": "ACP-compatible editors and IDEs can drive pi-rs natively without affecting legacy --mode rpc behavior.",
+      "rationale": "Additive Rust product capability validated strictly as P evidence so it never masquerades as dual-run parity.",
+      "migrationGuidance": "Use --mode rpc for Legacy Pi RPC parity or --acp for ACP v1 clients.",
+      "owner": "pi-rs-maintainers",
+      "approvalDate": "2026-11-28",
+      "approvalReference": "docs/superpowers/specs/2026-11-28-legacy-pi-core-scenario-conformance-design.md#c09-noninteractive-frontends",
+      "docsPaths": [
+        "docs/superpowers/specs/2026-11-28-legacy-pi-core-scenario-conformance-design.md",
+        "docs/legacy-pi-core-divergences.md"
+      ],
+      "regressionPaths": [
+        "conformance/legacy-pi-core/test/C09-acp.test.mjs"
+      ],
+      "reopenConditions": "Reopen if Legacy Pi introduces ACP support or if pi-rs modifies ACP v1 wire semantics."
+    },
+    {
+      "id": "LPCD-0003",
+      "status": "active",
+      "cells": [
+        { "scenarioId": "C10-03", "variantId": "standalone-native-ui", "endpoint": "rust-standalone", "platform": "linux" },
+        { "scenarioId": "C10-03", "variantId": "standalone-native-ui", "endpoint": "rust-standalone", "platform": "macos" },
+        { "scenarioId": "C10-03", "variantId": "standalone-js-rejection", "endpoint": "rust-standalone", "platform": "linux" },
+        { "scenarioId": "C10-03", "variantId": "standalone-js-rejection", "endpoint": "rust-standalone", "platform": "macos" },
+        { "scenarioId": "C10-03", "variantId": "standalone-js-rejection", "endpoint": "rust-standalone", "platform": "windows" }
+      ],
+      "legacyBehavior": "Legacy Pi renders interactive UI inside Node.js and hosts JS extension UI directly.",
+      "rustBehavior": "The standalone Rust TUI renders native Ratatui UI directly and rejects JS extension UI flags with actionable @pi-rs/cli guidance.",
+      "userConsequence": "Interactive JS extension UI runs through @pi-rs/cli, while standalone users retain full native TUI functionality.",
+      "rationale": "Follows the standalone vs Node-host boundary while keeping interactive TUI semantics consistent.",
+      "migrationGuidance": "Use @pi-rs/cli when running interactive JS UI extensions.",
+      "owner": "pi-rs-maintainers",
+      "approvalDate": "2026-11-28",
+      "approvalReference": "docs/superpowers/specs/2026-11-28-legacy-pi-core-scenario-conformance-design.md#c10-interactive-tui-and-pty-behavior",
+      "docsPaths": [
+        "docs/superpowers/specs/2026-11-28-legacy-pi-core-scenario-conformance-design.md",
+        "docs/legacy-pi-core-divergences.md"
+      ],
+      "regressionPaths": [
+        "conformance/legacy-pi-core/test/C10_tui_test.py"
+      ],
+      "reopenConditions": "Reopen if standalone pi-rs gains JS UI hosting or changes interactive rejection semantics."
+    },
+    {
+      "id": "LPCD-0004",
+      "status": "active",
+      "cells": [
+        { "scenarioId": "C11-01", "variantId": "failed-preparation-rollback", "endpoint": "rust-standalone", "platform": "linux" },
+        { "scenarioId": "C11-01", "variantId": "concurrent-transition-rollback", "endpoint": "legacy-node", "platform": "linux" },
+        { "scenarioId": "C11-01", "variantId": "concurrent-transition-rollback", "endpoint": "rust-standalone", "platform": "linux" },
+        { "scenarioId": "C11-01", "variantId": "concurrent-transition-rollback", "endpoint": "rust-node", "platform": "linux" }
+      ],
+      "legacyBehavior": "Legacy Pi reloads resources/extensions in-place on mutable runtime state.",
+      "rustBehavior": "pi-rs prepares and validates complete immutable generations before atomic swap and rolls back failed or concurrent transitions without mutating the live generation.",
+      "userConsequence": "Failed or racing reloads never leave pi-rs in a partially mutated state.",
+      "rationale": "Core generation-based runtime invariant documented in AGENTS.md and docs/architecture.md.",
+      "migrationGuidance": "Rely on atomic reload/rollback semantics; inspect error notifications when a candidate generation fails validation.",
+      "owner": "pi-rs-maintainers",
+      "approvalDate": "2026-11-28",
+      "approvalReference": "docs/superpowers/specs/2026-11-28-legacy-pi-core-scenario-conformance-design.md#c11-replacement-concurrency-and-cleanup",
+      "docsPaths": [
+        "docs/superpowers/specs/2026-11-28-legacy-pi-core-scenario-conformance-design.md",
+        "docs/architecture.md",
+        "docs/legacy-pi-core-divergences.md"
+      ],
+      "regressionPaths": [
+        "conformance/legacy-pi-core/test/C11-lifecycle.test.mjs"
+      ],
+      "reopenConditions": "Reopen if generation publication semantics or rollback guarantees change."
+    },
+    {
+      "id": "LPCD-0005",
+      "status": "active",
+      "cells": [
+        { "scenarioId": "C11-02", "variantId": "slot-close", "endpoint": "rust-standalone", "platform": "linux" },
+        { "scenarioId": "C11-02", "variantId": "slot-close", "endpoint": "rust-standalone", "platform": "macos" },
+        { "scenarioId": "C11-02", "variantId": "slot-close", "endpoint": "rust-node", "platform": "linux" },
+        { "scenarioId": "C11-02", "variantId": "slot-close", "endpoint": "rust-node", "platform": "macos" },
+        { "scenarioId": "C11-02", "variantId": "tree-close", "endpoint": "rust-standalone", "platform": "linux" },
+        { "scenarioId": "C11-02", "variantId": "tree-close", "endpoint": "rust-standalone", "platform": "macos" },
+        { "scenarioId": "C11-02", "variantId": "tree-close", "endpoint": "rust-node", "platform": "linux" },
+        { "scenarioId": "C11-02", "variantId": "tree-close", "endpoint": "rust-node", "platform": "macos" },
+        { "scenarioId": "C11-02", "variantId": "in-flight-close", "endpoint": "rust-standalone", "platform": "linux" },
+        { "scenarioId": "C11-02", "variantId": "in-flight-close", "endpoint": "rust-standalone", "platform": "macos" },
+        { "scenarioId": "C11-02", "variantId": "in-flight-close", "endpoint": "rust-node", "platform": "linux" },
+        { "scenarioId": "C11-02", "variantId": "in-flight-close", "endpoint": "rust-node", "platform": "macos" },
+        { "scenarioId": "C11-02", "variantId": "activated-unpublished-candidate", "endpoint": "rust-standalone", "platform": "linux" },
+        { "scenarioId": "C11-02", "variantId": "activated-unpublished-candidate", "endpoint": "rust-standalone", "platform": "macos" },
+        { "scenarioId": "C11-02", "variantId": "activated-unpublished-candidate", "endpoint": "rust-node", "platform": "linux" },
+        { "scenarioId": "C11-02", "variantId": "activated-unpublished-candidate", "endpoint": "rust-node", "platform": "macos" }
+      ],
+      "legacyBehavior": "Legacy Pi has no slot/tree/unpublished-candidate generation lifecycle manager.",
+      "rustBehavior": "pi-rs owns deterministic slot close, tree close, in-flight cancellation close, and activated-unpublished candidate disposal.",
+      "userConsequence": "Child processes, MCP connections, and generation resources are deterministically torn down even across aborted transitions.",
+      "rationale": "Rust runtime architecture provides explicit lifecycle ownership guarantees beyond Legacy Pi.",
+      "migrationGuidance": "No user action required; lifecycle cleanup is automatic.",
+      "owner": "pi-rs-maintainers",
+      "approvalDate": "2026-11-28",
+      "approvalReference": "docs/superpowers/specs/2026-11-28-legacy-pi-core-scenario-conformance-design.md#c11-replacement-concurrency-and-cleanup",
+      "docsPaths": [
+        "docs/superpowers/specs/2026-11-28-legacy-pi-core-scenario-conformance-design.md",
+        "docs/architecture.md",
+        "docs/legacy-pi-core-divergences.md"
+      ],
+      "regressionPaths": [
+        "conformance/legacy-pi-core/test/C11-lifecycle.test.mjs"
+      ],
+      "reopenConditions": "Reopen if generation slot or manager close contracts change."
+    },
+    {
+      "id": "LPCD-0006",
+      "status": "active",
+      "cells": [
+        { "scenarioId": "C11-03", "variantId": "dynamic-mutation-interleaving", "endpoint": "legacy-node", "platform": "linux" },
+        { "scenarioId": "C11-03", "variantId": "dynamic-mutation-interleaving", "endpoint": "rust-standalone", "platform": "linux" },
+        { "scenarioId": "C11-03", "variantId": "dynamic-mutation-interleaving", "endpoint": "rust-node", "platform": "linux" },
+        { "scenarioId": "C11-03", "variantId": "complete-resource-cleanup", "endpoint": "rust-standalone", "platform": "linux" },
+        { "scenarioId": "C11-03", "variantId": "complete-resource-cleanup", "endpoint": "rust-standalone", "platform": "macos" }
+      ],
+      "legacyBehavior": "Legacy Pi applies dynamic extension/MCP mutations directly onto live tables with JS GC cleanup.",
+      "rustBehavior": "pi-rs serializes dynamic mutations through replacement generations and verifies deterministic standalone resource cleanup on exit.",
+      "userConsequence": "Interleaved mutations remain consistent and standalone sessions exit without leaked child processes or descriptors.",
+      "rationale": "Reviewed Rust generation-publication and deterministic cleanup semantics.",
+      "migrationGuidance": "Await reload/settlement when sequencing dependent dynamic mutations across sessions.",
+      "owner": "pi-rs-maintainers",
+      "approvalDate": "2026-11-28",
+      "approvalReference": "docs/superpowers/specs/2026-11-28-legacy-pi-core-scenario-conformance-design.md#c11-replacement-concurrency-and-cleanup",
+      "docsPaths": [
+        "docs/superpowers/specs/2026-11-28-legacy-pi-core-scenario-conformance-design.md",
+        "docs/legacy-pi-core-divergences.md"
+      ],
+      "regressionPaths": [
+        "conformance/legacy-pi-core/test/C11-lifecycle.test.mjs"
+      ],
+      "reopenConditions": "Reopen if dynamic mutation serialization or cleanup guarantees regress."
+    },
+    {
+      "id": "LPCD-0007",
+      "status": "active",
+      "cells": [
+        { "scenarioId": "C12-01", "variantId": "standalone-host-selection", "endpoint": "rust-standalone", "platform": "linux" },
+        { "scenarioId": "C12-01", "variantId": "standalone-host-selection", "endpoint": "rust-standalone", "platform": "macos" },
+        { "scenarioId": "C12-01", "variantId": "standalone-host-selection", "endpoint": "rust-standalone", "platform": "windows" },
+        { "scenarioId": "C12-01", "variantId": "node-host-selection", "endpoint": "rust-node", "platform": "linux" },
+        { "scenarioId": "C12-01", "variantId": "node-host-selection", "endpoint": "rust-node", "platform": "macos" },
+        { "scenarioId": "C12-01", "variantId": "node-host-selection", "endpoint": "rust-node", "platform": "windows" },
+        { "scenarioId": "C12-01", "variantId": "stale-binding", "endpoint": "rust-node", "platform": "linux" },
+        { "scenarioId": "C12-01", "variantId": "stale-binding", "endpoint": "rust-node", "platform": "macos" },
+        { "scenarioId": "C12-01", "variantId": "stale-binding", "endpoint": "rust-node", "platform": "windows" }
+      ],
+      "legacyBehavior": "Legacy Pi distributes a single pure-JS npm CLI without a standalone native executable or NAPI binding loader.",
+      "rustBehavior": "pi-rs ships both a standalone native binary and the @pi-rs/cli Node host loading platform-specific NAPI bindings with strict PI_RS_NATIVE_BINDING validation.",
+      "userConsequence": "Users can choose zero-Node standalone binaries or @pi-rs/cli with NAPI; invalid/stale native bindings fail fast with repair guidance.",
+      "rationale": "Rust + NAPI dual-distribution packaging contract.",
+      "migrationGuidance": "Install @pi-rs/cli for Node-hosted JS extensions or download the standalone pi binary for native-only environments.",
+      "owner": "pi-rs-maintainers",
+      "approvalDate": "2026-11-28",
+      "approvalReference": "docs/superpowers/specs/2026-11-28-legacy-pi-core-scenario-conformance-design.md#c12-packaging-and-host-selection",
+      "docsPaths": [
+        "docs/superpowers/specs/2026-11-28-legacy-pi-core-scenario-conformance-design.md",
+        "docs/legacy-pi-core-divergences.md"
+      ],
+      "regressionPaths": [
+        "conformance/legacy-pi-core/test/C12-host-selection.test.mjs"
+      ],
+      "reopenConditions": "Reopen if @pi-rs/cli binding resolution or standalone packaging changes."
+    },
+    {
+      "id": "LPCD-0008",
+      "status": "active",
+      "cells": [
+        { "scenarioId": "C12-02", "variantId": "release-version-consistency", "endpoint": "rust-standalone", "platform": "linux" },
+        { "scenarioId": "C12-02", "variantId": "release-version-consistency", "endpoint": "rust-standalone", "platform": "macos" },
+        { "scenarioId": "C12-02", "variantId": "release-version-consistency", "endpoint": "rust-standalone", "platform": "windows" },
+        { "scenarioId": "C12-02", "variantId": "release-version-consistency", "endpoint": "rust-node", "platform": "linux" },
+        { "scenarioId": "C12-02", "variantId": "release-version-consistency", "endpoint": "rust-node", "platform": "macos" },
+        { "scenarioId": "C12-02", "variantId": "release-version-consistency", "endpoint": "rust-node", "platform": "windows" },
+        { "scenarioId": "C12-02", "variantId": "release-artifact-consistency", "endpoint": "rust-standalone", "platform": "linux" },
+        { "scenarioId": "C12-02", "variantId": "release-artifact-consistency", "endpoint": "rust-standalone", "platform": "macos" },
+        { "scenarioId": "C12-02", "variantId": "release-artifact-consistency", "endpoint": "rust-standalone", "platform": "windows" },
+        { "scenarioId": "C12-02", "variantId": "release-artifact-consistency", "endpoint": "rust-node", "platform": "linux" },
+        { "scenarioId": "C12-02", "variantId": "release-artifact-consistency", "endpoint": "rust-node", "platform": "macos" },
+        { "scenarioId": "C12-02", "variantId": "release-artifact-consistency", "endpoint": "rust-node", "platform": "windows" },
+        { "scenarioId": "C12-02", "variantId": "libc-consistency", "endpoint": "rust-standalone", "platform": "linux" },
+        { "scenarioId": "C12-02", "variantId": "libc-consistency", "endpoint": "rust-standalone", "platform": "macos" },
+        { "scenarioId": "C12-02", "variantId": "libc-consistency", "endpoint": "rust-standalone", "platform": "windows" },
+        { "scenarioId": "C12-02", "variantId": "libc-consistency", "endpoint": "rust-node", "platform": "linux" },
+        { "scenarioId": "C12-02", "variantId": "libc-consistency", "endpoint": "rust-node", "platform": "macos" },
+        { "scenarioId": "C12-02", "variantId": "libc-consistency", "endpoint": "rust-node", "platform": "windows" },
+        { "scenarioId": "C12-02", "variantId": "release-manifest-consistency", "endpoint": "rust-standalone", "platform": "linux" },
+        { "scenarioId": "C12-02", "variantId": "release-manifest-consistency", "endpoint": "rust-standalone", "platform": "macos" },
+        { "scenarioId": "C12-02", "variantId": "release-manifest-consistency", "endpoint": "rust-standalone", "platform": "windows" },
+        { "scenarioId": "C12-02", "variantId": "release-manifest-consistency", "endpoint": "rust-node", "platform": "linux" },
+        { "scenarioId": "C12-02", "variantId": "release-manifest-consistency", "endpoint": "rust-node", "platform": "macos" },
+        { "scenarioId": "C12-02", "variantId": "release-manifest-consistency", "endpoint": "rust-node", "platform": "windows" }
+      ],
+      "legacyBehavior": "Legacy Pi uses an npm-only monorepo release pipeline with no Cargo workspace or Linux glibc target matrix.",
+      "rustBehavior": "pi-rs aligns Cargo workspace, Cargo.lock, Release Please manifest, and @pi-rs/cli npm packages to one canonical version (2.0.0), enforces a 6-target native build matrix with Bookworm glibc <= 2.36 for Linux, and publishes via OIDC trusted publishing.",
+      "userConsequence": "Standalone binaries and @pi-rs/cli platform packages always ship version-locked with compatible Linux glibc bindings.",
+      "rationale": "Rust multi-target release engineering contract verified in CI and release workflows.",
+      "migrationGuidance": "Manage version bumps exclusively through Release Please and npm run release:sync-lock.",
+      "owner": "pi-rs-maintainers",
+      "approvalDate": "2026-12-01",
+      "approvalReference": "docs/superpowers/plans/2026-11-28-legacy-pi-core-release-gate.md#global-constraints",
+      "docsPaths": [
+        "docs/superpowers/specs/2026-11-28-legacy-pi-core-scenario-conformance-design.md",
+        "docs/legacy-pi-core-divergences.md"
+      ],
+      "regressionPaths": [
+        "conformance/legacy-pi-core/test/C12-release.test.mjs",
+        "packages/pi/test/release.test.ts"
+      ],
+      "reopenConditions": "Reopen if supported native targets, Linux glibc floor, or Release Please/OIDC release ownership changes."
+    }
+  ]
+}

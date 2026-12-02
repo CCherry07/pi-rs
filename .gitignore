@@ -41,6 +41,8 @@ docs/
 !/docs/rpc-conformance.md
 !/docs/tool-prompt-comparison-notes.md
 !/docs/mcp-post-auth-gap-matrix.md
+!/docs/legacy-pi-core-divergences.md
+!/docs/legacy-pi-core-conformance.md
 !/docs/superpowers/
 /docs/superpowers/*
 !/docs/superpowers/specs/
