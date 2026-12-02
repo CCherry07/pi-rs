@@ -6,30 +6,56 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 import {
+  createBaselineDiff,
+  promoteBaseline,
+} from "../conformance/legacy-pi-core/drivers/baseline-review.mjs";
+import { loadDivergences } from "../conformance/legacy-pi-core/drivers/divergences.mjs";
+import {
   expandRequiredCells,
   loadManifest,
 } from "../conformance/legacy-pi-core/drivers/manifest.mjs";
+import { finalizeShards } from "../conformance/legacy-pi-core/drivers/shards.mjs";
 
 const execFileAsync = promisify(execFile);
 const repositoryRoot = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const defaultManifest = join(repositoryRoot, "conformance", "legacy-pi-core", "manifest.json");
+const defaultDivergences = join(repositoryRoot, "conformance", "legacy-pi-core", "divergences.json");
+const defaultBaselineDir = join(repositoryRoot, "conformance", "legacy-pi-core", "baselines");
 const runDriver = join(repositoryRoot, "conformance", "legacy-pi-core", "drivers", "run.mjs");
 
-const COMMANDS = new Set(["validate", "baseline", "capture", "formal"]);
+const COMMANDS = new Set([
+  "validate",
+  "baseline",
+  "capture",
+  "formal",
+  "finalize-shards",
+  "baseline-diff",
+  "promote-baseline",
+]);
 const VALUE_FLAGS = new Set([
   "--manifest",
+  "--divergences",
   "--legacy-dir",
   "--rust-cli",
   "--node-cli",
   "--native-binding",
   "--receipt-dir",
+  "--input",
+  "--output",
+  "--oracle-receipt",
+  "--expected-old-hash",
+  "--baseline-dir",
+  "--review",
+  "--approval",
 ]);
 const REPEATABLE_FLAGS = new Set(["--scenario", "--group"]);
 
 function parseArguments(argv) {
   const command = argv[0];
   if (!COMMANDS.has(command)) {
-    throw new Error("First argument must be validate, baseline, capture, or formal");
+    throw new Error(
+      "First argument must be validate, baseline, capture, formal, finalize-shards, baseline-diff, or promote-baseline",
+    );
   }
   const values = Object.create(null);
   const scenarios = [];
@@ -108,6 +134,60 @@ async function main(argv) {
       definitions: manifest.scenarios.length,
       requiredCells: requiredCells.length,
     })}\n`);
+    return 0;
+  }
+
+  if (command === "finalize-shards") {
+    if (!Object.hasOwn(values, "--input") || !Object.hasOwn(values, "--output")) {
+      throw new Error("finalize-shards requires --input and --output");
+    }
+    const divergencesPath = resolve(values["--divergences"] ?? defaultDivergences);
+    const divergences = await loadDivergences(divergencesPath, manifest);
+    const index = await finalizeShards({
+      inputDir: resolve(values["--input"]),
+      outputDir: resolve(values["--output"]),
+      manifest,
+      divergences,
+    });
+    process.stdout.write(`${JSON.stringify({
+      complete: index.complete,
+      totalRequiredCells: index.totalRequiredCells,
+      observedCells: index.observedCells,
+      platforms: index.platforms,
+      countsByState: index.countsByState,
+    })}\n`);
+    return index.complete ? 0 : 1;
+  }
+
+  if (command === "baseline-diff") {
+    if (
+      !Object.hasOwn(values, "--oracle-receipt") ||
+      !Object.hasOwn(values, "--expected-old-hash") ||
+      !Object.hasOwn(values, "--output")
+    ) {
+      throw new Error("baseline-diff requires --oracle-receipt, --expected-old-hash, and --output");
+    }
+    const review = await createBaselineDiff({
+      oracleReceiptDir: resolve(values["--oracle-receipt"]),
+      baselineDir: resolve(values["--baseline-dir"] ?? defaultBaselineDir),
+      expectedOldHash: values["--expected-old-hash"],
+      outputDir: resolve(values["--output"]),
+    });
+    process.stdout.write(`${JSON.stringify(review)}\n`);
+    return 0;
+  }
+
+  if (command === "promote-baseline") {
+    if (!Object.hasOwn(values, "--review") || !Object.hasOwn(values, "--approval")) {
+      throw new Error("promote-baseline requires --review and --approval");
+    }
+    const result = await promoteBaseline({
+      reviewDir: resolve(values["--review"]),
+      approvalPath: resolve(values["--approval"]),
+      baselineDir: resolve(values["--baseline-dir"] ?? defaultBaselineDir),
+      sourceMode: "manual",
+    });
+    process.stdout.write(`${JSON.stringify(result)}\n`);
     return 0;
   }
 
