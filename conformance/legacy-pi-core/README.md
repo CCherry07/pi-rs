@@ -7,14 +7,16 @@ cells use the current history format exposed by the pinned oracle revision decla
 
 ## Continuous integration
 
-The routine harness gate validates `manifest.json` and exercises the session-spine (`C02`, `C03`,
-`C04`, `C11`), composition (`C01`, `C05`, `C06`), extension (`C07`), MCP (`C08`), and frontend
-(`C09`, `C10`, ACP) scenarios alongside the shared manifest, CLI, normalization, receipt, sandbox,
-lifecycle, extension-fixture, MCP-fixture, and PTY contracts.
+The routine harness gate validates `manifest.json` and exercises all 47 scenario definitions —
+session spine (`C02`, `C03`, `C04`, `C11`), composition (`C01`, `C05`, `C06`), extensions (`C07`),
+MCP (`C08`), frontends (`C09`, `C10`, ACP), and packaging/release gate (`C12`) — alongside the
+shared manifest, CLI, normalization, receipt, sandbox, lifecycle, extension-fixture, MCP-fixture,
+divergence register, shard aggregation, baseline review, network sandbox, report renderer, and PTY
+contracts.
 
 ```bash
 node scripts/check-legacy-pi-core.mjs validate
-env -u PI_RS_NATIVE_BINDING node --test --test-concurrency=1 conformance/legacy-pi-core/test/{manifest,cli,normalize,receipt,sandbox-process,lifecycle-control,extension-fixtures,mcp-fixtures,C01-launch-trust,C02-01,C02-agent-turn,C03-tools,C04-persistence,C04-navigation-recovery,C05-model-routing,C05-provider-auth,C05-provider-families,C06-prompts,C06-resources,C07-load-hooks,C07-patches-provider,C07-extension-ui,C07-reload-retirement,C07-exit-cleanup,C08-configured,C08-http-recovery,C08-oauth,C08-dynamic,C09-print-ndjson,C09-rpc,C09-acp,C11-lifecycle}.test.mjs
+env -u PI_RS_NATIVE_BINDING node --test --test-concurrency=1 conformance/legacy-pi-core/test/{manifest,cli,normalize,receipt,sandbox-process,lifecycle-control,extension-fixtures,mcp-fixtures,divergences,shards-baselines,network-sandbox,report,C01-launch-trust,C02-01,C02-agent-turn,C03-tools,C04-persistence,C04-navigation-recovery,C05-model-routing,C05-provider-auth,C05-provider-families,C06-prompts,C06-resources,C07-load-hooks,C07-patches-provider,C07-extension-ui,C07-reload-retirement,C07-exit-cleanup,C08-configured,C08-http-recovery,C08-oauth,C08-dynamic,C09-print-ndjson,C09-rpc,C09-acp,C11-lifecycle,C12-host-selection,C12-release}.test.mjs
 env -u PI_RS_NATIVE_BINDING python3 -m unittest -v conformance/legacy-pi-core/test/pty_driver_test.py conformance/legacy-pi-core/test/C10_tui_test.py
 ```
 
@@ -69,6 +71,17 @@ The current implemented scenario modules are:
 - `C11-01` for failed preparation and ordered replacement transitions.
 - `C11-02` for manager and ownership-tree close behavior.
 - `C11-03` for dynamic mutation interleaving and generation cleanup.
+- `C12-01` for standalone vs `@pi-rs/cli` Node host selection, stale/wrong-target/external `PI_RS_NATIVE_BINDING` checks, offline env restoration, and explicit JS extension parity.
+- `C12-02` for unified `2.0.0` version authority, 6-target NAPI release matrix, Linux glibc `<= 2.36` Bookworm container, Release Please + OIDC publishing, and dual offline turn execution.
+
+### Shard aggregation, baseline review, and acceptance reports
+
+```bash
+node scripts/check-legacy-pi-core.mjs finalize-shards --input <shards-dir> --output <aggregate-dir>
+node scripts/check-legacy-pi-core.mjs report --run <aggregate-dir> --output <report.md>
+node scripts/check-legacy-pi-core.mjs baseline-diff --oracle-receipt <receipt-dir> --expected-old-hash <sha256> --output <review-dir>
+node scripts/check-legacy-pi-core.mjs promote-baseline --review <review-dir> --approval <approval.json>
+```
 
 Scenario applicability comes from `manifest.json`. Run the platform shard declared there and treat
 every selected cell as requiring a terminal receipt.

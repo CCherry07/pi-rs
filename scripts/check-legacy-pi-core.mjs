@@ -14,6 +14,7 @@ import {
   expandRequiredCells,
   loadManifest,
 } from "../conformance/legacy-pi-core/drivers/manifest.mjs";
+import { writeReportFromRun } from "../conformance/legacy-pi-core/drivers/report.mjs";
 import { finalizeShards } from "../conformance/legacy-pi-core/drivers/shards.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -31,6 +32,7 @@ const COMMANDS = new Set([
   "finalize-shards",
   "baseline-diff",
   "promote-baseline",
+  "report",
 ]);
 const VALUE_FLAGS = new Set([
   "--manifest",
@@ -42,6 +44,7 @@ const VALUE_FLAGS = new Set([
   "--receipt-dir",
   "--input",
   "--output",
+  "--run",
   "--oracle-receipt",
   "--expected-old-hash",
   "--baseline-dir",
@@ -54,7 +57,7 @@ function parseArguments(argv) {
   const command = argv[0];
   if (!COMMANDS.has(command)) {
     throw new Error(
-      "First argument must be validate, baseline, capture, formal, finalize-shards, baseline-diff, or promote-baseline",
+      "First argument must be validate, baseline, capture, formal, finalize-shards, baseline-diff, promote-baseline, or report",
     );
   }
   const values = Object.create(null);
@@ -186,6 +189,21 @@ async function main(argv) {
       approvalPath: resolve(values["--approval"]),
       baselineDir: resolve(values["--baseline-dir"] ?? defaultBaselineDir),
       sourceMode: "manual",
+    });
+    process.stdout.write(`${JSON.stringify(result)}\n`);
+    return 0;
+  }
+
+  if (command === "report") {
+    if (!Object.hasOwn(values, "--run") || !Object.hasOwn(values, "--output")) {
+      throw new Error("report requires --run and --output");
+    }
+    const divergencesPath = resolve(values["--divergences"] ?? defaultDivergences);
+    const divergences = await loadDivergences(divergencesPath, manifest);
+    const result = await writeReportFromRun({
+      runDir: resolve(values["--run"]),
+      outputPath: resolve(values["--output"]),
+      divergences,
     });
     process.stdout.write(`${JSON.stringify(result)}\n`);
     return 0;
