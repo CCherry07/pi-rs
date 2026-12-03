@@ -191,3 +191,22 @@ jobs:
 
       - name: Test Node to NAPI to Rust bridge
         run: npm run test:native
+
+  mcp-conformance:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        run: rustup show
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.22.3
+          cache: npm
+          cache-dependency-path: packages/pi/package-lock.json
+
+      - name: MCP client conformance
+        run: node conformance/mcp-conformance/run.mjs

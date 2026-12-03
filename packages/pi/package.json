@@ -46,6 +46,7 @@
     "release:verify-published": "tsx ./scripts/release.ts verify-published",
     "test": "tsx --test ./test/*.test.ts",
     "test:bridge": "npm run build && tsx --test ./test/*.smoke.ts",
+    "test:mcp-conformance": "node ../../conformance/mcp-conformance/run.mjs",
     "test:native": "npm run test:bridge",
     "start": "tsx ./bin/pi.ts"
   },
