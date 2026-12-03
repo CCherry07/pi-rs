@@ -449,8 +449,8 @@ Register custom providers and models in `<agent-dir>/models.json`:
 Environment references and shell-command values in model configuration are resolved only when a
 request is sent; credentials are not copied into the public model catalog. Custom routes support
 `openai-completions`, `openai-responses`, `azure-openai-responses`, `mistral-conversations`,
-`anthropic-messages`, `google-generative-ai`, `google-vertex`, and
-`bedrock-converse-stream`. These routes retain their protocol-specific endpoint, authentication,
+`anthropic-messages`, `google-generative-ai`, `google-vertex`,
+`bedrock-converse-stream`, and `pi-messages`. These routes retain their protocol-specific endpoint, authentication,
 thinking, image, tool, and streaming behavior instead of treating every service as generic OpenAI.
 
 Pi-compatible provider/model/upsert/override precedence is preserved. Model overrides support all
@@ -458,8 +458,9 @@ catalog fields, including partial cost updates, per-key `samplingParams`, header
 protocol `compat`. Pricing tiers use the highest matching total-input threshold for the whole
 request. Compatibility settings alter request serialization, streaming expectations, caching,
 routing, thinking, deferred tools, and session-affinity behavior rather than remaining metadata.
-Dynamic `oauth: "radius"` catalogs still require a future OAuth/remote-catalog/`pi-messages`
-provider implementation and are rejected explicitly for now.
+Built-in `radius` and custom `oauth: "radius"` gateways (requiring `baseUrl`) use `pi-messages`,
+refresh their account catalog from `/v1/config` into `<agent-dir>/models-store.json`, and support
+browser PKCE and device-code OAuth via `pi auth login <provider> --oauth`.
 Initial model selection uses this priority:
 
 1. explicit `--model` / `--provider` arguments;

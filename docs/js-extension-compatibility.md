@@ -131,12 +131,12 @@ locally; Pi components process their internal state in JS. Removed/replaced node
 submissions. Unmount, cancellation, host failure and generation retirement settle pending dialogs
 and release callbacks. Failed generation preparation preserves live UI. Print/JSON use inactive
 UI defaults (notifications remain active). RPC exposes `ctx.hasUI` when its semantic bridge is
-installed and sends `confirm`, `select`, `input`, `editor` and `notify` requests over the Pi wire,
-including startup hooks. AbortSignal, timeout, generation retirement and disconnect release pending
-dialogs. Startup, reload and ordinary notifications use one ordered output channel and are emitted
-once. RPC leaves arbitrary custom terminal components, component widgets, headers and footers
-inactive, matching legacy Pi's RPC behavior. Status/text widgets/title/editor-text wire methods
-remain outside this bridge's supported subset.
+installed and sends `confirm`, `select`, `input`, `editor`, `notify`, `setStatus`, text `setWidget`,
+`setTitle`, and `set_editor_text` requests over the Pi wire, including startup hooks (`pasteToEditor`
+falls back to `set_editor_text`, matching legacy Pi). AbortSignal, timeout, generation retirement and
+disconnect release pending dialogs. Startup, reload and ordinary notifications use one ordered output
+channel and are emitted once. RPC leaves arbitrary custom terminal components, component widgets,
+headers and footers inactive, matching legacy Pi's RPC behavior.
 
 This adapter is a compatibility subset. Custom editor subclasses,
 complete theme configuration and arbitrary terminal operations are not supported. Use the existing
