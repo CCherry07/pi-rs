@@ -12,6 +12,10 @@ path = "src/main.rs"
 # The entry point only delegates to the library, which owns the tests.
 test = false
 
+[[bench]]
+name = "tui_perf"
+harness = false
+
 [dependencies]
 pi-plugin.workspace = true
 arboard = { version = "3.6.1", default-features = false, features = ["wayland-data-control", "image-data"] }
@@ -67,5 +71,6 @@ rustix = { version = "1", features = ["fs", "termios", "process"] }
 
 [dev-dependencies]
 axum = "0.8"
+pi-bench = { path = "../../crates/pi-bench" }
 reqwest = { version = "0.13.2", default-features = false, features = ["json"] }
 pi-test-support.workspace = true

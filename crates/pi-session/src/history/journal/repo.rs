@@ -1,13 +1,11 @@
 use std::ffi::OsStr;
-use std::io::{BufRead, BufReader};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use crate::history::{
-    HistoryError, JsonlSessionMetadata, SESSION_SCHEMA_VERSION, SessionHeader, now_ms,
-};
+use crate::history::{HistoryError, JsonlSessionMetadata, SESSION_SCHEMA_VERSION, now_ms};
 
-const PARALLEL_LOOKUP_MIN_FILES: usize = 128;
-const MAX_LOOKUP_WORKERS: usize = 4;
+const PARALLEL_LOOKUP_MIN_FILES: usize = 64;
+const MAX_LOOKUP_WORKERS: usize = 8;
 
 #[derive(Clone)]
 pub struct JsonlSessionRepo {
@@ -84,7 +82,7 @@ fn find_exact_metadata(
     }
     let entries = std::fs::read_dir(directory)?
         .filter_map(Result::ok)
-        .filter(|entry| entry.path().extension() == Some(OsStr::new("jsonl")))
+        .filter(|entry| Path::new(&entry.file_name()).extension() == Some(OsStr::new("jsonl")))
         .collect::<Vec<_>>();
     let workers = if entries.len() < PARALLEL_LOOKUP_MIN_FILES {
         1
@@ -127,15 +125,29 @@ fn latest_matching_entry(
 
 fn latest_in_chunk(entries: &[std::fs::DirEntry], id: &str) -> Option<JsonlSessionMetadata> {
     let mut latest = None;
+    let mut line_buf = Vec::with_capacity(512);
+    let id_bytes = id.as_bytes();
     for entry in entries {
         if !entry.file_type().is_ok_and(|kind| !kind.is_dir()) {
             continue;
         }
         let path = entry.path();
-        let Some(header) = read_header_for_listing(&path).filter(|header| header.id == id) else {
+        let Ok(mut file) = std::fs::File::open(&path) else {
             continue;
         };
-        let modified_at = entry
+        if read_first_line_bytes(&mut file, &mut line_buf).is_none() {
+            continue;
+        }
+        if !line_buf.contains(&b'\\') && !contains_subslice(&line_buf, id_bytes) {
+            continue;
+        }
+        let Ok(header) = super::jsonl::decode_header_line(&line_buf, 1) else {
+            continue;
+        };
+        if header.id != id {
+            continue;
+        }
+        let modified_at = file
             .metadata()
             .ok()
             .and_then(|metadata| metadata.modified().ok())
@@ -171,12 +183,35 @@ fn select_newer(
     }
 }
 
-fn read_header_for_listing(path: &Path) -> Option<SessionHeader> {
-    let file = std::fs::File::open(path).ok()?;
-    let mut line = String::new();
-    BufReader::new(file).read_line(&mut line).ok()?;
-    let line = line.trim_end_matches(['\r', '\n']);
-    super::jsonl::decode_header_line(line.as_bytes(), 1).ok()
+fn read_first_line_bytes(file: &mut std::fs::File, buf: &mut Vec<u8>) -> Option<()> {
+    buf.clear();
+    let mut chunk = [0_u8; 512];
+    loop {
+        match file.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => {
+                let slice = &chunk[..read];
+                if let Some(pos) = slice.iter().position(|&b| b == b'\n') {
+                    buf.extend_from_slice(&slice[..pos]);
+                    break;
+                }
+                buf.extend_from_slice(slice);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    if buf.ends_with(b"\r") {
+        buf.pop();
+    }
+    (!buf.is_empty()).then_some(())
+}
+
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    needle.is_empty()
+        || haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
 }
 
 pub fn validate_session_id(id: &str) -> Result<(), HistoryError> {
@@ -250,7 +285,7 @@ fn civil_date_from_unix_days(days: i64) -> (i64, i64, i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::history::SessionStore;
+    use crate::history::{SessionHeader, SessionStore};
 
     #[test]
     fn allocating_new_id_is_pure_and_uses_the_existing_project_layout() {
@@ -420,5 +455,40 @@ mod tests {
             session_timestamp(1_767_225_600_000),
             "2026-01-01T00-00-00-000Z"
         );
+    }
+
+    #[test]
+    fn exact_id_resolution_handles_json_escaped_ids_and_headers_over_512_bytes() {
+        let directory = tempfile::tempdir().unwrap();
+        let repo = JsonlSessionRepo::new(directory.path().join("sessions"));
+        let cwd = directory.path().join("workspace");
+        let root = repo.session_directory(&cwd).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+
+        let escaped_path = root.join("escaped.jsonl");
+        let base_header = serde_json::to_string(&SessionHeader::new(
+            "wanted",
+            std::path::absolute(&cwd).unwrap(),
+        ))
+        .unwrap();
+        let escaped_header = base_header.replacen("\"wanted\"", "\"\\u0077anted\"", 1);
+        assert_ne!(base_header, escaped_header);
+        std::fs::write(&escaped_path, format!("{escaped_header}\n")).unwrap();
+        assert!(matches!(
+            repo.resolve_exact_id(&cwd, "wanted").unwrap(),
+            ExactSessionIdResolution::Existing(metadata) if metadata.path == escaped_path
+        ));
+
+        let long_path = root.join("long.jsonl");
+        let mut long_header = SessionHeader::new("long-id", std::path::absolute(&cwd).unwrap());
+        long_header.metadata = Some(std::sync::Arc::from(
+            serde_json::value::to_raw_value(&serde_json::json!({ "padding": "p".repeat(1024) }))
+                .unwrap(),
+        ));
+        drop(SessionStore::create(&long_path, long_header).unwrap());
+        assert!(matches!(
+            repo.resolve_exact_id(&cwd, "long-id").unwrap(),
+            ExactSessionIdResolution::Existing(metadata) if metadata.path == long_path
+        ));
     }
 }

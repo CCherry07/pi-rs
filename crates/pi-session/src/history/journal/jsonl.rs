@@ -2003,7 +2003,11 @@ fn write_json_line<T: Serialize>(
     value: &T,
     line: usize,
 ) -> Result<(), HistoryError> {
-    writer.write_all(&encode_json_line(value, line)?)?;
+    serde_json::to_writer(&mut *writer, value).map_err(|error| HistoryError::InvalidJson {
+        line,
+        message: error.to_string(),
+    })?;
+    writer.write_all(b"\n")?;
     Ok(())
 }
 

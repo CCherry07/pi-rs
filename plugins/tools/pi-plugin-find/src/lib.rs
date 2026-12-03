@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use globset::{GlobBuilder, GlobMatcher};
-use ignore::WalkBuilder;
+use ignore::{WalkBuilder, WalkState};
 use pi_core::{PluginId, ToolCallId, ToolResult, ToolSpec};
 use pi_plugin::{Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
 use pi_tool_support::with_prompt;
@@ -10,7 +10,8 @@ use pi_tool_support::{
 };
 use serde_json::{Map, Value, json, value::RawValue};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 const DEFAULT_LIMIT: usize = 1000;
 const MAX_OUTPUT_BYTES: usize = 50 * 1024;
@@ -68,9 +69,12 @@ impl Tool for FindTool {
         let require_git = is_inside_git_repository(&root, context.signal())?;
         let signal = context.signal().clone();
         let mut entries = tokio::task::spawn_blocking(move || {
-            let mut entries = Vec::new();
+            let threads = std::thread::available_parallelism()
+                .map_or(1, usize::from)
+                .clamp(1, 8);
             let mut builder = WalkBuilder::new(&root);
             builder
+                .threads(threads)
                 .hidden(false)
                 .ignore(true)
                 .git_ignore(true)
@@ -78,35 +82,106 @@ impl Tool for FindTool {
                 .git_exclude(true)
                 .require_git(require_git)
                 .add_custom_ignore_filename(".fdignore");
-            for entry in builder.build() {
-                if signal.is_aborted() {
-                    return Err(ToolError::Aborted);
-                }
-                let entry = entry.map_err(|error| execution(error.to_string()))?;
-                if entry.depth() == 0 {
-                    continue;
-                }
-                let rel = entry.path().strip_prefix(&root).unwrap_or(entry.path());
-                let candidate = if matcher.absolute_path {
-                    entry.path()
-                } else if matcher.full_path {
-                    rel
-                } else {
-                    entry.path().file_name().map(Path::new).unwrap_or(rel)
-                };
-                if !matcher.glob.is_match(candidate) {
-                    continue;
-                }
-                let mut rendered = rel.to_string_lossy().replace('\\', "/");
-                if entry.file_type().is_some_and(|kind| kind.is_dir()) {
-                    rendered.push('/');
-                }
-                entries.push(rendered);
-                // One extra result proves the limit actually cut something off.
-                if entries.len() > limit {
-                    break;
+
+            struct WorkerMatches<'a> {
+                entries: Vec<String>,
+                all_entries: &'a Mutex<Vec<String>>,
+            }
+            impl Drop for WorkerMatches<'_> {
+                fn drop(&mut self) {
+                    if !self.entries.is_empty() {
+                        self.all_entries
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .extend(self.entries.drain(..));
+                    }
                 }
             }
+
+            let found_count = AtomicUsize::new(0);
+            let stop_early = AtomicBool::new(false);
+            let first_error: Mutex<Option<ToolError>> = Mutex::new(None);
+            let all_entries: Mutex<Vec<String>> = Mutex::new(Vec::new());
+            let matcher_ref = &matcher;
+            let root_ref = &root;
+            let signal_ref = &signal;
+            let found_count_ref = &found_count;
+            let stop_early_ref = &stop_early;
+            let first_error_ref = &first_error;
+            let all_entries_ref = &all_entries;
+
+            builder.build_parallel().run(|| {
+                let mut worker = WorkerMatches {
+                    entries: Vec::new(),
+                    all_entries: all_entries_ref,
+                };
+                Box::new(move |entry| {
+                    if signal_ref.is_aborted() {
+                        let mut guard = first_error_ref
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        *guard = Some(ToolError::Aborted);
+                        return WalkState::Quit;
+                    }
+                    if stop_early_ref.load(Ordering::Relaxed) {
+                        return WalkState::Quit;
+                    }
+                    let entry = match entry {
+                        Ok(entry) => entry,
+                        Err(error) => {
+                            let mut guard = first_error_ref
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if guard.is_none() {
+                                *guard = Some(execution(error.to_string()));
+                            }
+                            return WalkState::Quit;
+                        }
+                    };
+                    if entry.depth() == 0 {
+                        return WalkState::Continue;
+                    }
+                    let rel = entry.path().strip_prefix(root_ref).unwrap_or(entry.path());
+                    let candidate = if matcher_ref.absolute_path {
+                        entry.path()
+                    } else if matcher_ref.full_path {
+                        rel
+                    } else {
+                        entry.path().file_name().map(Path::new).unwrap_or(rel)
+                    };
+                    if !matcher_ref.glob.is_match(candidate) {
+                        return WalkState::Continue;
+                    }
+                    let mut rendered = rel.to_string_lossy().replace('\\', "/");
+                    if entry.file_type().is_some_and(|kind| kind.is_dir()) {
+                        rendered.push('/');
+                    }
+                    // One extra result proves the limit actually cut something off.
+                    let previous = found_count_ref.fetch_add(1, Ordering::Relaxed);
+                    if previous <= limit {
+                        worker.entries.push(rendered);
+                    }
+                    if previous >= limit {
+                        stop_early_ref.store(true, Ordering::Relaxed);
+                        return WalkState::Quit;
+                    }
+                    WalkState::Continue
+                })
+            });
+
+            if signal.is_aborted() {
+                return Err(ToolError::Aborted);
+            }
+            if let Some(error) = first_error
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+            {
+                return Err(error);
+            }
+            let mut entries = all_entries
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            entries.sort_unstable();
             Ok(entries)
         })
         .await
@@ -525,5 +600,35 @@ mod tests {
             .await
             .unwrap_err();
         assert!(file.to_string().contains("Not a directory:"));
+    }
+
+    #[tokio::test]
+    async fn parallel_walk_returns_sorted_results_and_respects_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        for index in 0..240 {
+            let sub = dir.path().join(format!("pkg-{:02}", index % 12));
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::write(sub.join(format!("item_{index:03}.rs")), "").unwrap();
+        }
+
+        let all = run_find(dir.path(), json!({"pattern": "**/*.rs"}))
+            .await
+            .unwrap();
+        let all_lines = result_text(&all).lines().collect::<Vec<_>>();
+        assert_eq!(all_lines.len(), 240);
+        let mut sorted = all_lines.clone();
+        sorted.sort_unstable();
+        assert_eq!(all_lines, sorted);
+        assert!(all.details.is_none());
+
+        let limited = run_find(dir.path(), json!({"pattern": "**/*.rs", "limit": 25}))
+            .await
+            .unwrap();
+        let limited_lines = result_text(&limited)
+            .lines()
+            .filter(|line| line.ends_with(".rs"))
+            .collect::<Vec<_>>();
+        assert_eq!(limited_lines.len(), 25);
+        assert_eq!(details(&limited)["resultLimitReached"], 25);
     }
 }

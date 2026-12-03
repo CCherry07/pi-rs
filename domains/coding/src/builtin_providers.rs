@@ -17,9 +17,7 @@ use pi_runtime::{PiRuntimeBuilder, RuntimeError};
 
 use crate::Config;
 use crate::configuration::{codex_transport_options, provider_transport_config};
-use crate::credentials::{
-    StoredCredential, StoredCredentialSource, raw_metadata, read_stored_credential,
-};
+use crate::credentials::{StoredCredential, StoredCredentialSource, raw_metadata};
 
 pub(crate) struct BuiltinProviderSet {
     transport: Arc<dyn HttpTransport>,
@@ -89,12 +87,7 @@ impl BuiltinProviderSet {
     async fn refresh_radius_catalogs(&mut self, config: &Config) -> Vec<String> {
         use pi_provider::CredentialSource;
 
-        let offline = config.offline
-            || std::env::var("PI_OFFLINE").is_ok_and(|value| {
-                value == "1"
-                    || value.eq_ignore_ascii_case("true")
-                    || value.eq_ignore_ascii_case("yes")
-            });
+        let offline = is_offline(config);
         let models = self
             .models_snapshot
             .as_ref()
@@ -175,6 +168,9 @@ impl BuiltinProviderSet {
 
     async fn refresh_openrouter(&mut self, config: &Config) -> Result<(), String> {
         use pi_provider::CredentialSource;
+        if is_offline(config) {
+            return Ok(());
+        }
         let (_, signal) = pi_core::AbortHandle::new();
         let models = self
             .models_snapshot
@@ -235,17 +231,18 @@ impl BuiltinProviderSet {
         transport: Arc<dyn HttpTransport>,
     ) -> Result<Self, RuntimeError> {
         let codex_transport_options = codex_transport_options(&config.runtime_settings);
-        let load = |provider| {
-            read_stored_credential(&config.agent_dir, provider).map_err(RuntimeError::Build)
-        };
-        let stored_anthropic = load("anthropic")?;
-        let stored_google = load("google")?;
-        let stored_google_vertex = load("google-vertex")?;
-        let stored_xai = load("xai")?;
-        let stored_mistral = load("mistral")?;
-        let stored_azure = load("azure")?.or(load("azure-openai-responses")?);
-        let stored_openrouter = load("openrouter")?;
-        let stored_copilot = load("github-copilot")?.and_then(|credential| {
+        let stored_credentials =
+            crate::credentials::read_credentials(&config.agent_dir.join("auth.json"))
+                .map_err(RuntimeError::Build)?;
+        let load = |provider: &str| stored_credentials.get(provider).cloned();
+        let stored_anthropic = load("anthropic");
+        let stored_google = load("google");
+        let stored_google_vertex = load("google-vertex");
+        let stored_xai = load("xai");
+        let stored_mistral = load("mistral");
+        let stored_azure = load("azure").or_else(|| load("azure-openai-responses"));
+        let stored_openrouter = load("openrouter");
+        let stored_copilot = load("github-copilot").and_then(|credential| {
             let token = credential.secret()?.to_owned();
             let (StoredCredential::ApiKey { extra, .. } | StoredCredential::Oauth { extra, .. }) =
                 &credential;
@@ -257,9 +254,9 @@ impl BuiltinProviderSet {
                 ),
             ))
         });
-        let stored_bedrock = load("amazon-bedrock")?;
-        let stored_codex = load("openai-codex")?;
-        let selected = load(&config.provider)?;
+        let stored_bedrock = load("amazon-bedrock");
+        let stored_codex = load("openai-codex");
+        let selected = load(&config.provider);
         let effective_api_key = config.api_key.clone().or_else(|| {
             selected
                 .as_ref()
@@ -280,9 +277,6 @@ impl BuiltinProviderSet {
                 .map(CodexCredentials::from_access_token)
                 .unwrap_or_else(CodexCredentials::discover)
         });
-        let stored_credentials =
-            crate::credentials::read_credentials(&config.agent_dir.join("auth.json"))
-                .map_err(RuntimeError::Build)?;
         let mut radius_catalogs = std::collections::BTreeMap::new();
         let default_gateway = pi_plugin_gateways::radius::radius_gateway_url();
         let default_legacy = legacy_radius_gateway_config(&stored_credentials, "radius");
@@ -915,6 +909,13 @@ fn legacy_radius_gateway_config(
     extra.get("gatewayConfig").cloned()
 }
 
+fn is_offline(config: &Config) -> bool {
+    config.offline
+        || std::env::var("PI_OFFLINE").is_ok_and(|value| {
+            value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("yes")
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -1350,5 +1351,41 @@ mod tests {
         assert_eq!(spec.api, "pi-messages");
         assert!(runtime.provider_is_available(&ProviderId::new("radius-org")));
         assert!(directory.path().join("models-store.json").exists());
+    }
+
+    #[tokio::test]
+    async fn offline_prepare_with_catalog_skips_openrouter_network_refresh() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("auth.json"),
+            json!({
+                "openrouter": {
+                    "type": "api_key",
+                    "key": "offline-test-key"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            directory.path().join("models.json"),
+            json!({
+                "providers": {
+                    "openrouter": {
+                        "baseUrl": "http://127.0.0.1:9/api/v1"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut config = Config::new(directory.path().into(), directory.path().into());
+        config.offline = true;
+        let prepared = BuiltinProviderSet::prepare_with_catalog(&mut config, None)
+            .await
+            .unwrap();
+        assert!(config.settings_diagnostics.is_empty());
+        assert!(prepared.stored_openrouter.is_some());
     }
 }

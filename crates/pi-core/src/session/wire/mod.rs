@@ -165,9 +165,29 @@ impl AgentMessage {
 
     #[doc(hidden)]
     pub fn compact_replay_source(&self) -> Result<Self, SessionWireError> {
-        match self.wire_raw() {
-            Some(raw) => Self::custom(parse_session_raw(raw.get().as_bytes())?),
-            None => Ok(self.clone()),
+        match self.0.as_ref() {
+            AgentMessageKind::Standard {
+                message,
+                original: Some(raw),
+                display_text_cache,
+            } => {
+                let cache = OnceLock::new();
+                if let Some(cached) = display_text_cache.get() {
+                    let _ = cache.set(cached.clone());
+                }
+                Ok(Self(Arc::new(AgentMessageKind::Standard {
+                    message: message.clone(),
+                    original: Some(Arc::from(raw.as_ref().to_owned())),
+                    display_text_cache: cache,
+                })))
+            }
+            AgentMessageKind::Standard { original: None, .. } => Ok(self.clone()),
+            AgentMessageKind::Custom { role, raw } => {
+                Ok(Self(Arc::new(AgentMessageKind::Custom {
+                    role: role.clone(),
+                    raw: Arc::from(raw.as_ref().to_owned()),
+                })))
+            }
         }
     }
 

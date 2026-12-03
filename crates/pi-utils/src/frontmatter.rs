@@ -1,5 +1,7 @@
 //! Pi-compatible YAML frontmatter extraction and decoding.
 
+use std::borrow::Cow;
+
 use serde::de::DeserializeOwned;
 
 /// How a Markdown document's opening frontmatter was recognized.
@@ -21,34 +23,50 @@ pub struct FrontmatterDocument<T> {
     pub body: String,
 }
 
+fn split_frontmatter_cow(content: &str) -> (FrontmatterStatus, Option<Cow<'_, str>>, Cow<'_, str>) {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let normalized: Cow<'_, str> = if content.as_bytes().contains(&b'\r') {
+        Cow::Owned(content.replace("\r\n", "\n").replace('\r', "\n"))
+    } else {
+        Cow::Borrowed(content)
+    };
+    if !normalized.starts_with("---") {
+        return (FrontmatterStatus::Absent, None, normalized);
+    }
+    let Some(relative_end) = normalized[3..].find("\n---") else {
+        return (FrontmatterStatus::Unterminated, None, normalized);
+    };
+    let end = 3 + relative_end;
+    let yaml_start = 4.min(end);
+    match normalized {
+        Cow::Borrowed(text) => (
+            FrontmatterStatus::Present,
+            Some(Cow::Borrowed(&text[yaml_start..end])),
+            Cow::Borrowed(text[end + 4..].trim()),
+        ),
+        Cow::Owned(text) => {
+            let yaml = text[yaml_start..end].to_string();
+            let body = text[end + 4..].trim().to_string();
+            (
+                FrontmatterStatus::Present,
+                Some(Cow::Owned(yaml)),
+                Cow::Owned(body),
+            )
+        }
+    }
+}
+
 /// Splits Pi-style YAML frontmatter without interpreting its fields.
 ///
 /// A UTF-8 BOM is removed and newlines are normalized before delimiters are
 /// inspected. Missing and unterminated headers retain the complete normalized
 /// document as their body, matching current Pi behavior.
 pub fn split_frontmatter(content: &str) -> FrontmatterDocument<String> {
-    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
-    let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
-    if !normalized.starts_with("---") {
-        return FrontmatterDocument {
-            status: FrontmatterStatus::Absent,
-            frontmatter: None,
-            body: normalized,
-        };
-    }
-    let Some(relative_end) = normalized[3..].find("\n---") else {
-        return FrontmatterDocument {
-            status: FrontmatterStatus::Unterminated,
-            frontmatter: None,
-            body: normalized,
-        };
-    };
-    let end = 3 + relative_end;
-    let yaml_start = 4.min(end);
+    let (status, frontmatter, body) = split_frontmatter_cow(content);
     FrontmatterDocument {
-        status: FrontmatterStatus::Present,
-        frontmatter: Some(normalized[yaml_start..end].to_string()),
-        body: normalized[end + 4..].trim().to_string(),
+        status,
+        frontmatter: frontmatter.map(Cow::into_owned),
+        body: body.into_owned(),
     }
 }
 
@@ -61,27 +79,28 @@ pub fn parse_frontmatter<T>(content: &str) -> Result<FrontmatterDocument<T>, ser
 where
     T: DeserializeOwned,
 {
-    let document = split_frontmatter(content);
-    let frontmatter = document
-        .frontmatter
+    let (status, yaml, body) = split_frontmatter_cow(content);
+    let frontmatter = yaml
         .map(|yaml| {
             // Pi's YAML decoder treats the newline immediately before the
             // closing delimiter as part of the YAML document. Preserve that
             // behavior for literal block scalars even though the raw splitter
             // excludes the delimiter's leading newline.
-            let yaml = format!("{yaml}\n");
-            let value = serde_yaml::from_str::<serde_yaml::Value>(&yaml)?;
-            if value == serde_yaml::Value::Null {
-                serde_yaml::from_value(serde_yaml::Value::Mapping(serde_yaml::Mapping::new()))
-            } else {
-                serde_yaml::from_str(&yaml)
+            let mut yaml_with_newline = String::with_capacity(yaml.len() + 1);
+            yaml_with_newline.push_str(&yaml);
+            yaml_with_newline.push('\n');
+            match serde_yaml::from_str::<Option<T>>(&yaml_with_newline)? {
+                Some(parsed) => Ok(parsed),
+                None => {
+                    serde_yaml::from_value(serde_yaml::Value::Mapping(serde_yaml::Mapping::new()))
+                }
             }
         })
         .transpose()?;
     Ok(FrontmatterDocument {
-        status: document.status,
+        status,
         frontmatter,
-        body: document.body,
+        body: body.into_owned(),
     })
 }
 
@@ -138,5 +157,44 @@ mod tests {
             })
         );
         assert!(parse_frontmatter::<Header>("---\nname: [\n---\nBody").is_err());
+    }
+
+    #[test]
+    fn lf_fast_path_and_cr_only_normalization_preserve_behavior() {
+        let lf = "\u{feff}---\nname: fast\ndescription: |\n  alpha\n---\n\n  Body\n";
+        let (status, yaml, body) = split_frontmatter_cow(lf);
+        assert_eq!(status, FrontmatterStatus::Present);
+        assert!(matches!(yaml, Some(Cow::Borrowed(_))));
+        assert!(matches!(body, Cow::Borrowed(_)));
+        let parsed = parse_frontmatter::<Header>(lf).unwrap();
+        assert_eq!(
+            parsed.frontmatter,
+            Some(Header {
+                name: Some("fast".into()),
+                description: Some("alpha\n".into()),
+            })
+        );
+        assert_eq!(parsed.body, "Body");
+
+        let cr_only = "---\rname: cr\r---\r\n  CR Body\r";
+        let parsed_cr = parse_frontmatter::<Header>(cr_only).unwrap();
+        assert_eq!(
+            parsed_cr.frontmatter,
+            Some(Header {
+                name: Some("cr".into()),
+                description: None,
+            })
+        );
+        assert_eq!(parsed_cr.body, "CR Body");
+
+        let explicit_null = "---\n~\n---\nBody";
+        let parsed_null = parse_frontmatter::<Header>(explicit_null).unwrap();
+        assert_eq!(
+            parsed_null.frontmatter,
+            Some(Header {
+                name: None,
+                description: None,
+            })
+        );
     }
 }

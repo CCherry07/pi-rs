@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkContext, SinkMatch};
-use ignore::{WalkBuilder, overrides::OverrideBuilder};
+use ignore::{WalkBuilder, WalkState, overrides::OverrideBuilder};
 use pi_core::{PluginId, ToolCallId, ToolResult, ToolSpec};
 use pi_plugin::{Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
 use pi_tool_support::with_prompt;
@@ -12,7 +12,8 @@ use pi_tool_support::{
 use serde_json::{Map, Value, json, value::RawValue};
 use std::io::{BufRead, BufReader};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 const DEFAULT_LIMIT: usize = 100;
 const MAX_OUTPUT_BYTES: usize = 50 * 1024;
@@ -243,12 +244,6 @@ fn search_files(
     signal: &pi_core::AbortSignal,
 ) -> Result<SearchOutcome, ToolError> {
     let mut outcome = SearchOutcome::default();
-    let mut searcher = SearcherBuilder::new()
-        .line_number(true)
-        .before_context(options.context_lines)
-        .after_context(options.context_lines)
-        .binary_detection(BinaryDetection::quit(b'\0'))
-        .build();
     let metadata = std::fs::metadata(path).map_err(|error| execution(error.to_string()))?;
     let override_root = if metadata.is_dir() {
         path
@@ -272,40 +267,26 @@ fn search_files(
         })
         .transpose()?;
 
-    let mut search = |file: &Path| -> Result<bool, ToolError> {
-        let mut sink = SearchSink {
-            display_path: format_path(file, path, metadata.is_dir()),
-            options,
-            signal,
-            outcome: &mut outcome,
-            trailing_context_end: None,
-            had_bom: false,
-        };
-        // Inspect the BOM on the same opened stream, only for the optional anchor extension.
-        // The searcher's decoder strips it, while read's anchor helper includes it in line one.
-        let result = if options.hashline {
-            let file = std::fs::File::open(file).map_err(|error| execution(error.to_string()))?;
-            let mut reader = BufReader::new(file);
-            sink.had_bom = reader
-                .fill_buf()
-                .map_err(|error| execution(error.to_string()))?
-                .starts_with(b"\xef\xbb\xbf");
-            searcher.search_reader(matcher, reader, &mut sink)
-        } else {
-            searcher.search_path(matcher, file, &mut sink)
-        };
-        result.map_err(|error| execution(format!("{}: {error}", file.display())))?;
+    if metadata.is_file() {
+        let mut searcher = SearcherBuilder::new()
+            .line_number(true)
+            .before_context(options.context_lines)
+            .after_context(options.context_lines)
+            .binary_detection(BinaryDetection::quit(b'\0'))
+            .build();
+        // Like rg, explicitly named files are searched even when a glob would exclude them.
+        search_single_file(path, matcher, options, signal, &mut searcher, &mut outcome)?;
+    } else {
         if signal.is_aborted() {
             return Err(ToolError::Aborted);
         }
-        Ok(sink.outcome.match_limit_reached)
-    };
-    if metadata.is_file() {
-        // Like rg, explicitly named files are searched even when a glob would exclude them.
-        search(path)?;
-    } else {
+        let threads = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .clamp(1, 8);
         let mut builder = WalkBuilder::new(path);
         builder
+            .threads(threads)
             .hidden(false)
             .git_ignore(true)
             .git_global(true)
@@ -313,20 +294,325 @@ fn search_files(
         if let Some(overrides) = overrides {
             builder.overrides(overrides);
         }
-        for entry in builder.build() {
-            if signal.is_aborted() {
-                return Err(ToolError::Aborted);
-            }
-            let entry = entry.map_err(|error| execution(error.to_string()))?;
-            if !entry.file_type().is_some_and(|kind| kind.is_file()) {
-                continue;
-            }
-            if search(entry.path())? {
-                break;
-            }
+        let approx_matches = AtomicUsize::new(0);
+        let stop_early = AtomicBool::new(false);
+        let first_error: Mutex<Option<ToolError>> = Mutex::new(None);
+        let batches: Mutex<Vec<FileMatchBatch>> = Mutex::new(Vec::new());
+        let approx_matches_ref = &approx_matches;
+        let stop_early_ref = &stop_early;
+        let first_error_ref = &first_error;
+        let batches_ref = &batches;
+
+        builder.build_parallel().run(|| {
+            let mut searcher = SearcherBuilder::new()
+                .line_number(true)
+                .before_context(options.context_lines)
+                .after_context(options.context_lines)
+                .binary_detection(BinaryDetection::quit(b'\0'))
+                .build();
+            Box::new(move |entry| {
+                if signal.is_aborted() {
+                    let mut guard = first_error_ref
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    *guard = Some(ToolError::Aborted);
+                    return WalkState::Quit;
+                }
+                if stop_early_ref.load(Ordering::Relaxed) {
+                    return WalkState::Quit;
+                }
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(error) => {
+                        let mut guard = first_error_ref
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if guard.is_none() {
+                            *guard = Some(execution(error.to_string()));
+                        }
+                        return WalkState::Quit;
+                    }
+                };
+                if !entry.file_type().is_some_and(|kind| kind.is_file()) {
+                    return WalkState::Continue;
+                }
+                match collect_file_matches(
+                    entry.path(),
+                    path,
+                    matcher,
+                    options,
+                    signal,
+                    stop_early_ref,
+                    &mut searcher,
+                ) {
+                    Ok(Some(batch)) => {
+                        let contributed = batch
+                            .match_count
+                            .saturating_add(usize::from(batch.had_extra_match));
+                        batches_ref
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push(batch);
+                        let total = approx_matches_ref.fetch_add(contributed, Ordering::Relaxed)
+                            + contributed;
+                        if total > options.limit {
+                            stop_early_ref.store(true, Ordering::Relaxed);
+                            return WalkState::Quit;
+                        }
+                        WalkState::Continue
+                    }
+                    Ok(None) => WalkState::Continue,
+                    Err(error) => {
+                        let mut guard = first_error_ref
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if matches!(error, ToolError::Aborted) || guard.is_none() {
+                            *guard = Some(error);
+                        }
+                        WalkState::Quit
+                    }
+                }
+            })
+        });
+
+        if signal.is_aborted() {
+            return Err(ToolError::Aborted);
         }
+        if let Some(error) = first_error
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            return Err(error);
+        }
+        let mut batches = batches
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        batches.sort_by(|left, right| left.display_path.cmp(&right.display_path));
+        replay_batches(&batches, options, &mut outcome);
     }
     Ok(outcome)
+}
+
+fn search_single_file(
+    file: &Path,
+    matcher: &RegexMatcher,
+    options: SearchOptions,
+    signal: &pi_core::AbortSignal,
+    searcher: &mut Searcher,
+    outcome: &mut SearchOutcome,
+) -> Result<bool, ToolError> {
+    let mut sink = SearchSink {
+        display_path: format_path(file, file, false),
+        options,
+        signal,
+        outcome,
+        trailing_context_end: None,
+        had_bom: false,
+    };
+    // Inspect the BOM on the same opened stream, only for the optional anchor extension.
+    // The searcher's decoder strips it, while read's anchor helper includes it in line one.
+    let result = if options.hashline {
+        let opened = std::fs::File::open(file).map_err(|error| execution(error.to_string()))?;
+        let mut reader = BufReader::new(opened);
+        sink.had_bom = reader
+            .fill_buf()
+            .map_err(|error| execution(error.to_string()))?
+            .starts_with(b"\xef\xbb\xbf");
+        searcher.search_reader(matcher, reader, &mut sink)
+    } else {
+        searcher.search_path(matcher, file, &mut sink)
+    };
+    result.map_err(|error| execution(format!("{}: {error}", file.display())))?;
+    if signal.is_aborted() {
+        return Err(ToolError::Aborted);
+    }
+    Ok(sink.outcome.match_limit_reached)
+}
+
+struct FileEntry {
+    line_number: u64,
+    is_match: bool,
+    body: String,
+    truncated: bool,
+}
+
+struct FileMatchBatch {
+    display_path: String,
+    entries: Vec<FileEntry>,
+    match_count: usize,
+    had_extra_match: bool,
+}
+
+struct PerFileSink<'a> {
+    options: SearchOptions,
+    signal: &'a pi_core::AbortSignal,
+    stop_early: &'a AtomicBool,
+    entries: Vec<FileEntry>,
+    match_count: usize,
+    had_extra_match: bool,
+    trailing_context_end: Option<u64>,
+    had_bom: bool,
+}
+
+impl PerFileSink<'_> {
+    fn record(&mut self, line_number: u64, bytes: &[u8], is_match: bool) -> bool {
+        if self.signal.is_aborted() || self.stop_early.load(Ordering::Relaxed) {
+            return false;
+        }
+        let below_limit = self.match_count < self.options.limit;
+        let in_window = self
+            .trailing_context_end
+            .is_some_and(|end| line_number <= end);
+        if below_limit || in_window {
+            let text = String::from_utf8_lossy(bytes);
+            let line = sanitize_line(&text);
+            let (body, truncated) =
+                format_line(line, line_number, self.options.hashline, self.had_bom);
+            self.entries.push(FileEntry {
+                line_number,
+                is_match,
+                body,
+                truncated,
+            });
+        }
+        if below_limit {
+            if is_match {
+                self.match_count += 1;
+                if self.match_count == self.options.limit {
+                    self.trailing_context_end =
+                        Some(line_number.saturating_add(self.options.context_lines as u64));
+                }
+            }
+            true
+        } else {
+            self.had_extra_match |= is_match;
+            !self.had_extra_match
+                || self
+                    .trailing_context_end
+                    .is_some_and(|end| line_number < end)
+        }
+    }
+}
+
+impl Sink for PerFileSink<'_> {
+    type Error = std::io::Error;
+
+    fn matched(&mut self, _searcher: &Searcher, mat: &SinkMatch<'_>) -> Result<bool, Self::Error> {
+        Ok(self.record(
+            mat.line_number().expect("line numbers enabled"),
+            mat.bytes(),
+            true,
+        ))
+    }
+
+    fn context(
+        &mut self,
+        _searcher: &Searcher,
+        context: &SinkContext<'_>,
+    ) -> Result<bool, Self::Error> {
+        Ok(self.record(
+            context.line_number().expect("line numbers enabled"),
+            context.bytes(),
+            false,
+        ))
+    }
+}
+
+fn collect_file_matches(
+    file: &Path,
+    search_root: &Path,
+    matcher: &RegexMatcher,
+    options: SearchOptions,
+    signal: &pi_core::AbortSignal,
+    stop_early: &AtomicBool,
+    searcher: &mut Searcher,
+) -> Result<Option<FileMatchBatch>, ToolError> {
+    let mut sink = PerFileSink {
+        options,
+        signal,
+        stop_early,
+        entries: Vec::new(),
+        match_count: 0,
+        had_extra_match: false,
+        trailing_context_end: None,
+        had_bom: false,
+    };
+    let result = if options.hashline {
+        let opened = std::fs::File::open(file).map_err(|error| execution(error.to_string()))?;
+        let mut reader = BufReader::new(opened);
+        sink.had_bom = reader
+            .fill_buf()
+            .map_err(|error| execution(error.to_string()))?
+            .starts_with(b"\xef\xbb\xbf");
+        searcher.search_reader(matcher, reader, &mut sink)
+    } else {
+        searcher.search_path(matcher, file, &mut sink)
+    };
+    result.map_err(|error| execution(format!("{}: {error}", file.display())))?;
+    if signal.is_aborted() {
+        return Err(ToolError::Aborted);
+    }
+    if sink.entries.is_empty() && !sink.had_extra_match {
+        return Ok(None);
+    }
+    Ok(Some(FileMatchBatch {
+        display_path: format_path(file, search_root, true),
+        entries: sink.entries,
+        match_count: sink.match_count,
+        had_extra_match: sink.had_extra_match,
+    }))
+}
+
+fn replay_batches(batches: &[FileMatchBatch], options: SearchOptions, outcome: &mut SearchOutcome) {
+    for batch in batches {
+        let mut trailing_context_end = None;
+        for entry in &batch.entries {
+            let below_limit = outcome.match_count < options.limit;
+            let in_window = trailing_context_end.is_some_and(|end| entry.line_number <= end);
+            if below_limit || in_window {
+                outcome.lines_truncated |= entry.truncated;
+                let separator = if below_limit && entry.is_match {
+                    ':'
+                } else {
+                    '-'
+                };
+                let rendered = format!(
+                    "{}{separator}{}{separator} {}",
+                    batch.display_path, entry.line_number, entry.body
+                );
+                if outcome.output_bytes.saturating_sub(1) <= MAX_OUTPUT_BYTES {
+                    outcome.lines.push(rendered.clone());
+                }
+                outcome.output_bytes += rendered.len() + 1;
+                outcome.output_line_count += 1;
+            }
+            if below_limit {
+                if entry.is_match {
+                    outcome.match_count += 1;
+                    if outcome.match_count == options.limit {
+                        trailing_context_end = Some(
+                            entry
+                                .line_number
+                                .saturating_add(options.context_lines as u64),
+                        );
+                    }
+                }
+            } else {
+                outcome.match_limit_reached |= entry.is_match;
+                if outcome.match_limit_reached
+                    && !trailing_context_end.is_some_and(|end| entry.line_number < end)
+                {
+                    break;
+                }
+            }
+        }
+        if batch.had_extra_match && outcome.match_count >= options.limit {
+            outcome.match_limit_reached = true;
+        }
+        if outcome.match_limit_reached {
+            break;
+        }
+    }
 }
 
 struct SearchSink<'a> {

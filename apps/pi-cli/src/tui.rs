@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Stdout, Write as _};
 use std::path::{Path, PathBuf};
@@ -477,17 +477,23 @@ enum TranscriptItem {
     },
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct CachedTranscriptBlock {
     extension_index: Option<usize>,
-    user_text: Option<String>,
-    lines: Vec<Line<'static>>,
+    user_text: Option<Arc<str>>,
+    lines: Arc<Vec<Line<'static>>>,
     streaming: bool,
     working: bool,
     start: usize,
     content_height: usize,
     height: usize,
-    code_background_rows: Vec<(usize, usize)>,
+    code_background_rows: Arc<Vec<(usize, usize)>>,
+}
+
+#[derive(Debug)]
+struct CachedTranscriptItemRender {
+    source: TranscriptItem,
+    block: Option<CachedTranscriptBlock>,
 }
 
 #[derive(Debug)]
@@ -511,14 +517,15 @@ struct TranscriptLayoutKey {
 #[derive(Debug)]
 struct TranscriptLayoutEntry {
     key: TranscriptLayoutKey,
+    show_startup_header: bool,
+    show_working_placeholder: bool,
+    items: Vec<CachedTranscriptItemRender>,
+    working_block: Option<CachedTranscriptBlock>,
     layout: Arc<CachedTranscriptLayout>,
 }
 
 #[derive(Debug, Default)]
 struct TranscriptLayoutCache {
-    transcript: Vec<TranscriptItem>,
-    show_startup_header: bool,
-    show_working_placeholder: bool,
     entries: Vec<TranscriptLayoutEntry>,
 }
 
@@ -701,6 +708,7 @@ struct App {
     model_specs: Vec<ModelSpec>,
     registered_plugins: RegisteredPluginInventory,
     session_choices: Vec<SessionChoice>,
+    session_choices_source: Option<(PathBuf, PathBuf)>,
     tree_choices: Vec<SessionEntryChoice>,
     fork_choices: Vec<SessionEntryChoice>,
     login_providers: Vec<AuthProviderInfo>,
@@ -721,9 +729,11 @@ struct App {
     session_name: Option<String>,
     session_tokens: u64,
     context_tokens: Option<u64>,
+    last_context_messages: Option<Arc<Vec<Message>>>,
     is_running: bool,
     compacting: bool,
     tools_expanded: bool,
+    appearance: Cell<TerminalAppearance>,
     animation_frame: usize,
     scroll_from_bottom: usize,
     scroll_input: ScrollInputNormalizer,
@@ -808,8 +818,10 @@ impl App {
             && snapshot.agent.pending_tool_calls.is_empty()
             && bash_line.is_none()
             && !compacting;
-        let session_choices =
-            discover_session_choices(session.history().path(), session.catalog().cwd());
+        let session_choices_source = Some((
+            session.history().path().to_path_buf(),
+            session.catalog().cwd().to_path_buf(),
+        ));
         let (tree_choices, fork_choices) = session_entry_choices(session);
         let input_history = InputHistory::from_transcript(&transcript);
         let registered_plugins =
@@ -827,7 +839,8 @@ impl App {
             command_completions: session.catalog().command_completions(),
             model_specs: session.catalog().available_models(),
             registered_plugins,
-            session_choices,
+            session_choices: Vec::new(),
+            session_choices_source,
             tree_choices,
             fork_choices,
             login_providers: Vec::new(),
@@ -848,9 +861,11 @@ impl App {
             session_name: snapshot.name.clone(),
             session_tokens,
             context_tokens,
+            last_context_messages: Some(Arc::clone(&snapshot.agent.messages)),
             is_running: snapshot.agent.is_running,
             compacting,
             tools_expanded: false,
+            appearance: Cell::new(TerminalAppearance::Dark),
             animation_frame: 0,
             scroll_from_bottom: 0,
             scroll_input: ScrollInputNormalizer::for_terminal(),
@@ -897,15 +912,29 @@ impl App {
         }
     }
 
+    fn ensure_session_choices(&mut self) {
+        if let Some((path, cwd)) = self.session_choices_source.take()
+            && self.session_choices.is_empty()
+        {
+            self.session_choices = discover_session_choices(&path, &cwd);
+        }
+    }
+
     fn sync_snapshot(&mut self, snapshot: &AgentSessionSnapshot) {
         self.queue = snapshot.queue.clone();
         self.provider = snapshot.agent.provider_id.to_string();
         self.model = snapshot.agent.model_id.to_string();
         self.thinking = snapshot.agent.thinking_level.as_str().to_string();
         self.session_name = snapshot.name.clone();
-        let estimate = latest_context_usage(&snapshot.agent.messages);
-        if self.context_tokens.is_some() {
+        if self.context_tokens.is_some()
+            && !self
+                .last_context_messages
+                .as_ref()
+                .is_some_and(|previous| Arc::ptr_eq(previous, &snapshot.agent.messages))
+        {
+            let estimate = latest_context_usage(&snapshot.agent.messages);
             self.context_tokens = Some(estimate.tokens);
+            self.last_context_messages = Some(Arc::clone(&snapshot.agent.messages));
         }
         self.is_running = snapshot.agent.is_running;
         self.compacting = snapshot.compaction.is_some();
@@ -1448,10 +1477,12 @@ fn render_tui_frame(
     palette: UiPalette,
 ) -> Result<(ScreenTextSurface, u16), String> {
     app.extension_surface.begin_frame();
+    let mut areas = UiAreas::default();
     let completed = terminal
-        .draw(|frame| draw(frame, app, palette))
+        .draw(|frame| {
+            areas = draw_with_areas(frame, app, palette);
+        })
         .map_err(|error| error.to_string())?;
-    let areas = ui_areas(completed.area, app);
     let result = (
         ScreenTextSurface::capture(completed.buffer),
         areas.transcript.height,
@@ -1497,6 +1528,7 @@ async fn run_loop(
     let mut observation = session_handle.observe();
     let mut session = observation.current();
     let mut app = app_for_session(&session, observation.snapshot(), &agent_dir);
+    app.appearance.set(palette.terminal_appearance);
     app.epoch = observation.version().epoch;
     let (effect_sender, mut effect_receiver) = tokio::sync::mpsc::unbounded_channel();
     let (paste_sender, mut paste_receiver) = tokio::sync::mpsc::unbounded_channel();
@@ -1611,10 +1643,7 @@ async fn run_loop(
                         if app.trust_prompt.is_none()
                             =>
                     {
-                        app.screen_selection = None;
-                        app.input.insert_str(text);
-                        app.input_history.reset_navigation();
-                        app.command_palette.get_mut().reset();
+                        paste_into_composer(&mut app, &text);
                     }
                     Some(Ok(Event::Resize(_, _))) => app.screen_selection = None,
                     Some(Ok(_)) => {}
@@ -1634,6 +1663,7 @@ async fn run_loop(
                     let tools_expanded = app.tools_expanded;
                     let extension_surface = std::mem::take(&mut app.extension_surface);
                     app = app_for_session(&session, &snapshot, &agent_dir);
+                    app.appearance.set(palette.terminal_appearance);
                     app.extension_surface = extension_surface;
                     app.epoch = version.epoch;
                     app.tools_expanded = tools_expanded;
@@ -1650,6 +1680,7 @@ async fn run_loop(
                     let scroll_from_bottom = app.scroll_from_bottom;
                     let trust_prompt = app.trust_prompt.take();
                     let mut recovered = app_for_session(&session, &snapshot, &agent_dir);
+                    recovered.appearance.set(palette.terminal_appearance);
                     recovered.input = input;
                     recovered.input_history = input_history;
                     recovered.epoch = epoch;
@@ -1672,6 +1703,7 @@ async fn run_loop(
                     let epoch = app.epoch;
                     let tools_expanded = app.tools_expanded;
                     let mut refreshed = app_for_session(&session, &session.snapshot(), &agent_dir);
+                    refreshed.appearance.set(palette.terminal_appearance);
                     refreshed.epoch = epoch;
                     refreshed.tools_expanded = tools_expanded;
                     refreshed.status = status;
@@ -1789,6 +1821,7 @@ async fn run_loop(
                             pi_plugin::UiProductCommand::Theme { name } => {
                                 if let Some(next) = extensions::host::theme(&name) {
                                     palette = next;
+                                    app.appearance.set(palette.terminal_appearance);
                                 } else {
                                     app.status = format!("Unknown theme: {name}");
                                 }
@@ -2266,6 +2299,186 @@ fn push_history_message(transcript: &mut Vec<TranscriptItem>, message: &pi_sessi
     }
 }
 
+#[doc(hidden)]
+pub(crate) mod bench_support {
+    use super::*;
+    use ratatui::backend::TestBackend;
+
+    pub fn discover_session_choices_count(current_path: &Path, current_cwd: &Path) -> usize {
+        view::discover_session_choices(current_path, current_cwd).len()
+    }
+
+    pub fn latest_context_usage_tokens(messages: &[Message]) -> u64 {
+        view::latest_context_usage(messages).tokens
+    }
+
+    pub struct TranscriptBenchHarness {
+        app: App,
+        terminal: Terminal<TestBackend>,
+        palette: UiPalette,
+        base_streaming_text: String,
+    }
+
+    impl TranscriptBenchHarness {
+        pub fn new(
+            history_pairs: usize,
+            light_appearance: bool,
+            width: u16,
+            height: u16,
+        ) -> Result<Self, String> {
+            let mut transcript = Vec::with_capacity(history_pairs * 3 + 1);
+            for index in 0..history_pairs {
+                transcript.push(TranscriptItem::User(format!(
+                    "Investigate performance hotspot #{index} across streaming layout and context tokens."
+                )));
+                transcript.push(TranscriptItem::Assistant {
+                    thinking: String::new(),
+                    text: format!(
+                        "## Step {index}\n\n- Checked module `pi_cli::tui::view`\n- Verified layout pass {index}\n\n```rust\nfn step_{index}(items: usize) -> usize {{\n    items.saturating_add({index})\n}}\n```"
+                    ),
+                    streaming: false,
+                    error: None,
+                });
+                transcript.push(TranscriptItem::Tool {
+                    render_result: None,
+                    id: ToolCallId::new(format!("call-{index}")),
+                    name: "read".to_string(),
+                    detail: Some("apps/pi-cli/src/tui/view.rs".to_string()),
+                    input: Some("{\"path\":\"apps/pi-cli/src/tui/view.rs\"}".to_string()),
+                    output: Some("cached_transcript_layout ok".to_string()),
+                    state: ToolState::Succeeded,
+                });
+            }
+            let base_streaming_text =
+                "## Streaming Response\n\nAnalyzing frame budget and incremental markdown paint:\n"
+                    .to_string();
+            let streaming_index = transcript.len();
+            transcript.push(TranscriptItem::Assistant {
+                thinking: String::new(),
+                text: base_streaming_text.clone(),
+                streaming: true,
+                error: None,
+            });
+            let background = if light_appearance {
+                RgbColor::new(247, 247, 249)
+            } else {
+                RgbColor::new(23, 23, 25)
+            };
+            let palette = UiPalette::from_background(Some(background));
+            let app = App {
+                extension_surface: extensions::ExtensionSurface::default(),
+                transcript,
+                show_startup_header: false,
+                transcript_layout_cache: RefCell::new(TranscriptLayoutCache::default()),
+                input: ComposerInput::default(),
+                input_history: InputHistory::default(),
+                status: "Working…".to_string(),
+                queue: QueueSnapshot::default(),
+                command_specs: Vec::new(),
+                command_completions: Vec::new(),
+                model_specs: Vec::new(),
+                registered_plugins: RegisteredPluginInventory::default(),
+                session_choices: Vec::new(),
+                session_choices_source: None,
+                tree_choices: Vec::new(),
+                fork_choices: Vec::new(),
+                login_providers: Vec::new(),
+                logout_providers: Vec::new(),
+                command_palette: RefCell::new(SelectionList::default()),
+                dismissed_completion: None,
+                view_stack: Vec::new(),
+                view_selection: RefCell::new(SelectionList::default()),
+                streaming_assistant: Some(streaming_index),
+                awaiting_assistant: false,
+                working_started_at: Some(Instant::now()),
+                tool_started_at: HashMap::new(),
+                bash_line: None,
+                provider: "openai-compatible".to_string(),
+                model: "gpt-4o-mini".to_string(),
+                thinking: "off".to_string(),
+                cwd: "/workspace/project".to_string(),
+                session_name: None,
+                session_tokens: 12_450,
+                context_tokens: Some(8_192),
+                last_context_messages: None,
+                is_running: true,
+                compacting: false,
+                tools_expanded: false,
+                appearance: Cell::new(palette.terminal_appearance),
+                animation_frame: 0,
+                scroll_from_bottom: 0,
+                scroll_input: ScrollInputNormalizer::with_events_per_tick(1),
+                screen_selection: None,
+                trust_prompt: None,
+                pending_auth: None,
+                epoch: 1,
+                quit: false,
+            };
+            let terminal = Terminal::new(TestBackend::new(width, height))
+                .map_err(|error| error.to_string())?;
+            let mut harness = Self {
+                app,
+                terminal,
+                palette,
+                base_streaming_text,
+            };
+            harness.warm_cache()?;
+            Ok(harness)
+        }
+
+        fn warm_cache(&mut self) -> Result<(), String> {
+            let area = self.terminal.size().map_err(|error| error.to_string())?;
+            let _ =
+                view::extension_surface_areas(Rect::new(0, 0, area.width, area.height), &self.app);
+            self.terminal
+                .draw(|frame| view::draw(frame, &self.app, self.palette))
+                .map_err(|error| error.to_string())?;
+            Ok(())
+        }
+
+        pub fn reset_streaming_tail(&mut self) -> Result<(), String> {
+            if let Some(index) = self.app.streaming_assistant
+                && let Some(TranscriptItem::Assistant { text, .. }) =
+                    self.app.transcript.get_mut(index)
+            {
+                text.clone_from(&self.base_streaming_text);
+            }
+            self.warm_cache()
+        }
+
+        pub fn step_streaming_delta(&mut self, delta: &str) -> Result<usize, String> {
+            if let Some(index) = self.app.streaming_assistant
+                && let Some(TranscriptItem::Assistant { text, .. }) =
+                    self.app.transcript.get_mut(index)
+            {
+                text.push_str(delta);
+            }
+            let area = self.terminal.size().map_err(|error| error.to_string())?;
+            let _ = std::hint::black_box(view::extension_surface_areas(
+                Rect::new(0, 0, area.width, area.height),
+                &self.app,
+            ));
+            self.terminal
+                .draw(|frame| view::draw(frame, &self.app, self.palette))
+                .map_err(|error| error.to_string())?;
+            Ok(self.app.transcript.len())
+        }
+
+        pub fn draw_cached_frame(&mut self) -> Result<usize, String> {
+            self.app.advance_animation();
+            let completed = self
+                .terminal
+                .draw(|frame| view::draw(frame, &self.app, self.palette))
+                .map_err(|error| error.to_string())?;
+            let areas = view::ui_areas(completed.area, &self.app);
+            let surface = ScreenTextSurface::capture(completed.buffer);
+            std::hint::black_box(&areas);
+            std::hint::black_box(&surface);
+            Ok(usize::from(completed.area.width) * usize::from(completed.area.height))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     mod command_completions;
@@ -2368,6 +2581,7 @@ mod tests {
             model_specs: Vec::new(),
             registered_plugins: RegisteredPluginInventory::default(),
             session_choices: Vec::new(),
+            session_choices_source: None,
             tree_choices: Vec::new(),
             fork_choices: Vec::new(),
             login_providers: Vec::new(),
@@ -2388,9 +2602,11 @@ mod tests {
             session_name: None,
             session_tokens: 12_450,
             context_tokens: Some(8_192),
+            last_context_messages: None,
             is_running: false,
             compacting: false,
             tools_expanded: false,
+            appearance: Cell::new(TerminalAppearance::Dark),
             animation_frame: 0,
             scroll_from_bottom: 0,
             scroll_input: ScrollInputNormalizer::with_events_per_tick(1),
@@ -5479,5 +5695,158 @@ mod tests {
             ui_areas(Rect::new(0, 0, 80, 30), &app).above_editor.height,
             0
         );
+    }
+
+    #[tokio::test]
+    async fn app_new_defers_session_discovery_until_resume_and_scanner_handles_facts_and_torn_tail()
+    {
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(directory.path()).unwrap();
+        let sessions = cwd.join("sessions");
+        let previous_path = sessions.join("previous.jsonl");
+        let previous = pi_session::SessionStore::create(
+            &previous_path,
+            pi_session::SessionHeader::new("previous", &cwd),
+        )
+        .unwrap();
+        previous
+            .append_message(Message::User(pi_core::UserMessage::text(
+                "First   user\n\tmessage",
+                1,
+            )))
+            .unwrap();
+        previous
+            .append_message(Message::assistant(pi_core::AssistantMessage {
+                duration_ms: None,
+                thinking_level: None,
+                content: vec![ContentBlock::Text(pi_core::TextContent::new("ok"))],
+                api: "scripted".into(),
+                provider: ProviderId::new("scripted"),
+                model: ModelId::new("test"),
+                provider_thinking_level: None,
+                response_model: None,
+                response_id: None,
+                diagnostics: None,
+                usage: pi_core::Usage::default(),
+                stop_reason: StopReason::Stop,
+                error_message: None,
+                deferred: None,
+                raw_stop_reason: None,
+                end_turn: None,
+                timestamp_ms: 2,
+            }))
+            .unwrap();
+        previous.set_name(Some("Initial".to_string())).unwrap();
+        previous.set_name(None).unwrap();
+        previous.set_name(Some("Final name".to_string())).unwrap();
+        drop(previous);
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&previous_path)
+            .unwrap();
+        writeln!(file, "{{\"kind\":\"entry\",\"torn").unwrap();
+
+        let runtime = pi_runtime::PiRuntime::builder()
+            .provider_plugin(pi_test_support::ScriptedProviderPlugin::scripted(
+                std::iter::empty::<pi_test_support::ScriptedTurn>(),
+            ))
+            .agent_options(pi_agent::AgentOptions {
+                cwd: cwd.clone(),
+                ..pi_agent::AgentOptions::default()
+            })
+            .build()
+            .unwrap();
+        let current_path = sessions.join("current.jsonl");
+        let session = AgentSession::create(runtime, &current_path, Default::default())
+            .await
+            .unwrap();
+        let mut app = App::new(&session, &session.snapshot());
+        assert!(app.session_choices.is_empty());
+
+        assert!(activate_bottom_view_for_command(&mut app, "/resume"));
+        assert_eq!(app.session_choices.len(), 1);
+        assert_eq!(app.session_choices[0].name.as_deref(), Some("Final name"));
+        assert_eq!(app.session_choices[0].first_message, "First user message");
+        assert_eq!(app.session_choices[0].message_count, 2);
+    }
+
+    #[test]
+    fn incremental_layout_cache_reuses_light_appearance_and_preserves_render_output() {
+        let mut app = demo_app();
+        let palette = UiPalette::from_background(Some(RgbColor::new(247, 247, 249)));
+        app.appearance.set(palette.terminal_appearance);
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+
+        let areas = ui_areas(Rect::new(0, 0, 100, 30), &app);
+        assert!(!areas.transcript.is_empty());
+        terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
+        assert_eq!(app.transcript_layout_cache.borrow().entries.len(), 1);
+
+        let before = Arc::clone(&app.transcript_layout_cache.borrow().entries[0].layout);
+        app.transcript.push(TranscriptItem::Assistant {
+            thinking: String::new(),
+            text: "```rust\nlet x = 1;\n```".to_string(),
+            streaming: true,
+            error: None,
+        });
+        terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
+        let cache = app.transcript_layout_cache.borrow();
+        assert_eq!(cache.entries.len(), 1);
+        assert!(Arc::ptr_eq(
+            &cache.entries[0].layout.blocks[0].lines,
+            &before.blocks[0].lines
+        ));
+    }
+
+    #[test]
+    fn latest_context_usage_matches_session_estimate_with_and_without_usage() {
+        let messages_without_usage = vec![
+            Message::User(pi_core::UserMessage::text("hello world", 1)),
+            Message::User(pi_core::UserMessage::text("second message", 2)),
+        ];
+        let expected_without = pi_session::estimate_context_tokens(
+            &messages_without_usage
+                .iter()
+                .cloned()
+                .map(|message| pi_session::AgentMessage::from_message(message).unwrap())
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(
+            latest_context_usage(&messages_without_usage),
+            expected_without
+        );
+
+        let messages_with_usage = vec![
+            Message::User(pi_core::UserMessage::text("first prompt", 1)),
+            Message::assistant(pi_core::AssistantMessage {
+                duration_ms: None,
+                thinking_level: None,
+                content: vec![ContentBlock::Text(pi_core::TextContent::new("answer"))],
+                api: "scripted".into(),
+                provider: ProviderId::new("scripted"),
+                model: ModelId::new("test"),
+                provider_thinking_level: None,
+                response_model: None,
+                response_id: None,
+                diagnostics: None,
+                usage: billed_usage(120, 40, 30, 10),
+                stop_reason: StopReason::Stop,
+                error_message: None,
+                deferred: None,
+                raw_stop_reason: None,
+                end_turn: None,
+                timestamp_ms: 2,
+            }),
+            Message::User(pi_core::UserMessage::text("trailing prompt", 3)),
+        ];
+        let expected_with = pi_session::estimate_context_tokens(
+            &messages_with_usage
+                .iter()
+                .cloned()
+                .map(|message| pi_session::AgentMessage::from_message(message).unwrap())
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(latest_context_usage(&messages_with_usage), expected_with);
     }
 }

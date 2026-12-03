@@ -9,6 +9,13 @@ pub(super) fn paste_into_composer(app: &mut App, text: &str) {
     app.input.insert_str(text);
     app.input_history.reset_navigation();
     app.command_palette.get_mut().reset();
+    ensure_resume_choices_if_needed(app);
+}
+
+fn ensure_resume_choices_if_needed(app: &mut App) {
+    if app.input.text().trim_start().starts_with("/resume ") {
+        app.ensure_session_choices();
+    }
 }
 
 pub(super) struct KeyUi<'a, C> {
@@ -79,6 +86,7 @@ pub(super) fn handle_key<C: ClipboardWriter>(
         }
         (KeyCode::Tab, _) => {
             complete_selected_command(app);
+            ensure_resume_choices_if_needed(app);
         }
         (KeyCode::Enter, modifiers) if modifiers.contains(KeyModifiers::ALT) => {
             submit_editor(
@@ -136,6 +144,7 @@ pub(super) fn handle_key<C: ClipboardWriter>(
             app.input.handle_key(key);
             app.input_history.reset_navigation();
             app.command_palette.get_mut().reset();
+            ensure_resume_choices_if_needed(app);
         }
     }
 }
@@ -627,6 +636,7 @@ pub(super) fn activate_bottom_view_for_command(app: &mut App, input: &str) -> bo
         return true;
     }
     if input == "/resume" {
+        app.ensure_session_choices();
         app.input.clear();
         app.command_palette.get_mut().reset();
         app.push_bottom_view(BottomPaneView::Resume);

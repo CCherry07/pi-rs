@@ -37,12 +37,23 @@ harness = false
 name = "plugin_context"
 harness = false
 
+[[bench]]
+name = "skills_discovery"
+harness = false
+
+[[bench]]
+name = "tool_search_io"
+harness = false
+
 [dependencies]
 async-trait.workspace = true
 pi-plugin.workspace = true
 pi-agent.workspace = true
 pi-core.workspace = true
 pi-js-plugin.workspace = true
+pi-plugin-find.workspace = true
+pi-plugin-grep.workspace = true
+pi-plugin-skills.workspace = true
 pi-runtime.workspace = true
 pi-session.workspace = true
 pi-test-support.workspace = true

@@ -33,6 +33,127 @@ pub(super) fn startup_header_height(app: &App, width: u16, gutter: u16) -> u16 {
     }
 }
 
+fn render_transcript_block(
+    app: &App,
+    index: usize,
+    item: &TranscriptItem,
+    width: u16,
+    appearance: TerminalAppearance,
+    working_elapsed_seconds: u64,
+) -> Option<CachedTranscriptBlock> {
+    let rendered = app.extension_surface.transcript_lines(index);
+    let extension_index = rendered.as_ref().map(|_| index);
+    if matches!(item, TranscriptItem::Custom { message: false, .. }) && rendered.is_none() {
+        return None;
+    }
+    if rendered.as_ref().is_some_and(Vec::is_empty) {
+        return None;
+    }
+    if app.extension_surface.hide_working()
+        && rendered.is_none()
+        && matches!(item, TranscriptItem::Assistant { text, streaming: true, error: None, .. } if text.is_empty())
+    {
+        return None;
+    }
+    let user_text_width = width.saturating_sub(3).max(1);
+    let is_user = rendered.is_none() && matches!(item, TranscriptItem::User(_));
+    let streaming = rendered.is_none()
+        && matches!(
+            item,
+            TranscriptItem::Assistant {
+                streaming: true,
+                ..
+            }
+        );
+    let working = rendered.is_none()
+        && matches!(
+            item,
+            TranscriptItem::Assistant {
+                text,
+                streaming: true,
+                ..
+            } if text.is_empty()
+        );
+    let (user_text, lines, content_height, code_background_rows) = if let Some(lines) = rendered {
+        let height = lines.len();
+        (None, Arc::new(lines), height, Arc::new(Vec::new()))
+    } else if let TranscriptItem::User(text) = item {
+        let content_height = Paragraph::new(text.as_str())
+            .wrap(Wrap { trim: false })
+            .line_count(user_text_width)
+            .max(1);
+        (
+            Some(Arc::<str>::from(text.as_str())),
+            Arc::new(Vec::new()),
+            content_height,
+            Arc::new(Vec::new()),
+        )
+    } else {
+        let lines = transcript_item_lines(
+            item,
+            appearance,
+            0,
+            app.tools_expanded,
+            working_elapsed_seconds,
+        );
+        let (content_height, code_background_rows) = measure_wrapped_lines_and_code_backgrounds(
+            &lines,
+            width.max(1),
+            code_block_background(appearance),
+        );
+        (
+            None,
+            Arc::new(lines),
+            content_height,
+            Arc::new(code_background_rows),
+        )
+    };
+    let height = content_height.saturating_add(usize::from(is_user) * 2);
+    Some(CachedTranscriptBlock {
+        extension_index,
+        user_text,
+        lines,
+        streaming,
+        working,
+        start: 0,
+        content_height,
+        height,
+        code_background_rows,
+    })
+}
+
+fn assemble_transcript_layout(
+    startup_height: usize,
+    items: &[CachedTranscriptItemRender],
+    working_block: Option<&CachedTranscriptBlock>,
+) -> Arc<CachedTranscriptLayout> {
+    let mut next_start = startup_height;
+    let mut blocks = Vec::with_capacity(
+        items
+            .len()
+            .saturating_add(usize::from(working_block.is_some())),
+    );
+    for block in items
+        .iter()
+        .filter_map(|item| item.block.as_ref())
+        .chain(working_block)
+    {
+        if next_start > 0 {
+            next_start = next_start.saturating_add(1);
+        }
+        let mut positioned = block.clone();
+        positioned.start = next_start;
+        next_start = next_start.saturating_add(positioned.height);
+        blocks.push(positioned);
+    }
+    let line_count = next_start.saturating_add(usize::from(next_start > 0));
+    Arc::new(CachedTranscriptLayout {
+        blocks,
+        startup_height,
+        line_count,
+    })
+}
+
 pub(super) fn cached_transcript_layout(
     app: &App,
     width: u16,
@@ -46,152 +167,149 @@ pub(super) fn cached_transcript_layout(
         && (app.working_started_at.is_some()
             || app.awaiting_assistant
             || app.status == "Working...");
+    let working_elapsed_seconds = app.working_elapsed_seconds();
     let key = TranscriptLayoutKey {
         width,
         gutter,
         appearance,
-        working_elapsed_width: format_elapsed_compact(app.working_elapsed_seconds()).len(),
+        working_elapsed_width: format_elapsed_compact(working_elapsed_seconds).len(),
         tools_expanded: app.tools_expanded,
         hide_working: app.extension_surface.hide_working(),
         extension_revision: app.extension_surface.transcript_revision(),
     };
-    {
-        let mut cache = app.transcript_layout_cache.borrow_mut();
-        if cache.transcript != app.transcript
-            || cache.show_startup_header != show_startup_header
-            || cache.show_working_placeholder != show_working_placeholder
-        {
-            cache.transcript.clone_from(&app.transcript);
-            cache.show_startup_header = show_startup_header;
-            cache.show_working_placeholder = show_working_placeholder;
-            cache.entries.clear();
-        }
-        if let Some(entry) = cache.entries.iter().find(|entry| entry.key == key) {
-            return Arc::clone(&entry.layout);
-        }
-    }
-
-    let working_placeholder = show_working_placeholder.then(|| TranscriptItem::Assistant {
-        thinking: String::new(),
-        text: String::new(),
-        streaming: true,
-        error: None,
-    });
     let startup_height = if show_startup_header {
         usize::from(startup_header_height(app, width, gutter))
     } else {
         0
     };
-    let mut next_start = startup_height;
-    let user_text_width = width.saturating_sub(3).max(1);
-    let mut blocks = Vec::with_capacity(
-        app.transcript
-            .len()
-            .saturating_add(usize::from(show_working_placeholder)),
-    );
-    for (index, item) in app
-        .transcript
-        .iter()
-        .chain(working_placeholder.iter())
-        .enumerate()
     {
-        let rendered = app.extension_surface.transcript_lines(index);
-        let extension_index = rendered.as_ref().map(|_| index);
-        if matches!(item, TranscriptItem::Custom { message: false, .. }) && rendered.is_none() {
-            continue;
-        }
-        if rendered.as_ref().is_some_and(Vec::is_empty) {
-            continue;
-        }
-        if app.extension_surface.hide_working()
-            && rendered.is_none()
-            && matches!(item, TranscriptItem::Assistant { text, streaming: true, error: None, .. } if text.is_empty())
-        {
-            continue;
-        }
-        if next_start > 0 {
-            next_start = next_start.saturating_add(1);
-        }
-        let is_user = rendered.is_none() && matches!(item, TranscriptItem::User(_));
-        let streaming = rendered.is_none()
-            && matches!(
-                item,
-                TranscriptItem::Assistant {
-                    streaming: true,
-                    ..
+        let mut cache = app.transcript_layout_cache.borrow_mut();
+        if let Some(entry) = cache.entries.iter_mut().find(|entry| entry.key == key) {
+            if entry.show_startup_header == show_startup_header
+                && entry.show_working_placeholder == show_working_placeholder
+                && entry.layout.startup_height == startup_height
+                && entry.items.len() == app.transcript.len()
+                && entry
+                    .items
+                    .iter()
+                    .zip(&app.transcript)
+                    .rev()
+                    .all(|(cached, current)| cached.source == *current)
+            {
+                return Arc::clone(&entry.layout);
+            }
+            if entry.items.len() > app.transcript.len() {
+                entry.items.truncate(app.transcript.len());
+            }
+            for (index, current) in app.transcript.iter().enumerate() {
+                if index < entry.items.len() {
+                    if entry.items[index].source != *current {
+                        let block = render_transcript_block(
+                            app,
+                            index,
+                            current,
+                            width,
+                            appearance,
+                            working_elapsed_seconds,
+                        );
+                        entry.items[index].source.clone_from(current);
+                        entry.items[index].block = block;
+                    }
+                } else {
+                    let block = render_transcript_block(
+                        app,
+                        index,
+                        current,
+                        width,
+                        appearance,
+                        working_elapsed_seconds,
+                    );
+                    entry.items.push(CachedTranscriptItemRender {
+                        source: current.clone(),
+                        block,
+                    });
                 }
+            }
+            entry.working_block = show_working_placeholder
+                .then(|| {
+                    let placeholder = TranscriptItem::Assistant {
+                        thinking: String::new(),
+                        text: String::new(),
+                        streaming: true,
+                        error: None,
+                    };
+                    render_transcript_block(
+                        app,
+                        app.transcript.len(),
+                        &placeholder,
+                        width,
+                        appearance,
+                        working_elapsed_seconds,
+                    )
+                })
+                .flatten();
+            entry.show_startup_header = show_startup_header;
+            entry.show_working_placeholder = show_working_placeholder;
+            entry.layout = assemble_transcript_layout(
+                startup_height,
+                &entry.items,
+                entry.working_block.as_ref(),
             );
-        let working = rendered.is_none()
-            && matches!(
-                item,
-                TranscriptItem::Assistant {
-                    text,
-                    streaming: true,
-                    ..
-                } if text.is_empty()
-            );
-        let (user_text, lines, content_height, code_background_rows) = if let Some(lines) = rendered
-        {
-            let height = lines.len();
-            (None, lines, height, Vec::new())
-        } else if let TranscriptItem::User(text) = item {
-            let content_height = Paragraph::new(text.clone())
-                .wrap(Wrap { trim: false })
-                .line_count(user_text_width)
-                .max(1);
-            (Some(text.clone()), Vec::new(), content_height, Vec::new())
-        } else {
-            let lines = transcript_item_lines(
-                item,
-                appearance,
-                0,
-                app.tools_expanded,
-                app.working_elapsed_seconds(),
-            );
-            let code_background_rows = wrapped_line_background_ranges(
-                &lines,
-                width.max(1),
-                code_block_background(appearance),
-            );
-            let content_height = Paragraph::new(lines.clone())
-                .wrap(Wrap { trim: false })
-                .line_count(width.max(1))
-                .max(1);
-            (None, lines, content_height, code_background_rows)
-        };
-        let height = content_height.saturating_add(usize::from(is_user) * 2);
-        blocks.push(CachedTranscriptBlock {
-            extension_index,
-            user_text,
-            lines,
-            streaming,
-            working,
-            start: next_start,
-            content_height,
-            height,
-            code_background_rows,
-        });
-        next_start = next_start.saturating_add(height);
+            return Arc::clone(&entry.layout);
+        }
     }
-    let line_count = next_start.saturating_add(usize::from(next_start > 0));
-    let layout = Arc::new(CachedTranscriptLayout {
-        blocks,
-        startup_height,
-        line_count,
-    });
+
+    let mut items = Vec::with_capacity(app.transcript.len());
+    for (index, current) in app.transcript.iter().enumerate() {
+        let block = render_transcript_block(
+            app,
+            index,
+            current,
+            width,
+            appearance,
+            working_elapsed_seconds,
+        );
+        items.push(CachedTranscriptItemRender {
+            source: current.clone(),
+            block,
+        });
+    }
+    let working_block = show_working_placeholder
+        .then(|| {
+            let placeholder = TranscriptItem::Assistant {
+                thinking: String::new(),
+                text: String::new(),
+                streaming: true,
+                error: None,
+            };
+            render_transcript_block(
+                app,
+                app.transcript.len(),
+                &placeholder,
+                width,
+                appearance,
+                working_elapsed_seconds,
+            )
+        })
+        .flatten();
+    let layout = assemble_transcript_layout(startup_height, &items, working_block.as_ref());
     let mut cache = app.transcript_layout_cache.borrow_mut();
     if cache.entries.len() >= 8 {
         cache.entries.remove(0);
     }
     cache.entries.push(TranscriptLayoutEntry {
         key,
+        show_startup_header,
+        show_working_placeholder,
+        items,
+        working_block,
         layout: Arc::clone(&layout),
     });
     layout
 }
 
 pub(super) fn desired_transcript_height(app: &App, width: u16, gutter: u16) -> u16 {
-    let height = cached_transcript_layout(app, width, gutter, TerminalAppearance::Dark).line_count;
+    let height = cached_transcript_layout(app, width, gutter, app.appearance.get()).line_count;
     u16::try_from(height).unwrap_or(u16::MAX)
 }
 
@@ -320,15 +438,25 @@ pub(super) fn ui_areas(root: Rect, app: &App) -> UiAreas {
 }
 
 pub(super) fn draw(frame: &mut ratatui::Frame<'_>, app: &App, palette: UiPalette) {
+    let _ = draw_with_areas(frame, app, palette);
+}
+
+pub(super) fn draw_with_areas(
+    frame: &mut ratatui::Frame<'_>,
+    app: &App,
+    palette: UiPalette,
+) -> UiAreas {
     let root = frame.area();
+    app.appearance.set(palette.terminal_appearance);
     app.extension_surface.set_palette(palette);
     if root.is_empty() {
-        return;
+        return UiAreas::default();
     }
-    if let Some(prompt) = &app.trust_prompt {
+    let rendered_areas = if let Some(prompt) = &app.trust_prompt {
         draw_project_trust_prompt(frame, &prompt.cwd, &prompt.options, prompt.selected);
+        UiAreas::default()
     } else if app.extension_surface.has_regions() && app.active_bottom_view().is_none() {
-        draw_extension_layout(frame, app, palette);
+        draw_extension_layout(frame, app, palette)
     } else {
         let areas = ui_areas(root, app);
         let suggestions = suggestions_for_app(app);
@@ -345,7 +473,8 @@ pub(super) fn draw(frame: &mut ratatui::Frame<'_>, app: &App, palette: UiPalette
                 draw_footer(frame, areas.footer, app, palette);
             }
         }
-    }
+        areas
+    };
 
     if let Some(selection) = app.screen_selection {
         let surface = ScreenTextSurface::capture(frame.buffer_mut());
@@ -355,6 +484,7 @@ pub(super) fn draw(frame: &mut ratatui::Frame<'_>, app: &App, palette: UiPalette
             selection_background(palette.terminal_appearance),
         );
     }
+    rendered_areas
 }
 
 pub(super) fn draw_bottom_pane_view(
@@ -755,7 +885,7 @@ pub(super) fn draw_transcript(
         } else {
             let content_scroll = visible_start.saturating_sub(block.start);
             let content_visible_end = content_scroll.saturating_add(usize::from(visible_height));
-            for &(background_start, background_end) in &block.code_background_rows {
+            for &(background_start, background_end) in block.code_background_rows.iter() {
                 let visible_background_start = background_start.max(content_scroll);
                 let visible_background_end = background_end.min(content_visible_end);
                 if visible_background_start >= visible_background_end {
@@ -781,24 +911,24 @@ pub(super) fn draw_transcript(
                     ),
                 );
             }
-            let mut lines = if block.working {
+            let lines = if block.working {
                 vec![working_status_line(
                     palette.terminal_appearance,
                     app.animation_frame,
                     app.working_elapsed_seconds(),
                 )]
+            } else if block.streaming {
+                let mut lines = (*block.lines).clone();
+                if let Some(indicator) = lines.first_mut().and_then(|line| line.spans.first_mut()) {
+                    indicator.style = indicator.style.fg(activity_indicator_color(
+                        palette.terminal_appearance,
+                        app.animation_frame,
+                    ));
+                }
+                lines
             } else {
-                block.lines.clone()
+                (*block.lines).clone()
             };
-            if block.streaming
-                && !block.working
-                && let Some(indicator) = lines.first_mut().and_then(|line| line.spans.first_mut())
-            {
-                indicator.style = indicator.style.fg(activity_indicator_color(
-                    palette.terminal_appearance,
-                    app.animation_frame,
-                ));
-            }
             frame.render_widget(
                 Paragraph::new(lines)
                     .wrap(Wrap { trim: false })
@@ -832,17 +962,25 @@ pub(super) fn draw_transcript(
     }
 }
 
-pub(super) fn wrapped_line_background_ranges(
+pub(super) fn measure_wrapped_lines_and_code_backgrounds(
     lines: &[Line<'_>],
     width: u16,
     background: Color,
-) -> Vec<(usize, usize)> {
+) -> (usize, Vec<(usize, usize)>) {
+    let width = width.max(1);
+    if !lines.iter().any(|line| line.style.bg == Some(background)) {
+        let height = Paragraph::new(lines.to_vec())
+            .wrap(Wrap { trim: false })
+            .line_count(width)
+            .max(1);
+        return (height, Vec::new());
+    }
     let mut ranges: Vec<(usize, usize)> = Vec::new();
     let mut row = 0usize;
     for line in lines {
         let height = Paragraph::new(line.clone())
             .wrap(Wrap { trim: false })
-            .line_count(width.max(1))
+            .line_count(width)
             .max(1);
         let end = row.saturating_add(height);
         if line.style.bg == Some(background) {
@@ -856,7 +994,7 @@ pub(super) fn wrapped_line_background_ranges(
         }
         row = end;
     }
-    ranges
+    (row.max(1), ranges)
 }
 
 pub(super) fn draw_submitted_prompt(
@@ -1284,16 +1422,53 @@ pub(super) fn session_entry_token_usage(entry: &SessionEntry) -> u64 {
 }
 
 pub(super) fn latest_context_usage(messages: &[Message]) -> pi_session::ContextUsageEstimate {
-    pi_session::estimate_context_tokens(
-        &messages
+    let usage_info = messages
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(index, message)| {
+            let Message::Assistant(assistant) = message else {
+                return None;
+            };
+            if matches!(
+                assistant.stop_reason,
+                StopReason::Aborted | StopReason::Error
+            ) {
+                return None;
+            }
+            let tokens = pi_session::calculate_context_tokens(&assistant.usage);
+            (tokens > 0).then_some((index, tokens))
+        });
+    let Some((index, usage_tokens)) = usage_info else {
+        let converted = messages
             .iter()
             .cloned()
             .map(|message| {
                 pi_session::AgentMessage::from_message(message)
                     .expect("runtime messages fit the session wire format")
             })
-            .collect::<Vec<_>>(),
-    )
+            .collect::<Vec<_>>();
+        return pi_session::estimate_context_tokens(&converted);
+    };
+    let trailing_tokens = if index + 1 >= messages.len() {
+        0
+    } else {
+        let trailing = messages[index + 1..]
+            .iter()
+            .cloned()
+            .map(|message| {
+                pi_session::AgentMessage::from_message(message)
+                    .expect("runtime messages fit the session wire format")
+            })
+            .collect::<Vec<_>>();
+        pi_session::estimate_context_tokens(&trailing).tokens
+    };
+    pi_session::ContextUsageEstimate {
+        tokens: usage_tokens.saturating_add(trailing_tokens),
+        usage_tokens,
+        trailing_tokens,
+        last_usage_index: Some(index),
+    }
 }
 
 pub(super) fn format_token_count(tokens: u64) -> String {
@@ -1422,51 +1597,20 @@ pub(super) fn discover_session_choices(
     current_cwd: &Path,
 ) -> Vec<SessionChoice> {
     let root = session_catalog_root(current_path);
-    let current_path = canonical_path(current_path);
-    let current_cwd = canonical_path(current_cwd);
+    let mut canonical_cache = HashMap::<PathBuf, PathBuf>::new();
+    let current_path = canonical_path_cached(current_path, &mut canonical_cache);
+    let current_cwd = canonical_path_cached(current_cwd, &mut canonical_cache);
+    let mut line = String::new();
     let mut choices = session_catalog_paths(&root)
         .into_iter()
         .filter_map(|path| {
-            let header = read_session_header(&path)?;
-            if canonical_path(&header.cwd) != current_cwd {
-                return None;
-            }
-            let (_, document) = pi_session::SessionStore::open(&path).ok()?;
-            let first_message = document
-                .entries
-                .iter()
-                .find_map(|record| {
-                    let pi_session::SessionEntry::Message(entry) = record.entry.as_ref() else {
-                        return None;
-                    };
-                    let Message::User(user) = entry.message.as_standard()? else {
-                        return None;
-                    };
-                    let text = user_text(&user.content);
-                    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-                    (!text.is_empty()).then_some(text)
-                })
-                .unwrap_or_else(|| "(no messages)".to_string());
-            let modified_at_ms = std::fs::metadata(&path)
-                .ok()
-                .and_then(|metadata| metadata.modified().ok())
-                .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
-                .map_or(0, |duration| {
-                    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
-                });
-            Some(SessionChoice {
-                current: canonical_path(&path) == current_path,
-                path,
-                id: header.id,
-                cwd: header.cwd,
-                name: document.name.and_then(|name| {
-                    let name = name.trim().to_string();
-                    (!name.is_empty()).then_some(name)
-                }),
-                first_message,
-                message_count: document.stats.message_count,
-                modified_at_ms,
-            })
+            summarize_session_choice(
+                &path,
+                &current_path,
+                &current_cwd,
+                &mut canonical_cache,
+                &mut line,
+            )
         })
         .collect::<Vec<_>>();
     choices.sort_by(|left, right| {
@@ -1476,6 +1620,153 @@ pub(super) fn discover_session_choices(
             .then_with(|| left.id.cmp(&right.id))
     });
     choices
+}
+
+fn canonical_path_cached(path: &Path, cache: &mut HashMap<PathBuf, PathBuf>) -> PathBuf {
+    if let Some(cached) = cache.get(path) {
+        return cached.clone();
+    }
+    let resolved = canonical_path(path);
+    cache.insert(path.to_path_buf(), resolved.clone());
+    resolved
+}
+
+#[derive(serde::Deserialize)]
+struct FactNameSummaryLine {
+    fact: Option<String>,
+    name: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct UserEntryMessageLine {
+    message: Message,
+}
+
+#[derive(serde::Deserialize)]
+struct FallbackSummaryLine {
+    kind: String,
+    #[serde(rename = "type")]
+    entry_type: Option<String>,
+    fact: Option<String>,
+    name: Option<String>,
+    message: Option<Message>,
+}
+
+fn summarize_session_choice(
+    path: &Path,
+    current_path: &Path,
+    current_cwd: &Path,
+    canonical_cache: &mut HashMap<PathBuf, PathBuf>,
+    line: &mut String,
+) -> Option<SessionChoice> {
+    let file = std::fs::File::open(path).ok()?;
+    let modified_at_ms = file
+        .metadata()
+        .ok()
+        .and_then(|metadata| metadata.modified().ok())
+        .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |duration| {
+            u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+        });
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    line.clear();
+    if reader.read_line(line).ok()? == 0 {
+        return None;
+    }
+    let header: pi_session::SessionHeader =
+        serde_json::from_str(line.trim_end_matches(['\r', '\n'])).ok()?;
+    if canonical_path_cached(&header.cwd, canonical_cache) != current_cwd {
+        return None;
+    }
+
+    let mut message_count = 0u64;
+    let mut first_message: Option<String> = None;
+    let mut name: Option<String> = None;
+
+    loop {
+        line.clear();
+        let read = match reader.read_line(line) {
+            Ok(read) => read,
+            Err(_) => break,
+        };
+        if read == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with(r#"{"kind":"entry","#) {
+            let head_end = trimmed
+                .find(r#""message":{"#)
+                .or_else(|| trimmed.find(r#""data":{"#))
+                .unwrap_or_else(|| trimmed.len().min(256));
+            let head = &trimmed[..head_end];
+            if head.contains(r#""type":"message""#) {
+                message_count = message_count.saturating_add(1);
+                if first_message.is_none()
+                    && let Some(message_start) = trimmed.find(r#""message":{"#)
+                    && trimmed[message_start..trimmed.len().min(message_start + 128)]
+                        .contains(r#""role":"user""#)
+                    && let Ok(parsed) = serde_json::from_str::<UserEntryMessageLine>(trimmed)
+                {
+                    first_message = normalized_user_summary(&parsed.message);
+                }
+                continue;
+            }
+            if head.contains(r#""type":"#) {
+                continue;
+            }
+        } else if trimmed.starts_with(r#"{"kind":"fact","#) {
+            if let Ok(parsed) = serde_json::from_str::<FactNameSummaryLine>(trimmed)
+                && parsed.fact.as_deref() == Some("name")
+            {
+                name = parsed.name;
+            }
+            continue;
+        } else if trimmed.starts_with(r#"{"kind":"record","#)
+            || trimmed.starts_with(r#"{"kind":"lane","#)
+        {
+            continue;
+        }
+
+        let Ok(parsed) = serde_json::from_str::<FallbackSummaryLine>(trimmed) else {
+            continue;
+        };
+        if parsed.kind == "entry" && parsed.entry_type.as_deref() == Some("message") {
+            message_count = message_count.saturating_add(1);
+            if first_message.is_none()
+                && let Some(message) = parsed.message.as_ref()
+            {
+                first_message = normalized_user_summary(message);
+            }
+        } else if parsed.kind == "fact" && parsed.fact.as_deref() == Some("name") {
+            name = parsed.name;
+        }
+    }
+
+    Some(SessionChoice {
+        current: canonical_path_cached(path, canonical_cache) == current_path,
+        path: path.to_path_buf(),
+        id: header.id,
+        cwd: header.cwd,
+        name: name.and_then(|value| {
+            let trimmed = value.trim().to_string();
+            (!trimmed.is_empty()).then_some(trimmed)
+        }),
+        first_message: first_message.unwrap_or_else(|| "(no messages)".to_string()),
+        message_count,
+        modified_at_ms,
+    })
+}
+
+fn normalized_user_summary(message: &Message) -> Option<String> {
+    let Message::User(user) = message else {
+        return None;
+    };
+    let text = user_text(&user.content);
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!text.is_empty()).then_some(text)
 }
 
 pub(super) fn session_catalog_root(current_path: &Path) -> PathBuf {
@@ -1523,13 +1814,6 @@ pub(super) fn is_jsonl_file(path: &Path) -> bool {
         && path
             .extension()
             .is_some_and(|extension| extension == "jsonl")
-}
-
-pub(super) fn read_session_header(path: &Path) -> Option<pi_session::SessionHeader> {
-    let file = std::fs::File::open(path).ok()?;
-    let mut line = String::new();
-    BufReader::new(file).read_line(&mut line).ok()?;
-    serde_json::from_str(line.trim_end_matches(['\r', '\n'])).ok()
 }
 
 pub(super) fn canonical_path(path: &Path) -> PathBuf {
@@ -2246,7 +2530,7 @@ fn extension_areas(root: Rect, app: &App) -> UiAreas {
         gutter: horizontal_gutter(root.width),
     }
 }
-fn draw_extension_layout(frame: &mut ratatui::Frame<'_>, app: &App, palette: UiPalette) {
+fn draw_extension_layout(frame: &mut ratatui::Frame<'_>, app: &App, palette: UiPalette) -> UiAreas {
     use pi_plugin::UiRegionPlacement as P;
     let areas = extension_areas(frame.area(), app);
     let ui = &app.extension_surface;
@@ -2272,4 +2556,5 @@ fn draw_extension_layout(frame: &mut ratatui::Frame<'_>, app: &App, palette: UiP
         draw_footer(frame, areas.footer, app, palette);
     }
     ui.draw_overlays(frame);
+    areas
 }

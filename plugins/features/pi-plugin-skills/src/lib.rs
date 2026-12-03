@@ -231,13 +231,6 @@ impl SkillCatalog {
     pub fn load(options: &SkillLoaderOptions) -> Self {
         let cwd = absolute(&options.cwd);
         let agent_dir = absolute(&options.agent_dir);
-        let (skills, diagnostics) = load_skills(
-            &cwd,
-            &agent_dir,
-            &options.additional_paths,
-            options.include_defaults,
-            options.project_trusted,
-        );
         let roots = skill_roots(
             &cwd,
             &agent_dir,
@@ -245,40 +238,48 @@ impl SkillCatalog {
             options.include_defaults,
             options.project_trusted,
         );
+        let (skills, diagnostics) = load_skill_roots_slice(&roots);
         let user_roots = [
             Some(agent_dir.join("skills")),
             std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".agents/skills")),
         ];
-        let command_sources = skills
+        let additional_abs = options
+            .additional_paths
             .iter()
-            .map(|skill| {
-                let root = roots.iter().find(|root| skill.file_path.starts_with(root));
-                let scope = if root
-                    .is_some_and(|root| user_roots.iter().flatten().any(|user| user == root))
-                {
+            .map(|path| absolute(&cwd.join(path)))
+            .collect::<HashSet<_>>();
+        let root_entries = roots
+            .iter()
+            .map(|root| {
+                let scope = if user_roots.iter().flatten().any(|user| user == root) {
                     pi_plugin::CommandSourceScope::User
-                } else if root.is_some_and(|root| {
-                    root.starts_with(&cwd)
-                        && !options
-                            .additional_paths
-                            .iter()
-                            .any(|path| absolute(&cwd.join(path)) == *root)
-                }) {
+                } else if root.starts_with(&cwd) && !additional_abs.contains(root) {
                     pi_plugin::CommandSourceScope::Project
                 } else {
                     pi_plugin::CommandSourceScope::Temporary
                 };
+                let base_dir = if root.is_file() {
+                    root.parent().unwrap_or(root)
+                } else {
+                    root
+                }
+                .to_string_lossy()
+                .into_owned();
+                (root.as_path(), scope, base_dir)
+            })
+            .collect::<Vec<_>>();
+        let command_sources = skills
+            .iter()
+            .map(|skill| {
+                let matched = root_entries
+                    .iter()
+                    .find(|(root, _, _)| skill.file_path.starts_with(root));
                 let mut info = skill_source_info(skill);
-                info.scope = scope;
-                info.base_dir = root.map(|root| {
-                    if root.is_file() {
-                        root.parent().unwrap_or(root)
-                    } else {
-                        root
-                    }
-                    .to_string_lossy()
-                    .into_owned()
-                });
+                info.scope = matched
+                    .map_or(pi_plugin::CommandSourceScope::Temporary, |(_, scope, _)| {
+                        *scope
+                    });
+                info.base_dir = matched.map(|(_, _, base_dir)| base_dir.clone());
                 (skill.file_path.clone(), info)
             })
             .collect();
@@ -640,22 +641,6 @@ impl Plugin for SkillsPlugin {
     }
 }
 
-fn load_skills(
-    cwd: &Path,
-    agent_dir: &Path,
-    extra: &[PathBuf],
-    defaults: bool,
-    project_trusted: bool,
-) -> (Vec<SkillInfo>, Vec<SkillDiagnostic>) {
-    load_skill_roots(skill_roots(
-        cwd,
-        agent_dir,
-        extra,
-        defaults,
-        project_trusted,
-    ))
-}
-
 fn skill_roots(
     cwd: &Path,
     agent_dir: &Path,
@@ -713,13 +698,18 @@ fn skill_roots_with_home(
 fn load_skill_roots(
     roots: impl IntoIterator<Item = PathBuf>,
 ) -> (Vec<SkillInfo>, Vec<SkillDiagnostic>) {
+    let roots = roots.into_iter().collect::<Vec<_>>();
+    load_skill_roots_slice(&roots)
+}
+
+fn load_skill_roots_slice(roots: &[PathBuf]) -> (Vec<SkillInfo>, Vec<SkillDiagnostic>) {
     let mut skills = Vec::new();
     let mut diagnostics = Vec::new();
     let mut names = HashMap::<String, PathBuf>::new();
     let mut real_paths = HashSet::new();
     for root in roots {
         collect_skill_root(
-            &root,
+            root,
             &mut skills,
             &mut diagnostics,
             &mut names,
@@ -729,6 +719,9 @@ fn load_skill_roots(
     (skills, diagnostics)
 }
 
+const PARALLEL_SKILL_LOAD_MIN_FILES: usize = 16;
+const MAX_SKILL_LOAD_WORKERS: usize = 8;
+
 fn collect_skill_root(
     root: &Path,
     skills: &mut Vec<SkillInfo>,
@@ -736,18 +729,31 @@ fn collect_skill_root(
     names: &mut HashMap<String, PathBuf>,
     real_paths: &mut HashSet<PathBuf>,
 ) {
-    let files = if root.is_file() {
-        vec![root.to_path_buf()]
+    let candidates = if root.is_file() {
+        let canonical = std::fs::canonicalize(root).unwrap_or_else(|_| absolute(root));
+        if !real_paths.insert(canonical) {
+            return;
+        }
+        let declared = root.file_name().is_some_and(|name| name == "SKILL.md");
+        vec![(root.to_path_buf(), declared)]
     } else {
         discover_skill_files(root, true)
+            .into_iter()
+            .filter_map(|candidate| {
+                real_paths
+                    .insert(candidate.canonical_path)
+                    .then_some((candidate.path, candidate.declared))
+            })
+            .collect::<Vec<_>>()
     };
-    for file in files {
-        let canonical = std::fs::canonicalize(&file).unwrap_or_else(|_| absolute(&file));
-        if !real_paths.insert(canonical) {
-            continue;
-        }
-        let declared = file.file_name().is_some_and(|name| name == "SKILL.md");
-        match load_skill(&file, declared) {
+
+    if candidates.is_empty() {
+        return;
+    }
+
+    let loaded = load_skill_candidates(&candidates);
+    for (result, (file, _)) in loaded.into_iter().zip(candidates) {
+        match result {
             Ok(Some(skill)) => {
                 if let Some(winner) = names.get(&skill.name) {
                     diagnostics.push(SkillDiagnostic {
@@ -774,6 +780,50 @@ fn collect_skill_root(
     }
 }
 
+fn load_skill_candidates(candidates: &[(PathBuf, bool)]) -> Vec<Result<Option<SkillInfo>, String>> {
+    if candidates.len() < PARALLEL_SKILL_LOAD_MIN_FILES {
+        return candidates
+            .iter()
+            .map(|(path, declared)| load_skill(path, *declared))
+            .collect();
+    }
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .clamp(1, MAX_SKILL_LOAD_WORKERS)
+        .min(candidates.len());
+    if workers <= 1 {
+        return candidates
+            .iter()
+            .map(|(path, declared)| load_skill(path, *declared))
+            .collect();
+    }
+    let chunk_size = candidates.len().div_ceil(workers);
+    std::thread::scope(|scope| {
+        let mut chunks = candidates.chunks(chunk_size);
+        let first = chunks.next().expect("nonempty skill candidates");
+        let handles = chunks
+            .map(|chunk| {
+                scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|(path, declared)| load_skill(path, *declared))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut results = Vec::with_capacity(candidates.len());
+        results.extend(
+            first
+                .iter()
+                .map(|(path, declared)| load_skill(path, *declared)),
+        );
+        for handle in handles {
+            results.extend(handle.join().expect("skill loader worker panicked"));
+        }
+        results
+    })
+}
+
 fn ancestor_agent_skill_dirs(cwd: &Path, user_skills: Option<&Path>) -> Vec<PathBuf> {
     let git_root = project_root(cwd);
     let user_skills = user_skills.map(absolute);
@@ -798,23 +848,60 @@ fn project_root(cwd: &Path) -> Option<&Path> {
         .find(|ancestor| ancestor.join(".git").exists())
 }
 
-fn discover_skill_files(root: &Path, include_root_md: bool) -> Vec<PathBuf> {
-    discover_skill_files_inner(root, include_root_md, &mut HashSet::new())
+struct DiscoveredSkillFile {
+    path: PathBuf,
+    canonical_path: PathBuf,
+    declared: bool,
+}
+
+fn discover_skill_files(root: &Path, include_root_md: bool) -> Vec<DiscoveredSkillFile> {
+    if !root.is_dir() {
+        return Vec::new();
+    }
+    let canonical_root = std::fs::canonicalize(root).unwrap_or_else(|_| absolute(root));
+    let mut visited = HashSet::new();
+    if !visited.insert(canonical_root.clone()) {
+        return Vec::new();
+    }
+    let mut files = Vec::new();
+    discover_skill_files_inner(
+        root,
+        &canonical_root,
+        include_root_md,
+        &mut visited,
+        &mut files,
+    );
+    files
 }
 
 fn discover_skill_files_inner(
     root: &Path,
+    canonical_root: &Path,
     include_root_md: bool,
     visited: &mut HashSet<PathBuf>,
-) -> Vec<PathBuf> {
-    if !root.is_dir()
-        || !visited.insert(std::fs::canonicalize(root).unwrap_or_else(|_| absolute(root)))
-    {
-        return Vec::new();
-    }
+    out: &mut Vec<DiscoveredSkillFile>,
+) {
     let declared = root.join("SKILL.md");
-    if declared.is_file() {
-        return vec![declared];
+    if let Ok(meta) = std::fs::symlink_metadata(&declared) {
+        let file_type = meta.file_type();
+        if file_type.is_file() {
+            out.push(DiscoveredSkillFile {
+                path: declared,
+                canonical_path: canonical_root.join("SKILL.md"),
+                declared: true,
+            });
+            return;
+        }
+        if file_type.is_symlink() && declared.is_file() {
+            let canonical_path =
+                std::fs::canonicalize(&declared).unwrap_or_else(|_| absolute(&declared));
+            out.push(DiscoveredSkillFile {
+                path: declared,
+                canonical_path,
+                declared: true,
+            });
+            return;
+        }
     }
     let mut entries = std::fs::read_dir(root)
         .ok()
@@ -823,21 +910,51 @@ fn discover_skill_files_inner(
         .filter_map(Result::ok)
         .collect::<Vec<_>>();
     entries.sort_by_key(std::fs::DirEntry::file_name);
-    let mut files = Vec::new();
     for entry in entries {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
+        let file_name = entry.file_name();
+        let name = file_name.to_string_lossy();
         if name.starts_with('.') || name == "node_modules" {
             continue;
         }
         let path = entry.path();
-        if path.is_dir() {
-            files.extend(discover_skill_files_inner(&path, false, visited));
-        } else if include_root_md && path.extension().is_some_and(|ext| ext == "md") {
-            files.push(path);
+        match entry.file_type().ok() {
+            Some(ft) if ft.is_dir() => {
+                let child_canonical = canonical_root.join(&file_name);
+                if visited.insert(child_canonical.clone()) {
+                    discover_skill_files_inner(&path, &child_canonical, false, visited, out);
+                }
+            }
+            Some(ft) if ft.is_file() => {
+                if include_root_md && path.extension().is_some_and(|ext| ext == "md") {
+                    out.push(DiscoveredSkillFile {
+                        path,
+                        canonical_path: canonical_root.join(&file_name),
+                        declared: false,
+                    });
+                }
+            }
+            _ => {
+                if path.is_dir() {
+                    let child_canonical =
+                        std::fs::canonicalize(&path).unwrap_or_else(|_| absolute(&path));
+                    if visited.insert(child_canonical.clone()) {
+                        discover_skill_files_inner(&path, &child_canonical, false, visited, out);
+                    }
+                } else if include_root_md
+                    && path.is_file()
+                    && path.extension().is_some_and(|ext| ext == "md")
+                {
+                    let canonical_path =
+                        std::fs::canonicalize(&path).unwrap_or_else(|_| absolute(&path));
+                    out.push(DiscoveredSkillFile {
+                        path,
+                        canonical_path,
+                        declared: false,
+                    });
+                }
+            }
         }
     }
-    files
 }
 
 #[derive(Deserialize, Default)]
@@ -1783,5 +1900,49 @@ mod tests {
         };
         assert!(after_reload.contains("new body"));
         assert_eq!(runtime.generation(), 2);
+    }
+
+    #[test]
+    fn parallel_skill_loading_preserves_deterministic_order_collisions_warnings_and_symlink_dedup()
+    {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("skills");
+        for index in 0..24 {
+            let dir = root.join(format!("s-{index:02}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let content = if index == 5 {
+                "---\nname: dup-skill\ndescription: first winner\n---\nbody".to_string()
+            } else if index == 19 {
+                "---\nname: dup-skill\ndescription: second loser\n---\nbody".to_string()
+            } else if index == 12 {
+                "---\nname: broken-skill\n---\nmissing description".to_string()
+            } else {
+                format!("---\nname: skill-{index:02}\ndescription: desc-{index}\n---\nbody-{index}")
+            };
+            std::fs::write(dir.join("SKILL.md"), content).unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("s-00"), root.join("s-00-link")).unwrap();
+
+        let mut options = SkillLoaderOptions::new(directory.path(), directory.path());
+        options.include_defaults = false;
+        options.additional_paths = vec![root];
+
+        let catalog = SkillCatalog::load(&options);
+        assert_eq!(catalog.skills().len(), 22);
+        let names = catalog
+            .skills()
+            .iter()
+            .map(|skill| skill.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names[0], "skill-00");
+        assert_eq!(names[5], "dup-skill");
+        assert_eq!(catalog.skills()[5].description, "first winner");
+        assert!(catalog.diagnostics().iter().any(|diag| {
+            diag.kind == SkillDiagnosticKind::Collision && diag.message.contains("dup-skill")
+        }));
+        assert!(catalog.diagnostics().iter().any(|diag| {
+            diag.kind == SkillDiagnosticKind::Warning && diag.message.contains("description")
+        }));
     }
 }

@@ -45,7 +45,27 @@ provider-projection phases separately. A mixed large case interleaves message en
 operation lifecycle records instead of measuring an entry-only journal. A generic typed-decode
 control shows the cost of the compatibility fallback beside the message-specialized replay path.
 
-Run every suite with Cargo's release benchmark profile:
+`skills_discovery` covers `SkillCatalog::load` over 64 and 400 nested `SKILL.md` files (3 KiB
+bodies) and `SkillsPlugin::before_agent_start` system-prompt catalog assembly. `include_defaults`
+is disabled so host `$HOME` skill directories do not affect results.
+
+`tool_search_io` benchmarks `GrepTool` (literal miss and regex match with `.gitignore` filtering)
+and `FindTool` (`**/*.rs` match and miss) across 1,000 tracked files and 100 ignored files.
+
+`coding_startup` lives in `domains/coding` (`cargo bench -p pi-coding --bench coding_startup`)
+and measures `Pi::builder` + `create_session` + `shutdown` for an empty project,
+a 12-entry `auth.json`, 400 configured skills, and 1,000 existing project session files (with
+`offline = true` and `discover_extensions = false` to avoid network or host-extension variance).
+
+`apps/pi-cli` also provides a terminal-layer suite (`tui_perf`) using `pi-bench` and `TestBackend`
+to measure `discover_session_choices` catalog scanning, streaming delta transcript layout and
+drawing in Dark/Light palettes, cached frame draws, and `latest_context_usage` estimation:
+
+```sh
+cargo bench -p pi-cli --bench tui_perf
+```
+
+Run every `pi-bench` suite with Cargo's release benchmark profile:
 
 ```sh
 cargo bench -p pi-bench

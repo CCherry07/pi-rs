@@ -943,6 +943,11 @@ fn resolve_input(
     )
 }
 
+#[doc(hidden)]
+pub mod bench_support {
+    pub use crate::tui::bench_support::*;
+}
+
 #[cfg(test)]
 mod tests {
     use pi_session::SessionInput;
