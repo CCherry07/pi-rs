@@ -198,6 +198,7 @@ impl HttpTransport {
             cancellation: cancellation.clone(),
         });
         let mut controls = JoinSet::new();
+        let mut init_notify = JoinSet::new();
         let mut sends = JoinSet::new();
         let mut streams = JoinSet::new();
         let mut tails = JoinSet::new();
@@ -216,6 +217,13 @@ impl HttpTransport {
                     if let Some(opening) = opening {
                         let shared = shared.clone();
                         streams.spawn(async move { shared.drain_common(opening).await });
+                        tokio::task::yield_now().await;
+                    }
+                }
+                result = init_notify.join_next(), if !init_notify.is_empty() => {
+                    if let Some(error) = task_error(result, "HTTP send task failed") {
+                        terminal = Some(error);
+                        break;
                     }
                 }
                 result = streams.join_next(), if !streams.is_empty() => {
@@ -270,8 +278,13 @@ impl HttpTransport {
                         .map_err(|_| McpPeerError::Transport("MCP control request timed out".into()))?
                     });
                 }
-                outbound = channels.data_rx.recv(), if sends.len() < max_concurrent_requests => {
+                outbound = channels.data_rx.recv(), if init_notify.is_empty() && sends.len() < max_concurrent_requests => {
                     let Some(outbound) = outbound else { break };
+                    if matches!(&outbound, McpOutbound::Notification { method, .. } if method == "notifications/initialized") {
+                        let shared = shared.clone();
+                        init_notify.spawn(async move { shared.dispatch_outbound(outbound).await });
+                        continue;
+                    }
                     let request = match &outbound {
                         McpOutbound::Request { id, .. } => Some(id.clone()),
                         _ => None,
@@ -295,10 +308,12 @@ impl HttpTransport {
             state.retired = true;
         }
         controls.abort_all();
+        init_notify.abort_all();
         sends.abort_all();
         streams.abort_all();
         tails.abort_all();
         while controls.join_next().await.is_some() {}
+        while init_notify.join_next().await.is_some() {}
         while sends.join_next().await.is_some() {}
         while streams.join_next().await.is_some() {}
         while tails.join_next().await.is_some() {}
@@ -723,13 +738,17 @@ impl HttpShared {
             if let Some(error) = failure.take()
                 && !error.retryable
             {
-                return Err(McpPeerError::Transport(error.message));
+                if let Ok(mut state) = self.state.lock() {
+                    state.common_started = false;
+                }
+                return Ok(());
             }
             cursor.received = false;
             if attempt >= MAX_STREAM_RETRIES {
-                return Err(McpPeerError::Transport(
-                    "MCP SSE stream ended repeatedly".to_owned(),
-                ));
+                if let Ok(mut state) = self.state.lock() {
+                    state.common_started = false;
+                }
+                return Ok(());
             }
             if !self.wait_to_retry(cursor.delay(attempt)).await {
                 return Ok(());

@@ -147,3 +147,17 @@ fn legacy_initialize_requires_the_full_shape_and_a_supported_version() {
         );
     }
 }
+
+#[test]
+fn discover_distinguishes_unrecognized_empty_object_from_malformed_discovery_result() {
+    assert!(matches!(
+        DiscoveryResult::decode(document("{}")),
+        Err(crate::discovery::DiscoveryError::UnrecognizedResponse)
+    ));
+    assert!(matches!(
+        DiscoveryResult::decode(document(r#"{"resultType":"complete"}"#)),
+        Err(crate::discovery::DiscoveryError::MissingField(
+            "supportedVersions"
+        ))
+    ));
+}

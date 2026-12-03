@@ -38,6 +38,12 @@ pub enum McpScope {
     Extension,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SupervisedLoginOutcome {
+    Count(usize),
+    DeferredToReload,
+}
+
 #[derive(Clone)]
 pub struct McpLibrary {
     agent_dir: PathBuf,
@@ -393,6 +399,56 @@ impl McpLibrary {
         prompt: Arc<dyn crate::McpOAuthPrompt>,
         signal: AbortSignal,
     ) -> Result<usize, McpOAuthError> {
+        match self
+            .login_internal(name, scope, prompt, signal, false)
+            .await?
+        {
+            SupervisedLoginOutcome::Count(count) => Ok(count),
+            SupervisedLoginOutcome::DeferredToReload => {
+                unreachable!("standalone login always probes after sign-in")
+            }
+        }
+    }
+
+    pub(crate) async fn login_for_reload(
+        &self,
+        name: &str,
+        scope: Option<McpScope>,
+        prompt: Arc<dyn crate::McpOAuthPrompt>,
+        signal: AbortSignal,
+    ) -> Result<SupervisedLoginOutcome, McpOAuthError> {
+        self.login_internal(
+            name,
+            scope,
+            prompt,
+            signal,
+            self.active_supervisor().is_some(),
+        )
+        .await
+    }
+
+    fn pending_oauth_challenge(&self, name: &str) -> Option<Option<String>> {
+        if let Some(supervisor) = self.active_supervisor()
+            && let Some(crate::supervisor::ConnectionReadiness::Failed(error)) =
+                supervisor.snapshot().servers.get(name)
+            && let crate::McpError::AuthorizationRequired(required) = error.as_ref()
+        {
+            return Some(required.challenge.clone());
+        }
+        if let Some(McpServerReadiness::NeedsAuth(required)) = self.server_readiness.get(name) {
+            return Some(required.challenge.clone());
+        }
+        None
+    }
+
+    async fn login_internal(
+        &self,
+        name: &str,
+        scope: Option<McpScope>,
+        prompt: Arc<dyn crate::McpOAuthPrompt>,
+        signal: AbortSignal,
+        defer_reconnect: bool,
+    ) -> Result<SupervisedLoginOutcome, McpOAuthError> {
         let operation = async {
             let entry = self
                 .management_oauth_entry(name, scope)
@@ -401,16 +457,20 @@ impl McpLibrary {
                 .resolve_connection(entry.clone(), signal.clone())
                 .await
                 .map_err(McpOAuthError::Failed)?;
-            let challenge = match self.connect_probe(config.clone()).await {
-                Ok(pool) => {
-                    let count = pool.tools().len();
-                    pool.shutdown()
-                        .await
-                        .map_err(|error| McpOAuthError::Failed(error.to_string()))?;
-                    return Ok(count);
+            let challenge = if let Some(challenge) = self.pending_oauth_challenge(name) {
+                challenge
+            } else {
+                match self.connect_probe(config.clone()).await {
+                    Ok(pool) => {
+                        let count = pool.tools().len();
+                        pool.shutdown()
+                            .await
+                            .map_err(|error| McpOAuthError::Failed(error.to_string()))?;
+                        return Ok(SupervisedLoginOutcome::Count(count));
+                    }
+                    Err(crate::McpError::AuthorizationRequired(required)) => required.challenge,
+                    Err(error) => return Err(McpOAuthError::Failed(error.to_string())),
                 }
-                Err(crate::McpError::AuthorizationRequired(required)) => required.challenge,
-                Err(error) => return Err(McpOAuthError::Failed(error.to_string())),
             };
             let McpTransport::Http { url, .. } = &config.transport else {
                 unreachable!("validated HTTP")
@@ -429,6 +489,10 @@ impl McpLibrary {
             self.oauth_host
                 .sign_in(request, prompt, signal.clone())
                 .await?;
+            self.invalidate_active(name);
+            if defer_reconnect {
+                return Ok(SupervisedLoginOutcome::DeferredToReload);
+            }
             let config = self
                 .resolve_connection(entry, signal.clone())
                 .await
@@ -441,7 +505,7 @@ impl McpLibrary {
             pool.shutdown()
                 .await
                 .map_err(|error| McpOAuthError::Failed(error.to_string()))?;
-            Ok(count)
+            Ok(SupervisedLoginOutcome::Count(count))
         };
         tokio::select! {
             biased;

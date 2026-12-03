@@ -211,6 +211,22 @@ impl StoredCredentialsRecord {
         self.token_received_at
     }
 
+    pub(crate) fn granted_scopes(&self) -> Vec<String> {
+        let mut scopes = self.granted_scopes.clone();
+        if let Some(token_scope) = self
+            .token_response
+            .as_ref()
+            .and_then(|token| token.scope.as_deref())
+        {
+            for item in token_scope.split_whitespace() {
+                if !scopes.iter().any(|existing| existing == item) {
+                    scopes.push(item.to_owned());
+                }
+            }
+        }
+        scopes
+    }
+
     #[cfg(test)]
     pub(crate) fn revision(&self) -> Result<[u8; 32], AuthError> {
         credential_revision(Some(self))

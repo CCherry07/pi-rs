@@ -190,8 +190,12 @@ impl McpService {
             .await?
             .wait_with_timeout(timeout)
             .await?;
-        let result = DiscoveryResult::decode(result)
-            .map_err(|error| McpPeerError::Protocol(error.to_string()))?;
+        let result = DiscoveryResult::decode(result).map_err(|error| match error {
+            crate::discovery::DiscoveryError::UnrecognizedResponse => {
+                McpPeerError::DiscoveryUnsupported
+            }
+            error => McpPeerError::Protocol(error.to_string()),
+        })?;
         self.peer.set_request_meta(request.meta().clone());
         Ok(result)
     }

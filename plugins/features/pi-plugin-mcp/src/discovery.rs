@@ -87,9 +87,14 @@ impl DiscoveryResult {
         if !raw.get().starts_with('{') {
             return Err(DiscoveryError::InvalidField("result"));
         }
-        let result_type = required_string(member(&raw, "resultType")?.as_ref(), "resultType")?;
+        let raw_result_type = member(&raw, "resultType")?;
+        let raw_supported_versions = member(&raw, "supportedVersions")?;
+        if raw_result_type.is_none() && raw_supported_versions.is_none() {
+            return Err(DiscoveryError::UnrecognizedResponse);
+        }
+        let result_type = required_string(raw_result_type.as_ref(), "resultType")?;
         let supported_versions: Vec<String> = serde_json::from_str(
-            member(&raw, "supportedVersions")?
+            raw_supported_versions
                 .ok_or(DiscoveryError::MissingField("supportedVersions"))?
                 .get(),
         )
@@ -220,6 +225,8 @@ pub(crate) fn initialize_protocol_version(raw: &Arc<RawValue>) -> Option<String>
 pub(crate) enum DiscoveryError {
     #[error(transparent)]
     Json(#[from] pi_core::json::JsonError),
+    #[error("MCP server returned an unrecognized discovery response")]
+    UnrecognizedResponse,
     #[error("MCP discovery result is missing {0}")]
     MissingField(&'static str),
     #[error("MCP discovery field {0} is invalid")]

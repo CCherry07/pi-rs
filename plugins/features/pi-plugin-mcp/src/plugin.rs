@@ -250,9 +250,10 @@ impl McpCommand {
                     .into(),
             ));
         }
-        let count = tokio::time::timeout(
+        let supervisor = self.library.active_supervisor();
+        let outcome = tokio::time::timeout(
             std::time::Duration::from_secs(300),
-            self.library.login(
+            self.library.login_for_reload(
                 name,
                 scope,
                 Arc::new(SemanticOAuthPrompt(context.ui.clone())),
@@ -265,11 +266,48 @@ impl McpCommand {
             crate::McpOAuthError::Cancelled => CommandError::Aborted,
             error => CommandError::Execution(error.to_string()),
         })?;
-        self.reload_after_change(
-            context,
-            format!("Signed in to MCP server {name:?} ({count} tools)."),
-        )
-        .await
+        match outcome {
+            crate::library::SupervisedLoginOutcome::Count(count) => {
+                self.reload_after_change(
+                    context,
+                    format!("Signed in to MCP server {name:?} ({count} tools)."),
+                )
+                .await
+            }
+            crate::library::SupervisedLoginOutcome::DeferredToReload => {
+                let replacement = context.session.reload().await.map_err(|error| {
+                    CommandError::Execution(format!(
+                        "{error}; the previous generation remains active. Configuration or credential changes remain on disk; retry /mcp reload or revert them."
+                    ))
+                })?;
+                if let Some(supervisor) = supervisor {
+                    let snapshot = supervisor
+                        .wait_for(&[name.to_owned()], std::time::Duration::from_secs(10))
+                        .await;
+                    match snapshot.servers.get(name) {
+                        Some(crate::supervisor::ConnectionReadiness::Ready(inventory)) => {
+                            replacement.ui.notify(
+                                NoticeLevel::Info,
+                                format!(
+                                    "Signed in to MCP server {name:?} ({} tools).",
+                                    inventory.tools.len()
+                                ),
+                            )?;
+                            return Ok(());
+                        }
+                        Some(crate::supervisor::ConnectionReadiness::Failed(error)) => {
+                            return Err(CommandError::Execution(format!("Signed in, but {error}")));
+                        }
+                        _ => {}
+                    }
+                }
+                replacement.ui.notify(
+                    NoticeLevel::Info,
+                    format!("Signed in to MCP server {name:?}."),
+                )?;
+                Ok(())
+            }
+        }
     }
 }
 

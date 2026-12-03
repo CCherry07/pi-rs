@@ -714,6 +714,110 @@ async fn common_get_405_disables_the_stream_without_closing_the_transport() {
 }
 
 #[tokio::test]
+async fn common_get_404_disables_the_stream_and_preserves_initialized_ordering() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let order = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let opened = std::sync::Arc::new(tokio::sync::Notify::new());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let uri = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let router = axum::Router::new().route(
+        "/mcp",
+        axum::routing::any({
+            let order = order.clone();
+            let opened = opened.clone();
+            move |method: Method, body: Bytes| {
+                let order = order.clone();
+                let opened = opened.clone();
+                async move {
+                    match method {
+                        Method::POST => {
+                            let Some((id, rpc_method)) = request_head(&body) else {
+                                order.lock().unwrap().push("POST:initialized".into());
+                                return Response::builder()
+                                    .status(StatusCode::ACCEPTED)
+                                    .body(Body::empty())
+                                    .unwrap();
+                            };
+                            order.lock().unwrap().push(format!("POST:{rpc_method}"));
+                            let result = if rpc_method == "initialize" {
+                                legacy_initialize_result()
+                            } else {
+                                document("{}")
+                            };
+                            json_response(id, result, "session-404")
+                        }
+                        Method::GET => {
+                            order.lock().unwrap().push("GET:common".into());
+                            opened.notify_waiters();
+                            Response::builder()
+                                .status(StatusCode::NOT_FOUND)
+                                .body(Body::from("Cannot GET /mcp"))
+                                .unwrap()
+                        }
+                        Method::DELETE => Response::new(Body::empty()),
+                        _ => unreachable!(),
+                    }
+                }
+            }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let service = McpService::start(
+        std::sync::Arc::new(TestHandler),
+        4,
+        4,
+        4,
+        move |channels, inbound, cancellation| {
+            HttpTransport::new(uri.into()).run(channels, inbound, cancellation)
+        },
+    );
+
+    service
+        .initialize(
+            document(r#"{"clientInfo":{"name":"test","version":"1"}}"#),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+    service
+        .peer()
+        .request("ping", None)
+        .await
+        .unwrap()
+        .wait_with_timeout(Duration::from_secs(1))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !order
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|entry| entry == "GET:common")
+        {
+            opened.notified().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let recorded = order.lock().unwrap().clone();
+    let initialized_pos = recorded
+        .iter()
+        .position(|entry| entry == "POST:initialized")
+        .unwrap();
+    let ping_pos = recorded
+        .iter()
+        .position(|entry| entry == "POST:ping")
+        .unwrap();
+    assert!(
+        initialized_pos < ping_pos,
+        "notifications/initialized must settle before subsequent POST requests: {recorded:?}"
+    );
+    service.close(Duration::from_secs(1)).await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
 async fn common_stream_retries_transient_open_and_body_failures() {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let gets = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));

@@ -578,8 +578,18 @@ impl McpOAuthSignIn {
             ) => result.map_err(McpOAuthError::Failed)?,
         };
         manager.set_credential_store(server.clone());
-        manager.set_state_store(server);
-        manager.initialize_from_store().await.map_err(oauth_error)?;
+        manager.set_state_store(server.clone());
+        let restored = manager.initialize_from_store().await.map_err(oauth_error)?;
+        let previous_scopes = if restored {
+            server
+                .load_record()
+                .await
+                .map_err(oauth_error)?
+                .map(|record| record.granted_scopes())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let metadata = match explicit_metadata {
             Some(metadata) => metadata,
             None => {
@@ -595,6 +605,14 @@ impl McpOAuthSignIn {
             .with_client_name(settings.client_name.as_deref().unwrap_or("pi"));
         if let Some(scope) = &settings.scope {
             request = request.with_scopes(scope.split_whitespace());
+        } else if !previous_scopes.is_empty() {
+            let mut merged = previous_scopes;
+            for scope in manager.select_scopes(None, &[]) {
+                if !merged.contains(&scope) {
+                    merged.push(scope);
+                }
+            }
+            request = request.with_scopes(merged);
         }
         if let Some(client_id) = &settings.client_id {
             request = request.with_preregistered_client(client_id);

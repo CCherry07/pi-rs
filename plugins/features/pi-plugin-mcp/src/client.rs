@@ -995,7 +995,8 @@ async fn connect_server(
 }
 
 fn legacy_discovery_rejection(error: &McpPeerError) -> bool {
-    matches!(error, McpPeerError::Remote(remote) if remote.code() == -32601)
+    matches!(error, McpPeerError::DiscoveryUnsupported)
+        || matches!(error, McpPeerError::Remote(remote) if matches!(remote.code(), -32601 | -32600))
         || matches!(error, McpPeerError::UncorrelatedRemote(_))
         || matches!(
             error,

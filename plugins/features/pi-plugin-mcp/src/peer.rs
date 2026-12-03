@@ -118,6 +118,8 @@ pub(crate) enum McpPeerError {
     Closed,
     #[error("MCP transport closed")]
     TransportClosed,
+    #[error("MCP server does not implement server/discover")]
+    DiscoveryUnsupported,
     #[error("MCP transport failed: {0}")]
     Transport(String),
     #[error("MCP HTTP transport failed")]
@@ -141,6 +143,7 @@ impl PartialEq for McpPeerError {
         match (self, other) {
             (Self::Closed, Self::Closed)
             | (Self::TransportClosed, Self::TransportClosed)
+            | (Self::DiscoveryUnsupported, Self::DiscoveryUnsupported)
             | (Self::Timeout, Self::Timeout) => true,
             (Self::Transport(left), Self::Transport(right))
             | (Self::Protocol(left), Self::Protocol(right)) => left == right,
