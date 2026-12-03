@@ -220,6 +220,7 @@ impl StoredCredentialSource {
             "azure" | "azure-openai-responses" => vec![("AZURE_OPENAI_API_KEY", ApiKey)],
             "openrouter" => vec![("OPENROUTER_API_KEY", ApiKey)],
             "amazon-bedrock" => vec![("AWS_BEARER_TOKEN_BEDROCK", Bearer)],
+            "radius" => vec![("RADIUS_API_KEY", ApiKey)],
             _ => pi_plugin_gateways::gateway_definitions()
                 .iter()
                 .find(|definition| definition.id == provider)
@@ -229,6 +230,10 @@ impl StoredCredentialSource {
                         .iter()
                         .map(|key| (key.as_str(), ApiKey))
                         .collect()
+                })
+                .or_else(|| {
+                    configured_radius_gateway(agent_dir, provider)
+                        .map(|_| vec![("RADIUS_API_KEY", ApiKey)])
                 })
                 .unwrap_or_default(),
         }
@@ -405,9 +410,10 @@ impl StoredCredentialSource {
         &self,
         signal: &pi_core::AbortSignal,
     ) -> Result<Option<StoredCredential>, String> {
+        let agent_dir = self.agent_dir.clone();
         let provider = self.provider.clone();
         self.resolve_stored_with(signal, move |credential| async move {
-            refresh_credential(&provider, credential).await
+            refresh_credential(&agent_dir, &provider, credential).await
         })
         .await
     }
@@ -488,7 +494,20 @@ fn needs_refresh(credential: Option<&StoredCredential>) -> bool {
     matches!(credential, Some(StoredCredential::Oauth { expires, .. }) if *expires <= pi_utils::time::unix_timestamp_ms_u64() as f64 + 300_000.0)
 }
 
+fn configured_radius_gateway(agent_dir: &Path, provider: &str) -> Option<String> {
+    let models = pi_plugin_models::ModelsPlugin::load(
+        pi_plugin_models::ModelsPluginOptions::for_agent_dir(agent_dir),
+    )
+    .ok()?;
+    models
+        .radius_oauth_providers()
+        .into_iter()
+        .find(|(id, _, _)| id.as_str() == provider)
+        .map(|(_, _, base_url)| pi_plugin_gateways::radius::gateway_from_base_url(&base_url))
+}
+
 async fn refresh_credential(
+    agent_dir: &Path,
     provider: &str,
     credential: StoredCredential,
 ) -> Result<StoredCredential, String> {
@@ -503,6 +522,23 @@ async fn refresh_credential(
             "stored {provider} OAuth token expired; run `pi auth login {provider} --oauth`"
         ));
     }
+    let radius_gateway = if provider == "radius"
+        || extra
+            .get("oauthProvider")
+            .and_then(serde_json::Value::as_str)
+            == Some("radius")
+    {
+        configured_radius_gateway(agent_dir, provider)
+            .or_else(|| {
+                extra
+                    .get("gatewayUrl")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            })
+            .or_else(|| (provider == "radius").then(pi_plugin_gateways::radius::radius_gateway_url))
+    } else {
+        configured_radius_gateway(agent_dir, provider)
+    };
     let (access, refresh, expires) = match provider {
         "openai" => {
             let value = pi_plugin_openai::chatgpt_oauth::refresh(
@@ -518,6 +554,10 @@ async fn refresh_credential(
         }
         "kimi-coding" => {
             let value = pi_plugin_gateways::kimi_oauth::refresh(&refresh).await?;
+            (value.access, value.refresh, value.expires)
+        }
+        "meta" => {
+            let value = pi_plugin_gateways::meta_oauth::refresh(&refresh).await?;
             (value.access, value.refresh, value.expires)
         }
         "anthropic" => {
@@ -544,6 +584,14 @@ async fn refresh_credential(
                 "availableModelIds".into(),
                 serde_json::json!(value.available_model_ids),
             );
+            (value.access, value.refresh, value.expires)
+        }
+        _ if radius_gateway.is_some() => {
+            let gateway = radius_gateway.expect("checked Some");
+            let value = pi_plugin_gateways::radius::oauth::refresh(&gateway, &refresh).await?;
+            if let Some(scope) = value.scope {
+                extra.insert("scope".into(), serde_json::Value::String(scope));
+            }
             (value.access, value.refresh, value.expires)
         }
         _ => {

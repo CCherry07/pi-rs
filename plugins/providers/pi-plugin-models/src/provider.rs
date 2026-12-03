@@ -28,6 +28,7 @@ use pi_plugin_openai::{
 };
 #[cfg(test)]
 use pi_provider::ReqwestTransport;
+use pi_provider::pi_messages::{PI_MESSAGES_API, PiMessagesConfig, PiMessagesProvider};
 use pi_provider::{HttpTransport, insert_header};
 
 use crate::config::{PreparedModel, PreparedOverride, PreparedProvider};
@@ -601,6 +602,18 @@ impl Provider for ModelsJsonProvider {
                     )?;
                     provider.stream(request, context, signal).await
                 }
+                PI_MESSAGES_API => {
+                    let config = resolved
+                        .api_key
+                        .map_or_else(
+                            || PiMessagesConfig::without_api_key(base_url),
+                            |api_key| PiMessagesConfig::new(base_url, api_key),
+                        )
+                        .provider_id(self.configured.id.clone());
+                    let provider =
+                        PiMessagesProvider::with_transport(config, Arc::clone(&self.transport))?;
+                    provider.stream(request, context, signal).await
+                }
                 _ => Err(ProviderError::Failure(format!(
                     "provider {} has no implementation for API {api:?}",
                     self.configured.id
@@ -861,6 +874,7 @@ mod tests {
             id: ProviderId::new("custom"),
             name: None,
             api: None,
+            oauth_radius: false,
             base_url: None,
             compat: None,
             api_key: Some("models-json-key".to_string()),
@@ -948,6 +962,7 @@ mod tests {
             id: ProviderId::new("custom-provider"),
             name: None,
             api: Some(ANTHROPIC_MESSAGES_API.to_string()),
+            oauth_radius: false,
             base_url: Some("https://gateway.example/v1".to_string()),
             compat: None,
             api_key: Some("configured-key".to_string()),
@@ -1037,6 +1052,7 @@ mod tests {
             id: ProviderId::new("custom-xai"),
             name: None,
             api: Some(OPENAI_RESPONSES_API.to_string()),
+            oauth_radius: false,
             base_url: Some("https://api.x.ai/v1".to_string()),
             compat: None,
             api_key: Some("xai-key".to_string()),
@@ -1125,6 +1141,7 @@ mod tests {
             id: ProviderId::new("my-google"),
             name: None,
             api: Some(GOOGLE_GENERATIVE_AI_API.to_string()),
+            oauth_radius: false,
             base_url: spec.base_url.clone(),
             compat: None,
             api_key: Some("google-key".to_string()),
@@ -1228,6 +1245,7 @@ mod tests {
                 id: ProviderId::new("custom"),
                 name: None,
                 api: Some(api.to_string()),
+                oauth_radius: false,
                 base_url: Some(base_url.to_string()),
                 compat: None,
                 api_key: Some("provider-secret".to_string()),
@@ -1321,6 +1339,7 @@ mod tests {
             id: ProviderId::new("priced"),
             name: None,
             api: None,
+            oauth_radius: false,
             base_url: None,
             compat: None,
             api_key: None,
@@ -1393,6 +1412,7 @@ mod tests {
             id: ProviderId::new("fixture"),
             name: None,
             api: Some("openai-completions".to_string()),
+            oauth_radius: false,
             base_url: Some("https://fixture.invalid/v1".to_string()),
             compat: None,
             api_key: None,

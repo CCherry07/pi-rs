@@ -319,6 +319,26 @@ impl ModelsPlugin {
             })
             .collect()
     }
+
+    /// Returns `(id, display_name, base_url)` for configured providers using `"oauth": "radius"`.
+    pub fn radius_oauth_providers(&self) -> Vec<(ProviderId, String, String)> {
+        self.providers
+            .iter()
+            .filter_map(|layers| {
+                let effective = match (&layers.file, &layers.extension) {
+                    (Some(file), Some(extension)) => extension.overlay_on(file),
+                    (Some(provider), None) | (None, Some(provider)) => provider.clone(),
+                    (None, None) => layers.base.clone()?,
+                };
+                if !effective.oauth_radius {
+                    return None;
+                }
+                let base_url = effective.base_url?;
+                let name = effective.name.unwrap_or_else(|| effective.id.to_string());
+                Some((effective.id, name, base_url))
+            })
+            .collect()
+    }
 }
 
 #[pi_plugin::provider_plugin]
@@ -924,5 +944,178 @@ mod tests {
         assert!(runtime.reload().await.is_err());
         assert_eq!(runtime.generation(), generation);
         assert!(runtime.has_provider(&ProviderId::new("custom")));
+    }
+
+    #[tokio::test]
+    async fn radius_oauth_and_pi_messages_validate_preserve_gateway_base_urls_and_stream() {
+        use futures::StreamExt;
+
+        #[derive(Default)]
+        struct Capture(std::sync::Mutex<Option<(String, BTreeMap<String, String>)>>);
+
+        #[async_trait::async_trait]
+        impl HttpTransport for Capture {
+            async fn post_json(
+                &self,
+                url: &str,
+                headers: &BTreeMap<String, String>,
+                _body: &Arc<serde_json::value::RawValue>,
+                _signal: pi_core::AbortSignal,
+            ) -> std::result::Result<pi_provider::HttpResponse, pi_provider::TransportError>
+            {
+                *self.0.lock().unwrap() = Some((url.to_string(), headers.clone()));
+                Ok(pi_provider::HttpResponse {
+                    status: 200,
+                    content_type: Some("text/event-stream".into()),
+                    headers: Vec::new(),
+                    body: Box::pin(futures::stream::iter([Ok(
+                        b"data: {\"type\":\"start\",\"partial\":{\"role\":\"assistant\",\"content\":[],\"api\":\"pi-messages\",\"provider\":\"radius-dev\",\"model\":\"custom-rad\",\"usage\":{\"input\":1,\"output\":1,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":2,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"stop\",\"timestamp\":1}}\n\ndata: {\"type\":\"done\",\"reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":[],\"api\":\"pi-messages\",\"provider\":\"radius-dev\",\"model\":\"custom-rad\",\"usage\":{\"input\":1,\"output\":1,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":2,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"stop\",\"timestamp\":1}}\n\n"
+                            .to_vec(),
+                    )])),
+                })
+            }
+        }
+
+        struct BaseRadius(Arc<dyn HttpTransport>);
+        #[pi_plugin::provider_plugin]
+        impl ProviderPlugin for BaseRadius {
+            fn id(&self) -> PluginId {
+                PluginId::new("radius-dev-base")
+            }
+            fn register(&self, context: &mut ProviderRegisterContext<'_>) -> Result<()> {
+                let provider = pi_provider::pi_messages::PiMessagesProvider::with_transport(
+                    pi_provider::pi_messages::PiMessagesConfig::without_api_key(
+                        "https://gateway.radius.example/v1",
+                    )
+                    .provider_id("radius-dev"),
+                    Arc::clone(&self.0),
+                )?;
+                context.register_provider(Arc::new(provider))?;
+                let mut model =
+                    pi_core::ModelSpec::new("radius-dev", "balanced", "Balanced", "pi-messages");
+                model.base_url = Some("https://cluster.radius.example/v1".into());
+                context.register_model(model)?;
+                Ok(())
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("models.json");
+        std::fs::write(
+            &path,
+            serde_json::json!({
+                "providers": {
+                    "radius-dev": {
+                        "oauth": "radius"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let err = ModelsPlugin::load(ModelsPluginOptions::new(&path))
+            .err()
+            .expect("oauth without baseUrl must fail")
+            .to_string();
+        assert!(
+            err.contains("\"baseUrl\" is required when \"oauth\" is set"),
+            "{err}"
+        );
+
+        std::fs::write(
+            &path,
+            serde_json::json!({
+                "providers": {
+                    "radius-dev": {
+                        "name": "Radius Dev",
+                        "baseUrl": "https://gateway.radius.example/v1",
+                        "oauth": "radius",
+                        "apiKey": "rad-secret",
+                        "models": [{ "id": "custom-rad" }]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let transport = Arc::new(Capture::default());
+        let plugin =
+            ModelsPlugin::load_with_transport(ModelsPluginOptions::new(&path), transport.clone())
+                .unwrap();
+        assert_eq!(
+            plugin.radius_oauth_providers(),
+            vec![(
+                ProviderId::new("radius-dev"),
+                "Radius Dev".to_string(),
+                "https://gateway.radius.example/v1".to_string()
+            )]
+        );
+        let (_, _, registries) = RegistriesBuilder::new()
+            .register_plugin_sets(
+                Vec::new(),
+                vec![Arc::new(BaseRadius(transport.clone())), Arc::new(plugin)],
+            )
+            .unwrap();
+        let provider_id = ProviderId::new("radius-dev");
+        let balanced = registries
+            .model(&provider_id, &ModelId::new("balanced"))
+            .unwrap();
+        assert_eq!(
+            balanced.base_url.as_deref(),
+            Some("https://cluster.radius.example/v1")
+        );
+        let custom = registries
+            .model(&provider_id, &ModelId::new("custom-rad"))
+            .unwrap();
+        assert_eq!(custom.api, "pi-messages");
+        assert_eq!(
+            custom.base_url.as_deref(),
+            Some("https://gateway.radius.example/v1")
+        );
+
+        let provider = registries.provider(&provider_id).unwrap();
+        let (_, signal) = pi_core::AbortHandle::new();
+        let mut stream = provider
+            .stream(
+                pi_plugin::ProviderRequest {
+                    model: ModelId::new("custom-rad"),
+                    model_spec: None,
+                    system_prompt: String::new(),
+                    messages: vec![pi_core::Message::User(pi_core::UserMessage::text("hi", 1))],
+                    tools: Vec::new(),
+                    thinking_level: pi_core::ThinkingLevel::Off,
+                    thinking_budgets: None,
+                    max_output_tokens: None,
+                    cache_retention: None,
+                    session_id: None,
+                    headers: BTreeMap::new(),
+                    sampling_params: BTreeMap::new(),
+                },
+                pi_plugin::ProviderCallContext::without_plugins(
+                    directory.path(),
+                    ProviderId::new("radius-dev"),
+                    ModelId::new("custom-rad"),
+                ),
+                signal,
+            )
+            .await
+            .unwrap();
+        let mut events = Vec::new();
+        while let Some(event) = stream.next().await {
+            events.push(event.unwrap());
+        }
+        assert!(
+            matches!(events.last(), Some(pi_core::StreamEvent::Done { .. })),
+            "{events:?}"
+        );
+        let (url, headers) = transport.0.lock().unwrap().clone().unwrap();
+        assert_eq!(url, "https://gateway.radius.example/v1/messages");
+        assert_eq!(
+            headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+                .map(|(_, v)| v.as_str()),
+            Some("Bearer rad-secret")
+        );
     }
 }

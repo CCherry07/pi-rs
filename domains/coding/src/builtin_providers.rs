@@ -26,6 +26,7 @@ pub(crate) struct BuiltinProviderSet {
     codex_transport_options: CodexTransportOptions,
     stored_credentials: std::collections::BTreeMap<String, StoredCredential>,
     openrouter_catalog: Vec<pi_core::ModelSpec>,
+    radius_catalogs: std::collections::BTreeMap<String, (String, String, Vec<pi_core::ModelSpec>)>,
     models_snapshot: Option<pi_plugin_models::ModelsPlugin>,
     provider_config: OpenAiCompatibleConfig,
     stored_anthropic: Option<StoredCredential>,
@@ -73,7 +74,103 @@ impl BuiltinProviderSet {
                     path: config.agent_dir.join("models.json"),
                 });
         }
+        for message in providers.refresh_radius_catalogs(config).await {
+            config
+                .settings_diagnostics
+                .push(pi_runtime::ResourceDiagnostic {
+                    kind: pi_runtime::DiagnosticKind::Warning,
+                    message,
+                    path: config.agent_dir.join("models.json"),
+                });
+        }
         Ok(providers)
+    }
+
+    async fn refresh_radius_catalogs(&mut self, config: &Config) -> Vec<String> {
+        use pi_provider::CredentialSource;
+
+        let offline = config.offline
+            || std::env::var("PI_OFFLINE").is_ok_and(|value| {
+                value == "1"
+                    || value.eq_ignore_ascii_case("true")
+                    || value.eq_ignore_ascii_case("yes")
+            });
+        let models = self
+            .models_snapshot
+            .as_ref()
+            .expect("catalog refresh follows model snapshot preparation")
+            .clone();
+        for (id, name, base_url) in models.radius_oauth_providers() {
+            let gateway = pi_plugin_gateways::radius::gateway_from_base_url(&base_url);
+            let legacy = legacy_radius_gateway_config(&self.stored_credentials, id.as_str());
+            let initial = pi_plugin_gateways::radius::initial_radius_models(
+                &config.agent_dir,
+                id.as_str(),
+                &gateway,
+                legacy.as_ref(),
+            );
+            self.radius_catalogs
+                .insert(id.to_string(), (name, gateway, initial));
+        }
+
+        let (_, signal) = pi_core::AbortHandle::new();
+        let mut warnings = Vec::new();
+        let entries = self
+            .radius_catalogs
+            .iter()
+            .map(|(id, (name, gateway, _))| (id.clone(), name.clone(), gateway.clone()))
+            .collect::<Vec<_>>();
+        for (id, name, gateway) in entries {
+            let route = match models
+                .catalog_request_config(&pi_core::ProviderId::new(&id), &signal)
+                .await
+            {
+                Ok(route) => route,
+                Err(error) => {
+                    warnings.push(error);
+                    continue;
+                }
+            };
+            let key = match route.api_key {
+                Some(key) => Some(key),
+                None => match StoredCredentialSource::new(
+                    &config.agent_dir,
+                    &id,
+                    selected_api_key(config, &id),
+                    vec![("RADIUS_API_KEY".into(), pi_provider::CredentialKind::ApiKey)],
+                )
+                .resolve(&signal)
+                .await
+                {
+                    Ok(cred) => cred.map(|value| value.secret),
+                    Err(error) => {
+                        warnings.push(error.to_string());
+                        continue;
+                    }
+                },
+            };
+            let legacy = legacy_radius_gateway_config(&self.stored_credentials, &id);
+            match pi_plugin_gateways::radius::refresh_radius_catalog(
+                pi_plugin_gateways::radius::RadiusCatalogRefresh {
+                    agent_dir: &config.agent_dir,
+                    provider_id: &id,
+                    gateway: &gateway,
+                    api_key: key.as_deref(),
+                    headers: &route.headers,
+                    proxy: config.runtime_settings.http_proxy.as_deref(),
+                    offline,
+                    legacy_gateway_config: legacy.as_ref(),
+                },
+            )
+            .await
+            {
+                Ok(refreshed) => {
+                    self.radius_catalogs.insert(id, (name, gateway, refreshed));
+                }
+                Err(error) => warnings.push(error),
+            }
+        }
+        warnings
     }
 
     async fn refresh_openrouter(&mut self, config: &Config) -> Result<(), String> {
@@ -183,15 +280,44 @@ impl BuiltinProviderSet {
                 .map(CodexCredentials::from_access_token)
                 .unwrap_or_else(CodexCredentials::discover)
         });
+        let stored_credentials =
+            crate::credentials::read_credentials(&config.agent_dir.join("auth.json"))
+                .map_err(RuntimeError::Build)?;
+        let mut radius_catalogs = std::collections::BTreeMap::new();
+        let default_gateway = pi_plugin_gateways::radius::radius_gateway_url();
+        let default_legacy = legacy_radius_gateway_config(&stored_credentials, "radius");
+        let default_models = pi_plugin_gateways::radius::initial_radius_models(
+            &config.agent_dir,
+            "radius",
+            &default_gateway,
+            default_legacy.as_ref(),
+        );
+        radius_catalogs.insert(
+            "radius".to_owned(),
+            ("Radius".to_owned(), default_gateway, default_models),
+        );
+        if let Ok(models_file) = pi_plugin_models::ModelsPlugin::load(
+            pi_plugin_models::ModelsPluginOptions::for_agent_dir(&config.agent_dir),
+        ) {
+            for (id, name, base_url) in models_file.radius_oauth_providers() {
+                let gateway = pi_plugin_gateways::radius::gateway_from_base_url(&base_url);
+                let legacy = legacy_radius_gateway_config(&stored_credentials, id.as_str());
+                let initial = pi_plugin_gateways::radius::initial_radius_models(
+                    &config.agent_dir,
+                    id.as_str(),
+                    &gateway,
+                    legacy.as_ref(),
+                );
+                radius_catalogs.insert(id.to_string(), (name, gateway, initial));
+            }
+        }
         Ok(Self {
             transport,
             codex_transport_options,
             openrouter_catalog: pi_plugin_openrouter::openrouter_models(),
+            radius_catalogs,
             models_snapshot: None,
-            stored_credentials: crate::credentials::read_credentials(
-                &config.agent_dir.join("auth.json"),
-            )
-            .map_err(RuntimeError::Build)?,
+            stored_credentials,
             provider_config,
             stored_anthropic,
             stored_google,
@@ -222,11 +348,17 @@ impl BuiltinProviderSet {
             ("openrouter".to_owned(), vec!["OPENROUTER_API_KEY"]),
             ("github-copilot".to_owned(), vec!["COPILOT_GITHUB_TOKEN"]),
             ("typesafe".to_owned(), vec!["TYPESAFE_API_KEY"]),
+            ("radius".to_owned(), vec!["RADIUS_API_KEY"]),
             (
                 "cloudflare-workers-ai".to_owned(),
                 vec!["CLOUDFLARE_API_KEY", "CLOUDFLARE_API_TOKEN"],
             ),
         ]);
+        for id in self.radius_catalogs.keys() {
+            environments
+                .entry(id.clone())
+                .or_insert_with(|| vec!["RADIUS_API_KEY"]);
+        }
         for id in self.stored_credentials.keys() {
             environments.entry(id.clone()).or_default();
         }
@@ -288,6 +420,7 @@ impl BuiltinProviderSet {
             codex_credentials,
             stored_credentials,
             openrouter_catalog,
+            radius_catalogs,
             ..
         } = self;
         let codex_source = StoredCredentialSource::builtin(
@@ -398,9 +531,11 @@ impl BuiltinProviderSet {
                 | "openrouter"
                 | "openai"
                 | "azure"
-        ) || pi_plugin_gateways::gateway_definitions()
-            .iter()
-            .any(|definition| definition.id == config.provider)
+                | "radius"
+        ) || radius_catalogs.contains_key(&config.provider)
+            || pi_plugin_gateways::gateway_definitions()
+                .iter()
+                .any(|definition| definition.id == config.provider)
         {
             builder
         } else {
@@ -689,6 +824,46 @@ impl BuiltinProviderSet {
                 )
             });
         }
+        for (id, (name, gateway, models)) in radius_catalogs {
+            let initial_key = selected_api_key(config, &id)
+                .or_else(|| {
+                    std::env::var("RADIUS_API_KEY")
+                        .ok()
+                        .filter(|value| !value.trim().is_empty())
+                })
+                .or_else(|| {
+                    stored_credentials
+                        .get(&id)
+                        .and_then(StoredCredential::secret)
+                        .map(str::to_owned)
+                });
+            let source: Arc<dyn pi_provider::CredentialSource> =
+                Arc::new(StoredCredentialSource::new(
+                    &config.agent_dir,
+                    &id,
+                    selected_api_key(config, &id),
+                    vec![("RADIUS_API_KEY".into(), pi_provider::CredentialKind::ApiKey)],
+                ));
+            let transport = Arc::clone(&transport);
+            builder = builder.try_provider_plugin_factory(move || {
+                pi_plugin_gateways::radius::RadiusPlugin::new_with_transport(
+                    id.clone(),
+                    name.clone(),
+                    &gateway,
+                    initial_key.clone(),
+                    models.clone(),
+                    Arc::clone(&transport),
+                )
+                .map(|plugin| {
+                    plugin.with_credential_source(
+                        name.clone(),
+                        gateway.clone(),
+                        Arc::clone(&source),
+                        Arc::clone(&transport),
+                    )
+                })
+            });
+        }
         let explicit_token = selected_api_key(config, "amazon-bedrock");
         builder.try_provider_plugin_factory(move || {
             let token = explicit_token.clone().or_else(|| {
@@ -728,6 +903,16 @@ fn selected_api_key(config: &Config, provider: &str) -> Option<String> {
     (config.provider == provider)
         .then(|| config.api_key.clone())
         .flatten()
+}
+
+fn legacy_radius_gateway_config(
+    stored: &std::collections::BTreeMap<String, StoredCredential>,
+    provider: &str,
+) -> Option<serde_json::Value> {
+    let Some(StoredCredential::Oauth { extra, .. }) = stored.get(provider) else {
+        return None;
+    };
+    extra.get("gatewayConfig").cloned()
 }
 
 #[cfg(test)]
@@ -823,6 +1008,7 @@ mod tests {
                         "OPENROUTER_API_KEY",
                         "COPILOT_GITHUB_TOKEN",
                         "AWS_BEARER_TOKEN_BEDROCK",
+                        "RADIUS_API_KEY",
                     ] {
                         command.env(name, "environment-key");
                     }
@@ -847,6 +1033,7 @@ mod tests {
             ("azure-openai-responses", "api-key"),
             ("openrouter", "Authorization"),
             ("github-copilot", "Authorization"),
+            ("radius", "Authorization"),
             ("amazon-bedrock", "Authorization"),
         ];
         let mut credentials = providers
@@ -930,6 +1117,7 @@ mod tests {
                         .iter()
                         .map(|definition| format!("{}-provider", definition.id)),
                 );
+                expected.push("radius-provider".into());
                 expected.push("amazon-bedrock-provider".into());
                 for reload in [false, true] {
                     if reload {
@@ -1053,5 +1241,114 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn custom_radius_oauth_provider_refreshes_catalog_and_pkce_matches_rfc7636() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        assert_eq!(
+            crate::pkce_s256_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway = format!("http://{}", listener.local_addr().unwrap());
+        let gateway_v1 = format!("{gateway}/v1");
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer = [0u8; 4096];
+            let count = socket.read(&mut buffer).await.unwrap();
+            let request = String::from_utf8_lossy(&buffer[..count]);
+            assert!(request.starts_with("GET /v1/config "));
+            assert!(
+                request
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer rad-oauth-token")
+            );
+            let body = json!({
+                "baseUrl": gateway_v1,
+                "models": [{
+                    "id": "org-balanced",
+                    "name": "Org Balanced",
+                    "reasoning": true,
+                    "input": ["text"],
+                    "cost": {"input": 1.0, "output": 2.0, "cacheRead": 0.1, "cacheWrite": 0.0},
+                    "contextWindow": 200000,
+                    "maxTokens": 16000
+                }]
+            })
+            .to_string();
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        });
+
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("models.json"),
+            json!({
+                "providers": {
+                    "radius-org": {
+                        "name": "Radius Org",
+                        "baseUrl": format!("{gateway}/v1"),
+                        "oauth": "radius"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            directory.path().join("auth.json"),
+            json!({
+                "radius-org": {
+                    "type": "oauth",
+                    "access": "rad-oauth-token",
+                    "refresh": "rad-refresh-token",
+                    "expires": 9_007_199_254_740_991_u64,
+                    "oauthProvider": "radius",
+                    "gatewayUrl": gateway
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut config = Config::new(directory.path().into(), directory.path().into());
+        let prepared = BuiltinProviderSet::prepare_with_catalog(&mut config, None)
+            .await
+            .unwrap();
+        let models = prepared.models_snapshot().unwrap();
+        let runtime = prepared
+            .register(
+                PiRuntime::builder().agent_options(pi_agent::AgentOptions {
+                    provider_id: ProviderId::new("radius-org"),
+                    model_id: pi_core::ModelId::new("org-balanced"),
+                    ..pi_agent::AgentOptions::default()
+                }),
+                &config,
+            )
+            .provider_plugin(models)
+            .build()
+            .unwrap();
+
+        server.await.unwrap();
+        let spec = runtime
+            .model(
+                &ProviderId::new("radius-org"),
+                &pi_core::ModelId::new("org-balanced"),
+            )
+            .expect("dynamic Radius model registered");
+        assert_eq!(spec.api, "pi-messages");
+        assert!(runtime.provider_is_available(&ProviderId::new("radius-org")));
+        assert!(directory.path().join("models-store.json").exists());
     }
 }

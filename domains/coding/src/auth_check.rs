@@ -149,8 +149,13 @@ async fn check_inner(
             .then(|| config.api_key.clone())
             .flatten();
     }
+    let is_radius = provider.as_str() == "radius"
+        || models
+            .radius_oauth_providers()
+            .iter()
+            .any(|(id, _, _)| id == &provider);
     if credential.is_none()
-        && let Some((secret, kind)) = environment_credential(provider.as_str())
+        && let Some((secret, kind)) = environment_credential(provider.as_str(), is_radius)
     {
         credential = Some(secret);
         auth_type = kind;
@@ -251,7 +256,7 @@ fn select_provider(
     Ok(runtime.agent().state().provider_id)
 }
 
-fn environment_credential(provider: &str) -> Option<(String, &'static str)> {
+fn environment_credential(provider: &str, is_radius: bool) -> Option<(String, &'static str)> {
     let names: &[&str] = match provider {
         "openai" | "openai-compatible" => &["OPENAI_API_KEY"],
         "anthropic" => &[
@@ -267,6 +272,8 @@ fn environment_credential(provider: &str) -> Option<(String, &'static str)> {
         "openrouter" => &["OPENROUTER_API_KEY"],
         "github-copilot" => &["COPILOT_GITHUB_TOKEN"],
         "amazon-bedrock" => &["AWS_BEARER_TOKEN_BEDROCK"],
+        "radius" => &["RADIUS_API_KEY"],
+        _ if is_radius => &["RADIUS_API_KEY"],
         _ => &[],
     };
     names

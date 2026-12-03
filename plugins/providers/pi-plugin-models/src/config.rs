@@ -22,6 +22,7 @@ const GOOGLE_VERTEX_API: &str = "google-vertex";
 const MISTRAL_CONVERSATIONS_API: &str = "mistral-conversations";
 const AZURE_OPENAI_RESPONSES_API: &str = "azure-openai-responses";
 const BEDROCK_CONVERSE_STREAM_API: &str = "bedrock-converse-stream";
+const PI_MESSAGES_API: &str = "pi-messages";
 
 type ConfigSamplingParamsByThinkingLevel = BTreeMap<String, BTreeMap<String, Value>>;
 
@@ -30,6 +31,7 @@ pub(crate) struct PreparedProvider {
     pub id: ProviderId,
     pub name: Option<String>,
     pub api: Option<String>,
+    pub oauth_radius: bool,
     pub base_url: Option<String>,
     pub compat: Option<Value>,
     pub api_key: Option<String>,
@@ -851,6 +853,7 @@ impl PreparedProvider {
         if overlay.auth_header.is_none() {
             overlay.auth_header = lower.auth_header;
         }
+        overlay.oauth_radius = overlay.oauth_radius || lower.oauth_radius;
         overlay
     }
 
@@ -882,7 +885,9 @@ impl PreparedProvider {
             .iter()
             .cloned()
             .map(|mut model| {
-                if let Some(base_url) = &self.base_url {
+                if !self.oauth_radius
+                    && let Some(base_url) = &self.base_url
+                {
                     model.spec.base_url = Some(base_url.clone());
                 }
                 model.spec.compat =
@@ -1007,14 +1012,16 @@ impl ProviderDefinition {
         composition: ProviderModelComposition,
     ) -> Result<PreparedProvider, String> {
         let provider = self;
-        if provider.oauth.is_some() {
+        let oauth_radius = provider.oauth.is_some();
+        if oauth_radius && provider.base_url.is_none() {
             return Err(format!(
-                "provider {id}: oauth \"radius\" is not supported by pi-plugin-models yet"
+                "provider {id}: \"baseUrl\" is required when \"oauth\" is set"
             ));
         }
         let has_models = provider.models.is_some();
         if composition == ProviderModelComposition::Upsert
             && !has_models
+            && !oauth_radius
             && provider.base_url.is_none()
             && provider.api_key.is_none()
             && provider.api.is_none()
@@ -1028,11 +1035,11 @@ impl ProviderDefinition {
             ));
         }
 
-        let provider_api = provider
-            .api
-            .as_deref()
-            .map(|api| normalize_api(&id, None, api))
-            .transpose()?;
+        let provider_api = match provider.api.as_deref() {
+            Some(api) => Some(normalize_api(&id, None, api)?),
+            None if oauth_radius => Some(PI_MESSAGES_API.to_string()),
+            None => None,
+        };
         let provider_compat = provider.compat.clone();
         let definitions = provider.models.unwrap_or_default();
         let mut seen = HashSet::new();
@@ -1064,6 +1071,7 @@ impl ProviderDefinition {
             id: provider_id,
             name: provider.name,
             api: provider_api,
+            oauth_radius,
             base_url: provider.base_url,
             compat: provider_compat,
             api_key: provider.api_key,
@@ -1212,6 +1220,7 @@ fn normalize_api(provider: &str, model: Option<&str>, api: &str) -> Result<Strin
         MISTRAL_CONVERSATIONS_API => MISTRAL_CONVERSATIONS_API,
         AZURE_OPENAI_RESPONSES_API => AZURE_OPENAI_RESPONSES_API,
         BEDROCK_CONVERSE_STREAM_API => BEDROCK_CONVERSE_STREAM_API,
+        PI_MESSAGES_API => PI_MESSAGES_API,
         "typesafe-system-one"
         | "cloudflare-workers-ai-system-one"
         | "openai-decisions"
@@ -1223,7 +1232,7 @@ fn normalize_api(provider: &str, model: Option<&str>, api: &str) -> Result<Strin
                 |model| format!("provider {provider}, model {model}"),
             );
             return Err(format!(
-                "{target}: unsupported api {other:?}; this build supports openai-completions, openai-responses, azure-openai-responses, mistral-conversations, anthropic-messages, google-generative-ai, google-vertex, and bedrock-converse-stream"
+                "{target}: unsupported api {other:?}; this build supports openai-completions, openai-responses, azure-openai-responses, mistral-conversations, anthropic-messages, google-generative-ai, google-vertex, bedrock-converse-stream, and pi-messages"
             ));
         }
     };

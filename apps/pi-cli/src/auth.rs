@@ -20,7 +20,7 @@ pub(crate) fn login_provider_catalog(agent_dir: &Path) -> Result<Vec<AuthProvide
     Ok(provider_catalog(agent_dir)?
         .into_iter()
         .map(|id| AuthProviderInfo {
-            supports_oauth: oauth_supported(&id),
+            supports_oauth: oauth_supported_in(agent_dir, &id),
             stored_kind: credentials.get(&id).map(StoredCredential::kind),
             id,
         })
@@ -31,7 +31,7 @@ pub(crate) fn logout_provider_catalog(agent_dir: &Path) -> Result<Vec<AuthProvid
     Ok(read_credentials(&agent_dir.join("auth.json"))?
         .into_iter()
         .map(|(id, credential)| AuthProviderInfo {
-            supports_oauth: oauth_supported(&id),
+            supports_oauth: oauth_supported_in(agent_dir, &id),
             stored_kind: Some(credential.kind()),
             id,
         })
@@ -53,6 +53,7 @@ pub(crate) async fn run(agent_dir: &Path, command: &AuthCommand) -> Result<(), S
             expires,
         } => {
             let provider = select_provider(agent_dir, provider.as_deref())?;
+            let radius_gateway = radius_oauth_gateway(agent_dir, &provider);
             if *oauth {
                 let credential = match provider.as_str() {
                     "xai" => run_xai_oauth().await?,
@@ -60,8 +61,11 @@ pub(crate) async fn run(agent_dir: &Path, command: &AuthCommand) -> Result<(), S
                     "openai-codex" => run_openai_oauth().await?,
                     "openai" => run_chatgpt_oauth(agent_dir).await?,
                     "kimi-coding" => run_kimi_oauth().await?,
+                    "meta" => run_meta_oauth().await?,
+                    "radius" => run_radius_oauth(agent_dir, &provider).await?,
                     "github-copilot" => run_github_copilot_oauth().await?,
                     "openrouter" => run_openrouter_oauth().await?,
+                    _ if radius_gateway.is_some() => run_radius_oauth(agent_dir, &provider).await?,
                     _ => {
                         return Err(format!(
                             "provider {provider:?} does not support browser/device OAuth"
@@ -74,7 +78,7 @@ pub(crate) async fn run(agent_dir: &Path, command: &AuthCommand) -> Result<(), S
                 println!("OAuth login successful for {provider}.");
                 return Ok(());
             }
-            if *oauth_token && !oauth_supported(&provider) {
+            if *oauth_token && !oauth_supported_in(agent_dir, &provider) {
                 return Err(format!(
                     "provider {provider:?} does not support stored OAuth tokens"
                 ));
@@ -100,7 +104,7 @@ pub(crate) async fn run(agent_dir: &Path, command: &AuthCommand) -> Result<(), S
                 }
             }
             let use_oauth = if !*api_key && !*oauth_token && token.is_none() {
-                select_auth_type(&provider)?
+                select_auth_type(agent_dir, &provider)?
             } else {
                 false
             };
@@ -111,8 +115,11 @@ pub(crate) async fn run(agent_dir: &Path, command: &AuthCommand) -> Result<(), S
                     "openai-codex" => run_openai_oauth().await?,
                     "openai" => run_chatgpt_oauth(agent_dir).await?,
                     "kimi-coding" => run_kimi_oauth().await?,
+                    "meta" => run_meta_oauth().await?,
+                    "radius" => run_radius_oauth(agent_dir, &provider).await?,
                     "github-copilot" => run_github_copilot_oauth().await?,
                     "openrouter" => run_openrouter_oauth().await?,
+                    _ if radius_gateway.is_some() => run_radius_oauth(agent_dir, &provider).await?,
                     _ => unreachable!("OAuth support checked by select_auth_type"),
                 };
                 modify_credentials(agent_dir, |credentials| {
@@ -145,11 +152,19 @@ pub(crate) async fn run(agent_dir: &Path, command: &AuthCommand) -> Result<(), S
                 return Err("credential cannot be empty".to_string());
             }
             let credential = if *oauth_token {
+                let mut extra = BTreeMap::new();
+                if provider == "radius" || radius_gateway.is_some() {
+                    let gateway = radius_gateway
+                        .map(|(_, gw)| gw)
+                        .unwrap_or_else(pi_coding::radius::radius_gateway_url);
+                    extra.insert("oauthProvider".into(), serde_json::json!("radius"));
+                    extra.insert("gatewayUrl".into(), serde_json::json!(gateway));
+                }
                 StoredCredential::Oauth {
                     access: secret,
                     refresh: refresh_token.clone().unwrap_or_default(),
                     expires: expires.unwrap_or(0.0),
-                    extra: BTreeMap::new(),
+                    extra,
                 }
             } else {
                 let _ = api_key;
@@ -491,7 +506,7 @@ fn select_provider(agent_dir: &Path, requested: Option<&str>) -> Result<String, 
         let methods = match provider.as_str() {
             "amazon-bedrock" => "AWS credentials or bearer token",
             "google-vertex" => "API key, ADC, or service account",
-            _ if oauth_supported(provider) => "OAuth or API key",
+            _ if oauth_supported_in(agent_dir, provider) => "OAuth or API key",
             _ => "API key",
         };
         println!("  {}) {provider} ({methods})", index + 1);
@@ -520,6 +535,7 @@ fn provider_catalog(agent_dir: &Path) -> Result<Vec<String>, String> {
         "azure",
         "openai-compatible",
         "openrouter",
+        "radius",
         "xai",
     ]
     .into_iter()
@@ -547,8 +563,8 @@ fn provider_catalog(agent_dir: &Path) -> Result<Vec<String>, String> {
     Ok(providers)
 }
 
-fn select_auth_type(provider: &str) -> Result<bool, String> {
-    if !oauth_supported(provider) {
+fn select_auth_type(agent_dir: &Path, provider: &str) -> Result<bool, String> {
+    if !oauth_supported_in(agent_dir, provider) {
         return Ok(false);
     }
     println!(
@@ -571,7 +587,25 @@ fn oauth_supported(provider: &str) -> bool {
             | "xai"
             | "openai"
             | "kimi-coding"
+            | "meta"
+            | "radius"
     )
+}
+
+fn radius_oauth_gateway(agent_dir: &Path, provider: &str) -> Option<(String, String)> {
+    let models = pi_plugin_models::ModelsPlugin::load(
+        pi_plugin_models::ModelsPluginOptions::for_agent_dir(agent_dir),
+    )
+    .ok()?;
+    models
+        .radius_oauth_providers()
+        .into_iter()
+        .find(|(id, _, _)| id.as_str() == provider)
+        .map(|(_, name, base_url)| (name, pi_coding::radius::gateway_from_base_url(&base_url)))
+}
+
+fn oauth_supported_in(agent_dir: &Path, provider: &str) -> bool {
+    oauth_supported(provider) || radius_oauth_gateway(agent_dir, provider).is_some()
 }
 
 fn prompt_line(prompt: &str) -> Result<String, String> {
@@ -640,6 +674,249 @@ async fn run_kimi_oauth() -> Result<StoredCredential, String> {
         expires: value.expires as f64,
         extra: BTreeMap::new(),
     })
+}
+
+async fn run_meta_oauth() -> Result<StoredCredential, String> {
+    let device = pi_coding::meta_oauth::start().await?;
+    println!(
+        "Open this URL to sign in with Meta:\n{}\nVerification code: {}",
+        device.verification_uri, device.user_code
+    );
+    if let Err(error) = open_browser(&device.verification_uri) {
+        eprintln!("Could not open browser: {error}");
+    }
+    println!("Waiting for authorization and enabling Meta Model API access...");
+    let value = pi_coding::meta_oauth::poll(&device).await?;
+    Ok(StoredCredential::Oauth {
+        access: value.access,
+        refresh: value.refresh,
+        expires: value.expires as f64,
+        extra: BTreeMap::new(),
+    })
+}
+
+async fn run_radius_oauth(agent_dir: &Path, provider: &str) -> Result<StoredCredential, String> {
+    let (display_name, gateway) = radius_oauth_gateway(agent_dir, provider).unwrap_or_else(|| {
+        (
+            "Radius".to_string(),
+            pi_coding::radius::radius_gateway_url(),
+        )
+    });
+    let use_browser = if std::io::stdin().is_terminal() {
+        println!(
+            "Sign in to {display_name}:\n  1) Sign in with browser (recommended)\n  2) Sign in with device code (when signing in from another device)"
+        );
+        match prompt_line("Authentication number [1]: ")?.as_str() {
+            "" | "1" | "browser" => true,
+            "2" | "device" | "device-code" => false,
+            other => {
+                return Err(format!("unknown {display_name} sign-in method {other:?}"));
+            }
+        }
+    } else {
+        false
+    };
+
+    let value = if use_browser {
+        run_radius_browser_oauth(&display_name, &gateway).await?
+    } else {
+        run_radius_device_oauth(&display_name, &gateway).await?
+    };
+
+    let mut extra = BTreeMap::from([
+        ("oauthProvider".into(), serde_json::json!("radius")),
+        ("gatewayUrl".into(), serde_json::json!(gateway)),
+    ]);
+    if let Some(scope) = value.scope {
+        extra.insert("scope".into(), serde_json::json!(scope));
+    }
+    Ok(StoredCredential::Oauth {
+        access: value.access,
+        refresh: value.refresh,
+        expires: value.expires as f64,
+        extra,
+    })
+}
+
+async fn run_radius_device_oauth(
+    display_name: &str,
+    gateway: &str,
+) -> Result<pi_coding::radius::oauth::Credential, String> {
+    let device = pi_coding::radius::oauth::start_device_authorization(gateway).await?;
+    println!(
+        "Open this URL to sign in to {display_name}:\n{}\nVerification code: {}",
+        device.verification_uri, device.user_code
+    );
+    if let Err(error) = open_browser(&device.verification_uri) {
+        eprintln!("Could not open browser: {error}");
+    }
+    pi_coding::radius::oauth::poll_device_authorization(&device).await
+}
+
+async fn run_radius_browser_oauth(
+    display_name: &str,
+    gateway: &str,
+) -> Result<pi_coding::radius::oauth::Credential, String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let authorization_endpoint =
+        pi_coding::radius::oauth::discover_authorization_endpoint(gateway).await?;
+    let verifier = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let challenge = pi_coding::pkce_s256_challenge(&verifier);
+    let state = uuid::Uuid::new_v4().to_string();
+    let listener = tokio::net::TcpListener::bind((
+        pi_coding::radius::RADIUS_CALLBACK_HOST,
+        pi_coding::radius::RADIUS_CALLBACK_PORT,
+    ))
+    .await
+    .map_err(|error| {
+        format!(
+            "failed to bind Radius OAuth callback listener on {}:{}: {error} (try device-code sign-in instead)",
+            pi_coding::radius::RADIUS_CALLBACK_HOST,
+            pi_coding::radius::RADIUS_CALLBACK_PORT
+        )
+    })?;
+    let authorize_url = pi_coding::radius::oauth::build_authorization_url(
+        &authorization_endpoint,
+        pi_coding::radius::RADIUS_REDIRECT_URI,
+        &challenge,
+        &state,
+    )?;
+    println!(
+        "Listening for OAuth callback on {}\nOpen this URL to sign in to {display_name}:\n{authorize_url}",
+        pi_coding::radius::RADIUS_REDIRECT_URI
+    );
+    if let Err(error) = open_browser(&authorize_url) {
+        eprintln!("Could not open browser: {error}");
+    }
+
+    tokio::time::timeout(std::time::Duration::from_secs(300), async {
+        loop {
+            let (mut socket, _) = listener
+                .accept()
+                .await
+                .map_err(|error| format!("OAuth callback accept failed: {error}"))?;
+            let mut buffer = [0u8; 8192];
+            let count = socket
+                .read(&mut buffer)
+                .await
+                .map_err(|error| format!("OAuth callback read failed: {error}"))?;
+            if count == 0 {
+                continue;
+            }
+            let request = String::from_utf8_lossy(&buffer[..count]);
+            let Some(request_line) = request.lines().next() else {
+                continue;
+            };
+            let mut parts = request_line.split_whitespace();
+            let method = parts.next().unwrap_or("");
+            let target = parts.next().unwrap_or("/");
+            if method != "GET" {
+                let _ = write_callback_html(
+                    &mut socket,
+                    "405 Method Not Allowed",
+                    "Method not allowed.",
+                )
+                .await;
+                continue;
+            }
+            let Ok(parsed) = url::Url::parse(&format!("http://localhost{target}")) else {
+                let _ =
+                    write_callback_html(&mut socket, "400 Bad Request", "Invalid callback URL.")
+                        .await;
+                continue;
+            };
+            if parsed.path() != pi_coding::radius::RADIUS_CALLBACK_PATH {
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                continue;
+            }
+            let params: BTreeMap<String, String> = parsed.query_pairs().into_owned().collect();
+            if let Some(error) = params.get("error") {
+                let description = params
+                    .get("error_description")
+                    .map(String::as_str)
+                    .unwrap_or(error.as_str());
+                let _ = write_callback_html(
+                    &mut socket,
+                    "400 Bad Request",
+                    "Authentication failed. You can close this window.",
+                )
+                .await;
+                return Err(format!("Radius OAuth authorization failed: {description}"));
+            }
+            if params.get("state").map(String::as_str) != Some(state.as_str()) {
+                let _ = write_callback_html(
+                    &mut socket,
+                    "400 Bad Request",
+                    "Invalid OAuth state. You can close this window.",
+                )
+                .await;
+                return Err("Radius OAuth callback state mismatch".to_string());
+            }
+            let Some(code) = params.get("code").filter(|code| !code.is_empty()) else {
+                let _ = write_callback_html(
+                    &mut socket,
+                    "400 Bad Request",
+                    "Missing authorization code. You can close this window.",
+                )
+                .await;
+                return Err("Radius OAuth callback missing authorization code".to_string());
+            };
+            match pi_coding::radius::oauth::exchange_authorization_code(
+                gateway,
+                pi_coding::radius::RADIUS_REDIRECT_URI,
+                code,
+                &verifier,
+            )
+            .await
+            {
+                Ok(credential) => {
+                    let _ = write_callback_html(
+                        &mut socket,
+                        "200 OK",
+                        "Authentication complete. You can close this window and return to pi.",
+                    )
+                    .await;
+                    return Ok(credential);
+                }
+                Err(error) => {
+                    let _ = write_callback_html(
+                        &mut socket,
+                        "500 Internal Server Error",
+                        "Token exchange failed. You can close this window.",
+                    )
+                    .await;
+                    return Err(error);
+                }
+            }
+        }
+    })
+    .await
+    .map_err(|_| "Radius OAuth callback timed out.".to_string())?
+}
+
+async fn write_callback_html(
+    socket: &mut tokio::net::TcpStream,
+    status: &str,
+    message: &str,
+) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let body = format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>Pi OAuth</title></head><body><p>{message}</p></body></html>"
+    );
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    socket.write_all(response.as_bytes()).await
 }
 
 fn run_cloudflare_auth(provider: &str) -> Result<StoredCredential, String> {
@@ -823,6 +1100,71 @@ mod tests {
             read_stored_credential(directory.path(), "xai")
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn meta_radius_and_custom_radius_oauth_providers_expose_oauth_surfaces() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("models.json"),
+            r#"{
+              "providers": {
+                "radius-staging": {
+                  "name": "Radius Staging",
+                  "baseUrl": "https://staging.radius.example/v1",
+                  "oauth": "radius"
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+
+        let catalog = login_provider_catalog(directory.path()).unwrap();
+        for id in [
+            "meta",
+            "radius",
+            "radius-staging",
+            "qwen-token-plan-individual-cn",
+        ] {
+            assert!(
+                catalog.iter().any(|entry| entry.id == id),
+                "missing provider {id} in login catalog"
+            );
+        }
+        for id in ["meta", "radius", "radius-staging"] {
+            assert!(
+                catalog
+                    .iter()
+                    .find(|entry| entry.id == id)
+                    .unwrap()
+                    .supports_oauth,
+                "{id} should support OAuth"
+            );
+        }
+
+        run(
+            directory.path(),
+            &AuthCommand::Login {
+                provider: Some("radius-staging".to_string()),
+                api_key: false,
+                oauth: false,
+                oauth_token: true,
+                token: Some("rad-access".to_string()),
+                refresh_token: Some("rad-refresh".to_string()),
+                expires: Some(1_000_000.0),
+            },
+        )
+        .await
+        .unwrap();
+        let stored = read_stored_credential(directory.path(), "radius-staging")
+            .unwrap()
+            .unwrap();
+        assert!(stored.is_oauth());
+        assert_eq!(stored.extra_string("oauthProvider"), Some("radius"));
+        assert_eq!(
+            stored.extra_string("gatewayUrl"),
+            Some("https://staging.radius.example")
         );
     }
 }

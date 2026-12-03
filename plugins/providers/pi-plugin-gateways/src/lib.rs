@@ -15,6 +15,8 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
 pub mod kimi_oauth;
+pub mod meta_oauth;
+pub mod radius;
 
 #[derive(Clone, Deserialize)]
 pub struct GatewayDefinition {
@@ -453,6 +455,8 @@ mod tests {
             "moonshotai",
             "minimax",
             "qwen-token-plan",
+            "qwen-token-plan-individual-cn",
+            "meta",
             "zai",
             "cloudflare-ai-gateway",
             "kimi-coding",

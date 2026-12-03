@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 LEGACY = ROOT / "legacy/pi"
 SOURCE = LEGACY / "packages/ai/src/providers/data"
 TARGET = ROOT / "plugins/providers/pi-plugin-models/src/data/specialized.json"
-ORACLE_HEAD = "0ab23c37b074252d04e31f5cfb99491f0613fb80"
+ORACLE_HEAD = "2126569de40d5595dd3f41f7af126001f04c1de0"
 PROVIDER_NAMES = {
     "cloudflare-workers-ai": "Cloudflare Workers AI",
     "openai": "OpenAI",

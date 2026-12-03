@@ -8,10 +8,39 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / 'legacy/pi/packages/ai/src/providers'
 FIELDS = set('provider id name api baseUrl reasoning input inputLimits cost contextWindow maxTokens thinkingLevelMap samplingParams compat'.split())
 SPECIAL = {'anthropic', 'openai-codex', 'openai', 'google', 'google-vertex', 'mistral', 'azure', 'openrouter', 'github-copilot', 'amazon-bedrock', 'xai', 'radius', 'typesafe'}
-OWNERS = {'openai': 'openai', 'openai-codex': 'openai', 'anthropic':'anthropic', 'google':'google', 'google-vertex':'google', 'mistral':'mistral', 'azure':'azure-openai', 'openrouter':'openrouter', 'github-copilot':'copilot', 'amazon-bedrock':'bedrock', 'xai':'xai'}
+OWNERS = {'openai': 'openai', 'openai-codex': 'openai', 'anthropic':'anthropic', 'google':'google', 'google-vertex':'google', 'mistral':'mistral', 'azure':'azure-openai', 'openrouter':'openrouter', 'github-copilot':'copilot', 'amazon-bedrock':'bedrock', 'xai':'xai', 'radius': 'gateways'}
+
+def raw_models_data(provider):
+    path = SOURCE / 'data' / (provider + '.json')
+    if path.exists():
+        return json.loads(path.read_text())
+    if provider == 'qwen-token-plan-individual-cn':
+        cn_path = SOURCE / 'data' / 'qwen-token-plan-cn.json'
+        ind_path = SOURCE / 'data' / 'qwen-token-plan-individual.json'
+        if cn_path.exists() and ind_path.exists():
+            cn = json.loads(cn_path.read_text())
+            allowed = {
+                value['id']
+                for entries in json.loads(ind_path.read_text()).values()
+                for value in entries.values()
+            }
+            derived = {}
+            for api, entries in cn.items():
+                filtered = {}
+                for key, value in entries.items():
+                    if value.get('id') in allowed:
+                        copy = dict(value)
+                        copy['provider'] = provider
+                        filtered[key] = copy
+                if filtered:
+                    derived[api] = filtered
+            return derived
+    return None
 
 def models(provider, include_headers=False):
-    data = json.loads((SOURCE / 'data' / (provider + '.json')).read_text())
+    data = raw_models_data(provider)
+    if data is None:
+        return []
     result = []
     for api, entries in data.items():
         for value in entries.values():
@@ -29,7 +58,7 @@ def main():
     definitions = []
     for source in sorted(SOURCE.glob('*.ts')):
         provider = source.stem
-        if provider in SPECIAL or not (SOURCE / 'data' / (provider + '.json')).exists():
+        if provider in SPECIAL or raw_models_data(provider) is None:
             continue
         text = source.read_text()
         identity = re.search(r'id: "([^"]+)"', text)

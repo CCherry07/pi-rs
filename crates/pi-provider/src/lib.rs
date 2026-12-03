@@ -5,6 +5,7 @@
 mod constrained_sampling;
 mod credentials;
 mod headers;
+pub mod pi_messages;
 mod sse;
 mod strict_tool_limits;
 mod transport;
