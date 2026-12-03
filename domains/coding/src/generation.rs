@@ -7,7 +7,8 @@ use async_trait::async_trait;
 
 use pi_js_package_manager::PackageManager as JsPackageManager;
 use pi_js_plugin::{
-    JsGenerationRequest, JsPluginGeneration, JsPluginHost, JsResourceDiscoverReason,
+    JsGenerationRequest, JsPluginGeneration, JsPluginHost, JsProviderCallbackClient,
+    JsProviderCredentialResolver, JsProviderOAuthManifest, JsResourceDiscoverReason,
 };
 use pi_plugin::{PluginContext, PresentationMode};
 use pi_plugin_manager::install::{
@@ -16,10 +17,10 @@ use pi_plugin_manager::install::{
 use pi_plugin_manager::loader::{NativePluginLoader, NativePluginLoaderOptions};
 use pi_plugin_subagents::SubagentRuntime;
 use pi_session::{
-    PiPluginContext, PluginContextBinding, PluginMcpMutationAccess, PluginProviderMutationAccess,
-    PluginUiBridge, PreparedSessionGeneration, SessionError, SessionGenerationActivation,
-    SessionGenerationFactory, SessionGenerationRequest, SessionRuntimeInventory,
-    validate_initial_model_scope,
+    PiPluginContext, PluginContextBinding, PluginMcpMutationAccess, PluginProviderAuthAccess,
+    PluginProviderMutationAccess, PluginUiBridge, PreparedSessionGeneration, SessionError,
+    SessionGenerationActivation, SessionGenerationFactory, SessionGenerationRequest,
+    SessionRuntimeInventory, validate_initial_model_scope,
 };
 use pi_settings::{SettingsContext, SettingsManager};
 
@@ -355,6 +356,16 @@ impl SessionGenerationFactory for ProductSessionFactory {
         // lease and retires the host generation instead of leaking callbacks.
         let mut js_extensions = Vec::new();
         let mut dynamic_provider_candidate = None;
+        let mut oauth_sources = std::collections::BTreeMap::new();
+        let mut explicit_api_keys = std::collections::BTreeMap::new();
+        if let Some(key) = config
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+        {
+            explicit_api_keys.insert(pi_core::ProviderId::new(&config.provider), key.to_string());
+        }
         let js_generation = if let Some((manifest, extension_labels)) = prepared_js {
             let host = self
                 .js_plugin_host
@@ -362,10 +373,45 @@ impl SessionGenerationFactory for ProductSessionFactory {
                 .expect("prepared JavaScript manifest has a host");
             let generation = JsPluginGeneration::prepare_with_host(manifest, Arc::clone(host))
                 .map_err(|error| SessionError::Runtime(error.to_string()))?;
-            let candidate = self
+            let mut candidate = self
                 .dynamic_providers
                 .candidate(generation.provider_registrations())
                 .map_err(SessionError::Runtime)?;
+            let callback_client = generation.provider_callback_client();
+            for registration in generation.provider_registrations() {
+                let provider_id = pi_core::ProviderId::new(&registration.name);
+                if let Some(key) = registration
+                    .config
+                    .get("apiKey")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|key| !key.is_empty())
+                {
+                    explicit_api_keys.insert(provider_id.clone(), key.to_string());
+                }
+                if let Some(oauth) = &registration.oauth {
+                    let source = Arc::new(JsOAuthCredentialSource {
+                        agent_dir: config.agent_dir.clone(),
+                        provider: registration.name.clone(),
+                        client: callback_client.clone(),
+                        oauth: oauth.clone(),
+                    });
+                    let available = crate::credentials::read_stored_credential(
+                        &config.agent_dir,
+                        &registration.name,
+                    )
+                    .ok()
+                    .flatten()
+                    .is_some_and(|cred| cred.is_oauth() && cred.secret().is_some());
+                    generation.set_provider_credential_resolver(
+                        provider_id.clone(),
+                        source.clone(),
+                        available,
+                    );
+                    candidate.set_oauth_source(provider_id.clone(), source.clone(), available);
+                    oauth_sources.insert(provider_id, source);
+                }
+            }
             js_extensions = extension_labels;
             dynamic_provider_candidate = Some(candidate);
             Some(generation)
@@ -484,6 +530,11 @@ impl SessionGenerationFactory for ProductSessionFactory {
                 .unwrap_or_default(),
         )
         .with_provider_mutations(mutation_access)
+        .with_provider_auth(Arc::new(CodingProviderAuthAccess {
+            agent_dir: config.agent_dir.clone(),
+            oauth_sources,
+            explicit_api_keys,
+        }))
         .with_mcp_mutations(mcp_mutation_access);
         let plugin_context = match &self.plugin_ui_bridge {
             Some(bridge) => plugin_context.with_ui_bridge(Arc::clone(bridge)),
@@ -611,6 +662,243 @@ async fn prepare_native_packages(
         );
     }
     Ok(prepared)
+}
+
+struct JsOAuthCredentialSource {
+    agent_dir: std::path::PathBuf,
+    provider: String,
+    client: JsProviderCallbackClient,
+    oauth: JsProviderOAuthManifest,
+}
+
+impl JsOAuthCredentialSource {
+    async fn resolve_credential_with_secret(
+        &self,
+        signal: &pi_core::AbortSignal,
+    ) -> Result<Option<pi_provider::ProviderCredential>, pi_plugin::ProviderError> {
+        let client = self.client.clone();
+        let refresh_callback_id = self.oauth.refresh_token_callback_id.clone();
+        let provider = self.provider.clone();
+        let stored = crate::credentials::StoredCredentialSource::resolve_stored_oauth_with(
+            &self.agent_dir,
+            &self.provider,
+            signal,
+            move |credential| async move {
+                let Some(callback_id) = refresh_callback_id else {
+                    return Err(format!(
+                        "stored {provider} OAuth token expired and no oauth.refreshToken callback is registered"
+                    ));
+                };
+                let refreshed = client
+                    .invoke_oauth_refresh(&callback_id, oauth_to_json(&credential))
+                    .await
+                    .map_err(|error| error.message)?;
+                oauth_from_json(refreshed, &provider)
+            },
+        )
+        .await
+        .map_err(pi_plugin::ProviderError::Failure)?;
+
+        let Some(cred @ crate::credentials::StoredCredential::Oauth { .. }) = stored else {
+            return Ok(None);
+        };
+        let extra = match &cred {
+            crate::credentials::StoredCredential::Oauth { extra, .. } => extra.clone(),
+            crate::credentials::StoredCredential::ApiKey { .. } => Default::default(),
+        };
+        let secret = if let Some(callback_id) = &self.oauth.get_api_key_callback_id {
+            self.client
+                .invoke_oauth_get_api_key(callback_id, oauth_to_json(&cred))
+                .await
+                .map_err(|error| pi_plugin::ProviderError::Failure(error.message))?
+        } else {
+            cred.secret().unwrap_or_default().to_string()
+        };
+        if secret.trim().is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(pi_provider::ProviderCredential {
+            secret,
+            kind: pi_provider::CredentialKind::OAuth,
+            metadata: crate::credentials::raw_metadata(&extra),
+        }))
+    }
+}
+
+#[async_trait]
+impl pi_provider::CredentialSource for JsOAuthCredentialSource {
+    async fn check(
+        &self,
+        signal: &pi_core::AbortSignal,
+    ) -> Result<Option<pi_provider::ProviderCredential>, pi_plugin::ProviderError> {
+        if signal.is_aborted() {
+            return Err(pi_plugin::ProviderError::Aborted);
+        }
+        let stored = crate::credentials::read_stored_credential(&self.agent_dir, &self.provider)
+            .map_err(pi_plugin::ProviderError::Failure)?;
+        Ok(stored.and_then(|value| match value {
+            crate::credentials::StoredCredential::Oauth { access, extra, .. }
+                if !access.trim().is_empty() =>
+            {
+                Some(pi_provider::ProviderCredential {
+                    secret: access,
+                    kind: pi_provider::CredentialKind::OAuth,
+                    metadata: crate::credentials::raw_metadata(&extra),
+                })
+            }
+            _ => None,
+        }))
+    }
+
+    async fn resolve(
+        &self,
+        signal: &pi_core::AbortSignal,
+    ) -> Result<Option<pi_provider::ProviderCredential>, pi_plugin::ProviderError> {
+        self.resolve_credential_with_secret(signal).await
+    }
+}
+
+#[async_trait]
+impl JsProviderCredentialResolver for JsOAuthCredentialSource {
+    async fn resolve_api_key(
+        &self,
+        signal: &pi_core::AbortSignal,
+    ) -> Result<Option<String>, pi_plugin::ProviderError> {
+        Ok(self
+            .resolve_credential_with_secret(signal)
+            .await?
+            .map(|cred| cred.secret))
+    }
+
+    async fn is_available(
+        &self,
+        signal: &pi_core::AbortSignal,
+    ) -> Result<bool, pi_plugin::ProviderError> {
+        Ok(pi_provider::CredentialSource::check(self, signal)
+            .await?
+            .is_some())
+    }
+}
+
+struct CodingProviderAuthAccess {
+    agent_dir: std::path::PathBuf,
+    oauth_sources: std::collections::BTreeMap<pi_core::ProviderId, Arc<JsOAuthCredentialSource>>,
+    explicit_api_keys: std::collections::BTreeMap<pi_core::ProviderId, String>,
+}
+
+#[async_trait]
+impl PluginProviderAuthAccess for CodingProviderAuthAccess {
+    fn is_using_oauth(&self, provider: &pi_core::ProviderId) -> Result<bool, String> {
+        Ok(
+            crate::credentials::read_stored_credential(&self.agent_dir, provider.as_str())?
+                .is_some_and(|cred| cred.is_oauth() && cred.secret().is_some()),
+        )
+    }
+
+    async fn api_key_for_provider(
+        &self,
+        provider: &pi_core::ProviderId,
+    ) -> Result<Option<String>, String> {
+        let (_abort, signal) = pi_core::AbortHandle::new();
+        if let Some(source) = self.oauth_sources.get(provider) {
+            return match pi_provider::CredentialSource::resolve(source.as_ref(), &signal).await {
+                Ok(Some(cred)) if !cred.secret.trim().is_empty() => Ok(Some(cred.secret)),
+                Ok(_) => Ok(None),
+                Err(error) => Err(error.to_string()),
+            };
+        }
+        if let Some(configured) = self.explicit_api_keys.get(provider)
+            && let Some(resolved) = resolve_configured_api_key(configured)
+        {
+            return Ok(Some(resolved));
+        }
+        let builtin = crate::credentials::StoredCredentialSource::builtin(
+            &self.agent_dir,
+            provider.as_str(),
+            None,
+        );
+        match builtin.resolve(&signal).await {
+            Ok(Some(cred)) if !cred.secret.trim().is_empty() => Ok(Some(cred.secret)),
+            Ok(_) => Ok(None),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+}
+
+fn oauth_to_json(credential: &crate::credentials::StoredCredential) -> serde_json::Value {
+    match credential {
+        crate::credentials::StoredCredential::Oauth {
+            access,
+            refresh,
+            expires,
+            extra,
+        } => {
+            let mut map = serde_json::Map::new();
+            for (key, value) in extra {
+                map.insert(key.clone(), value.clone());
+            }
+            map.insert("access".into(), serde_json::json!(access));
+            map.insert("refresh".into(), serde_json::json!(refresh));
+            map.insert("expires".into(), serde_json::json!(expires));
+            serde_json::Value::Object(map)
+        }
+        crate::credentials::StoredCredential::ApiKey { .. } => serde_json::Value::Null,
+    }
+}
+
+fn oauth_from_json(
+    value: serde_json::Value,
+    provider: &str,
+) -> Result<crate::credentials::StoredCredential, String> {
+    let mut obj = value
+        .as_object()
+        .ok_or_else(|| format!("{provider} oauth.refreshToken must return an object"))?
+        .clone();
+    obj.remove("type");
+    let access = obj
+        .remove("access")
+        .and_then(|v| v.as_str().map(str::to_string))
+        .ok_or_else(|| format!("{provider} oauth.refreshToken missing access token"))?;
+    let refresh = obj
+        .remove("refresh")
+        .and_then(|v| v.as_str().map(str::to_string))
+        .ok_or_else(|| format!("{provider} oauth.refreshToken missing refresh token"))?;
+    let expires = obj
+        .remove("expires")
+        .and_then(|v| v.as_f64())
+        .ok_or_else(|| format!("{provider} oauth.refreshToken missing expires timestamp"))?;
+    let extra = obj.into_iter().collect();
+    Ok(crate::credentials::StoredCredential::Oauth {
+        access,
+        refresh,
+        expires,
+        extra,
+    })
+}
+
+fn resolve_configured_api_key(configured: &str) -> Option<String> {
+    let trimmed = configured.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(value) = std::env::var(trimmed)
+        && !value.trim().is_empty()
+    {
+        return Some(value);
+    }
+    if let Some(rest) = trimmed.strip_prefix('$') {
+        let name = rest
+            .strip_prefix('{')
+            .and_then(|inner| inner.strip_suffix('}'))
+            .unwrap_or(rest);
+        return std::env::var(name)
+            .ok()
+            .filter(|value| !value.trim().is_empty());
+    }
+    if trimmed.starts_with('!') {
+        return None;
+    }
+    Some(trimmed.to_string())
 }
 
 #[cfg(test)]
@@ -1072,6 +1360,9 @@ command = "fixture-command"
                     "api": "openai-responses",
                     "models": [{ "id": "activation-model" }]
                 }),
+                stream_simple_callback_id: None,
+                refresh_models_callback_id: None,
+                oauth: None,
             });
         let mut config = app_config(&agent_dir, None);
         config.cwd = project.clone();
@@ -1748,6 +2039,212 @@ command = "fixture-command"
             assert_eq!(requests[0].reason, JsResourceDiscoverReason::Startup);
             assert_eq!(requests[1].reason, JsResourceDiscoverReason::Reload);
         }
+        manager.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn custom_stream_provider_without_base_url_and_oauth_refresh_run_through_session() {
+        #[derive(Default)]
+        struct CustomStreamHost {
+            refresh_calls: Mutex<usize>,
+            captured_api_keys: Mutex<Vec<Option<String>>>,
+        }
+
+        #[async_trait]
+        impl pi_js_plugin::JsCallbackDispatcher for CustomStreamHost {
+            async fn invoke(
+                &self,
+                invocation: pi_js_plugin::JsInvocation,
+                _context: pi_js_plugin::PluginContextHandle,
+            ) -> Result<serde_json::Value, pi_js_plugin::JsCallbackError> {
+                match invocation.callback_id.as_str() {
+                    "oauth-refresh" => {
+                        *self.refresh_calls.lock().unwrap() += 1;
+                        Ok(serde_json::json!({
+                            "access": "fresh-access",
+                            "refresh": "refresh-2",
+                            "expires": (pi_utils::time::unix_timestamp_ms_u64() + 3_600_000) as f64,
+                            "tenant": "acme"
+                        }))
+                    }
+                    "oauth-api-key" => {
+                        let access = invocation.payload["credentials"]["access"]
+                            .as_str()
+                            .unwrap_or_default();
+                        let tenant = invocation.payload["credentials"]["tenant"]
+                            .as_str()
+                            .unwrap_or_default();
+                        Ok(serde_json::json!(format!("bearer-{access}:{tenant}")))
+                    }
+                    _ => Ok(serde_json::json!({ "action": "continue" })),
+                }
+            }
+
+            async fn invoke_provider_stream(
+                &self,
+                invocation: pi_js_plugin::JsInvocation,
+                _context: pi_js_plugin::PluginContextHandle,
+                sink: pi_js_plugin::JsProviderStreamSink,
+            ) -> Result<serde_json::Value, pi_js_plugin::JsCallbackError> {
+                let key = invocation.payload["options"]["apiKey"]
+                    .as_str()
+                    .map(str::to_string);
+                self.captured_api_keys.lock().unwrap().push(key);
+                sink(Ok(pi_core::StreamEvent::Start {
+                    metadata: pi_core::ResponseMetadata {
+                        provider_thinking_level: None,
+                        provider: ProviderId::new("custom-oauth"),
+                        model: pi_core::ModelId::new("custom-1"),
+                        api: "custom-wire".to_string(),
+                        timestamp_ms: 1,
+                        response_model: None,
+                        response_id: None,
+                        diagnostics: None,
+                        deferred: None,
+                        raw_stop_reason: None,
+                        end_turn: None,
+                    },
+                }));
+                sink(Ok(pi_core::StreamEvent::TextStart { content_index: 0 }));
+                sink(Ok(pi_core::StreamEvent::TextDelta {
+                    content_index: 0,
+                    delta: "custom stream reply".to_string(),
+                }));
+                sink(Ok(pi_core::StreamEvent::TextEnd {
+                    content_index: 0,
+                    text_signature: None,
+                }));
+                sink(Ok(pi_core::StreamEvent::Done {
+                    reason: pi_core::StopReason::Stop,
+                    usage: pi_core::Usage::default(),
+                }));
+                Ok(serde_json::Value::Null)
+            }
+        }
+
+        #[async_trait]
+        impl JsPluginHost for CustomStreamHost {
+            async fn prepare_generation(
+                &self,
+                _request: JsGenerationRequest,
+            ) -> Result<pi_js_plugin::JsGenerationManifest, pi_js_plugin::JsCallbackError>
+            {
+                Ok(pi_js_plugin::JsGenerationManifest {
+                    generation_id: "js-custom-1".to_string(),
+                    dynamic_hooks: false,
+                    agent_plugins: Vec::new(),
+                    provider_plugins: Vec::new(),
+                    provider_registrations: vec![pi_js_plugin::JsProviderRegistration {
+                        plugin_id: "js:0:custom.ts".to_string(),
+                        path: "/custom.ts".to_string(),
+                        name: "custom-oauth".to_string(),
+                        config: serde_json::json!({
+                            "name": "Custom OAuth Provider",
+                            "api": "custom-wire",
+                            "models": [{ "id": "custom-1", "name": "Custom One" }]
+                        }),
+                        stream_simple_callback_id: Some("custom-stream".to_string()),
+                        refresh_models_callback_id: None,
+                        oauth: Some(JsProviderOAuthManifest {
+                            display_name: Some("Custom OAuth".to_string()),
+                            login_callback_id: None,
+                            refresh_token_callback_id: Some("oauth-refresh".to_string()),
+                            get_api_key_callback_id: Some("oauth-api-key".to_string()),
+                            modify_models_callback_id: None,
+                            is_subscription: true,
+                            uses_callback_server: false,
+                        }),
+                    }],
+                    mcp_server_registrations: Vec::new(),
+                    session_plugins: Vec::new(),
+                    discovered_resources: Default::default(),
+                    diagnostics: Vec::new(),
+                })
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let agent_dir = directory.path().join("agent");
+        let project = directory.path().join("project");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(
+            agent_dir.join("auth.json"),
+            serde_json::json!({
+                "custom-oauth": {
+                    "type": "oauth",
+                    "access": "expired-access",
+                    "refresh": "refresh-1",
+                    "expires": 1.0,
+                    "tenant": "acme"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut config = app_config(&agent_dir, None);
+        config.cwd = project.clone();
+        config.session_path = agent_dir.join("custom.jsonl");
+        config.trust_override = Some(true);
+        config.requested_provider = Some("custom-oauth".to_string());
+        config.model = Some("custom-1".to_string());
+        let (trust, _) = ProjectTrustService::new(
+            &agent_dir,
+            Some(true),
+            false,
+            pi_settings::DefaultProjectTrust::Ask,
+        )
+        .unwrap();
+        let host = Arc::new(CustomStreamHost::default());
+        let factory =
+            ProductSessionFactory::new(config.clone(), trust, SettingsManager::new(&agent_dir))
+                .with_plugin_context(PresentationMode::Tui, PluginContextBinding::new())
+                .with_js_plugin_host(host.clone());
+        let manager = MultiSessionManager::new(factory);
+        let session = manager
+            .create_session(pi_session::CreateSessionOptions::new(
+                &project,
+                &config.session_path,
+            ))
+            .await
+            .unwrap();
+
+        let plugin_ctx = session
+            .current()
+            .plugin_context(pi_plugin::PluginContextScope::Base);
+        let is_oauth = pi_js_plugin::execute_context_query(
+            &plugin_ctx,
+            pi_js_plugin::ExtensionContextQuery::IsUsingOAuth {
+                provider: "custom-oauth".to_string(),
+            },
+        )
+        .unwrap();
+        assert_eq!(is_oauth, serde_json::json!(true));
+        let api_key = pi_js_plugin::execute_context_request(
+            &plugin_ctx,
+            pi_js_plugin::ExtensionContextRequest::GetApiKeyForProvider {
+                provider: "custom-oauth".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(api_key.value, serde_json::json!("bearer-fresh-access:acme"));
+
+        session.current().prompt("hello custom").await.unwrap();
+        let messages = session.current().history().load().unwrap();
+        let assistant_text = serde_json::to_string(&messages.messages()).unwrap();
+        assert!(assistant_text.contains("custom stream reply"));
+        assert_eq!(*host.refresh_calls.lock().unwrap(), 1);
+        assert_eq!(
+            host.captured_api_keys.lock().unwrap().as_slice(),
+            &[Some("bearer-fresh-access:acme".to_string())]
+        );
+
+        let updated = crate::credentials::read_stored_credential(&agent_dir, "custom-oauth")
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.secret(), Some("fresh-access"));
         manager.shutdown().await.unwrap();
     }
 }

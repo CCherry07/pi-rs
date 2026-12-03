@@ -1,3 +1,4 @@
+import { readFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 
@@ -163,20 +164,346 @@ const KNOWN_PROVIDER_CONFIG_KEYS = new Set([
   'streamSimple', 'refreshModels', 'oauth',
 ])
 
-function normalizeProviderConfig(
+const providerOAuthSchema = z.looseObject({
+  name: z.string().optional(),
+  isSubscription: z.boolean().optional(),
+  usesCallbackServer: z.boolean().optional(),
+  login: callableSchema.optional(),
+  refreshToken: callableSchema.optional(),
+  getApiKey: callableSchema.optional(),
+  modifyModels: callableSchema.optional(),
+})
+
+const providerObjectSchema = z.looseObject({
+  id: z.string().min(1),
+  name: z.string().optional(),
+  baseUrl: z.string().optional(),
+  apiKey: z.string().optional(),
+  api: z.string().optional(),
+  headers: z.record(z.string(), z.string()).optional(),
+  authHeader: z.boolean().optional(),
+  models: z.array(providerModelSchema).optional(),
+  getModels: callableSchema.optional(),
+  getAllModels: callableSchema.optional(),
+  streamSimple: callableSchema.optional(),
+  refreshModels: callableSchema.optional(),
+  oauth: providerOAuthSchema.optional(),
+  auth: z.unknown().optional(),
+})
+
+type ProviderOAuthCallbacks = z.infer<typeof providerOAuthSchema>
+
+interface NormalizedProviderRegistration {
+  name: string
+  config: Record<string, unknown>
+  streamSimple?: (...arguments_: never[]) => unknown
+  refreshModels?: (...arguments_: never[]) => unknown
+  oauth?: ProviderOAuthCallbacks
+}
+
+function normalizeProviderOAuth(value: unknown, path: string): ProviderOAuthCallbacks | undefined {
+  if (value === undefined || value === null) return undefined
+  return parseExternal(providerOAuthSchema, value, `pi.registerProvider oauth (${path})`)
+}
+
+function normalizeProviderRegistration(
+  nameOrProvider: string | Record<string, unknown>,
   value: unknown,
   path: string,
-): { config: Record<string, unknown>; inactive: string[] } {
-  const parsed = parseExternal(providerConfigSchema, value, `pi.registerProvider config (${path})`)
-  const unknown = Object.keys(parsed).filter(key => !KNOWN_PROVIDER_CONFIG_KEYS.has(key))
-  if (unknown.length > 0) {
-    throw new Error(`pi.registerProvider config has unknown field${unknown.length === 1 ? '' : 's'} ${unknown.map(key => JSON.stringify(key)).join(', ')} (${path})`)
+): NormalizedProviderRegistration {
+  if (typeof nameOrProvider === 'string') {
+    if (!nameOrProvider.trim()) throw new Error(`registerProvider requires a non-empty name (${path})`)
+    if (value === undefined) throw new Error(`Provider config is required when registering by name (${path})`)
+    const parsed = parseExternal(providerConfigSchema, value, `pi.registerProvider config (${path})`)
+    const unknown = Object.keys(parsed).filter(key => !KNOWN_PROVIDER_CONFIG_KEYS.has(key))
+    if (unknown.length > 0) {
+      throw new Error(`pi.registerProvider config has unknown field${unknown.length === 1 ? '' : 's'} ${unknown.map(key => JSON.stringify(key)).join(', ')} (${path})`)
+    }
+    const config = Object.fromEntries(
+      Object.entries(parsed).filter(([key, entry]) => SUPPORTED_PROVIDER_CONFIG_KEYS.has(key) && entry !== undefined),
+    )
+    return {
+      name: nameOrProvider,
+      config,
+      streamSimple: parsed.streamSimple,
+      refreshModels: parsed.refreshModels,
+      oauth: normalizeProviderOAuth(parsed.oauth, path),
+    }
   }
-  const config = Object.fromEntries(
-    Object.entries(parsed).filter(([key, entry]) => SUPPORTED_PROVIDER_CONFIG_KEYS.has(key) && entry !== undefined),
-  )
-  const inactive = ['streamSimple', 'refreshModels', 'oauth'].filter(key => parsed[key] !== undefined)
-  return { config, inactive }
+
+  const parsed = parseExternal(providerObjectSchema, nameOrProvider, `pi.registerProvider(Provider) (${path})`)
+  if (!parsed.id.trim()) throw new Error(`registerProvider requires a non-empty provider id (${path})`)
+  let rawModels: unknown[] | undefined = parsed.models
+  if (parsed.getAllModels) {
+    const listed = callDynamic(parsed.getAllModels, nameOrProvider, [])
+    if (Array.isArray(listed)) rawModels = listed
+  } else if (parsed.getModels) {
+    const listed = callDynamic(parsed.getModels, nameOrProvider, [])
+    if (Array.isArray(listed)) rawModels = listed
+  }
+  const models = rawModels === undefined
+    ? undefined
+    : rawModels.map(entry => parseExternal(providerModelSchema, entry, `pi.registerProvider(Provider) model (${path})`))
+  const inferredApi = parsed.api ?? models?.find(model => typeof model.api === 'string')?.api
+  let apiKey = parsed.apiKey
+  let oauth = normalizeProviderOAuth(parsed.oauth, path)
+  if (isRecord(parsed.auth)) {
+    if (apiKey === undefined && typeof parsed.auth.apiKey === 'string') {
+      apiKey = parsed.auth.apiKey
+    }
+    if (!oauth && ('refreshToken' in parsed.auth || 'getApiKey' in parsed.auth || 'login' in parsed.auth)) {
+      oauth = normalizeProviderOAuth(parsed.auth, path)
+    }
+  }
+  const config: Record<string, unknown> = {
+    ...(parsed.name === undefined ? {} : { name: parsed.name }),
+    ...(parsed.baseUrl === undefined ? {} : { baseUrl: parsed.baseUrl }),
+    ...(apiKey === undefined ? {} : { apiKey }),
+    ...(inferredApi === undefined ? {} : { api: inferredApi }),
+    ...(parsed.headers === undefined ? {} : { headers: parsed.headers }),
+    ...(parsed.authHeader === undefined ? {} : { authHeader: parsed.authHeader }),
+    ...(models === undefined ? {} : { models }),
+  }
+  return {
+    name: parsed.id,
+    config,
+    streamSimple: parsed.streamSimple,
+    refreshModels: parsed.refreshModels,
+    oauth,
+  }
+}
+
+function emptyUsage(): Record<string, unknown> {
+  return {
+    input: 0,
+    output: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+    totalTokens: 0,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+  }
+}
+
+function normalizeUsage(value: unknown): Record<string, unknown> {
+  if (!isRecord(value)) return emptyUsage()
+  const cost = isRecord(value.cost) ? value.cost : {}
+  const input = typeof value.input === 'number' ? value.input : 0
+  const output = typeof value.output === 'number' ? value.output : 0
+  const cacheRead = typeof value.cacheRead === 'number' ? value.cacheRead : 0
+  const cacheWrite = typeof value.cacheWrite === 'number' ? value.cacheWrite : 0
+  const totalTokens = typeof value.totalTokens === 'number' ? value.totalTokens : input + output + cacheRead + cacheWrite
+  const costInput = typeof cost.input === 'number' ? cost.input : 0
+  const costOutput = typeof cost.output === 'number' ? cost.output : 0
+  const costCacheRead = typeof cost.cacheRead === 'number' ? cost.cacheRead : 0
+  const costCacheWrite = typeof cost.cacheWrite === 'number' ? cost.cacheWrite : 0
+  const costTotal = typeof cost.total === 'number' ? cost.total : costInput + costOutput + costCacheRead + costCacheWrite
+  return {
+    input,
+    output,
+    cacheRead,
+    cacheWrite,
+    ...(typeof value.cacheWrite1h === 'number' ? { cacheWrite1h: value.cacheWrite1h } : {}),
+    ...(typeof value.reasoning === 'number' ? { reasoning: value.reasoning } : {}),
+    totalTokens,
+    cost: {
+      ...(typeof cost.totalFromProvider === 'boolean' ? { totalFromProvider: cost.totalFromProvider } : {}),
+      input: costInput,
+      output: costOutput,
+      cacheRead: costCacheRead,
+      cacheWrite: costCacheWrite,
+      total: costTotal,
+    },
+  }
+}
+
+function buildStartMetadata(
+  source: Record<string, unknown> | undefined,
+  model: Record<string, unknown>,
+): Record<string, unknown> {
+  return {
+    ...(typeof source?.providerThinkingLevel === 'string' ? { providerThinkingLevel: source.providerThinkingLevel } : {}),
+    provider: typeof source?.provider === 'string' ? source.provider : String(model.provider ?? 'custom'),
+    model: typeof source?.model === 'string' ? source.model : String(model.id ?? 'custom'),
+    api: typeof source?.api === 'string' ? source.api : String(model.api ?? 'custom'),
+    timestamp: typeof source?.timestamp === 'number' ? Math.trunc(source.timestamp) : Date.now(),
+    responseModel: typeof source?.responseModel === 'string' ? source.responseModel : null,
+    responseId: typeof source?.responseId === 'string' ? source.responseId : null,
+    diagnostics: Array.isArray(source?.diagnostics) ? source.diagnostics : null,
+    deferred: isRecord(source?.deferred) ? source.deferred : null,
+    rawStopReason: typeof source?.rawStopReason === 'string' ? source.rawStopReason : null,
+    endTurn: typeof source?.endTurn === 'boolean' ? source.endTurn : null,
+  }
+}
+
+function mapProviderStreamEvent(
+  raw: unknown,
+  model: Record<string, unknown>,
+): { kind: 'event'; event: Record<string, unknown> } | { kind: 'error'; message: string } | undefined {
+  if (!isRecord(raw) || typeof raw.type !== 'string') return undefined
+  const partial = isRecord(raw.partial) ? raw.partial : undefined
+  const contentBlocks = Array.isArray(partial?.content) ? partial.content : undefined
+  const blockAt = (index: unknown): Record<string, unknown> | undefined => {
+    if (typeof index !== 'number' || !contentBlocks) return undefined
+    const candidate = contentBlocks[index]
+    return isRecord(candidate) ? candidate : undefined
+  }
+  switch (raw.type) {
+    case 'start': {
+      const metadata = isRecord(raw.metadata)
+        ? buildStartMetadata(raw.metadata, model)
+        : buildStartMetadata(partial, model)
+      return { kind: 'event', event: { type: 'start', metadata } }
+    }
+    case 'metadata':
+    case 'contentMetadata':
+      return { kind: 'event', event: raw }
+    case 'text_start':
+    case 'textStart':
+      return { kind: 'event', event: { type: 'textStart', contentIndex: raw.contentIndex } }
+    case 'text_delta':
+    case 'textDelta':
+      return { kind: 'event', event: { type: 'textDelta', contentIndex: raw.contentIndex, delta: String(raw.delta ?? '') } }
+    case 'text_end':
+    case 'textEnd': {
+      const block = blockAt(raw.contentIndex)
+      const sig = typeof raw.textSignature === 'string'
+        ? raw.textSignature
+        : typeof block?.textSignature === 'string'
+          ? block.textSignature
+          : null
+      return { kind: 'event', event: { type: 'textEnd', contentIndex: raw.contentIndex, textSignature: sig } }
+    }
+    case 'thinking_start':
+    case 'thinkingStart':
+      return { kind: 'event', event: { type: 'thinkingStart', contentIndex: raw.contentIndex } }
+    case 'thinking_delta':
+    case 'thinkingDelta':
+      return { kind: 'event', event: { type: 'thinkingDelta', contentIndex: raw.contentIndex, delta: String(raw.delta ?? '') } }
+    case 'thinking_end':
+    case 'thinkingEnd': {
+      const block = blockAt(raw.contentIndex)
+      const sig = typeof raw.thinkingSignature === 'string'
+        ? raw.thinkingSignature
+        : typeof block?.thinkingSignature === 'string'
+          ? block.thinkingSignature
+          : null
+      return { kind: 'event', event: { type: 'thinkingEnd', contentIndex: raw.contentIndex, thinkingSignature: sig } }
+    }
+    case 'toolcall_start':
+    case 'toolCallStart': {
+      const block = blockAt(raw.contentIndex)
+      return {
+        kind: 'event',
+        event: {
+          type: 'toolCallStart',
+          contentIndex: raw.contentIndex,
+          id: String(raw.id ?? block?.id ?? ''),
+          name: String(raw.name ?? block?.name ?? ''),
+        },
+      }
+    }
+    case 'toolcall_delta':
+    case 'toolCallDelta':
+      return {
+        kind: 'event',
+        event: {
+          type: 'toolCallDelta',
+          contentIndex: raw.contentIndex,
+          argumentsDelta: String(raw.argumentsDelta ?? raw.delta ?? ''),
+        },
+      }
+    case 'toolcall_end':
+    case 'toolCallEnd': {
+      const block = blockAt(raw.contentIndex)
+      const sig = typeof raw.thoughtSignature === 'string'
+        ? raw.thoughtSignature
+        : typeof block?.thoughtSignature === 'string'
+          ? block.thoughtSignature
+          : null
+      return { kind: 'event', event: { type: 'toolCallEnd', contentIndex: raw.contentIndex, thoughtSignature: sig } }
+    }
+    case 'done': {
+      const message = isRecord(raw.message) ? raw.message : undefined
+      return {
+        kind: 'event',
+        event: {
+          type: 'done',
+          reason: typeof raw.reason === 'string' ? raw.reason : 'stop',
+          usage: normalizeUsage(raw.usage ?? message?.usage),
+        },
+      }
+    }
+    case 'error': {
+      const errObj = isRecord(raw.error) ? raw.error : undefined
+      const message = typeof errObj?.errorMessage === 'string'
+        ? errObj.errorMessage
+        : typeof errObj?.message === 'string'
+          ? errObj.message
+          : typeof raw.message === 'string'
+            ? raw.message
+            : 'provider stream error'
+      return { kind: 'error', message }
+    }
+    default:
+      return undefined
+  }
+}
+
+async function runProviderStreamCallback(
+  handler: (...arguments_: never[]) => unknown,
+  payload: Record<string, unknown>,
+  signal: AbortSignal,
+  nativeContext: NativeExtensionContext | undefined,
+): Promise<Record<string, unknown>[]> {
+  const model = isRecord(payload.model) ? payload.model : {}
+  const context = isRecord(payload.context) ? payload.context : { systemPrompt: '', messages: [], tools: [] }
+  const rawOptions = isRecord(payload.options) ? payload.options : {}
+  const stream = await Promise.resolve(callDynamic(handler, undefined, [
+    model,
+    context,
+    { ...rawOptions, signal },
+  ]))
+  if (!stream || typeof (stream as AsyncIterable<unknown>)[Symbol.asyncIterator] !== 'function') {
+    throw new Error('provider streamSimple must return an AsyncIterable event stream')
+  }
+  const emitted: Record<string, unknown>[] = []
+  let sawStart = false
+  let sawDone = false
+  const emit = (event: Record<string, unknown>): void => {
+    emitted.push(event)
+    nativeContext?.providerStreamEvent?.(JSON.stringify(event))
+  }
+  try {
+    for await (const rawEvent of stream as AsyncIterable<unknown>) {
+      if (signal.aborted) break
+      const mapped = mapProviderStreamEvent(rawEvent, model)
+      if (!mapped) continue
+      if (mapped.kind === 'error') {
+        throw new Error(mapped.message)
+      }
+      if (mapped.event.type === 'start') {
+        sawStart = true
+      } else if (!sawStart) {
+        sawStart = true
+        emit({ type: 'start', metadata: buildStartMetadata(undefined, model) })
+      }
+      if (mapped.event.type === 'done') {
+        sawDone = true
+      }
+      emit(mapped.event)
+    }
+    if (!signal.aborted && sawStart && !sawDone) {
+      emit({ type: 'done', reason: 'stop', usage: emptyUsage() })
+    }
+    return emitted
+  } catch (error) {
+    const message = callbackErrorMessage(error)
+    if (nativeContext?.providerStreamError) {
+      nativeContext.providerStreamError(message)
+      return emitted
+    }
+    throw error
+  }
 }
 
 function parseExternal<T>(schema: z.ZodType<T>, value: unknown, description: string): T {
@@ -300,6 +627,13 @@ interface ResourcesDiscoverSubscription {
   handler: HookHandler
 }
 
+interface ProviderCallbackBundle {
+  pluginId: string
+  path: string
+  refreshModels?: (...arguments_: never[]) => unknown
+  modifyModels?: (...arguments_: never[]) => unknown
+}
+
 interface GenerationState {
   ui: ExtensionUI
   callbacks: Map<string, ExtensionCallback>
@@ -313,6 +647,7 @@ interface GenerationState {
   registeredFlags: Map<string, 'boolean' | 'string'>
   initializing: boolean
   providerRegistrations: ProviderRegistrationManifest[]
+  providerCallbacks: Map<string, ProviderCallbackBundle>
   resourcesDiscoverHooks: ResourcesDiscoverSubscription[]
   mcpServers: McpServerRegistry
   streams: Map<string, AssistantStreamState>
@@ -902,6 +1237,7 @@ export class ExtensionHost {
       registeredFlags: new Map(),
       initializing: true,
       providerRegistrations: [],
+      providerCallbacks: new Map(),
       resourcesDiscoverHooks: [],
       mcpServers: new McpServerRegistry(),
       streams: new Map(),
@@ -1033,6 +1369,88 @@ export class ExtensionHost {
           status: 'inactive',
           message: 'resources_discover.themePaths is recognized but custom JSON theme files are inactive in the pi-rs JavaScript host',
         })
+      }
+
+      let storedAuth: Record<string, unknown> = {}
+      try {
+        const rawAuth = await readFile(join(request.agentDir, 'auth.json'), 'utf8')
+        const parsedAuth = parseJson(rawAuth, 'auth.json')
+        if (isRecord(parsedAuth)) storedAuth = parsedAuth
+      } catch {
+        storedAuth = {}
+      }
+
+      for (const registration of state.providerRegistrations) {
+        const bundle = state.providerCallbacks.get(registration.name)
+        const rawCredential = storedAuth[registration.name]
+        const storedCredential = isRecord(rawCredential) ? rawCredential : undefined
+        const oauthCredentials = storedCredential && storedCredential['type'] === 'oauth'
+          ? (() => {
+              const { type: _ignored, ...rest } = storedCredential
+              return rest
+            })()
+          : undefined
+
+        if (!request.offline && bundle?.refreshModels) {
+          const controller = new AbortController()
+          let publishedModels: unknown[] | undefined
+          try {
+            const refreshResult = await state.ui.run(() =>
+              callDynamic(bundle.refreshModels!, undefined, [{
+                credential: storedCredential,
+                stored: undefined,
+                allowNetwork: true,
+                force: false,
+                signal: controller.signal,
+                baseUrl: typeof registration.config.baseUrl === 'string' ? registration.config.baseUrl : undefined,
+                publish: async (publication: unknown) => {
+                  if (isRecord(publication) && Array.isArray(publication.models)) {
+                    publishedModels = publication.models
+                  }
+                  return true
+                },
+              }]),
+            )
+            const refreshedModels = Array.isArray(refreshResult) ? refreshResult : publishedModels
+            if (Array.isArray(refreshedModels)) {
+              registration.config.models = refreshedModels.map(entry =>
+                parseExternal(providerModelSchema, entry, `pi.registerProvider refreshModels model (${bundle.path})`),
+              )
+            }
+          } catch (error) {
+            diagnostics.push({
+              pluginId: bundle.pluginId,
+              path: bundle.path,
+              feature: 'pi.registerProvider.refreshModels',
+              status: 'error',
+              message: callbackErrorMessage(error),
+            })
+          } finally {
+            controller.abort()
+          }
+        }
+
+        if (oauthCredentials && bundle?.modifyModels) {
+          try {
+            const currentModels = Array.isArray(registration.config.models) ? registration.config.models : []
+            const modified = await state.ui.run(() =>
+              callDynamic(bundle.modifyModels!, undefined, [currentModels, oauthCredentials]),
+            )
+            if (Array.isArray(modified)) {
+              registration.config.models = modified.map(entry =>
+                parseExternal(providerModelSchema, entry, `pi.registerProvider oauth.modifyModels (${bundle.path})`),
+              )
+            }
+          } catch (error) {
+            diagnostics.push({
+              pluginId: bundle.pluginId,
+              path: bundle.path,
+              feature: 'pi.registerProvider.oauth.modifyModels',
+              status: 'error',
+              message: callbackErrorMessage(error),
+            })
+          }
+        }
       }
 
       return {
@@ -1317,29 +1735,104 @@ export class ExtensionHost {
         }
       },
       registerProvider: (nameOrProvider, value) => {
-        if (typeof nameOrProvider !== 'string') {
-          inactive('pi.registerProvider(Provider)')
-          return
-        }
-        if (!nameOrProvider.trim()) throw new Error(`registerProvider requires a non-empty name (${path})`)
-        if (value === undefined) throw new Error(`Provider config is required when registering by name (${path})`)
-        const normalized = normalizeProviderConfig(value, path)
-        for (const feature of normalized.inactive) inactive(`pi.registerProvider.${feature}`)
-        if (Object.keys(normalized.config).length === 0 && normalized.inactive.length > 0) return
-        const registration = {
-          pluginId,
-          path,
-          name: nameOrProvider,
-          config: normalized.config,
-        }
-        if (state.initializing) {
-          state.providerRegistrations.push(registration)
-        } else {
+        const normalized = normalizeProviderRegistration(nameOrProvider, value, path)
+        if (!state.initializing) {
           state.runtime.notify({
             type: 'registerProvider',
-            name: nameOrProvider,
+            name: normalized.name,
             config: normalized.config,
           })
+          return
+        }
+
+        let streamSimpleCallbackId: string | undefined
+        if (normalized.streamSimple) {
+          streamSimpleCallbackId = this.#nextCallbackId(state, pluginId, 'provider-stream')
+          const handler = normalized.streamSimple
+          this.#registerCallback(state, streamSimpleCallbackId, async (invocation, signal, nativeContext) => {
+            const payload = parseExternal(jsonObjectSchema, invocation.payload, `JavaScript provider ${normalized.name} stream payload`)
+            return runProviderStreamCallback(handler, payload, signal, nativeContext)
+          })
+        }
+
+        let refreshModelsCallbackId: string | undefined
+        if (normalized.refreshModels) {
+          refreshModelsCallbackId = this.#nextCallbackId(state, pluginId, 'provider-refresh-models')
+          const handler = normalized.refreshModels
+          this.#registerCallback(state, refreshModelsCallbackId, async (invocation, signal) => {
+            const payload = parseExternal(jsonObjectSchema, invocation.payload, `JavaScript provider ${normalized.name} refreshModels payload`)
+            return callDynamic(handler, undefined, [{ ...payload, signal }])
+          })
+        }
+
+        let oauthManifest: ProviderRegistrationManifest['oauth']
+        if (normalized.oauth) {
+          const oauth = normalized.oauth
+          let loginCallbackId: string | undefined
+          if (oauth.login) {
+            loginCallbackId = this.#nextCallbackId(state, pluginId, 'provider-oauth-login')
+            const handler = oauth.login
+            this.#registerCallback(state, loginCallbackId, async invocation => callDynamic(handler, oauth, [invocation.payload]))
+          }
+          let refreshTokenCallbackId: string | undefined
+          if (oauth.refreshToken) {
+            refreshTokenCallbackId = this.#nextCallbackId(state, pluginId, 'provider-oauth-refresh')
+            const handler = oauth.refreshToken
+            this.#registerCallback(state, refreshTokenCallbackId, async (invocation, signal) => {
+              const payload = parseExternal(jsonObjectSchema, invocation.payload, `JavaScript provider ${normalized.name} oauth.refreshToken payload`)
+              const credentials = 'credentials' in payload ? payload.credentials : payload
+              return callDynamic(handler, oauth, [credentials, signal])
+            })
+          }
+          let getApiKeyCallbackId: string | undefined
+          if (oauth.getApiKey) {
+            getApiKeyCallbackId = this.#nextCallbackId(state, pluginId, 'provider-oauth-api-key')
+            const handler = oauth.getApiKey
+            this.#registerCallback(state, getApiKeyCallbackId, async invocation => {
+              const payload = parseExternal(jsonObjectSchema, invocation.payload, `JavaScript provider ${normalized.name} oauth.getApiKey payload`)
+              const credentials = 'credentials' in payload ? payload.credentials : payload
+              return callDynamic(handler, oauth, [credentials])
+            })
+          }
+          let modifyModelsCallbackId: string | undefined
+          if (oauth.modifyModels) {
+            modifyModelsCallbackId = this.#nextCallbackId(state, pluginId, 'provider-oauth-modify-models')
+            const handler = oauth.modifyModels
+            this.#registerCallback(state, modifyModelsCallbackId, async invocation => {
+              const payload = parseExternal(jsonObjectSchema, invocation.payload, `JavaScript provider ${normalized.name} oauth.modifyModels payload`)
+              return callDynamic(handler, oauth, [payload.models ?? [], payload.credentials])
+            })
+          }
+          oauthManifest = {
+            ...(oauth.name === undefined ? {} : { displayName: oauth.name }),
+            ...(loginCallbackId === undefined ? {} : { loginCallbackId }),
+            ...(refreshTokenCallbackId === undefined ? {} : { refreshTokenCallbackId }),
+            ...(getApiKeyCallbackId === undefined ? {} : { getApiKeyCallbackId }),
+            ...(modifyModelsCallbackId === undefined ? {} : { modifyModelsCallbackId }),
+            ...(oauth.isSubscription ? { isSubscription: true } : {}),
+            ...(oauth.usesCallbackServer ? { usesCallbackServer: true } : {}),
+          }
+        }
+
+        const registration: ProviderRegistrationManifest = {
+          pluginId,
+          path,
+          name: normalized.name,
+          config: normalized.config,
+          ...(streamSimpleCallbackId === undefined ? {} : { streamSimpleCallbackId }),
+          ...(refreshModelsCallbackId === undefined ? {} : { refreshModelsCallbackId }),
+          ...(oauthManifest === undefined ? {} : { oauth: oauthManifest }),
+        }
+        replaceNamed(state.providerRegistrations, registration)
+        if (normalized.refreshModels || normalized.oauth?.modifyModels) {
+          state.providerCallbacks.set(normalized.name, {
+            pluginId,
+            path,
+            refreshModels: normalized.refreshModels,
+            modifyModels: normalized.oauth?.modifyModels,
+          })
+        } else {
+          state.providerCallbacks.delete(normalized.name)
         }
       },
       registerMessageRenderer: (customType, renderer) => {
@@ -1403,6 +1896,7 @@ export class ExtensionHost {
       unregisterProvider: name => {
         if (!name.trim()) throw new Error(`unregisterProvider requires a non-empty name (${path})`)
         if (state.initializing) {
+          state.providerCallbacks.delete(name)
           state.providerRegistrations.splice(
             0,
             state.providerRegistrations.length,

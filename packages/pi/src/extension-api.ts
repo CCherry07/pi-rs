@@ -40,6 +40,9 @@ export interface PiModelRegistry {
   find(provider: string, modelId: string): Record<string, unknown> | undefined;
   hasConfiguredAuth(model: Record<string, unknown>): boolean;
   getProviderDisplayName(provider: string): string;
+  isUsingOAuth(modelOrProvider: string | Record<string, unknown>): boolean;
+  getApiKeyForProvider(provider: string): Promise<string | undefined>;
+  refreshModels(provider?: string): Promise<void>;
 }
 
 /** Interactive extension UI; non-interactive contexts provide inactive defaults. */

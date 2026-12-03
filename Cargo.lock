@@ -3351,6 +3351,7 @@ name = "pi-js-plugin"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "futures-core",
  "pi-core",
  "pi-plugin",
  "pi-utils",

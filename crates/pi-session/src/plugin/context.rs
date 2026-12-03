@@ -42,6 +42,16 @@ pub trait PluginProviderMutationAccess: Send + Sync {
     fn has_pending(&self) -> bool;
 }
 
+/// Request-time authentication lookup exposed to plugins via `modelRegistry`.
+#[async_trait]
+pub trait PluginProviderAuthAccess: Send + Sync {
+    fn is_using_oauth(&self, provider: &pi_core::ProviderId) -> Result<bool, String>;
+    async fn api_key_for_provider(
+        &self,
+        provider: &pi_core::ProviderId,
+    ) -> Result<Option<String>, String>;
+}
+
 #[derive(Clone)]
 pub enum PluginMcpMutation {
     Register {
@@ -286,6 +296,7 @@ pub struct PiPluginContext {
     pub(super) binding: PluginContextBinding,
     pub(super) runtime: tokio::runtime::Handle,
     provider_mutations: Option<Arc<dyn PluginProviderMutationAccess>>,
+    pub(super) provider_auth: Option<Arc<dyn PluginProviderAuthAccess>>,
     mcp_mutations: Option<Arc<dyn PluginMcpMutationAccess>>,
     pub(super) ui_bridge: Option<Arc<dyn PluginUiBridge>>,
     pub(super) ui_owners: Mutex<std::collections::HashSet<String>>,
@@ -307,6 +318,7 @@ impl PiPluginContext {
             binding,
             runtime: tokio::runtime::Handle::current(),
             provider_mutations: None,
+            provider_auth: None,
             mcp_mutations: None,
             ui_bridge: None,
             ui_owners: Mutex::default(),
@@ -321,6 +333,11 @@ impl PiPluginContext {
         access: Arc<dyn PluginProviderMutationAccess>,
     ) -> Self {
         self.provider_mutations = Some(access);
+        self
+    }
+
+    pub fn with_provider_auth(mut self, access: Arc<dyn PluginProviderAuthAccess>) -> Self {
+        self.provider_auth = Some(access);
         self
     }
 

@@ -15,5 +15,5 @@ mod session;
 mod ui;
 pub use context::{
     PiPluginContext, PluginContextBinding, PluginMcpMutation, PluginMcpMutationAccess,
-    PluginProviderMutation, PluginProviderMutationAccess, PluginUiBridge,
+    PluginProviderAuthAccess, PluginProviderMutation, PluginProviderMutationAccess, PluginUiBridge,
 };

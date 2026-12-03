@@ -18,7 +18,7 @@ use pi_js_plugin::{
     JsCallbackDispatcher, JsCallbackError, JsContextHookBatchInvocation, JsContextHookBatchResult,
     JsGenerationManifest, JsGenerationRequest, JsHookBatchInvocation, JsHookBatchResult,
     JsHookSnapshot, JsHostOperation, JsInvocation, JsPluginHost, JsProjectTrustOutcome,
-    JsProjectTrustRequest, JsStreamHookBatchInvocation, PluginContextHandle,
+    JsProjectTrustRequest, JsProviderStreamSink, JsStreamHookBatchInvocation, PluginContextHandle,
     execute_context_notification, execute_context_query, execute_context_request,
 };
 use pi_plugin::ToolUpdateSink;
@@ -44,6 +44,7 @@ pub struct NativeExtensionContext {
     handle: RwLock<PluginContextHandle>,
     updates: Option<ToolUpdateSink>,
     bash_output: Option<pi_plugin::BashOutputSink>,
+    provider_stream: Option<JsProviderStreamSink>,
     pending_requests: pending_requests::PendingRequests,
 }
 
@@ -156,6 +157,36 @@ impl NativeExtensionContext {
             )
         })
     }
+
+    #[napi]
+    pub fn provider_stream_event(&self, raw_event: String) -> napi::Result<()> {
+        let event = serde_json::from_str::<pi_core::StreamEvent>(&raw_event).map_err(|error| {
+            napi::Error::new(
+                Status::InvalidArg,
+                format!("invalid JavaScript provider stream event: {error}"),
+            )
+        })?;
+        let sink = self.provider_stream.as_ref().ok_or_else(|| {
+            napi::Error::new(
+                Status::GenericFailure,
+                "provider stream sink is unavailable for this callback".to_string(),
+            )
+        })?;
+        sink(Ok(event));
+        Ok(())
+    }
+
+    #[napi]
+    pub fn provider_stream_error(&self, message: String) -> napi::Result<()> {
+        let sink = self.provider_stream.as_ref().ok_or_else(|| {
+            napi::Error::new(
+                Status::GenericFailure,
+                "provider stream sink is unavailable for this callback".to_string(),
+            )
+        })?;
+        sink(Err(pi_plugin::ProviderError::Failure(message)));
+        Ok(())
+    }
 }
 
 fn decode_context_operation<T: serde::de::DeserializeOwned>(
@@ -232,16 +263,17 @@ impl NativePiHost {
         context: Option<PluginContextHandle>,
         updates: Option<ToolUpdateSink>,
     ) -> Result<Value, JsCallbackError> {
-        self.request_with_output(operation, context, updates, None)
+        self.request_with_channels(operation, context, updates, None, None)
             .await
     }
 
-    async fn request_with_output(
+    async fn request_with_channels(
         &self,
         operation: JsHostOperation,
         context: Option<PluginContextHandle>,
         updates: Option<ToolUpdateSink>,
         bash_output: Option<pi_plugin::BashOutputSink>,
+        provider_stream: Option<JsProviderStreamSink>,
     ) -> Result<Value, JsCallbackError> {
         let operation = self.encode(&operation)?;
         let promise = self
@@ -252,6 +284,7 @@ impl NativePiHost {
                     handle: RwLock::new(handle),
                     updates,
                     bash_output,
+                    provider_stream,
                     pending_requests: Default::default(),
                 }),
             )))
@@ -351,11 +384,28 @@ impl JsCallbackDispatcher for NativePiHost {
         context: PluginContextHandle,
         output: pi_plugin::BashOutputSink,
     ) -> Result<Value, JsCallbackError> {
-        self.request_with_output(
+        self.request_with_channels(
             JsHostOperation::Invoke { invocation },
             Some(context),
             None,
             Some(output),
+            None,
+        )
+        .await
+    }
+
+    async fn invoke_provider_stream(
+        &self,
+        invocation: JsInvocation,
+        context: PluginContextHandle,
+        sink: JsProviderStreamSink,
+    ) -> Result<Value, JsCallbackError> {
+        self.request_with_channels(
+            JsHostOperation::Invoke { invocation },
+            Some(context),
+            None,
+            None,
+            Some(sink),
         )
         .await
     }

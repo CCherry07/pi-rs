@@ -384,3 +384,117 @@ test("context edits and both continuation boundaries cross Node/NAPI into provid
   assert.match(stdout, /boundary-preview-verified/);
   assert.match(stdout, /verified response/);
 });
+
+test("native bridge activates project_trust, resources_discover, registerProvider(Provider), streamSimple, refreshModels, and oauth", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-rs-native-provider-"));
+  const agentDirectory = join(root, "agent");
+  const skillsDirectory = join(root, "ext-skills", "bridge-skill");
+  await mkdir(agentDirectory, { recursive: true });
+  await mkdir(join(root, ".pi", "skills"), { recursive: true });
+  await mkdir(join(root, ".pi", "prompts"), { recursive: true });
+  await writeFile(
+    join(root, ".pi", "prompts", "trusted-only.md"),
+    "---\ndescription: Prompt available only when project is trusted\n---\nTrusted check.\n",
+  );
+  await mkdir(skillsDirectory, { recursive: true });
+  await writeFile(
+    join(skillsDirectory, "SKILL.md"),
+    "---\nname: bridge-skill\ndescription: Skill from bridge discovery\n---\nAlways greet.\n",
+  );
+  await writeFile(
+    join(agentDirectory, "auth.json"),
+    JSON.stringify({
+      "bridge-custom": {
+        type: "oauth",
+        access: "expired-token",
+        refresh: "refresh-token",
+        expires: 1,
+        workspace: "ws-42",
+      },
+    }),
+  );
+
+  const extension = join(root, "provider-and-hooks.ts");
+  await writeFile(extension, `
+    export default function(pi: any) {
+      pi.on("project_trust", (event: any) => {
+        if (event.cwd === ${JSON.stringify(root)}) {
+          return { trusted: "yes", remember: false };
+        }
+        return { trusted: "undecided" };
+      });
+      pi.on("resources_discover", () => ({
+        skillPaths: ["./ext-skills/bridge-skill"],
+      }));
+      pi.registerProvider({
+        id: "bridge-custom",
+        name: "Bridge Custom",
+        auth: {
+          type: "oauth",
+          name: "Bridge OAuth",
+          async refreshToken(creds: any) {
+            return { ...creds, access: "fresh-token", expires: Date.now() + 3600_000 };
+          },
+          getApiKey(creds: any) {
+            return "key:" + creds.access + ":" + creds.workspace;
+          },
+          modifyModels(models: any[], creds: any) {
+            return models.map(m => ({ ...m, name: m.name + " (" + creds.workspace + ")" }));
+          },
+        },
+        getAllModels() {
+          return [{ id: "offline-m", name: "Offline Model", api: "custom-wire" }];
+        },
+        async refreshModels(ctx: any) {
+          await ctx.publish({
+            models: [{ id: "online-m", name: "Online Model", api: "custom-wire" }],
+          });
+        },
+        async *streamSimple(model: any, _context: any, options: any) {
+          yield { type: "text_start", contentIndex: 0 };
+          yield { type: "text_delta", contentIndex: 0, delta: model.id + "|" + model.name + "|" + (options.apiKey ?? "") };
+          yield { type: "text_end", contentIndex: 0 };
+          yield { type: "done", reason: "stop" };
+        },
+      });
+      pi.on("before_agent_start", (_event: any, ctx: any) => {
+        const names = pi.getCommands().map((command: any) => command.name);
+        if (!names.includes("skill:bridge-skill")) {
+          throw new Error("missing resources_discover skill command: " + JSON.stringify(names));
+        }
+        if (!names.includes("trusted-only")) {
+          throw new Error("missing trusted project prompt command: " + JSON.stringify(names));
+        }
+        const model = ctx.modelRegistry.find("bridge-custom", "online-m");
+        if (!model) {
+          throw new Error("missing refreshed custom model");
+        }
+        if (!ctx.modelRegistry.isUsingOAuth("bridge-custom")) {
+          throw new Error("expected isUsingOAuth(bridge-custom) to be true");
+        }
+      });
+    }
+  `);
+
+  const env = nativeEnvironment(root);
+  delete env.PI_OFFLINE;
+  const run = execFileAsync(process.execPath, [
+    launcher,
+    "--cwd", root,
+    "--agent-dir", agentDirectory,
+    "--no-extensions",
+    "--extension", extension,
+    "--provider", "bridge-custom",
+    "--model", "online-m",
+    "--print", "hello bridge",
+  ], {
+    cwd: root,
+    env,
+    timeout: 30_000,
+    killSignal: "SIGKILL",
+    maxBuffer: 1024 * 1024,
+  });
+  run.child.stdin?.end();
+  const { stdout } = await run;
+  assert.match(stdout, /online-m\|Online Model \(ws-42\)\|key:fresh-token:ws-42/);
+});

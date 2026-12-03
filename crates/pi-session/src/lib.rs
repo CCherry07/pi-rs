@@ -56,7 +56,7 @@ pub use management::{
 pub use pi_plugin::{ForkPosition, NoticeLevel};
 pub use plugin::{
     PiPluginContext, PluginContextBinding, PluginMcpMutation, PluginMcpMutationAccess,
-    PluginProviderMutation, PluginProviderMutationAccess, PluginUiBridge,
+    PluginProviderAuthAccess, PluginProviderMutation, PluginProviderMutationAccess, PluginUiBridge,
 };
 pub use plugin::{
     PluginError, SessionBeforeCompactEvent, SessionBeforeCompactResult, SessionBeforeForkEvent,

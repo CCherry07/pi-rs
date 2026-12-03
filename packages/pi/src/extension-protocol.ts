@@ -3,7 +3,18 @@ import { getAgentDir } from './extension-ui-paths.js'
 
 const jsonObjectSchema = z.looseObject({})
 const hostModeSchema = z.enum(['tui', 'print', 'json', 'rpc'])
-const invocationKindSchema = z.enum(['tool', 'toolPrepareArguments', 'command', 'agentHook', 'providerHook', 'sessionHook', 'userBash'])
+const invocationKindSchema = z.enum([
+  'tool',
+  'toolPrepareArguments',
+  'command',
+  'agentHook',
+  'providerHook',
+  'providerStream',
+  'providerRefreshModels',
+  'providerOAuth',
+  'sessionHook',
+  'userBash',
+])
 export const toolExecutionModeSchema = z.enum(['parallel', 'sequential'])
 
 const mcpServerMutationSchema = z.discriminatedUnion('type', [
@@ -216,11 +227,24 @@ const commandManifestSchema = z.strictObject({
   }).optional(),
 })
 
+const providerOAuthManifestSchema = z.strictObject({
+  displayName: z.string().optional(),
+  loginCallbackId: z.string().optional(),
+  refreshTokenCallbackId: z.string().optional(),
+  getApiKeyCallbackId: z.string().optional(),
+  modifyModelsCallbackId: z.string().optional(),
+  isSubscription: z.boolean().optional(),
+  usesCallbackServer: z.boolean().optional(),
+})
+
 const providerRegistrationManifestSchema = z.strictObject({
   pluginId: z.string(),
   path: z.string(),
   name: z.string(),
   config: jsonObjectSchema,
+  streamSimpleCallbackId: z.string().optional(),
+  refreshModelsCallbackId: z.string().optional(),
+  oauth: providerOAuthManifestSchema.optional(),
 })
 
 const mcpServerRegistrationManifestSchema = z.strictObject({

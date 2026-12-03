@@ -76,6 +76,9 @@ fn configured_provider_registrations_are_validated_and_retained() {
                 path: "/provider.ts".to_string(),
                 name: "proxy".to_string(),
                 config: serde_json::json!({"baseUrl": "https://proxy.example/v1"}),
+                stream_simple_callback_id: None,
+                refresh_models_callback_id: None,
+                oauth: None,
             }],
             mcp_server_registrations: Vec::new(),
             session_plugins: Vec::new(),
@@ -171,6 +174,9 @@ fn malformed_provider_registration_retires_the_candidate_generation() {
                 path: "/provider.ts".to_string(),
                 name: "proxy".to_string(),
                 config: serde_json::json!("not-an-object"),
+                stream_simple_callback_id: None,
+                refresh_models_callback_id: None,
+                oauth: None,
             }],
             mcp_server_registrations: Vec::new(),
             session_plugins: Vec::new(),
@@ -365,5 +371,42 @@ fn callback_ids_are_unique_across_the_three_lifecycle_manifests() {
         error
             .to_string()
             .contains("duplicate callback id: same-callback")
+    );
+}
+
+#[test]
+fn empty_provider_callback_id_retires_candidate_generation() {
+    let dispatcher = Arc::new(RetiringDispatcher::default());
+    let result = JsPluginGeneration::prepare(
+        JsGenerationManifest {
+            generation_id: "js-empty-provider-cb".to_string(),
+            dynamic_hooks: false,
+            agent_plugins: Vec::new(),
+            provider_plugins: Vec::new(),
+            provider_registrations: vec![JsProviderRegistration {
+                plugin_id: "js:0:provider.ts".to_string(),
+                path: "/provider.ts".to_string(),
+                name: "custom".to_string(),
+                config: serde_json::json!({}),
+                stream_simple_callback_id: Some("   ".to_string()),
+                refresh_models_callback_id: None,
+                oauth: None,
+            }],
+            mcp_server_registrations: Vec::new(),
+            session_plugins: Vec::new(),
+            discovered_resources: Default::default(),
+            diagnostics: Vec::new(),
+        },
+        dispatcher.clone(),
+    );
+
+    let error = match result {
+        Ok(_) => panic!("empty callback id was accepted"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("callback id must not be empty"));
+    assert_eq!(
+        *dispatcher.retired.lock().unwrap(),
+        ["js-empty-provider-cb"]
     );
 }

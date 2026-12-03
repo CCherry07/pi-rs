@@ -115,6 +115,13 @@ impl GenerationComponents<'_> {
             for (provider, provider_config) in dynamic_providers.provider_configs() {
                 model_options = model_options.extension_provider_config(provider, provider_config);
             }
+            for (provider, (source, available)) in dynamic_providers.oauth_sources() {
+                model_options = model_options.credential_source(
+                    provider.clone(),
+                    Arc::clone(source),
+                    *available,
+                );
+            }
         }
         let bash_options = BashToolOptions::new(
             config
@@ -574,6 +581,9 @@ mod tests {
                         "maxTokens": 4096
                     }]
                 }),
+                stream_simple_callback_id: None,
+                refresh_models_callback_id: None,
+                oauth: None,
             }])
             .unwrap();
 

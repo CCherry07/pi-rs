@@ -1525,7 +1525,7 @@ test('captures configured providers at load time and forwards runtime mutations'
         }]
       });
       pi.registerProvider("future", {
-        streamSimple() { throw new Error("inactive callback must not run"); }
+        streamSimple() { throw new Error("streamSimple only runs during requests"); }
       });
       pi.registerCommand("mutate-provider", {
         handler() {
@@ -1547,33 +1547,39 @@ test('captures configured providers at load time and forwards runtime mutations'
     },
   })))
 
-  assert.deepEqual(manifest.providerRegistrations, [{
-    pluginId: 'js:0:provider-registration.ts',
-    path: extension,
-    name: 'proxy',
-    config: {
-      name: 'Proxy',
-      baseUrl: 'https://proxy.example/v1',
-      apiKey: '$PROXY_API_KEY',
-      api: 'openai-responses',
-      authHeader: true,
-      models: [{
-        id: 'model-a',
-        name: 'Model A',
-        reasoning: true,
-        input: ['text', 'image'],
-        cost: { input: 1, output: 2, cacheRead: 0.1, cacheWrite: 0.2 },
-        contextWindow: 200000,
-        maxTokens: 8192,
-        headers: { 'X-Model': 'a' },
-        compat: { supportsDeveloperRole: true },
-      }],
+  assert.deepEqual(manifest.providerRegistrations, [
+    {
+      pluginId: 'js:0:provider-registration.ts',
+      path: extension,
+      name: 'proxy',
+      config: {
+        name: 'Proxy',
+        baseUrl: 'https://proxy.example/v1',
+        apiKey: '$PROXY_API_KEY',
+        api: 'openai-responses',
+        authHeader: true,
+        models: [{
+          id: 'model-a',
+          name: 'Model A',
+          reasoning: true,
+          input: ['text', 'image'],
+          cost: { input: 1, output: 2, cacheRead: 0.1, cacheWrite: 0.2 },
+          contextWindow: 200000,
+          maxTokens: 8192,
+          headers: { 'X-Model': 'a' },
+          compat: { supportsDeveloperRole: true },
+        }],
+      },
     },
-  }])
-  assert.deepEqual(
-    manifest.diagnostics.map(diagnostic => diagnostic.feature),
-    ['pi.registerProvider.streamSimple'],
-  )
+    {
+      pluginId: 'js:0:provider-registration.ts',
+      path: extension,
+      name: 'future',
+      config: {},
+      streamSimpleCallbackId: 'js:0:provider-registration.ts:provider-stream:0',
+    },
+  ])
+  assert.deepEqual(manifest.diagnostics, [])
 
   const notifications: Record<string, unknown>[] = []
   const command = manifest.agentPlugins[0]?.commands[0]
@@ -2400,4 +2406,275 @@ test('activates project_trust hook with legacy trusted schema, fallthrough, reme
     request: { projectTrusted: true, agentDir, extensionPaths: [extFirst, extSecond], mode: 'print', cwd: root },
   })))
   assert.deepEqual(manifest.diagnostics, [])
+})
+
+test('activates registerProvider(Provider) overload, streamSimple, refreshModels, oauth, and modelRegistry helpers', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'pi-rs-custom-provider-'))
+  const agentDir = join(root, 'agent')
+  const extStream = join(root, 'stream-provider.ts')
+  const extObject = join(root, 'object-provider.ts')
+  const extRefreshErr = join(root, 'refresh-error.ts')
+
+  await writeFile(join(root, 'auth.json'), '')
+  await mkdir(agentDir, { recursive: true })
+  await writeFile(
+    join(agentDir, 'auth.json'),
+    JSON.stringify({
+      'obj-provider': {
+        type: 'oauth',
+        access: 'oauth-access-1',
+        refresh: 'oauth-refresh-1',
+        expires: Date.now() + 3600_000,
+        accountId: 'acct-1',
+      },
+    }),
+  )
+
+  await writeFile(extStream, `
+    export default function(pi: any) {
+      pi.registerProvider("legacy-stream", {
+        name: "Legacy Stream",
+        api: "custom-api",
+        models: [{ id: "m-1", name: "Model 1" }],
+        async *streamSimple(model: any, context: any, options: any) {
+          yield { type: "thinking_start", contentIndex: 0 };
+          yield { type: "thinking_delta", contentIndex: 0, delta: "plan" };
+          yield { type: "thinking_end", contentIndex: 0, thinkingSignature: "sig-t" };
+          yield { type: "text_start", contentIndex: 1 };
+          yield { type: "text_delta", contentIndex: 1, delta: "hello:" + (options.apiKey ?? "") };
+          yield { type: "text_end", contentIndex: 1 };
+          yield { type: "toolcall_start", contentIndex: 2, id: "call-1", name: "read" };
+          yield { type: "toolcall_delta", contentIndex: 2, delta: "{\\"path\\":\\"a.ts\\"}" };
+          yield { type: "toolcall_end", contentIndex: 2 };
+          yield { type: "done", reason: "toolUse", message: { usage: { input: 3, output: 5 } } };
+        }
+      });
+      pi.registerProvider("err-stream", {
+        models: [{ id: "m-err" }],
+        async *streamSimple() {
+          yield { type: "error", reason: "error", error: { errorMessage: "upstream boom" } };
+        }
+      });
+      pi.registerCommand("inspect-registry", {
+        async handler(_args: string, ctx: any) {
+          const isOAuth = ctx.modelRegistry.isUsingOAuth({ provider: "obj-provider" });
+          const apiKey = await ctx.modelRegistry.getApiKeyForProvider("obj-provider");
+          await ctx.modelRegistry.refreshModels("obj-provider");
+          return { action: "transform", text: JSON.stringify({ isOAuth, apiKey }) };
+        }
+      });
+    }
+  `)
+
+  await writeFile(extObject, `
+    export default function(pi: any) {
+      pi.registerProvider({
+        id: "obj-provider",
+        name: "Object Provider",
+        baseUrl: "https://object.example/v1",
+        auth: {
+          type: "oauth",
+          name: "Object OAuth",
+          isSubscription: true,
+          async refreshToken(creds: any) {
+            return { ...creds, access: "refreshed-" + creds.access };
+          },
+          getApiKey(creds: any) {
+            return "bearer-" + creds.access + ":" + creds.accountId;
+          },
+          modifyModels(models: any[], creds: any) {
+            return models.map(m => ({ ...m, name: m.name + " [" + creds.accountId + "]" }));
+          },
+        },
+        getAllModels() {
+          return [{ id: "base-m", name: "Base", api: "custom-obj" }];
+        },
+        async refreshModels(ctx: any) {
+          await ctx.publish({
+            models: [{ id: "refreshed-m", name: "Refreshed", api: "custom-obj" }],
+          });
+        },
+        async *streamSimple(model: any) {
+          yield { type: "text_delta", contentIndex: 0, delta: model.id };
+          yield { type: "done", reason: "stop" };
+        }
+      });
+    }
+  `)
+
+  await writeFile(extRefreshErr, `
+    export default function(pi: any) {
+      pi.registerProvider("broken-refresh", {
+        async refreshModels() {
+          throw new Error("refresh exploded");
+        }
+      });
+    }
+  `)
+
+  const host = new ExtensionHost()
+  const manifest = parseGenerationManifest(await host.dispatch(JSON.stringify({
+    type: 'prepareGeneration',
+    request: {
+      projectTrusted: true,
+      agentDir,
+      extensionPaths: [extStream, extObject, extRefreshErr],
+      mode: 'print',
+      cwd: root,
+    },
+  })))
+
+  assert.equal(manifest.providerRegistrations.length, 4)
+  assert.deepEqual(
+    manifest.diagnostics.map(d => ({ feature: d.feature, status: d.status, message: d.message })),
+    [{
+      feature: 'pi.registerProvider.refreshModels',
+      status: 'error',
+      message: 'refresh exploded',
+    }],
+  )
+
+  const objReg = manifest.providerRegistrations.find(r => r.name === 'obj-provider')
+  assert.ok(objReg?.streamSimpleCallbackId)
+  assert.ok(objReg?.refreshModelsCallbackId)
+  assert.equal(objReg?.oauth?.isSubscription, true)
+  assert.ok(objReg?.oauth?.refreshTokenCallbackId)
+  assert.ok(objReg?.oauth?.getApiKeyCallbackId)
+  assert.deepEqual(objReg?.config.models, [{
+    id: 'refreshed-m',
+    name: 'Refreshed [acct-1]',
+    api: 'custom-obj',
+  }])
+
+  // Offline skips refreshModels so base getAllModels survives.
+  const offlineManifest = parseGenerationManifest(await host.dispatch(JSON.stringify({
+    type: 'prepareGeneration',
+    request: {
+      projectTrusted: true,
+      agentDir,
+      extensionPaths: [extObject],
+      mode: 'print',
+      cwd: root,
+      offline: true,
+    },
+  })))
+  assert.deepEqual(offlineManifest.providerRegistrations[0]?.config.models, [{
+    id: 'base-m',
+    name: 'Base [acct-1]',
+    api: 'custom-obj',
+  }])
+
+  // streamSimple pushes mapped camelCase StreamEvents over nativeContext.providerStreamEvent
+  const legacyReg = manifest.providerRegistrations.find(r => r.name === 'legacy-stream')!
+  const streamedEvents: Record<string, unknown>[] = []
+  await host.dispatch(JSON.stringify({
+    type: 'invoke',
+    invocation: {
+      invocationId: 'stream-1',
+      generationId: manifest.generationId,
+      callbackId: legacyReg.streamSimpleCallbackId!,
+      kind: 'providerStream',
+      payload: {
+        model: { id: 'm-1', provider: 'legacy-stream', api: 'custom-api' },
+        context: { systemPrompt: 'sys', messages: [], tools: [] },
+        options: { apiKey: 'secret-k' },
+      },
+    },
+  }), {
+    query: () => 'null',
+    notify: () => undefined,
+    request: async () => 'null',
+    providerStreamEvent: raw => streamedEvents.push(JSON.parse(raw) as Record<string, unknown>),
+  })
+  assert.equal(streamedEvents[0]?.type, 'start')
+  assert.equal(streamedEvents[1]?.type, 'thinkingStart')
+  assert.equal(streamedEvents[2]?.delta, 'plan')
+  assert.equal(streamedEvents[5]?.delta, 'hello:secret-k')
+  assert.equal(streamedEvents[7]?.id, 'call-1')
+  assert.equal(streamedEvents[8]?.argumentsDelta, '{"path":"a.ts"}')
+  assert.equal(streamedEvents.at(-1)?.type, 'done')
+  assert.equal(streamedEvents.at(-1)?.reason, 'toolUse')
+
+  // Error event routes to nativeContext.providerStreamError
+  const errReg = manifest.providerRegistrations.find(r => r.name === 'err-stream')!
+  const streamErrors: string[] = []
+  await host.dispatch(JSON.stringify({
+    type: 'invoke',
+    invocation: {
+      invocationId: 'stream-err',
+      generationId: manifest.generationId,
+      callbackId: errReg.streamSimpleCallbackId!,
+      kind: 'providerStream',
+      payload: {
+        model: { id: 'm-err', provider: 'err-stream', api: 'custom' },
+        context: { systemPrompt: '', messages: [], tools: [] },
+        options: {},
+      },
+    },
+  }), {
+    query: () => 'null',
+    notify: () => undefined,
+    request: async () => 'null',
+    providerStreamError: message => streamErrors.push(message),
+  })
+  assert.deepEqual(streamErrors, ['upstream boom'])
+
+  // OAuth callbacks
+  const refreshedCreds = parseJson(await host.dispatch(JSON.stringify({
+    type: 'invoke',
+    invocation: {
+      invocationId: 'oauth-refresh',
+      generationId: manifest.generationId,
+      callbackId: objReg.oauth!.refreshTokenCallbackId!,
+      kind: 'providerOAuth',
+      payload: { operation: 'refreshToken', credentials: { access: 'tok1', refresh: 'r1', expires: 1, accountId: 'acct-1' } },
+    },
+  }))) as Record<string, unknown>
+  assert.equal(refreshedCreds.access, 'refreshed-tok1')
+
+  const apiKeyResult = parseJson(await host.dispatch(JSON.stringify({
+    type: 'invoke',
+    invocation: {
+      invocationId: 'oauth-key',
+      generationId: manifest.generationId,
+      callbackId: objReg.oauth!.getApiKeyCallbackId!,
+      kind: 'providerOAuth',
+      payload: { operation: 'getApiKey', credentials: { access: 'tok1', accountId: 'acct-1' } },
+    },
+  })))
+  assert.equal(apiKeyResult, 'bearer-tok1:acct-1')
+
+  // modelRegistry helpers
+  const cmd = manifest.agentPlugins[0]?.commands[0]
+  assert.ok(cmd)
+  const queries: Record<string, unknown>[] = []
+  const requests: Record<string, unknown>[] = []
+  const cmdResult = parseJson(await host.dispatch(JSON.stringify({
+    type: 'invoke',
+    invocation: {
+      invocationId: 'cmd-registry',
+      generationId: manifest.generationId,
+      callbackId: cmd.callbackId,
+      kind: 'command',
+      payload: { arguments: '', context: { cwd: root } },
+    },
+  }), {
+    query: raw => {
+      const op = JSON.parse(raw) as Record<string, unknown>
+      queries.push(op)
+      if (op.type === 'isUsingOAuth') return 'true'
+      return 'null'
+    },
+    notify: () => undefined,
+    request: async raw => {
+      const op = JSON.parse(raw) as Record<string, unknown>
+      requests.push(op)
+      if (op.type === 'getApiKeyForProvider') return JSON.stringify('resolved-oauth-key')
+      return 'null'
+    },
+  })) as { text: string }
+  assert.deepEqual(JSON.parse(cmdResult.text), { isOAuth: true, apiKey: 'resolved-oauth-key' })
+  assert.ok(queries.some(q => q.type === 'isUsingOAuth' && q.provider === 'obj-provider'))
+  assert.ok(requests.some(r => r.type === 'getApiKeyForProvider' && r.provider === 'obj-provider'))
+  assert.ok(requests.some(r => r.type === 'refreshModels' && r.provider === 'obj-provider'))
 })

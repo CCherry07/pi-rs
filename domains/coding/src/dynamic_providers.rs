@@ -39,6 +39,7 @@ struct PendingMutation {
 pub(crate) struct DynamicProviderCandidate {
     revision: u64,
     providers: BTreeMap<String, Value>,
+    oauth_sources: BTreeMap<ProviderId, (Arc<dyn pi_provider::CredentialSource>, bool)>,
 }
 
 pub(crate) struct DynamicProviderPreparation {
@@ -75,6 +76,10 @@ impl DynamicProviderOverlay {
         // Re-evaluated extension factories behave like Pi's load-time queue.
         // A runtime mutation that caused this rebuild remains the top layer.
         for registration in registrations {
+            if registration.stream_simple_callback_id.is_some() {
+                providers.remove(&registration.name);
+                continue;
+            }
             apply_mutation(
                 &mut providers,
                 &PluginProviderMutation::Register {
@@ -94,6 +99,7 @@ impl DynamicProviderOverlay {
         Ok(DynamicProviderCandidate {
             revision,
             providers,
+            oauth_sources: BTreeMap::new(),
         })
     }
 
@@ -140,6 +146,21 @@ impl DynamicProviderCandidate {
         self.providers
             .iter()
             .map(|(name, config)| (ProviderId::new(name), config.clone()))
+    }
+
+    pub(crate) fn set_oauth_source(
+        &mut self,
+        provider: ProviderId,
+        source: Arc<dyn pi_provider::CredentialSource>,
+        available: bool,
+    ) {
+        self.oauth_sources.insert(provider, (source, available));
+    }
+
+    pub(crate) fn oauth_sources(
+        &self,
+    ) -> impl Iterator<Item = (&ProviderId, &(Arc<dyn pi_provider::CredentialSource>, bool))> {
+        self.oauth_sources.iter()
     }
 }
 
@@ -219,6 +240,9 @@ mod tests {
             path: "/fixture.ts".to_string(),
             name: "proxy".to_string(),
             config,
+            stream_simple_callback_id: None,
+            refresh_models_callback_id: None,
+            oauth: None,
         }
     }
 

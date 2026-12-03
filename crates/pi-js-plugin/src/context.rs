@@ -33,6 +33,7 @@ pub enum ExtensionContextQuery {
     Models,
     AvailableModels,
     ProviderDisplayName { provider: String },
+    IsUsingOAuth { provider: String },
     ThinkingLevel,
     IsIdle,
     HasPendingMessages,
@@ -190,6 +191,13 @@ pub enum ExtensionContextRequest {
         provider: String,
         model_id: String,
     },
+    GetApiKeyForProvider {
+        provider: String,
+    },
+    RefreshModels {
+        #[serde(default)]
+        provider: Option<String>,
+    },
 }
 
 pub fn execute_context_query(
@@ -215,6 +223,9 @@ pub fn execute_context_query(
         ExtensionContextQuery::AvailableModels => value(access.available_models()?),
         ExtensionContextQuery::ProviderDisplayName { provider } => {
             value(access.provider_display_name(&ProviderId::new(provider))?)
+        }
+        ExtensionContextQuery::IsUsingOAuth { provider } => {
+            value(access.is_using_oauth(&ProviderId::new(provider))?)
         }
         ExtensionContextQuery::ThinkingLevel => value(access.thinking_level()?),
         ExtensionContextQuery::IsIdle => value(access.is_idle()?),
@@ -419,6 +430,20 @@ pub async fn execute_context_request(
                 )
                 .await?,
         )?)),
+        ExtensionContextRequest::GetApiKeyForProvider { provider } => Ok(request_output(value(
+            access
+                .api_key_for_provider(ProviderId::new(provider))
+                .await?,
+        )?)),
+        ExtensionContextRequest::RefreshModels { provider } => {
+            let replacement = access
+                .refresh_provider_models(context.scope(), provider.map(ProviderId::new))
+                .await?;
+            Ok(ExtensionContextRequestOutput {
+                value: Value::Null,
+                replacement,
+            })
+        }
     }
 }
 

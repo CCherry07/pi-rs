@@ -20,6 +20,8 @@ export interface NativeExtensionContext {
   cancelRequest?(requestId: string): void;
   update?(result: string): void;
   bashData?(data: Uint8Array): void;
+  providerStreamEvent?(eventJson: string): void;
+  providerStreamError?(message: string): void;
 }
 
 export interface NativeBinding {

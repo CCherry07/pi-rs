@@ -85,6 +85,25 @@ pub trait ModelsContextAccess: Send + Sync {
         unbound()
     }
 
+    fn is_using_oauth(&self, _provider: &ProviderId) -> PluginContextResult<bool> {
+        Ok(false)
+    }
+
+    async fn api_key_for_provider(
+        &self,
+        _provider: ProviderId,
+    ) -> PluginContextResult<Option<String>> {
+        Ok(None)
+    }
+
+    async fn refresh_provider_models(
+        &self,
+        _scope: PluginContextScope,
+        _provider: Option<ProviderId>,
+    ) -> PluginContextResult<Option<PluginContextHandle>> {
+        Ok(None)
+    }
+
     fn thinking_level(&self) -> PluginContextResult<Option<ThinkingLevel>> {
         unbound()
     }
@@ -250,6 +269,17 @@ macro_rules! impl_models_context {
                 provider: &ProviderId,
             ) -> PluginContextResult<String> {
                 self.handle.access()?.provider_display_name(provider)
+            }
+
+            pub fn is_using_oauth(&self, provider: &ProviderId) -> PluginContextResult<bool> {
+                self.handle.access()?.is_using_oauth(provider)
+            }
+
+            pub async fn api_key_for_provider(
+                &self,
+                provider: ProviderId,
+            ) -> PluginContextResult<Option<String>> {
+                self.handle.access()?.api_key_for_provider(provider).await
             }
         }
     };

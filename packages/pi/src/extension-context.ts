@@ -211,6 +211,29 @@ export function createExtensionContext(
       stringSchema,
       () => provider,
     ),
+    isUsingOAuth: modelOrProvider => {
+      const provider = typeof modelOrProvider === 'string'
+        ? modelOrProvider
+        : typeof modelOrProvider?.provider === 'string'
+          ? modelOrProvider.provider
+          : ''
+      if (!provider) return false
+      return query({ type: 'isUsingOAuth', provider }, booleanSchema, () => false)
+    },
+    getApiKeyForProvider: async provider => {
+      if (!options.nativeContext) return undefined
+      return request({ type: 'getApiKeyForProvider', provider }, optionalStringSchema)
+    },
+    refreshModels: async provider => {
+      if (!options.nativeContext) return undefined
+      await request(
+        {
+          type: 'refreshModels',
+          ...(provider === undefined ? {} : { provider }),
+        },
+        z.null(),
+      )
+    },
   }
 
   const context = {

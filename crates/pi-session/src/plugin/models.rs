@@ -104,6 +104,41 @@ impl ModelsContextAccess for PiPluginContext {
             .unwrap_or_else(|| provider.to_string()))
     }
 
+    fn is_using_oauth(&self, provider: &ProviderId) -> Result<bool, PluginContextError> {
+        let Some(auth) = &self.provider_auth else {
+            return Ok(false);
+        };
+        auth.is_using_oauth(provider).map_err(context_failed)
+    }
+
+    async fn api_key_for_provider(
+        &self,
+        provider: ProviderId,
+    ) -> Result<Option<String>, PluginContextError> {
+        let Some(auth) = &self.provider_auth else {
+            return Ok(None);
+        };
+        auth.api_key_for_provider(&provider)
+            .await
+            .map_err(context_failed)
+    }
+
+    async fn refresh_provider_models(
+        &self,
+        scope: PluginContextScope,
+        _provider: Option<ProviderId>,
+    ) -> Result<Option<pi_plugin::PluginContextHandle>, PluginContextError> {
+        if scope != PluginContextScope::Command {
+            return Ok(None);
+        }
+        let _provider_reload = self.generation_reload_gate.lock().await;
+        let pi_session = self.pi_session()?;
+        pi_session.reload().await.map_err(context_failed)?;
+        Ok(Some(
+            pi_session.current().runtime().plugin_context_handle(scope),
+        ))
+    }
+
     fn thinking_level(&self) -> Result<Option<ThinkingLevel>, PluginContextError> {
         Ok(Some(self.session()?.runtime().agent().thinking_level()))
     }

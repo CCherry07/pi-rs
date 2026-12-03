@@ -1,4 +1,5 @@
 mod context;
+mod custom_provider;
 #[allow(dead_code)] // Prepared privately for the Task 11 raw-path cutover.
 mod raw_protocol;
 #[cfg(test)]
@@ -24,7 +25,7 @@ use pi_plugin::{
     BeforeProviderHeadersEvent, BeforeProviderRequestEvent, Command, CommandContext, CommandError,
     CommandOutcome, CommandSpec, ContextEvent, ContextHookBatch, ContextPatch, InputContext,
     InputEvent, InputPatch, InputSource, InputStreamingBehavior, MessageEndEvent, MessageEndPatch,
-    MessageStartEvent, MessageUpdateEvent, Plugin, PluginError, ProviderPlugin,
+    MessageStartEvent, MessageUpdateEvent, Plugin, PluginError, Provider, ProviderPlugin,
     ProviderPluginContext, RegisterContext, Tool, ToolCallEvent, ToolCallPatch, ToolContext,
     ToolError, ToolExecutionEndEvent, ToolExecutionStartEvent, ToolExecutionUpdateEvent,
     ToolResultEvent, ToolResultPatch, ToolUpdateSink, TurnEndEvent, TurnStartEvent,
@@ -191,6 +192,25 @@ pub enum JsResourceDiscoverReason {
     Reload,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JsProviderOAuthManifest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_callback_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_token_callback_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub get_api_key_callback_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modify_models_callback_id: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_subscription: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub uses_callback_server: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JsProviderRegistration {
@@ -198,6 +218,12 @@ pub struct JsProviderRegistration {
     pub path: String,
     pub name: String,
     pub config: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_simple_callback_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_models_callback_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth: Option<JsProviderOAuthManifest>,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -806,7 +832,26 @@ pub enum JsInvocationKind {
     Command,
     AgentHook,
     ProviderHook,
+    ProviderStream,
+    ProviderRefreshModels,
+    #[serde(rename = "providerOAuth")]
+    ProviderOAuth,
     SessionHook,
+}
+
+pub type JsProviderStreamSink =
+    Arc<dyn Fn(Result<StreamEvent, pi_plugin::ProviderError>) + Send + Sync>;
+
+#[async_trait]
+pub trait JsProviderCredentialResolver: Send + Sync {
+    async fn resolve_api_key(
+        &self,
+        signal: &AbortSignal,
+    ) -> Result<Option<String>, pi_plugin::ProviderError>;
+
+    async fn is_available(&self, signal: &AbortSignal) -> Result<bool, pi_plugin::ProviderError> {
+        Ok(self.resolve_api_key(signal).await?.is_some())
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -853,6 +898,15 @@ pub trait JsCallbackDispatcher: Send + Sync {
         invocation: JsInvocation,
         context: PluginContextHandle,
         _output: pi_plugin::BashOutputSink,
+    ) -> Result<Value, JsCallbackError> {
+        self.invoke(invocation, context).await
+    }
+
+    async fn invoke_provider_stream(
+        &self,
+        invocation: JsInvocation,
+        context: PluginContextHandle,
+        _sink: JsProviderStreamSink,
     ) -> Result<Value, JsCallbackError> {
         self.invoke(invocation, context).await
     }
@@ -990,9 +1044,12 @@ pub enum JsPluginError {
 }
 
 pub struct JsPluginGeneration {
+    lease: Arc<JsGenerationLease>,
     plugins: Vec<Arc<dyn Plugin>>,
     provider_plugins: Vec<Arc<dyn ProviderPlugin>>,
     provider_registrations: Vec<JsProviderRegistration>,
+    provider_resolvers: custom_provider::SharedProviderResolvers,
+    custom_providers: Vec<Arc<custom_provider::JsCustomProvider>>,
     mcp_server_registrations: Vec<JsMcpServerRegistration>,
     discovered_resources: JsDiscoveredResources,
     diagnostics: Vec<JsExtensionDiagnostic>,
@@ -1201,7 +1258,7 @@ impl JsPluginGeneration {
                 }) as Arc<dyn Plugin>
             })
             .collect();
-        let provider_plugins = if dynamic_hooks {
+        let mut provider_plugins = if dynamic_hooks {
             provider_plugins
                 .first()
                 .map(|first| {
@@ -1249,15 +1306,82 @@ impl JsPluginGeneration {
                 })
                 .collect()
         };
+        let provider_resolvers: custom_provider::SharedProviderResolvers =
+            Arc::new(std::sync::RwLock::new(std::collections::BTreeMap::new()));
+        let (custom_provider_plugin, custom_providers) =
+            custom_provider::JsCustomProvidersPlugin::from_registrations(
+                &provider_registrations,
+                &lease,
+                &provider_resolvers,
+            );
+        if let Some(plugin) = custom_provider_plugin {
+            provider_plugins.push(plugin);
+        }
 
         Ok(Self {
+            lease,
             plugins: agent_plugins,
             provider_plugins,
             provider_registrations,
+            provider_resolvers,
+            custom_providers,
             mcp_server_registrations,
             discovered_resources,
             diagnostics,
         })
+    }
+
+    pub fn set_provider_credential_resolver(
+        &self,
+        provider_id: pi_core::ProviderId,
+        resolver: Arc<dyn JsProviderCredentialResolver>,
+        available: bool,
+    ) {
+        self.provider_resolvers
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(provider_id.clone(), resolver);
+        for provider in &self.custom_providers {
+            if provider.id() == provider_id {
+                provider.set_available(available);
+            }
+        }
+    }
+
+    pub fn provider_callback_client(&self) -> JsProviderCallbackClient {
+        JsProviderCallbackClient {
+            lease: Arc::clone(&self.lease),
+        }
+    }
+
+    pub async fn invoke_provider_oauth_refresh(
+        &self,
+        callback_id: &str,
+        credentials: Value,
+    ) -> Result<Value, JsCallbackError> {
+        self.provider_callback_client()
+            .invoke_oauth_refresh(callback_id, credentials)
+            .await
+    }
+
+    pub async fn invoke_provider_oauth_get_api_key(
+        &self,
+        callback_id: &str,
+        credentials: Value,
+    ) -> Result<String, JsCallbackError> {
+        self.provider_callback_client()
+            .invoke_oauth_get_api_key(callback_id, credentials)
+            .await
+    }
+
+    pub async fn invoke_provider_refresh_models(
+        &self,
+        callback_id: &str,
+        payload: Value,
+    ) -> Result<Value, JsCallbackError> {
+        self.provider_callback_client()
+            .invoke_refresh_models(callback_id, payload)
+            .await
     }
 
     pub fn plugins(&self) -> Vec<Arc<dyn Plugin>> {
@@ -1282,6 +1406,79 @@ impl JsPluginGeneration {
 
     pub fn diagnostics(&self) -> &[JsExtensionDiagnostic] {
         &self.diagnostics
+    }
+}
+
+#[derive(Clone)]
+pub struct JsProviderCallbackClient {
+    lease: Arc<JsGenerationLease>,
+}
+
+impl JsProviderCallbackClient {
+    pub async fn invoke_oauth_refresh(
+        &self,
+        callback_id: &str,
+        credentials: Value,
+    ) -> Result<Value, JsCallbackError> {
+        self.invoke(
+            callback_id,
+            JsInvocationKind::ProviderOAuth,
+            json!({ "operation": "refreshToken", "credentials": credentials }),
+        )
+        .await
+    }
+
+    pub async fn invoke_oauth_get_api_key(
+        &self,
+        callback_id: &str,
+        credentials: Value,
+    ) -> Result<String, JsCallbackError> {
+        let value = self
+            .invoke(
+                callback_id,
+                JsInvocationKind::ProviderOAuth,
+                json!({ "operation": "getApiKey", "credentials": credentials }),
+            )
+            .await?;
+        value
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| JsCallbackError::new("oauth.getApiKey must return a string"))
+    }
+
+    pub async fn invoke_refresh_models(
+        &self,
+        callback_id: &str,
+        payload: Value,
+    ) -> Result<Value, JsCallbackError> {
+        self.invoke(
+            callback_id,
+            JsInvocationKind::ProviderRefreshModels,
+            payload,
+        )
+        .await
+    }
+
+    async fn invoke(
+        &self,
+        callback_id: &str,
+        kind: JsInvocationKind,
+        payload: Value,
+    ) -> Result<Value, JsCallbackError> {
+        self.lease
+            .invoke(
+                callback_id,
+                kind,
+                payload,
+                pi_plugin::PluginContextEpoch::unavailable()
+                    .handle(pi_plugin::PluginContextScope::Base),
+                None,
+            )
+            .await
+            .map_err(|error| match error {
+                JsInvokeError::Aborted => JsCallbackError::new("provider callback aborted"),
+                JsInvokeError::Callback(error) => error,
+            })
     }
 }
 
@@ -1326,6 +1523,17 @@ impl JsCallbackDispatcher for HostCallbackDispatcher {
     ) -> Result<Value, JsCallbackError> {
         self.host
             .invoke_with_bash_output(invocation, context, output)
+            .await
+    }
+
+    async fn invoke_provider_stream(
+        &self,
+        invocation: JsInvocation,
+        context: PluginContextHandle,
+        sink: JsProviderStreamSink,
+    ) -> Result<Value, JsCallbackError> {
+        self.host
+            .invoke_provider_stream(invocation, context, sink)
             .await
     }
 
@@ -1490,6 +1698,25 @@ fn validate_manifest(
                 registration.plugin_id, registration.name
             )));
         }
+        if let Some(callback_id) = &registration.stream_simple_callback_id {
+            validate_callback_id(callback_id, &mut callback_ids)?;
+        }
+        if let Some(callback_id) = &registration.refresh_models_callback_id {
+            validate_callback_id(callback_id, &mut callback_ids)?;
+        }
+        if let Some(oauth) = &registration.oauth {
+            for callback_id in [
+                oauth.login_callback_id.as_deref(),
+                oauth.refresh_token_callback_id.as_deref(),
+                oauth.get_api_key_callback_id.as_deref(),
+                oauth.modify_models_callback_id.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                validate_callback_id(callback_id, &mut callback_ids)?;
+            }
+        }
     }
     let mut mcp_names = HashSet::new();
     for registration in mcp_server_registrations {
@@ -1645,6 +1872,11 @@ fn validate_callback_id(
     callback_id: &str,
     callback_ids: &mut HashSet<String>,
 ) -> Result<(), JsPluginError> {
+    if callback_id.trim().is_empty() {
+        return Err(JsPluginError::InvalidManifest(
+            "callback id must not be empty".to_string(),
+        ));
+    }
     if !callback_ids.insert(callback_id.to_string()) {
         return Err(JsPluginError::InvalidManifest(format!(
             "duplicate callback id: {callback_id}"

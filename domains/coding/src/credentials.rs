@@ -412,6 +412,21 @@ impl StoredCredentialSource {
         .await
     }
 
+    pub(crate) async fn resolve_stored_oauth_with<F, Fut>(
+        agent_dir: &Path,
+        provider: &str,
+        signal: &pi_core::AbortSignal,
+        refresh: F,
+    ) -> Result<Option<StoredCredential>, String>
+    where
+        F: FnOnce(StoredCredential) -> Fut,
+        Fut: std::future::Future<Output = Result<StoredCredential, String>>,
+    {
+        Self::new(agent_dir, provider, None, Vec::new())
+            .resolve_stored_with(signal, refresh)
+            .await
+    }
+
     async fn resolve_stored_with<F, Fut>(
         &self,
         signal: &pi_core::AbortSignal,
