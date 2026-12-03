@@ -210,6 +210,9 @@ function checkHttp(name: string, config: Record<string, unknown>, path: string):
     invalid(name, 'headers must map names to strings', path)
   }
   checkOAuth(name, config.oauth, path)
+  if (config.oauth !== undefined && parsed.protocol !== 'https:' && !LOOPBACK_HOSTS.has(parsed.hostname)) {
+    invalid(name, 'oauth requires an https URL, or http on localhost, 127.0.0.1, or [::1]', path)
+  }
   if (config.auth !== undefined) {
     if (!isRecord(config.auth)
       || typeof config.auth.provider !== 'string'

@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 
 import { ExtensionHost } from '../src/extension-host.js'
 import { parseGenerationManifest } from '../src/extension-protocol.js'
+import { normalizeMcpServerConfig } from '../src/mcp-servers.js'
 
 async function prepare(paths: string[]) {
   return parseGenerationManifest(await new ExtensionHost().dispatch(JSON.stringify({
@@ -253,4 +254,35 @@ test('forwards runtime MCP mutations and replays them into the next generation',
     },
   })))
   assert.deepEqual(result, { action: 'transform', text: '2' })
+})
+
+test('matches shared Rust/TS extension MCP configuration validation vectors', async () => {
+  const fixtureUrl = new URL('../../../plugins/features/pi-plugin-mcp/tests/fixtures/extension-config-validation.json', import.meta.url)
+  const cases = JSON.parse(await readFile(fixtureUrl, 'utf8')) as Array<{
+    description: string
+    name: string
+    config: unknown
+    valid: boolean
+  }>
+  assert.ok(cases.length > 0)
+  for (const entry of cases) {
+    if (entry.valid) {
+      assert.doesNotThrow(
+        () => normalizeMcpServerConfig(entry.name, entry.config, '/ext/vector.ts'),
+        `${entry.name} (${entry.description}) should be valid`,
+      )
+    } else {
+      assert.throws(
+        () => normalizeMcpServerConfig(entry.name, entry.config, '/ext/vector.ts'),
+        error => {
+          assert.ok(error instanceof Error)
+          if (JSON.stringify(entry.config).includes('secret-marker')) {
+            assert.doesNotMatch(error.message, /secret-marker/)
+          }
+          return true
+        },
+        `${entry.name} (${entry.description}) should be rejected`,
+      )
+    }
+  }
 })

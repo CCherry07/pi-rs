@@ -3,6 +3,8 @@
 //! This module deliberately contains no terminal or Coding-product policy. Hosts
 //! inject provider credential lookup and drive OAuth redirects with their own UI.
 
+pub(crate) mod credential_watch;
+pub(crate) mod login;
 pub(crate) mod refresh;
 mod store;
 #[cfg(test)]
@@ -11,8 +13,6 @@ mod store_tests;
 pub(crate) use refresh::sse_fixture;
 
 use std::collections::BTreeMap;
-#[cfg(test)]
-use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::future::Future;
 use std::io::{Read, Write};
@@ -22,34 +22,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use fs2::FileExt;
-#[cfg(test)]
-use futures::stream::BoxStream;
-#[cfg(test)]
-use http::{HeaderName, HeaderValue};
 use pi_core::AbortSignal;
-#[cfg(test)]
-use rmcp::model::ClientJsonRpcMessage;
 use rmcp::transport::auth::{
     AuthError, AuthorizationManager, AuthorizationMetadata, AuthorizationRequest,
     AuthorizationSession, CredentialStore, OAuthClientConfig, StateStore, StoredAuthorizationState,
     StoredCredentials,
 };
-#[cfg(test)]
-use rmcp::transport::streamable_http_client::{
-    SseError, StreamableHttpClient, StreamableHttpClientTransportConfig, StreamableHttpError,
-    StreamableHttpPostResponse,
-};
 use serde::{Deserialize, Serialize};
-#[cfg(test)]
-use sse_stream::Sse;
 
-use crate::client::operation::ConnectionMode;
-#[cfg(test)]
-use crate::client::operation::RequestControl;
-#[cfg(test)]
-use crate::http_client::{
-    HttpClient, HttpError, PiHttpClient, PiHttpClientError, PostRequest, StreamRequest,
-};
 use crate::{McpOAuthClientRegistration, McpOAuthConfig};
 use store::{AuthDocument, StoredAuthorizationRecord, StoredCredentialsRecord};
 
@@ -812,7 +792,6 @@ pub(crate) async fn oauth_http_client(
     server_url: &str,
     settings: Option<&McpOAuthConfig>,
     auth: &McpClientAuth,
-    mode: ConnectionMode,
 ) -> Result<refresh::OAuthHttpClient, String> {
     let server = auth.oauth_store.for_server(name, server_url)?;
     let owners = auth.refresh_owners.for_server(server.key.clone());
@@ -837,7 +816,6 @@ pub(crate) async fn oauth_http_client(
             values.clone(),
             explicit_metadata,
             owners,
-            mode,
         ));
     }
     if let Some(settings) = settings {
@@ -845,9 +823,7 @@ pub(crate) async fn oauth_http_client(
     }
     // All OAuth modes have one reaction owner. The SDK still owns credentials and exchanges,
     // but its AuthClient must not add a second hidden replay beneath this coordinator.
-    Ok(refresh::LocalOAuthClient::prepared(
-        manager, server, owners, mode,
-    ))
+    Ok(refresh::LocalOAuthClient::prepared(manager, server, owners))
 }
 
 async fn configure_preregistered_refresh(
@@ -961,201 +937,4 @@ async fn new_authorization_manager(
     }
     manager.set_metadata(metadata.clone());
     Ok((manager, Some(metadata)))
-}
-
-#[cfg(test)]
-#[derive(Clone)]
-pub(crate) struct ProviderAuthClient {
-    inner: PiHttpClient,
-    provider: String,
-    resolver: Arc<dyn McpProviderTokenResolver>,
-    last_token: Arc<Mutex<Option<String>>>,
-}
-
-#[cfg(test)]
-impl ProviderAuthClient {
-    pub(crate) fn new(provider: String, resolver: Arc<dyn McpProviderTokenResolver>) -> Self {
-        Self {
-            inner: PiHttpClient::new(),
-            provider,
-            resolver,
-            last_token: Arc::new(Mutex::new(None)),
-        }
-    }
-
-    async fn token_for_message(
-        &self,
-        message: &ClientJsonRpcMessage,
-    ) -> Result<Option<String>, HttpError> {
-        let control = RequestControl::from_message(message);
-        if let Some(control) = &control {
-            control
-                .check_dispatch()
-                .map_err(|error| error.into_http())?;
-        }
-        let token = self.token().await;
-        // Request-time resolution does not authorize a cancelled or superseded transport.
-        // This is only a dispatch fence: no provider refresh, challenge replay, or budget use.
-        if let Some(control) = &control {
-            control
-                .check_dispatch()
-                .map_err(|error| error.into_http())?;
-        }
-        token
-    }
-
-    async fn token(&self) -> Result<Option<String>, HttpError> {
-        let token = self.resolver.token(&self.provider).await.map_err(|_| {
-            StreamableHttpError::UnexpectedServerResponse(
-                "provider credential resolution failed".to_string().into(),
-            )
-        })?;
-        *self.last_token.lock().map_err(|_| {
-            StreamableHttpError::UnexpectedServerResponse(
-                "provider token state is unavailable".into(),
-            )
-        })? = token.clone();
-        Ok(token)
-    }
-}
-
-#[cfg(test)]
-fn provider_response<T>(result: Result<T, HttpError>) -> Result<T, HttpError> {
-    result.map_err(|error| match error {
-        StreamableHttpError::Client(error) => {
-            StreamableHttpError::Client(error.with_auth_provider())
-        }
-        error => error,
-    })
-}
-
-#[cfg(test)]
-impl crate::http_client::HttpClient for ProviderAuthClient {
-    async fn post(
-        &self,
-        request: crate::http_client::PostRequest,
-    ) -> Result<crate::http_client::PostResponse, HttpError> {
-        let token = self.token_for_message(&request.message).await?;
-        provider_response(request.execute(&self.inner, token).await)
-    }
-
-    async fn open_stream(
-        &self,
-        request: crate::http_client::StreamRequest,
-    ) -> Result<crate::http_client::StreamResponse, HttpError> {
-        request.check_dispatch()?;
-        let token = self.token().await?;
-        provider_response(request.execute(&self.inner, token).await)
-    }
-}
-
-#[cfg(test)]
-impl StreamableHttpClient for ProviderAuthClient {
-    type Error = PiHttpClientError;
-
-    async fn post_message(
-        &self,
-        uri: Arc<str>,
-        message: ClientJsonRpcMessage,
-        session_id: Option<Arc<str>>,
-        _auth_header: Option<String>,
-        custom_headers: HashMap<HeaderName, HeaderValue>,
-    ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
-        self.post_message_with_max_sse_event_size(
-            uri,
-            message,
-            session_id,
-            None,
-            custom_headers,
-            StreamableHttpClientTransportConfig::default().max_sse_event_size,
-        )
-        .await
-    }
-
-    async fn post_message_with_max_sse_event_size(
-        &self,
-        uri: Arc<str>,
-        message: ClientJsonRpcMessage,
-        session_id: Option<Arc<str>>,
-        _auth_header: Option<String>,
-        custom_headers: HashMap<HeaderName, HeaderValue>,
-        max_sse_event_size: usize,
-    ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
-        let response = <Self as HttpClient>::post(
-            self,
-            PostRequest::from_sdk(
-                uri,
-                message,
-                session_id,
-                None,
-                custom_headers,
-                max_sse_event_size,
-            ),
-        )
-        .await?;
-        provider_response(response.into_sdk())
-    }
-
-    async fn delete_session(
-        &self,
-        uri: Arc<str>,
-        session_id: Arc<str>,
-        _auth_header: Option<String>,
-        custom_headers: HashMap<HeaderName, HeaderValue>,
-    ) -> Result<(), StreamableHttpError<Self::Error>> {
-        // Best-effort cleanup reuses only this transport's acquired token. It cannot look up
-        // credentials or project/log a rejected cleanup response as an authentication error.
-        let token = match self.last_token.lock() {
-            Ok(token) => token.clone(),
-            Err(_) => return Ok(()),
-        };
-        let _ = self
-            .inner
-            .delete_session(uri, session_id, token, custom_headers)
-            .await;
-        Ok(())
-    }
-
-    async fn get_stream(
-        &self,
-        uri: Arc<str>,
-        session_id: Option<Arc<str>>,
-        last_event_id: Option<String>,
-        _auth_header: Option<String>,
-        custom_headers: HashMap<HeaderName, HeaderValue>,
-    ) -> Result<BoxStream<'static, Result<Sse, SseError>>, StreamableHttpError<Self::Error>> {
-        self.get_stream_with_max_sse_event_size(
-            uri,
-            session_id,
-            last_event_id,
-            None,
-            custom_headers,
-            StreamableHttpClientTransportConfig::default().max_sse_event_size,
-        )
-        .await
-    }
-
-    async fn get_stream_with_max_sse_event_size(
-        &self,
-        uri: Arc<str>,
-        session_id: Option<Arc<str>>,
-        last_event_id: Option<String>,
-        _auth_header: Option<String>,
-        custom_headers: HashMap<HeaderName, HeaderValue>,
-        max_sse_event_size: usize,
-    ) -> Result<BoxStream<'static, Result<Sse, SseError>>, StreamableHttpError<Self::Error>> {
-        <Self as HttpClient>::open_stream(
-            self,
-            StreamRequest::from_sdk(
-                uri,
-                session_id,
-                last_event_id,
-                None,
-                custom_headers,
-                max_sse_event_size,
-            ),
-        )
-        .await
-        .map(|response| response.body)
-    }
 }

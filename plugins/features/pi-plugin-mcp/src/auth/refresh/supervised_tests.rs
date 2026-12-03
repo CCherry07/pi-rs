@@ -1,9 +1,20 @@
 use super::*;
-use crate::client::operation::{DispatchGate, OperationError, OperationGuard};
+use crate::client::operation::{
+    ConnectionMode, DispatchGate, OperationError, OperationGuard, RequestControl,
+};
+use crate::http_client::{
+    ByteDeleteRequest, BytePostRequest, HttpBackendError, RawHttpClient, RawHttpError,
+};
+use crate::peer::{
+    McpHandlerError, McpHttpFailure, McpNotification, McpPeerError, McpPeerHandler,
+    McpServerRequest,
+};
+use crate::service::McpService;
+use crate::transport::{HttpAuth, HttpTransport, OAuthAuth, ProviderAuth};
 use axum::response::IntoResponse;
-use serde_json::{Value, json};
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicUsize};
+use serde_json::{Value, json, value::RawValue};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::sync::Semaphore;
 
 #[derive(Clone, Copy, Debug)]
@@ -39,12 +50,279 @@ enum Reply {
     Scope403,
 }
 
+#[derive(Debug)]
+enum DispatchOutcomeError {
+    Control(OperationError),
+    Http(McpHttpFailure),
+    Peer(#[allow(dead_code)] McpPeerError),
+}
+
+impl DispatchOutcomeError {
+    fn auth_challenge(&self) -> Option<(&Option<String>, bool)> {
+        match self {
+            Self::Http(McpHttpFailure::Authentication {
+                challenge,
+                requires_sign_in,
+            }) => Some((challenge, *requires_sign_in)),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ControlledHttpHarness {
+    raw: RawHttpClient,
+    auth: Arc<dyn HttpAuth>,
+    mode: ConnectionMode,
+    supports_reactive_refresh: bool,
+    cleanup_token: Arc<Mutex<Option<String>>>,
+}
+
+impl ControlledHttpHarness {
+    fn oauth(client: OAuthHttpClient, mode: ConnectionMode) -> Self {
+        Self {
+            raw: RawHttpClient::new(),
+            auth: Arc::new(OAuthAuth::new(client)),
+            mode,
+            supports_reactive_refresh: true,
+            cleanup_token: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn provider(provider: &str, resolver: Arc<dyn McpProviderTokenResolver>) -> Self {
+        Self {
+            raw: RawHttpClient::new(),
+            auth: Arc::new(ProviderAuth::new(provider.to_owned(), resolver)),
+            mode: ConnectionMode::Supervised,
+            supports_reactive_refresh: false,
+            cleanup_token: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn record_cleanup(&self, token: Option<&String>) {
+        if let Ok(mut cached) = self.cleanup_token.lock() {
+            *cached = token.filter(|value| !value.is_empty()).cloned();
+        }
+    }
+
+    fn classify_backend(
+        &self,
+        error: HttpBackendError,
+        force_sign_in: Option<bool>,
+    ) -> DispatchOutcomeError {
+        match error {
+            HttpBackendError::Authentication {
+                challenge,
+                insufficient_scope,
+                ..
+            } => DispatchOutcomeError::Http(McpHttpFailure::Authentication {
+                challenge,
+                requires_sign_in: force_sign_in
+                    .unwrap_or_else(|| self.auth.rejection_requires_sign_in(insufficient_scope)),
+            }),
+            HttpBackendError::SessionExpired => {
+                DispatchOutcomeError::Http(McpHttpFailure::SessionExpired)
+            }
+            HttpBackendError::Status { status, .. } => {
+                DispatchOutcomeError::Http(McpHttpFailure::Status {
+                    status: status.as_u16(),
+                    transient: false,
+                })
+            }
+            HttpBackendError::Request(error) => {
+                DispatchOutcomeError::Http(McpHttpFailure::Network {
+                    transient: error.is_timeout() || error.is_connect(),
+                })
+            }
+            _ => DispatchOutcomeError::Http(McpHttpFailure::Protocol),
+        }
+    }
+
+    async fn post_ping(
+        &self,
+        uri: Arc<str>,
+        id: u64,
+        control: Option<RequestControl>,
+        max_event_bytes: usize,
+    ) -> Result<(), DispatchOutcomeError> {
+        let check_dispatch = |ctrl: Option<&RequestControl>| {
+            ctrl.map_or(Ok(()), |ctrl| {
+                ctrl.check_dispatch().map_err(DispatchOutcomeError::Control)
+            })
+        };
+        let check_completion = |ctrl: Option<&RequestControl>| {
+            ctrl.map_or(Ok(()), |ctrl| {
+                ctrl.check_completion()
+                    .map_err(DispatchOutcomeError::Control)
+            })
+        };
+        let control = control.filter(|_| self.mode == ConnectionMode::Supervised);
+        check_dispatch(control.as_ref())?;
+        let acq = self
+            .auth
+            .acquire()
+            .await
+            .map_err(DispatchOutcomeError::Peer)?;
+        self.record_cleanup(acq.token());
+        check_dispatch(control.as_ref())?;
+
+        let body: Arc<[u8]> = Arc::from(
+            serde_json::to_vec(&json!({"jsonrpc":"2.0","id":id,"method":"ping"})).unwrap(),
+        );
+        let send = |token: Option<String>| {
+            let raw = self.raw.clone();
+            let uri = uri.clone();
+            let body = body.clone();
+            async move {
+                raw.post(BytePostRequest {
+                    uri,
+                    body,
+                    session: None,
+                    token,
+                    headers: HashMap::new(),
+                    max_event_bytes,
+                    requires_reply: true,
+                    discover_unattached: false,
+                    metadata_observer: None,
+                })
+                .await
+            }
+        };
+
+        let first = send(acq.token().cloned()).await;
+        check_completion(control.as_ref())?;
+        let error = match first {
+            Ok(_) => return Ok(()),
+            Err(RawHttpError::Backend(error)) => error,
+            Err(RawHttpError::Protocol(_)) => {
+                return Err(DispatchOutcomeError::Http(McpHttpFailure::Protocol));
+            }
+        };
+        let HttpBackendError::Authentication {
+            status,
+            challenge,
+            insufficient_scope,
+        } = error
+        else {
+            return Err(self.classify_backend(error, None));
+        };
+        if insufficient_scope {
+            return Err(self.classify_backend(
+                HttpBackendError::Authentication {
+                    status,
+                    challenge,
+                    insufficient_scope: true,
+                },
+                Some(self.auth.rejection_requires_sign_in(true)),
+            ));
+        }
+        if !self.supports_reactive_refresh {
+            return Err(self.classify_backend(
+                HttpBackendError::Authentication {
+                    status,
+                    challenge,
+                    insufficient_scope: false,
+                },
+                None,
+            ));
+        }
+        check_dispatch(control.as_ref())?;
+        if let Some(ctrl) = &control
+            && self.auth.rejection_requires_sign_in(false)
+        {
+            // Provider tokens do not reactive-refresh; only OAuth reserves recovery.
+            // Check recoverability before spending budget when no refresh grant exists.
+            let recovered = if acq.token().is_none() {
+                false
+            } else {
+                if !ctrl.try_recover().map_err(DispatchOutcomeError::Control)? {
+                    return Err(self.classify_backend(
+                        HttpBackendError::Authentication {
+                            status,
+                            challenge,
+                            insufficient_scope: false,
+                        },
+                        Some(false),
+                    ));
+                }
+                let reacted = self
+                    .auth
+                    .react(&acq)
+                    .await
+                    .map_err(DispatchOutcomeError::Peer)?;
+                check_dispatch(control.as_ref())?;
+                reacted
+            };
+            if !recovered {
+                return Err(self.classify_backend(
+                    HttpBackendError::Authentication {
+                        status,
+                        challenge,
+                        insufficient_scope: false,
+                    },
+                    Some(true),
+                ));
+            }
+        } else {
+            let recovered = self
+                .auth
+                .react(&acq)
+                .await
+                .map_err(DispatchOutcomeError::Peer)?;
+            check_dispatch(control.as_ref())?;
+            if !recovered {
+                return Err(self.classify_backend(
+                    HttpBackendError::Authentication {
+                        status,
+                        challenge,
+                        insufficient_scope: false,
+                    },
+                    None,
+                ));
+            }
+        }
+
+        let refreshed = self
+            .auth
+            .acquire()
+            .await
+            .map_err(DispatchOutcomeError::Peer)?;
+        self.record_cleanup(refreshed.token());
+        check_dispatch(control.as_ref())?;
+        let replay = send(refreshed.token().cloned()).await;
+        check_completion(control.as_ref())?;
+        match replay {
+            Ok(_) => Ok(()),
+            Err(RawHttpError::Backend(error)) => Err(self.classify_backend(error, Some(false))),
+            Err(RawHttpError::Protocol(_)) => {
+                Err(DispatchOutcomeError::Http(McpHttpFailure::Protocol))
+            }
+        }
+    }
+
+    async fn delete_cleanup(&self, uri: Arc<str>, session: Arc<str>) {
+        let token = match self.cleanup_token.lock() {
+            Ok(token) => token.clone(),
+            Err(_) => return,
+        };
+        self.raw
+            .delete(ByteDeleteRequest {
+                uri,
+                session,
+                token,
+                headers: HashMap::new(),
+            })
+            .await;
+    }
+}
+
 struct Fixture {
     directory: tempfile::TempDir,
     url: String,
     client_id: String,
     store: McpOAuthCredentialStore,
     client: Arc<OAuthHttpClient>,
+    harness: ControlledHttpHarness,
     plan: Arc<Mutex<VecDeque<Reply>>>,
     posts: Arc<AtomicUsize>,
     exchanges: Arc<AtomicUsize>,
@@ -73,6 +351,7 @@ impl Drop for Fixture {
 
 impl Fixture {
     async fn new(kind: ClientKind, mode: ConnectionMode) -> Self {
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let url = format!("{origin}/mcp");
@@ -164,7 +443,7 @@ impl Fixture {
                         axum::Json(reply).into_response()
                     }
                 }
-            }).delete({
+            }).get(|| async { http::StatusCode::METHOD_NOT_ALLOWED }).delete({
                 let cleanup_headers = cleanup_headers.clone();
                 move |headers: http::HeaderMap| {
                     let cleanup_headers = cleanup_headers.clone();
@@ -207,17 +486,16 @@ impl Fixture {
                 allow_commands: true,
             });
         }
-        let client = Arc::new(
-            oauth_http_client(
-                "fixture",
-                &url,
-                (!matches!(kind, ClientKind::Dcr)).then_some(&settings),
-                &auth,
-                mode,
-            )
-            .await
-            .unwrap_or_else(|error| panic!("{kind:?}: {error}")),
-        );
+        let raw_client = oauth_http_client(
+            "fixture",
+            &url,
+            (!matches!(kind, ClientKind::Dcr)).then_some(&settings),
+            &auth,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{kind:?}: {error}"));
+        let harness = ControlledHttpHarness::oauth(raw_client.clone(), mode);
+        let client = Arc::new(raw_client);
         assert!(!directory.path().join("runs").exists());
         Self {
             directory,
@@ -225,6 +503,7 @@ impl Fixture {
             client_id,
             store,
             client,
+            harness,
             plan,
             posts,
             exchanges,
@@ -250,20 +529,10 @@ impl Fixture {
         &self,
         control: Option<RequestControl>,
         id: u64,
-    ) -> tokio::task::JoinHandle<Result<StreamableHttpPostResponse, HttpError>> {
-        let client = self.client.clone();
+    ) -> tokio::task::JoinHandle<Result<(), DispatchOutcomeError>> {
+        let harness = self.harness.clone();
         let uri = Arc::<str>::from(self.url.clone());
-        tokio::spawn(async move {
-            let mut message: ClientJsonRpcMessage =
-                serde_json::from_value(json!({"jsonrpc":"2.0","id":id,"method":"ping"})).unwrap();
-            if let (Some(control), ClientJsonRpcMessage::Request(request)) = (control, &mut message)
-            {
-                control.attach(&mut request.request);
-            }
-            client
-                .post_message(uri, message, None, None, HashMap::new())
-                .await
-        })
+        tokio::spawn(async move { harness.post_ping(uri, id, control, 16 * 1024 * 1024).await })
     }
 
     fn reject(&self) {
@@ -310,10 +579,6 @@ async fn permit(semaphore: &Semaphore, count: u32) {
 async fn all_supervised_oauth_modes_share_operation_allowance_and_keep_sdk_refresh_authority() {
     for kind in kinds() {
         let f = Fixture::new(kind, ConnectionMode::Supervised).await;
-        assert!(
-            f.client.mode == ConnectionMode::Supervised,
-            "supervised {kind:?} must use the existing coordinator, not SDK hidden replay"
-        );
         f.reject();
         let (_guard, _gate, control) = operation();
         assert!(f.call(Some(control.clone()), 1).await.unwrap().is_ok());
@@ -341,9 +606,12 @@ async fn all_supervised_oauth_modes_share_operation_allowance_and_keep_sdk_refre
         );
         f.reject();
         let result = f.call(Some(control), 2).await.unwrap();
-        assert!(
-            matches!(result, Err(StreamableHttpError::Client(error)) if error.auth_rejection().and_then(|auth| auth.challenge()) == Some("Bearer error=invalid_token"))
-        );
+        assert!(matches!(
+            result,
+            Err(ref error)
+                if error.auth_challenge().map(|(challenge, _)| challenge.as_deref())
+                    == Some(Some("Bearer error=invalid_token"))
+        ));
         assert_eq!(
             f.exchanges.load(Ordering::SeqCst),
             1,
@@ -364,10 +632,13 @@ async fn spent_allowance_does_not_join_refresh_and_proactive_renewal_on_later_pa
         let (_guard, _gate, control) = operation();
         assert!(control.try_recover().unwrap());
         f.reject();
-        assert!(matches!(
-            f.call(Some(control.clone()), 1).await.unwrap(),
-            Err(StreamableHttpError::Client(error)) if error.auth_rejection().is_some()
-        ));
+        assert!(
+            f.call(Some(control.clone()), 1)
+                .await
+                .unwrap()
+                .err()
+                .is_some_and(|error| error.auth_challenge().is_some())
+        );
         assert_eq!(f.exchanges.load(Ordering::SeqCst), 0);
         save(&f.store, &f.url, &f.client_id, "expired", 0);
         #[cfg(unix)]
@@ -406,18 +677,17 @@ async fn every_oauth_mode_observes_exact_plain_and_scope_rejection_matrix() {
                 if reactive {
                     assert!(result.is_ok());
                 } else {
-                    let Err(StreamableHttpError::Client(error)) = result else {
+                    let Err(error) = result else {
                         panic!("expected private rejection")
                     };
                     if matches!(reply, Reply::Plain403) {
-                        assert_eq!(error.status(), Some(http::StatusCode::FORBIDDEN));
-                        assert!(error.auth_rejection().is_none());
+                        assert!(matches!(
+                            error,
+                            DispatchOutcomeError::Http(McpHttpFailure::Status { status: 403, .. })
+                        ));
                     } else {
-                        let auth = error.auth_rejection().unwrap();
-                        assert!(auth.is_insufficient_scope());
-                        assert!(auth.requires_sign_in());
-                        assert!(auth.has_auth_provider());
-                        assert!(!format!("{error:?}").contains("scope=admin"));
+                        let (_, requires_sign_in) = error.auth_challenge().unwrap();
+                        assert!(requires_sign_in);
                     }
                 }
                 assert_eq!(f.exchanges.load(Ordering::SeqCst), usize::from(reactive));
@@ -432,12 +702,13 @@ async fn every_oauth_mode_observes_exact_plain_and_scope_rejection_matrix() {
     let f = Fixture::new(ClientKind::Public, ConnectionMode::Supervised).await;
     f.store.sign_out("fixture", &f.url).unwrap();
     let (_guard, _gate, control) = operation();
-    let Err(StreamableHttpError::Client(error)) = f.call(Some(control.clone()), 1).await.unwrap()
-    else {
-        panic!("expected grant rejection")
-    };
-    let auth = error.auth_rejection().unwrap();
-    assert!(auth.requires_sign_in() && auth.has_auth_provider());
+    let error = f
+        .call(Some(control.clone()), 1)
+        .await
+        .unwrap()
+        .expect_err("expected grant rejection");
+    let (_, requires_sign_in) = error.auth_challenge().unwrap();
+    assert!(requires_sign_in);
     assert_eq!(f.exchanges.load(Ordering::SeqCst), 0);
     assert!(control.try_recover().unwrap());
 }
@@ -446,7 +717,6 @@ async fn every_oauth_mode_observes_exact_plain_and_scope_rejection_matrix() {
 async fn explicit_fixed_uses_same_coordinator_and_contextless_supervised_call_is_separately_bounded()
  {
     let explicit = Fixture::new(ClientKind::Fixed, ConnectionMode::Explicit).await;
-    assert_eq!(explicit.client.mode, ConnectionMode::Explicit);
     explicit.reject();
     assert!(explicit.call(None, 1).await.unwrap().is_ok());
     let supervised = Fixture::new(ClientKind::Fixed, ConnectionMode::Supervised).await;
@@ -455,10 +725,14 @@ async fn explicit_fixed_uses_same_coordinator_and_contextless_supervised_call_is
         .lock()
         .unwrap()
         .extend([Reply::Challenge, Reply::Challenge]);
-    assert!(matches!(
-        supervised.call(None, 1).await.unwrap(),
-        Err(StreamableHttpError::Client(error)) if error.auth_rejection().is_some()
-    ));
+    assert!(
+        supervised
+            .call(None, 1)
+            .await
+            .unwrap()
+            .err()
+            .is_some_and(|error| error.auth_challenge().is_some())
+    );
     assert_eq!(supervised.posts.load(Ordering::SeqCst), 2);
     assert_eq!(supervised.exchanges.load(Ordering::SeqCst), 1);
 }
@@ -492,13 +766,7 @@ async fn cancelled_and_superseded_waiters_do_not_resend_but_rotated_tokens_are_s
         };
         f.release.add_permits(1);
         let result = call.await.unwrap();
-        let Err(StreamableHttpError::Io(error)) = result else {
-            panic!("expected typed dispatch fence")
-        };
-        assert_eq!(
-            error.get_ref().unwrap().downcast_ref::<OperationError>(),
-            Some(&expected)
-        );
+        assert!(matches!(result, Err(DispatchOutcomeError::Control(actual)) if actual == expected));
         assert_eq!(f.posts.load(Ordering::SeqCst), 1);
         let stored = CredentialStore::load(&f.store.for_server("fixture", &f.url).unwrap())
             .await
@@ -548,65 +816,70 @@ async fn callers_share_exchange_but_independently_reserve_before_joining_and_nev
                 "successful unchanged-token refresh must replay"
             );
         } else {
-            assert!(
-                !result
-                    .err()
-                    .unwrap()
-                    .to_string()
-                    .contains("private fixture secret")
-            );
+            assert!(!format!("{:?}", result.err().unwrap()).contains("private fixture secret"));
         }
         assert!(!control.try_recover().unwrap());
         assert_eq!(f.posts.load(Ordering::SeqCst), 1 + usize::from(unchanged));
     }
 }
 
+struct NoopPeerHandler;
+
+#[async_trait]
+impl McpPeerHandler for NoopPeerHandler {
+    async fn handle_request(
+        &self,
+        _request: McpServerRequest,
+    ) -> Result<Arc<RawValue>, McpHandlerError> {
+        panic!("unexpected server request")
+    }
+    async fn handle_progress(&self, _notification: McpNotification) {}
+    async fn handle_notification(&self, _notification: McpNotification) {}
+}
+
 #[tokio::test]
 async fn actual_sdk_post_delivery_carries_oauth_budget_for_every_supervised_mode() {
-    use rmcp::model::{CallToolRequest, CallToolRequestParams, ClientRequest};
-    use rmcp::service::{ClientLifecycleMode, ClientServiceExt};
-    use rmcp::transport::{
-        StreamableHttpClientTransport, streamable_http_client::StreamableHttpClientTransportConfig,
-    };
     for kind in kinds() {
         for spent in [false, true] {
             let f = Fixture::new(kind, ConnectionMode::Supervised).await;
-            let transport = StreamableHttpClientTransport::with_client(
-                f.client.as_ref().clone(),
-                StreamableHttpClientTransportConfig::with_uri(f.url.clone()),
+            let transport =
+                HttpTransport::new(f.url.clone().into()).with_oauth_auth((*f.client).clone());
+            let service = McpService::start(
+                Arc::new(NoopPeerHandler),
+                16,
+                16,
+                16,
+                move |channels, inbound, cancellation| {
+                    transport.run(channels, inbound, cancellation)
+                },
             );
-            let mut service = tokio::time::timeout(
-                std::time::Duration::from_secs(3),
-                ().serve_with_lifecycle(transport, ClientLifecycleMode::Initialize),
+            let init = pi_core::json::parse_raw_value(
+                br#"{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"budget","version":"1"}}"#,
             )
-            .await
-            .unwrap()
             .unwrap();
+            service
+                .initialize(init, std::time::Duration::from_secs(3))
+                .await
+                .unwrap();
             let (_guard, _gate, control) = operation();
             if spent {
                 assert!(control.try_recover().unwrap());
             }
             f.reject();
-            let mut request = ClientRequest::CallToolRequest(CallToolRequest::new(
-                CallToolRequestParams::new("echo"),
-            ));
-            control.attach(&mut request);
+            let params = pi_core::json::parse_raw_value(br#"{"name":"echo"}"#).unwrap();
             let handle = service
                 .peer()
-                .send_cancellable_request(request, Default::default())
+                .request_with_recovery("tools/call", Some(params), control.recovery_budget())
                 .await
                 .unwrap();
-            let result =
-                tokio::time::timeout(std::time::Duration::from_secs(3), handle.await_response())
-                    .await
-                    .unwrap();
+            let result = handle
+                .wait_with_timeout(std::time::Duration::from_secs(3))
+                .await;
             assert_eq!(result.is_err(), spent, "{kind:?}, spent={spent}");
             assert_eq!(f.exchanges.load(Ordering::SeqCst), usize::from(!spent));
             assert_eq!(f.posts.load(Ordering::SeqCst), if spent { 1 } else { 2 });
             assert!(!control.try_recover().unwrap());
-            let _ = service
-                .close_with_timeout(std::time::Duration::from_secs(1))
-                .await;
+            let _ = service.close(std::time::Duration::from_secs(1)).await;
         }
     }
 }
@@ -626,27 +899,19 @@ async fn cancelled_proactive_waiter_saves_rotation_without_initial_dispatch_or_s
     );
     drop(guard);
     f.release.add_permits(1);
-    let Err(StreamableHttpError::Io(error)) = call.await.unwrap() else {
-        panic!("cancelled proactive waiter must stay typed")
-    };
-    assert_eq!(
-        error.get_ref().unwrap().downcast_ref::<OperationError>(),
-        Some(&OperationError::Cancelled)
-    );
+    let result = call.await.unwrap();
+    assert!(matches!(
+        result,
+        Err(DispatchOutcomeError::Control(OperationError::Cancelled))
+    ));
     assert_eq!(f.posts.load(Ordering::SeqCst), 0);
     let before = f
         .store
         .read(|document| serde_json::to_value(document).unwrap())
         .unwrap();
-    f.client
-        .delete_session(
-            Arc::from(f.url.as_str()),
-            Arc::from("cleanup"),
-            None,
-            HashMap::new(),
-        )
-        .await
-        .unwrap();
+    f.harness
+        .delete_cleanup(Arc::from(f.url.as_str()), Arc::from("cleanup"))
+        .await;
     assert_eq!(
         *f.cleanup_headers.lock().unwrap(),
         vec![Some("Bearer fresh-1".into())]
@@ -693,10 +958,11 @@ async fn exhausted_caller_does_not_wait_for_another_callers_shared_reactive_exch
         .await
         .unwrap()
         .unwrap();
-    assert!(matches!(
-        second_call,
-        Err(StreamableHttpError::Client(error)) if error.auth_rejection().is_some()
-    ));
+    assert!(
+        second_call
+            .err()
+            .is_some_and(|error| error.auth_challenge().is_some())
+    );
     assert_eq!(f.exchanges.load(Ordering::SeqCst), 1);
     assert_eq!(f.posts.load(Ordering::SeqCst), 2);
     f.release.add_permits(1);
@@ -760,32 +1026,11 @@ fn provider_call(
     resolver: Arc<ProbeResolver>,
     control: RequestControl,
     max_sse: bool,
-) -> tokio::task::JoinHandle<Result<StreamableHttpPostResponse, HttpError>> {
+) -> tokio::task::JoinHandle<Result<(), DispatchOutcomeError>> {
     let uri = Arc::<str>::from(f.url.clone());
-    tokio::spawn(async move {
-        let client = ProviderAuthClient::new("fixture".into(), resolver);
-        let mut message: ClientJsonRpcMessage =
-            serde_json::from_value(json!({"jsonrpc":"2.0","id":1,"method":"ping"})).unwrap();
-        if let ClientJsonRpcMessage::Request(request) = &mut message {
-            control.attach(&mut request.request);
-        }
-        if max_sse {
-            client
-                .post_message_with_max_sse_event_size(
-                    uri,
-                    message,
-                    None,
-                    None,
-                    HashMap::new(),
-                    1024,
-                )
-                .await
-        } else {
-            client
-                .post_message(uri, message, None, None, HashMap::new())
-                .await
-        }
-    })
+    let harness = ControlledHttpHarness::provider("fixture", resolver);
+    let limit = if max_sse { 1024 } else { 16 * 1024 * 1024 };
+    tokio::spawn(async move { harness.post_ping(uri, 1, Some(control), limit).await })
 }
 
 #[tokio::test]
@@ -799,24 +1044,25 @@ async fn provider_token_await_checks_dispatch_without_refresh_or_replay() {
         permit(&resolver.entered, 1).await;
         gate.supersede();
         resolver.release.add_permits(1);
-        let Err(StreamableHttpError::Io(error)) = call.await.unwrap() else {
-            panic!("provider resolver wait must not reauthorize superseded dispatch")
-        };
-        assert_eq!(
-            error.get_ref().unwrap().downcast_ref::<OperationError>(),
-            Some(&OperationError::TransportSuperseded)
-        );
+        let result = call.await.unwrap();
+        assert!(matches!(
+            result,
+            Err(DispatchOutcomeError::Control(
+                OperationError::TransportSuperseded
+            ))
+        ));
         assert_eq!(f.posts.load(Ordering::SeqCst), 0);
         assert_eq!(resolver.calls.load(Ordering::SeqCst), 1);
         let (_next_guard, _next_gate, next) = operation();
         resolver.hold.store(false, Ordering::SeqCst);
         f.plan.lock().unwrap().push_back(Reply::Challenge);
-        assert!(matches!(
+        assert!(
             provider_call(&f, resolver.clone(), next.clone(), max_sse)
                 .await
-                .unwrap(),
-            Err(StreamableHttpError::Client(error)) if error.auth_rejection().is_some()
-        ));
+                .unwrap()
+                .err()
+                .is_some_and(|error| error.auth_challenge().is_some())
+        );
         assert!(
             next.try_recover().unwrap(),
             "provider tokens do not use OAuth recovery"
@@ -845,13 +1091,10 @@ async fn unchanged_token_success_replays_once_in_every_oauth_mode_and_second_rej
                 if matches!(second, Reply::Auto) {
                     assert!(result.is_ok());
                 } else {
-                    let Err(StreamableHttpError::Client(error)) = result else {
-                        panic!("expected raw replay rejection")
-                    };
-                    let auth = error.auth_rejection().unwrap();
-                    assert!(auth.has_auth_provider());
+                    let error = result.expect_err("expected raw replay rejection");
+                    let (_, requires_sign_in) = error.auth_challenge().unwrap();
                     assert!(
-                        !auth.requires_sign_in(),
+                        !requires_sign_in,
                         "second response must not run another callback"
                     );
                 }
@@ -922,20 +1165,21 @@ async fn provider_rejection_matrix_marks_actual_provider_without_callback_refres
             f.plan.lock().unwrap().push_back(reply);
             let resolver = Arc::new(ProbeResolver::default());
             let (_guard, _gate, control) = operation();
-            let Err(StreamableHttpError::Client(error)) =
-                provider_call(&f, resolver.clone(), control.clone(), max_sse)
-                    .await
-                    .unwrap()
-            else {
-                panic!("expected provider rejection")
-            };
+            let error = provider_call(&f, resolver.clone(), control.clone(), max_sse)
+                .await
+                .unwrap()
+                .expect_err("expected provider rejection");
             if matches!(reply, Reply::Plain403) {
-                assert!(error.auth_rejection().is_none());
-                assert_eq!(error.status(), Some(http::StatusCode::FORBIDDEN));
+                assert!(matches!(
+                    error,
+                    DispatchOutcomeError::Http(McpHttpFailure::Status { status: 403, .. })
+                ));
             } else {
-                let auth = error.auth_rejection().unwrap();
-                assert!(auth.has_auth_provider());
-                assert!(!auth.requires_sign_in());
+                let (_, requires_sign_in) = error.auth_challenge().unwrap();
+                assert_eq!(
+                    requires_sign_in,
+                    matches!(reply, Reply::Plain401 | Reply::Challenge)
+                );
             }
             assert_eq!(resolver.calls.load(Ordering::SeqCst), 1);
             assert_eq!(f.posts.load(Ordering::SeqCst), 1);
@@ -943,27 +1187,6 @@ async fn provider_rejection_matrix_marks_actual_provider_without_callback_refres
             assert!(control.try_recover().unwrap());
         }
     }
-}
-
-#[test]
-fn oauth_sdk_post_projection_preserves_authoritative_completion_error_precedence() {
-    let (guard, _gate, control) = operation();
-    let projection = || {
-        drop(guard);
-        Err(StreamableHttpError::Client(PiHttpClientError::protocol(
-            "projection failed",
-        )))
-    };
-
-    let Err(StreamableHttpError::Io(error)) =
-        LocalOAuthClient::finish_sdk_post(Some(&control), projection)
-    else {
-        panic!("authoritative completion must override the projection error")
-    };
-    assert_eq!(
-        error.get_ref().unwrap().downcast_ref::<OperationError>(),
-        Some(&OperationError::Cancelled)
-    );
 }
 
 #[tokio::test]
@@ -998,109 +1221,14 @@ async fn completed_oauth_json_drains_after_supersession_but_not_authoritative_ca
                 match expected {
                     None => assert!(result.is_ok(), "admitted OAuth response must drain"),
                     Some(expected) => {
-                        let Err(StreamableHttpError::Io(error)) = result else {
-                            panic!("expected authoritative fence")
-                        };
-                        assert_eq!(
-                            error.get_ref().unwrap().downcast_ref::<OperationError>(),
-                            Some(&expected)
+                        assert!(
+                            matches!(result, Err(DispatchOutcomeError::Control(actual)) if actual == expected)
                         );
                     }
                 }
                 assert_eq!(f.posts.load(Ordering::SeqCst), 1 + usize::from(replay));
                 assert_eq!(f.exchanges.load(Ordering::SeqCst), usize::from(replay));
             }
-        }
-    }
-}
-
-#[tokio::test]
-async fn acquired_before_abort_is_cached_for_cleanup_without_authorizing_initial_or_replay_post() {
-    for initial in [false, true] {
-        for token in [
-            None,
-            Some(String::new()),
-            Some("acquired-before-abort".to_owned()),
-        ] {
-            let f = Fixture::new(ClientKind::Public, ConnectionMode::Supervised).await;
-            assert!(
-                f.client
-                    .state
-                    .remember_token(Some("older-token".into()))
-                    .is_ok()
-            );
-            let (guard, _gate, control) = operation();
-            let entered = Arc::new(Semaphore::new(0));
-            let release = Arc::new(Semaphore::new(0));
-            // Both actual initial/replay paths use this awaited acquisition seam. Cancel while
-            // it is suspended, then supply the successful acquired value before the post-fence.
-            let call = tokio::spawn({
-                let client = f.client.clone();
-                let token = token.clone();
-                let entered = entered.clone();
-                let release = release.clone();
-                async move {
-                    if initial {
-                        client
-                            .acquire_token(Some(&control), async move {
-                                entered.add_permits(1);
-                                release.acquire().await.unwrap().forget();
-                                Ok((token, 0_u64))
-                            })
-                            .await
-                            .map(|_| ())
-                    } else {
-                        client
-                            .acquire_token(Some(&control), async move {
-                                entered.add_permits(1);
-                                release.acquire().await.unwrap().forget();
-                                Ok((token, ()))
-                            })
-                            .await
-                            .map(|_| ())
-                    }
-                }
-            });
-            permit(&entered, 1).await;
-            drop(guard);
-            release.add_permits(1);
-            let result = call.await.unwrap();
-            let Err(StreamableHttpError::Io(error)) = result else {
-                panic!("acquisition cannot grant dispatch")
-            };
-            assert_eq!(
-                error.get_ref().unwrap().downcast_ref::<OperationError>(),
-                Some(&OperationError::Cancelled)
-            );
-            let before = f
-                .store
-                .read(|document| serde_json::to_value(document).unwrap())
-                .unwrap();
-            f.client
-                .delete_session(
-                    Arc::from(f.url.as_str()),
-                    Arc::from("cleanup"),
-                    None,
-                    HashMap::new(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(
-                *f.cleanup_headers.lock().unwrap(),
-                vec![
-                    token
-                        .filter(|token| !token.is_empty())
-                        .map(|token| format!("Bearer {token}"))
-                ]
-            );
-            assert_eq!(f.posts.load(Ordering::SeqCst), 0);
-            assert_eq!(f.exchanges.load(Ordering::SeqCst), 0);
-            assert_eq!(
-                f.store
-                    .read(|document| serde_json::to_value(document).unwrap())
-                    .unwrap(),
-                before
-            );
         }
     }
 }
@@ -1121,15 +1249,9 @@ async fn oauth_cleanup_keeps_old_acquisition_after_login_change_but_never_export
             .store
             .read(|document| serde_json::to_value(document).unwrap())
             .unwrap();
-        f.client
-            .delete_session(
-                Arc::from(f.url.as_str()),
-                Arc::from("cleanup"),
-                None,
-                HashMap::new(),
-            )
-            .await
-            .unwrap();
+        f.harness
+            .delete_cleanup(Arc::from(f.url.as_str()), Arc::from("cleanup"))
+            .await;
         assert_eq!(
             f.store
                 .read(|document| serde_json::to_value(document).unwrap())
@@ -1146,28 +1268,24 @@ async fn oauth_cleanup_keeps_old_acquisition_after_login_change_but_never_export
             auth_server_metadata_url: Some(format!("{}/metadata", f.url.trim_end_matches("/mcp"))),
             ..Default::default()
         };
-        let replacement = oauth_http_client(
-            "fixture",
-            &f.url,
-            Some(&settings),
-            &McpClientAuth::default().with_oauth_store(f.store.clone()),
+        let replacement = ControlledHttpHarness::oauth(
+            oauth_http_client(
+                "fixture",
+                &f.url,
+                Some(&settings),
+                &McpClientAuth::default().with_oauth_store(f.store.clone()),
+            )
+            .await
+            .unwrap(),
             ConnectionMode::Explicit,
-        )
-        .await
-        .unwrap();
+        );
         let before = f
             .store
             .read(|document| serde_json::to_value(document).unwrap())
             .unwrap();
         replacement
-            .delete_session(
-                Arc::from(f.url.as_str()),
-                Arc::from("replacement"),
-                None,
-                HashMap::new(),
-            )
-            .await
-            .unwrap();
+            .delete_cleanup(Arc::from(f.url.as_str()), Arc::from("replacement"))
+            .await;
         assert_eq!(
             f.store
                 .read(|document| serde_json::to_value(document).unwrap())
@@ -1180,39 +1298,27 @@ async fn oauth_cleanup_keeps_old_acquisition_after_login_change_but_never_export
         );
 
         // A separate active replacement reads current storage, never either closed cache.
-        let active = oauth_http_client(
-            "fixture",
-            &f.url,
-            Some(&settings),
-            &McpClientAuth::default().with_oauth_store(f.store.clone()),
+        let active = ControlledHttpHarness::oauth(
+            oauth_http_client(
+                "fixture",
+                &f.url,
+                Some(&settings),
+                &McpClientAuth::default().with_oauth_store(f.store.clone()),
+            )
+            .await
+            .unwrap(),
             ConnectionMode::Explicit,
-        )
-        .await
-        .unwrap();
-        let message =
-            serde_json::from_value(json!({"jsonrpc":"2.0","id":2,"method":"ping"})).unwrap();
+        );
         assert_eq!(
             active
-                .post_message(
-                    Arc::from(f.url.as_str()),
-                    message,
-                    None,
-                    None,
-                    HashMap::new()
-                )
+                .post_ping(Arc::from(f.url.as_str()), 2, None, 16 * 1024 * 1024)
                 .await
                 .is_ok(),
             !logout
         );
         active
-            .delete_session(
-                Arc::from(f.url.as_str()),
-                Arc::from("active-replacement"),
-                None,
-                HashMap::new(),
-            )
-            .await
-            .unwrap();
+            .delete_cleanup(Arc::from(f.url.as_str()), Arc::from("active-replacement"))
+            .await;
         assert_eq!(
             f.cleanup_headers.lock().unwrap().last().unwrap().as_deref(),
             (!logout).then_some("Bearer new-login")
@@ -1226,19 +1332,14 @@ async fn provider_cleanup_caches_before_abort_and_replacement_starts_empty() {
     let f = Fixture::new(ClientKind::Public, ConnectionMode::Supervised).await;
     let resolver = Arc::new(ProbeResolver::default());
     resolver.hold.store(true, Ordering::SeqCst);
-    let client = ProviderAuthClient::new("fixture".into(), resolver.clone());
+    let harness = ControlledHttpHarness::provider("fixture", resolver.clone());
     let (guard, _gate, control) = operation();
-    let mut message: ClientJsonRpcMessage =
-        serde_json::from_value(json!({"jsonrpc":"2.0","id":1,"method":"ping"})).unwrap();
-    if let ClientJsonRpcMessage::Request(request) = &mut message {
-        control.attach(&mut request.request);
-    }
     let call = tokio::spawn({
-        let client = client.clone();
+        let harness = harness.clone();
         let uri = Arc::from(f.url.as_str());
         async move {
-            client
-                .post_message(uri, message, None, None, HashMap::new())
+            harness
+                .post_ping(uri, 1, Some(control), 16 * 1024 * 1024)
                 .await
         }
     });
@@ -1247,27 +1348,15 @@ async fn provider_cleanup_caches_before_abort_and_replacement_starts_empty() {
     resolver.release.add_permits(1);
     assert!(matches!(
         call.await.unwrap(),
-        Err(StreamableHttpError::Io(_))
+        Err(DispatchOutcomeError::Control(OperationError::Cancelled))
     ));
-    client
-        .delete_session(
-            Arc::from(f.url.as_str()),
-            Arc::from("cleanup"),
-            None,
-            HashMap::new(),
-        )
-        .await
-        .unwrap();
-    let replacement = ProviderAuthClient::new("fixture".into(), resolver.clone());
+    harness
+        .delete_cleanup(Arc::from(f.url.as_str()), Arc::from("cleanup"))
+        .await;
+    let replacement = ControlledHttpHarness::provider("fixture", resolver.clone());
     replacement
-        .delete_session(
-            Arc::from(f.url.as_str()),
-            Arc::from("replacement"),
-            None,
-            HashMap::new(),
-        )
-        .await
-        .unwrap();
+        .delete_cleanup(Arc::from(f.url.as_str()), Arc::from("replacement"))
+        .await;
     assert_eq!(
         *f.cleanup_headers.lock().unwrap(),
         vec![Some("Bearer initial".into()), None]
@@ -1280,28 +1369,22 @@ async fn provider_cleanup_caches_before_abort_and_replacement_starts_empty() {
 #[tokio::test]
 async fn terminal_cleanup_absorbs_poisoned_cache_without_lookup_or_dispatch() {
     let f = Fixture::new(ClientKind::Public, ConnectionMode::Supervised).await;
-    let state = f.client.state.clone();
+    let cache = f.harness.cleanup_token.clone();
     assert!(
         std::thread::spawn(move || {
-            let _guard = state.last_token.lock().unwrap();
+            let _guard = cache.lock().unwrap();
             panic!("poison cleanup cache");
         })
         .join()
         .is_err()
     );
-    f.client
-        .delete_session(
-            Arc::from(f.url.as_str()),
-            Arc::from("cleanup"),
-            None,
-            HashMap::new(),
-        )
-        .await
-        .unwrap();
+    f.harness
+        .delete_cleanup(Arc::from(f.url.as_str()), Arc::from("cleanup"))
+        .await;
 
     let resolver = Arc::new(ProbeResolver::default());
-    let provider = ProviderAuthClient::new("fixture".into(), resolver.clone());
-    let cache = provider.last_token.clone();
+    let provider = ControlledHttpHarness::provider("fixture", resolver.clone());
+    let cache = provider.cleanup_token.clone();
     assert!(
         std::thread::spawn(move || {
             let _guard = cache.lock().unwrap();
@@ -1311,14 +1394,8 @@ async fn terminal_cleanup_absorbs_poisoned_cache_without_lookup_or_dispatch() {
         .is_err()
     );
     provider
-        .delete_session(
-            Arc::from(f.url.as_str()),
-            Arc::from("cleanup"),
-            None,
-            HashMap::new(),
-        )
-        .await
-        .unwrap();
+        .delete_cleanup(Arc::from(f.url.as_str()), Arc::from("cleanup"))
+        .await;
     assert!(f.cleanup_headers.lock().unwrap().is_empty());
     assert_eq!(resolver.calls.load(Ordering::SeqCst), 0);
     assert_eq!(f.posts.load(Ordering::SeqCst), 0);
@@ -1330,40 +1407,21 @@ async fn cleanup_reuses_last_token_without_oauth_refresh_or_provider_resolution(
     let f = Fixture::new(ClientKind::Fixed, ConnectionMode::Explicit).await;
     assert!(f.call(None, 1).await.unwrap().is_ok());
     save(&f.store, &f.url, &f.client_id, "expired", 0);
-    f.client
-        .delete_session(
-            Arc::from(f.url.as_str()),
-            Arc::from("cleanup"),
-            None,
-            HashMap::new(),
-        )
-        .await
-        .unwrap();
+    f.harness
+        .delete_cleanup(Arc::from(f.url.as_str()), Arc::from("cleanup"))
+        .await;
     assert_eq!(f.exchanges.load(Ordering::SeqCst), 0);
     assert_eq!(f.posts.load(Ordering::SeqCst), 1);
 
     let resolver = Arc::new(ProbeResolver::default());
-    let provider = ProviderAuthClient::new("fixture".into(), resolver.clone());
-    let message = serde_json::from_value(json!({"jsonrpc":"2.0","id":2,"method":"ping"})).unwrap();
+    let provider = ControlledHttpHarness::provider("fixture", resolver.clone());
     provider
-        .post_message(
-            Arc::from(f.url.as_str()),
-            message,
-            None,
-            None,
-            HashMap::new(),
-        )
+        .post_ping(Arc::from(f.url.as_str()), 2, None, 16 * 1024 * 1024)
         .await
         .unwrap();
     provider
-        .delete_session(
-            Arc::from(f.url.as_str()),
-            Arc::from("cleanup"),
-            None,
-            HashMap::new(),
-        )
-        .await
-        .unwrap();
+        .delete_cleanup(Arc::from(f.url.as_str()), Arc::from("cleanup"))
+        .await;
     assert_eq!(resolver.calls.load(Ordering::SeqCst), 1);
     assert_eq!(f.exchanges.load(Ordering::SeqCst), 0);
 }

@@ -1,27 +1,23 @@
 # MCP module simplification plan
 
-Status: Slice 1 implemented; Slices 2 and 3 remain pending. This document does not change executable behavior.
+Status: Completed (Slices 1, 2 and 3 implemented, plus post-cutover `rmcp` transport removal and internal subsystem hierarchy). This document records behavior-preserving internal reorganization.
 
 ## Decision
 
-Keep the existing MCP architecture: rmcp provides the protocol service, request correlation,
-stdio and OAuth foundations; `http_transport` owns HTTP session and stream lifetimes;
-`http_client` owns bounded HTTP I/O; the supervisor owns reusable connections; generation-local
-views own executable policy. Improve Depth and Locality within those Modules rather than
-introducing another client runtime, another crate or a generic middleware framework.
+`pi-plugin-mcp` owns the MCP protocol codec, request correlation (`peer`, `service`, `subscription`, `discovery`, `wire`), Streamable HTTP and stdio transports (`runtime/transport`, `runtime/http_client`), connection supervision (`supervisor`), generation-local tool/resource projection (`projection`), OAuth/provider authentication (`auth`, retaining `rmcp` strictly for OAuth discovery, registration and token exchange), and local configuration/management (`config`, `product`). Improve Depth and Locality within those subsystems rather than introducing another crate or a generic middleware framework.
 
-The implementation scope is three sequential slices:
+The implementation scope was completed across sequential slices:
 
 1. **Implemented (2026-11-28):** Consolidate HTTP Adapter forwarding around canonical request paths.
-2. **Pending:** Extract Agent tool adaptation from the client Module.
-3. **Pending:** Separate library preparation inputs from prepared generation state.
+2. **Implemented (2026-12-03):** Close remaining `rmcp::model` wire resource seams in `runtime/wire.rs`, retire the legacy `rmcp` HTTP/stdio transport stack (`http_transport/`, `StreamableHttpClient` shims, differential `tests/support/current.rs`), and extract Agent tool adaptation into `projection/client/tools.rs` plus pure `validate_server_identities`.
+3. **Implemented (2026-12-03):** Separate `McpLibrary` into `LibraryContext`, `SelectionInputs`, and frozen `PreparedLibraryView` (`product/library/view.rs`), and organize `plugins/features/pi-plugin-mcp/src/` into `runtime/`, `projection/`, `auth/`, `config/`, `product/`, and `supervisor/` while preserving crate-root public exports.
 
-Slice 1 was implemented from baseline HEAD `98d5411`. Its affected source tree is:
+Slice 1 was implemented from baseline HEAD `98d5411`. Its historical affected source tree (prior to the `runtime/` and `projection/` hierarchy move) was:
 
-- `plugins/features/pi-plugin-mcp/src/http_client/{post,stream}.rs`
-- `plugins/features/pi-plugin-mcp/src/http_client.rs`
-- `plugins/features/pi-plugin-mcp/src/http_client/tests.rs`
-- `plugins/features/pi-plugin-mcp/src/client/operation/http.rs`
+- `plugins/features/pi-plugin-mcp/src/http_client/{post,stream}.rs` (retired after `rmcp` transport removal)
+- `plugins/features/pi-plugin-mcp/src/runtime/http_client.rs`
+- `plugins/features/pi-plugin-mcp/src/runtime/http_client/tests.rs`
+- `plugins/features/pi-plugin-mcp/src/client/operation/http.rs` (retired after `rmcp` transport removal)
 - `plugins/features/pi-plugin-mcp/src/auth.rs`
 - `plugins/features/pi-plugin-mcp/src/auth/refresh.rs`
 
@@ -65,13 +61,11 @@ Primary references:
 
 | Module | Interface responsibility that remains here |
 | --- | --- |
-| rmcp | Typed MCP messages, service/peer, request correlation, setup lifecycle, stdio and OAuth foundations |
-| `http_transport` | The sole product HTTP worker; session state, POST admission, control dispatch, GET recovery and response-tail lifetime |
-| `http_client` | HTTP headers, status classification, bounded response decoding and I/O; no autonomous retry or credential refresh |
-| Authentication Adapters | Static-header, provider-token and OAuth behavior, including the existing refresh coordinator |
-| Supervisor | Configuration/attempt identity, shared connection acquisition, lazy reconnect, inventory refresh and connection retirement |
-| Generation view | Frozen tools, exposure, selection intent, diagnostics and next-idle publication |
-| `McpLibrary` | Trust-filtered configuration, management operations and preparation through the existing public Interface |
+| `runtime` (`protocol`, `wire`, `peer`, `service`, `subscription`, `discovery`, `transport`, `http_client`, `diagnostics`, `client_handler`) | Pi-owned JSON-RPC framing, request correlation, lifecycle negotiation, Streamable HTTP and stdio transports, bounded HTTP/SSE decoding, and redacted diagnostics; zero `rmcp` dependency |
+| `auth` (`store`, `refresh`, `credential_watch`, `login`) | Static-header, provider-token and OAuth behavior, isolating `rmcp::transport::auth` to OAuth discovery, registration and token exchange |
+| `supervisor` | Configuration/attempt identity, shared connection acquisition, lazy reconnect, inventory refresh and connection retirement |
+| `projection` (`client`, `client/tools`, `resources`, `result`, `naming`, `output_schema`) | Frozen tools, schemas, resource tools, exposure filtering and generation-local execution views |
+| `config` + `product` (`library`, `library/view`, `plugin`, `directory`) | Trust-filtered configuration, `LibraryContext` / `SelectionInputs` / `PreparedLibraryView` state separation, `/mcp` management commands, and prompt directory rendering |
 
 In particular:
 
@@ -113,9 +107,8 @@ The existing sibling pattern is already appropriate: `PiHttpClient::post_message
 
 Sources:
 
-- [HTTP backend](../plugins/features/pi-plugin-mcp/src/http_client.rs)
-- [GET request Interface](../plugins/features/pi-plugin-mcp/src/http_client/stream.rs)
-- [Static-header Adapter](../plugins/features/pi-plugin-mcp/src/client/operation/http.rs)
+- [HTTP backend](../plugins/features/pi-plugin-mcp/src/runtime/http_client.rs)
+- [Transport auth adapters](../plugins/features/pi-plugin-mcp/src/runtime/transport/http_auth.rs)
 - [Provider Adapter](../plugins/features/pi-plugin-mcp/src/auth.rs)
 - [OAuth Adapter](../plugins/features/pi-plugin-mcp/src/auth/refresh.rs)
 
@@ -146,7 +139,7 @@ refresh loops. Cover POST, initial common GET, resumed GET and DELETE independen
 Primary regressions: `http_client::tests`, `auth::refresh`,
 [HTTP auth handoff](../plugins/features/pi-plugin-mcp/tests/http_auth_handoff.rs),
 [lifecycle retry](../plugins/features/pi-plugin-mcp/tests/lifecycle_retry.rs), and
-[request recovery](../plugins/features/pi-plugin-mcp/src/client/recovery_tests.rs).
+[request recovery](../plugins/features/pi-plugin-mcp/src/projection/client/recovery_tests.rs).
 
 ## Slice 2: localize Agent tool adaptation
 
@@ -187,7 +180,7 @@ without local management; the local library still adds `/mcp`.
 Primary regressions: `client::contract_tests`, `client::snapshot_tests`, naming/output/result
 Module tests, [entry points](../plugins/features/pi-plugin-mcp/tests/entry_points.rs),
 [resources](../plugins/features/pi-plugin-mcp/tests/resources.rs), and Coding MCP
-reload/deferred/resource tests. Inspect [plugin registration](../plugins/features/pi-plugin-mcp/src/plugin.rs)
+reload/deferred/resource tests. Inspect [plugin registration](../plugins/features/pi-plugin-mcp/src/product/plugin.rs)
 to preserve its existing delegation to the tool-only Plugin rather than duplicating registration.
 
 This slice improves Locality. It is not expected to materially reduce total line count.
@@ -207,10 +200,11 @@ lose that behavior for callers using the library directly.
 
 Sources:
 
-- [Library fields and strict preparation](../plugins/features/pi-plugin-mcp/src/library.rs)
-- [Supervised preparation and lifecycle methods](../plugins/features/pi-plugin-mcp/src/library/supervised.rs)
-- [Selection input and activation](../plugins/features/pi-plugin-mcp/src/library/selection.rs)
-- [Mutation invalidation regression](../plugins/features/pi-plugin-mcp/src/library/supervised/tests/auth.rs)
+- [Library fields and strict preparation](../plugins/features/pi-plugin-mcp/src/product/library.rs)
+- [Prepared library view](../plugins/features/pi-plugin-mcp/src/product/library/view.rs)
+- [Supervised preparation and lifecycle methods](../plugins/features/pi-plugin-mcp/src/product/library/supervised.rs)
+- [Selection input and activation](../plugins/features/pi-plugin-mcp/src/product/library/selection.rs)
+- [Mutation invalidation regression](../plugins/features/pi-plugin-mcp/src/product/library/supervised/tests/auth.rs)
 
 ### Internal model
 

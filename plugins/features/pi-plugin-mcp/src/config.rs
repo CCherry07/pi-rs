@@ -4,6 +4,7 @@
 //! opening files or connecting. Callers own file discovery, scope precedence, trust
 //! and persistence; only selected entries are resolved immediately before connecting.
 
+pub(crate) mod policy;
 mod values;
 pub(crate) use values::LocalValues;
 
@@ -524,7 +525,13 @@ pub(crate) fn parse_extension_entry(
             "MCP server {name}: toolExposure must map tool names to exposures"
         ));
     }
-    parse_entry(name, config, ordered)
+    let entry = parse_entry(name, config, ordered)?;
+    if entry.is_override() {
+        return Err(format!(
+            "MCP server {name}: server needs either \"command\" (stdio) or \"url\" (streamable HTTP)"
+        ));
+    }
+    Ok(entry)
 }
 
 pub(crate) fn validate_server_name(name: &str) -> Result<(), String> {
@@ -1421,5 +1428,41 @@ mod tests {
                 .unwrap_err(),
             "missing"
         );
+    }
+
+    #[test]
+    fn extension_config_validation_vectors_match_shared_contract() {
+        #[derive(Deserialize)]
+        struct Case {
+            description: String,
+            name: String,
+            config: Box<RawValue>,
+            valid: bool,
+        }
+        let cases: Vec<Case> = serde_json::from_str(include_str!(
+            "../tests/fixtures/extension-config-validation.json"
+        ))
+        .unwrap();
+        assert!(!cases.is_empty());
+        for case in cases {
+            let result = parse_extension_entry(&case.name, &case.config);
+            assert_eq!(
+                result.is_ok(),
+                case.valid,
+                "case {:?} ({}) returned {:?}",
+                case.name,
+                case.description,
+                result
+            );
+            if let Err(error) = result
+                && case.config.get().contains("secret-marker")
+            {
+                assert!(
+                    !error.contains("secret-marker"),
+                    "case {:?} leaked secret-marker: {error}",
+                    case.name
+                );
+            }
+        }
     }
 }

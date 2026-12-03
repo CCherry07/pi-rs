@@ -480,7 +480,7 @@ pi-sdk               -> pi-session + pi-runtime + pi-core + pi-plugin
 pi-coding            -> pi-sdk + pi-session + pi-settings + pi-runtime + product providers, tools, resources,
                         memory, skills, subagents, and plugin loaders
 pi-rpc               -> pi-agent + pi-core + pi-session
-pi-plugin-mcp        -> pi-core + pi-plugin + rmcp + filesystem configuration persistence
+pi-plugin-mcp        -> pi-core + pi-plugin + Pi-owned MCP protocol/transports + rmcp OAuth + filesystem configuration persistence
 pi-acp               -> pi-agent + pi-core + pi-plugin + pi-plugin-mcp + pi-session + official ACP SDK
 pi-plugin-openai     -> pi-core + pi-plugin + pi-provider
 pi-plugin-anthropic  -> pi-core + pi-plugin + pi-provider
@@ -2087,8 +2087,17 @@ evidence are recorded in [the MCP parity ledger](mcp-post-auth-gap-matrix.md).
 Browser/loopback login is a host adapter, while asynchronous connection publication remains a deliberate
 generation-based difference.
 The complete Rust implementation lives in
-`plugins/features/pi-plugin-mcp`, with client, config, library and product-plugin modules rather
-than a separate `pi-mcp` crate or an SDK implementation. `pi-plugin-mcp::config` owns document
+`plugins/features/pi-plugin-mcp` rather than a separate `pi-mcp` crate or an SDK implementation,
+organized internally into six cohesive subsystems behind an unchanged crate-root public surface:
+`runtime` (Pi-owned JSON-RPC codec, `wire` decoders, `peer`/`service`/`subscription`/`discovery`
+correlation, Streamable HTTP and stdio `transport`, bounded `http_client`, and redacted
+`diagnostics`), `projection` (`client` pool, `client/tools` Agent tool adaptation, `resources`,
+`result`, `naming`, and `output_schema`), `supervisor` (shared connection slots, lazy reconnect,
+and generation readiness leases), `auth` (provider tokens, `credential_watch`, interactive `login`,
+and `refresh`/`store`, isolating `rmcp` strictly to OAuth metadata discovery, client registration,
+and token exchange), `config` (document parsing, `values` expansion, and `policy`), and `product`
+(`library` with separated `LibraryContext`/`SelectionInputs`/`PreparedLibraryView`, `plugin` `/mcp`
+commands, and `directory` prompt rendering). `pi-plugin-mcp::config` owns document
 parsing, static transport validation, environment-reference syntax and connection-time path
 resolution behind validated entries and an explicit configuration-directory/default-cwd context.
 `pi_plugin_mcp::McpLibrary` owns independent `<agent-dir>/mcp.json` and `<cwd>/.pi/mcp.json` files,

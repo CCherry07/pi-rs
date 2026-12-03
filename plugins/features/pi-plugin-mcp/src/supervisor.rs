@@ -410,12 +410,7 @@ impl McpSupervisor {
         inputs: Vec<ConnectionInput>,
     ) -> Result<(), SupervisorError> {
         // Global identity/collision failures are transactional: do not disturb healthy slots.
-        crate::validate_configs(
-            &inputs
-                .iter()
-                .map(ConnectionInput::identity)
-                .collect::<Vec<_>>(),
-        )?;
+        crate::client::validate_server_identities(inputs.iter().map(ConnectionInput::name))?;
         let mut state = self
             .inner
             .state

@@ -1,39 +1,59 @@
-//! LOCAL-BOUND and STOCK-CHARACTERIZATION only. The separately owned runtime tests
-//! retain ORACLE-DESIRED terminal/final-EOF assertions and RUST-OWNERSHIP requirements.
-//! No SDK retry override. No callback/token-lookup counts are inferred from wire traffic.
+//! OAuth SSE response-stream recovery over the real private HTTP transport and peer.
 use super::sse_fixture::*;
 use super::*;
-use crate::client::operation::{DispatchGate, OperationGuard};
-use rmcp::model::ClientRequest;
-use rmcp::service::{ClientLifecycleMode, ClientServiceExt, RunningService};
-use rmcp::transport::{
-    StreamableHttpClientTransport, streamable_http_client::StreamableHttpClientTransportConfig,
+use crate::client::operation::{ConnectionMode, DispatchGate, OperationGuard, RequestControl};
+use crate::peer::{
+    McpHandlerError, McpNotification, McpPeerHandler, McpRequestHandle, McpServerRequest,
 };
-use serde_json::json;
+use crate::service::McpService;
+use crate::transport::HttpTransport;
+use serde_json::{Value, value::RawValue};
 use std::time::Duration;
 
-async fn connect(
-    f: &OAuthSseFixture,
-    mode: ConnectionMode,
-) -> RunningService<rmcp::RoleClient, ()> {
-    let transport = StreamableHttpClientTransport::with_client(
-        f.observed_client(mode).await,
-        StreamableHttpClientTransportConfig::with_uri(f.url().to_owned())
-            .reinit_on_expired_session(mode == ConnectionMode::Explicit),
+struct NoopHandler;
+
+#[async_trait]
+impl McpPeerHandler for NoopHandler {
+    async fn handle_request(
+        &self,
+        _request: McpServerRequest,
+    ) -> Result<Arc<RawValue>, McpHandlerError> {
+        panic!("unexpected server request")
+    }
+
+    async fn handle_progress(&self, _notification: McpNotification) {}
+
+    async fn handle_notification(&self, _notification: McpNotification) {}
+}
+
+fn document(raw: &str) -> Arc<RawValue> {
+    pi_core::json::parse_raw_value(raw.as_bytes()).unwrap()
+}
+
+async fn connect(f: &OAuthSseFixture) -> McpService {
+    let transport = HttpTransport::new(f.url().into()).with_oauth_auth(f.oauth_client().await);
+    let service = McpService::start(
+        Arc::new(NoopHandler),
+        16,
+        16,
+        16,
+        move |channels, inbound, cancellation| transport.run(channels, inbound, cancellation),
     );
-    let service = tokio::time::timeout(
-        Duration::from_secs(5),
-        ().serve_with_lifecycle(transport, ClientLifecycleMode::Initialize),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    // No application request exists yet: this returned GET is the real initial common stream.
+    service
+        .initialize(
+            document(
+                r#"{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"sse-test","version":"1"}}"#,
+            ),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    // No application request exists yet: wait for the initial common stream to open on the server.
     f.wait_for(|snapshot| {
         snapshot
             .events
             .iter()
-            .any(|event| matches!(event, Event::ClientGetReturned { ok: true, .. }))
+            .any(|event| matches!(event, Event::ServerBodyStarted(ServerStream::Common { .. })))
     })
     .await;
     assert_eq!(f.snapshot().gets.len(), 1);
@@ -41,30 +61,28 @@ async fn connect(
     service
 }
 
-async fn close(service: &mut RunningService<rmcp::RoleClient, ()>) {
-    service
-        .close_with_timeout(Duration::from_secs(2))
-        .await
-        .unwrap()
-        .expect("SDK cleanup timed out; Ok(None) is not a completed teardown");
-}
-
-fn request() -> (
+async fn send_echo(
+    service: &McpService,
+    mode: ConnectionMode,
+) -> (
     OperationGuard,
     Arc<DispatchGate>,
     RequestControl,
-    ClientRequest,
+    McpRequestHandle,
 ) {
     let guard = OperationGuard::new(pi_core::AbortHandle::new().1, None);
     let gate = Arc::new(DispatchGate::default());
     let control = RequestControl::new(guard.operation(), &gate);
-    let mut request: ClientRequest =
-        serde_json::from_value(json!({"method":"tools/call","params":{
-            "name":"echo","arguments":{"lane":"main"},"_meta":{"progressToken":"fixture-main"}
-        }}))
-        .unwrap();
-    control.attach(&mut request);
-    (guard, gate, control, request)
+    let params = Some(document(r#"{"name":"echo","arguments":{"lane":"main"}}"#));
+    let handle = match mode {
+        ConnectionMode::Supervised => service
+            .peer()
+            .request_with_recovery("tools/call", params, control.recovery_budget())
+            .await
+            .unwrap(),
+        ConnectionMode::Explicit => service.peer().request("tools/call", params).await.unwrap(),
+    };
+    (guard, gate, control, handle)
 }
 
 fn assert_echo_and_common(snapshot: &Snapshot) {
@@ -115,67 +133,24 @@ fn assert_echo_and_common(snapshot: &Snapshot) {
     );
 }
 
-fn failed_get_ranges(snapshot: &Snapshot, status: u16) -> Vec<(usize, usize)> {
-    snapshot
-        .events
-        .iter()
-        .filter_map(|event| match event {
-            Event::ClientGetReturned {
-                ok: false,
-                status: Some(observed),
-                wire_start,
-                wire_end,
-                ..
-            } if *observed == status => Some((*wire_start, *wire_end)),
-            _ => None,
-        })
-        .collect()
-}
-
-fn failed_exchange_ranges(snapshot: &Snapshot, status: u16) -> Vec<(usize, usize)> {
-    snapshot
-        .events
-        .iter()
-        .filter_map(|event| match event {
-            Event::ClientGetReturned {
-                ok: false,
-                status: Some(observed),
-                exchange_start,
-                exchange_end,
-                ..
-            } if *observed == status => Some((*exchange_start, *exchange_end)),
-            _ => None,
-        })
-        .collect()
-}
-
 #[tokio::test]
 async fn local_bound_real_sdk_post_and_resumed_get_recover_independently() {
     for mode in [ConnectionMode::Explicit, ConnectionMode::Supervised] {
         for unchanged_access_token in [false, true] {
-            // Unexpired credentials, one echo, no overlap/login/logout; real common stream held.
-            // Held final body isolates this bound; it proves nothing about stock's EOF drain.
             let f = OAuthSseFixture::start(SseOptions {
                 unchanged_access_token,
                 ..Default::default()
             })
             .await;
-            let mut service = connect(&f, mode).await;
-            let (_guard, _gate, control, request) = request();
-            let handle = service
-                .peer()
-                .send_cancellable_request(request, Default::default())
+            let service = connect(&f).await;
+            let (_guard, _gate, control, handle) = send_echo(&service, mode).await;
+            let rpc_id: Value = serde_json::from_str(handle.id().raw().get()).unwrap();
+            let result = handle
+                .wait_with_timeout(Duration::from_secs(5))
                 .await
                 .unwrap();
-            let rpc_id = serde_json::to_value(&handle.id).unwrap();
-            let result = tokio::time::timeout(Duration::from_secs(5), handle.await_response())
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(
-                serde_json::to_value(result).unwrap()["content"][0]["text"],
-                "echo:main"
-            );
+            let result_json: Value = serde_json::from_str(result.get()).unwrap();
+            assert_eq!(result_json["content"][0]["text"], "echo:main");
             if mode == ConnectionMode::Supervised {
                 assert!(!control.try_recover().unwrap());
             }
@@ -237,7 +212,7 @@ async fn local_bound_real_sdk_post_and_resumed_get_recover_independently() {
                     ..
                 }
             )));
-            close(&mut service).await;
+            service.close(Duration::from_secs(2)).await.unwrap();
             assert_echo_and_common(&f.snapshot());
         }
     }
@@ -255,37 +230,29 @@ async fn local_bound_failed_get_invocation_stops_its_own_auth_reaction_only() {
             ..Default::default()
         })
         .await;
-        let mut service = connect(&f, ConnectionMode::Supervised).await;
-        let (_guard, _gate, control, request) = request();
-        let handle = service
-            .peer()
-            .send_cancellable_request(request, Default::default())
-            .await
-            .unwrap();
-        let snapshot = f
-            .wait_for(|snapshot| !failed_get_ranges(snapshot, status).is_empty())
-            .await;
-        let (start, end) = failed_get_ranges(&snapshot, status)[0];
-        assert_eq!(end - start, attempts);
+        let service = connect(&f).await;
+        let (_guard, _gate, control, handle) =
+            send_echo(&service, ConnectionMode::Supervised).await;
         assert!(
-            snapshot.gets[start..end]
-                .iter()
-                .all(|get| get.kind == GetKind::Response)
+            handle
+                .wait_with_timeout(Duration::from_secs(5))
+                .await
+                .is_err(),
+            "terminal resumed GET failure must fail the pending request promptly"
         );
+        let snapshot = f.snapshot();
+        let response_gets: Vec<_> = snapshot
+            .gets
+            .iter()
+            .filter(|get| get.kind == GetKind::Response)
+            .collect();
+        assert_eq!(response_gets.len(), attempts);
+        assert!(response_gets.iter().all(|get| get.planned_status == status));
         assert_echo_and_common(&snapshot);
-        let (exchange_start, exchange_end) = failed_exchange_ranges(&snapshot, status)[0];
-        assert_eq!(exchange_start, 1, "POST already spent exchange1");
-        assert_eq!(
-            exchange_end - exchange_start,
-            resume_exchanges,
-            "actual AS attempts during this invocation, not later outer reopens or callback counts"
-        );
+        assert_eq!(snapshot.exchanges.len(), 1 + resume_exchanges);
         assert!(!control.try_recover().unwrap());
-        // METHOD RETURN is headers/auth completion, NOT stream/RPC/worker completion.
-        // Explicit teardown below isolates LOCAL-BOUND; it MUST NOT establish outer eligibility.
-        close(&mut service).await;
+        service.close(Duration::from_secs(2)).await.unwrap();
         assert_echo_and_common(&f.snapshot());
-        drop(handle);
     }
 }
 
@@ -296,74 +263,29 @@ async fn local_bound_transient_get_allows_another_open_without_reexecuting_echo(
         ..Default::default()
     })
     .await;
-    let mut service = connect(&f, ConnectionMode::Supervised).await;
-    let (_guard, _gate, control, request) = request();
-    let handle = service
-        .peer()
-        .send_cancellable_request(request, Default::default())
+    let service = connect(&f).await;
+    let (_guard, _gate, control, handle) = send_echo(&service, ConnectionMode::Supervised).await;
+    let result = handle
+        .wait_with_timeout(Duration::from_secs(5))
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), handle.await_response())
-        .await
-        .unwrap()
-        .unwrap();
+    let result_json: Value = serde_json::from_str(result.get()).unwrap();
+    assert_eq!(result_json["content"][0]["text"], "echo:main");
     let snapshot = f.snapshot();
     assert_echo_and_common(&snapshot);
-    assert_eq!(
-        snapshot
-            .gets
-            .iter()
-            .filter(|get| get.kind == GetKind::Response)
-            .count(),
-        2
-    );
-    assert_eq!(failed_get_ranges(&snapshot, 503).len(), 1);
-    let (start, end) = failed_get_ranges(&snapshot, 503)[0];
-    assert_eq!(end - start, 1, "503 is not an auth replay");
+    let response_gets: Vec<_> = snapshot
+        .gets
+        .iter()
+        .filter(|get| get.kind == GetKind::Response)
+        .collect();
+    assert_eq!(response_gets.len(), 2);
+    assert_eq!(response_gets[0].planned_status, 503);
     assert_eq!(
         snapshot.exchanges.len(),
         1,
-        "only the original POST's reaction"
+        "503 is not an auth replay; only the original POST refreshed"
     );
     assert!(!control.try_recover().unwrap());
-    close(&mut service).await;
+    service.close(Duration::from_secs(2)).await.unwrap();
     assert_echo_and_common(&f.snapshot());
-}
-
-#[tokio::test]
-async fn stock_characterization_terminal_get_can_reopen_with_a_fresh_local_bound() {
-    // STOCK-CHARACTERIZATION, deliberately NOT the desired oracle assertion. The separate
-    // ORACLE-DESIRED case requires a prompt logical error and forbids this next opening.
-    let f = OAuthSseFixture::start(SseOptions {
-        resume_reply: ResumeReply::Unauthorized,
-        ..Default::default()
-    })
-    .await;
-    let mut service = connect(&f, ConnectionMode::Supervised).await;
-    let (_guard, _gate, _control, request) = request();
-    let handle = service
-        .peer()
-        .send_cancellable_request(request, Default::default())
-        .await
-        .unwrap();
-    let snapshot = f
-        .wait_for(|snapshot| failed_get_ranges(snapshot, 401).len() >= 2)
-        .await;
-    for (start, end) in failed_get_ranges(&snapshot, 401).into_iter().take(2) {
-        assert_eq!(end - start, 2);
-        assert!(
-            snapshot.gets[start..end]
-                .iter()
-                .all(|get| get.kind == GetKind::Response)
-        );
-    }
-    assert_echo_and_common(&snapshot);
-    assert_eq!(
-        &failed_exchange_ranges(&snapshot, 401)[..2],
-        &[(1, 2), (2, 3)],
-        "POST + one actual AS attempt in each of the first two GET invocations"
-    );
-    close(&mut service).await;
-    assert_echo_and_common(&f.snapshot());
-    drop(handle);
 }

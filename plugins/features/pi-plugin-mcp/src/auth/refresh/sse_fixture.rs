@@ -5,9 +5,8 @@ use axum::{
     extract::State,
     response::{IntoResponse, Response},
 };
-use futures::{StreamExt, stream};
+use futures::stream;
 use serde_json::{Value, json};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::{mpsc, watch};
 
 pub(crate) const SERVER_NAME: &str = "sse-fixture";
@@ -164,12 +163,7 @@ pub(crate) enum ServerStream {
     Common { ordinal: usize, session: String },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ClientStream {
-    Post(Option<Value>),
-    Get(usize),
-}
-
+#[allow(clippy::enum_variant_names)]
 #[derive(Clone, Debug)]
 pub(crate) enum Event {
     ServerBodyStarted(ServerStream),
@@ -181,56 +175,6 @@ pub(crate) enum Event {
             reason = "Retained passive diagnostic payload: server EOF/drop distinction; currently unasserted."
         )]
         eof_sent: bool,
-    },
-    ClientGetStarted {
-        open: usize,
-        #[expect(
-            dead_code,
-            reason = "Retained passive diagnostic payload: GET session input before dispatch; currently unasserted."
-        )]
-        session: Option<String>,
-        #[expect(
-            dead_code,
-            reason = "Retained passive diagnostic payload: GET cursor input before dispatch; currently unasserted."
-        )]
-        cursor: Option<String>,
-    },
-    /// Wire/AS attempt vector ranges during this method; attributable wholly only in isolated cases.
-    /// AS attempts are not callback/token-lookup counts or direct evidence of joining a flight.
-    ClientGetReturned {
-        open: usize,
-        ok: bool,
-        status: Option<u16>,
-        wire_start: usize,
-        wire_end: usize,
-        exchange_start: usize,
-        exchange_end: usize,
-    },
-    ClientGetDropped {
-        #[expect(
-            dead_code,
-            reason = "Retained passive diagnostic payload: dropped GET correlation; currently unasserted."
-        )]
-        open: usize,
-    },
-    ClientSseEof(
-        #[expect(
-            dead_code,
-            reason = "Retained passive diagnostic payload: client EOF source identity; currently unasserted."
-        )]
-        ClientStream,
-    ),
-    ClientSseDropped {
-        #[expect(
-            dead_code,
-            reason = "Retained passive diagnostic payload: dropped body source identity; currently unasserted."
-        )]
-        stream: ClientStream,
-        #[expect(
-            dead_code,
-            reason = "Retained passive diagnostic payload: EOF-before-body-drop distinction; currently unasserted."
-        )]
-        eof_observed: bool,
     },
 }
 
@@ -286,7 +230,6 @@ struct Shared {
     data: Mutex<Data>,
     gates: Mutex<BTreeMap<GatePoint, Gate>>,
     changed: watch::Sender<usize>,
-    next_open: AtomicUsize,
 }
 
 impl Shared {
@@ -346,7 +289,6 @@ impl OAuthSseFixture {
             }),
             gates: Mutex::new(BTreeMap::new()),
             changed: watch::channel(0).0,
-            next_open: AtomicUsize::new(0),
         });
         let router = axum::Router::new()
             .route("/metadata", axum::routing::get(metadata))
@@ -474,19 +416,10 @@ impl OAuthSseFixture {
             .await
             .unwrap();
     }
-    pub async fn observed_client(&self, mode: ConnectionMode) -> ObservedOAuthClient {
-        ObservedOAuthClient {
-            inner: oauth_http_client(
-                SERVER_NAME,
-                &self.url,
-                Some(&self.settings),
-                &self.auth,
-                mode,
-            )
+    pub async fn oauth_client(&self) -> OAuthHttpClient {
+        oauth_http_client(SERVER_NAME, &self.url, Some(&self.settings), &self.auth)
             .await
-            .unwrap(),
-            shared: self.shared.clone(),
-        }
+            .unwrap()
     }
 }
 
@@ -525,9 +458,10 @@ fn rejected(status: u16, challenge: Option<&'static str>) -> Response {
     )
         .into_response();
     if let Some(challenge) = challenge {
-        response
-            .headers_mut()
-            .insert("www-authenticate", HeaderValue::from_static(challenge));
+        response.headers_mut().insert(
+            "www-authenticate",
+            http::HeaderValue::from_static(challenge),
+        );
     }
     response
 }
@@ -980,260 +914,4 @@ fn sse_response(
         axum::body::Body::from_stream(body),
     )
         .into_response()
-}
-
-#[derive(Clone)]
-pub(crate) struct ObservedOAuthClient {
-    inner: OAuthHttpClient,
-    shared: Arc<Shared>,
-}
-
-struct GetObservation {
-    shared: Arc<Shared>,
-    open: usize,
-    returned: bool,
-    wire_start: usize,
-    exchange_start: usize,
-}
-impl Drop for GetObservation {
-    fn drop(&mut self) {
-        if !self.returned {
-            self.shared
-                .event(Event::ClientGetDropped { open: self.open });
-        }
-    }
-}
-struct StreamObservation {
-    shared: Arc<Shared>,
-    source: ClientStream,
-    eof: bool,
-}
-impl Drop for StreamObservation {
-    fn drop(&mut self) {
-        self.shared.event(Event::ClientSseDropped {
-            stream: self.source.clone(),
-            eof_observed: self.eof,
-        });
-    }
-}
-fn observe_stream(
-    stream: BoxStream<'static, Result<Sse, SseError>>,
-    shared: Arc<Shared>,
-    source: ClientStream,
-) -> BoxStream<'static, Result<Sse, SseError>> {
-    stream::unfold(
-        (
-            stream,
-            StreamObservation {
-                shared,
-                source,
-                eof: false,
-            },
-        ),
-        |(mut stream, mut observation)| async move {
-            match stream.next().await {
-                Some(event) => Some((event, (stream, observation))),
-                None => {
-                    observation.eof = true;
-                    observation
-                        .shared
-                        .event(Event::ClientSseEof(observation.source.clone()));
-                    None
-                }
-            }
-        },
-    )
-    .boxed()
-}
-impl ObservedOAuthClient {
-    fn message_id(message: &ClientJsonRpcMessage) -> Option<Value> {
-        match message {
-            ClientJsonRpcMessage::Request(request) => {
-                Some(serde_json::to_value(&request.id).unwrap())
-            }
-            _ => None,
-        }
-    }
-    fn observe_post(
-        &self,
-        id: Option<Value>,
-        result: Result<StreamableHttpPostResponse, HttpError>,
-    ) -> Result<StreamableHttpPostResponse, HttpError> {
-        match result {
-            Ok(StreamableHttpPostResponse::Sse(stream, session)) => {
-                Ok(StreamableHttpPostResponse::Sse(
-                    observe_stream(stream, self.shared.clone(), ClientStream::Post(id)),
-                    session,
-                ))
-            }
-            result => result,
-        }
-    }
-    fn begin_get(&self, session: &Option<Arc<str>>, cursor: &Option<String>) -> GetObservation {
-        let open = self.shared.next_open.fetch_add(1, Ordering::SeqCst) + 1;
-        self.shared.event(Event::ClientGetStarted {
-            open,
-            session: session.as_deref().map(str::to_owned),
-            cursor: cursor.clone(),
-        });
-        let (wire_start, exchange_start) = {
-            let data = self.shared.data.lock().unwrap();
-            (data.snapshot.gets.len(), data.snapshot.exchanges.len())
-        };
-        GetObservation {
-            shared: self.shared.clone(),
-            open,
-            returned: false,
-            wire_start,
-            exchange_start,
-        }
-    }
-    fn end_get(
-        &self,
-        mut observation: GetObservation,
-        result: Result<BoxStream<'static, Result<Sse, SseError>>, HttpError>,
-    ) -> Result<BoxStream<'static, Result<Sse, SseError>>, HttpError> {
-        let status = match &result {
-            Err(StreamableHttpError::Client(error)) => error.status().map(|status| status.as_u16()),
-            _ => None,
-        };
-        observation.returned = true;
-        let (wire_end, exchange_end) = {
-            let data = self.shared.data.lock().unwrap();
-            (data.snapshot.gets.len(), data.snapshot.exchanges.len())
-        };
-        self.shared.event(Event::ClientGetReturned {
-            open: observation.open,
-            ok: result.is_ok(),
-            status,
-            wire_start: observation.wire_start,
-            wire_end,
-            exchange_start: observation.exchange_start,
-            exchange_end,
-        });
-        result.map(|stream| {
-            observe_stream(
-                stream,
-                self.shared.clone(),
-                ClientStream::Get(observation.open),
-            )
-        })
-    }
-}
-impl crate::http_client::HttpClient for ObservedOAuthClient {
-    async fn post(
-        &self,
-        request: crate::http_client::PostRequest,
-    ) -> Result<crate::http_client::PostResponse, HttpError> {
-        use crate::http_client::PostResponse;
-        let id = Self::message_id(&request.message);
-        match self.inner.post(request).await {
-            Ok(PostResponse::Sse(stream, session)) => Ok(PostResponse::Sse(
-                observe_stream(stream, self.shared.clone(), ClientStream::Post(id)),
-                session,
-            )),
-            result => result,
-        }
-    }
-
-    async fn open_stream(
-        &self,
-        request: crate::http_client::StreamRequest,
-    ) -> Result<crate::http_client::StreamResponse, HttpError> {
-        let observation = self.begin_get(&request.session, &request.cursor);
-        let (result, session, dispatched_session, version) =
-            match self.inner.open_stream(request).await {
-                Ok(response) => (
-                    Ok(response.body),
-                    response.session,
-                    response.dispatched_session,
-                    response.version,
-                ),
-                Err(error) => (Err(error), None, None, None),
-            };
-        self.end_get(observation, result)
-            .map(|body| crate::http_client::StreamResponse {
-                body,
-                session,
-                dispatched_session,
-                version,
-            })
-    }
-}
-
-impl StreamableHttpClient for ObservedOAuthClient {
-    type Error = PiHttpClientError;
-    async fn post_message(
-        &self,
-        uri: Arc<str>,
-        message: ClientJsonRpcMessage,
-        session: Option<Arc<str>>,
-        token: Option<String>,
-        headers: HashMap<HeaderName, HeaderValue>,
-    ) -> Result<StreamableHttpPostResponse, HttpError> {
-        let id = Self::message_id(&message);
-        let result = self
-            .inner
-            .post_message(uri, message, session, token, headers)
-            .await;
-        self.observe_post(id, result)
-    }
-    async fn post_message_with_max_sse_event_size(
-        &self,
-        uri: Arc<str>,
-        message: ClientJsonRpcMessage,
-        session: Option<Arc<str>>,
-        token: Option<String>,
-        headers: HashMap<HeaderName, HeaderValue>,
-        limit: usize,
-    ) -> Result<StreamableHttpPostResponse, HttpError> {
-        let id = Self::message_id(&message);
-        let result = self
-            .inner
-            .post_message_with_max_sse_event_size(uri, message, session, token, headers, limit)
-            .await;
-        self.observe_post(id, result)
-    }
-    async fn get_stream(
-        &self,
-        uri: Arc<str>,
-        session: Option<Arc<str>>,
-        cursor: Option<String>,
-        token: Option<String>,
-        headers: HashMap<HeaderName, HeaderValue>,
-    ) -> Result<BoxStream<'static, Result<Sse, SseError>>, HttpError> {
-        let observation = self.begin_get(&session, &cursor);
-        let result = self
-            .inner
-            .get_stream(uri, session, cursor, token, headers)
-            .await;
-        self.end_get(observation, result)
-    }
-    async fn get_stream_with_max_sse_event_size(
-        &self,
-        uri: Arc<str>,
-        session: Option<Arc<str>>,
-        cursor: Option<String>,
-        token: Option<String>,
-        headers: HashMap<HeaderName, HeaderValue>,
-        limit: usize,
-    ) -> Result<BoxStream<'static, Result<Sse, SseError>>, HttpError> {
-        let observation = self.begin_get(&session, &cursor);
-        let result = self
-            .inner
-            .get_stream_with_max_sse_event_size(uri, session, cursor, token, headers, limit)
-            .await;
-        self.end_get(observation, result)
-    }
-    async fn delete_session(
-        &self,
-        uri: Arc<str>,
-        session: Arc<str>,
-        token: Option<String>,
-        headers: HashMap<HeaderName, HeaderValue>,
-    ) -> Result<(), HttpError> {
-        self.inner
-            .delete_session(uri, session, token, headers)
-            .await
-    }
 }

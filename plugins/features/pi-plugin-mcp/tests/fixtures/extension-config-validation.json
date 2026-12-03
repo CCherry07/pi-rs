@@ -1,0 +1,276 @@
+[
+  {
+    "description": "stdio server with codemode-deferred alias and per-tool exposure overrides",
+    "name": "docs-stdio",
+    "config": {
+      "command": "npx",
+      "args": ["-y", "@example/mcp-docs"],
+      "env": { "API_KEY": "${DOCS_KEY}" },
+      "cwd": "./tools",
+      "enabled": true,
+      "description": "Documentation tools",
+      "timeout": 45,
+      "exposure": "codemode-deferred",
+      "toolExposure": {
+        "search*": "codemode-deferred",
+        "ping": "direct",
+        "admin*": "hidden"
+      }
+    },
+    "valid": true
+  },
+  {
+    "description": "https streamable-http server with DCR OAuth and matching callback port",
+    "name": "remote_http",
+    "config": {
+      "type": "streamable-http",
+      "url": "https://mcp.example.com/v1",
+      "headers": { "X-Client": "pi" },
+      "oauth": {
+        "clientId": "pi-client",
+        "clientSecret": "${MCP_CLIENT_SECRET}",
+        "callbackPort": 53682,
+        "callbackUrl": "http://127.0.0.1:53682/callback",
+        "scope": "mcp:tools",
+        "clientName": "Pi Coding Agent",
+        "clientRegistration": "dcr",
+        "authServerMetadataUrl": "https://auth.example.com/.well-known/oauth-authorization-server"
+      }
+    },
+    "valid": true
+  },
+  {
+    "description": "IPv6 loopback http server with OAuth callback and metadata on [::1]",
+    "name": "loopback-v6",
+    "config": {
+      "url": "http://[::1]:8080/mcp",
+      "oauth": {
+        "callbackUrl": "http://[::1]:53682/callback",
+        "authServerMetadataUrl": "http://[::1]:9000/metadata"
+      }
+    },
+    "valid": true
+  },
+  {
+    "description": "localhost http server with provider auth",
+    "name": "local-provider",
+    "config": {
+      "url": "http://localhost:8080/mcp",
+      "auth": { "provider": "anthropic" }
+    },
+    "valid": true
+  },
+  {
+    "description": "https server with CIMD registration and localhost /callback URL",
+    "name": "cimd-ok",
+    "config": {
+      "url": "https://mcp.example.com/v1",
+      "oauth": {
+        "clientRegistration": "cimd",
+        "callbackUrl": "http://localhost:53682/callback"
+      }
+    },
+    "valid": true
+  },
+  {
+    "description": "empty server name",
+    "name": "",
+    "config": { "command": "server" },
+    "valid": false
+  },
+  {
+    "description": "server name with spaces",
+    "name": "bad name",
+    "config": { "command": "server" },
+    "valid": false
+  },
+  {
+    "description": "missing command and url (policy override is invalid for extension servers)",
+    "name": "override-only",
+    "config": { "enabled": false, "exposure": "direct" },
+    "valid": false
+  },
+  {
+    "description": "whitespace-only stdio command",
+    "name": "empty-cmd",
+    "config": { "command": "   " },
+    "valid": false
+  },
+  {
+    "description": "legacy SSE transport type",
+    "name": "legacy-sse",
+    "config": { "type": "sse", "url": "https://example.com/sse" },
+    "valid": false
+  },
+  {
+    "description": "stdio server cannot set oauth",
+    "name": "stdio-oauth",
+    "config": { "command": "server", "oauth": {} },
+    "valid": false
+  },
+  {
+    "description": "stdio server cannot set provider auth",
+    "name": "stdio-auth",
+    "config": { "command": "server", "auth": { "provider": "openai" } },
+    "valid": false
+  },
+  {
+    "description": "unknown server exposure",
+    "name": "bad-exposure",
+    "config": { "command": "server", "exposure": "public" },
+    "valid": false
+  },
+  {
+    "description": "unknown per-tool exposure",
+    "name": "bad-tool-exposure",
+    "config": { "command": "server", "toolExposure": { "echo": "public" } },
+    "valid": false
+  },
+  {
+    "description": "non-object toolExposure",
+    "name": "array-tool-exposure",
+    "config": { "command": "server", "toolExposure": ["echo"] },
+    "valid": false
+  },
+  {
+    "description": "zero timeout",
+    "name": "zero-timeout",
+    "config": { "command": "server", "timeout": 0 },
+    "valid": false
+  },
+  {
+    "description": "negative timeout",
+    "name": "neg-timeout",
+    "config": { "command": "server", "timeout": -5 },
+    "valid": false
+  },
+  {
+    "description": "non-string HTTP header value",
+    "name": "bad-header-type",
+    "config": { "url": "https://example.com/mcp", "headers": { "Authorization": false } },
+    "valid": false
+  },
+  {
+    "description": "HTTP URL with embedded credentials must fail without leaking secret",
+    "name": "url-userinfo",
+    "config": { "url": "https://user:secret-marker@example.com/mcp" },
+    "valid": false
+  },
+  {
+    "description": "HTTP URL with fragment must fail without leaking secret",
+    "name": "url-fragment",
+    "config": { "url": "https://example.com/mcp#secret-marker" },
+    "valid": false
+  },
+  {
+    "description": "non-loopback http URL with OAuth",
+    "name": "insecure-oauth",
+    "config": { "url": "http://example.com/mcp", "oauth": {} },
+    "valid": false
+  },
+  {
+    "description": "non-loopback http URL with provider auth",
+    "name": "insecure-provider-auth",
+    "config": { "url": "http://example.com/mcp", "auth": { "provider": "openai" } },
+    "valid": false
+  },
+  {
+    "description": "blank auth.provider",
+    "name": "blank-provider",
+    "config": { "url": "https://example.com/mcp", "auth": { "provider": "   " } },
+    "valid": false
+  },
+  {
+    "description": "empty oauth.clientId",
+    "name": "empty-client-id",
+    "config": { "url": "https://example.com/mcp", "oauth": { "clientId": "" } },
+    "valid": false
+  },
+  {
+    "description": "zero oauth.callbackPort",
+    "name": "zero-callback-port",
+    "config": { "url": "https://example.com/mcp", "oauth": { "callbackPort": 0 } },
+    "valid": false
+  },
+  {
+    "description": "non-loopback oauth.callbackUrl",
+    "name": "remote-callback",
+    "config": {
+      "url": "https://example.com/mcp",
+      "oauth": { "callbackUrl": "https://example.com/callback" }
+    },
+    "valid": false
+  },
+  {
+    "description": "oauth.callbackUrl with query string",
+    "name": "callback-query",
+    "config": {
+      "url": "https://example.com/mcp",
+      "oauth": { "callbackUrl": "http://localhost:53682/callback?secret-marker=1" }
+    },
+    "valid": false
+  },
+  {
+    "description": "disagreeing callbackPort and callbackUrl port",
+    "name": "port-mismatch",
+    "config": {
+      "url": "https://example.com/mcp",
+      "oauth": {
+        "callbackPort": 53682,
+        "callbackUrl": "http://127.0.0.1:9999/callback"
+      }
+    },
+    "valid": false
+  },
+  {
+    "description": "CIMD combined with clientId",
+    "name": "cimd-client-id",
+    "config": {
+      "url": "https://example.com/mcp",
+      "oauth": { "clientRegistration": "cimd", "clientId": "fixed" }
+    },
+    "valid": false
+  },
+  {
+    "description": "CIMD combined with clientName",
+    "name": "cimd-client-name",
+    "config": {
+      "url": "https://example.com/mcp",
+      "oauth": { "clientRegistration": "cimd", "clientName": "Custom" }
+    },
+    "valid": false
+  },
+  {
+    "description": "CIMD with [::1] callback host",
+    "name": "cimd-ipv6-callback",
+    "config": {
+      "url": "https://example.com/mcp",
+      "oauth": {
+        "clientRegistration": "cimd",
+        "callbackUrl": "http://[::1]:53682/callback"
+      }
+    },
+    "valid": false
+  },
+  {
+    "description": "CIMD with non-/callback path",
+    "name": "cimd-custom-path",
+    "config": {
+      "url": "https://example.com/mcp",
+      "oauth": {
+        "clientRegistration": "cimd",
+        "callbackUrl": "http://127.0.0.1:53682/oauth"
+      }
+    },
+    "valid": false
+  },
+  {
+    "description": "non-loopback http oauth.authServerMetadataUrl",
+    "name": "insecure-metadata-url",
+    "config": {
+      "url": "https://example.com/mcp",
+      "oauth": { "authServerMetadataUrl": "http://auth.example.com/metadata" }
+    },
+    "valid": false
+  }
+]

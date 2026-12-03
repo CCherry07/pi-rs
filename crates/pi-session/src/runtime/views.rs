@@ -130,6 +130,10 @@ impl<'a> SessionCatalog<'a> {
         self.runtime.tool_specs()
     }
 
+    pub fn tool_infos(&self) -> Vec<pi_plugin::ToolInfo> {
+        self.runtime.tool_infos()
+    }
+
     pub fn command_specs(&self) -> Vec<CommandSpec> {
         self.runtime.command_specs()
     }

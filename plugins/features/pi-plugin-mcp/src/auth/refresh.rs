@@ -1,8 +1,6 @@
 //! One refresh coordinator for all OAuth clients, including Explicit and late local secrets.
 //! Only token/rejection coordination lives here; rmcp still constructs and exchanges OAuth requests.
 use super::*;
-#[cfg(test)]
-use crate::client::operation::RequestControl;
 use oauth2::TokenResponse;
 use std::{
     collections::HashMap,
@@ -15,12 +13,8 @@ pub(crate) type OAuthHttpClient = LocalOAuthClient;
 
 #[derive(Clone)]
 pub(crate) struct LocalOAuthClient {
-    #[cfg(test)]
-    http: PiHttpClient,
     state: Arc<RefreshState>,
     owners: Arc<RefreshOwners>,
-    #[cfg(test)]
-    mode: ConnectionMode,
 }
 
 #[derive(Clone)]
@@ -41,7 +35,6 @@ struct RefreshState {
     settings: RefreshSettings,
     completed: AtomicU64,
     flight: AsyncMutex<Option<Flight>>,
-    last_token: Mutex<Option<String>>,
     owners: std::sync::Weak<RefreshOwners>,
 }
 
@@ -171,14 +164,6 @@ enum RefreshFailure {
 }
 
 impl RefreshFailure {
-    #[cfg(test)]
-    fn http(self) -> HttpError {
-        match self {
-            Self::AuthorizationRequired => AuthError::AuthorizationRequired.into(),
-            Self::Failed(message) => AuthError::TokenRefreshFailed(message).into(),
-        }
-    }
-
     fn peer(self) -> crate::peer::McpPeerError {
         match self {
             Self::AuthorizationRequired => {
@@ -196,9 +181,6 @@ impl LocalOAuthClient {
         &self,
     ) -> Result<OAuthTransportOpening, crate::peer::McpPeerError> {
         let (token, observed) = self.state.token().await.map_err(RefreshFailure::peer)?;
-        self.state
-            .remember_token(token.clone())
-            .map_err(RefreshFailure::peer)?;
         Ok(OAuthTransportOpening { token, observed })
     }
 
@@ -236,7 +218,6 @@ impl LocalOAuthClient {
         values: crate::config::LocalValues,
         metadata: Option<AuthorizationMetadata>,
         owners: Arc<RefreshOwners>,
-        mode: ConnectionMode,
     ) -> Self {
         Self::with_settings(
             manager,
@@ -247,7 +228,6 @@ impl LocalOAuthClient {
                 metadata,
             })),
             owners,
-            mode,
         )
     }
 
@@ -255,9 +235,8 @@ impl LocalOAuthClient {
         manager: AuthorizationManager,
         store: ServerStore,
         owners: Arc<RefreshOwners>,
-        mode: ConnectionMode,
     ) -> Self {
-        Self::with_settings(manager, store, RefreshSettings::Prepared, owners, mode)
+        Self::with_settings(manager, store, RefreshSettings::Prepared, owners)
     }
 
     fn with_settings(
@@ -265,13 +244,8 @@ impl LocalOAuthClient {
         store: ServerStore,
         settings: RefreshSettings,
         owners: Arc<RefreshOwners>,
-        mode: ConnectionMode,
     ) -> Self {
-        #[cfg(not(test))]
-        let _ = mode;
         Self {
-            #[cfg(test)]
-            http: PiHttpClient::new(),
             state: Arc::new(RefreshState {
                 exchange: RmcpRefreshExchange {
                     manager: AsyncMutex::new(manager),
@@ -280,148 +254,9 @@ impl LocalOAuthClient {
                 settings,
                 completed: AtomicU64::new(0),
                 flight: AsyncMutex::new(None),
-                last_token: Mutex::new(None),
                 owners: Arc::downgrade(&owners),
             }),
             owners,
-            #[cfg(test)]
-            mode,
-        }
-    }
-
-    #[cfg(test)]
-    fn control(&self, message: &ClientJsonRpcMessage) -> Option<RequestControl> {
-        (self.mode == ConnectionMode::Supervised)
-            .then(|| RequestControl::from_message(message))
-            .flatten()
-    }
-
-    #[cfg(test)]
-    fn check_dispatch(control: Option<&RequestControl>) -> Result<(), HttpError> {
-        control.map_or(Ok(()), |control| {
-            control.check_dispatch().map_err(|error| error.into_http())
-        })
-    }
-
-    #[cfg(test)]
-    fn check_completion(control: Option<&RequestControl>) -> Result<(), HttpError> {
-        control.map_or(Ok(()), |control| {
-            control
-                .check_completion()
-                .map_err(|error| error.into_http())
-        })
-    }
-
-    #[cfg(test)]
-    fn finish_sdk_post(
-        control: Option<&RequestControl>,
-        project: impl FnOnce() -> Result<StreamableHttpPostResponse, HttpError>,
-    ) -> Result<StreamableHttpPostResponse, HttpError> {
-        let projection = provider_response(project());
-        Self::check_completion(control)?;
-        projection
-    }
-
-    #[cfg(test)]
-    async fn acquire_token<T>(
-        &self,
-        control: Option<&RequestControl>,
-        acquire: impl Future<Output = Result<(Option<String>, T), RefreshFailure>>,
-    ) -> Result<(Option<String>, T), HttpError> {
-        Self::check_dispatch(control)?;
-        // Terminal cleanup remembers acquisition, not successful dispatch. This never grants
-        // permission to send: the strict fence still runs after acquisition and before POST.
-        let acquired = acquire.await.and_then(|(token, value)| {
-            self.state.remember_token(token.clone())?;
-            Ok((token, value))
-        });
-        Self::check_dispatch(control)?;
-        acquired.map_err(RefreshFailure::http)
-    }
-
-    #[cfg(test)]
-    async fn request<T, F, Fut>(
-        &self,
-        _uri: &str,
-        control: Option<RequestControl>,
-        auth_token: Option<String>,
-        call: F,
-    ) -> Result<T, HttpError>
-    where
-        F: Fn(Option<String>) -> Fut,
-        Fut: Future<Output = Result<T, HttpError>>,
-    {
-        self.authorized_request(control, true, auth_token, call)
-            .await
-    }
-
-    #[cfg(test)]
-    async fn authorized_request<T, F, Fut>(
-        &self,
-        control: Option<RequestControl>,
-        shared_recovery_budget: bool,
-        auth_token: Option<String>,
-        call: F,
-    ) -> Result<T, HttpError>
-    where
-        F: Fn(Option<String>) -> Fut,
-        Fut: Future<Output = Result<T, HttpError>>,
-    {
-        Self::check_dispatch(control.as_ref())?;
-        let acquire = async {
-            match auth_token {
-                Some(token) => Ok((Some(token), self.state.completed.load(Ordering::Acquire))),
-                None => self.state.token().await,
-            }
-        };
-        let (token, observed) = self.acquire_token(control.as_ref(), acquire).await?;
-        let result = provider_response(call(token.clone()).await);
-        Self::check_completion(control.as_ref())?;
-        let error = match result {
-            Err(StreamableHttpError::Client(error)) if error.auth_rejection().is_some() => error,
-            result => return result,
-        };
-        if error
-            .auth_rejection()
-            .is_some_and(|rejection| rejection.is_insufficient_scope())
-        {
-            // Scope changes require explicit sign-in; refresh cannot enlarge the grant.
-            return Err(StreamableHttpError::Client(error.require_sign_in()));
-        }
-        Self::check_dispatch(control.as_ref())?;
-        let recoverable = self.state.can_recover(token.as_deref()).await;
-        Self::check_dispatch(control.as_ref())?;
-        if !recoverable.map_err(RefreshFailure::http)? {
-            return Err(StreamableHttpError::Client(error.require_sign_in()));
-        }
-        // Reserve BEFORE starting or joining reactive refresh. No refund on failure/drop.
-        // Each transport-owned common/response GET opening has its own at-most-one auth
-        // reaction/replay, independent of the originating POST/resource allowance. This never
-        // reexecutes the RPC. Outer reconnect eligibility, completion and cancellation/epoch
-        // guarantees remain separate SSE-RESUME-CONTROL questions, not this local auth bound.
-        if shared_recovery_budget
-            && let Some(control) = &control
-            && !control.try_recover().map_err(|error| error.into_http())?
-        {
-            return Err(StreamableHttpError::Client(error));
-        }
-        let refreshed = self.state.refresh(token, observed).await;
-        Self::check_dispatch(control.as_ref())?;
-        match refreshed {
-            Ok(_) => {
-                // Reload current storage, not a pre-exchange token: newer login/logout wins.
-                // A successful callback permits a replay even if the token is unchanged.
-                let acquire = async { self.state.current_token().await.map(|token| (token, ())) };
-                let (token, ()) = self.acquire_token(control.as_ref(), acquire).await?;
-                Self::check_dispatch(control.as_ref())?;
-                let result = provider_response(call(token).await);
-                Self::check_completion(control.as_ref())?;
-                result
-            }
-            Err(RefreshFailure::AuthorizationRequired) => {
-                Err(StreamableHttpError::Client(error.require_sign_in()))
-            }
-            Err(error) => Err(error.http()),
         }
     }
 }
@@ -431,14 +266,6 @@ impl RefreshState {
         self.store.load_record().await.map_err(|_| {
             RefreshFailure::Failed("MCP OAuth credential state could not be loaded".into())
         })
-    }
-
-    fn remember_token(&self, token: Option<String>) -> Result<(), RefreshFailure> {
-        *self
-            .last_token
-            .lock()
-            .map_err(|_| RefreshFailure::Failed("MCP token state is unavailable".into()))? = token;
-        Ok(())
     }
 
     async fn current_token(&self) -> Result<Option<String>, RefreshFailure> {
@@ -648,144 +475,6 @@ impl CredentialStore for RefreshStore {
         Err(AuthError::CredentialStoreError(
             "MCP OAuth refresh cannot clear credentials".into(),
         ))
-    }
-}
-
-#[cfg(test)]
-impl crate::http_client::HttpClient for LocalOAuthClient {
-    async fn post(
-        &self,
-        request: crate::http_client::PostRequest,
-    ) -> Result<crate::http_client::PostResponse, HttpError> {
-        self.request(
-            &request.uri,
-            self.control(&request.message),
-            request.token.clone(),
-            |token| request.execute(&self.http, token),
-        )
-        .await
-    }
-
-    async fn open_stream(
-        &self,
-        request: crate::http_client::StreamRequest,
-    ) -> Result<crate::http_client::StreamResponse, HttpError> {
-        // Stream fences survive every token/refresh await, but auth reaction remains
-        // local to this GET: an already-spent application allowance is irrelevant.
-        self.authorized_request(
-            request.control.clone(),
-            false,
-            request.token.clone(),
-            |token| request.execute(&self.http, token),
-        )
-        .await
-    }
-}
-
-#[cfg(test)]
-impl StreamableHttpClient for LocalOAuthClient {
-    type Error = PiHttpClientError;
-    async fn post_message(
-        &self,
-        uri: Arc<str>,
-        message: ClientJsonRpcMessage,
-        session_id: Option<Arc<str>>,
-        auth_token: Option<String>,
-        custom_headers: HashMap<HeaderName, HeaderValue>,
-    ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
-        self.post_message_with_max_sse_event_size(
-            uri,
-            message,
-            session_id,
-            auth_token,
-            custom_headers,
-            StreamableHttpClientTransportConfig::default().max_sse_event_size,
-        )
-        .await
-    }
-    async fn post_message_with_max_sse_event_size(
-        &self,
-        uri: Arc<str>,
-        message: ClientJsonRpcMessage,
-        session_id: Option<Arc<str>>,
-        auth_token: Option<String>,
-        custom_headers: HashMap<HeaderName, HeaderValue>,
-        max_sse_event_size: usize,
-    ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
-        let control = self.control(&message);
-        let response = <Self as crate::http_client::HttpClient>::post(
-            self,
-            crate::http_client::PostRequest::from_sdk(
-                uri,
-                message,
-                session_id,
-                auth_token,
-                custom_headers,
-                max_sse_event_size,
-            ),
-        )
-        .await?;
-        Self::finish_sdk_post(control.as_ref(), || response.into_sdk())
-    }
-    async fn delete_session(
-        &self,
-        uri: Arc<str>,
-        session_id: Arc<str>,
-        _auth_token: Option<String>,
-        custom_headers: HashMap<HeaderName, HeaderValue>,
-    ) -> Result<(), StreamableHttpError<Self::Error>> {
-        // Cleanup never acquires credentials, joins refresh, interprets a response or publishes
-        // errors. Its per-transport acquired-token cache is never read by GET/POST/replay.
-        let token = match self.state.last_token.lock() {
-            Ok(token) => token.clone(),
-            Err(_) => return Ok(()),
-        };
-        let _ = self
-            .http
-            .delete_session(uri, session_id, token, custom_headers)
-            .await;
-        Ok(())
-    }
-    async fn get_stream(
-        &self,
-        uri: Arc<str>,
-        session_id: Option<Arc<str>>,
-        last_event_id: Option<String>,
-        auth_token: Option<String>,
-        custom_headers: HashMap<HeaderName, HeaderValue>,
-    ) -> Result<BoxStream<'static, Result<Sse, SseError>>, StreamableHttpError<Self::Error>> {
-        self.get_stream_with_max_sse_event_size(
-            uri,
-            session_id,
-            last_event_id,
-            auth_token,
-            custom_headers,
-            StreamableHttpClientTransportConfig::default().max_sse_event_size,
-        )
-        .await
-    }
-    async fn get_stream_with_max_sse_event_size(
-        &self,
-        uri: Arc<str>,
-        session_id: Option<Arc<str>>,
-        last_event_id: Option<String>,
-        auth_token: Option<String>,
-        custom_headers: HashMap<HeaderName, HeaderValue>,
-        max_sse_event_size: usize,
-    ) -> Result<BoxStream<'static, Result<Sse, SseError>>, StreamableHttpError<Self::Error>> {
-        <Self as crate::http_client::HttpClient>::open_stream(
-            self,
-            crate::http_client::StreamRequest::from_sdk(
-                uri,
-                session_id,
-                last_event_id,
-                auth_token,
-                custom_headers,
-                max_sse_event_size,
-            ),
-        )
-        .await
-        .map(|response| response.body)
     }
 }
 

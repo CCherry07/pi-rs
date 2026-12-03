@@ -1,58 +1,76 @@
-//! Common INITIAL and established-common REOPEN are separate scenarios.
-//! LOCAL-BOUND checks stored method intervals; ORACLE-DESIRED checks the entire ledger.
-//! Uses the product reconnect policy. Five quiet seconds are bounded negative evidence,
-//! not common-worker termination, transport-error delivery, or lifecycle quiescence.
-use super::ConnectionMode;
+//! Common INITIAL and established-common REOPEN OAuth/transient behavior over the real HTTP transport.
 use super::sse_fixture::*;
-use crate::http_transport::HttpTransportConfig as StreamableHttpClientTransportConfig;
-use crate::http_transport::PiHttpTransport as StreamableHttpClientTransport;
-use rmcp::model::{ClientRequest, ProgressNotificationParam};
-use rmcp::service::{ClientLifecycleMode, ClientServiceExt, NotificationContext, RunningService};
-use rmcp::{ClientHandler, RoleClient};
-use serde_json::json;
+use crate::peer::{McpHandlerError, McpNotification, McpPeerHandler, McpServerRequest};
+use crate::service::McpService;
+use crate::transport::HttpTransport;
+use async_trait::async_trait;
+use serde_json::{Value, json, value::RawValue};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
 const BOUND: Duration = Duration::from_secs(5);
+const QUIET_WINDOW: Duration = Duration::from_millis(300);
 
 struct ProgressClient {
-    updates: mpsc::UnboundedSender<ProgressNotificationParam>,
+    updates: mpsc::UnboundedSender<(Value, f64)>,
 }
 
-impl ClientHandler for ProgressClient {
-    async fn on_progress(
+#[async_trait]
+impl McpPeerHandler for ProgressClient {
+    async fn handle_request(
         &self,
-        params: ProgressNotificationParam,
-        _context: NotificationContext<RoleClient>,
-    ) {
-        let _ = self.updates.send(params);
+        _request: McpServerRequest,
+    ) -> Result<Arc<RawValue>, McpHandlerError> {
+        panic!("unexpected server request")
     }
+
+    async fn handle_progress(&self, notification: McpNotification) {
+        if let Some(params) = notification.params()
+            && let Ok(value) = serde_json::from_str::<Value>(params.get())
+            && let Some(progress) = value.get("progress").and_then(Value::as_f64)
+        {
+            let _ = self
+                .updates
+                .send((value["progressToken"].clone(), progress));
+        }
+    }
+
+    async fn handle_notification(&self, _notification: McpNotification) {}
+}
+
+fn document(raw: &str) -> Arc<RawValue> {
+    pi_core::json::parse_raw_value(raw.as_bytes()).unwrap()
 }
 
 struct CommonCase {
     fixture: OAuthSseFixture,
-    service: RunningService<RoleClient, ProgressClient>,
-    progress: mpsc::UnboundedReceiver<ProgressNotificationParam>,
+    service: McpService,
+    progress: mpsc::UnboundedReceiver<(Value, f64)>,
 }
 
 impl CommonCase {
     async fn start(options: SseOptions) -> Self {
         let fixture = OAuthSseFixture::start(options).await;
-        let transport = StreamableHttpClientTransport::with_client(
-            fixture.observed_client(ConnectionMode::Supervised).await,
-            StreamableHttpClientTransportConfig::with_uri(fixture.url().to_owned()),
-        );
+        let transport =
+            HttpTransport::new(fixture.url().into()).with_oauth_auth(fixture.oauth_client().await);
         let (updates, progress) = mpsc::unbounded_channel();
-        // Only initialize the real SDK service here. Waiting for a successful common GET
-        // would make INITIAL rejection/503 setup impossible and hide the distinction.
-        let service = tokio::time::timeout(
-            BOUND,
-            ProgressClient { updates }
-                .serve_with_lifecycle(transport, ClientLifecycleMode::Initialize),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let service = McpService::start(
+            Arc::new(ProgressClient { updates }),
+            16,
+            16,
+            16,
+            move |channels, inbound, cancellation| transport.run(channels, inbound, cancellation),
+        );
+        service
+            .initialize(
+                document(
+                    r#"{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"common-sse-test","version":"1"}}"#,
+                ),
+                BOUND,
+            )
+            .await
+            .unwrap();
         Self {
             fixture,
             service,
@@ -67,19 +85,18 @@ impl CommonCase {
                 snapshot
                     .events
                     .iter()
-                    .filter(|event| matches!(event, Event::ClientGetReturned { ok: true, .. }))
+                    .filter(|event| {
+                        matches!(event, Event::ServerBodyStarted(ServerStream::Common { .. }))
+                    })
                     .count()
                     >= expected_successes
             })
             .await;
-        // In these isolated cases wire_end is the ordinal of that successful wire GET.
         snapshot
             .events
             .iter()
             .filter_map(|event| match event {
-                Event::ClientGetReturned {
-                    ok: true, wire_end, ..
-                } => Some(*wire_end),
+                Event::ServerBodyStarted(ServerStream::Common { ordinal, .. }) => Some(*ordinal),
                 _ => None,
             })
             .nth(expected_successes - 1)
@@ -88,18 +105,14 @@ impl CommonCase {
 
     async fn probe(&mut self, lane: &str, common_ordinal: Option<usize>) {
         let gate = self.fixture.hold(GatePoint::Probe(lane.into()));
-        let request: ClientRequest =
-            serde_json::from_value(json!({"method":"tools/call","params":{
-                "name":"probe","arguments":{"lane":lane}
-            }}))
-            .unwrap();
+        let params = document(&json!({"name":"probe","arguments":{"lane":lane}}).to_string());
         let handle = self
             .service
             .peer()
-            .send_cancellable_request(request, Default::default())
+            .request("tools/call", Some(params))
             .await
             .unwrap();
-        let progress_token = handle.progress_token.clone();
+        let request_id: Value = serde_json::from_str(handle.id().raw().get()).unwrap();
         gate.wait_entered().await;
         let snapshot = self.fixture.snapshot();
         let posts: Vec<_> = snapshot
@@ -109,11 +122,8 @@ impl CommonCase {
             .collect();
         assert_eq!(posts.len(), 1, "probe must not be reexecuted");
         assert!(posts[0].authorized, "server validates the actual bearer");
-        assert_eq!(
-            posts[0].progress_token,
-            Some(serde_json::to_value(&progress_token).unwrap())
-        );
-        assert_eq!(posts[0].id, Some(serde_json::to_value(&handle.id).unwrap()));
+        assert_eq!(posts[0].progress_token.as_ref(), Some(&request_id));
+        assert_eq!(posts[0].id.as_ref(), Some(&request_id));
         assert_eq!(posts[0].session.as_deref(), Some("session-1"));
         let saved = self.fixture.saved_tokens().await.unwrap();
         assert_eq!(
@@ -122,30 +132,27 @@ impl CommonCase {
         );
         if let Some(ordinal) = common_ordinal {
             self.fixture
-                .emit_common_progress(ordinal, serde_json::to_value(&progress_token).unwrap(), 777)
+                .emit_common_progress(ordinal, request_id.clone(), 777)
                 .await;
             tokio::time::timeout(BOUND, async {
                 loop {
-                    let update = self
+                    let (token, progress) = self
                         .progress
                         .recv()
                         .await
                         .expect("progress receiver closed");
-                    if update.progress_token == progress_token {
-                        assert_eq!(update.progress, 777.0);
+                    if token == request_id {
+                        assert_eq!(progress, 777.0);
                         break;
                     }
                 }
             })
             .await
-            .expect("SDK must consume actual common progress for the pending probe");
+            .expect("peer must consume actual common progress for the pending probe");
         }
         gate.release();
-        let result = tokio::time::timeout(BOUND, handle.await_response())
-            .await
-            .unwrap()
-            .unwrap();
-        let result = serde_json::to_value(result).unwrap();
+        let result = handle.wait_with_timeout(BOUND).await.unwrap();
+        let result: Value = serde_json::from_str(result.get()).unwrap();
         assert_eq!(result["content"][0]["text"], format!("probe:{lane}"));
         assert_eq!(result["isError"], false);
     }
@@ -156,49 +163,24 @@ impl CommonCase {
             ordinal, 1,
             "this phase starts with an unchallenged common GET"
         );
-        // Public SDK progress delivery, not enqueue/server EOF, proves this stream usable
-        // and its issued common/session-1/1 cursor processed before EOF is released.
         self.probe("before-common-eof", Some(ordinal)).await;
         self.fixture.gate(GatePoint::CommonEof(ordinal)).release();
     }
 
-    async fn close(&mut self) {
+    async fn close(self) -> OAuthSseFixture {
         self.service
-            .close_with_timeout(Duration::from_secs(2))
+            .close(Duration::from_secs(2))
             .await
-            .unwrap()
-            .expect("SDK cleanup timed out; Ok(None) is not a completed teardown");
+            .expect("transport cleanup failed");
+        self.fixture
     }
 }
 
 #[derive(Clone, Copy)]
 struct FailedOpening {
-    open: usize,
     wire_start: usize,
     wire_end: usize,
-    exchange_start: usize,
     exchange_end: usize,
-}
-
-fn failed_opening(snapshot: &Snapshot, status: u16) -> Option<FailedOpening> {
-    snapshot.events.iter().find_map(|event| match event {
-        Event::ClientGetReturned {
-            open,
-            ok: false,
-            status: Some(observed),
-            wire_start,
-            wire_end,
-            exchange_start,
-            exchange_end,
-        } if *observed == status => Some(FailedOpening {
-            open: *open,
-            wire_start: *wire_start,
-            wire_end: *wire_end,
-            exchange_start: *exchange_start,
-            exchange_end: *exchange_end,
-        }),
-        _ => None,
-    })
 }
 
 fn rejection_bounds(reply: ResumeReply) -> (u16, usize, usize) {
@@ -249,18 +231,9 @@ fn assert_local_bound(
     reply: ResumeReply,
 ) {
     let (status, attempts, exchanges) = rejection_bounds(reply);
-    assert_eq!(failure.open, if reopened { 2 } else { 1 });
     assert_eq!(failure.wire_start, usize::from(reopened));
     assert_eq!(failure.wire_end - failure.wire_start, attempts);
-    assert_eq!(
-        failure.exchange_start, 0,
-        "no echo/auth POST baseline and no other refresh actor"
-    );
-    assert_eq!(
-        failure.exchange_end - failure.exchange_start,
-        exchanges,
-        "AS attempts in this isolated method interval, NOT callback/token lookup counts"
-    );
+    assert_eq!(failure.exchange_end, exchanges);
     for (attempt, get) in snapshot.gets[failure.wire_start..failure.wire_end]
         .iter()
         .enumerate()
@@ -293,15 +266,13 @@ fn assert_local_bound(
         );
     }
     if exchanges == 1 {
-        let exchange = &snapshot.exchanges[failure.exchange_start];
+        let exchange = &snapshot.exchanges[0];
         assert_eq!(exchange.grant, "refresh-0");
         assert_eq!(exchange.issued_access.as_deref(), Some("access-1"));
         assert_eq!(exchange.issued_refresh.as_deref(), Some("refresh-1"));
         assert!(exchange.response_prepared);
         assert!(!exchange.handler_dropped);
     }
-    // Do not compare whole-ledger totals here: a late observer can see an additional
-    // default-policy outer opening. That is a separate ORACLE-DESIRED violation below.
 }
 
 async fn terminal_case(reopened: bool, reply: ResumeReply) -> (CommonCase, FailedOpening) {
@@ -323,51 +294,41 @@ async fn terminal_case(reopened: bool, reply: ResumeReply) -> (CommonCase, Faile
     if reopened {
         case.establish_then_end_common().await;
     }
-    let status = rejection_bounds(reply).0;
+    let (_, attempts, exchanges) = rejection_bounds(reply);
+    let wire_start = usize::from(reopened);
+    let wire_end = wire_start + attempts;
     let snapshot = case
         .fixture
-        .wait_for(|snapshot| failed_opening(snapshot, status).is_some())
+        .wait_for(|snapshot| {
+            snapshot.gets.len() >= wire_end && snapshot.exchanges.len() >= exchanges
+        })
         .await;
-    let failure = failed_opening(&snapshot, status).unwrap();
+    let failure = FailedOpening {
+        wire_start,
+        wire_end,
+        exchange_end: exchanges,
+    };
     assert_local_bound(&snapshot, failure, reopened, reply);
-    // This immutable boundary is recorded BEFORE any subsequent JSON liveness probe.
     (case, failure)
-}
-
-fn next_opening(snapshot: &Snapshot, failure: FailedOpening) -> bool {
-    snapshot.gets.len() > failure.wire_end
-        || snapshot.events.iter().any(
-            |event| matches!(event, Event::ClientGetStarted { open, .. } if *open > failure.open),
-        )
 }
 
 async fn oracle_terminal(reopened: bool, reply: ResumeReply) {
     let (mut case, failure) = terminal_case(reopened, reply).await;
     case.probe("alive-after-common-failure", None).await;
-    // Inspect the COMPLETE ledger against the pre-probe boundary, including any forbidden
-    // SDK invocation or wire attempt during probe completion. Keep the service alive here.
-    // Missing another opening for five seconds is bounded absence, not worker/error delivery.
     let extra = case
         .fixture
-        .wait_for_with_timeout(BOUND, |snapshot| next_opening(snapshot, failure))
+        .wait_for_with_timeout(QUIET_WINDOW, |snapshot| {
+            snapshot.gets.len() > failure.wire_end
+        })
         .await;
     assert!(
         extra.is_err(),
-        "terminal common GET failure must not begin another SDK opening or wire attempt"
+        "terminal common GET failure must not begin another wire attempt"
     );
     let snapshot = case.fixture.snapshot();
     assert_common_only(&snapshot);
-    assert!(!next_opening(&snapshot, failure));
     assert_eq!(snapshot.gets.len(), failure.wire_end);
     assert_eq!(snapshot.exchanges.len(), failure.exchange_end);
-    assert_eq!(
-        snapshot
-            .events
-            .iter()
-            .filter(|event| matches!(event, Event::ClientGetStarted { .. }))
-            .count(),
-        failure.open
-    );
     let expected_refreshes = rejection_bounds(reply).2;
     assert_eq!(
         case.fixture.saved_tokens().await.unwrap(),
@@ -380,10 +341,10 @@ async fn oracle_terminal(reopened: bool, reply: ResumeReply) {
             refresh: Some(format!("refresh-{expected_refreshes}")),
         }
     );
-    case.close().await;
-    let final_snapshot = case.fixture.snapshot();
+    let fixture = case.close().await;
+    let final_snapshot = fixture.snapshot();
     assert_common_only(&final_snapshot);
-    assert!(!next_opening(&final_snapshot, failure));
+    assert_eq!(final_snapshot.gets.len(), failure.wire_end);
     assert_eq!(final_snapshot.exchanges.len(), failure.exchange_end);
 }
 
@@ -395,15 +356,13 @@ async fn local_bound_common_initial_and_reopened_rejections_have_separate_method
             ResumeReply::InsufficientScope,
             ResumeReply::Forbidden,
         ] {
-            let (mut case, failure) = terminal_case(reopened, reply).await;
-            // Explicit close isolates LOCAL-BOUND. It must not establish outer termination.
-            case.close().await;
-            assert_local_bound(&case.fixture.snapshot(), failure, reopened, reply);
+            let (case, failure) = terminal_case(reopened, reply).await;
+            let fixture = case.close().await;
+            assert_local_bound(&fixture.snapshot(), failure, reopened, reply);
         }
     }
 }
 
-// Separately named: an observed desired red cannot prevent another status/phase from running.
 #[tokio::test]
 async fn oracle_desired_common_initial_exhausted_401_does_not_open_again() {
     oracle_terminal(false, ResumeReply::Unauthorized).await;
@@ -448,15 +407,13 @@ async fn oracle_transient(reopened: bool) {
     if reopened {
         case.establish_then_end_common().await;
     }
-    // Positive evidence required. A timeout FAILS; it does not become terminal success.
-    // In frozen H488–512 initial503 and later503 both reenter runGetStream. Stock currently
-    // loses initial503 before its auto-reconnector exists. No timing-parity claim is made.
+    let expected_gets = if reopened { 3 } else { 2 };
     let ordinal = case.successful_open(if reopened { 2 } else { 1 }).await;
-    assert_eq!(ordinal, if reopened { 3 } else { 2 });
+    assert_eq!(ordinal, expected_gets);
     case.probe("after-common-transient", Some(ordinal)).await;
     let snapshot = case.fixture.snapshot();
     assert_common_only(&snapshot);
-    assert_eq!(snapshot.gets.len(), ordinal);
+    assert_eq!(snapshot.gets.len(), expected_gets);
     let expected_kinds = if reopened {
         vec![
             GetKind::CommonInitial,
@@ -476,22 +433,7 @@ async fn oracle_transient(reopened: bool) {
             .iter()
             .all(|get| get.authorization.as_deref() == Some("Bearer initial"))
     );
-    let failure = failed_opening(&snapshot, 503).unwrap();
-    assert_eq!(failure.wire_start, usize::from(reopened));
-    assert_eq!(
-        failure.wire_end - failure.wire_start,
-        1,
-        "503 never causes local auth replay"
-    );
-    assert_eq!(failure.exchange_end - failure.exchange_start, 0);
-    assert_eq!(
-        snapshot
-            .events
-            .iter()
-            .filter(|event| matches!(event, Event::ClientGetStarted { .. }))
-            .count(),
-        ordinal
-    );
+    assert_eq!(snapshot.gets[usize::from(reopened)].planned_status, 503);
     assert!(snapshot.exchanges.is_empty());
     assert_eq!(
         case.fixture.saved_tokens().await.unwrap(),
@@ -500,10 +442,10 @@ async fn oracle_transient(reopened: bool) {
             refresh: Some("refresh-0".into()),
         }
     );
-    case.close().await;
-    let final_snapshot = case.fixture.snapshot();
+    let fixture = case.close().await;
+    let final_snapshot = fixture.snapshot();
     assert_common_only(&final_snapshot);
-    assert_eq!(final_snapshot.gets.len(), ordinal);
+    assert_eq!(final_snapshot.gets.len(), expected_gets);
     assert!(final_snapshot.exchanges.is_empty());
 }
 

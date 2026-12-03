@@ -7,34 +7,20 @@
 //! and prepares a plugin with discovered tools plus `/mcp`, using the caller's trust decision.
 
 mod auth;
-mod client;
-mod client_handler;
 pub mod config;
-mod credential_watch;
-mod diagnostics;
-mod directory;
-mod discovery;
-#[cfg(test)]
-mod discovery_cutover_tests;
-mod http_client;
-#[cfg(test)]
-mod http_transport;
-mod library;
-mod login;
-mod naming;
-mod output_schema;
-mod peer;
-mod plugin;
-mod policy;
-mod protocol;
-mod resources;
-mod result;
-mod service;
-mod subscription;
-mod transport;
-mod wire;
-
+mod product;
+mod projection;
+mod runtime;
 mod supervisor;
+
+pub(crate) use auth::{credential_watch, login};
+pub(crate) use config::policy;
+pub(crate) use product::{directory, library, plugin};
+pub(crate) use projection::{client, naming, resources, result};
+pub(crate) use runtime::{
+    client_handler, diagnostics, discovery, http_client, peer, protocol, service, subscription,
+    transport, wire,
+};
 
 pub use supervisor::{
     McpGenerationReadiness, McpSupervisor, WeakMcpGenerationReadiness, WeakMcpSupervisor,

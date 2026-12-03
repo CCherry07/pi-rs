@@ -1070,6 +1070,10 @@ impl PiRuntime {
             .all_tool_specs()
     }
 
+    pub fn tool_infos(&self) -> Vec<pi_plugin::ToolInfo> {
+        self.current_generation().agent.registries().tool_infos()
+    }
+
     /// Registered tools whose discovery exposure declares them by default.
     pub fn default_tool_specs(&self) -> Vec<pi_core::ToolSpec> {
         self.current_generation()

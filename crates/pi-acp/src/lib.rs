@@ -587,6 +587,12 @@ impl AcpState {
             timestamp_ms: now_ms(),
         })];
         let agent = managed.session.current();
+        let tool_origins: HashMap<String, pi_plugin::ToolOrigin> = agent
+            .catalog()
+            .tool_infos()
+            .into_iter()
+            .map(|info| (info.spec.name, info.discovery.origin))
+            .collect();
         let mut subscription = agent.subscribe();
         let initial_revision = subscription.snapshot.revision;
         let prompt = agent.run_messages(messages);
@@ -597,7 +603,7 @@ impl AcpState {
                     let outcome = result.map_err(internal_error)?;
                     while let Ok(event) = subscription.events.try_recv() {
                         if event.revision > initial_revision {
-                            send_projected_event(connection, &request.session_id, &event.event, permissions_enabled)?;
+                            send_projected_event(connection, &request.session_id, &event.event, permissions_enabled, &tool_origins)?;
                         }
                     }
                     return Ok(acp::PromptResponse::new(match outcome.stop {
@@ -616,15 +622,15 @@ impl AcpState {
                     // Publish it before asking the client to authorize that call.
                     while let Ok(event) = subscription.events.try_recv() {
                         if event.revision > initial_revision {
-                            send_projected_event(connection, &request.session_id, &event.event, permissions_enabled)?;
+                            send_projected_event(connection, &request.session_id, &event.event, permissions_enabled, &tool_origins)?;
                         }
                     }
-                    pending.dispatch(connection, request.session_id.clone())?;
+                    pending.dispatch(connection, request.session_id.clone(), &tool_origins)?;
                 }
                 event = subscription.events.recv() => {
                     match event {
                         Ok(event) if event.revision > initial_revision => {
-                            send_projected_event(connection, &request.session_id, &event.event, permissions_enabled)?;
+                            send_projected_event(connection, &request.session_id, &event.event, permissions_enabled, &tool_origins)?;
                         }
                         Ok(_) => {}
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
@@ -943,7 +949,10 @@ fn pi_content_to_acp(content: &PiContentBlock) -> Option<acp::ContentBlock> {
     }
 }
 
-fn project_event(event: &AgentSessionEvent) -> Option<acp::SessionUpdate> {
+fn project_event(
+    event: &AgentSessionEvent,
+    tool_origins: &HashMap<String, pi_plugin::ToolOrigin>,
+) -> Option<acp::SessionUpdate> {
     match event {
         AgentSessionEvent::Agent(event) => match event.as_ref() {
             AgentEvent::MessageUpdate { update, .. } => match update.as_ref() {
@@ -965,7 +974,7 @@ fn project_event(event: &AgentSessionEvent) -> Option<acp::SessionUpdate> {
                 args,
             } => Some(acp::SessionUpdate::ToolCall(
                 acp::ToolCall::new(tool_call_id.as_str().to_string(), tool_name.clone())
-                    .kind(tool_kind(tool_name))
+                    .kind(tool_kind(tool_name, tool_origins.get(tool_name).copied()))
                     .status(acp::ToolCallStatus::InProgress)
                     .raw_input(raw_json_value(args)),
             )),
@@ -1016,8 +1025,9 @@ fn send_projected_event(
     session_id: &acp::SessionId,
     event: &AgentSessionEvent,
     permissions_enabled: bool,
+    tool_origins: &HashMap<String, pi_plugin::ToolOrigin>,
 ) -> agent_client_protocol::Result<()> {
-    if let Some(mut update) = project_event(event) {
+    if let Some(mut update) = project_event(event, tool_origins) {
         if permissions_enabled && let acp::SessionUpdate::ToolCall(call) = &mut update {
             call.status = acp::ToolCallStatus::Pending;
         }
@@ -1047,7 +1057,10 @@ fn raw_json_value(raw: &RawValue) -> Value {
     serde_json::from_str(raw.get()).expect("validated raw JSON deserializes as a value")
 }
 
-fn tool_kind(name: &str) -> acp::ToolKind {
+pub(crate) fn tool_kind(name: &str, origin: Option<pi_plugin::ToolOrigin>) -> acp::ToolKind {
+    if origin == Some(pi_plugin::ToolOrigin::Mcp) {
+        return acp::ToolKind::Fetch;
+    }
     let name = name.to_ascii_lowercase();
     if name.contains("read") || name.ends_with("ls") {
         acp::ToolKind::Read
@@ -1057,8 +1070,6 @@ fn tool_kind(name: &str) -> acp::ToolKind {
         acp::ToolKind::Search
     } else if name.contains("bash") || name.contains("shell") || name.contains("exec") {
         acp::ToolKind::Execute
-    } else if name.starts_with("mcp__") {
-        acp::ToolKind::Fetch
     } else {
         acp::ToolKind::Other
     }
@@ -1178,6 +1189,32 @@ fn comparable_path(path: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tool_kind_prefers_mcp_origin_over_name_substrings() {
+        for mcp_tool in [
+            "mcp__github__read_issue",
+            "mcp__db__write_row",
+            "mcp__code__search",
+            "mcp__runner__exec",
+            "read_mcp_resource",
+            "list_mcp_resources",
+        ] {
+            assert_eq!(
+                tool_kind(mcp_tool, Some(pi_plugin::ToolOrigin::Mcp)),
+                acp::ToolKind::Fetch,
+                "MCP tool {mcp_tool} must report ToolKind::Fetch"
+            );
+        }
+        assert_eq!(
+            tool_kind("read", Some(pi_plugin::ToolOrigin::Local)),
+            acp::ToolKind::Read
+        );
+        assert_eq!(
+            tool_kind("mcp__local_imposter", Some(pi_plugin::ToolOrigin::Local)),
+            acp::ToolKind::Other
+        );
+    }
+
     #[test]
     fn maps_http_headers_verbatim_and_rejects_legacy_sse() {
         let servers = vec![acp::McpServer::Http(

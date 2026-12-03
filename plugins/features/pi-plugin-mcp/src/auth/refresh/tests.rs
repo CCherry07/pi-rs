@@ -1,8 +1,19 @@
 use super::*;
+use crate::http_client::{BytePostRequest, HttpBackendError, RawHttpClient, RawHttpError};
+use crate::transport::{HttpAuth, OAuthAuth};
 use axum::{http::StatusCode, response::IntoResponse};
 use serde_json::{Value, json};
-use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::sync::Semaphore;
+
+#[derive(Debug, thiserror::Error)]
+enum TestCallError {
+    #[error(transparent)]
+    Peer(#[from] crate::peer::McpPeerError),
+    #[error(transparent)]
+    Raw(#[from] RawHttpError),
+}
 
 struct Fixture {
     dir: tempfile::TempDir,
@@ -41,13 +52,13 @@ impl Fixture {
         let accepted = Arc::new(Mutex::new("initial".to_owned()));
         let requests = Arc::new(Mutex::new(BTreeMap::new()));
         let token_calls = Arc::new(AtomicUsize::new(0));
-        let reject = Arc::new(AtomicBool::new(false));
-        let fail = Arc::new(AtomicBool::new(false));
-        let hold = Arc::new(AtomicBool::new(false));
+        let reject = Arc::<AtomicBool>::default();
+        let fail = Arc::<AtomicBool>::default();
+        let hold = Arc::<AtomicBool>::default();
         let entered = Arc::new(Semaphore::new(0));
         let release = Arc::new(Semaphore::new(0));
         let rejected = Arc::new(Semaphore::new(0));
-        let hold_rejections = Arc::new(AtomicBool::new(false));
+        let hold_rejections = Arc::<AtomicBool>::default();
         let reject_release = Arc::new(Semaphore::new(0));
         let app = axum::Router::new()
             .route("/metadata", axum::routing::get(move || { let value = metadata.clone(); async { axum::Json(value) } }))
@@ -112,15 +123,9 @@ impl Fixture {
             ..Default::default()
         };
         let client = Arc::new(
-            oauth_http_client(
-                "fixture",
-                &url,
-                Some(&settings),
-                &auth,
-                ConnectionMode::Explicit,
-            )
-            .await
-            .unwrap(),
+            oauth_http_client("fixture", &url, Some(&settings), &auth)
+                .await
+                .unwrap(),
         );
         assert!(
             !dir.path().join("helper-runs").exists(),
@@ -151,23 +156,46 @@ impl Fixture {
         *self.accepted.lock().unwrap() = "requires-refresh".into();
     }
 
-    fn call(
-        &self,
-        id: u64,
-    ) -> tokio::task::JoinHandle<Result<StreamableHttpPostResponse, HttpError>> {
-        let client = self.client.clone();
+    fn call(&self, id: u64) -> tokio::task::JoinHandle<Result<(), TestCallError>> {
+        let auth = OAuthAuth::new((*self.client).clone());
+        let raw = RawHttpClient::new();
         let uri: Arc<str> = self.url.clone().into();
+        let body: Arc<[u8]> = Arc::from(
+            serde_json::to_vec(&json!({"jsonrpc":"2.0","id":id,"method":"ping"})).unwrap(),
+        );
         tokio::spawn(async move {
-            client
-                .post_message(
-                    uri,
-                    serde_json::from_value(json!({"jsonrpc":"2.0","id":id,"method":"ping"}))
-                        .unwrap(),
-                    None,
-                    None,
-                    HashMap::new(),
-                )
-                .await
+            let opening = auth.acquire().await?;
+            let send = |token: Option<String>| {
+                raw.post(BytePostRequest {
+                    uri: uri.clone(),
+                    body: body.clone(),
+                    session: None,
+                    token,
+                    headers: HashMap::new(),
+                    max_event_bytes: 1024,
+                    requires_reply: true,
+                    discover_unattached: false,
+                    metadata_observer: None,
+                })
+            };
+            match send(opening.token().cloned()).await {
+                Ok(_) => Ok(()),
+                Err(RawHttpError::Backend(
+                    error @ HttpBackendError::Authentication {
+                        insufficient_scope: false,
+                        ..
+                    },
+                )) => {
+                    if auth.react(&opening).await? {
+                        let refreshed = auth.acquire().await?;
+                        send(refreshed.token().cloned()).await?;
+                        Ok(())
+                    } else {
+                        Err(RawHttpError::Backend(error).into())
+                    }
+                }
+                Err(error) => Err(error.into()),
+            }
         })
     }
 
@@ -348,7 +376,9 @@ async fn second_401_is_returned_without_a_refresh_loop() {
     f.reject.store(true, Ordering::SeqCst);
     assert!(matches!(
         f.call(1).await.unwrap(),
-        Err(StreamableHttpError::Client(error)) if error.auth_rejection().is_some()
+        Err(TestCallError::Raw(RawHttpError::Backend(
+            HttpBackendError::Authentication { .. }
+        )))
     ));
     assert_eq!(f.requests.lock().unwrap()[&1], 2);
     assert_eq!(f.token_calls.load(Ordering::SeqCst), 1);

@@ -68,11 +68,11 @@ impl Plugin for PermissionGate {
         }
         let (response, result) = oneshot::channel();
         let pending = PendingPermission {
+            tool_name: event.tool_call.name.clone(),
             tool_call: acp::ToolCallUpdate::new(
                 event.tool_call.id.as_str().to_string(),
                 acp::ToolCallUpdateFields::new()
                     .title(event.tool_call.name.clone())
-                    .kind(tool_kind(&event.tool_call.name))
                     .status(acp::ToolCallStatus::Pending)
                     .raw_input(raw_json_value(&event.validated_args)),
             ),
@@ -116,6 +116,7 @@ fn blocked(reason: impl Into<String>) -> ToolCallPatch {
 }
 
 pub(super) struct PendingPermission {
+    tool_name: String,
     tool_call: acp::ToolCallUpdate,
     deadline: Instant,
     deadline_ms: i64,
@@ -127,10 +128,15 @@ impl PendingPermission {
         mut self,
         connection: &ConnectionTo<Client>,
         session_id: acp::SessionId,
+        tool_origins: &std::collections::HashMap<String, pi_plugin::ToolOrigin>,
     ) -> agent_client_protocol::Result<()> {
         if self.response.is_closed() || Instant::now() >= self.deadline {
             return Ok(());
         }
+        self.tool_call.fields.kind = Some(tool_kind(
+            &self.tool_name,
+            tool_origins.get(&self.tool_name).copied(),
+        ));
         let client = connection.clone();
         connection.spawn(async move {
             if self.response.is_closed() || Instant::now() >= self.deadline {

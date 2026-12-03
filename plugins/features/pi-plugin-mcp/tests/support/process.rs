@@ -106,16 +106,6 @@ pub async fn wait_for_process_exit_within(log: &Path, timeout: std::time::Durati
     .is_ok()
 }
 
-pub async fn terminate_fixture(log: &Path) {
-    let pid = fixture_pid(log);
-    let status = std::process::Command::new("kill")
-        .args(["-TERM", &pid])
-        .status()
-        .unwrap();
-    assert!(status.success() || !process_alive(&pid));
-    wait_for_process_exit(log).await;
-}
-
 pub async fn wait_for_descendant_exit_within(log: &Path, timeout: std::time::Duration) -> bool {
     wait_for_stage(log, "descendant-started").await;
     let pid = recorded_usize(log, "descendant-pid").to_string();
@@ -129,21 +119,6 @@ pub async fn wait_for_descendant_exit_within(log: &Path, timeout: std::time::Dur
     })
     .await
     .is_ok()
-}
-
-pub async fn terminate_descendant(log: &Path) {
-    let pid = recorded_usize(log, "descendant-pid").to_string();
-    if process_alive(&pid) {
-        let status = std::process::Command::new("kill")
-            .args(["-KILL", &pid])
-            .status()
-            .unwrap();
-        assert!(status.success() || !process_alive(&pid));
-    }
-    assert!(
-        wait_for_descendant_exit_within(log, std::time::Duration::from_secs(3)).await,
-        "stdio fixture descendant exit"
-    );
 }
 
 fn fixture_pid(log: &Path) -> String {

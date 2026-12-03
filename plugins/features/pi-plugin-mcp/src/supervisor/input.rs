@@ -123,12 +123,6 @@ impl ConnectionInput {
         &self.config().name
     }
 
-    pub(super) fn identity(&self) -> McpServerConfig {
-        // Reconciliation validates only global name/namespace invariants before doing any I/O.
-        // Invalid per-server transport/value resolution must not discard healthy siblings.
-        McpServerConfig::stdio(self.name(), "identity-only")
-    }
-
     pub(super) async fn connect(
         self,
         signal: pi_core::AbortSignal,
