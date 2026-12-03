@@ -1,0 +1,103 @@
+name: Nightly Stability & Cross-Platform Soak
+
+on:
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+    inputs:
+      soak_turns:
+        description: Number of turns per soak stability run
+        required: false
+        default: "1000"
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  SOAK_TURNS: ${{ inputs.soak_turns || '1000' }}
+
+jobs:
+  soak-and-fuzz:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        run: rustup show
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.22.3
+          cache: npm
+          cache-dependency-path: packages/pi/package-lock.json
+
+      - name: Install release tooling and synchronize Cargo.lock
+        working-directory: packages/pi
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run --silent release:sync-lock
+
+      - name: High-iteration property tests (SSE, StreamAssembler, Session Journal)
+        env:
+          PROPTEST_CASES: "1000"
+        run: |
+          cargo test --locked -p pi-provider --lib sse::tests::proptests::
+          cargo test --locked -p pi-agent --lib stream_assembler::tests::proptests::
+          cargo test --locked -p pi-session --test proptest_invariants
+
+      - name: Long-running session soak & FD leak check
+        env:
+          PI_SOAK_TURNS: ${{ env.SOAK_TURNS }}
+        run: cargo test --locked --release -p pi-session --test soak_stability
+
+      - name: Cross-platform Node-to-NAPI-to-Rust bridge tests
+        working-directory: packages/pi
+        run: |
+          npm run build:native
+          npm run test:native
+
+  bench-smoke:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        run: rustup show
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.22.3
+          cache: npm
+          cache-dependency-path: packages/pi/package-lock.json
+
+      - name: Synchronize Cargo.lock
+        working-directory: packages/pi
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run --silent release:sync-lock
+
+      - name: Run deterministic runtime benchmark smoke suite
+        env:
+          PI_BENCH_WARMUP: "1"
+          PI_BENCH_SAMPLES: "5"
+          PI_BENCH_OUTPUT: ".eval/nightly-bench"
+        run: |
+          mkdir -p .eval/nightly-bench
+          cargo bench --locked -p pi-bench --bench session_stream --bench session_io
+
+      - name: Archive pi.bench.v1 metrics
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-pi-bench-metrics
+          path: .eval/nightly-bench
+          if-no-files-found: error
+          retention-days: 30

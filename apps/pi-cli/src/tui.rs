@@ -63,6 +63,9 @@ use controller::*;
 use input::InputStream as EventStream;
 use message::AppMessage;
 use view::*;
+pub(crate) use view::{
+    install_terminal_panic_hook_once, mark_raw_terminal_active, take_active_terminal_fullscreen,
+};
 
 type TuiTerminal = Terminal<CrosstermBackend<Stdout>>;
 
@@ -3967,6 +3970,18 @@ mod tests {
         assert!(contains_bytes(&output, b"\x1b[?25h"));
         assert!(contains_bytes(&output, b"\x1b]9;4;0;0\x07"));
         assert!(contains_bytes(&output, b"\x1b]7501;state=clear\x1b\\"));
+    }
+
+    #[test]
+    fn active_terminal_mode_claims_once_for_panic_hook_or_drop() {
+        let _ = take_active_terminal_fullscreen();
+        mark_raw_terminal_active(true);
+        assert_eq!(take_active_terminal_fullscreen(), Some(true));
+        assert_eq!(take_active_terminal_fullscreen(), None);
+
+        mark_raw_terminal_active(false);
+        assert_eq!(take_active_terminal_fullscreen(), Some(false));
+        assert_eq!(take_active_terminal_fullscreen(), None);
     }
 
     #[test]

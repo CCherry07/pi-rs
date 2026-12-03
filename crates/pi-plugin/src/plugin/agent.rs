@@ -874,10 +874,20 @@ macro_rules! agent_observers {
             event: $event,
         ) {
             for registered in self.interested_plugins(AgentHook::$hook) {
-                if let Err(error) = registered.plugin.$method(
-                    self.agent_plugin_context(registered, run_id, cwd, signal),
-                    event.clone(),
-                ).await {
+                let context = self.agent_plugin_context(registered, run_id, cwd, signal);
+                let event = event.clone();
+                let outcome = crate::unwind::catch_async_unwind(|| {
+                    registered.plugin.$method(context, event)
+                })
+                .await
+                .unwrap_or_else(|panic_msg| {
+                    Err(crate::unwind::hook_panic_error(
+                        registered.id.clone(),
+                        AgentHook::$hook.as_str(),
+                        panic_msg,
+                    ))
+                });
+                if let Err(error) = outcome {
                     self.record_error(registered, AgentHook::$hook, error);
                 }
             }
@@ -1060,7 +1070,18 @@ impl PluginDriver {
                 ui: context.ui,
                 diagnostics: self.diagnostics.clone(),
             };
-            let patch = match registered.plugin.input(context, event.clone()).await {
+            let event_clone = event.clone();
+            let outcome =
+                crate::unwind::catch_async_unwind(|| registered.plugin.input(context, event_clone))
+                    .await
+                    .unwrap_or_else(|panic_msg| {
+                        Err(crate::unwind::hook_panic_error(
+                            registered.id.clone(),
+                            AgentHook::Input.as_str(),
+                            panic_msg,
+                        ))
+                    });
+            let patch = match outcome {
                 Ok(patch) => patch,
                 Err(error) => {
                     self.record_error(registered, AgentHook::Input, error);
@@ -1091,7 +1112,13 @@ impl PluginDriver {
     pub fn register_all(&self, registries: &mut RegistriesBuilder) -> Result<()> {
         for registered in &self.plugins {
             let mut context = RegisterContext::new(registered.id.clone(), registries);
-            registered.plugin.register(&mut context)?;
+            crate::unwind::catch_sync_unwind(|| registered.plugin.register(&mut context))
+                .map_err(|panic_msg| {
+                    CoreError::Plugin(PluginError::Registration(format!(
+                        "plugin {} panicked during register: {panic_msg}",
+                        registered.id
+                    )))
+                })??;
         }
         Ok(())
     }
@@ -1106,14 +1133,20 @@ impl PluginDriver {
         let mut messages = Vec::new();
         let mut prompt_contributions = Vec::new();
         for registered in self.interested_plugins(AgentHook::BeforeAgentStart) {
-            let patch = match registered
-                .plugin
-                .before_agent_start(
-                    self.agent_plugin_context(registered, run_id, cwd, signal),
-                    event.clone(),
-                )
-                .await
-            {
+            let context = self.agent_plugin_context(registered, run_id, cwd, signal);
+            let event_clone = event.clone();
+            let outcome = crate::unwind::catch_async_unwind(|| {
+                registered.plugin.before_agent_start(context, event_clone)
+            })
+            .await
+            .unwrap_or_else(|panic_msg| {
+                Err(crate::unwind::hook_panic_error(
+                    registered.id.clone(),
+                    AgentHook::BeforeAgentStart.as_str(),
+                    panic_msg,
+                ))
+            });
+            let patch = match outcome {
                 Ok(patch) => patch,
                 Err(error) => {
                     self.record_error(registered, AgentHook::BeforeAgentStart, error);
@@ -1150,14 +1183,20 @@ impl PluginDriver {
         mut event: MessageEndEvent,
     ) -> Message {
         for registered in self.interested_plugins(AgentHook::MessageEnd) {
-            let patch = match registered
-                .plugin
-                .message_end(
-                    self.agent_plugin_context(registered, run_id, cwd, signal),
-                    event.clone(),
-                )
-                .await
-            {
+            let context = self.agent_plugin_context(registered, run_id, cwd, signal);
+            let event_clone = event.clone();
+            let outcome = crate::unwind::catch_async_unwind(|| {
+                registered.plugin.message_end(context, event_clone)
+            })
+            .await
+            .unwrap_or_else(|panic_msg| {
+                Err(crate::unwind::hook_panic_error(
+                    registered.id.clone(),
+                    AgentHook::MessageEnd.as_str(),
+                    panic_msg,
+                ))
+            });
+            let patch = match outcome {
                 Ok(patch) => patch,
                 Err(error) => {
                     self.record_error(registered, AgentHook::MessageEnd, error);
@@ -1204,16 +1243,27 @@ impl PluginDriver {
                             self.agent_plugin_context(&self.plugins[index], run_id, cwd, signal)
                         })
                         .collect();
-                    handler.context(contexts, event).await
+                    crate::unwind::catch_async_unwind(|| handler.context(contexts, event))
+                        .await
+                        .unwrap_or_else(|panic_msg| {
+                            Err(crate::unwind::hook_panic_error(
+                                registered.id.clone(),
+                                AgentHook::Context.as_str(),
+                                panic_msg,
+                            ))
+                        })
                 }
                 None => {
-                    registered
-                        .plugin
-                        .context(
-                            self.agent_plugin_context(registered, run_id, cwd, signal),
-                            event,
-                        )
+                    let context = self.agent_plugin_context(registered, run_id, cwd, signal);
+                    crate::unwind::catch_async_unwind(|| registered.plugin.context(context, event))
                         .await
+                        .unwrap_or_else(|panic_msg| {
+                            Err(crate::unwind::hook_panic_error(
+                                registered.id.clone(),
+                                AgentHook::Context.as_str(),
+                                panic_msg,
+                            ))
+                        })
                 }
             };
             let patch = match result {
@@ -1246,22 +1296,28 @@ impl PluginDriver {
     ) -> std::result::Result<ToolCallPatch, PluginError> {
         let mut arguments = event.validated_args;
         for registered in self.interested_plugins(AgentHook::ToolCall) {
-            let patch = registered
-                .plugin
-                .tool_call(
-                    self.agent_plugin_context(registered, run_id, cwd, signal),
-                    ToolCallEvent {
-                        assistant_message: event.assistant_message.clone(),
-                        tool_call: event.tool_call.clone(),
-                        validated_args: arguments.clone(),
-                        context: Arc::clone(&event.context),
-                        parent_tool_call_id: event.parent_tool_call_id.clone(),
-                    },
-                )
-                .await
-                // Pi propagates tool_call failures to the fail-closed tool result;
-                // unlike observer failures they do not also emit extension_error.
-                .map_err(|error| error.with_hook(registered.id.clone(), "tool_call"))?;
+            let context = self.agent_plugin_context(registered, run_id, cwd, signal);
+            let call_event = ToolCallEvent {
+                assistant_message: event.assistant_message.clone(),
+                tool_call: event.tool_call.clone(),
+                validated_args: arguments.clone(),
+                context: Arc::clone(&event.context),
+                parent_tool_call_id: event.parent_tool_call_id.clone(),
+            };
+            let patch = crate::unwind::catch_async_unwind(|| {
+                registered.plugin.tool_call(context, call_event)
+            })
+            .await
+            .unwrap_or_else(|panic_msg| {
+                Err(crate::unwind::hook_panic_error(
+                    registered.id.clone(),
+                    "tool_call",
+                    panic_msg,
+                ))
+            })
+            // Pi propagates tool_call failures to the fail-closed tool result;
+            // unlike observer failures they do not also emit extension_error.
+            .map_err(|error| error.with_hook(registered.id.clone(), "tool_call"))?;
             if let Some(replacement) = patch.arguments {
                 arguments = replacement;
             }
@@ -1296,14 +1352,19 @@ impl PluginDriver {
                 interrupted: event.interrupted,
                 parent_tool_call_id: event.parent_tool_call_id.clone(),
             };
-            match registered
-                .plugin
-                .tool_result(
-                    self.agent_plugin_context(registered, run_id, cwd, signal),
-                    current_event,
-                )
-                .await
-            {
+            let context = self.agent_plugin_context(registered, run_id, cwd, signal);
+            let outcome = crate::unwind::catch_async_unwind(|| {
+                registered.plugin.tool_result(context, current_event)
+            })
+            .await
+            .unwrap_or_else(|panic_msg| {
+                Err(crate::unwind::hook_panic_error(
+                    registered.id.clone(),
+                    AgentHook::ToolResult.as_str(),
+                    panic_msg,
+                ))
+            });
+            match outcome {
                 Ok(patch) => patch.apply(&mut result),
                 Err(error) => self.record_error(registered, AgentHook::ToolResult, error),
             }
@@ -1540,5 +1601,75 @@ mod tests {
         }
         assert_eq!(AgentHook::from_name("all"), None);
         assert_eq!(AgentHook::from_name("unknown"), None);
+    }
+
+    struct PanickingAgentPlugin;
+
+    #[pi_plugin::plugin]
+    impl Plugin for PanickingAgentPlugin {
+        fn id(&self) -> PluginId {
+            PluginId::new("panicking-agent")
+        }
+
+        async fn input(
+            &self,
+            _context: InputContext,
+            _event: InputEvent,
+        ) -> std::result::Result<InputPatch, PluginError> {
+            tokio::task::yield_now().await;
+            panic!("async input hook exploded");
+        }
+
+        async fn agent_start(
+            &self,
+            _context: AgentPluginContext,
+            _event: AgentStartEvent,
+        ) -> std::result::Result<(), PluginError> {
+            panic!("observer exploded");
+        }
+    }
+
+    #[tokio::test]
+    async fn panicking_agent_hooks_are_isolated_and_recorded_as_diagnostics() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let driver = PluginDriver::new(vec![
+            Arc::new(PanickingAgentPlugin),
+            Arc::new(InputPlugin {
+                id: "survivor",
+                suffix: "-ok",
+                calls: Arc::clone(&calls),
+            }),
+        ])
+        .unwrap();
+
+        let (_, signal) = AbortHandle::new();
+        let cwd = std::path::Path::new("/tmp");
+        driver
+            .agent_start(&RunId::next(), cwd, &signal, AgentStartEvent)
+            .await;
+        let patch = driver
+            .input(
+                cwd,
+                &signal,
+                InputEvent {
+                    text: "hello".to_string(),
+                    images: None,
+                    source: InputSource::Interactive,
+                    streaming_behavior: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            patch,
+            InputPatch::Transform {
+                text: "hello-ok".to_string(),
+                images: None,
+            }
+        );
+        let diagnostics = driver.take_diagnostics();
+        assert_eq!(diagnostics.len(), 2);
+        assert!(diagnostics[0].message.contains("observer exploded"));
+        assert!(diagnostics[1].message.contains("async input hook exploded"));
     }
 }

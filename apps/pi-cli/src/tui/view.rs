@@ -1874,6 +1874,45 @@ pub(super) fn input_cursor_position(input: &str, width: u16) -> (usize, usize) {
     (row, column)
 }
 
+const TERMINAL_MODE_INACTIVE: u8 = 0;
+const TERMINAL_MODE_MAIN_RAW: u8 = 1;
+const TERMINAL_MODE_FULLSCREEN_RAW: u8 = 2;
+
+static ACTIVE_TERMINAL_MODE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(TERMINAL_MODE_INACTIVE);
+
+pub(crate) fn install_terminal_panic_hook_once() {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |panic_info| {
+            if let Some(fullscreen) = take_active_terminal_fullscreen() {
+                let mut stdout = io::stdout();
+                let _ = restore_terminal_writer(&mut stdout, fullscreen, disable_raw_mode);
+            }
+            previous(panic_info);
+        }));
+    });
+}
+
+pub(crate) fn mark_raw_terminal_active(fullscreen: bool) {
+    let mode = if fullscreen {
+        TERMINAL_MODE_FULLSCREEN_RAW
+    } else {
+        TERMINAL_MODE_MAIN_RAW
+    };
+    ACTIVE_TERMINAL_MODE.store(mode, std::sync::atomic::Ordering::Release);
+}
+
+pub(crate) fn take_active_terminal_fullscreen() -> Option<bool> {
+    match ACTIVE_TERMINAL_MODE.swap(TERMINAL_MODE_INACTIVE, std::sync::atomic::Ordering::AcqRel) {
+        TERMINAL_MODE_INACTIVE => None,
+        TERMINAL_MODE_MAIN_RAW => Some(false),
+        TERMINAL_MODE_FULLSCREEN_RAW => Some(true),
+        _ => None,
+    }
+}
+
 struct TerminalInitializationGuard {
     fullscreen: bool,
     active: bool,
@@ -1884,6 +1923,7 @@ impl Drop for TerminalInitializationGuard {
         if !self.active {
             return;
         }
+        let _ = take_active_terminal_fullscreen();
         let mut stdout = io::stdout();
         if self.fullscreen {
             let _ = leave_fullscreen(&mut stdout);
@@ -1894,7 +1934,9 @@ impl Drop for TerminalInitializationGuard {
 }
 
 pub(super) fn setup_terminal(fullscreen: bool) -> io::Result<TuiTerminal> {
+    install_terminal_panic_hook_once();
     enable_raw_mode()?;
+    mark_raw_terminal_active(fullscreen);
     let mut restore_guard = TerminalInitializationGuard {
         fullscreen,
         active: true,
@@ -1910,6 +1952,9 @@ pub(super) fn setup_terminal(fullscreen: bool) -> io::Result<TuiTerminal> {
 }
 
 pub(super) fn restore_terminal(terminal: &mut TuiTerminal, fullscreen: bool) -> io::Result<()> {
+    if take_active_terminal_fullscreen().is_none() {
+        return Ok(());
+    }
     restore_terminal_writer(terminal.backend_mut(), fullscreen, disable_raw_mode)
 }
 

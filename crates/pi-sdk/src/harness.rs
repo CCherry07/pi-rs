@@ -30,6 +30,7 @@ pub struct AgentHarnessBuilder {
     thinking_level: ThinkingLevel,
     max_tool_iterations: Option<usize>,
     active_tools: Option<Vec<String>>,
+    telemetry: pi_telemetry::TelemetryContext,
     session_options: AgentSessionOptions,
     plugins: Vec<PluginFactory>,
     providers: Vec<ProviderFactory>,
@@ -46,6 +47,7 @@ impl AgentHarness {
             thinking_level: ThinkingLevel::Off,
             max_tool_iterations: AgentOptions::default().max_tool_iterations,
             active_tools: None,
+            telemetry: pi_telemetry::TelemetryContext::noop(),
             session_options: AgentSessionOptions::default(),
             plugins: Vec::new(),
             providers: Vec::new(),
@@ -165,6 +167,12 @@ impl AgentHarnessBuilder {
         self
     }
 
+    /// Attaches a structured telemetry context to every runtime generation constructed by this harness.
+    pub fn telemetry(mut self, telemetry: pi_telemetry::TelemetryContext) -> Self {
+        self.telemetry = telemetry;
+        self
+    }
+
     /// Assembly is lazy: factories run only when a session generation is prepared.
     /// Registration errors are returned from session creation, resume, or reload.
     pub fn build(self) -> AgentHarness {
@@ -195,6 +203,7 @@ impl AgentHarnessBuilder {
                 max_tool_iterations: self.max_tool_iterations,
                 cwd: request.workspace.cwd().to_path_buf(),
                 active_tools: initial_tools.cloned().unwrap_or_default(),
+                telemetry: self.telemetry.clone(),
                 ..AgentOptions::default()
             });
         if let Some(restored) = &request.restored_configuration {

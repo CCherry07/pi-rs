@@ -81,6 +81,7 @@ pub(crate) struct RuntimeBuildOutcome {
 }
 
 impl GenerationComponents<'_> {
+    #[cfg(test)]
     pub(crate) fn build_runtime(
         &self,
         config: &Config,
@@ -89,6 +90,28 @@ impl GenerationComponents<'_> {
         overlay: &SessionGenerationOverlay,
         dynamic_providers: Option<&DynamicProviderCandidate>,
         builtin_providers: BuiltinProviderSet,
+    ) -> Result<RuntimeBuildOutcome, RuntimeError> {
+        self.build_runtime_with_telemetry(
+            config,
+            project_trusted,
+            context,
+            overlay,
+            dynamic_providers,
+            builtin_providers,
+            pi_telemetry::TelemetryContext::noop(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build_runtime_with_telemetry(
+        &self,
+        config: &Config,
+        project_trusted: bool,
+        context: Arc<dyn PluginContext>,
+        overlay: &SessionGenerationOverlay,
+        dynamic_providers: Option<&DynamicProviderCandidate>,
+        builtin_providers: BuiltinProviderSet,
+        telemetry: pi_telemetry::TelemetryContext,
     ) -> Result<RuntimeBuildOutcome, RuntimeError> {
         let features = config.features();
         let memory_enabled = self.memory.is_some();
@@ -305,6 +328,7 @@ impl GenerationComponents<'_> {
                 max_tool_iterations: None,
                 steering_mode: settings_queue_mode(config.runtime_settings.steering_mode),
                 follow_up_mode: settings_queue_mode(config.runtime_settings.follow_up_mode),
+                telemetry,
                 ..AgentOptions::default()
             })
             .system_prompt(

@@ -247,4 +247,119 @@ mod tests {
         let error = decoder.push(b"data: four\n\n").unwrap_err();
         assert!(matches!(error, TransportError::InvalidSse(_)));
     }
+
+    mod proptests {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        fn decode_whole(bytes: &[u8]) -> Result<Vec<SseEvent>, TransportError> {
+            let mut decoder = SseDecoder::new();
+            let mut events = decoder.push(bytes)?;
+            if let Some(tail) = decoder.finish()? {
+                events.push(tail);
+            }
+            Ok(events)
+        }
+
+        fn decode_chunked(
+            bytes: &[u8],
+            step_sizes: &[usize],
+        ) -> Result<Vec<SseEvent>, TransportError> {
+            let mut decoder = SseDecoder::new();
+            let mut events = Vec::new();
+            let mut offset = 0usize;
+            let mut idx = 0usize;
+            while offset < bytes.len() {
+                let step = step_sizes
+                    .get(idx % step_sizes.len().max(1))
+                    .copied()
+                    .unwrap_or(1)
+                    .max(1);
+                let end = (offset + step).min(bytes.len());
+                events.extend(decoder.push(&bytes[offset..end])?);
+                offset = end;
+                idx += 1;
+            }
+            if let Some(tail) = decoder.finish()? {
+                events.push(tail);
+            }
+            Ok(events)
+        }
+
+        proptest! {
+            #[test]
+            fn arbitrary_chunk_boundaries_match_whole_frame_decoding(
+                include_bom in any::<bool>(),
+                frames in prop::collection::vec(
+                    (
+                        prop::sample::select(vec!["", "message", "content_block_delta", "ping", "custom_evt"]),
+                        prop::option::of("[a-zA-Z0-9_-]{1,12}"),
+                        prop::option::of(0u64..60_000),
+                        prop::collection::vec("[^\r\n]{0,48}", 1..=4),
+                        prop::sample::select(vec!["\n", "\r\n", "\r"]),
+                    ),
+                    1..=8
+                ),
+                chunk_steps in prop::collection::vec(1usize..=17, 1..=32),
+            ) {
+                let mut stream = String::new();
+                if include_bom {
+                    stream.push('\u{feff}');
+                }
+                for (event, id, retry, data_lines, nl) in &frames {
+                    stream.push_str(": comment keepalive");
+                    stream.push_str(nl);
+                    if !event.is_empty() {
+                        stream.push_str("event: ");
+                        stream.push_str(event);
+                        stream.push_str(nl);
+                    }
+                    if let Some(id) = id {
+                        stream.push_str("id: ");
+                        stream.push_str(id);
+                        stream.push_str(nl);
+                    }
+                    if let Some(retry) = retry {
+                        stream.push_str(&format!("retry: {retry}{nl}"));
+                    }
+                    for line in data_lines {
+                        stream.push_str("data: ");
+                        stream.push_str(line);
+                        stream.push_str(nl);
+                    }
+                    stream.push_str(nl);
+                }
+                let raw = stream.into_bytes();
+                let whole = decode_whole(&raw).expect("valid generated SSE decodes");
+                let chunked = decode_chunked(&raw, &chunk_steps).expect("chunked SSE decodes");
+                prop_assert_eq!(whole.len(), frames.len());
+                prop_assert_eq!(whole, chunked);
+            }
+
+            #[test]
+            fn arbitrary_raw_bytes_never_panic_sse_decoder(
+                raw in prop::collection::vec(any::<u8>(), 0..=512),
+                chunk_steps in prop::collection::vec(1usize..=13, 1..=16),
+            ) {
+                let mut decoder = SseDecoder::with_limits(256, 256);
+                let mut offset = 0usize;
+                let mut idx = 0usize;
+                let mut failed = false;
+                while offset < raw.len() {
+                    let step = chunk_steps[idx % chunk_steps.len()].max(1);
+                    let end = (offset + step).min(raw.len());
+                    if decoder.push(&raw[offset..end]).is_err() {
+                        failed = true;
+                        break;
+                    }
+                    offset = end;
+                    idx += 1;
+                }
+                if !failed {
+                    let _ = decoder.finish();
+                }
+            }
+        }
+    }
 }

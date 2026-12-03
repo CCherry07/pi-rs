@@ -44,6 +44,44 @@ struct PrepareGate {
     release: Arc<Notify>,
 }
 
+#[derive(Clone, Default)]
+struct PanickingProviderPlugin;
+
+struct PanickingProvider;
+
+#[async_trait::async_trait]
+impl pi_plugin::Provider for PanickingProvider {
+    fn id(&self) -> ProviderId {
+        ProviderId::new("scripted")
+    }
+
+    async fn stream(
+        &self,
+        _request: pi_plugin::ProviderRequest,
+        _context: pi_plugin::ProviderCallContext,
+        _signal: pi_core::AbortSignal,
+    ) -> Result<pi_plugin::ProviderStream, pi_plugin::ProviderError> {
+        panic!("isolated prompt panic fixture");
+    }
+}
+
+#[pi_plugin::provider_plugin]
+impl pi_plugin::ProviderPlugin for PanickingProviderPlugin {
+    fn id(&self) -> PluginId {
+        PluginId::new("panicking-provider")
+    }
+
+    fn register(
+        &self,
+        context: &mut pi_plugin::ProviderRegisterContext<'_>,
+    ) -> pi_plugin::Result<()> {
+        context.register_provider(Arc::new(PanickingProvider))?;
+        context.register_model(pi_core::ModelSpec::new(
+            "scripted", "test", "Test", "scripted",
+        ))
+    }
+}
+
 #[pi_plugin::plugin]
 impl Plugin for LifecycleProbe {
     fn id(&self) -> PluginId {
@@ -56,7 +94,6 @@ impl Plugin for LifecycleProbe {
         _event: BeforeAgentStartEvent,
     ) -> Result<BeforeAgentStartPatch, PluginError> {
         self.started.notify_one();
-        assert!(!self.panic_on_start, "isolated prompt panic fixture");
         Ok(BeforeAgentStartPatch::default())
     }
 
@@ -97,12 +134,15 @@ fn manager_with_prepare_gate(
                 }
                 gate.release.notified().await;
             }
-            let runtime = request
-                .generation_overlay
-                .apply_to(PiRuntime::builder())
-                .provider_plugin(ScriptedProviderPlugin::scripted([
+            let mut builder = request.generation_overlay.apply_to(PiRuntime::builder());
+            if probe.panic_on_start {
+                builder = builder.provider_plugin(PanickingProviderPlugin);
+            } else {
+                builder = builder.provider_plugin(ScriptedProviderPlugin::scripted([
                     ScriptedTurn::WaitForAbort,
-                ]))
+                ]));
+            }
+            let runtime = builder
                 .plugin(probe)
                 .agent_options(AgentOptions {
                     provider_id: ProviderId::new("scripted"),

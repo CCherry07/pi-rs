@@ -444,10 +444,19 @@ impl ToolScheduler {
             );
             tool_context = tool_context.with_nested_executor(nested_tools, Arc::new(executor));
         }
+        let raw_args = call.arguments.clone();
         let prepared = tokio::select! {
             biased;
             () = signal.wait() => Err(pi_plugin::ToolError::Aborted),
-            args = tool.prepare_arguments(&tool_context, call.arguments.clone()) => args,
+            outcome = pi_plugin::catch_async_unwind(|| tool.prepare_arguments(&tool_context, raw_args)) => {
+                match outcome {
+                    Ok(args) => args,
+                    Err(panic_msg) => Err(pi_plugin::ToolError::Execution(format!(
+                        "Tool {} panicked during argument preparation: {panic_msg}",
+                        call.name
+                    ))),
+                }
+            }
         };
         let args = match prepared {
             Ok(args) => args,
@@ -460,7 +469,15 @@ impl ToolScheduler {
                 };
             }
         };
-        if let Err(error) = tool.validate_arguments(&args) {
+        let validation = pi_plugin::catch_sync_unwind(|| tool.validate_arguments(&args))
+            .map_err(|panic_msg| {
+                pi_plugin::ToolError::Execution(format!(
+                    "Tool {} panicked during argument validation: {panic_msg}",
+                    call.name
+                ))
+            })
+            .and_then(|res| res);
+        if let Err(error) = validation {
             lifetime.settle().await;
             return PreparedToolCall::Immediate {
                 source_index,
@@ -560,8 +577,12 @@ impl ToolScheduler {
                 } => {
                     let (updates, mut update_receiver) = ToolUpdateSink::channel();
                     let started_at = Instant::now();
-                    let mut execution =
-                        tool.execute(context, call.id.clone(), args.clone(), updates);
+                    let call_id = call.id.clone();
+                    let exec_args = args.clone();
+                    let tool_ref = &tool;
+                    let mut execution = Box::pin(pi_plugin::catch_async_unwind(move || {
+                        tool_ref.execute(context, call_id, exec_args, updates)
+                    }));
                     let mut updates_open = true;
                     let mut interrupted = false;
 
@@ -582,7 +603,14 @@ impl ToolScheduler {
                                 }
                             }
                             executed = &mut execution => {
-                                break executed.unwrap_or_else(|error| failed_tool_result(error.to_string()));
+                                break match executed {
+                                    Ok(Ok(result)) => result,
+                                    Ok(Err(error)) => failed_tool_result(error.to_string()),
+                                    Err(panic_msg) => failed_tool_result(format!(
+                                        "Tool {} panicked: {panic_msg}",
+                                        call.name
+                                    )),
+                                };
                             }
                         }
                     };
@@ -1467,5 +1495,126 @@ mod tests {
             );
             assert_eq!(*seen.lock().unwrap(), [("call-1".to_string(), false)]);
         }
+    }
+
+    #[tokio::test]
+    async fn panicking_tools_convert_to_error_results_without_dropping_tool_pairing() {
+        struct PanickingTool {
+            name: &'static str,
+            stage: &'static str,
+        }
+
+        #[async_trait]
+        impl Tool for PanickingTool {
+            fn spec(&self) -> ToolSpec {
+                ToolSpec {
+                    output_schema: None,
+                    constrained_sampling: None,
+                    name: self.name.to_string(),
+                    label: self.name.to_string(),
+                    description: self.name.to_string(),
+                    parameters: raw_json(r#"{"type":"object"}"#),
+                    execution_mode: ToolExecutionMode::Parallel,
+                    prompt_snippet: None,
+                    prompt_guidelines: Vec::new(),
+                }
+            }
+
+            async fn prepare_arguments(
+                &self,
+                _context: &ToolContext,
+                input: Arc<RawValue>,
+            ) -> Result<Arc<RawValue>, ToolError> {
+                if self.stage == "prepare" {
+                    tokio::task::yield_now().await;
+                    panic!("prepare panic");
+                }
+                Ok(input)
+            }
+
+            fn validate_arguments(&self, _input: &Arc<RawValue>) -> Result<(), ToolError> {
+                if self.stage == "validate" {
+                    panic!("validate panic");
+                }
+                Ok(())
+            }
+
+            async fn execute(
+                &self,
+                _context: ToolContext,
+                _tool_call_id: pi_core::ToolCallId,
+                _input: Arc<RawValue>,
+                _updates: ToolUpdateSink,
+            ) -> Result<ToolResult, ToolError> {
+                if self.stage == "execute" {
+                    tokio::task::yield_now().await;
+                    panic!("execute panic");
+                }
+                Ok(ToolResult::text("healthy ok"))
+            }
+        }
+
+        let mut builder = pi_plugin::RegistriesBuilder::default();
+        let owner = pi_core::PluginId::new("test");
+        for (name, stage) in [
+            ("panic-prepare", "prepare"),
+            ("panic-validate", "validate"),
+            ("panic-execute", "execute"),
+            ("healthy", "ok"),
+        ] {
+            builder
+                .register_tool(owner.clone(), Arc::new(PanickingTool { name, stage }))
+                .unwrap();
+        }
+        let registries = Arc::new(builder.freeze());
+        let plugins = Arc::new(PluginDriver::new(Vec::new()).unwrap());
+        let scheduler = ToolScheduler::new(registries, plugins, PathBuf::from("/tmp"), 4);
+        let mut ctx = (*context()).clone();
+        ctx.active_tools = vec![
+            "panic-prepare".to_string(),
+            "panic-validate".to_string(),
+            "panic-execute".to_string(),
+            "healthy".to_string(),
+        ];
+        let (_abort, signal) = AbortHandle::new();
+        let events: Arc<dyn AgentEventSink> = Arc::new(RecordingEvents {
+            log: Arc::new(Mutex::new(Vec::new())),
+            abort_after_result: None,
+        });
+        let outcome = scheduler
+            .execute_batch(
+                &RunId::new("run-panic"),
+                &assistant(),
+                Arc::new(ctx),
+                vec![
+                    ToolCall::new("c1", "panic-prepare", raw_json("{}")),
+                    ToolCall::new("c2", "panic-validate", raw_json("{}")),
+                    ToolCall::new("c3", "panic-execute", raw_json("{}")),
+                    ToolCall::new("c4", "healthy", raw_json("{}")),
+                ],
+                ToolExecutionMode::Parallel,
+                signal,
+                events,
+                1,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.messages.len(), 4);
+        assert!(outcome.messages[0].is_error);
+        assert!(format!("{:?}", outcome.messages[0].content).contains("prepare panic"));
+        assert!(outcome.messages[1].is_error);
+        assert!(format!("{:?}", outcome.messages[1].content).contains("validate panic"));
+        assert!(outcome.messages[2].is_error);
+        assert!(format!("{:?}", outcome.messages[2].content).contains("execute panic"));
+        assert!(!outcome.messages[3].is_error);
+        assert_eq!(
+            outcome
+                .messages
+                .iter()
+                .map(|m| m.tool_call_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["c1", "c2", "c3", "c4"]
+        );
     }
 }

@@ -25,4 +25,5 @@ thiserror.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
 tokio = { workspace = true, features = ["io-util", "net"] }

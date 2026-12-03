@@ -383,24 +383,31 @@ impl ProviderPluginDriver {
             let event = BeforeProviderRequestEvent {
                 payload: payload.clone(),
             };
-            let replacement = registered
-                .plugin
-                .before_provider_request(
-                    ProviderPluginContext {
-                        plugin_id: registered.id.clone(),
-                        generation,
-                        provider_id: provider_id.clone(),
-                        model_id: model_id.clone(),
-                        workspace: context.workspace_or_cwd(cwd),
-                        abort_signal: signal.clone(),
-                        session: context.session,
-                        models: context.models,
-                        ui: context.ui,
-                        diagnostics: self.diagnostics.clone(),
-                    },
-                    event,
-                )
-                .await;
+            let plugin_context = ProviderPluginContext {
+                plugin_id: registered.id.clone(),
+                generation,
+                provider_id: provider_id.clone(),
+                model_id: model_id.clone(),
+                workspace: context.workspace_or_cwd(cwd),
+                abort_signal: signal.clone(),
+                session: context.session,
+                models: context.models,
+                ui: context.ui,
+                diagnostics: self.diagnostics.clone(),
+            };
+            let replacement = crate::unwind::catch_async_unwind(|| {
+                registered
+                    .plugin
+                    .before_provider_request(plugin_context, event)
+            })
+            .await
+            .unwrap_or_else(|panic_msg| {
+                Err(crate::unwind::hook_panic_error(
+                    registered.id.clone(),
+                    ProviderHook::BeforeProviderRequest.as_str(),
+                    panic_msg,
+                ))
+            });
             let replacement = match replacement {
                 Ok(replacement) => replacement,
                 Err(error) => {
@@ -439,24 +446,31 @@ impl ProviderPluginDriver {
             let event = BeforeProviderHeadersEvent {
                 headers: headers.clone(),
             };
-            let replacement = registered
-                .plugin
-                .before_provider_headers(
-                    ProviderPluginContext {
-                        plugin_id: registered.id.clone(),
-                        generation,
-                        provider_id: provider_id.clone(),
-                        model_id: model_id.clone(),
-                        workspace: context.workspace_or_cwd(cwd),
-                        abort_signal: signal.clone(),
-                        session: context.session,
-                        models: context.models,
-                        ui: context.ui,
-                        diagnostics: self.diagnostics.clone(),
-                    },
-                    event,
-                )
-                .await;
+            let plugin_context = ProviderPluginContext {
+                plugin_id: registered.id.clone(),
+                generation,
+                provider_id: provider_id.clone(),
+                model_id: model_id.clone(),
+                workspace: context.workspace_or_cwd(cwd),
+                abort_signal: signal.clone(),
+                session: context.session,
+                models: context.models,
+                ui: context.ui,
+                diagnostics: self.diagnostics.clone(),
+            };
+            let replacement = crate::unwind::catch_async_unwind(|| {
+                registered
+                    .plugin
+                    .before_provider_headers(plugin_context, event)
+            })
+            .await
+            .unwrap_or_else(|panic_msg| {
+                Err(crate::unwind::hook_panic_error(
+                    registered.id.clone(),
+                    ProviderHook::BeforeProviderHeaders.as_str(),
+                    panic_msg,
+                ))
+            });
             match replacement {
                 Ok(Some(replacement)) => headers = replacement,
                 Ok(None) => {}
@@ -487,27 +501,35 @@ impl ProviderPluginDriver {
     ) {
         for registered in &self.plugins {
             let context = self.context_epoch.context();
-            let result = registered
-                .plugin
-                .after_provider_response(
-                    ProviderPluginContext {
-                        plugin_id: registered.id.clone(),
-                        generation,
-                        provider_id: provider_id.clone(),
-                        model_id: model_id.clone(),
-                        workspace: context.workspace_or_cwd(cwd),
-                        abort_signal: signal.clone(),
-                        session: context.session,
-                        models: context.models,
-                        ui: context.ui,
-                        diagnostics: self.diagnostics.clone(),
-                    },
-                    AfterProviderResponseEvent {
-                        status,
-                        headers: headers.clone(),
-                    },
-                )
-                .await;
+            let plugin_context = ProviderPluginContext {
+                plugin_id: registered.id.clone(),
+                generation,
+                provider_id: provider_id.clone(),
+                model_id: model_id.clone(),
+                workspace: context.workspace_or_cwd(cwd),
+                abort_signal: signal.clone(),
+                session: context.session,
+                models: context.models,
+                ui: context.ui,
+                diagnostics: self.diagnostics.clone(),
+            };
+            let event = AfterProviderResponseEvent {
+                status,
+                headers: headers.clone(),
+            };
+            let result = crate::unwind::catch_async_unwind(|| {
+                registered
+                    .plugin
+                    .after_provider_response(plugin_context, event)
+            })
+            .await
+            .unwrap_or_else(|panic_msg| {
+                Err(crate::unwind::hook_panic_error(
+                    registered.id.clone(),
+                    ProviderHook::AfterProviderResponse.as_str(),
+                    panic_msg,
+                ))
+            });
             if let Err(error) = result {
                 self.diagnostics.record_failure(
                     registered.id.clone(),

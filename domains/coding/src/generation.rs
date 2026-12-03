@@ -554,19 +554,34 @@ impl SessionGenerationFactory for ProductSessionFactory {
             memory: memory.as_ref(),
             subagents: &self.subagents,
         };
+        let telemetry_override = pi_telemetry::env_telemetry_log_override();
+        let telemetry_gate = (telemetry_override != Some(false)).then(|| {
+            let recorder = Arc::new(pi_telemetry::FlightRecorderSink::new(
+                pi_telemetry::FlightRecorderConfig::new(config.agent_dir.join("logs")),
+            ));
+            pi_telemetry::GatedTelemetrySink::new(recorder, telemetry_override == Some(true))
+        });
+        let telemetry_context =
+            telemetry_gate
+                .as_ref()
+                .map_or_else(pi_telemetry::TelemetryContext::noop, |gate| {
+                    let sink: Arc<dyn pi_telemetry::TelemetrySink> = Arc::clone(gate) as _;
+                    pi_telemetry::TelemetryContext::new(sink)
+                });
         let built_runtime = match BuiltinProviderSet::prepare_with_catalog(
             &mut config,
             dynamic_provider_candidate.as_ref(),
         )
         .await
         .and_then(|providers| {
-            components.build_runtime(
+            components.build_runtime_with_telemetry(
                 &config,
                 project_trusted,
                 context_access,
                 &generation_overlay,
                 dynamic_provider_candidate.as_ref(),
                 providers,
+                telemetry_context,
             )
         })
         .map_err(SessionError::from)
@@ -626,6 +641,11 @@ impl SessionGenerationFactory for ProductSessionFactory {
         let bindings = self.session_bindings.clone();
         Ok(PreparedSessionGeneration::new(runtime, session_options)
             .bind_session(move |session| {
+                if let Some(gate) = &telemetry_gate
+                    && (session.history().is_persistent() || telemetry_override == Some(true))
+                {
+                    gate.set_enabled(true);
+                }
                 selection_binding.bind(&session);
                 plugin_context.bind_generation_session(session.clone());
                 for binding in bindings {

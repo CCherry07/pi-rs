@@ -186,6 +186,12 @@ pub(crate) enum CliCommand {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         arguments: Vec<String>,
     },
+    /// Inspect runtime health, native ABI compatibility, storage, auth readiness, and recent error spans.
+    Doctor {
+        /// Render the diagnostic report as machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Maintain the Hermes-managed skill library.
     Curator {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]

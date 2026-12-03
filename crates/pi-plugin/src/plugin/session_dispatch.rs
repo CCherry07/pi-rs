@@ -5,9 +5,19 @@ macro_rules! session_observers {
     ($($method:ident: $hook:ident => $event:ty),* $(,)?) => {
         $(pub async fn $method(&self, context: &SessionDispatchContext, event: &$event) {
             for slot in self.session_plugins(SessionHook::$hook) {
-                if let Err(error) = slot.plugin.$method(
-                    &self.session_plugin_context(slot, context), event,
-                ).await {
+                let plugin_context = self.session_plugin_context(slot, context);
+                let outcome = crate::unwind::catch_async_unwind(|| {
+                    slot.plugin.$method(&plugin_context, event)
+                })
+                .await
+                .unwrap_or_else(|panic_msg| {
+                    Err(crate::unwind::hook_panic_error(
+                        slot.id.clone(),
+                        SessionHook::$hook.as_str(),
+                        panic_msg,
+                    ))
+                });
+                if let Err(error) = outcome {
                     self.record_session_error(slot, context, SessionHook::$hook, error);
                 }
             }
@@ -34,11 +44,18 @@ impl PluginDriver {
         event: &UserBashEvent,
     ) -> Result<Option<UserBashOverride>, PluginError> {
         for slot in self.session_plugins(SessionHook::UserBash) {
-            match slot
-                .plugin
-                .user_bash(&self.session_plugin_context(slot, context), event)
-                .await
-            {
+            let plugin_context = self.session_plugin_context(slot, context);
+            let outcome =
+                crate::unwind::catch_async_unwind(|| slot.plugin.user_bash(&plugin_context, event))
+                    .await
+                    .unwrap_or_else(|panic_msg| {
+                        Err(crate::unwind::hook_panic_error(
+                            slot.id.clone(),
+                            "user_bash",
+                            panic_msg,
+                        ))
+                    });
+            match outcome {
                 Ok(Some(result)) => return Ok(Some(result)),
                 Ok(None) => {}
                 Err(error) => {
@@ -63,11 +80,19 @@ impl PluginDriver {
     ) -> Option<SessionBeforeSwitchResult> {
         let mut result = None;
         for slot in self.session_plugins(SessionHook::BeforeSwitch) {
-            match slot
-                .plugin
-                .session_before_switch(&self.session_plugin_context(slot, context), event)
-                .await
-            {
+            let plugin_context = self.session_plugin_context(slot, context);
+            let outcome = crate::unwind::catch_async_unwind(|| {
+                slot.plugin.session_before_switch(&plugin_context, event)
+            })
+            .await
+            .unwrap_or_else(|panic_msg| {
+                Err(crate::unwind::hook_panic_error(
+                    slot.id.clone(),
+                    SessionHook::BeforeSwitch.as_str(),
+                    panic_msg,
+                ))
+            });
+            match outcome {
                 Ok(Some(next)) => {
                     let cancelled = next.cancel;
                     result = Some(next);
@@ -91,11 +116,19 @@ impl PluginDriver {
     ) -> Option<SessionBeforeForkResult> {
         let mut result = None;
         for slot in self.session_plugins(SessionHook::BeforeFork) {
-            match slot
-                .plugin
-                .session_before_fork(&self.session_plugin_context(slot, context), event)
-                .await
-            {
+            let plugin_context = self.session_plugin_context(slot, context);
+            let outcome = crate::unwind::catch_async_unwind(|| {
+                slot.plugin.session_before_fork(&plugin_context, event)
+            })
+            .await
+            .unwrap_or_else(|panic_msg| {
+                Err(crate::unwind::hook_panic_error(
+                    slot.id.clone(),
+                    SessionHook::BeforeFork.as_str(),
+                    panic_msg,
+                ))
+            });
+            match outcome {
                 Ok(Some(next)) => {
                     let cancelled = next.cancel;
                     result = Some(next);
@@ -119,11 +152,19 @@ impl PluginDriver {
     ) -> Option<SessionBeforeCompactResult> {
         let mut result = None;
         for slot in self.session_plugins(SessionHook::BeforeCompact) {
-            match slot
-                .plugin
-                .session_before_compact(&self.session_plugin_context(slot, context), event)
-                .await
-            {
+            let plugin_context = self.session_plugin_context(slot, context);
+            let outcome = crate::unwind::catch_async_unwind(|| {
+                slot.plugin.session_before_compact(&plugin_context, event)
+            })
+            .await
+            .unwrap_or_else(|panic_msg| {
+                Err(crate::unwind::hook_panic_error(
+                    slot.id.clone(),
+                    SessionHook::BeforeCompact.as_str(),
+                    panic_msg,
+                ))
+            });
+            match outcome {
                 Ok(Some(next)) => {
                     let cancelled = next.cancel;
                     result = Some(next);
@@ -147,11 +188,19 @@ impl PluginDriver {
     ) -> Option<SessionBeforeTreeResult> {
         let mut result = None;
         for slot in self.session_plugins(SessionHook::BeforeTree) {
-            match slot
-                .plugin
-                .session_before_tree(&self.session_plugin_context(slot, context), event)
-                .await
-            {
+            let plugin_context = self.session_plugin_context(slot, context);
+            let outcome = crate::unwind::catch_async_unwind(|| {
+                slot.plugin.session_before_tree(&plugin_context, event)
+            })
+            .await
+            .unwrap_or_else(|panic_msg| {
+                Err(crate::unwind::hook_panic_error(
+                    slot.id.clone(),
+                    SessionHook::BeforeTree.as_str(),
+                    panic_msg,
+                ))
+            });
+            match outcome {
                 Ok(Some(next)) => {
                     let cancelled = next.cancel;
                     result = Some(next);

@@ -4402,6 +4402,12 @@ The workspace includes an end-to-end test where two delay tools complete in reve
 - the next provider request sees source-ordered tool results;
 - Agent returns to idle.
 
+Runtime fault isolation, transport resilience, and diagnostic observability are additionally enforced across layers:
+
+- **Panic containment and terminal recovery:** `pi-plugin` wraps synchronous and polled asynchronous Agent, Session, Boundary, and Provider callbacks in `catch_unwind` (`PluginDiagnostic`), `ToolScheduler` converts panics in `prepare_arguments`, `validate_arguments`, and `execute` into structured `ToolResult` errors while preserving `tool_call`/`tool_result` pairing, `pi-runtime` isolates panicking slash commands as `RuntimeError::Command`, and `apps/pi-cli` installs a process-wide atomic panic hook that restores raw/alternate-screen terminal state before delegating to the panic printer.
+- **Transport timeouts and generative invariants:** `ReqwestTransportConfig` separates TCP connect timeout (default 30s), OS TCP keepalive (default 30s), initial header timeout, and per-chunk `stream_idle_timeout` (`PI_HTTP_STREAM_IDLE_TIMEOUT_SECS`, default 90s remote when `timeout` is unset). Property-based (`proptest`) suites verify arbitrary chunk splits in `SseDecoder`, interrupted/malformed tool-argument events in `StreamAssembler`, and arbitrary torn-tail/branch/compact/fork sequences in `SessionStore` and `AgentSession`, alongside a 1,000-turn `MultiSessionManager` soak and file-descriptor leak gate (`soak_stability`).
+- **Flight-recorder telemetry and `pi doctor`:** `pi-telemetry::FlightRecorderSink` maintains a bounded in-memory ring buffer and lazily writes size-rotated, credential-scrubbed JSONL spans below `<agent-dir>/logs/telemetry.jsonl`. `ProductSessionFactory` gates the recorder off until `bind_session` confirms `session.history().is_persistent()` (unless overridden by `PI_TELEMETRY_LOG=1`), keeping `--no-session` runs strictly disk-free. `pi doctor [--json]` inspects host native ABI/build fingerprints, storage locks, installed native plugins, offline auth readiness, workspace session integrity, and recent error spans without network calls or secret exposure.
+
 ## Next milestones
 
 1. Add opt-in deferred redemption and safe-tool replay adapters without making session open perform

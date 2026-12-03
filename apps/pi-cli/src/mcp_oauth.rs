@@ -263,13 +263,17 @@ fn read_pasted_redirect(signal: AbortSignal) -> Result<Option<String>, String> {
     struct RawMode;
     impl Drop for RawMode {
         fn drop(&mut self) {
-            let _ = crossterm::terminal::disable_raw_mode();
+            if crate::tui::take_active_terminal_fullscreen().is_some() {
+                let _ = crossterm::terminal::disable_raw_mode();
+            }
         }
     }
     eprintln!(
         "Waiting for callback; or paste the complete redirect URL (hidden). Esc/Ctrl-C cancels."
     );
+    crate::tui::install_terminal_panic_hook_once();
     crossterm::terminal::enable_raw_mode().map_err(|_| "Could not start MCP callback input")?;
+    crate::tui::mark_raw_terminal_active(false);
     let _raw = RawMode;
     let mut value = String::new();
     while !signal.is_aborted() {

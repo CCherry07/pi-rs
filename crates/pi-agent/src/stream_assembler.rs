@@ -1075,4 +1075,94 @@ mod tests {
             AssemblerError::MissingDone
         ));
     }
+
+    mod proptests {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        fn arb_event() -> impl Strategy<Value = StreamEvent> {
+            prop_oneof![
+                Just(StreamEvent::Start {
+                    metadata: metadata(),
+                }),
+                (0usize..4).prop_map(|content_index| StreamEvent::TextStart { content_index }),
+                (0usize..4, ".{0,24}").prop_map(|(content_index, delta)| StreamEvent::TextDelta {
+                    content_index,
+                    delta,
+                }),
+                (0usize..4).prop_map(|content_index| StreamEvent::TextEnd {
+                    content_index,
+                    text_signature: None,
+                }),
+                (0usize..4).prop_map(|content_index| StreamEvent::ThinkingStart { content_index }),
+                (0usize..4, ".{0,24}").prop_map(|(content_index, delta)| {
+                    StreamEvent::ThinkingDelta {
+                        content_index,
+                        delta,
+                    }
+                }),
+                (0usize..4).prop_map(|content_index| StreamEvent::ThinkingEnd {
+                    content_index,
+                    thinking_signature: None,
+                }),
+                (0usize..4, "[a-z]{1,6}").prop_map(|(content_index, name)| {
+                    StreamEvent::ToolCallStart {
+                        content_index,
+                        id: pi_core::ToolCallId::new(format!("call-{content_index}")),
+                        name,
+                    }
+                }),
+                (
+                    0usize..4,
+                    prop::sample::select(vec!["{\"a\":", "1}", "{\"ok\":true}", "not-json", "",]),
+                )
+                    .prop_map(|(content_index, delta)| {
+                        StreamEvent::ToolCallDelta {
+                            content_index,
+                            arguments_delta: delta.to_string(),
+                        }
+                    }),
+                (0usize..4).prop_map(|content_index| StreamEvent::ToolCallEnd {
+                    content_index,
+                    thought_signature: None,
+                }),
+                Just(StreamEvent::Done {
+                    reason: StopReason::Stop,
+                    usage: Usage::default(),
+                }),
+            ]
+        }
+
+        proptest! {
+            #[test]
+            fn arbitrary_event_streams_and_interrupts_never_panic_or_emit_invalid_tool_json(
+                events in prop::collection::vec(arb_event(), 0..=32),
+                interrupt_at in 0usize..=32,
+            ) {
+                let mut assembler = StreamAssembler::new();
+                for (idx, event) in events.into_iter().enumerate() {
+                    if idx == interrupt_at {
+                        let _ = assembler.close_interrupted_content();
+                        break;
+                    }
+                    if assembler.push(event).is_err() {
+                        let _ = assembler.close_interrupted_content();
+                        break;
+                    }
+                    let _ = assembler.snapshot();
+                }
+                if let Ok(snapshot) = assembler.snapshot() {
+                    for block in &snapshot.content {
+                        if let ContentBlock::ToolCall(call) = block {
+                            prop_assert!(
+                                serde_json::from_str::<serde_json::Value>(call.arguments.get()).is_ok()
+                            );
+                        }
+                    }
+                }
+                let _ = assembler.finish();
+            }
+        }
+    }
 }

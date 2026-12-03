@@ -3,6 +3,7 @@
 mod auth;
 mod clipboard;
 mod config;
+mod doctor;
 mod input;
 mod markdown;
 mod mcp_commands;
@@ -188,6 +189,9 @@ async fn run_with_exit_code(
     js_host: Option<Arc<dyn JsPluginHost>>,
     extension_flag_values: BTreeMap<String, serde_json::Value>,
 ) -> Result<i32, String> {
+    if let Some(CliCommand::Doctor { json }) = &cli.command {
+        return doctor::run(&cli, *json).await;
+    }
     if let Some(CliCommand::Auth {
         command: command @ config::AuthCommand::Check { .. },
     }) = &cli.command

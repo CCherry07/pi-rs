@@ -1,12 +1,20 @@
 #![forbid(unsafe_code)]
 
+mod recorder;
+
 use std::future::Future;
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+pub use recorder::{
+    DEFAULT_MAX_LOG_FILE_BYTES, DEFAULT_RING_CAPACITY, FlightRecorderConfig, FlightRecorderEntry,
+    FlightRecorderSink, GatedTelemetrySink, TELEMETRY_LOG_ENV, env_telemetry_log_override,
+    read_recent_error_spans, read_recent_telemetry, scrub_sensitive_json,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -586,14 +594,14 @@ define_span!(
     "pi.session.write"
 );
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SpanStatus {
     Ok,
     Error,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "phase", rename_all = "snake_case")]
 pub enum TelemetryRecord {
     Start {

@@ -73,6 +73,9 @@ pub(crate) fn provider_transport_config(settings: &SettingsValues) -> ReqwestTra
         .unwrap_or(settings.http_idle_timeout_ms);
     ReqwestTransportConfig {
         timeout: Some(Duration::from_millis(timeout_ms)),
+        connect_timeout: None,
+        stream_idle_timeout: None,
+        tcp_keepalive: None,
         user_agent: Some(format!("pi-rs/{}", env!("CARGO_PKG_VERSION"))),
         proxy: settings.http_proxy.clone(),
         max_retries: provider_retry.max_retries.unwrap_or(0),

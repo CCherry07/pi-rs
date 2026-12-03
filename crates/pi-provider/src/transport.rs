@@ -14,9 +14,14 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::value::RawValue;
 
 const DEFAULT_REMOTE_TIMEOUT: Duration = Duration::from_secs(300);
+const DEFAULT_REMOTE_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 const DEFAULT_LOCAL_TIMEOUT: Duration = Duration::from_secs(600);
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_TCP_KEEPALIVE: Duration = Duration::from_secs(30);
 const MAX_REQUEST_HEADERS: usize = 100;
 pub const REQUEST_TIMEOUT_ENV: &str = "PI_HTTP_REQUEST_TIMEOUT_SECS";
+pub const CONNECT_TIMEOUT_ENV: &str = "PI_HTTP_CONNECT_TIMEOUT_SECS";
+pub const STREAM_IDLE_TIMEOUT_ENV: &str = "PI_HTTP_STREAM_IDLE_TIMEOUT_SECS";
 
 pub type HttpBodyStream =
     Pin<Box<dyn Stream<Item = Result<Vec<u8>, TransportError>> + Send + 'static>>;
@@ -27,6 +32,8 @@ pub enum TransportError {
     Aborted,
     #[error("request timed out after {seconds}s")]
     Timeout { seconds: u64 },
+    #[error("stream read timed out after {seconds}s without data")]
+    StreamIdleTimeout { seconds: u64 },
     #[error("invalid HTTP configuration: {0}")]
     InvalidConfiguration(String),
     #[error("HTTP request failed: {0}")]
@@ -49,6 +56,9 @@ impl TransportError {
             Self::Timeout { seconds } => {
                 ProviderError::Failure(format!("request timed out after {seconds}s"))
             }
+            Self::StreamIdleTimeout { seconds } => ProviderError::Failure(format!(
+                "stream read timed out after {seconds}s without data"
+            )),
             Self::Request(message) => ProviderError::Failure(message),
             Self::BodyTooLarge { limit } => {
                 ProviderError::Failure(format!("response body exceeds the {limit}-byte limit"))
@@ -104,8 +114,15 @@ pub async fn post_json_with_provider_hooks(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReqwestTransportConfig {
-    /// Overrides provider-aware defaults. `Some(Duration::ZERO)` disables timeouts.
+    /// Overrides provider-aware header/request timeout defaults. `Some(Duration::ZERO)` disables timeouts.
     pub timeout: Option<Duration>,
+    /// TCP/TLS connect timeout. Defaults to 30s when `None`; `Some(Duration::ZERO)` disables it.
+    pub connect_timeout: Option<Duration>,
+    /// Maximum idle gap between response body chunks once headers arrive.
+    /// Falls back to `timeout` when explicitly configured, or 90s remote / 600s local by default.
+    pub stream_idle_timeout: Option<Duration>,
+    /// OS TCP keepalive interval. Defaults to 30s when `None`; `Some(Duration::ZERO)` disables it.
+    pub tcp_keepalive: Option<Duration>,
     pub user_agent: Option<String>,
     /// Explicit proxy used for both HTTP and HTTPS requests. When absent,
     /// reqwest's normal environment proxy discovery remains active.
@@ -120,6 +137,9 @@ impl Default for ReqwestTransportConfig {
     fn default() -> Self {
         Self {
             timeout: None,
+            connect_timeout: None,
+            stream_idle_timeout: None,
+            tcp_keepalive: None,
             user_agent: None,
             proxy: None,
             max_retries: 0,
@@ -158,6 +178,15 @@ impl ReqwestTransport {
                 TransportError::InvalidConfiguration(format!("invalid HTTP proxy: {error}"))
             })?);
         }
+        if let Some(connect_timeout) = resolve_connect_timeout(config.connect_timeout) {
+            builder = builder.connect_timeout(connect_timeout);
+        }
+        let keepalive = match config.tcp_keepalive {
+            Some(duration) if duration.is_zero() => None,
+            Some(duration) => Some(duration),
+            None => Some(DEFAULT_TCP_KEEPALIVE),
+        };
+        builder = builder.tcp_keepalive(keepalive);
         // Keep native/system certificate loading off generation startup and async workers.
         // Shared retains the initialization and its result across clones and cancelled callers.
         let client = async move {
@@ -185,6 +214,42 @@ impl ReqwestTransport {
             DEFAULT_REMOTE_TIMEOUT
         })
     }
+
+    fn stream_idle_timeout_for(&self, url: &str) -> Option<Duration> {
+        if let Some(timeout) = self.config.stream_idle_timeout {
+            return (!timeout.is_zero()).then_some(timeout);
+        }
+        if let Ok(value) = std::env::var(STREAM_IDLE_TIMEOUT_ENV)
+            && let Ok(seconds) = value.trim().parse::<u64>()
+        {
+            return (seconds != 0).then(|| Duration::from_secs(seconds));
+        }
+        if let Some(timeout) = self.config.timeout {
+            return (!timeout.is_zero()).then_some(timeout);
+        }
+        if let Ok(value) = std::env::var(REQUEST_TIMEOUT_ENV)
+            && let Ok(seconds) = value.trim().parse::<u64>()
+        {
+            return (seconds != 0).then(|| Duration::from_secs(seconds));
+        }
+        Some(if url_is_local(url) {
+            DEFAULT_LOCAL_TIMEOUT
+        } else {
+            DEFAULT_REMOTE_STREAM_IDLE_TIMEOUT
+        })
+    }
+}
+
+fn resolve_connect_timeout(configured: Option<Duration>) -> Option<Duration> {
+    if let Some(timeout) = configured {
+        return (!timeout.is_zero()).then_some(timeout);
+    }
+    if let Ok(value) = std::env::var(CONNECT_TIMEOUT_ENV)
+        && let Ok(seconds) = value.trim().parse::<u64>()
+    {
+        return (seconds != 0).then(|| Duration::from_secs(seconds));
+    }
+    Some(DEFAULT_CONNECT_TIMEOUT)
 }
 
 impl Default for ReqwestTransport {
@@ -301,7 +366,7 @@ impl HttpTransport for ReqwestTransport {
             })
             .collect();
         let mut bytes = response.bytes_stream();
-        let body_timeout = self.timeout_for(url);
+        let body_timeout = self.stream_idle_timeout_for(url);
         let body_signal = signal;
         let output = stream! {
             loop {
@@ -314,7 +379,7 @@ impl HttpTransport for ReqwestTransport {
                         result = tokio::time::timeout(timeout, bytes.next()) => match result {
                             Ok(next) => next,
                             Err(_) => {
-                                yield Err(TransportError::Timeout { seconds: timeout.as_secs() });
+                                yield Err(TransportError::StreamIdleTimeout { seconds: timeout.as_secs() });
                                 return;
                             }
                         }
@@ -1001,5 +1066,57 @@ mod tests {
         assert!(message.contains("error sending request for url (http://127.0.0.1"));
         assert!(message.contains("client error"));
         assert!(!message.contains("super-secret"));
+    }
+
+    #[tokio::test]
+    async fn stream_idle_timeout_fires_independently_of_longer_header_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1/stream", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                let mut buffer = [0; 1024];
+                let count = socket.read(&mut buffer).await.unwrap();
+                if count == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..count]);
+            }
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/event-stream\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            socket.write_all(b"6\r\ndata:1\r\n").await.unwrap();
+            socket.flush().await.unwrap();
+            // Hold the TCP socket open without sending the terminal chunk.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        });
+
+        let transport = ReqwestTransport::with_config(ReqwestTransportConfig {
+            timeout: Some(Duration::from_secs(10)),
+            stream_idle_timeout: Some(Duration::from_millis(50)),
+            ..Default::default()
+        })
+        .unwrap();
+        let (_, signal) = pi_core::AbortHandle::new();
+        let mut response = transport
+            .post_json(&url, &BTreeMap::new(), &payload(b"{}"), signal)
+            .await
+            .unwrap();
+        assert_eq!(response.status, 200);
+        let first = response.body.next().await.unwrap().unwrap();
+        assert_eq!(first, b"data:1");
+        let second = response.body.next().await.unwrap();
+        let Err(error) = second else {
+            panic!("expected stalled stream to time out");
+        };
+        assert!(matches!(error, TransportError::StreamIdleTimeout { .. }));
+        assert!(pi_plugin::is_retryable_provider_error_message(
+            &error.into_provider_error().to_string()
+        ));
+        server.abort();
     }
 }

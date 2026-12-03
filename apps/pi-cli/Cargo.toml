@@ -41,6 +41,7 @@ pi-js-plugin.workspace = true
 pi-runtime.workspace = true
 pi-session.workspace = true
 pi-settings.workspace = true
+pi-telemetry.workspace = true
 pi-coding.workspace = true
 pi-plugin-openai.workspace = true
 pi-plugin-xai.workspace = true

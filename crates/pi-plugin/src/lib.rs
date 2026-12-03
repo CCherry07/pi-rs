@@ -30,6 +30,7 @@ mod provider;
 mod raw_codec;
 mod registry;
 mod tool;
+mod unwind;
 pub use command::{
     Command, CommandCatalogEntry, CommandCompletions, CommandContext, CommandError,
     CommandMetadata, CommandOutcome, CommandSource, CommandSourceInfo, CommandSourceOrigin,
@@ -99,6 +100,8 @@ pub use prepare::{PrepareContext, PrepareError, PrepareResult};
 
 pub mod ui;
 pub use ui::{UiComponent, UiComponentUpdate, UiComponentWaker};
+#[doc(hidden)]
+pub use unwind::{catch_async_unwind, catch_sync_unwind};
 /// Native export contracts; enable only when building or loading a native plugin.
 #[cfg(feature = "native")]
 #[allow(unsafe_code)]

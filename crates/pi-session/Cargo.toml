@@ -29,3 +29,4 @@ uuid = { version = "1.18.1", features = ["v7"] }
 
 [dev-dependencies]
 pi-test-support.workspace = true
+proptest.workspace = true

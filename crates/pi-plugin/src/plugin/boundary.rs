@@ -271,11 +271,20 @@ impl PluginDriver {
         for registered in self.interested_plugins(hook) {
             let dispatch_id = NEXT_BOUNDARY_DISPATCH_ID.fetch_add(1, Ordering::Relaxed);
             let count_context = self.agent_plugin_context(registered, run_id, cwd, signal);
-            let count = match registered
-                .plugin
-                .boundary_hook_count(count_context, hook, dispatch_id)
-                .await
-            {
+            let count_outcome = crate::unwind::catch_async_unwind(|| {
+                registered
+                    .plugin
+                    .boundary_hook_count(count_context, hook, dispatch_id)
+            })
+            .await
+            .unwrap_or_else(|panic_msg| {
+                Err(crate::unwind::hook_panic_error(
+                    registered.id.clone(),
+                    hook.as_str(),
+                    panic_msg,
+                ))
+            });
+            let count = match count_outcome {
                 Ok(count) => count,
                 Err(error) => {
                     self.diagnostics
@@ -296,11 +305,20 @@ impl PluginDriver {
                 };
                 let context: AgentPluginContext =
                     self.agent_plugin_context(registered, run_id, cwd, signal);
-                match registered
-                    .plugin
-                    .boundary_hook(context, event, dispatch_id, index)
-                    .await
-                {
+                let outcome = crate::unwind::catch_async_unwind(|| {
+                    registered
+                        .plugin
+                        .boundary_hook(context, event, dispatch_id, index)
+                })
+                .await
+                .unwrap_or_else(|panic_msg| {
+                    Err(crate::unwind::hook_panic_error(
+                        registered.id.clone(),
+                        hook.as_str(),
+                        panic_msg,
+                    ))
+                });
+                match outcome {
                     Ok(result) => {
                         if let Some(entries) = result.entries {
                             state.entries = entries;
@@ -330,7 +348,20 @@ impl PluginDriver {
                     }
                 }
             }
-            registered.plugin.boundary_hook_finished(dispatch_id);
+            if let Err(panic_msg) = crate::unwind::catch_sync_unwind(|| {
+                registered.plugin.boundary_hook_finished(dispatch_id);
+            }) {
+                self.diagnostics.record_failure(
+                    registered.id.clone(),
+                    hook,
+                    None,
+                    &crate::unwind::hook_panic_error(
+                        registered.id.clone(),
+                        hook.as_str(),
+                        panic_msg,
+                    ),
+                );
+            }
         }
         if valid {
             BoundaryResult {

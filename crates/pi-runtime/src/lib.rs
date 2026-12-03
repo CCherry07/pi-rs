@@ -1178,16 +1178,18 @@ impl PiRuntime {
             return Ok(None);
         }
         let (_, signal) = AbortHandle::new();
-        command
-            .execute(
-                CommandContext::with_plugin_context(
-                    self.cwd().to_path_buf(),
-                    signal,
-                    runtime.plugins().command_context_parts(),
-                ),
-                arguments.to_string(),
-            )
+        let context = CommandContext::with_plugin_context(
+            self.cwd().to_path_buf(),
+            signal,
+            runtime.plugins().command_context_parts(),
+        );
+        let args = arguments.to_string();
+        pi_plugin::catch_async_unwind(|| command.execute(context, args))
             .await
+            .map_err(|panic_msg| RuntimeError::Command {
+                command: name.to_string(),
+                message: format!("command panicked: {panic_msg}"),
+            })?
             .map(Some)
             .map_err(|error| RuntimeError::Command {
                 command: name.to_string(),
