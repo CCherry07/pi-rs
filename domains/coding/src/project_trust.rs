@@ -165,6 +165,19 @@ impl ProjectTrustService {
         Ok(())
     }
 
+    pub fn has_trust_requiring_resources(&self, cwd: &Path) -> Result<bool, ProjectTrustError> {
+        has_trust_requiring_project_resources(cwd)
+    }
+
+    pub fn save_decision(&self, cwd: &Path, trusted: bool) -> Result<(), ProjectTrustError> {
+        let cwd = normalize_path(cwd)?;
+        self.store.set_many(&[ProjectTrustUpdate {
+            path: cwd.clone(),
+            decision: Some(trusted),
+        }])?;
+        self.remember(&cwd, trusted)
+    }
+
     pub fn apply_option(
         &self,
         cwd: &Path,
@@ -688,6 +701,25 @@ mod tests {
             ProjectTrustEvaluation::Known(true)
         );
         assert!(!root.path().join("agent/trust.json").exists());
+    }
+
+    #[test]
+    fn save_decision_persists_decision_and_reports_resource_presence() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        fs::create_dir_all(&project).unwrap();
+        let service = service(root.path());
+        assert!(!service.has_trust_requiring_resources(&project).unwrap());
+
+        fs::create_dir_all(project.join(".pi/skills")).unwrap();
+        assert!(service.has_trust_requiring_resources(&project).unwrap());
+
+        service.save_decision(&project, true).unwrap();
+        assert_eq!(
+            service.evaluate(&project).unwrap(),
+            ProjectTrustEvaluation::Known(true)
+        );
+        assert!(root.path().join("agent/trust.json").exists());
     }
 
     impl ProjectTrustStore {

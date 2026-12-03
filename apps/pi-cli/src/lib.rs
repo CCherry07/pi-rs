@@ -24,7 +24,7 @@ use pi_coding::{
     ProductSessionFactory, ProjectTrustEvaluation, ProjectTrustPromptRequest, ProjectTrustService,
 };
 use pi_js_package_manager::PackageManager as JsPackageManager;
-use pi_js_plugin::JsPluginHost;
+use pi_js_plugin::{JsPluginHost, JsProjectTrustDecision, JsProjectTrustRequest};
 use pi_plugin::PresentationMode;
 use pi_session::{
     ExactSessionIdResolution, JsonlSessionRepo, MultiSessionManager, PiSession,
@@ -332,7 +332,14 @@ async fn run(
     let stdin_is_terminal = std::io::stdin().is_terminal();
     let interactive =
         CLIMode::requested_presentation(&cli, stdin_is_terminal) == PresentationMode::Tui;
-    let trust = resolve_project_trust(&cli, &config, interactive, &settings).await?;
+    let trust = resolve_project_trust_with_js_host(
+        &cli,
+        &config,
+        interactive,
+        &settings,
+        js_host.as_deref(),
+    )
+    .await?;
     let input = if let Some(command) = &curator_command {
         Some(pi_session::SessionInput::new(command.clone()))
     } else if cli.acp || cli.mode == Some(OutputMode::Rpc) {
@@ -811,6 +818,16 @@ pub(crate) async fn resolve_project_trust(
     interactive: bool,
     settings: &SettingsManager,
 ) -> Result<ResolvedProjectTrust, String> {
+    resolve_project_trust_with_js_host(cli, config, interactive, settings, None).await
+}
+
+pub(crate) async fn resolve_project_trust_with_js_host(
+    cli: &Cli,
+    config: &AppConfig,
+    interactive: bool,
+    settings: &SettingsManager,
+    js_host: Option<&dyn JsPluginHost>,
+) -> Result<ResolvedProjectTrust, String> {
     let default_trust = settings
         .load(&SettingsContext::new(&config.cwd, false))
         .default_project_trust();
@@ -821,21 +838,74 @@ pub(crate) async fn resolve_project_trust(
         default_trust,
     )
     .map_err(|error| error.to_string())?;
-    let trusted = match project_trust
-        .evaluate(&config.cwd)
-        .map_err(|error| error.to_string())?
+    let mut hook_decision: Option<bool> = None;
+    if config.trust_override.is_none()
+        && project_trust
+            .has_trust_requiring_resources(&config.cwd)
+            .map_err(|error| error.to_string())?
+        && let Some(host) = js_host
     {
-        ProjectTrustEvaluation::Known(trusted) => trusted,
-        ProjectTrustEvaluation::Ask(options) => {
-            let selected =
-                tui::select_project_trust(cli.fullscreen_enabled(), &config.cwd, &options).await?;
-            selected
-                .and_then(|index| options.get(index))
-                .map(|option| project_trust.apply_option(&config.cwd, option))
-                .transpose()
-                .map_err(|error| error.to_string())?
-                .unwrap_or(false)
+        let js_packages = JsPackageManager::with_settings(
+            config.javascript_resolve_request(false),
+            settings.clone(),
+        );
+        if js_packages.requires_javascript_host() {
+            let js_resolution = js_packages
+                .resolve()
+                .await
+                .map_err(|error| error.to_string())?;
+            let extension_paths = js_resolution
+                .extension_paths
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>();
+            if !extension_paths.is_empty() {
+                let outcome = host
+                    .evaluate_project_trust(JsProjectTrustRequest {
+                        agent_dir: config.agent_dir.display().to_string(),
+                        cwd: config.cwd.display().to_string(),
+                        extension_paths,
+                        mode: CLIMode::requested_presentation(cli, interactive),
+                    })
+                    .await
+                    .map_err(|error| error.to_string())?;
+                for error in outcome.errors {
+                    eprintln!(
+                        "Extension project_trust error ({}): {}",
+                        error.path, error.message
+                    );
+                }
+                if let Some(decision) = outcome.decision {
+                    let trusted = matches!(decision, JsProjectTrustDecision::Yes);
+                    if outcome.remember {
+                        project_trust
+                            .save_decision(&config.cwd, trusted)
+                            .map_err(|error| error.to_string())?;
+                    }
+                    hook_decision = Some(trusted);
+                }
+            }
         }
+    }
+    let trusted = match hook_decision {
+        Some(trusted) => trusted,
+        None => match project_trust
+            .evaluate(&config.cwd)
+            .map_err(|error| error.to_string())?
+        {
+            ProjectTrustEvaluation::Known(trusted) => trusted,
+            ProjectTrustEvaluation::Ask(options) => {
+                let selected =
+                    tui::select_project_trust(cli.fullscreen_enabled(), &config.cwd, &options)
+                        .await?;
+                selected
+                    .and_then(|index| options.get(index))
+                    .map(|option| project_trust.apply_option(&config.cwd, option))
+                    .transpose()
+                    .map_err(|error| error.to_string())?
+                    .unwrap_or(false)
+            }
+        },
     };
     project_trust
         .remember(&config.cwd, trusted)
@@ -1232,5 +1302,202 @@ mod tests {
             finish_run(Ok(()), Err("shutdown failed".to_string())),
             Err("shutdown failed".to_string())
         );
+    }
+
+    struct MockProjectTrustHost {
+        outcome: pi_js_plugin::JsProjectTrustOutcome,
+        requests: std::sync::Mutex<Vec<pi_js_plugin::JsProjectTrustRequest>>,
+    }
+
+    impl MockProjectTrustHost {
+        fn new(outcome: pi_js_plugin::JsProjectTrustOutcome) -> Self {
+            Self {
+                outcome,
+                requests: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl pi_js_plugin::JsCallbackDispatcher for MockProjectTrustHost {
+        async fn invoke(
+            &self,
+            _invocation: pi_js_plugin::JsInvocation,
+            _context: pi_js_plugin::PluginContextHandle,
+        ) -> Result<serde_json::Value, pi_js_plugin::JsCallbackError> {
+            unreachable!("not used in project_trust tests")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl pi_js_plugin::JsPluginHost for MockProjectTrustHost {
+        async fn prepare_generation(
+            &self,
+            _request: pi_js_plugin::JsGenerationRequest,
+        ) -> Result<pi_js_plugin::JsGenerationManifest, pi_js_plugin::JsCallbackError> {
+            unreachable!("not used in project_trust tests")
+        }
+
+        async fn evaluate_project_trust(
+            &self,
+            request: pi_js_plugin::JsProjectTrustRequest,
+        ) -> Result<pi_js_plugin::JsProjectTrustOutcome, pi_js_plugin::JsCallbackError> {
+            self.requests.lock().unwrap().push(request);
+            Ok(self.outcome.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn project_trust_hook_handles_decisions_persistence_and_fallthrough() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().join("project");
+        let agent_dir = root.path().join("agent");
+        let ext_path = root.path().join("global-ext.ts");
+        fs::create_dir_all(cwd.join(".pi/skills")).unwrap();
+        fs::create_dir_all(&agent_dir).unwrap();
+        fs::write(&ext_path, "export default function() {}\n").unwrap();
+
+        let cli_args = cli(&[
+            "--cwd",
+            cwd.to_str().unwrap(),
+            "--agent-dir",
+            agent_dir.to_str().unwrap(),
+            "-e",
+            ext_path.to_str().unwrap(),
+        ]);
+        let config = crate::config::resolve_app_config(&cli_args).unwrap();
+        let settings = SettingsManager::new(&agent_dir);
+
+        // 1. Yes without remember -> trusted=true, does not write trust.json.
+        let host_yes = MockProjectTrustHost::new(pi_js_plugin::JsProjectTrustOutcome {
+            decision: Some(pi_js_plugin::JsProjectTrustDecision::Yes),
+            remember: false,
+            errors: Vec::new(),
+        });
+        let resolved = super::resolve_project_trust_with_js_host(
+            &cli_args,
+            &config,
+            false,
+            &settings,
+            Some(&host_yes),
+        )
+        .await
+        .unwrap();
+        assert!(resolved.trusted);
+        assert!(!agent_dir.join("trust.json").exists());
+        assert_eq!(host_yes.requests.lock().unwrap().len(), 1);
+        assert_eq!(
+            host_yes.requests.lock().unwrap()[0].mode,
+            PresentationMode::Print
+        );
+
+        // 2. No with remember=true -> trusted=false and persisted in trust.json.
+        let host_no_remember = MockProjectTrustHost::new(pi_js_plugin::JsProjectTrustOutcome {
+            decision: Some(pi_js_plugin::JsProjectTrustDecision::No),
+            remember: true,
+            errors: Vec::new(),
+        });
+        let resolved = super::resolve_project_trust_with_js_host(
+            &cli_args,
+            &config,
+            false,
+            &settings,
+            Some(&host_no_remember),
+        )
+        .await
+        .unwrap();
+        assert!(!resolved.trusted);
+        assert!(agent_dir.join("trust.json").exists());
+
+        // 3. Undecided (decision=None) falls through to persisted store (false) -> updated store (true).
+        let host_undecided =
+            MockProjectTrustHost::new(pi_js_plugin::JsProjectTrustOutcome::default());
+        let resolved = super::resolve_project_trust_with_js_host(
+            &cli_args,
+            &config,
+            false,
+            &settings,
+            Some(&host_undecided),
+        )
+        .await
+        .unwrap();
+        assert!(!resolved.trusted);
+
+        // Save trusted=true via remember=true, then verify undecided reads true from trust.json.
+        let host_yes_remember = MockProjectTrustHost::new(pi_js_plugin::JsProjectTrustOutcome {
+            decision: Some(pi_js_plugin::JsProjectTrustDecision::Yes),
+            remember: true,
+            errors: Vec::new(),
+        });
+        let resolved = super::resolve_project_trust_with_js_host(
+            &cli_args,
+            &config,
+            false,
+            &settings,
+            Some(&host_yes_remember),
+        )
+        .await
+        .unwrap();
+        assert!(resolved.trusted);
+
+        let resolved = super::resolve_project_trust_with_js_host(
+            &cli_args,
+            &config,
+            false,
+            &settings,
+            Some(&host_undecided),
+        )
+        .await
+        .unwrap();
+        assert!(resolved.trusted);
+
+        // 4. trust_override (--approve) skips invoking the JS host.
+        let cli_trusted = cli(&[
+            "--cwd",
+            cwd.to_str().unwrap(),
+            "--agent-dir",
+            agent_dir.to_str().unwrap(),
+            "-e",
+            ext_path.to_str().unwrap(),
+            "--approve",
+        ]);
+        let trusted_config = crate::config::resolve_app_config(&cli_trusted).unwrap();
+        let host_skipped =
+            MockProjectTrustHost::new(pi_js_plugin::JsProjectTrustOutcome::default());
+        let resolved = super::resolve_project_trust_with_js_host(
+            &cli_trusted,
+            &trusted_config,
+            false,
+            &settings,
+            Some(&host_skipped),
+        )
+        .await
+        .unwrap();
+        assert!(resolved.trusted);
+        assert!(host_skipped.requests.lock().unwrap().is_empty());
+
+        // 5. Empty project without trust-requiring resources skips invoking the JS host.
+        let empty_cwd = root.path().join("empty");
+        fs::create_dir_all(&empty_cwd).unwrap();
+        let cli_empty = cli(&[
+            "--cwd",
+            empty_cwd.to_str().unwrap(),
+            "--agent-dir",
+            agent_dir.to_str().unwrap(),
+            "-e",
+            ext_path.to_str().unwrap(),
+        ]);
+        let empty_config = crate::config::resolve_app_config(&cli_empty).unwrap();
+        let resolved = super::resolve_project_trust_with_js_host(
+            &cli_empty,
+            &empty_config,
+            false,
+            &settings,
+            Some(&host_skipped),
+        )
+        .await
+        .unwrap();
+        assert!(resolved.trusted);
+        assert!(host_skipped.requests.lock().unwrap().is_empty());
     }
 }

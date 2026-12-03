@@ -17,9 +17,9 @@ use pi_js_plugin::{
     ExtensionContextNotification, ExtensionContextQuery, ExtensionContextRequest,
     JsCallbackDispatcher, JsCallbackError, JsContextHookBatchInvocation, JsContextHookBatchResult,
     JsGenerationManifest, JsGenerationRequest, JsHookBatchInvocation, JsHookBatchResult,
-    JsHookSnapshot, JsHostOperation, JsInvocation, JsPluginHost, JsStreamHookBatchInvocation,
-    PluginContextHandle, execute_context_notification, execute_context_query,
-    execute_context_request,
+    JsHookSnapshot, JsHostOperation, JsInvocation, JsPluginHost, JsProjectTrustOutcome,
+    JsProjectTrustRequest, JsStreamHookBatchInvocation, PluginContextHandle,
+    execute_context_notification, execute_context_query, execute_context_request,
 };
 use pi_plugin::ToolUpdateSink;
 use serde_json::Value;
@@ -460,6 +460,24 @@ impl JsPluginHost for NativePiHost {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(manifest.generation_id.clone());
         Ok(manifest)
+    }
+
+    async fn evaluate_project_trust(
+        &self,
+        request: JsProjectTrustRequest,
+    ) -> Result<JsProjectTrustOutcome, JsCallbackError> {
+        let response = self
+            .request(
+                JsHostOperation::EvaluateProjectTrust { request },
+                None,
+                None,
+            )
+            .await?;
+        serde_json::from_value(response).map_err(|error| {
+            JsCallbackError::new(format!(
+                "JavaScript host returned an invalid project trust outcome: {error}"
+            ))
+        })
     }
 }
 

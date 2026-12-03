@@ -320,6 +320,46 @@ const fn is_false(value: &bool) -> bool {
     !*value
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JsProjectTrustRequest {
+    pub agent_dir: String,
+    pub cwd: String,
+    #[serde(default)]
+    pub extension_paths: Vec<String>,
+    #[serde(default = "default_project_trust_mode")]
+    pub mode: PresentationMode,
+}
+
+const fn default_project_trust_mode() -> PresentationMode {
+    PresentationMode::Print
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum JsProjectTrustDecision {
+    Yes,
+    No,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JsProjectTrustError {
+    pub path: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JsProjectTrustOutcome {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<JsProjectTrustDecision>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub remember: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<JsProjectTrustError>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(
     tag = "type",
@@ -329,6 +369,9 @@ const fn is_false(value: &bool) -> bool {
 pub enum JsHostOperation {
     PrepareGeneration {
         request: JsGenerationRequest,
+    },
+    EvaluateProjectTrust {
+        request: JsProjectTrustRequest,
     },
     SnapshotHooks {
         generation_id: String,
@@ -534,6 +577,37 @@ mod wire_tests {
         assert!(request.get("mcpServersChanged").is_none());
         assert!(request.get("explicitPaths").is_none());
         assert!(request.get("discoverExtensions").is_none());
+    }
+
+    #[test]
+    fn project_trust_request_and_outcome_use_camel_case_wire() {
+        let operation = serde_json::to_value(JsHostOperation::EvaluateProjectTrust {
+            request: super::JsProjectTrustRequest {
+                agent_dir: "/agent".to_string(),
+                cwd: "/workspace".to_string(),
+                extension_paths: vec!["/extensions/trust.ts".to_string()],
+                mode: PresentationMode::Tui,
+            },
+        })
+        .unwrap();
+        assert_eq!(operation["type"], "evaluateProjectTrust");
+        assert_eq!(operation["request"]["agentDir"], "/agent");
+        assert_eq!(operation["request"]["cwd"], "/workspace");
+        assert_eq!(operation["request"]["mode"], "tui");
+        assert_eq!(
+            operation["request"]["extensionPaths"][0],
+            "/extensions/trust.ts"
+        );
+
+        let outcome: super::JsProjectTrustOutcome = serde_json::from_value(json!({
+            "decision": "yes",
+            "remember": true,
+            "errors": [{"path": "/extensions/bad.ts", "message": "boom"}],
+        }))
+        .unwrap();
+        assert_eq!(outcome.decision, Some(super::JsProjectTrustDecision::Yes));
+        assert!(outcome.remember);
+        assert_eq!(outcome.errors.len(), 1);
     }
 
     #[test]
@@ -900,6 +974,13 @@ pub trait JsPluginHost: JsCallbackDispatcher {
         &self,
         request: JsGenerationRequest,
     ) -> Result<JsGenerationManifest, JsCallbackError>;
+
+    async fn evaluate_project_trust(
+        &self,
+        _request: JsProjectTrustRequest,
+    ) -> Result<JsProjectTrustOutcome, JsCallbackError> {
+        Ok(JsProjectTrustOutcome::default())
+    }
 }
 
 #[derive(Debug, thiserror::Error)]

@@ -27,6 +27,8 @@ import {
   type HookManifest,
   type HostMode,
   type Invocation,
+  type ProjectTrustOutcome,
+  type ProjectTrustRequest,
   type ProviderPluginManifest,
   type ProviderRegistrationManifest,
   type SessionPluginManifest,
@@ -225,12 +227,14 @@ const SESSION_HOOKS = new Set([
   'session_tree',
 ])
 const KNOWN_HOOKS = new Set([
-  'project_trust',
-  'resources_discover',
   ...AGENT_HOOKS,
   ...PROVIDER_HOOKS,
   ...SESSION_HOOKS,
 ])
+const projectTrustResultSchema = z.looseObject({
+  trusted: z.enum(['yes', 'no', 'undecided']),
+  remember: z.boolean().optional(),
+})
 const resourcesDiscoverResultSchema = z.looseObject({
   skillPaths: z.array(z.string()).optional(),
   promptPaths: z.array(z.string()).optional(),
@@ -724,6 +728,8 @@ export class ExtensionHost {
     switch (operation.type) {
       case 'prepareGeneration':
         return JSON.stringify(await this.#prepareGeneration(operation.request))
+      case 'evaluateProjectTrust':
+        return JSON.stringify(await this.#evaluateProjectTrust(operation.request))
       case 'snapshotHooks': {
         const state = this.#requireGeneration(operation.generationId)
         return JSON.stringify({
@@ -750,6 +756,126 @@ export class ExtensionHost {
         this.#retireGeneration(operation.generationId)
         return 'null'
     }
+  }
+
+  async #evaluateProjectTrust(request: ProjectTrustRequest): Promise<ProjectTrustOutcome> {
+    const errors: ProjectTrustOutcome['errors'] = []
+    const controller = new AbortController()
+    const ui = new ExtensionUI({
+      agentDir: request.agentDir,
+      cwd: request.cwd,
+      outputPad: 1,
+      showImages: false,
+    })
+    const baseContext = createExtensionContext({
+      payload: { cwd: request.cwd },
+      mode: request.mode,
+      projectTrusted: false,
+      signal: controller.signal,
+      command: false,
+      assertActive: () => undefined,
+    })
+    const trustContext = {
+      cwd: request.cwd,
+      mode: request.mode === 'tui' ? 'interactive' : request.mode,
+      hasUI: false,
+      ui: baseContext.ui,
+    }
+
+    for (const path of request.extensionPaths) {
+      const handlers: ((event: Record<string, unknown>, ctx: typeof trustContext) => unknown)[] = []
+      const flagValues = new Map<string, boolean | string | undefined>()
+      const api: ExtensionApi = {
+        registerTool: () => undefined,
+        on: (event, value) => {
+          const registeredHandler = parseExternal(callableSchema, value, `pi.on("${event}") handler (${path})`)
+          if (event !== 'project_trust') return () => undefined
+          const handler = (eventValue: Record<string, unknown>, ctx: typeof trustContext): unknown =>
+            callDynamic(registeredHandler, undefined, [eventValue, ctx])
+          handlers.push(handler)
+          let subscribed = true
+          return () => {
+            if (!subscribed) return
+            subscribed = false
+            const index = handlers.indexOf(handler)
+            if (index !== -1) handlers.splice(index, 1)
+          }
+        },
+        registerCommand: () => undefined,
+        registerShortcut: () => undefined,
+        registerFlag: (name, options) => {
+          if (isRecord(options) && 'default' in options) {
+            const value = options.default
+            if (typeof value === 'boolean' || typeof value === 'string') flagValues.set(name, value)
+          }
+        },
+        registerProvider: () => undefined,
+        registerMessageRenderer: () => undefined,
+        registerMarkdownTransformer: () => undefined,
+        registerEntryRenderer: () => undefined,
+        registerToolRenderer: () => undefined,
+        sendMessage: () => undefined,
+        sendUserMessage: () => undefined,
+        appendEntry: () => undefined,
+        setSessionName: () => undefined,
+        setLabel: () => undefined,
+        getSessionName: () => undefined,
+        exec: async () => ({ stdout: '', stderr: '', code: 1, killed: false }),
+        getActiveTools: () => [],
+        getAllTools: () => [],
+        setActiveTools: () => undefined,
+        getCommands: () => [],
+        setModel: async () => false,
+        getThinkingLevel: () => 'off',
+        setThinkingLevel: () => undefined,
+        unregisterProvider: () => undefined,
+        registerMcpServer: () => undefined,
+        unregisterMcpServer: () => undefined,
+        getMcpServers: () => [],
+        getFlag: name => flagValues.get(name),
+        events: createExtensionEventBus(),
+      }
+
+      try {
+        const jiti = createJiti(import.meta.url, {
+          alias: compatibilityResolver.aliases,
+          virtualModules: compatibilityResolver.virtualModules,
+          moduleCache: false,
+          interopDefault: true,
+        })
+        const imported = await ui.run(() => jiti.import<unknown>(path, { default: true }))
+        const factory = parseExternal(callableSchema, imported, `Extension default export (${path})`)
+        await ui.run(() => callDynamic(factory, undefined, [api]))
+      } catch (error) {
+        errors.push({ path, message: callbackErrorMessage(error) })
+        continue
+      }
+
+      for (const handler of [...handlers]) {
+        try {
+          const rawResult = await ui.run(() => handler({ type: 'project_trust', cwd: request.cwd }, trustContext))
+          if (rawResult === undefined || rawResult === null) continue
+          const parsed = projectTrustResultSchema.safeParse(rawResult)
+          if (!parsed.success) {
+            errors.push({
+              path,
+              message: `pi.on("project_trust") returned an invalid result: ${z.prettifyError(parsed.error)}`,
+            })
+            continue
+          }
+          if (parsed.data.trusted === 'undecided') continue
+          return {
+            decision: parsed.data.trusted,
+            remember: parsed.data.remember ?? false,
+            errors,
+          }
+        } catch (error) {
+          errors.push({ path, message: callbackErrorMessage(error) })
+        }
+      }
+    }
+
+    return { remember: false, errors }
   }
 
   async #prepareGeneration(request: GenerationRequest): Promise<GenerationManifest> {
@@ -1019,6 +1145,9 @@ export class ExtensionHost {
             const index = state.resourcesDiscoverHooks.indexOf(subscription)
             if (index !== -1) state.resourcesDiscoverHooks.splice(index, 1)
           }
+        }
+        if (event === 'project_trust') {
+          return () => undefined
         }
         const mcpServersChange = event === 'mcp_servers_change'
         // Late MCP mutations publish a whole replacement generation. Deliver its complete registry

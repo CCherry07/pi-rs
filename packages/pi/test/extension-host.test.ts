@@ -2339,3 +2339,65 @@ test('activates resources_discover hook with relative resolution, unsubscribe, e
   })
   assert.deepEqual(reloadManifest.diagnostics, [])
 })
+
+test('activates project_trust hook with legacy trusted schema, fallthrough, remember, unsubscribe, and error isolation', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'pi-rs-project-trust-'))
+  const agentDir = join(root, 'agent')
+  const extFirst = join(root, 'first.ts')
+  const extSecond = join(root, 'second.ts')
+  const extBad = join(root, 'bad.ts')
+
+  await writeFile(extFirst, `
+    import { getAgentDir } from "@mariozechner/pi-coding-agent";
+    export default function(pi: any) {
+      const unsub = pi.on("project_trust", () => ({ trusted: "no", remember: true }));
+      unsub();
+      pi.on("project_trust", (event: any, ctx: any) => {
+        if (event.type !== "project_trust" || event.cwd !== ${JSON.stringify(root)}) {
+          throw new Error("unexpected project_trust event");
+        }
+        if ((ctx.mode !== "interactive" && ctx.mode !== "print") || ctx.hasUI !== false || getAgentDir() !== ${JSON.stringify(agentDir)}) {
+          throw new Error("unexpected project_trust context");
+        }
+        return { trusted: "undecided" };
+      });
+    }
+  `)
+  await writeFile(extSecond, `
+    export default function(pi: any) {
+      pi.on("project_trust", () => ({ trusted: "yes", remember: true }));
+      pi.on("project_trust", () => ({ trusted: "no", remember: false }));
+    }
+  `)
+  await writeFile(extBad, `
+    export default function(pi: any) {
+      pi.on("project_trust", () => { throw new Error("trust boom"); });
+      pi.on("project_trust", () => ({ trusted: "invalid" }));
+    }
+  `)
+
+  const host = new ExtensionHost()
+  const badThenGood = parseJson(await host.dispatch(JSON.stringify({
+    type: 'evaluateProjectTrust',
+    request: { agentDir, cwd: root, extensionPaths: [extBad, extFirst, extSecond], mode: 'tui' },
+  }))) as { decision?: string; remember: boolean; errors: { path: string; message: string }[] }
+  assert.equal(badThenGood.decision, 'yes')
+  assert.equal(badThenGood.remember, true)
+  assert.equal(badThenGood.errors.length, 2)
+  assert.match(badThenGood.errors[0]!.message, /trust boom/)
+  assert.match(badThenGood.errors[1]!.message, /invalid result/)
+
+  const undecided = parseJson(await host.dispatch(JSON.stringify({
+    type: 'evaluateProjectTrust',
+    request: { agentDir, cwd: root, extensionPaths: [extFirst], mode: 'print' },
+  }))) as { decision?: string; remember: boolean; errors: { path: string; message: string }[] }
+  assert.equal(undecided.decision, undefined)
+  assert.equal(undecided.remember, false)
+  assert.deepEqual(undecided.errors, [])
+
+  const manifest = parseGenerationManifest(await host.dispatch(JSON.stringify({
+    type: 'prepareGeneration',
+    request: { projectTrusted: true, agentDir, extensionPaths: [extFirst, extSecond], mode: 'print', cwd: root },
+  })))
+  assert.deepEqual(manifest.diagnostics, [])
+})

@@ -22,6 +22,24 @@ const mcpServerMutationSchema = z.discriminatedUnion('type', [
 
 const resourceDiscoverReasonSchema = z.enum(['startup', 'reload'])
 
+const projectTrustRequestSchema = z.strictObject({
+  agentDir: z.string().default(getAgentDir()),
+  cwd: z.string().default(process.cwd()),
+  extensionPaths: z.array(z.string()),
+  mode: hostModeSchema.default('print'),
+})
+
+const projectTrustErrorSchema = z.strictObject({
+  path: z.string(),
+  message: z.string(),
+})
+
+const projectTrustOutcomeSchema = z.strictObject({
+  decision: z.enum(['yes', 'no']).optional(),
+  remember: z.boolean().default(false),
+  errors: z.array(projectTrustErrorSchema).default([]),
+})
+
 const generationRequestSchema = z.strictObject({
   projectTrusted: z.boolean(),
   agentDir: z.string().default(getAgentDir()),
@@ -146,6 +164,7 @@ const streamHookBatchInvocationSchema = z.strictObject({
 
 const hostOperationSchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('prepareGeneration'), request: generationRequestSchema }),
+  z.strictObject({ type: z.literal('evaluateProjectTrust'), request: projectTrustRequestSchema }),
   z.strictObject({ type: z.literal('snapshotHooks'), generationId: z.string(), hook: z.string() }),
   z.strictObject({ type: z.literal('invoke'), invocation: invocationSchema }),
   z.strictObject({ type: z.literal('invokeHookBatch'), invocation: hookBatchInvocationSchema }),
@@ -261,6 +280,8 @@ const generationManifestSchema = z.strictObject({
 export type HostMode = z.infer<typeof hostModeSchema>
 export type InvocationKind = z.infer<typeof invocationKindSchema>
 export type ToolExecutionMode = z.infer<typeof toolExecutionModeSchema>
+export type ProjectTrustRequest = z.infer<typeof projectTrustRequestSchema>
+export type ProjectTrustOutcome = z.infer<typeof projectTrustOutcomeSchema>
 export type GenerationRequest = z.infer<typeof generationRequestSchema>
 export type Invocation = z.infer<typeof invocationSchema>
 export type HookBatchInvocation = z.infer<typeof hookBatchInvocationSchema>
