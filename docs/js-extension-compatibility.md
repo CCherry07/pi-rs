@@ -39,8 +39,9 @@ retirement drops the registry and every callback it references.
 | Provider | `before_provider_request` | Active; payload replacements chain in registration order. |
 | Provider | `before_provider_headers` | Active after a built-in HTTP provider assembles its final headers and immediately before transport. Handlers mutate the shared header object in registration order, return values are ignored, and `null` deletes a header. |
 | Provider | `after_provider_response` | Active after an HTTP response arrives and before its body stream is consumed; status and response headers are observable. |
-| Session | `session_start`, `session_info_changed`, `session_before_switch`, `session_before_fork`, `session_before_compact`, `session_compact`, `session_compact_failed`, `session_shutdown`, `session_before_tree`, `session_tree` | Active through the session plugin lifecycle. |
-| Product/UI | `project_trust`, `resources_discover`, `model_select`, `thinking_level_select`, `user_bash` | Recognized and inactive. |
+| Session | `session_start`, `model_select`, `thinking_level_select`, `user_bash`, `session_info_changed`, `session_before_switch`, `session_before_fork`, `session_before_compact`, `session_compact`, `session_compact_failed`, `session_shutdown`, `session_before_tree`, `session_tree` | Active through the session plugin lifecycle (`user_bash` streams output via `operations` to the host shell/TUI). |
+| Product | `project_trust` | Active on startup via pre-trust evaluation of non-project extensions before store/interactive prompting; supports `{ trusted: "yes" \| "no" \| "undecided", remember? }`, unsubscribe, and error isolation. |
+| Product | `resources_discover` | Active on `startup` and `reload`; merges discovered `skillPaths` and `promptPaths` relative to the extension file directory. `themePaths` remains recognized/inactive with a diagnostic because custom JSON theme files are unsupported. |
 
 Supported callbacks run in extension load order, then subscription order within each extension.
 A rejected callback, malformed patch, or invalid
@@ -74,9 +75,9 @@ Base contexts support lazy reads for cwd, project trust, current model/thinking 
 models (including the resolved `enabledModels` scope), idle/queue state, context usage, the effective
 system prompt, and the read-only `sessionManager` tree/branch/identity surface. `abort`, background
 compaction, and graceful product shutdown are explicit non-replacing controls. `modelRegistry`
-provides read-only
-`getAll`, `getAvailable`, `find`, `hasConfiguredAuth`, and `getProviderDisplayName`; provider auth,
-completion, and refresh remain inactive. Configuration-form `pi.registerProvider(name, config)` and
+provides `getAll`, `getAvailable`, `find`, `hasConfiguredAuth`, `getProviderDisplayName`,
+`isUsingOAuth`, `getApiKeyForProvider`, and `refreshModels`. Configuration-form
+`pi.registerProvider(name, config)`, the full `pi.registerProvider(provider)` object overload, and
 `pi.unregisterProvider(name)` are active. A command's immediately following `pi.setModel` flushes a
 pending provider generation first; calls from active hooks become visible after that run settles so
 one run never mixes immutable generations.
@@ -162,11 +163,17 @@ deadline/cancellation rules are host additions to Pi's synchronous mouse callbac
 
 See [the shared plugin UI contract](plugin-ui.md) for usage and deliberate API changes.
 
-The configuration-form provider registration surface supports `name`, `baseUrl`, `apiKey`, `api`,
-`headers`, `authHeader`, and `models`. Supplying `models` replaces the provider catalog; omitting it
-preserves lower-layer models, and unregistering restores the built-in/`models.json` layers on the
-next safe generation. The full `Provider` object overload and the `streamSimple`, `refreshModels`,
-and OAuth callbacks are recognized and inactive.
+The provider registration surface supports both `pi.registerProvider(name, config)` and the full
+`pi.registerProvider(provider)` object overload with `name`, `baseUrl`, `apiKey`, `api`, `headers`,
+`authHeader`, `models` (`getModels`/`getAllModels`), `streamSimple`, `refreshModels`, and `oauth`
+(`refreshToken`, `getApiKey`, `modifyModels`, plus manifest metadata for `login`/`isSubscription`).
+Supplying `models` (or returning/publishing models from `refreshModels` when online) replaces the
+provider catalog; omitting it preserves lower-layer models, and unregistering restores the
+built-in/`models.json` layers on the next safe generation. Providers with `streamSimple` execute
+through Rust's `Provider::stream` seam over NAPI stream channels without requiring an HTTP
+`baseUrl`, and OAuth credentials in `auth.json` refresh and resolve API keys through the registered
+`oauth.refreshToken` and `oauth.getApiKey` callbacks. Interactive `/login` UI onboarding for JS OAuth
+extensions remains unexposed.
 
 Message/Markdown/entry renderer registrations, tool call/result renderers and global tool renderer
 registration are active in interactive mode. Extension flags are active; boolean flags use `--name` and string
