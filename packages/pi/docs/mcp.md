@@ -208,8 +208,7 @@ Tools-list notifications refresh through the existing connection, coalescing bur
 cancellable listing. Additions, removals and schema changes appear only in a complete next-idle
 generation. Active turns keep their frozen registry and never replay tool calls to adopt new inventory.
 A failed refresh keeps the last valid tools and a connected-with-refresh-error diagnostic; unchanged
-inventory does not repeatedly rebuild generations. This lifecycle does not yet claim full MCP parity
-or official-suite conformance.
+inventory does not repeatedly rebuild generations.
 
 Embedding hosts opting into this seam must keep the readiness owner only in their generation-freshness
 source, not executable snapshots. Selection preservation additionally consumes grant-filtered current
@@ -243,6 +242,10 @@ secret references, run commands, sign in, or create a credential store. Invalid 
 
 `McpLibrary::login` validates the defining scope, probes first, hands a typed auth challenge to the
 installed `McpOAuthHost`, and reconnects after the real exchange. Already-authorized servers skip UI.
+In supervised sessions, `/mcp login` consumes any active or runtime step-up challenge directly,
+preserves previously granted scopes on same-issuer step-up authorization, invalidates the superseded
+slot, and verifies readiness through the subsequent whole-generation reload rather than issuing
+redundant pre- or post-login probes.
 The CLI's native host owns browser launch and loopback listening, with hidden pasted-redirect fallback;
 the default embedding host remains manual (`127.0.0.1:53682/callback` unless configured). Native callbacks
 use an ephemeral port by default and honor configured URL/port plus the actual CIMD redirect path.
@@ -256,9 +259,11 @@ commands; `--local` requires a trusted project-defined transport rather than an 
 Inspection and generation connections share private `<agent-dir>/mcp-auth.json` state. Coding supplies
 a request-time stored-first provider-token resolver; no Coding policy or browser code lives here.
 
-Product preparation retains only typed authorization-required servers as pending so `/mcp` remains
-reachable. Inspection reports `needs-auth` as unsuccessful; unrelated config/connection failures remain
-fatal to generation preparation. Strict tool-only pools, including ACP, still return a typed error.
+Standalone `prepare` retains only typed authorization-required servers as pending so `/mcp` remains
+reachable, while unrelated config/connection failures reject that strict candidate; supervised
+`prepare_supervised_generation` isolates per-server resolution and connection failures as readiness
+diagnostics while retaining healthy sibling servers. Inspection reports `needs-auth` as unsuccessful.
+Strict tool-only pools, including ACP, still return a typed error.
 `McpCredentialWatch` exposes opaque revisions for eligible identities, excluding pending authorization
 and unrelated credentials. Coding captures revisions before connecting and asks its generic session
 owner to replace the entire generation before the next idle submission if credentials changed.
@@ -278,12 +283,17 @@ of diagnostic text. The manager reports disconnected transports without changing
 catalog. Configured env/header/argument/secret values and inherited credential-like environment
 values are redacted before tail truncation; terminal control characters are removed. Redaction is
 not a general detector for arbitrary secrets a server invents or transforms, so treat `mcp.log` as
-private server output. Child lifetime remains rmcp-owned; the drain is cancelled on failed admission,
-shutdown or owner drop, with a bounded final drain for inherited stderr pipes.
+private server output. `pi-plugin-mcp` owns child process-group lifetime, HTTP/stdio framing, and
+peer dispatch; `rmcp` is retained only for OAuth discovery, client registration, and token exchanges.
+The stderr drain is cancelled on failed admission, shutdown or owner drop, with a bounded final drain
+for inherited stderr pipes.
 
-This is not a full parity claim. Connection lifecycle, extension-registration contracts, and official
-conformance evidence remain separate work. Per-tool editing and an interactive live log viewer are not provided by the pinned
-legacy manager either; edit `toolExposure` in the file. Tests use deterministic local fixtures,
+Protocol and product parity are verified by both the Legacy Pi core MCP conformance scenarios
+(`C08-01`..`C08-07`, `C11-01`..`C11-03`) and the pinned official
+`@modelcontextprotocol/conformance@0.2.0-alpha.11` client suite (`conformance/mcp-conformance/run.mjs`)
+across `2025-03-26`, `2025-06-18`, and `2025-11-25`. Per-tool exposure editing, an interactive live
+log viewer, MCP elicitation, and the `2026-07-28` stateless protocol are shared non-support with the
+pinned legacy oracle; edit `toolExposure` in `mcp.json`. Tests use deterministic local fixtures,
 never real-account sign-ins.
 
 ## Configuration and boundaries

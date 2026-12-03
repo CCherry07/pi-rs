@@ -2084,7 +2084,8 @@ Rust uses Pi's codemode default while retaining generation-based connection owne
 add/remove/list subset and interactive inspect, reconnect, enable/disable and server-exposure
 operations use typed management and semantic UI seams. These adapt current Pi behaviors, not the
 full legacy UI: per-tool editing and a live log viewer are shared non-support in the pinned manager.
-The remaining observable gaps are tracked in [the frozen MCP ledger](mcp-post-auth-gap-matrix.md).
+The post-auth parity ledger, approved generation-boundary divergences, and official conformance
+evidence are recorded in [the MCP parity ledger](mcp-post-auth-gap-matrix.md).
 Browser/loopback login is a host adapter, while asynchronous connection publication remains a deliberate
 generation-based difference.
 The complete Rust implementation lives in
@@ -2153,9 +2154,10 @@ file. Typed add/remove and policy edits retain unrelated JSON and wildcard decla
 reuse that same atomic transaction. Add validates the new definition; add/remove preserve unrelated
 invalid entries to permit repair. Policy edits still validate inherited configuration. `inspect`
 probes servers independently and returns status/tools/resources/errors without constructing a
-session. Malformed entries yield diagnostics without suppressing valid rows. Product generation
-preparation tolerates only typed authorization-required failures, retaining those servers as pending
-with actionable startup/manager warnings. Unrelated failures remain strict; explicit tool-only pools
+session. Malformed entries yield diagnostics without suppressing valid rows. Standalone `prepare` tolerates only typed authorization-required failures, retaining those servers
+as pending with actionable startup/manager warnings while unrelated failures reject that strict
+candidate; supervised `prepare_supervised_generation` isolates per-server resolution and connection
+failures as readiness diagnostics while retaining healthy sibling servers. Explicit tool-only pools
 still reject authorization-required connections. Reports inventory hidden tools and retain defining-scope/project-override provenance
 without fetching resource contents. Invalid JSON remains readable/editable. Authentication values may use embedded `${VAR}`, `$VAR` or Rust `${env:VAR}` references,
 and the explicitly enabled command capability described below. Expansion happens only when a
@@ -2170,8 +2172,9 @@ never written outside the frontend renderer. The MCP-owned diagnostics adapter k
 of already-redacted tail bytes plus an incomplete configured-secret match. Display trims to 2,000
 UTF-16 units without splitting a Unicode scalar and removes terminal controls. Handshake/discovery
 errors and disconnected-tool failures include that tail; manager status observes transport closure
-without altering the immutable tool catalog. rmcp still owns the child and its cleanup; drain tasks
-are abort-on-drop, with a 100 ms final EOF grace after closure so inherited pipes cannot hang cleanup.
+without altering the immutable tool catalog. `pi-plugin-mcp`'s private stdio transport owns the child
+process group, stdin shutdown, bounded SIGTERM/SIGKILL escalation, and stderr settlement before
+transport completion so inherited pipes cannot hang cleanup.
 
 HTTP setup retries belong to the MCP client, not rmcp or generic session policy. The complete
 connect-and-tool-discovery operation gets at most three attempts, with cancellable 250/1000 ms
@@ -2627,7 +2630,11 @@ Invalid flag types reject the candidate rather than accumulating per-entry Pi di
 provider-auth values remain connection dependencies rather than registry mutations. Description
 contributes a server summary. `McpLibrary::login` validates defining scope, probes first, sends the
 challenge through `McpOAuthHost` and verifies the resulting connection. Already-authorized servers
-skip interaction. `McpOAuthPrompt` carries only semantic URL/notice/pasted-response interaction.
+skip interaction. In supervised sessions, semantic `/mcp login` (`McpLibrary::login_for_reload`)
+consumes any active or runtime step-up challenge directly, unions previously granted scopes on
+same-issuer step-up authorization, invalidates the superseded slot, and verifies readiness through
+the subsequent whole-generation reload rather than issuing redundant pre- or post-login probes.
+`McpOAuthPrompt` carries only semantic URL/notice/pasted-response interaction.
 `apps/pi-cli` owns the native browser opener and loopback callback listener: ephemeral port by default,
 configured callback URL/port when present, exact state/path checks using the actual CIMD redirect,
 bounded request parsing, and pasted fallback when launching or binding fails. Only HTTP(S) URLs can
@@ -2683,9 +2690,14 @@ resume behavior. Explicit scripts and tool selections must migrate to the canoni
 MCP tools with `readOnlyHint: true` may run in parallel. All other tools are sequential so a
 mutation completes before subsequent calls; annotations affect scheduling, not authorization.
 
-The pinned official Rust SDK handles RPC dispatch, legacy-initialize compatibility and
-OAuth discovery/client registration/exchanges. Private MCP modules own HTTP decoding, session
-headers, stream reconnects and reactive refresh coordination as described above. Standalone 2024 HTTP+SSE is explicitly rejected. Static/environment-backed
+Private Pi-owned MCP modules own JSON-RPC wire framing, peer correlation and lifecycle,
+legacy-initialize fallback after uncorrelated or unrecognized `server/discover` rejections, stdio
+process-group management, and Streamable HTTP session headers, serialized `notifications/initialized`
+delivery, optional common `GET` SSE streams, response-stream reconnects, and reactive refresh
+coordination as described above; the pinned `rmcp` crate is retained only for OAuth discovery,
+client registration, and token exchanges. Official protocol and OAuth conformance against
+`@modelcontextprotocol/conformance@0.2.0-alpha.11` (`2025-03-26`, `2025-06-18`, `2025-11-25`) is
+verified by `conformance/mcp-conformance/run.mjs`. Standalone 2024 HTTP+SSE is explicitly rejected. Static/environment-backed
 headers remain supported and an explicit static Authorization header bypasses managed OAuth.
 `pi-acp` advertises HTTP but not legacy SSE and converts client-supplied
 headers without local environment expansion. The CLI ACP host sets `load_mcp_config = false`,
