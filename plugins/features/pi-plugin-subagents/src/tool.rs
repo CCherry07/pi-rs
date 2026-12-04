@@ -393,13 +393,11 @@ impl AgentTool {
             WaitInputMode::All => WaitMode::All,
         };
         let timeout = Duration::from_millis(input.timeout_ms.unwrap_or(120_000));
-        let (_registration, root) = self
+        let _registration = self
             .runtime
             .register_wait(&owner)
             .map_err(ToolError::Execution)?;
         let mut runtime_changed = self.runtime.subscribe();
-        let mut replacement = root.subscribe();
-        let mut session_events = root.current().subscribe();
         let deadline = tokio::time::sleep(timeout);
         tokio::pin!(deadline);
         loop {
@@ -459,23 +457,6 @@ impl AgentTool {
                 changed_result = runtime_changed.changed() => {
                     if changed_result.is_err() {
                         return Err(ToolError::Execution("agent runtime closed while waiting".into()));
-                    }
-                }
-                replacement_result = replacement.changed() => {
-                    if replacement_result.is_err() {
-                        return Err(ToolError::Execution("root session closed while waiting".into()));
-                    }
-                    session_events = replacement.borrow_and_update().subscribe();
-                }
-                session_event = session_events.events.recv() => {
-                    match session_event {
-                        Ok(_) => {}
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                            session_events = root.current().subscribe();
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                            return Err(ToolError::Execution("root session event stream closed while waiting".into()));
-                        }
                     }
                 }
             }

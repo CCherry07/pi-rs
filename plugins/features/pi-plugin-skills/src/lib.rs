@@ -222,6 +222,7 @@ impl SkillPromptProjection {
 pub trait SkillPromptProjector: Send + Sync {
     fn project(
         &self,
+        context: &AgentPluginContext,
         event: &BeforeAgentStartEvent,
         catalog: &SkillCatalog,
     ) -> SkillPromptProjection;
@@ -580,12 +581,12 @@ impl Plugin for SkillsPlugin {
 
     async fn before_agent_start(
         &self,
-        _context: AgentPluginContext,
+        context: AgentPluginContext,
         event: BeforeAgentStartEvent,
     ) -> Result<BeforeAgentStartPatch, PluginError> {
         let projection = self.prompt_projector.as_ref().map_or_else(
             || self.catalog.all_for_prompt(),
-            |projector| projector.project(&event, &self.catalog),
+            |projector| projector.project(&context, &event, &self.catalog),
         );
         if let Some(state) = &event.prompt_state {
             let mut deserializer = serde_json::Deserializer::from_str(state.options().get());

@@ -324,7 +324,9 @@ impl AgentSession {
             model_switch: options.model_switch,
             settings_writer: options.settings_writer,
             generation_freshness: options.generation_freshness,
+            managed_candidate: AtomicBool::new(false),
             generation_owner: std::sync::OnceLock::new(),
+            generation_owner_ready: tokio::sync::watch::channel(false).0,
             submission_abort_epoch: std::sync::OnceLock::new(),
             plugin_driver,
             diagnostic_subscriptions,
@@ -389,6 +391,7 @@ impl Drop for AgentSessionShutdownGuard<'_> {
         self.0
             .lifecycle_state
             .store(SESSION_CLOSED, Ordering::Release);
+        self.0.generation_owner_ready.send_replace(true);
         for subscription in &self.0.diagnostic_subscriptions {
             subscription.close();
         }

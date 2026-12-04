@@ -6,7 +6,7 @@ use std::path::Path;
 use pi_coding::read_stored_credential;
 use pi_coding::{StoredCredential, modify_credentials, read_credentials};
 
-use crate::config::AuthCommand;
+use crate::cli::AuthCommand;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AuthProviderInfo {
@@ -55,23 +55,8 @@ pub(crate) async fn run(agent_dir: &Path, command: &AuthCommand) -> Result<(), S
             let provider = select_provider(agent_dir, provider.as_deref())?;
             let radius_gateway = radius_oauth_gateway(agent_dir, &provider);
             if *oauth {
-                let credential = match provider.as_str() {
-                    "xai" => run_xai_oauth().await?,
-                    "anthropic" => run_anthropic_oauth().await?,
-                    "openai-codex" => run_openai_oauth().await?,
-                    "openai" => run_chatgpt_oauth(agent_dir).await?,
-                    "kimi-coding" => run_kimi_oauth().await?,
-                    "meta" => run_meta_oauth().await?,
-                    "radius" => run_radius_oauth(agent_dir, &provider).await?,
-                    "github-copilot" => run_github_copilot_oauth().await?,
-                    "openrouter" => run_openrouter_oauth().await?,
-                    _ if radius_gateway.is_some() => run_radius_oauth(agent_dir, &provider).await?,
-                    _ => {
-                        return Err(format!(
-                            "provider {provider:?} does not support browser/device OAuth"
-                        ));
-                    }
-                };
+                let credential =
+                    run_provider_oauth(agent_dir, &provider, radius_gateway.is_some()).await?;
                 modify_credentials(agent_dir, |credentials| {
                     credentials.insert(provider.clone(), credential);
                 })?;
@@ -109,19 +94,8 @@ pub(crate) async fn run(agent_dir: &Path, command: &AuthCommand) -> Result<(), S
                 false
             };
             if use_oauth {
-                let credential = match provider.as_str() {
-                    "xai" => run_xai_oauth().await?,
-                    "anthropic" => run_anthropic_oauth().await?,
-                    "openai-codex" => run_openai_oauth().await?,
-                    "openai" => run_chatgpt_oauth(agent_dir).await?,
-                    "kimi-coding" => run_kimi_oauth().await?,
-                    "meta" => run_meta_oauth().await?,
-                    "radius" => run_radius_oauth(agent_dir, &provider).await?,
-                    "github-copilot" => run_github_copilot_oauth().await?,
-                    "openrouter" => run_openrouter_oauth().await?,
-                    _ if radius_gateway.is_some() => run_radius_oauth(agent_dir, &provider).await?,
-                    _ => unreachable!("OAuth support checked by select_auth_type"),
-                };
+                let credential =
+                    run_provider_oauth(agent_dir, &provider, radius_gateway.is_some()).await?;
                 modify_credentials(agent_dir, |credentials| {
                     credentials.insert(provider.clone(), credential);
                 })?;
@@ -251,6 +225,28 @@ pub(crate) async fn check(
         );
     }
     Ok(result.status.exit_code())
+}
+
+async fn run_provider_oauth(
+    agent_dir: &Path,
+    provider: &str,
+    has_radius_gateway: bool,
+) -> Result<StoredCredential, String> {
+    match provider {
+        "xai" => run_xai_oauth().await,
+        "anthropic" => run_anthropic_oauth().await,
+        "openai-codex" => run_openai_oauth().await,
+        "openai" => run_chatgpt_oauth(agent_dir).await,
+        "kimi-coding" => run_kimi_oauth().await,
+        "meta" => run_meta_oauth().await,
+        "radius" => run_radius_oauth(agent_dir, provider).await,
+        "github-copilot" => run_github_copilot_oauth().await,
+        "openrouter" => run_openrouter_oauth().await,
+        _ if has_radius_gateway => run_radius_oauth(agent_dir, provider).await,
+        _ => Err(format!(
+            "provider {provider:?} does not support browser/device OAuth"
+        )),
+    }
 }
 
 async fn run_anthropic_oauth() -> Result<StoredCredential, String> {

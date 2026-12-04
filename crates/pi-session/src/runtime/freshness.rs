@@ -5,6 +5,20 @@ use super::AgentSession;
 use crate::{SessionError, WeakPiSession};
 
 impl AgentSession {
+    pub(crate) fn mark_managed_candidate(&self) {
+        self.managed_candidate
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn is_managed_candidate(&self) -> bool {
+        self.managed_candidate
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn subscribe_generation_owner_ready(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.generation_owner_ready.subscribe()
+    }
+
     pub(crate) fn bind_generation_owner(&self, owner: WeakPiSession) {
         if let Some(managed) = owner.upgrade() {
             let _ = self
@@ -12,6 +26,7 @@ impl AgentSession {
                 .set(managed.submission_abort_epoch());
         }
         let _ = self.generation_owner.set(owner);
+        self.generation_owner_ready.send_replace(true);
     }
 
     pub(crate) fn generation_owner(&self) -> Option<WeakPiSession> {

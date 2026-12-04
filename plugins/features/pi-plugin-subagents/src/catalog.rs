@@ -344,13 +344,20 @@ impl<'de> Deserialize<'de> for ThinkingSetting {
 fn load_definition(path: &Path) -> Result<SubagentProfile, SubagentCatalogError> {
     let raw =
         std::fs::read_to_string(path).map_err(|error| definition_error(path, error.to_string()))?;
+    parse_definition_str(path, &raw)
+}
+
+pub(crate) fn parse_definition_str(
+    path: &Path,
+    raw: &str,
+) -> Result<SubagentProfile, SubagentCatalogError> {
     if raw.len() > MAX_DEFINITION_BYTES {
         return Err(definition_error(
             path,
             format!("definition exceeds {MAX_DEFINITION_BYTES} bytes"),
         ));
     }
-    let document = parse_frontmatter::<AgentFrontmatter>(&raw)
+    let document = parse_frontmatter::<AgentFrontmatter>(raw)
         .map_err(|error| definition_error(path, error.to_string()))?;
     let frontmatter = match (document.status, document.frontmatter) {
         (FrontmatterStatus::Present, Some(frontmatter)) => frontmatter,
@@ -764,5 +771,27 @@ mod tests {
         options.additional_paths.push(root);
         let error = SubagentCatalog::load(&options).unwrap_err();
         assert!(error.to_string().contains("unknown field `fallbackModels`"));
+    }
+
+    #[test]
+    fn bundled_builtin_markdown_files_are_valid_project_overrides() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("agents");
+        for (name, source) in [
+            ("scout", include_str!("../agents/scout.md")),
+            ("worker", include_str!("../agents/worker.md")),
+            ("reviewer", include_str!("../agents/reviewer.md")),
+            ("oracle", include_str!("../agents/oracle.md")),
+            ("delegate", include_str!("../agents/delegate.md")),
+        ] {
+            write_definition(&root, name, source);
+        }
+        let mut options = SubagentLoaderOptions::new(directory.path(), directory.path());
+        options.additional_paths.push(root);
+        let loaded = SubagentCatalog::load(&options).unwrap();
+        let builtins = SubagentCatalog::builtins();
+        for name in ["scout", "worker", "reviewer", "oracle", "delegate"] {
+            assert_eq!(loaded.profile(name), builtins.profile(name), "{name}");
+        }
     }
 }

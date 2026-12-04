@@ -2,17 +2,15 @@ use std::fs;
 use std::path::Path;
 
 use pi_coding::plugins::PluginLibrary;
-use pi_coding::{
-    AuthCheckOptions, AuthCheckStatus, ProjectTrustEvaluation, ProjectTrustService, check_auth,
-};
+use pi_coding::{AuthCheckOptions, AuthCheckStatus, ProjectTrustService, check_auth};
 use pi_plugin::native::{BUILD_FINGERPRINT, NATIVE_PLUGIN_ABI_VERSION};
 use pi_plugin_manager::HOST_TARGET;
 use pi_plugin_manager::loader::{NativePluginLoader, NativePluginLoaderOptions};
 use pi_session::{JsonlSessionRepo, SessionStore};
-use pi_settings::{SettingsContext, SettingsManager};
+use pi_settings::SettingsManager;
 use serde::Serialize;
 
-use crate::config::{self, Cli};
+use crate::cli::{Cli, evaluate_noninteractive_project_trust, resolve_app_config};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -75,24 +73,14 @@ pub(crate) async fn run(cli: &Cli, json_output: bool) -> Result<i32, String> {
 }
 
 pub(crate) async fn collect_report(cli: &Cli) -> Result<DoctorReport, String> {
-    let config = config::resolve_app_config(cli)?;
+    let config = resolve_app_config(cli)?;
     let settings = SettingsManager::new(&config.agent_dir);
-    let default_trust = settings
-        .load(&SettingsContext::new(&config.cwd, false))
-        .default_project_trust();
-    let (trust_service, _rx) = ProjectTrustService::new(
+    let (trust_service, project_trusted) = evaluate_noninteractive_project_trust(
         &config.agent_dir,
+        &config.cwd,
         config.trust_override,
-        false,
-        default_trust,
-    )
-    .map_err(|error| error.to_string())?;
-    let project_trusted = matches!(
-        trust_service
-            .evaluate(&config.cwd)
-            .map_err(|error| error.to_string())?,
-        ProjectTrustEvaluation::Known(true)
-    );
+        &settings,
+    )?;
 
     let mut checks = Vec::with_capacity(5);
     checks.push(DoctorCheck {

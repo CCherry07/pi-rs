@@ -348,6 +348,7 @@ pub struct SettingsValues {
     pub prompts: Vec<String>,
     pub themes: Vec<String>,
     pub theme: Option<String>,
+    pub hide_thinking_block: bool,
     pub external_editor: Option<String>,
     pub output_pad: u8,
     pub terminal: TerminalSettings,
@@ -388,6 +389,7 @@ impl Default for SettingsValues {
             prompts: Vec::new(),
             themes: Vec::new(),
             theme: None,
+            hide_thinking_block: false,
             external_editor: None,
             output_pad: 1,
             terminal: TerminalSettings::default(),
@@ -768,4 +770,129 @@ pub enum SessionPreference {
     FollowUpMode(QueueModeSetting),
     AutoCompaction(bool),
     AutoRetry(bool),
+}
+
+/// Interactive UI setting updates persisted atomically to global `settings.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UiSettingUpdate {
+    Theme(Option<String>),
+    HideThinkingBlock(bool),
+    OutputPad(u8),
+    EnabledModels(Option<Vec<String>>),
+    DefaultThinkingLevel(ThinkingLevelSetting),
+    ModelThinkingLevel {
+        model_key: String,
+        level: Option<ThinkingLevelSetting>,
+    },
+    ShowImages(bool),
+    AutoResizeImages(bool),
+    BlockImages(bool),
+    EnableSkillCommands(bool),
+    DefaultProjectTrust(DefaultProjectTrust),
+    Transport(TransportSetting),
+    SteeringMode(QueueModeSetting),
+    FollowUpMode(QueueModeSetting),
+    AutoCompaction(bool),
+}
+
+impl SettingsManager {
+    /// Persists one interactive UI setting while preserving all unrelated JSON fields.
+    pub fn set_ui_setting(&self, update: UiSettingUpdate) -> Result<(), SettingsError> {
+        let path = self.global_path();
+        let result = match update {
+            UiSettingUpdate::Theme(theme) => {
+                store::set_or_remove_top_level(&path, "theme", theme.map(Value::String))
+            }
+            UiSettingUpdate::HideThinkingBlock(hidden) => {
+                store::replace_top_level(&path, "hideThinkingBlock", Value::Bool(hidden))
+            }
+            UiSettingUpdate::OutputPad(pad) => {
+                store::replace_top_level(&path, "outputPad", Value::from(u64::from(pad.min(1))))
+            }
+            UiSettingUpdate::EnabledModels(models) => store::set_or_remove_top_level(
+                &path,
+                "enabledModels",
+                models.map(|items| Value::Array(items.into_iter().map(Value::String).collect())),
+            ),
+            UiSettingUpdate::DefaultThinkingLevel(level) => store::replace_top_level(
+                &path,
+                "defaultThinkingLevel",
+                serde_json::to_value(level).expect("thinking level serializes"),
+            ),
+            UiSettingUpdate::ModelThinkingLevel { model_key, level } => {
+                store::set_or_remove_nested_field(
+                    &path,
+                    "modelThinkingLevels",
+                    &model_key,
+                    level.map(|level| {
+                        serde_json::to_value(level).expect("thinking level serializes")
+                    }),
+                )
+            }
+            UiSettingUpdate::ShowImages(enabled) => store::patch_object(
+                &path,
+                "terminal",
+                Map::from_iter([("showImages".into(), Value::Bool(enabled))]),
+            ),
+            UiSettingUpdate::AutoResizeImages(enabled) => store::patch_object(
+                &path,
+                "images",
+                Map::from_iter([("autoResize".into(), Value::Bool(enabled))]),
+            ),
+            UiSettingUpdate::BlockImages(blocked) => store::patch_object(
+                &path,
+                "images",
+                Map::from_iter([("blockImages".into(), Value::Bool(blocked))]),
+            ),
+            UiSettingUpdate::EnableSkillCommands(enabled) => {
+                store::replace_top_level(&path, "enableSkillCommands", Value::Bool(enabled))
+            }
+            UiSettingUpdate::DefaultProjectTrust(trust) => {
+                let text = match trust {
+                    DefaultProjectTrust::Ask => "ask",
+                    DefaultProjectTrust::Always => "always",
+                    DefaultProjectTrust::Never => "never",
+                };
+                store::replace_top_level(&path, "defaultProjectTrust", Value::String(text.into()))
+            }
+            UiSettingUpdate::Transport(transport) => {
+                let text = match transport {
+                    TransportSetting::Sse => "sse",
+                    TransportSetting::Websocket => "websocket",
+                    TransportSetting::WebsocketCached => "websocket-cached",
+                    TransportSetting::Auto => "auto",
+                };
+                store::replace_top_level(&path, "transport", Value::String(text.into()))
+            }
+            UiSettingUpdate::SteeringMode(mode) => store::replace_top_level(
+                &path,
+                "steeringMode",
+                serde_json::to_value(mode).expect("queue mode serializes"),
+            ),
+            UiSettingUpdate::FollowUpMode(mode) => store::replace_top_level(
+                &path,
+                "followUpMode",
+                serde_json::to_value(mode).expect("queue mode serializes"),
+            ),
+            UiSettingUpdate::AutoCompaction(enabled) => store::patch_object(
+                &path,
+                "compaction",
+                Map::from_iter([("enabled".into(), Value::Bool(enabled))]),
+            ),
+        };
+        match result {
+            Ok(document) => {
+                self.state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .last_valid
+                    .insert(path, document);
+                Ok(())
+            }
+            Err(error) => {
+                self.record_write_error(SettingsScope::Global, &path, &error);
+                Err(error)
+            }
+        }
+    }
 }

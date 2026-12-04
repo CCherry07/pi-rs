@@ -18,6 +18,48 @@ pub(crate) fn replace_top_level(
     })
 }
 
+pub(crate) fn set_or_remove_top_level(
+    path: &Path,
+    key: &str,
+    value: Option<Value>,
+) -> Result<Map<String, Value>, SettingsError> {
+    update_document(path, |current| {
+        if let Some(value) = value {
+            current.insert(key.to_string(), value);
+        } else {
+            current.remove(key);
+        }
+        Ok(())
+    })
+}
+
+pub(crate) fn set_or_remove_nested_field(
+    path: &Path,
+    object_key: &str,
+    field_key: &str,
+    value: Option<Value>,
+) -> Result<Map<String, Value>, SettingsError> {
+    update_document(path, |current| {
+        if let Some(value) = value {
+            let object = current
+                .entry(object_key.to_string())
+                .or_insert_with(|| Value::Object(Map::new()))
+                .as_object_mut()
+                .ok_or_else(|| SettingsError::InvalidDocument {
+                    path: path.to_path_buf(),
+                    message: format!("{object_key} must be an object"),
+                })?;
+            object.insert(field_key.to_string(), value);
+        } else if let Some(object) = current.get_mut(object_key).and_then(Value::as_object_mut) {
+            object.remove(field_key);
+            if object.is_empty() {
+                current.remove(object_key);
+            }
+        }
+        Ok(())
+    })
+}
+
 pub(crate) fn patch_object(
     path: &Path,
     key: &str,

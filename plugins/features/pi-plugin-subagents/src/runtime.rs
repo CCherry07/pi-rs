@@ -6,9 +6,10 @@ use std::time::Duration;
 
 use futures::FutureExt;
 use pi_core::{ContentBlock, CustomMessageContent, CustomMessageInput, Message, ToolResult, Usage};
+use pi_plugin::session::SharedSessionRecord;
 use pi_plugin::{
     IsolatedMessageDelivery, IsolatedSessionHandle, IsolatedSessionOutcome, IsolatedSessionRequest,
-    IsolatedSessionTurnHandle, PluginContextHandle, SendMessageOptions, SessionContext,
+    IsolatedSessionTurnHandle, MessageDelivery, SendMessageOptions, SessionContext,
     SessionSnapshot,
 };
 use pi_utils::time::unix_timestamp_ms_u64 as now_ms;
@@ -30,7 +31,8 @@ const DEFAULT_MAX_SPAWNS_PER_ROOT: usize = 64;
 const DEFAULT_MAX_ACTIVE_AGENTS: usize = 8;
 const MAX_TASK_REPORT_BYTES: usize = 16 * 1024;
 const RECOVERY_ENTRY_TYPE: &str = "pi.subagents.agent";
-const RECOVERY_VERSION: u64 = 1;
+const LEGACY_RECOVERY_VERSION: u64 = 1;
+const RECOVERY_VERSION: u64 = 2;
 const MARKER_PREFIX: &str = "<!-- pi-rs-agent:";
 const MARKER_SUFFIX: &str = " -->";
 
@@ -99,7 +101,7 @@ struct RuntimeState {
 #[derive(Clone)]
 struct OwnerSession {
     session: SessionContext,
-    pi_session: Option<pi_session::WeakPiSession>,
+    path: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -118,6 +120,8 @@ struct AgentRecord {
     max_depth: usize,
     profile: SubagentProfile,
     task: Option<String>,
+    init_checkpointed: bool,
+    task_checkpointed: bool,
     pending_request: Option<IsolatedSessionRequest>,
     detached: bool,
     handle: Option<IsolatedSessionHandle>,
@@ -201,13 +205,58 @@ struct PersistedAgent {
     updated_at: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedAgentPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    child_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    child_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    task: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_request: Option<IsolatedSessionRequest>,
+    state: AgentState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    current_turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_report: Option<AgentTaskReport>,
+    #[serde(default, skip_serializing_if = "is_default_usage")]
+    usage: Usage,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
+    updated_at: u64,
+}
+
+fn is_default_usage(usage: &Usage) -> bool {
+    *usage == Usage::default()
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct AgentCheckpoint {
+struct LegacyAgentCheckpoint {
     version: u64,
     root_session_id: String,
     agent_id: String,
     agent: Option<PersistedAgent>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AgentCheckpointV2 {
+    version: u64,
+    root_session_id: String,
+    agent_id: String,
+    #[serde(flatten)]
+    payload: CheckpointPayloadV2,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum CheckpointPayloadV2 {
+    Init { agent: Box<PersistedAgent> },
+    Update { patch: Box<PersistedAgentPatch> },
+    Tombstone,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -397,7 +446,7 @@ impl SubagentRuntime {
         if !self.inner.checkpointing {
             return Ok(());
         }
-        let (context, checkpoint) = {
+        let (context, checkpoint, sent_init, sent_task) = {
             let state = self.lock();
             let agent = state
                 .agents
@@ -413,20 +462,71 @@ impl SubagentRuntime {
                         agent.root_session_id
                     )
                 })?;
-            (
-                context,
-                AgentCheckpoint {
-                    version: RECOVERY_VERSION,
-                    root_session_id: agent.root_session_id.clone(),
-                    agent_id: agent.id.clone(),
-                    agent: Some(PersistedAgent::from(agent)),
-                },
-            )
+            if !agent.init_checkpointed {
+                let sent_task = agent.task.is_some();
+                (
+                    context,
+                    AgentCheckpointV2 {
+                        version: RECOVERY_VERSION,
+                        root_session_id: agent.root_session_id.clone(),
+                        agent_id: agent.id.clone(),
+                        payload: CheckpointPayloadV2::Init {
+                            agent: Box::new(PersistedAgent::from(agent)),
+                        },
+                    },
+                    true,
+                    sent_task,
+                )
+            } else {
+                let task = (!agent.task_checkpointed)
+                    .then(|| agent.task.clone())
+                    .flatten();
+                let sent_task = task.is_some();
+                (
+                    context,
+                    AgentCheckpointV2 {
+                        version: RECOVERY_VERSION,
+                        root_session_id: agent.root_session_id.clone(),
+                        agent_id: agent.id.clone(),
+                        payload: CheckpointPayloadV2::Update {
+                            patch: Box::new(PersistedAgentPatch {
+                                child_session_id: agent.child_session_id.clone(),
+                                child_path: agent.child_path.clone(),
+                                task,
+                                pending_request: agent.pending_request.clone(),
+                                state: agent.state,
+                                current_turn_id: agent
+                                    .current_turn
+                                    .as_ref()
+                                    .map(|turn| turn.id().as_str().to_string()),
+                                last_report: agent.last_report.clone(),
+                                usage: agent.usage.clone(),
+                                warnings: agent.warnings.clone(),
+                                updated_at: agent.updated_at,
+                            }),
+                        },
+                    },
+                    false,
+                    sent_task,
+                )
+            }
         };
         let data = serde_json::to_value(checkpoint).map_err(|error| error.to_string())?;
         context
             .append_entry(RECOVERY_ENTRY_TYPE, Some(raw_json(&data)))
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        if sent_init || sent_task {
+            let mut state = self.lock();
+            if let Some(agent) = state.agents.get_mut(id) {
+                if sent_init {
+                    agent.init_checkpointed = true;
+                }
+                if sent_task {
+                    agent.task_checkpointed = true;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn checkpoint_tombstone(
@@ -438,11 +538,11 @@ impl SubagentRuntime {
         if !self.inner.checkpointing {
             return Ok(());
         }
-        let data = serde_json::to_value(AgentCheckpoint {
+        let data = serde_json::to_value(AgentCheckpointV2 {
             version: RECOVERY_VERSION,
             root_session_id,
             agent_id,
-            agent: None,
+            payload: CheckpointPayloadV2::Tombstone,
         })
         .map_err(|error| error.to_string())?;
         context
@@ -511,7 +611,9 @@ impl SubagentRuntime {
                     depth: persisted.depth,
                     max_depth: persisted.max_depth,
                     profile: persisted.profile,
+                    task_checkpointed: persisted.task.is_some(),
                     task: persisted.task,
+                    init_checkpointed: true,
                     pending_request: persisted.pending_request,
                     detached: persisted.detached,
                     handle: None,
@@ -581,38 +683,20 @@ impl SubagentRuntime {
                 .lock()
                 .sessions
                 .get(&parent_session_id)
-                .and_then(|registered| registered.pi_session.as_ref())
-                .and_then(pi_session::WeakPiSession::upgrade);
+                .map(|registered| registered.session.clone());
             let result = match parent {
-                Some(parent) => match pi_session::SessionStore::open(&child_path) {
-                    Ok((_, document)) if document.header.id == child_session_id => {
-                        parent.restore_isolated_session(&child_path).await
-                    }
-                    Ok((_, document)) => Err(
-                        pi_session::MultiSessionManagerError::InvalidIsolatedRequest(format!(
-                            "restored child id {:?} does not match checkpoint {:?}",
-                            document.header.id, child_session_id
-                        )),
-                    ),
-                    Err(error) => Err(pi_session::SessionError::from(error).into()),
-                },
-                None => Err(
-                    pi_session::MultiSessionManagerError::InvalidIsolatedRequest(format!(
-                        "parent session {parent_session_id:?} was not restored"
-                    )),
-                ),
+                Some(parent) => parent
+                    .restore_isolated_session(&child_path, &child_session_id)
+                    .await
+                    .map_err(|error| error.to_string()),
+                None => Err(format!(
+                    "parent session {parent_session_id:?} was not restored"
+                )),
             };
             match result {
-                Ok(isolated_id) => {
-                    let context = self
-                        .lock()
-                        .sessions
-                        .get(&parent_session_id)
-                        .map(|registered| registered.session.clone());
+                Ok(handle) => {
                     if let Some(agent) = self.lock().agents.get_mut(&agent_id) {
-                        if let Some(context) = context {
-                            agent.handle = Some(context.isolated_session_handle(isolated_id));
-                        }
+                        agent.handle = Some(handle);
                         agent.updated_at = now_ms();
                     }
                 }
@@ -694,49 +778,43 @@ impl SubagentRuntime {
 
     pub(crate) fn bind_session(&self, id: String, session: SessionContext) {
         let mut state = self.lock();
-        let pi_session = state
+        let path = state
             .sessions
             .get(&id)
-            .and_then(|registered| registered.pi_session.clone());
-        state.sessions.insert(
-            id,
-            OwnerSession {
-                session,
-                pi_session,
-            },
-        );
+            .and_then(|registered| registered.path.clone())
+            .or_else(|| session.path().ok());
+        state.sessions.insert(id, OwnerSession { session, path });
         drop(state);
         self.wake();
     }
 
-    /// Completes outer-session registration and starts any durable recovery
-    /// owned by this session. Calling this again after a session replacement
-    /// rebinds the same frontend handle to the newly published generation.
-    pub fn session_registered(&self, session: pi_session::PiSession) {
-        let session_id = session.id();
-        let context = pi_plugin::ContextParts::new(
-            session
-                .current()
-                .plugin_context(pi_plugin::PluginContextScope::Base),
-        )
-        .session;
-        self.bind_session(session_id.clone(), context);
-        if let Some(registered) = self.lock().sessions.get_mut(&session_id) {
-            registered.pi_session = Some(session.downgrade());
+    pub(crate) fn register_session(&self, id: String, path: PathBuf, session: SessionContext) {
+        self.lock().sessions.insert(
+            id,
+            OwnerSession {
+                session,
+                path: Some(path),
+            },
+        );
+        self.wake();
+    }
+
+    /// Installs durable recovery state from the root journal and spawns an
+    /// owned task to reattach materialized child sessions and queued launches.
+    pub(crate) fn begin_recovery(&self, session_id: &str) -> Result<(), String> {
+        if self.install_recovery_state(session_id)? {
+            let weak = self.downgrade();
+            let root_id = session_id.to_string();
+            let monitor_id = format!("recovery:{root_id}");
+            let owner = root_id.clone();
+            let task = tokio::spawn(async move {
+                if let Some(runtime) = weak.upgrade() {
+                    runtime.restore_root(&root_id).await;
+                }
+            });
+            self.register_monitor(monitor_id, owner, task);
         }
-        match self.install_recovery_state(&session_id) {
-            Ok(true) => {
-                let runtime = self.clone();
-                tokio::spawn(async move {
-                    runtime.restore_root(&session_id).await;
-                });
-            }
-            Ok(false) => {}
-            Err(error) => session.current().notify_plugin(
-                format!("Subagent recovery state was ignored: {error}"),
-                pi_session::NoticeLevel::Warning,
-            ),
-        }
+        Ok(())
     }
 
     pub(crate) fn set_task(&self, id: &str, task: &str) -> Result<(), LaunchError> {
@@ -823,6 +901,8 @@ impl SubagentRuntime {
                 max_depth,
                 profile,
                 task: None,
+                init_checkpointed: false,
+                task_checkpointed: false,
                 pending_request: None,
                 detached,
                 handle: None,
@@ -927,10 +1007,9 @@ impl SubagentRuntime {
         let mut state = self.lock();
         let child_path = state.sessions.get(child_session_id).and_then(|registered| {
             registered
-                .pi_session
-                .as_ref()
-                .and_then(pi_session::WeakPiSession::upgrade)
-                .map(|session| session.path())
+                .path
+                .clone()
+                .or_else(|| registered.session.path().ok())
                 .or_else(|| {
                     registered
                         .session
@@ -1293,7 +1372,7 @@ impl SubagentRuntime {
         if target == "parent" {
             return self.send_to_parent(sender_session_id, message);
         }
-        let (handle, child_session_id, agent_id, root_session_id, root, owner) = {
+        let (handle, child_session_id, agent_id, root_session_id, root) = {
             let state = self.lock();
             let agent = owned_agent(&state, sender_session_id, target)?;
             (
@@ -1307,15 +1386,8 @@ impl SubagentRuntime {
                 state
                     .sessions
                     .get(&agent.root_session_id)
-                    .and_then(|session| session.pi_session.as_ref())
-                    .and_then(pi_session::WeakPiSession::upgrade)
+                    .map(|registered| registered.session.clone())
                     .ok_or_else(|| "root session is no longer available".to_string())?,
-                state
-                    .sessions
-                    .get(sender_session_id)
-                    .and_then(|session| session.pi_session.as_ref())
-                    .and_then(pi_session::WeakPiSession::upgrade)
-                    .ok_or_else(|| "owner session is no longer available".to_string())?,
             )
         };
         let child_session_id = child_session_id
@@ -1327,17 +1399,15 @@ impl SubagentRuntime {
             "parent",
             &message,
         )?;
-        let receipt = owner
-            .send_custom_to_isolated_session(
-                handle.id(),
-                CustomMessageInput {
-                    custom_type: "agent_message".into(),
-                    content: CustomMessageContent::Text(message),
-                    display: true,
-                    details: Some(projection_details(&event, &child_session_id)),
-                },
-            )
+        let receipt = handle
+            .send_custom_message(CustomMessageInput {
+                custom_type: "agent_message".into(),
+                content: CustomMessageContent::Text(message),
+                display: true,
+                details: Some(projection_details(&event, &child_session_id)),
+            })
             .map_err(|error| format!("could not project collaboration message: {error}"))?;
+        self.wake();
         Ok(json!({
             "target": agent_id,
             "eventRecordId": event.id,
@@ -1367,14 +1437,12 @@ impl SubagentRuntime {
                 state
                     .sessions
                     .get(&agent.root_session_id)
-                    .and_then(|session| session.pi_session.as_ref())
-                    .and_then(pi_session::WeakPiSession::upgrade)
+                    .map(|registered| registered.session.clone())
                     .ok_or_else(|| "root session is no longer available".to_string())?,
                 state
                     .sessions
                     .get(&agent.parent_session_id)
-                    .and_then(|session| session.pi_session.as_ref())
-                    .and_then(pi_session::WeakPiSession::upgrade),
+                    .map(|registered| registered.session.clone()),
             )
         };
         let event = persist_message_event(
@@ -1386,15 +1454,22 @@ impl SubagentRuntime {
         )?;
         let parent = parent.ok_or_else(|| "parent session is no longer available".to_string())?;
         parent
-            .send_custom_message(CustomMessageInput {
-                custom_type: "agent_message".into(),
-                content: CustomMessageContent::Text(format!(
-                    "Message from agent {agent_id}:\n{message}"
-                )),
-                display: true,
-                details: Some(projection_details(&event, &parent_session_id)),
-            })
+            .send_message(
+                CustomMessageInput {
+                    custom_type: "agent_message".into(),
+                    content: CustomMessageContent::Text(format!(
+                        "Message from agent {agent_id}:\n{message}"
+                    )),
+                    display: true,
+                    details: Some(projection_details(&event, &parent_session_id)),
+                },
+                SendMessageOptions {
+                    trigger_turn: Some(true),
+                    deliver_as: Some(MessageDelivery::Steer),
+                },
+            )
             .map_err(|error| format!("could not project collaboration message: {error}"))?;
+        self.wake();
         Ok(json!({
             "target":"parent",
             "acceptedAs":"steer",
@@ -1494,23 +1569,17 @@ impl SubagentRuntime {
         Ok(())
     }
 
-    pub(crate) fn register_wait(
-        &self,
-        session_id: &str,
-    ) -> Result<(WaitRegistration, pi_session::PiSession), String> {
-        let root = self.root_session(session_id)?;
+    pub(crate) fn register_wait(&self, session_id: &str) -> Result<WaitRegistration, String> {
+        self.ensure_root_session_available(session_id)?;
         *self
             .lock()
             .active_waits
             .entry(session_id.to_string())
             .or_default() += 1;
-        Ok((
-            WaitRegistration {
-                runtime: self.downgrade(),
-                session_id: session_id.to_string(),
-            },
-            root,
-        ))
+        Ok(WaitRegistration {
+            runtime: self.downgrade(),
+            session_id: session_id.to_string(),
+        })
     }
 
     pub(crate) fn evaluate_wait(
@@ -1599,7 +1668,7 @@ impl SubagentRuntime {
         remove_consumed_projections(messages, &consumed)
     }
 
-    fn root_session(&self, owner: &str) -> Result<pi_session::PiSession, String> {
+    fn ensure_root_session_available(&self, owner: &str) -> Result<(), String> {
         let state = self.lock();
         let root_session_id = state
             .assignments
@@ -1609,8 +1678,7 @@ impl SubagentRuntime {
         state
             .sessions
             .get(root_session_id)
-            .and_then(|session| session.pi_session.as_ref())
-            .and_then(pi_session::WeakPiSession::upgrade)
+            .map(|_| ())
             .ok_or_else(|| format!("root session {root_session_id} is no longer available"))
     }
 
@@ -1693,6 +1761,7 @@ impl SubagentRuntime {
         state.assignments.remove(session_id);
         if closing_root {
             state.roots.remove(session_id);
+            state.recovering_roots.remove(session_id);
         }
         drop(state);
         self.wake();
@@ -1779,15 +1848,10 @@ impl SubagentRuntime {
             let Some(parent) = state.sessions.get(&agent.parent_session_id) else {
                 return;
             };
-            (
-                parent.session.handle_for_adapter(),
-                agent.profile.name.clone(),
-                report,
-            )
+            (parent.session.clone(), agent.profile.name.clone(), report)
         };
-        let (handle, agent_name, report) = notification;
-        if let Err(error) = send_custom_message(
-            &handle,
+        let (parent_session, agent_name, report) = notification;
+        if let Err(error) = parent_session.send_message(
             CustomMessageInput {
                 custom_type: "agent_settled".into(),
                 content: CustomMessageContent::Text(format!(
@@ -1800,7 +1864,10 @@ impl SubagentRuntime {
                     &json!({"agentId":id,"agent":agent_name,"report":report}),
                 )),
             },
-            true,
+            SendMessageOptions {
+                trigger_turn: Some(true),
+                deliver_as: None,
+            },
         ) {
             if let Some(agent) = self.lock().agents.get_mut(id) {
                 agent
@@ -1933,35 +2000,15 @@ fn snapshot(agent: &AgentRecord) -> AgentSnapshot {
     }
 }
 
-fn send_custom_message(
-    handle: &PluginContextHandle,
-    message: CustomMessageInput,
-    trigger_turn: bool,
-) -> Result<(), String> {
-    handle
-        .access_for_adapter()
-        .and_then(|access| {
-            access.send_message(
-                message,
-                SendMessageOptions {
-                    trigger_turn: Some(trigger_turn),
-                    deliver_as: None,
-                },
-            )
-        })
-        .map_err(|error| error.to_string())
-}
-
 fn persist_message_event(
-    root: &pi_session::PiSession,
+    root: &SessionContext,
     root_session_id: &str,
     recipient_session_id: &str,
     from: &str,
     message: &str,
 ) -> Result<CollaborationMessage, String> {
-    let record = root
-        .current()
-        .append_custom_record(
+    let receipt = root
+        .append_entry_with_receipt(
             COLLABORATION_ENTRY_TYPE,
             Some(message_event_data(
                 root_session_id,
@@ -1972,17 +2019,15 @@ fn persist_message_event(
         )
         .map_err(|error| format!("could not persist collaboration event: {error}"))?;
     Ok(CollaborationMessage {
-        id: record.id.clone(),
-        sequence: record.seq,
+        id: receipt.id,
+        sequence: receipt.sequence,
         from: from.to_string(),
         message: message.to_string(),
-        created_at: u64::try_from(record.timestamp_ms).unwrap_or_default(),
+        created_at: u64::try_from(receipt.timestamp_ms).unwrap_or_default(),
     })
 }
 
-fn snapshot_records(
-    snapshot: &SessionSnapshot,
-) -> Result<Vec<pi_session::SharedSessionRecord>, String> {
+fn snapshot_records(snapshot: &SessionSnapshot) -> Result<Vec<SharedSessionRecord>, String> {
     snapshot
         .branch()
         .iter()
@@ -2128,31 +2173,103 @@ fn recovery_agents(snapshot: &SessionSnapshot) -> Result<Vec<PersistedAgent>, St
             .get("data")
             .cloned()
             .ok_or_else(|| "subagent recovery entry is missing data".to_string())?;
-        let checkpoint: AgentCheckpoint =
-            serde_json::from_value(data).map_err(|error| error.to_string())?;
-        if checkpoint.version != RECOVERY_VERSION {
-            return Err(format!(
-                "unsupported subagent recovery version {}",
-                checkpoint.version
-            ));
+        let version = data
+            .get("version")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| "subagent recovery entry is missing version".to_string())?;
+        match version {
+            LEGACY_RECOVERY_VERSION => {
+                let checkpoint: LegacyAgentCheckpoint =
+                    serde_json::from_value(data).map_err(|error| error.to_string())?;
+                validate_checkpoint_envelope(
+                    &checkpoint.root_session_id,
+                    snapshot.id(),
+                    &checkpoint.agent_id,
+                    checkpoint.agent.as_ref().map(|agent| agent.id.as_str()),
+                )?;
+                latest.insert(checkpoint.agent_id, checkpoint.agent);
+            }
+            RECOVERY_VERSION => {
+                let checkpoint: AgentCheckpointV2 =
+                    serde_json::from_value(data).map_err(|error| error.to_string())?;
+                match checkpoint.payload {
+                    CheckpointPayloadV2::Init { agent } => {
+                        validate_checkpoint_envelope(
+                            &checkpoint.root_session_id,
+                            snapshot.id(),
+                            &checkpoint.agent_id,
+                            Some(agent.id.as_str()),
+                        )?;
+                        latest.insert(checkpoint.agent_id, Some(*agent));
+                    }
+                    CheckpointPayloadV2::Update { patch } => {
+                        validate_checkpoint_envelope(
+                            &checkpoint.root_session_id,
+                            snapshot.id(),
+                            &checkpoint.agent_id,
+                            None,
+                        )?;
+                        let Some(Some(existing)) = latest.get_mut(&checkpoint.agent_id) else {
+                            return Err(format!(
+                                "subagent recovery delta for {} has no preceding init checkpoint",
+                                checkpoint.agent_id
+                            ));
+                        };
+                        apply_agent_patch(existing, *patch);
+                    }
+                    CheckpointPayloadV2::Tombstone => {
+                        validate_checkpoint_envelope(
+                            &checkpoint.root_session_id,
+                            snapshot.id(),
+                            &checkpoint.agent_id,
+                            None,
+                        )?;
+                        latest.insert(checkpoint.agent_id, None);
+                    }
+                }
+            }
+            other => {
+                return Err(format!("unsupported subagent recovery version {other}"));
+            }
         }
-        if checkpoint.root_session_id != snapshot.id() {
-            return Err(format!(
-                "subagent recovery root {:?} does not match session {:?}",
-                checkpoint.root_session_id,
-                snapshot.id()
-            ));
-        }
-        if checkpoint
-            .agent
-            .as_ref()
-            .is_some_and(|agent| agent.id != checkpoint.agent_id)
-        {
-            return Err("subagent recovery agent id does not match its checkpoint key".into());
-        }
-        latest.insert(checkpoint.agent_id, checkpoint.agent);
     }
     Ok(latest.into_values().flatten().collect())
+}
+
+fn validate_checkpoint_envelope(
+    checkpoint_root: &str,
+    snapshot_id: &str,
+    checkpoint_agent_id: &str,
+    inner_agent_id: Option<&str>,
+) -> Result<(), String> {
+    if checkpoint_root != snapshot_id {
+        return Err(format!(
+            "subagent recovery root {checkpoint_root:?} does not match session {snapshot_id:?}"
+        ));
+    }
+    if inner_agent_id.is_some_and(|id| id != checkpoint_agent_id) {
+        return Err("subagent recovery agent id does not match its checkpoint key".into());
+    }
+    Ok(())
+}
+
+fn apply_agent_patch(agent: &mut PersistedAgent, patch: PersistedAgentPatch) {
+    if let Some(child_session_id) = patch.child_session_id {
+        agent.child_session_id = Some(child_session_id);
+    }
+    if let Some(child_path) = patch.child_path {
+        agent.child_path = Some(child_path);
+    }
+    if let Some(task) = patch.task {
+        agent.task = Some(task);
+    }
+    agent.pending_request = patch.pending_request;
+    agent.state = patch.state;
+    agent.current_turn_id = patch.current_turn_id;
+    agent.last_report = patch.last_report;
+    agent.usage = patch.usage;
+    agent.warnings = patch.warnings;
+    agent.updated_at = patch.updated_at;
 }
 
 fn reconcile_recovered_agents(agents: &mut [PersistedAgent]) {

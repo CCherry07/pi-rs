@@ -475,7 +475,7 @@ impl AgentSession {
         self.append_custom_record_from_plugin(custom_type, data)
     }
 
-    pub(super) fn append_custom_record_from_plugin(
+    pub(crate) fn append_custom_record_from_plugin(
         &self,
         custom_type: impl Into<String>,
         data: Option<Arc<serde_json::value::RawValue>>,

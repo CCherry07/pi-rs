@@ -27,6 +27,15 @@ pub(in crate::tui) fn snapshot(app: &App) -> Vec<UiTranscriptItem> {
                 "executionStarted": true, "argsComplete": true, "isPartial": matches!(state, ShellState::Running),
                 "isError": matches!(state, ShellState::Failed(_) | ShellState::Finished { exit_code: Some(1..), .. }), "cwd": app.cwd,
             }),
+            TranscriptItem::CompactionSummary { tokens_before, summary } => json!({
+                "kind": "compaction", "tokensBefore": tokens_before, "summary": summary,
+            }),
+            TranscriptItem::BranchSummary { summary } => json!({
+                "kind": "branchSummary", "summary": summary,
+            }),
+            TranscriptItem::SkillInvocation { name, content } => json!({
+                "kind": "skill", "name": name, "content": content,
+            }),
             TranscriptItem::Notice(_) => return None,
         };
         let mut hash = std::hash::DefaultHasher::new();

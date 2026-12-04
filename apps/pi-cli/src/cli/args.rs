@@ -1,7 +1,9 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 
 #[derive(Debug, Parser)]
 #[command(name = "pi", version, about = "Pi coding agent for the terminal")]
@@ -408,68 +410,6 @@ pub(crate) enum PluginPublishCommand {
     },
 }
 
-pub(crate) type AppConfig = pi_coding::Config;
-
-pub(crate) fn resolve_app_config(cli: &Cli) -> Result<AppConfig, String> {
-    let cwd = std::fs::canonicalize(&cli.cwd)
-        .map_err(|error| format!("cannot access cwd {}: {error}", cli.cwd.display()))?;
-    let agent_dir = cli
-        .agent_dir
-        .clone()
-        .or_else(pi_coding::default_agent_dir)
-        .ok_or_else(|| "cannot determine agent directory; pass --agent-dir".to_string())?;
-    let mut config = AppConfig::new(cwd, agent_dir);
-    if let Some(session_path) = &cli.session {
-        config.session_path.clone_from(session_path);
-    }
-    config.apply_session_dir_setting(cli.session_dir.as_deref(), cli.session.is_some());
-    config.model = cli.model.clone().filter(|model| !model.trim().is_empty());
-    config.thinking = cli.thinking.map(Into::into);
-    config.base_url.clone_from(&cli.base_url);
-    config.requested_provider = cli
-        .provider
-        .clone()
-        .filter(|provider| !provider.trim().is_empty());
-    config.provider = config
-        .requested_provider
-        .clone()
-        .unwrap_or_else(|| "openai-compatible".to_string());
-    config.api_key = cli
-        .api_key
-        .clone()
-        .filter(|key| !key.trim().is_empty())
-        .or_else(|| {
-            (config.provider == "openai-compatible")
-                .then(|| std::env::var("OPENAI_API_KEY").ok())
-                .flatten()
-                .filter(|key| !key.trim().is_empty())
-        });
-    config.trust_override = cli
-        .approve
-        .then_some(true)
-        .or(cli.no_approve.then_some(false));
-    config.native_plugins.clone_from(&cli.native_plugins);
-    config.extensions.clone_from(&cli.extensions);
-    config.discover_extensions = !cli.no_extensions;
-    // MCP is a built-in extension in the Pi product. Explicit -e sources remain
-    // independent when automatic/built-in extensions are disabled.
-    config.load_mcp_config = !cli.no_mcp && !cli.no_extensions;
-    config.disable_tools = cli.no_tools;
-    config.selected_tools = cli.tools.as_ref().map(|tools| {
-        tools
-            .iter()
-            .map(|name| name.trim().to_string())
-            .filter(|name| !name.is_empty())
-            .collect()
-    });
-    config.offline = cli.offline
-        || std::env::var("PI_OFFLINE").is_ok_and(|value| {
-            value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("yes")
-        });
-    config.set_skill_paths(cli.skills.iter().cloned());
-    Ok(config)
-}
-
 impl Cli {
     pub(crate) fn acp_options(&self, sessions_dir: PathBuf) -> pi_acp::AcpOptions {
         let options = pi_acp::AcpOptions::new(sessions_dir);
@@ -511,15 +451,165 @@ fn normalize_pi_arg(argument: OsString) -> OsString {
     }
 }
 
+struct BuiltinFlagSchema {
+    subcommands: BTreeSet<String>,
+    long_options: BTreeSet<String>,
+    long_value_options: BTreeSet<String>,
+    short_value_options: BTreeSet<String>,
+}
+
+impl BuiltinFlagSchema {
+    fn global() -> &'static Self {
+        static SCHEMA: OnceLock<BuiltinFlagSchema> = OnceLock::new();
+        SCHEMA.get_or_init(Self::from_clap)
+    }
+
+    fn from_clap() -> Self {
+        let command = Cli::command();
+        let mut subcommands = BTreeSet::new();
+        for sub in command.get_subcommands() {
+            subcommands.insert(sub.get_name().to_string());
+            for alias in sub.get_all_aliases() {
+                subcommands.insert(alias.to_string());
+            }
+        }
+        let mut long_options = BTreeSet::from(["help".to_string(), "version".to_string()]);
+        let mut long_value_options = BTreeSet::new();
+        let mut short_value_options = BTreeSet::new();
+        for arg in command.get_arguments() {
+            let takes_values = arg.get_action().takes_values();
+            if let Some(long) = arg.get_long() {
+                long_options.insert(long.to_string());
+                if takes_values {
+                    long_value_options.insert(long.to_string());
+                }
+            }
+            for alias in arg.get_all_aliases().into_iter().flatten() {
+                long_options.insert(alias.to_string());
+                if takes_values {
+                    long_value_options.insert(alias.to_string());
+                }
+            }
+            if takes_values {
+                if let Some(short) = arg.get_short() {
+                    short_value_options.insert(format!("-{short}"));
+                }
+                for alias in arg.get_all_short_aliases().into_iter().flatten() {
+                    short_value_options.insert(format!("-{alias}"));
+                }
+            }
+        }
+        Self {
+            subcommands,
+            long_options,
+            long_value_options,
+            short_value_options,
+        }
+    }
+}
+
+/// Extracts unknown `--extension-flag` arguments registered by JS/TS extensions while
+/// preserving every built-in option, value-bearing flag, and subcommand derived from [`Cli`].
+pub(crate) fn split_extension_flags(
+    arguments: Vec<String>,
+) -> (Vec<String>, BTreeMap<String, serde_json::Value>) {
+    let schema = BuiltinFlagSchema::global();
+    let forces_prompt = arguments
+        .iter()
+        .take_while(|argument| argument.as_str() != "--")
+        .any(|argument| matches!(argument.as_str(), "-p" | "--print" | "--json"));
+    let mut consumes_next = false;
+    let subcommand = arguments.iter().enumerate().find_map(|(index, argument)| {
+        if consumes_next {
+            consumes_next = false;
+            return None;
+        }
+        if argument == "--" {
+            return Some(false);
+        }
+        if let Some(long) = argument.strip_prefix("--") {
+            let (name, has_value) = long
+                .split_once('=')
+                .map_or((long, false), |(name, _)| (name, true));
+            consumes_next = !has_value && schema.long_value_options.contains(name);
+            return None;
+        }
+        if schema.short_value_options.contains(argument.as_str()) {
+            consumes_next = true;
+            return None;
+        }
+        if argument.starts_with('-') {
+            return None;
+        }
+        // MCP and doctor carry their own `--json` flag that belongs to the subcommand parser,
+        // not top-level prompt output mode.
+        let json_bearing_subcommand = matches!(argument.as_str(), "mcp" | "doctor")
+            && !arguments[..index]
+                .iter()
+                .any(|arg| matches!(arg.as_str(), "-p" | "--print" | "--json"));
+        Some(json_bearing_subcommand || (!forces_prompt && schema.subcommands.contains(argument)))
+    });
+    if subcommand == Some(true) {
+        return (arguments, BTreeMap::new());
+    }
+
+    let mut cli_arguments = Vec::with_capacity(arguments.len());
+    let mut values = BTreeMap::new();
+    let mut positional_only = false;
+    let mut consumes_next = false;
+    let mut arguments = arguments.into_iter().peekable();
+    while let Some(argument) = arguments.next() {
+        if consumes_next {
+            consumes_next = false;
+            cli_arguments.push(argument);
+            continue;
+        }
+        if positional_only || argument == "--" {
+            positional_only = true;
+            cli_arguments.push(argument);
+            continue;
+        }
+        let Some(long) = argument.strip_prefix("--") else {
+            consumes_next = schema.short_value_options.contains(argument.as_str());
+            if !argument.starts_with('-') {
+                positional_only = true;
+            }
+            cli_arguments.push(argument);
+            continue;
+        };
+        let (name, explicit) = long
+            .split_once('=')
+            .map_or((long, None), |(name, value)| (name, Some(value)));
+        if schema.long_options.contains(name) {
+            consumes_next = explicit.is_none() && schema.long_value_options.contains(name);
+            cli_arguments.push(argument);
+            continue;
+        }
+        let value = explicit.map_or_else(
+            || {
+                arguments
+                    .next_if(|next| !next.starts_with('-') && !next.starts_with('@'))
+                    .map_or(serde_json::Value::Bool(true), serde_json::Value::String)
+            },
+            |value| serde_json::Value::String(value.to_string()),
+        );
+        values.insert(name.to_string(), value);
+    }
+    (cli_arguments, values)
+}
+
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::ffi::OsString;
     use std::path::PathBuf;
 
     use clap::{CommandFactory, Parser};
+    use serde_json::json;
 
     use super::{
-        AuthCommand, Cli, CliCommand, PluginCommand, normalize_pi_arg, resolve_app_config,
+        AuthCommand, Cli, CliCommand, OutputMode, PluginCommand, normalize_pi_arg,
+        split_extension_flags,
     };
 
     #[test]
@@ -538,7 +628,7 @@ mod tests {
         let cli = Cli::try_parse_from(["pi", "--mode", "rpc", "--no-session"])
             .expect("Pi model discovery uses an ephemeral RPC session");
         assert!(cli.no_session);
-        assert_eq!(cli.mode, Some(super::OutputMode::Rpc));
+        assert_eq!(cli.mode, Some(OutputMode::Rpc));
         let cli =
             Cli::try_parse_from(["pi", "--no-session", "--session", "existing.jsonl"]).unwrap();
         assert!(cli.no_session);
@@ -548,36 +638,6 @@ mod tests {
         );
         let cli = Cli::try_parse_from(["pi", "--no-session", "--session-id", "probe-id"]).unwrap();
         assert_eq!(cli.session_id.as_deref(), Some("probe-id"));
-    }
-
-    #[test]
-    fn explicit_skills_resolve_from_startup_cwd() {
-        let directory = tempfile::tempdir().unwrap();
-        let cwd = std::fs::canonicalize(directory.path()).unwrap();
-        let absolute = cwd.join("external/SKILL.md");
-        let cli = Cli::try_parse_from([
-            "pi",
-            "--cwd",
-            cwd.to_str().unwrap(),
-            "--agent-dir",
-            cwd.to_str().unwrap(),
-            "--skill",
-            "library with spaces",
-            "--skill",
-            absolute.to_str().unwrap(),
-            "--skill",
-            "~/skills",
-        ])
-        .unwrap();
-        let config = resolve_app_config(&cli).unwrap();
-        let home_skill = std::env::var_os("HOME").map_or_else(
-            || cwd.join("~/skills"),
-            |home| PathBuf::from(home).join("skills"),
-        );
-        assert_eq!(
-            config.explicit_skill_paths,
-            [cwd.join("library with spaces"), absolute, home_skill]
-        );
     }
 
     #[test]
@@ -650,43 +710,6 @@ mod tests {
     }
 
     #[test]
-    fn acp_session_directory_is_independent_of_model_and_skill_root() {
-        let directory = tempfile::tempdir().unwrap();
-        let sessions = directory.path().join("investigation-sessions");
-        let agent = directory.path().join("agent-resources");
-        let cli = Cli::try_parse_from([
-            "pi",
-            "--acp",
-            "--session-dir",
-            sessions.to_str().unwrap(),
-            "--agent-dir",
-            agent.to_str().unwrap(),
-            "--cwd",
-            directory.path().to_str().unwrap(),
-        ])
-        .unwrap();
-        let config = resolve_app_config(&cli).unwrap();
-        assert_eq!(config.session_path.parent(), Some(sessions.as_path()));
-        assert_eq!(config.agent_dir, agent);
-        assert!(!sessions.exists());
-
-        let cli = Cli::try_parse_from([
-            "pi",
-            "--session-dir",
-            sessions.to_str().unwrap(),
-            "--session",
-            "explicit.jsonl",
-            "--cwd",
-            directory.path().to_str().unwrap(),
-        ])
-        .unwrap();
-        assert_eq!(
-            resolve_app_config(&cli).unwrap().session_path,
-            PathBuf::from("explicit.jsonl")
-        );
-    }
-
-    #[test]
     fn acp_permission_flags_reach_the_server_and_require_acp_mode() {
         let plain = Cli::try_parse_from(["pi", "--acp"]).unwrap();
         assert_eq!(
@@ -746,77 +769,6 @@ mod tests {
             Cli::try_parse_from(["pi", "--session", "old.jsonl", "--session-id", "new-id"])
                 .is_err()
         );
-    }
-
-    #[test]
-    fn resolving_a_new_session_does_not_create_its_directory() {
-        let directory = tempfile::tempdir().unwrap();
-        let session_path = directory.path().join("agent/sessions/new.jsonl");
-        let cli = Cli {
-            command: None,
-            prompt: Vec::new(),
-            print: false,
-            json: false,
-            mode: None,
-            acp: false,
-            acp_permissions: false,
-            acp_permission_timeout: 300,
-            fullscreen: false,
-            no_fullscreen: false,
-            cwd: directory.path().to_path_buf(),
-            session: Some(session_path.clone()),
-            no_session: false,
-            session_dir: None,
-            session_id: None,
-            name: None,
-            model: None,
-            thinking: None,
-            base_url: "https://example.test/v1".to_string(),
-            api_key: None,
-            provider: None,
-            agent_dir: Some(directory.path().join("agent")),
-            native_plugins: Vec::new(),
-            extensions: Vec::new(),
-            no_extensions: false,
-            no_mcp: false,
-            no_tools: false,
-            tools: None,
-            offline: false,
-            skills: Vec::new(),
-            approve: false,
-            no_approve: false,
-        };
-
-        resolve_app_config(&cli).unwrap();
-
-        assert!(!session_path.parent().unwrap().exists());
-    }
-
-    #[test]
-    fn session_dir_setting_rehomes_only_implicit_new_sessions() {
-        let directory = tempfile::tempdir().unwrap();
-        let cli = Cli::try_parse_from([
-            "pi",
-            "--cwd",
-            directory.path().to_str().unwrap(),
-            "--agent-dir",
-            directory.path().join("agent").to_str().unwrap(),
-        ])
-        .unwrap();
-        let mut config = resolve_app_config(&cli).unwrap();
-        let original_name = config.session_path.file_name().unwrap().to_owned();
-
-        config.apply_session_dir_setting(Some("custom-sessions"), false);
-
-        assert_eq!(
-            config.session_path,
-            PathBuf::from("custom-sessions").join(original_name)
-        );
-
-        let explicit = directory.path().join("explicit.jsonl");
-        config.session_path = explicit.clone();
-        config.apply_session_dir_setting(Some("ignored"), true);
-        assert_eq!(config.session_path, explicit);
     }
 
     #[test]
@@ -945,22 +897,6 @@ mod tests {
     }
 
     #[test]
-    fn mcp_disable_flags_preserve_explicit_javascript_extensions() {
-        let no_mcp = Cli::try_parse_from(["pi", "--no-mcp", "-e", "explicit.ts"]).unwrap();
-        let config = resolve_app_config(&no_mcp).unwrap();
-        assert!(!config.load_mcp_config);
-        assert!(config.discover_extensions);
-        assert_eq!(config.extensions, ["explicit.ts"]);
-
-        let no_extensions =
-            Cli::try_parse_from(["pi", "--no-extensions", "-e", "explicit.ts"]).unwrap();
-        let config = resolve_app_config(&no_extensions).unwrap();
-        assert!(!config.load_mcp_config);
-        assert!(!config.discover_extensions);
-        assert_eq!(config.extensions, ["explicit.ts"]);
-    }
-
-    #[test]
     fn auth_check_accepts_sikemux_probe() {
         let result = Cli::try_parse_from(["pi", "auth", "check", "--json"]);
         assert!(result.is_ok(), "Sikemux auth probe must parse: {result:?}");
@@ -1068,12 +1004,241 @@ mod tests {
     }
 
     #[test]
-    fn tools_flag_parses_comma_separated_allowlist() {
-        let cli = Cli::try_parse_from(["pi", "--tools", "read,grep"]).unwrap();
-        let config = resolve_app_config(&cli).unwrap();
+    fn mcp_arguments_reach_the_management_parser_through_the_node_entrypoint() {
+        for arguments in [
+            vec![
+                "mcp",
+                "add",
+                "docs",
+                "--url",
+                "https://example.invalid/mcp",
+                "--exposure",
+                "hidden",
+            ],
+            vec!["--cwd", ".", "mcp", "list", "--json"],
+            vec![
+                "mcp",
+                "add",
+                "docs",
+                "--",
+                "node",
+                "server.js",
+                "--port",
+                "123",
+            ],
+        ] {
+            let input = arguments.into_iter().map(String::from).collect::<Vec<_>>();
+            let (arguments, flags) = split_extension_flags(input.clone());
+            assert_eq!(arguments, input);
+            assert!(flags.is_empty());
+            assert!(matches!(
+                Cli::try_parse_pi_from(arguments).unwrap().command,
+                Some(CliCommand::Mcp { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn node_adapter_extracts_extension_flags_without_stealing_builtin_options_or_prompts() {
+        let (arguments, values) = split_extension_flags(vec![
+            "--fixture-enabled".to_string(),
+            "--print".to_string(),
+            "--fixture-mode=safe".to_string(),
+            "hello".to_string(),
+        ]);
+        assert_eq!(arguments, vec!["--print", "hello"]);
+        assert_eq!(values.get("fixture-mode"), Some(&json!("safe")));
+        assert_eq!(values.get("fixture-enabled"), Some(&json!(true)));
+
+        let (rpc, values) = split_extension_flags(vec![
+            "--mode".to_string(),
+            "rpc".to_string(),
+            "--fixture-enabled".to_string(),
+        ]);
+        assert_eq!(rpc, vec!["--mode", "rpc"]);
+        assert_eq!(values.get("fixture-enabled"), Some(&json!(true)));
+
+        let (no_mcp, values) = split_extension_flags(vec![
+            "--no-mcp".to_string(),
+            "--fixture-enabled".to_string(),
+        ]);
+        assert_eq!(no_mcp, vec!["--no-mcp"]);
+        assert_eq!(values.get("fixture-enabled"), Some(&json!(true)));
+
+        let (arguments, values) = split_extension_flags(vec![
+            "--fixture-mode".to_string(),
+            "safe".to_string(),
+            "--print".to_string(),
+            "hello".to_string(),
+        ]);
+        assert_eq!(arguments, vec!["--print", "hello"]);
+        assert_eq!(values.get("fixture-mode"), Some(&json!("safe")));
+
+        let (prompt_named_like_subcommand, values) = split_extension_flags(vec![
+            "--fixture-enabled".to_string(),
+            "--print".to_string(),
+            "list".to_string(),
+        ]);
+        assert_eq!(prompt_named_like_subcommand, vec!["--print", "list"]);
+        assert_eq!(values.get("fixture-enabled"), Some(&json!(true)));
+
+        let (package_command, values) = split_extension_flags(vec![
+            "--cwd".to_string(),
+            ".".to_string(),
+            "install".to_string(),
+            "source".to_string(),
+            "--local".to_string(),
+        ]);
         assert_eq!(
-            config.selected_tools,
-            Some(vec!["read".to_string(), "grep".to_string()])
+            package_command,
+            vec!["--cwd", ".", "install", "source", "--local"]
         );
+        assert!(values.is_empty());
+
+        let (escaped, values) =
+            split_extension_flags(vec!["--".to_string(), "--literal-prompt".to_string()]);
+        assert_eq!(escaped, vec!["--", "--literal-prompt"]);
+        assert!(values.is_empty());
+
+        let (botmux, values) = split_extension_flags(vec![
+            "--session-id".to_string(),
+            "botmux-id".to_string(),
+            "--name".to_string(),
+            "BotMux task".to_string(),
+            "prompt".to_string(),
+        ]);
+        assert_eq!(
+            botmux,
+            [
+                "--session-id",
+                "botmux-id",
+                "--name",
+                "BotMux task",
+                "prompt"
+            ]
+        );
+        assert!(values.is_empty());
+    }
+
+    #[test]
+    fn node_adapter_preserves_tools_allowlist_and_doctor_subcommand() {
+        for tools_args in [
+            vec!["--fixture-enabled", "--tools", "read,grep", "inspect"],
+            vec!["--fixture-enabled", "--tools=read,grep", "inspect"],
+            vec!["--fixture-enabled", "-t", "read,grep", "inspect"],
+        ] {
+            let input = tools_args.into_iter().map(String::from).collect();
+            let (arguments, values) = split_extension_flags(input);
+            assert_eq!(
+                values,
+                BTreeMap::from([("fixture-enabled".into(), json!(true))])
+            );
+            let parsed = Cli::try_parse_pi_from(arguments).unwrap();
+            assert_eq!(
+                parsed.tools,
+                Some(vec!["read".to_string(), "grep".to_string()])
+            );
+            assert_eq!(parsed.prompt, ["inspect"]);
+        }
+
+        for doctor_args in [
+            vec!["doctor", "--json"],
+            vec!["--cwd", ".", "doctor", "--json"],
+        ] {
+            let input = doctor_args
+                .into_iter()
+                .map(String::from)
+                .collect::<Vec<_>>();
+            let (arguments, values) = split_extension_flags(input.clone());
+            assert_eq!(arguments, input);
+            assert!(values.is_empty());
+            assert!(matches!(
+                Cli::try_parse_pi_from(arguments).unwrap().command,
+                Some(CliCommand::Doctor { json: true })
+            ));
+        }
+    }
+
+    #[test]
+    fn node_adapter_preserves_no_session_before_native_session_resolution() {
+        let input = [
+            "--mode",
+            "rpc",
+            "--no-session",
+            "--session",
+            "existing.jsonl",
+            "--fixture-enabled",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let (arguments, values) = split_extension_flags(input);
+        assert_eq!(
+            values,
+            BTreeMap::from([("fixture-enabled".into(), json!(true))])
+        );
+        let cli = Cli::try_parse_pi_from(arguments).unwrap();
+        assert!(cli.no_session);
+        assert_eq!(
+            cli.session.as_deref(),
+            Some(std::path::Path::new("existing.jsonl"))
+        );
+    }
+
+    #[test]
+    fn node_adapter_preserves_explicit_skill_paths_for_native_parsing() {
+        let input = [
+            "--mode",
+            "rpc",
+            "--skill",
+            "install",
+            "--skill=library with spaces/SKILL.md",
+            "--fixture-enabled",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let (arguments, values) = split_extension_flags(input);
+        assert_eq!(
+            values,
+            BTreeMap::from([("fixture-enabled".into(), json!(true))])
+        );
+        let cli = Cli::try_parse_pi_from(arguments).unwrap();
+        assert_eq!(cli.skills, ["install", "library with spaces/SKILL.md"]);
+        assert!(cli.prompt.is_empty());
+        assert!(Cli::try_parse_pi_from(vec!["--skill".into()]).is_err());
+    }
+
+    #[test]
+    fn node_adapter_preserves_acp_permission_options_for_native_parsing() {
+        for timeout in [
+            vec!["--acp-permission-timeout", "17"],
+            vec!["--acp-permission-timeout=17"],
+        ] {
+            let arguments = ["--acp", "--acp-permissions"]
+                .into_iter()
+                .chain(timeout)
+                .chain([
+                    "--session-dir",
+                    "investigation-sessions",
+                    "--fixture-enabled",
+                    "--no-extensions",
+                    "--no-approve",
+                ])
+                .map(str::to_string)
+                .collect();
+            let (arguments, values) = split_extension_flags(arguments);
+            assert_eq!(
+                values,
+                BTreeMap::from([("fixture-enabled".into(), json!(true))])
+            );
+            let cli = Cli::try_parse_pi_from(arguments).unwrap();
+            assert!(cli.acp);
+            assert!(cli.acp_permissions);
+            assert_eq!(cli.acp_permission_timeout, 17);
+            assert_eq!(cli.session_dir.as_deref(), Some("investigation-sessions"));
+            assert!(cli.no_extensions);
+            assert!(cli.no_approve);
+        }
     }
 }

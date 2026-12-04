@@ -1,0 +1,852 @@
+//! Unified built-in slash command registry, completion queries, and async session effects.
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use pi_agent::AgentLoopStop;
+use pi_core::{ContextBudget, ContextCategory, ModelId, ModelSpec, ProviderId};
+use pi_plugin::CommandSpec;
+use pi_session::{
+    AgentSession, ForkPosition, PiSession, PromptOutcome, SessionInput, ShellExecutionOptions,
+    aggregate_document_usage,
+};
+
+use super::session_catalog::{SessionChoice, compact_path, format_session_age, unix_time_ms};
+use super::state::App;
+use crate::modes::shell_command;
+
+pub(in crate::tui) enum EffectMode {
+    Submit,
+    FollowUp,
+}
+
+pub(in crate::tui) struct EffectDone {
+    pub(in crate::tui) epoch: u64,
+    pub(in crate::tui) status: Result<String, String>,
+    pub(in crate::tui) refresh_transcript: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::tui) struct CommandSuggestion {
+    pub(in crate::tui) invocation: String,
+    pub(in crate::tui) label: Option<String>,
+    pub(in crate::tui) description: String,
+    pub(in crate::tui) argument_hint: Option<String>,
+    pub(in crate::tui) apply_on_enter: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) struct BuiltinSlashCommand {
+    pub(in crate::tui) invocation: &'static str,
+    pub(in crate::tui) argument_hint: Option<&'static str>,
+    pub(in crate::tui) completion_description: &'static str,
+    pub(in crate::tui) help_description: &'static str,
+}
+
+/// Single source of truth for all built-in TUI slash commands.
+///
+/// Order is preserved in `command_suggestions` (with `/new` first and `/resume`
+/// second to match interactive selector defaults). Both completion suggestions
+/// and `/help` render from this table so built-in command metadata cannot drift.
+pub(in crate::tui) const BUILTIN_SLASH_COMMANDS: &[BuiltinSlashCommand] = &[
+    BuiltinSlashCommand {
+        invocation: "/new",
+        argument_hint: Some("[path]"),
+        completion_description: "new session",
+        help_description: "start a new session",
+    },
+    BuiltinSlashCommand {
+        invocation: "/resume",
+        argument_hint: Some("[query|path]"),
+        completion_description: "list or open sessions",
+        help_description: "list or open sessions",
+    },
+    BuiltinSlashCommand {
+        invocation: "/reload",
+        argument_hint: None,
+        completion_description: "reload all plugins/resources",
+        help_description: "reload all plugins and resources",
+    },
+    BuiltinSlashCommand {
+        invocation: "/trust",
+        argument_hint: None,
+        completion_description: "change trust for this project",
+        help_description: "change trust for this project",
+    },
+    BuiltinSlashCommand {
+        invocation: "/login",
+        argument_hint: Some("[provider]"),
+        completion_description: "configure provider authentication",
+        help_description: "configure provider authentication",
+    },
+    BuiltinSlashCommand {
+        invocation: "/logout",
+        argument_hint: None,
+        completion_description: "remove provider authentication",
+        help_description: "remove a stored provider credential",
+    },
+    BuiltinSlashCommand {
+        invocation: "/model",
+        argument_hint: Some("[provider/model|id]"),
+        completion_description: "list or change model",
+        help_description: "list or change model",
+    },
+    BuiltinSlashCommand {
+        invocation: "/thinking",
+        argument_hint: Some("<level>"),
+        completion_description: "off|minimal|low|medium|high|xhigh",
+        help_description: "change the thinking level",
+    },
+    BuiltinSlashCommand {
+        invocation: "/settings",
+        argument_hint: None,
+        completion_description: "open settings menu",
+        help_description: "open interactive settings menu",
+    },
+    BuiltinSlashCommand {
+        invocation: "/theme",
+        argument_hint: Some("[name]"),
+        completion_description: "select or preview color theme",
+        help_description: "select or preview color theme",
+    },
+    BuiltinSlashCommand {
+        invocation: "/hotkeys",
+        argument_hint: None,
+        completion_description: "show keyboard shortcuts",
+        help_description: "show keyboard shortcuts",
+    },
+    BuiltinSlashCommand {
+        invocation: "/scoped-models",
+        argument_hint: None,
+        completion_description: "enable/disable models for Ctrl+P cycling",
+        help_description: "enable/disable models for Ctrl+P cycling",
+    },
+    BuiltinSlashCommand {
+        invocation: "/compact",
+        argument_hint: Some("[instructions]"),
+        completion_description: "compact context",
+        help_description: "compact the context",
+    },
+    BuiltinSlashCommand {
+        invocation: "/fork",
+        argument_hint: None,
+        completion_description: "fork from a previous user message",
+        help_description: "fork from a previous user message",
+    },
+    BuiltinSlashCommand {
+        invocation: "/clone",
+        argument_hint: None,
+        completion_description: "clone the session at its current position",
+        help_description: "clone the session at its current position",
+    },
+    BuiltinSlashCommand {
+        invocation: "/tree",
+        argument_hint: None,
+        completion_description: "navigate the current session tree",
+        help_description: "navigate the current session tree",
+    },
+    BuiltinSlashCommand {
+        invocation: "/name",
+        argument_hint: Some("[name]"),
+        completion_description: "set or show session name",
+        help_description: "set or show the session name",
+    },
+    BuiltinSlashCommand {
+        invocation: "/session",
+        argument_hint: None,
+        completion_description: "show session info and stats",
+        help_description: "show session info and stats",
+    },
+    BuiltinSlashCommand {
+        invocation: "/copy",
+        argument_hint: None,
+        completion_description: "copy last assistant message",
+        help_description: "copy the last assistant message",
+    },
+    BuiltinSlashCommand {
+        invocation: "/clear",
+        argument_hint: None,
+        completion_description: "clear display",
+        help_description: "clear the display",
+    },
+    BuiltinSlashCommand {
+        invocation: "/help",
+        argument_hint: None,
+        completion_description: "show commands",
+        help_description: "show this command list",
+    },
+    BuiltinSlashCommand {
+        invocation: "/quit",
+        argument_hint: None,
+        completion_description: "exit",
+        help_description: "exit",
+    },
+];
+
+pub(in crate::tui) fn command_suggestions(
+    input: &str,
+    command_specs: &[CommandSpec],
+) -> Vec<CommandSuggestion> {
+    let Some(prefix) = command_query(input) else {
+        return Vec::new();
+    };
+    let mut suggestions = BUILTIN_SLASH_COMMANDS
+        .iter()
+        .filter(|builtin| builtin.invocation.starts_with(prefix))
+        .map(|builtin| CommandSuggestion {
+            invocation: builtin.invocation.to_string(),
+            label: None,
+            description: builtin.completion_description.to_string(),
+            argument_hint: builtin.argument_hint.map(str::to_string),
+            apply_on_enter: false,
+        })
+        .collect::<Vec<_>>();
+    for spec in command_specs {
+        let invocation = format!("/{}", spec.name);
+        if !invocation.starts_with(prefix)
+            || suggestions
+                .iter()
+                .any(|suggestion| suggestion.invocation == invocation)
+        {
+            continue;
+        }
+        suggestions.push(CommandSuggestion {
+            invocation,
+            label: None,
+            description: spec.description.clone(),
+            argument_hint: spec.argument_hint.clone(),
+            apply_on_enter: false,
+        });
+    }
+    suggestions
+}
+
+pub(in crate::tui) fn builtin_help_text(command_specs: &[CommandSpec]) -> String {
+    let mut lines = BUILTIN_SLASH_COMMANDS
+        .iter()
+        .map(|builtin| {
+            let command = match builtin.argument_hint {
+                Some(hint) => format!("{} {hint}", builtin.invocation),
+                None => builtin.invocation.to_string(),
+            };
+            format!("- `{command}` — {}", builtin.help_description)
+        })
+        .collect::<Vec<_>>();
+    lines.push("- `!cmd` — run a shell command and include its output".to_string());
+    lines.push("- `!!cmd` — run a shell command without including its output".to_string());
+
+    for spec in command_specs {
+        let prefix = format!("/{}", spec.name);
+        if BUILTIN_SLASH_COMMANDS
+            .iter()
+            .any(|builtin| builtin.invocation == prefix)
+        {
+            continue;
+        }
+        let command = spec
+            .argument_hint
+            .as_deref()
+            .map_or(prefix.clone(), |hint| format!("{prefix} {hint}"));
+        lines.push(format!("- `{command}` — {}", spec.description));
+    }
+    lines
+        .into_iter()
+        .fold("Commands\n\n".to_string(), |mut help, line| {
+            help.push_str(&line);
+            help.push('\n');
+            help
+        })
+}
+
+pub(in crate::tui) fn command_argument<'a>(input: &'a str, command: &str) -> Option<&'a str> {
+    let input = input.trim();
+    let rest = input.strip_prefix(command)?;
+    (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim())
+}
+
+pub(in crate::tui) fn move_command_selection(app: &mut App, delta: i8) {
+    let count = suggestions_for_app(app).len();
+    let selection = app.command_palette.get_mut();
+    selection.reconcile_len(count);
+    if delta < 0 {
+        selection.previous();
+    } else {
+        selection.next();
+    }
+}
+
+pub(in crate::tui) fn selected_command(app: &App) -> Option<CommandSuggestion> {
+    let suggestions = suggestions_for_app(app);
+    let index = app
+        .command_palette
+        .borrow()
+        .selected()
+        .unwrap_or_default()
+        .min(suggestions.len().checked_sub(1)?);
+    suggestions.into_iter().nth(index)
+}
+
+pub(in crate::tui) fn complete_selected_command(app: &mut App) -> bool {
+    let Some(suggestion) = selected_command(app) else {
+        return false;
+    };
+    let mut input = suggestion.invocation;
+    if suggestion.argument_hint.is_some() {
+        input.push(' ');
+    }
+    app.input.set_text(input);
+    app.dismissed_completion = None;
+    app.input_history.reset_navigation();
+    app.command_palette.get_mut().reset();
+    true
+}
+
+pub(in crate::tui) fn complete_selected_command_for_enter(app: &mut App) -> bool {
+    let Some(suggestion) = selected_command(app) else {
+        return false;
+    };
+    if app.input.text().trim() == suggestion.invocation {
+        return false;
+    }
+    let apply_on_enter = suggestion.apply_on_enter;
+    if !complete_selected_command(app) {
+        return false;
+    }
+    !apply_on_enter
+}
+
+pub(in crate::tui) fn command_query(input: &str) -> Option<&str> {
+    let prefix = input.trim();
+    if prefix.starts_with('/') && !prefix.contains(char::is_whitespace) {
+        Some(prefix)
+    } else {
+        None
+    }
+}
+
+pub(in crate::tui) fn model_query(input: &str) -> Option<&str> {
+    let input = input.trim();
+    let rest = input.strip_prefix("/model")?;
+    if rest.is_empty() {
+        Some("")
+    } else if rest.starts_with(char::is_whitespace) {
+        Some(rest.trim())
+    } else {
+        None
+    }
+}
+
+pub(in crate::tui) fn resume_query(input: &str) -> Option<&str> {
+    let input = input.trim();
+    let rest = input.strip_prefix("/resume")?;
+    if rest.is_empty() {
+        Some("")
+    } else if rest.starts_with(char::is_whitespace) {
+        Some(rest.trim())
+    } else {
+        None
+    }
+}
+
+pub(in crate::tui) fn suggestions_for_app(app: &App) -> Vec<CommandSuggestion> {
+    let input = app.input.text();
+    if app.dismissed_completion.as_deref() == Some(input.as_str()) {
+        return Vec::new();
+    }
+    if input.trim().starts_with("/model ")
+        && let Some(query) = model_query(&input)
+    {
+        return model_suggestions(
+            query,
+            &app.model_specs,
+            app.provider.as_str(),
+            app.model.as_str(),
+        );
+    }
+    if input.trim().starts_with("/resume ")
+        && let Some(query) = resume_query(&input)
+    {
+        return resume_suggestions(query, &app.session_choices);
+    }
+    let arguments = argument_suggestions(app, &input);
+    if !arguments.is_empty() {
+        return arguments;
+    }
+    command_suggestions(&input, &app.command_specs)
+}
+
+pub(in crate::tui) fn argument_suggestions(app: &App, input: &str) -> Vec<CommandSuggestion> {
+    let Some((name, prefix)) = input
+        .trim_start()
+        .strip_prefix('/')
+        .and_then(|input| input.split_once(char::is_whitespace))
+    else {
+        return Vec::new();
+    };
+    let Some(completions) = app
+        .command_completions
+        .iter()
+        .find(|entry| entry.name == name)
+    else {
+        return Vec::new();
+    };
+    completions
+        .matching(prefix)
+        .into_iter()
+        .map(|item| CommandSuggestion {
+            invocation: format!("/{name} {}", item.value),
+            label: Some(item.label.clone()),
+            description: item.description.clone().unwrap_or_default(),
+            argument_hint: None,
+            // Choosing metadata completes the draft; only a subsequent Enter executes it.
+            apply_on_enter: false,
+        })
+        .collect()
+}
+
+pub(in crate::tui) fn completion_panel_visible(app: &App) -> bool {
+    let input = app.input.text();
+    app.dismissed_completion.as_deref() != Some(input.as_str())
+        && (command_query(&input).is_some()
+            || model_query(&input).is_some()
+            || resume_query(&input).is_some()
+            || !argument_suggestions(app, &input).is_empty())
+}
+
+pub(in crate::tui) fn resume_suggestions(
+    query: &str,
+    choices: &[SessionChoice],
+) -> Vec<CommandSuggestion> {
+    let query = query.to_lowercase();
+    let terms = query.split_whitespace().collect::<Vec<_>>();
+    let now_ms = unix_time_ms();
+    choices
+        .iter()
+        .filter(|choice| {
+            let searchable = format!(
+                "{} {} {} {} {}",
+                choice.id,
+                choice.name.as_deref().unwrap_or_default(),
+                choice.first_message,
+                choice.cwd.display(),
+                choice.path.display()
+            )
+            .to_lowercase();
+            terms.iter().all(|term| searchable.contains(term))
+        })
+        .map(|choice| {
+            let label = choice
+                .name
+                .clone()
+                .unwrap_or_else(|| choice.first_message.clone());
+            let current = if choice.current { " (current)" } else { "" };
+            CommandSuggestion {
+                invocation: format!("/resume {}", choice.path.display()),
+                label: Some(format!("{label}{current}")),
+                description: format!(
+                    "{} · {} · {}",
+                    choice.id,
+                    format_session_age(choice.modified_at_ms, now_ms),
+                    compact_path(&choice.cwd.to_string_lossy())
+                ),
+                argument_hint: None,
+                apply_on_enter: true,
+            }
+        })
+        .collect()
+}
+
+pub(in crate::tui) fn model_suggestions(
+    query: &str,
+    model_specs: &[ModelSpec],
+    current_provider: &str,
+    current_model: &str,
+) -> Vec<CommandSuggestion> {
+    let query = query.to_lowercase();
+    let terms = query.split_whitespace().collect::<Vec<_>>();
+    let mut models = model_specs
+        .iter()
+        .filter(|model| {
+            let searchable =
+                format!("{}/{} {}", model.provider, model.id, model.name).to_lowercase();
+            terms.iter().all(|term| searchable.contains(term))
+        })
+        .collect::<Vec<_>>();
+    models.sort_by_key(|model| {
+        !(model.provider.as_str() == current_provider && model.id.as_str() == current_model)
+    });
+    models
+        .into_iter()
+        .map(|model| {
+            let current =
+                model.provider.as_str() == current_provider && model.id.as_str() == current_model;
+            CommandSuggestion {
+                invocation: format!("/model {}/{}", model.provider, model.id),
+                label: None,
+                description: if current {
+                    format!("{} · current", model.name)
+                } else {
+                    model.name.clone()
+                },
+                argument_hint: None,
+                apply_on_enter: true,
+            }
+        })
+        .collect()
+}
+
+pub(in crate::tui) fn incomplete_command_status(
+    input: &str,
+    command_specs: &[CommandSpec],
+) -> Option<&'static str> {
+    let prefix = command_query(input)?;
+    let suggestions = command_suggestions(prefix, command_specs);
+    if suggestions
+        .iter()
+        .any(|suggestion| suggestion.invocation == prefix)
+    {
+        None
+    } else if suggestions.is_empty() {
+        Some("No matching commands")
+    } else {
+        Some("Choose a command · ↑↓ select · Tab complete")
+    }
+}
+
+pub(in crate::tui) fn spawn_effect(
+    app: &mut App,
+    session: Arc<AgentSession>,
+    session_handle: PiSession,
+    input: impl Into<SessionInput>,
+    mode: EffectMode,
+    sender: tokio::sync::mpsc::UnboundedSender<EffectDone>,
+) {
+    let input = input.into();
+    // Commands may only open UI or update settings. Their actual agent work, if
+    // any, starts the indicator through runtime events instead of submission.
+    if !input.text().trim_start().starts_with('/') || !input.images().is_empty() {
+        app.awaiting_assistant = true;
+        app.working_started_at = Some(Instant::now());
+        app.status = "Working...".to_string();
+    }
+    let epoch = app.epoch;
+    tokio::spawn(async move {
+        let refresh_transcript = input.images().is_empty() && input.text().starts_with("/tree ");
+        let status = run_effect(&session_handle, &session, input, mode).await;
+        let _ = sender.send(EffectDone {
+            epoch,
+            status,
+            refresh_transcript,
+        });
+    });
+}
+
+pub(in crate::tui) async fn run_effect(
+    session_handle: &PiSession,
+    session: &AgentSession,
+    input: impl Into<SessionInput>,
+    mode: EffectMode,
+) -> Result<String, String> {
+    let submission = input.into();
+    // Image-bearing startup input must go through the same session pipeline as
+    // text and must never be interpreted as a local command.
+    if !submission.images().is_empty() {
+        return submit_session_input(session, submission, mode).await;
+    }
+    let input = submission.text();
+    if input == "/clone" {
+        let leaf = session
+            .history()
+            .leaf_id()
+            .ok_or_else(|| "Nothing to clone yet".to_string())?;
+        session_handle
+            .fork_session(leaf, ForkPosition::At)
+            .await
+            .map_err(|error| error.to_string())?;
+        return Ok("Cloned to new session".to_string());
+    }
+    if let Some(entry_id) = input.strip_prefix("/fork ").map(str::trim) {
+        session_handle
+            .fork_session(entry_id, ForkPosition::Before)
+            .await
+            .map_err(|error| error.to_string())?;
+        return Ok("Forked to new session".to_string());
+    }
+    if let Some(entry_id) = input.strip_prefix("/tree ").map(str::trim) {
+        session
+            .checkout(Some(entry_id))
+            .await
+            .map_err(|error| error.to_string())?;
+        return Ok("Navigated to selected point".to_string());
+    }
+    if input == "/reload" {
+        session_handle
+            .reload()
+            .await
+            .map_err(|error| error.to_string())?;
+        return Ok("Reloaded complete session generation".to_string());
+    }
+    if let Some(arguments) = input.strip_prefix("/compact")
+        && (arguments.is_empty() || arguments.starts_with(char::is_whitespace))
+    {
+        let instructions = arguments.trim();
+        session
+            .compact((!instructions.is_empty()).then(|| instructions.to_string()))
+            .await
+            .map_err(|error| error.to_string())?;
+        return Ok("Compaction complete".to_string());
+    }
+    if let Some(arguments) = input.strip_prefix("/name")
+        && (arguments.is_empty() || arguments.starts_with(char::is_whitespace))
+    {
+        let requested = arguments.trim();
+        if requested.is_empty() {
+            return session
+                .history()
+                .name()
+                .map(|name| format!("Session name: {name}"))
+                .ok_or_else(|| "usage: /name <name>".to_string());
+        }
+        session
+            .set_name(Some(requested.to_string()))
+            .await
+            .map_err(|error| error.to_string())?;
+        return Ok(format!("Session name set: {requested}"));
+    }
+    if input == "/session" {
+        let metadata = session
+            .history()
+            .metadata()
+            .map_err(|error| error.to_string())?;
+        let stats = session.history().stats();
+        let document = session
+            .history()
+            .load()
+            .map_err(|error| error.to_string())?;
+        let usage = aggregate_document_usage(&document);
+        let name = session
+            .history()
+            .name()
+            .map(|name| format!("Name: {name}\n"))
+            .unwrap_or_default();
+        let context = context_budget_text(session.context_budget().as_ref());
+        return Ok(format!(
+            "Session Info\n\n{name}File: {}\nID: {}\nMessages: {}\nTokens: {} total ({} cached, {} uncached)\nCost: ${:.3}{context}",
+            metadata.path.display(),
+            metadata.id,
+            stats.message_count,
+            usage.total_tokens,
+            usage.cache_read,
+            usage.input.saturating_add(usage.cache_write),
+            usage.cost.total,
+        ));
+    }
+    if input == "/help" {
+        return Ok(builtin_help_text(&session.catalog().command_specs()));
+    }
+    if let Some(arguments) = input.strip_prefix("/new")
+        && (arguments.is_empty() || arguments.starts_with(char::is_whitespace))
+    {
+        let requested = arguments.trim();
+        let path = if requested.is_empty() {
+            session
+                .history()
+                .path()
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new("."))
+                .join(format!("{}.jsonl", uuid::Uuid::now_v7()))
+        } else {
+            std::path::PathBuf::from(requested)
+        };
+        session_handle
+            .new_session(session.catalog().cwd(), &path)
+            .await
+            .map_err(|error| error.to_string())?;
+        return Ok(format!("Created {}", path.display()));
+    }
+    if input == "/resume" {
+        return Err("no resumable sessions found; pass /resume <session.jsonl>".to_string());
+    }
+    if let Some(path) = input.strip_prefix("/resume ").map(str::trim) {
+        if path.is_empty() {
+            return Err("usage: /resume <session.jsonl>".to_string());
+        }
+        session_handle
+            .resume_session(path)
+            .await
+            .map_err(|error| error.to_string())?;
+        return Ok(format!("Resumed {path}"));
+    }
+    if input == "/model" {
+        let state = session.snapshot().agent;
+        let models = session.catalog().available_models();
+        if models.is_empty() {
+            return Ok(format!(
+                "Current model: {}/{} · no catalog models loaded",
+                state.provider_id, state.model_id
+            ));
+        }
+        let choices = models
+            .into_iter()
+            .map(|model| {
+                let selected = model.provider == state.provider_id && model.id == state.model_id;
+                format!(
+                    "{}{}/{} ({})",
+                    if selected { "› " } else { "  " },
+                    model.provider,
+                    model.id,
+                    model.name
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" · ");
+        return Ok(format!("Models: {choices}"));
+    }
+    if let Some(model) = input.strip_prefix("/model ").map(str::trim) {
+        if model.is_empty() {
+            return Err("usage: /model <provider/model|model-id>".to_string());
+        }
+        let current_provider = session.snapshot().agent.provider_id;
+        let runtime = session.catalog();
+        let registered = runtime.resolve_model_reference(&current_provider, model);
+        if let Some(registered) = &registered
+            && !runtime.provider_is_available(&registered.provider)
+        {
+            return Err(format!(
+                "provider {} is not configured for this generation",
+                registered.provider
+            ));
+        }
+        let resolved = runtime.resolve_available_model_reference(&current_provider, model);
+        let (provider, model_id) = if let Some(model) = resolved {
+            (model.provider, model.id)
+        } else if let Some((provider, model_id)) = model.split_once('/') {
+            let provider = ProviderId::new(provider);
+            if session.catalog().provider_is_available(&provider) {
+                (provider, ModelId::new(model_id))
+            } else {
+                (current_provider, ModelId::new(model))
+            }
+        } else {
+            (current_provider, ModelId::new(model))
+        };
+        session
+            .set_model(provider.clone(), model_id.clone())
+            .map_err(|error| error.to_string())?;
+        return Ok(format!("Model: {provider}/{model_id}"));
+    }
+    if let Some(level) = input.strip_prefix("/thinking ").map(str::trim) {
+        let level = level.parse().map_err(|error: String| error)?;
+        session
+            .set_thinking_level(level)
+            .map_err(|error| error.to_string())?;
+        return Ok(format!(
+            "Thinking: {}",
+            session.snapshot().agent.thinking_level.as_str()
+        ));
+    }
+    if let Some((command, excluded)) = shell_command(input) {
+        let result = session
+            .execute_shell(
+                command,
+                ShellExecutionOptions {
+                    exclude_from_context: excluded,
+                    ..ShellExecutionOptions::default()
+                },
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        return Ok(match result.exit_code {
+            Some(code) => format!("Shell exited {code}"),
+            None if result.cancelled => "Shell cancelled".to_string(),
+            None => "Shell ended".to_string(),
+        });
+    }
+    submit_session_input(session, submission, mode).await
+}
+
+async fn submit_session_input(
+    session: &AgentSession,
+    input: SessionInput,
+    mode: EffectMode,
+) -> Result<String, String> {
+    let outcome = match mode {
+        EffectMode::Submit => session.prompt(input).await,
+        EffectMode::FollowUp => session.follow_up(input).await,
+    }
+    .map_err(|error| error.to_string())?;
+    Ok(match outcome {
+        PromptOutcome::Agent(outcome) => match outcome.stop {
+            AgentLoopStop::Completed => "Ready".to_string(),
+            AgentLoopStop::Aborted => "Stopped".to_string(),
+            AgentLoopStop::ProviderError => "Provider error".to_string(),
+            AgentLoopStop::MaxToolIterations => "Tool limit reached".to_string(),
+            AgentLoopStop::TerminatedByTools => "Stopped by tool".to_string(),
+        },
+        PromptOutcome::Handled => "Ready".to_string(),
+        PromptOutcome::Queued { kind, .. } => format!("Queued {kind:?}"),
+        _ => "Ready".to_string(),
+    })
+}
+
+fn context_budget_text(budget: Option<&ContextBudget>) -> String {
+    let Some(budget) = budget else {
+        return "\n\nContext breakdown: unavailable until the next model request".into();
+    };
+    let mut text = format!(
+        "\n\nLast model request (estimated): {} tokens · {}",
+        budget.request.estimated_tokens, budget.request.model
+    );
+    for usage in &budget.request.categories {
+        let label = match usage.category {
+            ContextCategory::Messages => "Messages",
+            ContextCategory::McpTools => "MCP tools",
+            ContextCategory::SystemTools => "System tools",
+            ContextCategory::SystemPrompt => "System prompt",
+            ContextCategory::Skills => "Skills",
+            ContextCategory::MemoryFiles => "Memory files",
+        };
+        let percent = budget
+            .context_window
+            .map(|window| format!(" ({:.1}%)", usage.tokens as f64 / window as f64 * 100.0))
+            .unwrap_or_default();
+        text.push_str(&format!("\n{label}: {}{percent}", usage.tokens));
+    }
+    text.push_str(&format!(
+        "\nAutocompact buffer (reserved): {}\nFree space: {}\nUndeclared MCP tools (schemas excluded): {}",
+        budget.reserve_tokens,
+        budget
+            .free_tokens
+            .map_or_else(|| "unknown".into(), |tokens| tokens.to_string()),
+        budget.request.undeclared_mcp_tools.len()
+    ));
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_slash_commands_drive_both_suggestions_and_help_without_drift() {
+        let suggestions = command_suggestions("/", &[]);
+        let help = builtin_help_text(&[]);
+
+        assert_eq!(suggestions.len(), BUILTIN_SLASH_COMMANDS.len());
+        assert_eq!(suggestions[0].invocation, "/new");
+        assert_eq!(suggestions[1].invocation, "/resume");
+
+        for (suggestion, spec) in suggestions.iter().zip(BUILTIN_SLASH_COMMANDS) {
+            assert_eq!(suggestion.invocation, spec.invocation);
+            assert_eq!(suggestion.argument_hint.as_deref(), spec.argument_hint);
+            let expected_cmd = match spec.argument_hint {
+                Some(hint) => format!("`{} {hint}`", spec.invocation),
+                None => format!("`{}`", spec.invocation),
+            };
+            assert!(
+                help.contains(&expected_cmd),
+                "missing {expected_cmd} in /help output"
+            );
+        }
+    }
+}

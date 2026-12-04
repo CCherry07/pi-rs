@@ -259,8 +259,8 @@ The same pattern applies to `#[pi_plugin::native_plugin(factory)] impl Plugin`.
 The `factory` option requires an explicit `prepare`; without it, the macro supplies unit options
 and prepares through `Default`. Both native constructors call the owning trait's `prepare`.
 This replaces the separate `PluginFactory` author interface. Rebuild native plugins against the
-updated SDK. ABI 37 exports use the `PluginCreateV37` and `ProviderPluginCreateV37` constructor
-aliases with the `pi_plugin_create_v37` and `pi_provider_plugin_create_v37` symbols. The descriptor
+updated SDK. ABI 38 exports use the `PluginCreateV38` and `ProviderPluginCreateV38` constructor
+aliases with the `pi_plugin_create_v38` and `pi_provider_plugin_create_v38` symbols. The descriptor
 layout and process-long library-pinning contract remain current.
 
 `PrepareContext` exposes the immutable `workspace()`, its derived `cwd()`, the host's agent profile
@@ -328,16 +328,19 @@ unchanged content reuses one pinned handle, while a rebuilt artifact gets a new 
 The SDK also pins the `serde_json::Value` map representation used by constructor options, so feature
 unification in a host workspace cannot silently change that Rust-ABI type's layout.
 
-The current contract is native **ABI 37**. Open JSON values in tool, plugin, provider, prompt,
-session, and UI contracts use `Arc<serde_json::value::RawValue>` directly. Raw values retain member
+The current contract is native **ABI 38**. `SessionContext` exposes `send_message`,
+`append_entry_with_receipt`, `path`, and `restore_isolated_session`, `IsolatedSessionHandle` exposes
+`send_custom_message`, and `SessionEntryView::shared_record` exposes typed `pi_core::session`
+records. ABI 37 switched open JSON values in tool, plugin, provider, prompt,
+session, and UI contracts to `Arc<serde_json::value::RawValue>` directly. Raw values retain member
 order, duplicate members, number lexemes, string escapes, and internal whitespace. Leading and
 trailing whitespace around the root value is discarded during admission. Constructor type aliases are
-`PluginCreateV37` and `ProviderPluginCreateV37`; exported constructor symbols are
-`pi_plugin_create_v37` and `pi_provider_plugin_create_v37`. The stable descriptor entry point and
+`PluginCreateV38` and `ProviderPluginCreateV38`; exported constructor symbols are
+`pi_plugin_create_v38` and `pi_provider_plugin_create_v38`. The stable descriptor entry point and
 layout remain `pi_plugin_descriptor_v1`, `PluginDescriptorFnV1`, and
 `NativePluginDescriptorV1`.
 
-The loader resolves the descriptor first, then verifies ABI 37 and the exact-build fingerprint.
+The loader resolves the descriptor first, then verifies ABI 38 and the exact-build fingerprint.
 Only after both checks pass does it resolve the constructor selected by the descriptor kind.
 Rebuild native plugins against this SDK after any public contract or fingerprint input changes. The
 RawValue migration changes Rust layouts throughout both native plugin traits and their event values,
@@ -469,8 +472,8 @@ ABI 5 added the generation-bound Pi product context shared by agent, tool prepar
 command, provider, and session callbacks. ABI 4 added provider header/response hooks,
 ABI 3 added macro-derived agent hook interests, and ABI 2 added the shared `AgentContext` /
 `added_tool_names` surface. Older artifacts are rejected before any Rust-ABI constructor is
-resolved. The stable C descriptor remains `pi_plugin_descriptor_v1`; ABI 37 constructors use the
-`pi_plugin_create_v37` and `pi_provider_plugin_create_v37` symbols. Rebuild every native plugin
+resolved. The stable C descriptor remains `pi_plugin_descriptor_v1`; ABI 38 constructors use the
+`pi_plugin_create_v38` and `pi_provider_plugin_create_v38` symbols. Rebuild every native plugin
 against the current SDK after upgrading the host.
 
 Every factory call creates a fresh instance. Runtime and session reload continue to use the existing

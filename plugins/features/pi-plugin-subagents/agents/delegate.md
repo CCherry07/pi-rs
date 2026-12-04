@@ -3,7 +3,7 @@ name: delegate
 description: Lightweight subagent that inherits the parent model with no default reads
 systemPromptMode: append
 inheritProjectContext: true
-tools: read, grep, find, ls, bash, edit, write, send_message, wait_agent
+tools: read, grep, find, ls, bash, edit, write
 inheritSkills: false
 ---
 

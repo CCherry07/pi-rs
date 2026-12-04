@@ -1,4 +1,8 @@
-use super::super::*;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::style::{Color, Style};
+use ratatui_textarea::{
+    CursorMove, Input as TextAreaInput, Key as TextAreaKey, TextArea, WrapMode,
+};
 
 #[derive(Clone, Debug)]
 pub(in crate::tui) struct ComposerInput {
@@ -50,6 +54,30 @@ impl ComposerInput {
         self.editor.insert_newline();
     }
 
+    pub(in crate::tui) fn cursor_row(&self) -> usize {
+        self.editor.cursor().0
+    }
+
+    pub(in crate::tui) fn is_cursor_on_last_line(&self) -> bool {
+        self.editor.cursor().0 + 1 >= self.editor.lines().len()
+    }
+
+    pub(in crate::tui) fn ends_line_with_backslash_before_cursor(&self) -> bool {
+        let cursor = self.editor.cursor();
+        let (row, col) = (cursor.0, cursor.1);
+        col > 0
+            && self
+                .editor
+                .lines()
+                .get(row)
+                .and_then(|line| line.chars().nth(col - 1))
+                == Some('\\')
+    }
+
+    pub(in crate::tui) fn delete_char_before_cursor(&mut self) -> bool {
+        self.editor.delete_char()
+    }
+
     pub(in crate::tui) fn insert_str(&mut self, text: impl AsRef<str>) {
         self.editor.insert_str(text);
     }
@@ -58,6 +86,12 @@ impl ComposerInput {
         match (key.code, key.modifiers) {
             (KeyCode::Char('u'), KeyModifiers::CONTROL) => self.editor.delete_line_by_head(),
             (KeyCode::Char('-' | '_'), KeyModifiers::CONTROL) => self.editor.undo(),
+            (KeyCode::Char('\x08' | '\x7f'), _) => self.editor.delete_char(),
+            (KeyCode::Char(c), KeyModifiers::NONE | KeyModifiers::SHIFT)
+                if c.is_control() && c != '\n' && c != '\t' =>
+            {
+                false
+            }
             _ => self.editor.input(textarea_input(key)),
         }
     }

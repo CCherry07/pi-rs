@@ -4,7 +4,7 @@ use pi_plugin::{Plugin, PluginId, SessionPluginContext, SessionShutdownEvent};
 mod tests {
     use std::path::PathBuf;
 
-    use pi_session::{SessionIdentity, SessionShutdownReason};
+    use pi_plugin::{SessionIdentity, SessionShutdownReason};
 
     use super::*;
     use crate::profiles::builtin_profile;

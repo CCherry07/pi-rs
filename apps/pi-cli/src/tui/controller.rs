@@ -1,4 +1,29 @@
-use super::*;
+//! Terminal input routing, keybinding actions, mouse selection, and composer submission.
+
+use std::sync::Arc;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use pi_coding::ProjectTrustService;
+use pi_core::ModelSpec;
+use pi_session::{AgentSession, PiSession};
+use ratatui::layout::Position;
+
+use super::PAGE_SCROLL_OVERLAP;
+use super::bottom_pane::activate_bottom_view_for_command;
+pub(in crate::tui) use super::bottom_pane::handle_bottom_pane_view_key;
+use super::clipboard::ClipboardWriter;
+use super::layout_cache::cached_transcript_layout;
+use super::slash_commands::{
+    EffectDone, EffectMode, command_argument, complete_selected_command,
+    complete_selected_command_for_enter, completion_panel_visible, incomplete_command_status,
+    move_command_selection, spawn_effect, suggestions_for_app,
+};
+use super::state::{App, AuthOperation, AuthRequest, CtrlCAction, TrustPromptState};
+use super::terminal::ScrollDirection;
+use super::text_selection::{ScreenSelection, ScreenTextSurface};
+use super::transcript::TranscriptItem;
+use super::view::horizontal_gutter;
+use super::{keybindings, theme};
 
 pub(super) fn can_paste_to_composer(app: &App) -> bool {
     app.trust_prompt.is_none() && app.active_bottom_view().is_none() && app.pending_auth.is_none()
@@ -47,6 +72,17 @@ pub(super) fn handle_key<C: ClipboardWriter>(
         return;
     }
     if handle_tool_output_key(key, app) {
+        return;
+    }
+    if handle_app_action_key(
+        key,
+        app,
+        session,
+        session_handle,
+        project_trust,
+        sender,
+        ui.clipboard,
+    ) {
         return;
     }
     if handle_vertical_navigation(key.code, app) {
@@ -100,7 +136,13 @@ pub(super) fn handle_key<C: ClipboardWriter>(
             );
         }
         (KeyCode::Enter, _) => {
-            if !complete_selected_command_for_enter(app) {
+            if !completion_panel_visible(app) && app.input.ends_line_with_backslash_before_cursor()
+            {
+                app.input.delete_char_before_cursor();
+                app.input.insert_newline();
+                app.input_history.reset_navigation();
+                app.command_palette.get_mut().reset();
+            } else if !complete_selected_command_for_enter(app) {
                 submit_editor(
                     app,
                     session,
@@ -157,90 +199,6 @@ pub(super) fn ctrl_c_action(app: &App) -> CtrlCAction {
     } else {
         CtrlCAction::Quit
     }
-}
-
-pub(super) fn handle_bottom_pane_view_key(
-    key: KeyEvent,
-    app: &mut App,
-    session: &Arc<AgentSession>,
-    session_handle: &PiSession,
-    project_trust: &ProjectTrustService,
-    sender: &tokio::sync::mpsc::UnboundedSender<EffectDone>,
-    clipboard: &mut impl ClipboardWriter,
-) -> bool {
-    let Some(view) = app.active_bottom_view() else {
-        return false;
-    };
-    let item_count = match view {
-        BottomPaneView::Model => app.model_specs.len(),
-        BottomPaneView::Thinking => app.thinking_choices().len(),
-        BottomPaneView::Resume => app.session_choices.len(),
-        BottomPaneView::Tree => app.tree_choices.len(),
-        BottomPaneView::Fork => app.fork_choices.len(),
-        BottomPaneView::Login => app.login_providers.len(),
-        BottomPaneView::Logout => app.logout_providers.len(),
-    };
-    app.view_selection.get_mut().reconcile_len(item_count);
-    match key.code {
-        KeyCode::Up => app.view_selection.get_mut().previous(),
-        KeyCode::Down => app.view_selection.get_mut().next(),
-        KeyCode::Esc => {
-            app.pop_bottom_view();
-            app.status = "Ready".to_string();
-        }
-        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-            app.pop_bottom_view();
-            app.status = "Ready".to_string();
-        }
-        KeyCode::Enter => {
-            let selected = app.view_selection.borrow().selected().unwrap_or_default();
-            let command = match view {
-                BottomPaneView::Model => app
-                    .model_specs
-                    .get(selected)
-                    .map(|model| format!("/model {}/{}", model.provider, model.id)),
-                BottomPaneView::Thinking => app
-                    .thinking_choices()
-                    .get(selected)
-                    .map(|choice| format!("/thinking {}", choice.level.as_str())),
-                BottomPaneView::Resume => app
-                    .session_choices
-                    .get(selected)
-                    .map(|choice| format!("/resume {}", choice.path.display())),
-                BottomPaneView::Tree => app
-                    .tree_choices
-                    .get(selected)
-                    .map(|choice| format!("/tree {}", choice.id)),
-                BottomPaneView::Fork => app
-                    .fork_choices
-                    .get(selected)
-                    .map(|choice| format!("/fork {}", choice.id)),
-                BottomPaneView::Login => app
-                    .login_providers
-                    .get(selected)
-                    .map(|provider| format!("/login {}", provider.id)),
-                BottomPaneView::Logout => app
-                    .logout_providers
-                    .get(selected)
-                    .map(|provider| format!("/logout {}", provider.id)),
-            };
-            if let Some(command) = command {
-                app.pop_bottom_view();
-                app.input.set_text(command);
-                submit_editor(
-                    app,
-                    session,
-                    session_handle,
-                    project_trust,
-                    sender,
-                    clipboard,
-                    EffectMode::Submit,
-                );
-            }
-        }
-        _ => {}
-    }
-    true
 }
 
 pub(super) fn handle_transcript_navigation(
@@ -321,12 +279,15 @@ pub(super) fn handle_trust_prompt_key(
 }
 
 pub(super) fn handle_tool_output_key(key: KeyEvent, app: &mut App) -> bool {
-    if !matches!(key.code, KeyCode::Char(character) if character.eq_ignore_ascii_case(&'o'))
-        || !key.modifiers.contains(KeyModifiers::CONTROL)
+    if !app
+        .keybindings
+        .matches(key, keybindings::AppAction::ToolsExpand)
     {
         return false;
     }
     app.tools_expanded = !app.tools_expanded;
+    app.item_expanded_overrides.clear();
+    app.overrides_revision = app.overrides_revision.wrapping_add(1);
     app.status = format!(
         "Tool output: {}",
         if app.tools_expanded {
@@ -336,6 +297,187 @@ pub(super) fn handle_tool_output_key(key: KeyEvent, app: &mut App) -> bool {
         }
     );
     true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_app_action_key(
+    key: KeyEvent,
+    app: &mut App,
+    session: &Arc<AgentSession>,
+    session_handle: &PiSession,
+    project_trust: &ProjectTrustService,
+    sender: &tokio::sync::mpsc::UnboundedSender<EffectDone>,
+    clipboard: &mut impl ClipboardWriter,
+) -> bool {
+    use keybindings::AppAction as A;
+    if app.keybindings.matches(key, A::ThinkingToggle) {
+        app.hide_thinking_block = !app.hide_thinking_block;
+        app.ui_settings.hide_thinking_block = app.hide_thinking_block;
+        app.overrides_revision = app.overrides_revision.wrapping_add(1);
+        app.persist_ui_setting(pi_settings::UiSettingUpdate::HideThinkingBlock(
+            app.hide_thinking_block,
+        ));
+        app.status = format!(
+            "Thinking blocks: {}",
+            if app.hide_thinking_block {
+                "hidden"
+            } else {
+                "visible"
+            }
+        );
+        return true;
+    }
+    if app.keybindings.matches(key, A::ThinkingCycle) && !completion_panel_visible(app) {
+        let choices = app.thinking_choices();
+        if choices.len() <= 1 {
+            app.status = "Model does not support thinking levels".to_string();
+            return true;
+        }
+        let current = choices
+            .iter()
+            .position(|c| c.level.as_str() == app.thinking)
+            .unwrap_or(0);
+        let next = choices[(current + 1) % choices.len()].level;
+        if let Err(err) = session.set_thinking_level(next) {
+            app.status = format!("Error: {err}");
+        } else {
+            app.thinking = next.as_str().to_string();
+            app.status = format!("Thinking: {}", next.as_str());
+        }
+        return true;
+    }
+    if app.keybindings.matches(key, A::ThinkingSave) {
+        if let Ok(level) = serde_json::from_value::<pi_settings::ThinkingLevelSetting>(
+            serde_json::Value::String(app.thinking.clone()),
+        ) {
+            let model_key = format!("{}/{}", app.provider, app.model);
+            app.persist_ui_setting(pi_settings::UiSettingUpdate::ModelThinkingLevel {
+                model_key: model_key.clone(),
+                level: Some(level),
+            });
+            app.status = format!("Saved thinking level '{}' for {model_key}", app.thinking);
+        }
+        return true;
+    }
+    if app.keybindings.matches(key, A::ModelCycleForward) {
+        cycle_scoped_model(app, session, 1);
+        return true;
+    }
+    if app.keybindings.matches(key, A::ModelCycleBackward) {
+        cycle_scoped_model(app, session, -1);
+        return true;
+    }
+    if app.keybindings.matches(key, A::ModelSelect) {
+        let draft = app.input.text();
+        activate_bottom_view_for_command(app, "/model");
+        app.input.set_text(draft);
+        return true;
+    }
+    if app.keybindings.matches(key, A::ExternalEditor) {
+        app.pending_host_op = Some(pi_plugin::UiHostOperation::ExternalEditor {
+            text: app.input.text(),
+            command: None,
+        });
+        return true;
+    }
+    if app.keybindings.matches(key, A::Suspend) {
+        app.pending_host_op = Some(pi_plugin::UiHostOperation::Suspend);
+        return true;
+    }
+    if app.keybindings.matches(key, A::CopyMessage) {
+        handle_copy_command(app, clipboard);
+        return true;
+    }
+    if app.keybindings.matches(key, A::Dequeue) {
+        if let Ok(queue) = session.clear_queue() {
+            let restored = queue
+                .steering
+                .into_iter()
+                .chain(queue.follow_up)
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            if !restored.is_empty() {
+                let combined = [restored, app.input.take_text()]
+                    .into_iter()
+                    .filter(|t| !t.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                app.input.set_text(combined);
+                app.status = "Restored queued messages".to_string();
+            } else {
+                app.status = "No queued messages".to_string();
+            }
+        }
+        return true;
+    }
+    if app.keybindings.matches(key, A::SessionTree) {
+        let draft = app.input.text();
+        activate_bottom_view_for_command(app, "/tree");
+        app.input.set_text(draft);
+        return true;
+    }
+    if app.keybindings.matches(key, A::SessionFork) {
+        let draft = app.input.text();
+        activate_bottom_view_for_command(app, "/fork");
+        app.input.set_text(draft);
+        return true;
+    }
+    if app.keybindings.matches(key, A::SessionResume) {
+        let draft = app.input.text();
+        activate_bottom_view_for_command(app, "/resume");
+        app.input.set_text(draft);
+        return true;
+    }
+    if app.keybindings.matches(key, A::SessionNew) {
+        let draft = app.input.text();
+        app.input.set_text("/new");
+        submit_editor(
+            app,
+            session,
+            session_handle,
+            project_trust,
+            sender,
+            clipboard,
+            EffectMode::Submit,
+        );
+        app.input.set_text(draft);
+        return true;
+    }
+    false
+}
+
+fn cycle_scoped_model(app: &mut App, session: &AgentSession, delta: isize) {
+    let candidates: Vec<&ModelSpec> = if let Some(enabled) = app.ui_settings.enabled_models.as_ref()
+        && !enabled.is_empty()
+    {
+        app.model_specs
+            .iter()
+            .filter(|m| {
+                let full = format!("{}/{}", m.provider, m.id);
+                enabled.iter().any(|p| p == &full || p == m.id.as_str())
+            })
+            .collect()
+    } else {
+        app.model_specs.iter().collect()
+    };
+    if candidates.is_empty() {
+        app.status = "No models available to cycle".to_string();
+        return;
+    }
+    let current = candidates
+        .iter()
+        .position(|m| m.provider.as_str() == app.provider && m.id.as_str() == app.model)
+        .unwrap_or(0);
+    let len = candidates.len() as isize;
+    let next_idx = ((current as isize + delta).rem_euclid(len)) as usize;
+    let next = candidates[next_idx];
+    if let Err(err) = session.set_model(next.provider.clone(), next.id.clone()) {
+        app.status = format!("Error: {err}");
+    } else {
+        app.provider = next.provider.to_string();
+        app.model = next.id.to_string();
+        app.status = format!("Model: {}/{}", next.provider, next.id);
+    }
 }
 
 pub(super) fn is_copy_shortcut(key: KeyEvent) -> bool {
@@ -398,7 +540,9 @@ pub(super) fn handle_copy_command(app: &mut App, clipboard: &mut impl ClipboardW
 pub(super) fn is_newline_key(key: KeyEvent) -> bool {
     matches!(
         (key.code, key.modifiers),
-        (KeyCode::Char('j'), KeyModifiers::CONTROL) | (KeyCode::Enter, KeyModifiers::SHIFT)
+        (KeyCode::Char('j'), KeyModifiers::CONTROL)
+            | (KeyCode::Char('\n'), _)
+            | (KeyCode::Enter, KeyModifiers::SHIFT)
     )
 }
 
@@ -407,7 +551,7 @@ pub(super) fn handle_vertical_navigation(code: KeyCode, app: &mut App) -> bool {
     match code {
         KeyCode::Up if has_command_suggestions => move_command_selection(app, -1),
         KeyCode::Down if has_command_suggestions => move_command_selection(app, 1),
-        KeyCode::Up => {
+        KeyCode::Up if app.input.cursor_row() == 0 => {
             let current = app.input.text();
             if let Some(input) = app.input_history.older(&current) {
                 app.input.set_text(input);
@@ -416,7 +560,7 @@ pub(super) fn handle_vertical_navigation(code: KeyCode, app: &mut App) -> bool {
                 return false;
             }
         }
-        KeyCode::Down if app.input_history.is_browsing() => {
+        KeyCode::Down if app.input_history.is_browsing() && app.input.is_cursor_on_last_line() => {
             if let Some(input) = app.input_history.newer() {
                 app.input.set_text(input);
                 app.command_palette.get_mut().reset();
@@ -462,6 +606,7 @@ pub(super) fn handle_mouse(
             });
             if !keep {
                 app.screen_selection = None;
+                handle_transcript_click(app, mouse.column, mouse.row);
             } else if let Some(text) = app
                 .screen_selection
                 .and_then(|selection| surface.selected_text(selection))
@@ -472,6 +617,36 @@ pub(super) fn handle_mouse(
         _ => {}
     }
     None
+}
+
+fn handle_transcript_click(app: &mut App, column: u16, row: u16) {
+    if app.trust_prompt.is_some() || app.active_bottom_view().is_some() {
+        return;
+    }
+    let area = app.last_transcript_area.get();
+    if area.is_empty()
+        || column < area.x
+        || column >= area.right()
+        || row < area.y
+        || row >= area.bottom()
+    {
+        return;
+    }
+    let gutter = horizontal_gutter(area.width);
+    let layout = cached_transcript_layout(app, area.width, gutter, app.appearance.get());
+    let viewport = usize::from(area.height);
+    let max_scroll = layout.line_count.saturating_sub(viewport);
+    let from_bottom = app.scroll_from_bottom.min(max_scroll);
+    let scroll = max_scroll.saturating_sub(from_bottom);
+    let target_line = scroll.saturating_add(usize::from(row.saturating_sub(area.y)));
+    if let Some(index) = layout.blocks.iter().find_map(|block| {
+        let end = block.start.saturating_add(block.height);
+        (target_line >= block.start && target_line < end)
+            .then_some(block.transcript_index)
+            .flatten()
+    }) {
+        app.toggle_item_expansion(index);
+    }
 }
 
 pub(super) fn handle_mouse_event(
@@ -529,6 +704,27 @@ pub(super) fn submit_editor(
             return;
         }
     }
+    if let Some(theme_arg) = command_argument(&input, "/theme")
+        && !theme_arg.is_empty()
+    {
+        app.refresh_available_themes();
+        if app
+            .available_themes
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case(theme_arg))
+        {
+            app.set_theme_by_name(theme_arg, app.appearance.get());
+            let persisted = (!theme_arg.eq_ignore_ascii_case(theme::SYSTEM_THEME_NAME))
+                .then(|| app.ui_settings.theme_name.clone());
+            app.persist_ui_setting(pi_settings::UiSettingUpdate::Theme(persisted));
+            app.status = format!("Theme: {}", app.ui_settings.theme_name);
+        } else {
+            app.status = format!("Unknown theme: {theme_arg}");
+        }
+        app.input.clear();
+        app.command_palette.get_mut().reset();
+        return;
+    }
     if input == "/quit" {
         app.quit = true;
         return;
@@ -574,124 +770,6 @@ pub(super) fn submit_editor(
     );
 }
 
-pub(super) fn activate_bottom_view_for_command(app: &mut App, input: &str) -> bool {
-    if input == "/login" {
-        app.input.clear();
-        app.command_palette.get_mut().reset();
-        if app.login_providers.is_empty() {
-            app.status = "No login providers available".to_string();
-            return true;
-        }
-        app.push_bottom_view(BottomPaneView::Login);
-        app.view_selection
-            .get_mut()
-            .reconcile_len(app.login_providers.len());
-        app.status = "Select provider to configure".to_string();
-        return true;
-    }
-    if input == "/logout" {
-        app.input.clear();
-        app.command_palette.get_mut().reset();
-        if app.logout_providers.is_empty() {
-            app.status = "No stored credentials to remove · environment variables and models.json config are unchanged".to_string();
-            return true;
-        }
-        app.push_bottom_view(BottomPaneView::Logout);
-        app.view_selection
-            .get_mut()
-            .reconcile_len(app.logout_providers.len());
-        app.status = "Select provider to log out".to_string();
-        return true;
-    }
-    if input == "/model" {
-        app.input.clear();
-        app.command_palette.get_mut().reset();
-        app.push_bottom_view(BottomPaneView::Model);
-        app.view_selection
-            .get_mut()
-            .reconcile_len(app.model_specs.len());
-        let selected = app
-            .model_specs
-            .iter()
-            .position(|model| {
-                model.provider.as_str() == app.provider && model.id.as_str() == app.model
-            })
-            .unwrap_or_default();
-        app.view_selection.get_mut().select(selected);
-        app.status = "Select model and effort".to_string();
-        return true;
-    }
-    if input == "/thinking" {
-        app.input.clear();
-        app.command_palette.get_mut().reset();
-        app.push_bottom_view(BottomPaneView::Thinking);
-        let choices = app.thinking_choices();
-        app.view_selection.get_mut().reconcile_len(choices.len());
-        let selected = choices
-            .iter()
-            .position(|choice| choice.level.as_str() == app.thinking)
-            .unwrap_or_default();
-        app.view_selection.get_mut().select(selected);
-        app.status = "Select thinking level".to_string();
-        return true;
-    }
-    if input == "/resume" {
-        app.ensure_session_choices();
-        app.input.clear();
-        app.command_palette.get_mut().reset();
-        app.push_bottom_view(BottomPaneView::Resume);
-        app.view_selection
-            .get_mut()
-            .reconcile_len(app.session_choices.len());
-        let selected = app
-            .session_choices
-            .iter()
-            .position(|choice| choice.current)
-            .unwrap_or_default();
-        app.view_selection.get_mut().select(selected);
-        app.status = "Resume a session".to_string();
-        return true;
-    }
-    if input == "/tree" {
-        app.input.clear();
-        app.command_palette.get_mut().reset();
-        if app.tree_choices.is_empty() {
-            app.status = "No entries in session".to_string();
-            return true;
-        }
-        app.push_bottom_view(BottomPaneView::Tree);
-        app.view_selection
-            .get_mut()
-            .reconcile_len(app.tree_choices.len());
-        let selected = app
-            .tree_choices
-            .iter()
-            .position(|choice| choice.current)
-            .unwrap_or_else(|| app.tree_choices.len().saturating_sub(1));
-        app.view_selection.get_mut().select(selected);
-        app.status = "Navigate session tree".to_string();
-        return true;
-    }
-    if input == "/fork" {
-        app.input.clear();
-        app.command_palette.get_mut().reset();
-        if app.fork_choices.is_empty() {
-            app.status = "No messages to fork from".to_string();
-            return true;
-        }
-        app.push_bottom_view(BottomPaneView::Fork);
-        app.view_selection
-            .get_mut()
-            .reconcile_len(app.fork_choices.len());
-        app.view_selection
-            .get_mut()
-            .select(app.fork_choices.len().saturating_sub(1));
-        app.status = "Fork from a user message".to_string();
-        return true;
-    }
-    false
-}
-
 pub(super) fn auth_request_for_input(
     app: &App,
     input: &str,
@@ -718,610 +796,4 @@ pub(super) fn auth_request_for_input(
         operation,
         provider: provider.id.clone(),
     }))
-}
-
-fn command_argument<'a>(input: &'a str, command: &str) -> Option<&'a str> {
-    let input = input.trim();
-    let rest = input.strip_prefix(command)?;
-    (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim())
-}
-
-pub(super) fn move_command_selection(app: &mut App, delta: i8) {
-    let count = suggestions_for_app(app).len();
-    let selection = app.command_palette.get_mut();
-    selection.reconcile_len(count);
-    if delta < 0 {
-        selection.previous();
-    } else {
-        selection.next();
-    }
-}
-
-pub(super) fn selected_command(app: &App) -> Option<CommandSuggestion> {
-    let suggestions = suggestions_for_app(app);
-    let index = app
-        .command_palette
-        .borrow()
-        .selected()
-        .unwrap_or_default()
-        .min(suggestions.len().checked_sub(1)?);
-    suggestions.into_iter().nth(index)
-}
-
-pub(super) fn complete_selected_command(app: &mut App) -> bool {
-    let Some(suggestion) = selected_command(app) else {
-        return false;
-    };
-    let mut input = suggestion.invocation;
-    if suggestion.argument_hint.is_some() {
-        input.push(' ');
-    }
-    app.input.set_text(input);
-    app.dismissed_completion = None;
-    app.input_history.reset_navigation();
-    app.command_palette.get_mut().reset();
-    true
-}
-
-pub(super) fn complete_selected_command_for_enter(app: &mut App) -> bool {
-    let Some(suggestion) = selected_command(app) else {
-        return false;
-    };
-    if app.input.text().trim() == suggestion.invocation {
-        return false;
-    }
-    let apply_on_enter = suggestion.apply_on_enter;
-    if !complete_selected_command(app) {
-        return false;
-    }
-    !apply_on_enter
-}
-
-pub(super) fn command_query(input: &str) -> Option<&str> {
-    let prefix = input.trim();
-    if prefix.starts_with('/') && !prefix.contains(char::is_whitespace) {
-        Some(prefix)
-    } else {
-        None
-    }
-}
-
-pub(super) fn model_query(input: &str) -> Option<&str> {
-    let input = input.trim();
-    let rest = input.strip_prefix("/model")?;
-    if rest.is_empty() {
-        Some("")
-    } else if rest.starts_with(char::is_whitespace) {
-        Some(rest.trim())
-    } else {
-        None
-    }
-}
-
-pub(super) fn resume_query(input: &str) -> Option<&str> {
-    let input = input.trim();
-    let rest = input.strip_prefix("/resume")?;
-    if rest.is_empty() {
-        Some("")
-    } else if rest.starts_with(char::is_whitespace) {
-        Some(rest.trim())
-    } else {
-        None
-    }
-}
-
-pub(super) fn suggestions_for_app(app: &App) -> Vec<CommandSuggestion> {
-    let input = app.input.text();
-    if app.dismissed_completion.as_deref() == Some(input.as_str()) {
-        return Vec::new();
-    }
-    if input.trim().starts_with("/model ")
-        && let Some(query) = model_query(&input)
-    {
-        return model_suggestions(
-            query,
-            &app.model_specs,
-            app.provider.as_str(),
-            app.model.as_str(),
-        );
-    }
-    if input.trim().starts_with("/resume ")
-        && let Some(query) = resume_query(&input)
-    {
-        return resume_suggestions(query, &app.session_choices);
-    }
-    let arguments = argument_suggestions(app, &input);
-    if !arguments.is_empty() {
-        return arguments;
-    }
-    command_suggestions(&input, &app.command_specs)
-}
-
-fn argument_suggestions(app: &App, input: &str) -> Vec<CommandSuggestion> {
-    let Some((name, prefix)) = input
-        .trim_start()
-        .strip_prefix('/')
-        .and_then(|input| input.split_once(char::is_whitespace))
-    else {
-        return Vec::new();
-    };
-    let Some(completions) = app
-        .command_completions
-        .iter()
-        .find(|entry| entry.name == name)
-    else {
-        return Vec::new();
-    };
-    completions
-        .matching(prefix)
-        .into_iter()
-        .map(|item| CommandSuggestion {
-            invocation: format!("/{name} {}", item.value),
-            label: Some(item.label.clone()),
-            description: item.description.clone().unwrap_or_default(),
-            argument_hint: None,
-            // Choosing metadata completes the draft; only a subsequent Enter executes it.
-            apply_on_enter: false,
-        })
-        .collect()
-}
-
-pub(super) fn completion_panel_visible(app: &App) -> bool {
-    let input = app.input.text();
-    app.dismissed_completion.as_deref() != Some(input.as_str())
-        && (command_query(&input).is_some()
-            || model_query(&input).is_some()
-            || resume_query(&input).is_some()
-            || !argument_suggestions(app, &input).is_empty())
-}
-
-pub(super) fn resume_suggestions(query: &str, choices: &[SessionChoice]) -> Vec<CommandSuggestion> {
-    let query = query.to_lowercase();
-    let terms = query.split_whitespace().collect::<Vec<_>>();
-    let now_ms = unix_time_ms();
-    choices
-        .iter()
-        .filter(|choice| {
-            let searchable = format!(
-                "{} {} {} {} {}",
-                choice.id,
-                choice.name.as_deref().unwrap_or_default(),
-                choice.first_message,
-                choice.cwd.display(),
-                choice.path.display()
-            )
-            .to_lowercase();
-            terms.iter().all(|term| searchable.contains(term))
-        })
-        .map(|choice| {
-            let label = choice
-                .name
-                .clone()
-                .unwrap_or_else(|| choice.first_message.clone());
-            let current = if choice.current { " (current)" } else { "" };
-            CommandSuggestion {
-                invocation: format!("/resume {}", choice.path.display()),
-                label: Some(format!("{label}{current}")),
-                description: format!(
-                    "{} · {} · {}",
-                    choice.id,
-                    format_session_age(choice.modified_at_ms, now_ms),
-                    compact_path(&choice.cwd.to_string_lossy())
-                ),
-                argument_hint: None,
-                apply_on_enter: true,
-            }
-        })
-        .collect()
-}
-
-pub(super) fn builtin_help_text(command_specs: &[CommandSpec]) -> String {
-    let builtins = [
-        ("/new [path]", "start a new session"),
-        ("/resume [query|path]", "list or open sessions"),
-        ("/reload", "reload all plugins and resources"),
-        ("/trust", "change trust for this project"),
-        ("/login [provider]", "configure provider authentication"),
-        ("/logout", "remove a stored provider credential"),
-        ("/model [provider/model|id]", "list or change model"),
-        ("/thinking <level>", "change the thinking level"),
-        ("/compact [instructions]", "compact the context"),
-        ("/fork", "fork from a previous user message"),
-        ("/clone", "clone the session at its current position"),
-        ("/tree", "navigate the current session tree"),
-        ("/name [name]", "set or show the session name"),
-        ("/session", "show session info and stats"),
-        ("/copy", "copy the last assistant message"),
-        ("/clear", "clear the display"),
-        ("/help", "show this command list"),
-        ("/quit", "exit"),
-        ("!cmd", "run a shell command and include its output"),
-        ("!!cmd", "run a shell command without including its output"),
-    ];
-    let mut lines = builtins
-        .into_iter()
-        .map(|(command, description)| format!("- `{command}` — {description}"))
-        .collect::<Vec<_>>();
-    for spec in command_specs {
-        let prefix = format!("/{}", spec.name);
-        if builtins
-            .iter()
-            .any(|(command, _)| command.split_whitespace().next() == Some(prefix.as_str()))
-        {
-            continue;
-        }
-        let command = spec
-            .argument_hint
-            .as_deref()
-            .map_or(prefix.clone(), |hint| format!("{prefix} {hint}"));
-        lines.push(format!("- `{command}` — {}", spec.description));
-    }
-    lines
-        .into_iter()
-        .fold("Commands\n\n".to_string(), |mut help, line| {
-            help.push_str(&line);
-            help.push('\n');
-            help
-        })
-}
-
-pub(super) fn model_suggestions(
-    query: &str,
-    model_specs: &[ModelSpec],
-    current_provider: &str,
-    current_model: &str,
-) -> Vec<CommandSuggestion> {
-    let query = query.to_lowercase();
-    let terms = query.split_whitespace().collect::<Vec<_>>();
-    let mut models = model_specs
-        .iter()
-        .filter(|model| {
-            let searchable =
-                format!("{}/{} {}", model.provider, model.id, model.name).to_lowercase();
-            terms.iter().all(|term| searchable.contains(term))
-        })
-        .collect::<Vec<_>>();
-    models.sort_by_key(|model| {
-        !(model.provider.as_str() == current_provider && model.id.as_str() == current_model)
-    });
-    models
-        .into_iter()
-        .map(|model| {
-            let current =
-                model.provider.as_str() == current_provider && model.id.as_str() == current_model;
-            CommandSuggestion {
-                invocation: format!("/model {}/{}", model.provider, model.id),
-                label: None,
-                description: if current {
-                    format!("{} · current", model.name)
-                } else {
-                    model.name.clone()
-                },
-                argument_hint: None,
-                apply_on_enter: true,
-            }
-        })
-        .collect()
-}
-
-pub(super) fn incomplete_command_status(
-    input: &str,
-    command_specs: &[CommandSpec],
-) -> Option<&'static str> {
-    let prefix = command_query(input)?;
-    let suggestions = command_suggestions(prefix, command_specs);
-    if suggestions
-        .iter()
-        .any(|suggestion| suggestion.invocation == prefix)
-    {
-        None
-    } else if suggestions.is_empty() {
-        Some("No matching commands")
-    } else {
-        Some("Choose a command · ↑↓ select · Tab complete")
-    }
-}
-
-pub(super) fn spawn_effect(
-    app: &mut App,
-    session: Arc<AgentSession>,
-    session_handle: PiSession,
-    input: impl Into<SessionInput>,
-    mode: EffectMode,
-    sender: tokio::sync::mpsc::UnboundedSender<EffectDone>,
-) {
-    let input = input.into();
-    // Commands may only open UI or update settings. Their actual agent work, if
-    // any, starts the indicator through runtime events instead of submission.
-    if !input.text().trim_start().starts_with('/') || !input.images().is_empty() {
-        app.awaiting_assistant = true;
-        app.working_started_at = Some(Instant::now());
-        app.status = "Working...".to_string();
-    }
-    let epoch = app.epoch;
-    tokio::spawn(async move {
-        let refresh_transcript = input.images().is_empty() && input.text().starts_with("/tree ");
-        let status = run_effect(&session_handle, &session, input, mode).await;
-        let _ = sender.send(EffectDone {
-            epoch,
-            status,
-            refresh_transcript,
-        });
-    });
-}
-
-pub(super) async fn run_effect(
-    session_handle: &PiSession,
-    session: &AgentSession,
-    input: impl Into<SessionInput>,
-    mode: EffectMode,
-) -> Result<String, String> {
-    let submission = input.into();
-    // Image-bearing startup input must go through the same session pipeline as
-    // text and must never be interpreted as a local command.
-    if !submission.images().is_empty() {
-        return submit_session_input(session, submission, mode).await;
-    }
-    let input = submission.text();
-    if input == "/clone" {
-        let leaf = session
-            .history()
-            .leaf_id()
-            .ok_or_else(|| "Nothing to clone yet".to_string())?;
-        session_handle
-            .fork_session(leaf, ForkPosition::At)
-            .await
-            .map_err(|error| error.to_string())?;
-        return Ok("Cloned to new session".to_string());
-    }
-    if let Some(entry_id) = input.strip_prefix("/fork ").map(str::trim) {
-        session_handle
-            .fork_session(entry_id, ForkPosition::Before)
-            .await
-            .map_err(|error| error.to_string())?;
-        return Ok("Forked to new session".to_string());
-    }
-    if let Some(entry_id) = input.strip_prefix("/tree ").map(str::trim) {
-        session
-            .checkout(Some(entry_id))
-            .await
-            .map_err(|error| error.to_string())?;
-        return Ok("Navigated to selected point".to_string());
-    }
-    if input == "/reload" {
-        session_handle
-            .reload()
-            .await
-            .map_err(|error| error.to_string())?;
-        return Ok("Reloaded complete session generation".to_string());
-    }
-    if let Some(arguments) = input.strip_prefix("/compact")
-        && (arguments.is_empty() || arguments.starts_with(char::is_whitespace))
-    {
-        let instructions = arguments.trim();
-        session
-            .compact((!instructions.is_empty()).then(|| instructions.to_string()))
-            .await
-            .map_err(|error| error.to_string())?;
-        return Ok("Compaction complete".to_string());
-    }
-    if let Some(arguments) = input.strip_prefix("/name")
-        && (arguments.is_empty() || arguments.starts_with(char::is_whitespace))
-    {
-        let requested = arguments.trim();
-        if requested.is_empty() {
-            return session
-                .history()
-                .name()
-                .map(|name| format!("Session name: {name}"))
-                .ok_or_else(|| "usage: /name <name>".to_string());
-        }
-        session
-            .set_name(Some(requested.to_string()))
-            .await
-            .map_err(|error| error.to_string())?;
-        return Ok(format!("Session name set: {requested}"));
-    }
-    if input == "/session" {
-        let metadata = session
-            .history()
-            .metadata()
-            .map_err(|error| error.to_string())?;
-        let stats = session.history().stats();
-        let document = session
-            .history()
-            .load()
-            .map_err(|error| error.to_string())?;
-        let usage = aggregate_document_usage(&document);
-        let name = session
-            .history()
-            .name()
-            .map(|name| format!("Name: {name}\n"))
-            .unwrap_or_default();
-        let context = context_budget_text(session.context_budget().as_ref());
-        return Ok(format!(
-            "Session Info\n\n{name}File: {}\nID: {}\nMessages: {}\nTokens: {} total ({} cached, {} uncached)\nCost: ${:.3}{context}",
-            metadata.path.display(),
-            metadata.id,
-            stats.message_count,
-            usage.total_tokens,
-            usage.cache_read,
-            usage.input.saturating_add(usage.cache_write),
-            usage.cost.total,
-        ));
-    }
-    if input == "/help" {
-        return Ok(builtin_help_text(&session.catalog().command_specs()));
-    }
-    if let Some(arguments) = input.strip_prefix("/new")
-        && (arguments.is_empty() || arguments.starts_with(char::is_whitespace))
-    {
-        let requested = arguments.trim();
-        let path = if requested.is_empty() {
-            session
-                .history()
-                .path()
-                .parent()
-                .unwrap_or_else(|| std::path::Path::new("."))
-                .join(format!("{}.jsonl", uuid::Uuid::now_v7()))
-        } else {
-            std::path::PathBuf::from(requested)
-        };
-        session_handle
-            .new_session(session.catalog().cwd(), &path)
-            .await
-            .map_err(|error| error.to_string())?;
-        return Ok(format!("Created {}", path.display()));
-    }
-    if input == "/resume" {
-        return Err("no resumable sessions found; pass /resume <session.jsonl>".to_string());
-    }
-    if let Some(path) = input.strip_prefix("/resume ").map(str::trim) {
-        if path.is_empty() {
-            return Err("usage: /resume <session.jsonl>".to_string());
-        }
-        session_handle
-            .resume_session(path)
-            .await
-            .map_err(|error| error.to_string())?;
-        return Ok(format!("Resumed {path}"));
-    }
-    if input == "/model" {
-        let state = session.snapshot().agent;
-        let models = session.catalog().available_models();
-        if models.is_empty() {
-            return Ok(format!(
-                "Current model: {}/{} · no catalog models loaded",
-                state.provider_id, state.model_id
-            ));
-        }
-        let choices = models
-            .into_iter()
-            .map(|model| {
-                let selected = model.provider == state.provider_id && model.id == state.model_id;
-                format!(
-                    "{}{}/{} ({})",
-                    if selected { "› " } else { "  " },
-                    model.provider,
-                    model.id,
-                    model.name
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(" · ");
-        return Ok(format!("Models: {choices}"));
-    }
-    if let Some(model) = input.strip_prefix("/model ").map(str::trim) {
-        if model.is_empty() {
-            return Err("usage: /model <provider/model|model-id>".to_string());
-        }
-        let current_provider = session.snapshot().agent.provider_id;
-        let runtime = session.catalog();
-        let registered = runtime.resolve_model_reference(&current_provider, model);
-        if let Some(registered) = &registered
-            && !runtime.provider_is_available(&registered.provider)
-        {
-            return Err(format!(
-                "provider {} is not configured for this generation",
-                registered.provider
-            ));
-        }
-        let resolved = runtime.resolve_available_model_reference(&current_provider, model);
-        let (provider, model_id) = if let Some(model) = resolved {
-            (model.provider, model.id)
-        } else if let Some((provider, model_id)) = model.split_once('/') {
-            let provider = ProviderId::new(provider);
-            if session.catalog().provider_is_available(&provider) {
-                (provider, ModelId::new(model_id))
-            } else {
-                (current_provider, ModelId::new(model))
-            }
-        } else {
-            (current_provider, ModelId::new(model))
-        };
-        session
-            .set_model(provider.clone(), model_id.clone())
-            .map_err(|error| error.to_string())?;
-        return Ok(format!("Model: {provider}/{model_id}"));
-    }
-    if let Some(level) = input.strip_prefix("/thinking ").map(str::trim) {
-        let level = level.parse().map_err(|error: String| error)?;
-        session
-            .set_thinking_level(level)
-            .map_err(|error| error.to_string())?;
-        return Ok(format!(
-            "Thinking: {}",
-            session.snapshot().agent.thinking_level.as_str()
-        ));
-    }
-    if let Some((command, excluded)) = shell_command(input) {
-        let result = session
-            .execute_shell(
-                command,
-                ShellExecutionOptions {
-                    exclude_from_context: excluded,
-                    ..ShellExecutionOptions::default()
-                },
-            )
-            .await
-            .map_err(|error| error.to_string())?;
-        return Ok(match result.exit_code {
-            Some(code) => format!("Shell exited {code}"),
-            None if result.cancelled => "Shell cancelled".to_string(),
-            None => "Shell ended".to_string(),
-        });
-    }
-    submit_session_input(session, submission, mode).await
-}
-
-async fn submit_session_input(
-    session: &AgentSession,
-    input: SessionInput,
-    mode: EffectMode,
-) -> Result<String, String> {
-    let outcome = match mode {
-        EffectMode::Submit => session.prompt(input).await,
-        EffectMode::FollowUp => session.follow_up(input).await,
-    }
-    .map_err(|error| error.to_string())?;
-    Ok(match outcome {
-        PromptOutcome::Agent(outcome) => match outcome.stop {
-            AgentLoopStop::Completed => "Ready".to_string(),
-            AgentLoopStop::Aborted => "Stopped".to_string(),
-            AgentLoopStop::ProviderError => "Provider error".to_string(),
-            AgentLoopStop::MaxToolIterations => "Tool limit reached".to_string(),
-            AgentLoopStop::TerminatedByTools => "Stopped by tool".to_string(),
-        },
-        PromptOutcome::Handled => "Ready".to_string(),
-        PromptOutcome::Queued { kind, .. } => format!("Queued {kind:?}"),
-        _ => "Ready".to_string(),
-    })
-}
-
-fn context_budget_text(budget: Option<&pi_core::ContextBudget>) -> String {
-    let Some(budget) = budget else {
-        return "\n\nContext breakdown: unavailable until the next model request".into();
-    };
-    let mut text = format!(
-        "\n\nLast model request (estimated): {} tokens · {}",
-        budget.request.estimated_tokens, budget.request.model
-    );
-    for usage in &budget.request.categories {
-        let label = match usage.category {
-            pi_core::ContextCategory::Messages => "Messages",
-            pi_core::ContextCategory::McpTools => "MCP tools",
-            pi_core::ContextCategory::SystemTools => "System tools",
-            pi_core::ContextCategory::SystemPrompt => "System prompt",
-            pi_core::ContextCategory::Skills => "Skills",
-            pi_core::ContextCategory::MemoryFiles => "Memory files",
-        };
-        let percent = budget
-            .context_window
-            .map(|window| format!(" ({:.1}%)", usage.tokens as f64 / window as f64 * 100.0))
-            .unwrap_or_default();
-        text.push_str(&format!("\n{label}: {}{percent}", usage.tokens));
-    }
-    text.push_str(&format!("\nAutocompact buffer (reserved): {}\nFree space: {}\nUndeclared MCP tools (schemas excluded): {}",
-        budget.reserve_tokens, budget.free_tokens.map_or_else(|| "unknown".into(), |tokens| tokens.to_string()), budget.request.undeclared_mcp_tools.len()));
-    text
 }

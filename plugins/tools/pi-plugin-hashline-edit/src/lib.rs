@@ -7,7 +7,8 @@ use async_trait::async_trait;
 use pi_core::{PluginId, ToolCallId, ToolResult, ToolSpec};
 use pi_plugin::{Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
 use pi_tool_support::{
-    MAX_WRITE_BYTES, execution, hashline_tag, invalid, json_value, require_str, resolve_to_cwd,
+    ContextDiff, LineEditSpan, MAX_WRITE_BYTES, execution, generate_windowed_line_diff,
+    hashline_tag, invalid, json_value, raw_json, require_str, resolve_to_cwd,
     snapshot_and_atomic_replace, spec,
 };
 use regex::Regex;
@@ -107,121 +108,215 @@ impl Tool for HashlineEditTool {
         let original = tokio::fs::read(&path)
             .await
             .map_err(|e| execution(e.to_string()))?;
-        let content =
-            String::from_utf8(original.clone()).map_err(|_| execution("file is not UTF-8"))?;
-        let had_bom = content.starts_with('\u{feff}');
-        let without_bom = content.strip_prefix('\u{feff}').unwrap_or(&content);
-        let ending = if without_bom.contains("\r\n") {
-            "\r\n"
-        } else if without_bom.contains('\r') {
-            "\r"
-        } else {
-            "\n"
-        };
-        let normalized = without_bom.replace("\r\n", "\n").replace('\r', "\n");
-        let trailing_newline = normalized.ends_with('\n');
-        let mut file_lines = normalized.split('\n').map(String::from).collect::<Vec<_>>();
-        if trailing_newline {
-            file_lines.pop();
-        }
-        if file_lines.is_empty() {
-            file_lines.push(String::new());
-        }
-        let mut resolved = Vec::new();
-        let mut seen = HashSet::new();
-        for edit in edits {
-            context.signal().check().map_err(|_| ToolError::Aborted)?;
-            let replacement = extract_lines(edit.lines.as_ref())
-                .into_iter()
-                .map(|line| strip_prefix(&line).to_string())
-                .collect::<Vec<_>>();
-            let start = match (&edit.pos, edit.op) {
-                (Some(anchor), _) => validate_anchor(anchor, &file_lines, had_bom)?,
-                (None, Operation::Prepend) => 0,
-                (None, Operation::Append) => file_lines.len().saturating_sub(1),
-                (None, Operation::Replace) => return Err(invalid("replace requires pos")),
-            };
-            let end = match &edit.end {
-                Some(anchor) => validate_anchor(anchor, &file_lines, had_bom)?,
-                None => start,
-            };
-            if end < start {
-                return Err(invalid("end anchor precedes pos anchor"));
-            }
-            let key = (edit.op, start, end, replacement.clone());
-            if seen.insert(key) {
-                resolved.push(Resolved {
-                    op: edit.op,
-                    start,
-                    end,
-                    lines: replacement,
-                });
-            }
-        }
-        resolved.sort_by(|a, b| {
-            b.start
-                .cmp(&a.start)
-                .then_with(|| a.op.precedence().cmp(&b.op.precedence()))
-        });
-        for i in 0..resolved.len() {
-            for j in i + 1..resolved.len() {
-                if resolved[i].start <= resolved[j].end && resolved[j].start <= resolved[i].end {
-                    return Err(invalid("overlapping edits; combine them"));
-                }
-            }
-        }
-        let mut changed = false;
-        for edit in resolved {
-            match edit.op {
-                Operation::Replace => {
-                    if file_lines[edit.start..=edit.end] != edit.lines {
-                        file_lines.splice(edit.start..=edit.end, edit.lines);
-                        changed = true;
-                    }
-                }
-                Operation::Prepend => {
-                    if !edit.lines.is_empty() {
-                        file_lines.splice(edit.start..edit.start, edit.lines);
-                        changed = true;
-                    }
-                }
-                Operation::Append => {
-                    if !edit.lines.is_empty() {
-                        file_lines.splice(edit.start + 1..edit.start + 1, edit.lines);
-                        changed = true;
-                    }
-                }
-            }
-        }
-        if !changed {
-            return Err(execution("no changes made; all edits were no-ops"));
-        }
-        let mut output = file_lines.join("\n");
-        if trailing_newline {
-            output.push('\n');
-        }
-        if ending != "\n" {
-            output = output.replace('\n', ending);
-        }
-        if had_bom {
-            output.insert(0, '\u{feff}');
-        }
-        if output.len() > MAX_WRITE_BYTES {
-            return Err(execution("edited file is too large"));
-        }
+        let prepared = prepare_hashline_edits(&original, edits, || {
+            context.signal().check().map_err(|_| ToolError::Aborted)
+        })?;
         context.signal().check().map_err(|_| ToolError::Aborted)?;
         let path_copy = path.clone();
-        let bytes = output.into_bytes();
+        let bytes = prepared.output_bytes;
         tokio::task::spawn_blocking(move || {
             snapshot_and_atomic_replace(&path_copy, &original, &bytes)
         })
         .await
         .map_err(|e| execution(e.to_string()))?
         .map_err(|e| execution(e.to_string()))?;
-        Ok(ToolResult::text(format!(
+        let mut result = ToolResult::text(format!(
             "Successfully applied hashline edits to {requested}."
-        )))
+        ));
+        result.details = Some(raw_json(json!({
+            "diff": prepared.context_diff.diff,
+            "firstChangedLine": prepared.context_diff.first_changed_line,
+        })));
+        Ok(result)
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HashlineEditPreview {
+    pub diff: String,
+    pub first_changed_line: Option<usize>,
+}
+
+struct PreparedHashlineEdit {
+    output_bytes: Vec<u8>,
+    context_diff: ContextDiff,
+}
+
+fn prepare_hashline_edits(
+    original: &[u8],
+    edits: Vec<EditOp>,
+    check_abort: impl Fn() -> Result<(), ToolError>,
+) -> Result<PreparedHashlineEdit, ToolError> {
+    let content = std::str::from_utf8(original).map_err(|_| execution("file is not UTF-8"))?;
+    let had_bom = content.starts_with('\u{feff}');
+    let without_bom = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let ending = if without_bom.contains("\r\n") {
+        "\r\n"
+    } else if without_bom.contains('\r') {
+        "\r"
+    } else {
+        "\n"
+    };
+    let normalized = without_bom.replace("\r\n", "\n").replace('\r', "\n");
+    let trailing_newline = normalized.ends_with('\n');
+    let mut old_lines = normalized.split('\n').map(String::from).collect::<Vec<_>>();
+    if trailing_newline {
+        old_lines.pop();
+    }
+    if old_lines.is_empty() {
+        old_lines.push(String::new());
+    }
+    let mut resolved = Vec::new();
+    let mut seen = HashSet::new();
+    for edit in edits {
+        check_abort()?;
+        let replacement = extract_lines(edit.lines.as_ref())
+            .into_iter()
+            .map(|line| strip_prefix(&line).to_string())
+            .collect::<Vec<_>>();
+        let start = match (&edit.pos, edit.op) {
+            (Some(anchor), _) => validate_anchor(anchor, &old_lines, had_bom)?,
+            (None, Operation::Prepend) => 0,
+            (None, Operation::Append) => old_lines.len().saturating_sub(1),
+            (None, Operation::Replace) => return Err(invalid("replace requires pos")),
+        };
+        let end = match &edit.end {
+            Some(anchor) => validate_anchor(anchor, &old_lines, had_bom)?,
+            None => start,
+        };
+        if end < start {
+            return Err(invalid("end anchor precedes pos anchor"));
+        }
+        let key = (edit.op, start, end, replacement.clone());
+        if seen.insert(key) {
+            resolved.push(Resolved {
+                op: edit.op,
+                start,
+                end,
+                lines: replacement,
+            });
+        }
+    }
+    resolved.sort_by(|a, b| {
+        b.start
+            .cmp(&a.start)
+            .then_with(|| a.op.precedence().cmp(&b.op.precedence()))
+    });
+    for i in 0..resolved.len() {
+        for j in i + 1..resolved.len() {
+            if resolved[i].start <= resolved[j].end && resolved[j].start <= resolved[i].end {
+                return Err(invalid("overlapping edits; combine them"));
+            }
+        }
+    }
+    let mut file_lines = old_lines.clone();
+    let mut changed = false;
+    let mut reverse_spans = Vec::with_capacity(resolved.len());
+    for edit in resolved {
+        match edit.op {
+            Operation::Replace => {
+                if file_lines[edit.start..=edit.end] != edit.lines {
+                    let new_len = edit.lines.len();
+                    file_lines.splice(edit.start..=edit.end, edit.lines);
+                    reverse_spans.push(LineEditSpan {
+                        old_start: edit.start,
+                        old_end: edit.end + 1,
+                        new_len,
+                    });
+                    changed = true;
+                }
+            }
+            Operation::Prepend => {
+                if !edit.lines.is_empty() {
+                    let new_len = edit.lines.len();
+                    file_lines.splice(edit.start..edit.start, edit.lines);
+                    reverse_spans.push(LineEditSpan {
+                        old_start: edit.start,
+                        old_end: edit.start,
+                        new_len,
+                    });
+                    changed = true;
+                }
+            }
+            Operation::Append => {
+                if !edit.lines.is_empty() {
+                    let new_len = edit.lines.len();
+                    let insert_at = edit.start + 1;
+                    file_lines.splice(insert_at..insert_at, edit.lines);
+                    reverse_spans.push(LineEditSpan {
+                        old_start: insert_at,
+                        old_end: insert_at,
+                        new_len,
+                    });
+                    changed = true;
+                }
+            }
+        }
+    }
+    if !changed {
+        return Err(execution("no changes made; all edits were no-ops"));
+    }
+    reverse_spans.reverse();
+    let context_diff =
+        generate_windowed_line_diff(&old_lines, &file_lines, trailing_newline, &reverse_spans, 4);
+
+    let mut new_normalized = file_lines.join("\n");
+    if trailing_newline {
+        new_normalized.push('\n');
+    }
+    let mut output = new_normalized;
+    if ending != "\n" {
+        output = output.replace('\n', ending);
+    }
+    if had_bom {
+        output.insert(0, '\u{feff}');
+    }
+    if output.len() > MAX_WRITE_BYTES {
+        return Err(execution("edited file is too large"));
+    }
+    Ok(PreparedHashlineEdit {
+        output_bytes: output.into_bytes(),
+        context_diff,
+    })
+}
+
+/// Side-effect-free `hashline_edit` diff preview used by the interactive TUI once arguments are complete.
+/// Returns `None` when `args` does not yet contain a renderable `(path, edits)` payload.
+pub fn compute_hashline_edit_preview(
+    cwd: &std::path::Path,
+    args: &Value,
+) -> Option<Result<HashlineEditPreview, String>> {
+    let object = args.as_object()?;
+    let requested = object
+        .get("path")
+        .or_else(|| object.get("file_path"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())?;
+    let array = object
+        .get("edits")
+        .and_then(Value::as_array)
+        .filter(|items| !items.is_empty())?;
+    let edits: Vec<EditOp> = serde_json::from_value(Value::Array(array.clone())).ok()?;
+
+    let result = (|| -> Result<HashlineEditPreview, String> {
+        let path = resolve_to_cwd(cwd, requested).map_err(|e| e.to_string())?;
+        let metadata =
+            std::fs::symlink_metadata(&path).map_err(|e| execution(e.to_string()).to_string())?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err(execution("target must be a regular non-symlink file").to_string());
+        }
+        if metadata.len() > MAX_WRITE_BYTES as u64 {
+            return Err(execution("file is too large").to_string());
+        }
+        let original = std::fs::read(&path).map_err(|e| execution(e.to_string()).to_string())?;
+        let prepared =
+            prepare_hashline_edits(&original, edits, || Ok(())).map_err(|e| e.to_string())?;
+        Ok(HashlineEditPreview {
+            diff: prepared.context_diff.diff,
+            first_changed_line: prepared.context_diff.first_changed_line,
+        })
+    })();
+    Some(result)
 }
 
 fn tag_regex() -> &'static Regex {
@@ -275,7 +370,6 @@ fn extract_lines(value: Option<&Value>) -> Vec<String> {
 mod tests {
     use super::*;
     use pi_core::AbortHandle;
-    use pi_tool_support::raw_json;
     #[test]
     fn operation_deserializes_known_values_and_rejects_unknown_values() {
         assert_eq!(
@@ -302,7 +396,7 @@ mod tests {
         let c = hashline_tag(2, "three", false);
         let (_, signal) = AbortHandle::new();
         let (updates, _) = ToolUpdateSink::channel();
-        HashlineEditTool
+        let result = HashlineEditTool
             .execute(
                 ToolContext::standalone(d.path().into(), signal),
                 ToolCallId::new("1"),
@@ -314,6 +408,15 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             "ONE\ntwo\nthree\nfour\n"
+        );
+        let details: Value = serde_json::from_str(result.details.as_ref().unwrap().get()).unwrap();
+        let diff = details.get("diff").and_then(Value::as_str).unwrap();
+        assert!(diff.contains("-1 one"));
+        assert!(diff.contains("+1 ONE"));
+        assert!(diff.contains("+4 four"));
+        assert_eq!(
+            details.get("firstChangedLine").and_then(Value::as_u64),
+            Some(1)
         );
     }
 
@@ -341,5 +444,43 @@ mod tests {
         assert!(error.to_string().contains("hash mismatch at line 1"));
         assert!(error.to_string().contains("Re-read the file"));
         assert_eq!(std::fs::read_to_string(path).unwrap(), changed);
+    }
+
+    #[test]
+    fn compute_hashline_edit_preview_validates_without_mutating_file_and_ignores_incomplete_args() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preview.rs");
+        let original = "fn demo() -> usize {\n    1\n}\n";
+        std::fs::write(&path, original).unwrap();
+
+        assert!(
+            compute_hashline_edit_preview(dir.path(), &json!({"path": "preview.rs"})).is_none()
+        );
+
+        let anchor = hashline_tag(1, "    1", false);
+        let preview = compute_hashline_edit_preview(
+            dir.path(),
+            &json!({
+                "path": "preview.rs",
+                "edits": [{ "op": "replace", "pos": anchor, "lines": "    42" }]
+            }),
+        )
+        .expect("complete args")
+        .expect("valid preview");
+        assert!(preview.diff.contains("-2     1"), "{}", preview.diff);
+        assert!(preview.diff.contains("+2     42"), "{}", preview.diff);
+        assert_eq!(preview.first_changed_line, Some(2));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+
+        let stale = compute_hashline_edit_preview(
+            dir.path(),
+            &json!({
+                "path": "preview.rs",
+                "edits": [{ "op": "replace", "pos": "2#ZZ", "lines": "    99" }]
+            }),
+        )
+        .expect("complete args")
+        .expect_err("stale anchor should fail preflight");
+        assert!(stale.contains("hash mismatch at line 2"), "{stale}");
     }
 }

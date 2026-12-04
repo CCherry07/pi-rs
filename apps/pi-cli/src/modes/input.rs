@@ -1,8 +1,35 @@
 //! CLI file expansion; media processing stays in pi-media, session policy in pi-session.
+use std::io::Read;
 use std::path::Path;
 
 use pi_media::image::{ImagePolicy, detect_mime_type, process_image};
 use pi_session::SessionInput;
+
+pub(crate) fn resolve_input(
+    arguments: &[String],
+    cwd: &Path,
+    stdin_is_terminal: bool,
+    auto_resize: bool,
+) -> Result<Option<SessionInput>, String> {
+    let stdin = if stdin_is_terminal {
+        None
+    } else {
+        let mut text = String::new();
+        std::io::stdin()
+            .read_to_string(&mut text)
+            .map_err(|error| error.to_string())?;
+        Some(text)
+    };
+    prepare_input(
+        arguments,
+        stdin.as_deref(),
+        cwd,
+        &ImagePolicy {
+            auto_resize,
+            ..ImagePolicy::default()
+        },
+    )
+}
 
 pub(crate) fn prepare_input(
     arguments: &[String],
@@ -188,5 +215,31 @@ mod tests {
             assert_eq!(input.text().contains("displayed at 2000x1"), auto_resize);
             assert_eq!(input.images().len(), 1);
         }
+    }
+
+    #[test]
+    fn expands_botmux_text_file_prompt_with_pi_markup() {
+        let directory = tempfile::tempdir().unwrap();
+        let prompt_path = directory.path().join("long prompt.md");
+        std::fs::write(&prompt_path, "\u{feff}# Task\n\nDo the work.").unwrap();
+
+        assert_eq!(
+            resolve_input(
+                &["@long prompt.md".to_string()],
+                directory.path(),
+                true,
+                true,
+            )
+            .unwrap()
+            .as_ref()
+            .map(SessionInput::text),
+            Some(
+                format!(
+                    "<file name=\"{}\">\n# Task\n\nDo the work.\n</file>\n",
+                    prompt_path.display()
+                )
+                .as_str()
+            )
+        );
     }
 }

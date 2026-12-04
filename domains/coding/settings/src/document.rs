@@ -130,6 +130,8 @@ pub(crate) fn decode_values(
         prompts: string_list(document, "prompts", origin, diagnostics),
         themes: string_list(document, "themes", origin, diagnostics),
         theme: optional_string(document, "theme", origin, diagnostics),
+        hide_thinking_block: optional_bool(document, "hideThinkingBlock", origin, diagnostics)
+            .unwrap_or(false),
         external_editor: optional_string(document, "externalEditor", origin, diagnostics),
         output_pad: optional_u64(document, "outputPad", origin, diagnostics)
             .filter(|value| *value == 0)

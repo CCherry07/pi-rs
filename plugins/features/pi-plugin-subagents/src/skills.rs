@@ -1,5 +1,5 @@
 use pi_core::{ContentBlock, Message};
-use pi_plugin::BeforeAgentStartEvent;
+use pi_plugin::{AgentPluginContext, BeforeAgentStartEvent};
 use pi_plugin_skills::{
     SkillCatalog, SkillPromptProjection, SkillPromptProjector, SkillPromptSelection,
 };
@@ -25,17 +25,27 @@ impl SubagentSkillPromptProjector {
 impl SkillPromptProjector for SubagentSkillPromptProjector {
     fn project(
         &self,
+        context: &AgentPluginContext,
         event: &BeforeAgentStartEvent,
         catalog: &SkillCatalog,
     ) -> SkillPromptProjection {
-        let Some(run_id) = marker_from_messages(&event.input_messages) else {
+        let assigned = context
+            .session
+            .id()
+            .ok()
+            .and_then(|session_id| self.runtime.assignment_for_session(&session_id));
+        let (run_id, profile) = if let Some((run_id, profile)) = assigned {
+            (run_id, profile)
+        } else if let Some(run_id) = marker_from_messages(&event.input_messages) {
+            let Some(profile) = self.runtime.profile_for_run(run_id) else {
+                // A marker denotes a narrow child. If its feature-owned launch
+                // record is unavailable, fail closed instead of exposing the full
+                // parent skill catalog.
+                return SkillPromptProjection::default();
+            };
+            (run_id.to_string(), profile)
+        } else {
             return catalog.all_for_prompt();
-        };
-        let Some(profile) = self.runtime.profile_for_run(run_id) else {
-            // A marker denotes a narrow child. If its feature-owned launch
-            // record is unavailable, fail closed instead of exposing the full
-            // parent skill catalog.
-            return SkillPromptProjection::default();
         };
         let additional_paths = if profile.skills.is_empty() {
             Vec::new()
@@ -48,7 +58,7 @@ impl SkillPromptProjector for SubagentSkillPromptProjector {
             additional_paths,
         });
         self.runtime
-            .record_warnings(run_id, projection.warnings().to_vec());
+            .record_warnings(&run_id, projection.warnings().to_vec());
         projection
     }
 }

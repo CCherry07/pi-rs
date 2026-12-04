@@ -26,14 +26,14 @@ use async_trait::async_trait;
 pub use epoch::{PluginContextEpoch, PluginContextHandle, PluginContextReplacement};
 pub use models::{CommandModelsContext, ModelsContext, ModelsContextAccess};
 pub use session::{
-    CommandSessionContext, CustomEntryInput, DirectCompletionRequest, EphemeralCompactionOptions,
-    EphemeralSessionOutcome, EphemeralSessionRequest, EphemeralSessionStatus, IsolatedContextMode,
-    IsolatedFollowUp, IsolatedFollowUpReceipt, IsolatedForkPoint, IsolatedMessageDelivery,
-    IsolatedMessageReceipt, IsolatedSessionHandle, IsolatedSessionId, IsolatedSessionOptions,
-    IsolatedSessionOutcome, IsolatedSessionRequest, IsolatedSessionTurnHandle,
-    IsolatedSessionTurnId, PreparedSessionSwitch, ReplacedSessionContext, SessionContext,
-    SessionContextAccess, SessionEntryKind, SessionEntryView, SessionExecutionOrigin,
-    SessionReplacement, SessionSnapshot,
+    CommandSessionContext, CustomEntryInput, CustomEntryReceipt, DirectCompletionRequest,
+    EphemeralCompactionOptions, EphemeralSessionOutcome, EphemeralSessionRequest,
+    EphemeralSessionStatus, IsolatedContextMode, IsolatedFollowUp, IsolatedFollowUpReceipt,
+    IsolatedForkPoint, IsolatedMessageDelivery, IsolatedMessageReceipt, IsolatedSessionHandle,
+    IsolatedSessionId, IsolatedSessionOptions, IsolatedSessionOutcome, IsolatedSessionRequest,
+    IsolatedSessionTurnHandle, IsolatedSessionTurnId, PreparedSessionSwitch,
+    ReplacedSessionContext, SessionContext, SessionContextAccess, SessionEntryKind,
+    SessionEntryView, SessionExecutionOrigin, SessionReplacement, SessionSnapshot,
 };
 pub use types::{
     CompactOptions, ContextUsage, ForkOptions, ForkPosition, MessageDelivery, NavigateTreeOptions,

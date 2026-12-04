@@ -1059,6 +1059,7 @@ impl SessionSlot {
                 return Err(PreparedSessionGeneration::rollback(activations, error));
             }
         };
+        prepared.session().mark_managed_candidate();
         let session = prepared.session();
         for binding in session_bindings {
             binding(Arc::clone(&session));

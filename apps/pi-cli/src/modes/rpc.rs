@@ -1,7 +1,8 @@
-//! Process signals keep RPC disposal alive until cleanup completes or a signal repeats.
+//! Stdio RPC frontend execution and Unix process signal disposal.
 
 use std::sync::{Arc, Mutex};
 
+use pi_session::{PiSession, PluginContextBinding};
 use tokio::sync::watch;
 
 #[derive(Default)]
@@ -92,5 +93,49 @@ impl RpcSignals {
 impl Drop for RpcSignals {
     fn drop(&mut self) {
         self.task.abort();
+    }
+}
+
+pub(crate) async fn run_rpc(
+    session: PiSession,
+    connection: pi_rpc::ui::RpcConnection,
+) -> Result<(), String> {
+    pi_rpc::rpc::run_connection(
+        session,
+        pi_plugin_session_transfer::export::export_html,
+        connection,
+    )
+    .await
+}
+
+pub(crate) async fn run_rpc_with_shutdown(
+    session: PiSession,
+    connection: pi_rpc::ui::RpcConnection,
+    shutdown: Option<PluginContextBinding>,
+    rpc_signals: Option<&RpcSignals>,
+) -> Result<(), String> {
+    let rpc = pi_rpc::rpc::run_connection_with_shutdown(
+        session.clone(),
+        pi_plugin_session_transfer::export::export_html,
+        connection,
+        async {
+            match shutdown {
+                Some(binding) => binding.wait_for_shutdown().await,
+                None => std::future::pending().await,
+            }
+        },
+    );
+    tokio::select! {
+        result = rpc => result,
+        () = async {
+            match rpc_signals {
+                Some(signals) => signals.wait().await,
+                None => std::future::pending().await,
+            }
+        } => {
+            session.abort();
+            session.current().abort_shell();
+            Ok(())
+        }
     }
 }

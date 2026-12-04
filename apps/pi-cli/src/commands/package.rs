@@ -5,7 +5,7 @@ use pi_js_package_manager::{
 };
 use pi_settings::SettingsManager;
 
-use crate::config::{AppConfig, Cli, CliCommand};
+use crate::cli::{AppConfig, Cli, CliCommand, resolve_project_trust};
 
 pub(crate) async fn run(
     cli: &Cli,
@@ -16,7 +16,7 @@ pub(crate) async fn run(
     let interactive = !matches!(command, CliCommand::Update { .. })
         && std::io::stdin().is_terminal()
         && std::io::stdout().is_terminal();
-    let trust = crate::resolve_project_trust(cli, config, interactive, settings).await?;
+    let trust = resolve_project_trust(cli, config, interactive, settings).await?;
     let mut manager = PackageManager::with_settings(
         ResolveRequest {
             cwd: config.cwd.clone(),
@@ -186,7 +186,7 @@ fn scope(local: bool) -> PackageScope {
 #[cfg(test)]
 mod tests {
     use super::{operation, update_confirmation};
-    use crate::config::{Cli, CliCommand};
+    use crate::cli::{Cli, CliCommand};
 
     fn command(arguments: &[&str]) -> CliCommand {
         Cli::try_parse_pi_from(

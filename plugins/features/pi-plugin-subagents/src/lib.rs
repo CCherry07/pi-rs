@@ -33,7 +33,10 @@ use crate::tool::{AgentTool, AgentToolKind};
 pub use crate::catalog::{SubagentCatalogError, SubagentLoaderOptions};
 pub use crate::runtime::SubagentRuntime;
 pub use crate::skills::SubagentSkillPromptProjector;
-use pi_plugin::{SessionPluginContext, SessionShutdownEvent};
+use pi_plugin::{
+    NoticeLevel, SessionExecutionOrigin, SessionPluginContext, SessionShutdownEvent,
+    SessionStartEvent,
+};
 
 fn raw_json<T>(value: &T) -> Arc<RawValue>
 where
@@ -205,10 +208,22 @@ impl Plugin for SubagentsPlugin {
     async fn session_start(
         &self,
         context: &SessionPluginContext,
-        _event: &pi_session::SessionStartEvent,
+        _event: &SessionStartEvent,
     ) -> Result<(), PluginError> {
-        self.runtime
-            .bind_session(context.identity().id.clone(), context.session.clone());
+        let session_id = context.identity().id.clone();
+        self.runtime.register_session(
+            session_id.clone(),
+            context.identity().path.clone(),
+            context.session.clone(),
+        );
+        if context.session.execution_origin()? == SessionExecutionOrigin::User
+            && let Err(error) = self.runtime.begin_recovery(&session_id)
+        {
+            let _ = context.ui.notify(
+                NoticeLevel::Warning,
+                format!("Subagent recovery state was ignored: {error}"),
+            );
+        }
         Ok(())
     }
 

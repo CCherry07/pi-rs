@@ -376,6 +376,19 @@ impl IsolatedSessionHandle {
         )
     }
 
+    /// Delivers a typed custom message without starting a model turn,
+    /// preserving custom type and projection details in the child transcript.
+    pub fn send_custom_message(
+        &self,
+        message: CustomMessageInput,
+    ) -> PluginContextResult<IsolatedMessageReceipt> {
+        self.context.access()?.send_custom_to_isolated_session(
+            self.context.scope(),
+            self.id.clone(),
+            message,
+        )
+    }
+
     /// Adds work to the active turn or starts a new turn when the session is idle.
     pub async fn follow_up(
         &self,
@@ -474,6 +487,15 @@ pub struct CustomEntryInput {
     pub data: Option<Arc<RawValue>>,
 }
 
+/// Durable journal receipt for one appended custom entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomEntryReceipt {
+    pub id: String,
+    pub sequence: u64,
+    pub timestamp_ms: i64,
+}
+
 /// Plugin-facing view of one session entry.
 ///
 /// Stable entry metadata is typed while `raw` preserves the complete Pi wire
@@ -559,7 +581,6 @@ impl SessionEntryView {
         &self.inner.kind
     }
 
-    #[doc(hidden)]
     pub fn shared_record(&self) -> Option<&SharedSessionRecord> {
         self.inner.shared_record.as_ref()
     }
@@ -793,6 +814,10 @@ pub trait SessionContextAccess: Send + Sync {
         unbound()
     }
 
+    fn session_path(&self) -> PluginContextResult<PathBuf> {
+        unbound()
+    }
+
     fn session_leaf_id(&self) -> PluginContextResult<Option<String>> {
         unbound()
     }
@@ -895,6 +920,13 @@ pub trait SessionContextAccess: Send + Sync {
     }
 
     fn append_entries(&self, _entries: Vec<CustomEntryInput>) -> PluginContextResult<Vec<String>> {
+        unbound()
+    }
+
+    fn append_entry_with_receipt(
+        &self,
+        _entry: CustomEntryInput,
+    ) -> PluginContextResult<CustomEntryReceipt> {
         unbound()
     }
 
@@ -1007,6 +1039,24 @@ pub trait SessionContextAccess: Send + Sync {
         _id: IsolatedSessionId,
         _content: CustomMessageContent,
     ) -> PluginContextResult<IsolatedMessageReceipt> {
+        unbound()
+    }
+
+    fn send_custom_to_isolated_session(
+        &self,
+        _scope: PluginContextScope,
+        _id: IsolatedSessionId,
+        _message: CustomMessageInput,
+    ) -> PluginContextResult<IsolatedMessageReceipt> {
+        unbound()
+    }
+
+    async fn restore_isolated_session(
+        &self,
+        _scope: PluginContextScope,
+        _path: PathBuf,
+        _expected_session_id: String,
+    ) -> PluginContextResult<IsolatedSessionId> {
         unbound()
     }
 
@@ -1146,6 +1196,11 @@ macro_rules! impl_session_context {
                 self.handle.access()?.session_file()
             }
 
+            /// Returns the intended session path, including before lazy first-message materialization.
+            pub fn path(&self) -> PluginContextResult<PathBuf> {
+                self.handle.access()?.session_path()
+            }
+
             pub fn leaf_id(&self) -> PluginContextResult<Option<String>> {
                 self.handle.access()?.session_leaf_id()
             }
@@ -1239,6 +1294,15 @@ macro_rules! impl_session_context {
                 self.handle.access()?.compact(options)
             }
 
+            /// Delivers a custom message through the session's live queue or next-run dispatcher.
+            pub fn send_message(
+                &self,
+                message: CustomMessageInput,
+                options: SendMessageOptions,
+            ) -> PluginContextResult<()> {
+                self.handle.access()?.send_message(message, options)
+            }
+
             /// Appends an extension-defined entry to the canonical session
             /// journal without projecting it into provider context.
             pub fn append_entry(
@@ -1247,6 +1311,20 @@ macro_rules! impl_session_context {
                 data: Option<Arc<RawValue>>,
             ) -> PluginContextResult<()> {
                 self.handle.access()?.append_entry(custom_type.into(), data)
+            }
+
+            /// Appends an extension-defined entry and returns its committed journal identity and sequence.
+            pub fn append_entry_with_receipt(
+                &self,
+                custom_type: impl Into<String>,
+                data: Option<Arc<RawValue>>,
+            ) -> PluginContextResult<CustomEntryReceipt> {
+                self.handle
+                    .access()?
+                    .append_entry_with_receipt(CustomEntryInput {
+                        custom_type: custom_type.into(),
+                        data,
+                    })
             }
 
             /// Appends one durable ordered batch of extension-defined entries.
@@ -1308,6 +1386,23 @@ macro_rules! impl_session_context {
                 let access = self.handle.access()?;
                 let id = access
                     .launch_isolated_session(self.handle.scope(), request)
+                    .await?;
+                Ok(IsolatedSessionHandle::new(id, self.handle.clone()))
+            }
+
+            /// Reattaches a persisted direct child as an idle managed isolated session.
+            pub async fn restore_isolated_session(
+                &self,
+                path: impl Into<PathBuf>,
+                expected_session_id: impl Into<String>,
+            ) -> PluginContextResult<IsolatedSessionHandle> {
+                let access = self.handle.access()?;
+                let id = access
+                    .restore_isolated_session(
+                        self.handle.scope(),
+                        path.into(),
+                        expected_session_id.into(),
+                    )
                     .await?;
                 Ok(IsolatedSessionHandle::new(id, self.handle.clone()))
             }

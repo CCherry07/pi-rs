@@ -354,7 +354,11 @@ Common commands:
 | `/login [provider]`           | Configure OAuth or API-key authentication                             |
 | `/logout`                     | Select and remove a stored provider credential                        |
 | `/model [provider/model\|id]` | Inspect or change the active model                                    |
+| `/scoped-models`              | Select models included in `Ctrl+P` / `Ctrl+Shift+P` cycling           |
 | `/thinking <level>`           | Change reasoning depth for the active model                           |
+| `/settings`                   | Open the interactive UI and runtime settings picker                   |
+| `/theme [name]`               | Preview and switch themes (`system`, `dark`, `light`, or custom JSON) |
+| `/hotkeys`                    | Show the active keyboard shortcut reference                           |
 | `/new [path]`                 | Start a new session                                                   |
 | `/resume [query\|path]`       | Find and continue a previous session                                  |
 | `/export [file]`              | Export the active branch as HTML or `.jsonl`                           |
@@ -387,21 +391,38 @@ start the normal working indicator. Ordinary prompts keep immediate submission f
 
 Key bindings:
 
-| Key                      | Action                                                                 |
-| ------------------------ | ---------------------------------------------------------------------- |
-| `Enter`                  | Complete a selected command, submit while idle, or steer while running |
-| `Alt+Enter`              | Queue a follow-up message                                              |
-| `Ctrl+J`                 | Insert a newline                                                       |
-| `Ctrl+V`                 | Paste a local clipboard image path or text                             |
-| `Up` / `Down`            | Select a command or browse input history                               |
-| `Tab`                    | Complete the selected command or skill                                 |
-| `PageUp` / `PageDown`    | Scroll the transcript                                                  |
-| `Ctrl+End`               | Jump back to the latest transcript content                             |
-| Mouse drag               | Select and copy any visible TUI text in fullscreen mode                |
-| `Cmd+C` / `Ctrl+Shift+C` | Re-copy the selection when the terminal forwards the shortcut         |
-| `Esc`                    | Close a focused view or interrupt active work                          |
-| `Ctrl+C`                 | Close a view, clear the editor, interrupt work, or quit while idle     |
-| `Ctrl+D`                 | Quit while idle with an empty editor                                   |
+| Key                           | Action                                                                 |
+| ----------------------------- | ---------------------------------------------------------------------- |
+| `Enter`                       | Complete a selected command, submit while idle, or steer while running |
+| `Alt+Enter`                   | Queue a follow-up message                                              |
+| `Alt+Up`                      | Restore queued steering/follow-up messages back into the composer      |
+| `Ctrl+J` / `Shift+Enter`      | Insert a newline                                                       |
+| `Ctrl+G`                      | Edit the current composer draft in `$VISUAL` or `$EDITOR`              |
+| `Ctrl+V`                      | Paste a local clipboard image path or text                             |
+| `Ctrl+O`                      | Expand or collapse all tool, summary, and skill cards                  |
+| `Ctrl+T`                      | Show or hide assistant thinking blocks                                 |
+| `Shift+Tab`                   | Cycle thinking level for the active model                              |
+| `Ctrl+P` / `Ctrl+Shift+P`     | Cycle forward or backward through scoped models                        |
+| `Ctrl+L`                      | Open the model selector                                                |
+| `Up` / `Down`                 | Select a command or browse input history                               |
+| `Tab`                         | Complete the selected command or skill                                 |
+| `PageUp` / `PageDown`         | Scroll the transcript                                                  |
+| `Ctrl+End`                    | Jump back to the latest transcript content                             |
+| Mouse left-click              | Toggle an individual tool, summary, skill, or thinking card            |
+| Mouse drag                    | Select and copy any visible TUI text in fullscreen mode                |
+| `Cmd+C` / `Ctrl+Shift+C`      | Re-copy the selection when the terminal forwards the shortcut          |
+| `Esc`                         | Close a focused view or interrupt active work                          |
+| `Ctrl+C`                      | Close a view, clear the editor, interrupt work, or quit while idle     |
+| `Ctrl+Z`                      | Suspend the TUI (`SIGTSTP`) and restore on foreground resume           |
+| `Ctrl+D`                      | Quit while idle with an empty editor                                   |
+
+Built-in tool cards render Pi-style status surfaces (`toolPendingBg`, `toolSuccessBg`, `toolErrorBg`):
+`edit` and `hashline_edit` show live previews and word-level inline diffs automatically, while `write`,
+`bash`, `read`, `grep`, `find`, `ls`, `[compaction]`, `[branch]`, and `[skill]` cards support global
+`Ctrl+O` toggling or per-card mouse click expansion. Custom themes in `<agent-dir>/themes/*.json`,
+trusted `<cwd>/.pi/themes/*.json`, and `settings.json` `themes` support Pi's `vars`, token fallbacks,
+and `okhsl(...)` / `oklch(...)` / `#hex` / 256-color values. Custom shortcut overrides can be placed
+in `<agent-dir>/keybindings.json`.
 
 Fullscreen selection is application-owned because mouse capture is needed for transcript scrolling.
 It covers the complete final frame, including the transcript, startup card, composer, completion
@@ -539,10 +560,11 @@ There is no workflow script, static DAG schema, or compatibility `subagent` tool
 owns conditions, loops, fanout, races, and replanning. To run independent work concurrently, emit
 multiple `spawn_agent` calls in one assistant response, then wait on their returned exact ids.
 
-An agent id names a reusable child session; a turn id names one prompt inside it. Live trees and
-mailboxes are process-local and generation-bound. Closing or reloading the owner interrupts its
-live descendants; process restart does not reattach them. The desktop can observe a spawned child
-as a nested task, while the TUI continues to render its explicitly held primary session.
+An agent id names a reusable child session; a turn id names one prompt inside it. Closing or
+reloading the owner interrupts active turns, while durable root-session checkpoints reattach
+materialized child sessions as idle across reload and process restart without replaying interrupted
+tool calls (never-started `queued` launches resume in FIFO order). The desktop can observe a spawned
+child as a nested task, while the TUI continues to render its explicitly held primary session.
 
 The default limits are depth 4, 64 cumulative spawns per root session, and 8 simultaneously active
 agents. Set the global nesting limit in

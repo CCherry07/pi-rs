@@ -13,7 +13,7 @@ pi-core.workspace = true
 pi-tool-support.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-similar = "2.7.0"
+similar.workspace = true
 tempfile = "3.21.0"
 tokio = { workspace = true, features = ["fs"] }
 unicode-normalization = "0.1.24"

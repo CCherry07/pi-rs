@@ -84,7 +84,6 @@ impl TestFactory {
 impl SessionGenerationFactory for TestFactory {
     fn session_registered(&self, session: &pi_session::PiSession) {
         self.binding.bind(session.clone());
-        self.subagents.session_registered(session.clone());
     }
 
     async fn prepare_generation(
@@ -1332,4 +1331,583 @@ fn old_workflow_and_supervisor_tools_are_not_registered() {
             "{old}"
         );
     }
+}
+
+#[tokio::test]
+async fn followup_task_preserves_narrowed_child_skills_across_turns_and_restart() {
+    use pi_plugin_skills::{SkillLoaderOptions, SkillsPlugin};
+    use pi_plugin_subagents::SubagentSkillPromptProjector;
+
+    #[derive(Clone)]
+    struct SkillTestFactory {
+        subagents: SubagentRuntime,
+        binding: PluginContextBinding,
+        providers: RecordedProviders,
+        runtimes: RecordedRuntimes,
+        agent_dir: PathBuf,
+        turns_by_call: Arc<Mutex<Vec<ScriptedTurn>>>,
+    }
+
+    #[async_trait]
+    impl SessionGenerationFactory for SkillTestFactory {
+        fn session_registered(&self, session: &pi_session::PiSession) {
+            self.binding.bind(session.clone());
+        }
+
+        async fn prepare_generation(
+            &self,
+            request: SessionGenerationRequest,
+        ) -> Result<PreparedSessionGeneration, SessionError> {
+            let initial_state = request.initial_state;
+            let cwd = request.cwd;
+            let depth = request
+                .session_path
+                .components()
+                .filter(|component| component.as_os_str() == "isolated")
+                .count();
+            let turns = if depth == 0 {
+                vec![ScriptedTurn::Text("parent".into())]
+            } else {
+                self.turns_by_call.lock().unwrap().clone()
+            };
+            let provider_plugin = ScriptedProviderPlugin::scripted(turns);
+            self.providers
+                .lock()
+                .unwrap()
+                .push((depth, provider_plugin.provider()));
+            let plugin_context = Arc::new(PiPluginContext::new(
+                PresentationMode::Print,
+                true,
+                self.binding.clone(),
+            ));
+            let context_access: Arc<dyn PluginContext> = plugin_context.clone();
+            let loader_options = SubagentLoaderOptions::new(&cwd, &self.agent_dir);
+            let subagents = SubagentsPlugin::load(self.subagents.clone(), loader_options)
+                .map_err(|error| SessionError::Runtime(error.to_string()))?;
+            let mut skill_options = SkillLoaderOptions::new(&cwd, &self.agent_dir);
+            skill_options.include_defaults = false;
+            let skills = SkillsPlugin::load_with_prompt_projector(
+                skill_options,
+                Arc::new(SubagentSkillPromptProjector::new(self.subagents.clone())),
+            );
+            let (provider_id, model_id, thinking_level, active_tools) =
+                initial_state.as_ref().map_or_else(
+                    || {
+                        (
+                            ProviderId::new("scripted"),
+                            ModelId::new("test"),
+                            pi_core::ThinkingLevel::Off,
+                            vec![
+                                "read".to_string(),
+                                "grep".to_string(),
+                                "spawn_agent".to_string(),
+                                "followup_task".to_string(),
+                                "wait_agent".to_string(),
+                                "list_agents".to_string(),
+                            ],
+                        )
+                    },
+                    |state| {
+                        (
+                            state.model.provider.clone(),
+                            state.model.model_id.clone(),
+                            state.thinking_level,
+                            state.active_tools.clone(),
+                        )
+                    },
+                );
+            let runtime = request
+                .generation_overlay
+                .apply_to(PiRuntime::builder())
+                .plugin_context(context_access)
+                .provider_plugin(provider_plugin)
+                .provider_plugin(TestModelCatalogPlugin)
+                .plugin(skills)
+                .plugin(subagents)
+                .plugin(ReadPlugin)
+                .plugin(GrepPlugin)
+                .system_prompt(pi_runtime::SystemPrompt::Final(
+                    "You are a coding assistant.\n\n<cwd>\n/repo\n</cwd>".into(),
+                ))
+                .agent_options(AgentOptions {
+                    provider_id,
+                    model_id,
+                    thinking_level,
+                    active_tools,
+                    cwd,
+                    ..AgentOptions::default()
+                })
+                .build()?;
+            let captured = runtime.clone();
+            let runtimes = Arc::clone(&self.runtimes);
+            Ok(
+                PreparedSessionGeneration::new(runtime, AgentSessionOptions::default())
+                    .bind_session(move |session| {
+                        runtimes
+                            .lock()
+                            .unwrap()
+                            .insert(session.history().id().to_owned(), captured);
+                        plugin_context.bind_generation_session(session);
+                    }),
+            )
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let agent_dir = directory.path().join("agent");
+    let parent_skill_dir = agent_dir.join("skills/parent-only-skill");
+    std::fs::create_dir_all(&parent_skill_dir).unwrap();
+    std::fs::write(
+        parent_skill_dir.join("SKILL.md"),
+        "---\nname: parent-only-skill\ndescription: Parent global skill\n---\nParent body.",
+    )
+    .unwrap();
+    let private_skill_dir = directory.path().join("private-skills/child-private-skill");
+    std::fs::create_dir_all(&private_skill_dir).unwrap();
+    std::fs::write(
+        private_skill_dir.join("SKILL.md"),
+        "---\nname: child-private-skill\ndescription: Child private skill\n---\nChild body.",
+    )
+    .unwrap();
+    let agents_dir = agent_dir.join("agents");
+    std::fs::create_dir_all(&agents_dir).unwrap();
+    std::fs::write(
+        agents_dir.join("specialist.md"),
+        format!(
+            "---\nname: specialist\ndescription: Narrow skill child\ntools: read, grep\ninheritSkills: false\nskills: child-private-skill\nskillPath: {}\n---\nUse your narrow skill.",
+            directory.path().join("private-skills").display()
+        ),
+    )
+    .unwrap();
+
+    let parent_path = directory.path().join("parent.jsonl");
+    let factory = SkillTestFactory {
+        subagents: SubagentRuntime::default(),
+        binding: PluginContextBinding::new(),
+        providers: Arc::default(),
+        runtimes: Arc::default(),
+        agent_dir: agent_dir.clone(),
+        turns_by_call: Arc::new(Mutex::new(vec![
+            ScriptedTurn::Text("turn one".into()),
+            ScriptedTurn::Text("turn two".into()),
+        ])),
+    };
+    let providers = Arc::clone(&factory.providers);
+    let runtimes = Arc::clone(&factory.runtimes);
+    let manager = MultiSessionManager::new(factory);
+    let root = TestSession {
+        session: manager
+            .create_session(pi_session::CreateSessionOptions::new(
+                directory.path(),
+                &parent_path,
+            ))
+            .await
+            .unwrap(),
+        runtimes,
+    };
+    root.current()
+        .prompt("initialize persisted parent")
+        .await
+        .unwrap();
+
+    let spawn = invoke(
+        &root,
+        "spawn_agent",
+        json!({"agent":"specialist","task":"first check","detached":true}),
+    )
+    .await;
+    let agent_id = tool_details(&spawn)["agentId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    wait_for_agent_state(&root, &agent_id, "idle").await;
+
+    invoke(
+        &root,
+        "followup_task",
+        json!({"target":agent_id,"task":"second check"}),
+    )
+    .await;
+    wait_for_agent_state(&root, &agent_id, "idle").await;
+
+    let child_prompts_before_restart: Vec<String> = providers
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(depth, _)| *depth > 0)
+        .flat_map(|(_, provider)| {
+            provider
+                .requests()
+                .into_iter()
+                .map(|request| request.system_prompt)
+        })
+        .collect();
+    assert_eq!(child_prompts_before_restart.len(), 2);
+    for prompt in &child_prompts_before_restart {
+        assert!(!prompt.contains("parent-only-skill"), "{prompt}");
+        assert!(prompt.contains("child-private-skill"), "{prompt}");
+        assert!(prompt.contains("<cwd>\n/repo\n</cwd>"), "{prompt}");
+    }
+    assert_eq!(
+        child_prompts_before_restart[0],
+        child_prompts_before_restart[1]
+    );
+
+    manager.shutdown().await.unwrap();
+    drop(root);
+
+    let restart_factory = SkillTestFactory {
+        subagents: SubagentRuntime::default(),
+        binding: PluginContextBinding::new(),
+        providers: Arc::default(),
+        runtimes: Arc::default(),
+        agent_dir,
+        turns_by_call: Arc::new(Mutex::new(vec![ScriptedTurn::Text("turn three".into())])),
+    };
+    let restart_providers = Arc::clone(&restart_factory.providers);
+    let restart_runtimes = Arc::clone(&restart_factory.runtimes);
+    let manager = MultiSessionManager::new(restart_factory);
+    let root = TestSession {
+        session: manager
+            .open_session(&parent_path, Default::default())
+            .await
+            .unwrap(),
+        runtimes: restart_runtimes,
+    };
+    wait_for_agent_state(&root, &agent_id, "idle").await;
+    invoke(
+        &root,
+        "followup_task",
+        json!({"target":agent_id,"task":"third check after restart"}),
+    )
+    .await;
+    wait_for_agent_state(&root, &agent_id, "idle").await;
+
+    let child_prompts_after_restart: Vec<String> = restart_providers
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(depth, _)| *depth > 0)
+        .flat_map(|(_, provider)| {
+            provider
+                .requests()
+                .into_iter()
+                .map(|request| request.system_prompt)
+        })
+        .collect();
+    assert_eq!(child_prompts_after_restart.len(), 1);
+    assert_eq!(
+        child_prompts_after_restart[0],
+        child_prompts_before_restart[0]
+    );
+    manager.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn v2_checkpoints_omit_repeated_profile_bodies_and_read_legacy_v1_checkpoints() {
+    let directory = tempfile::tempdir().unwrap();
+    let (manager, root_session) = root(
+        TestFactory::new([
+            ScriptedTurn::Text("first done".into()),
+            ScriptedTurn::Text("second done".into()),
+        ]),
+        &directory,
+    )
+    .await;
+    root_session
+        .current()
+        .prompt("initialize persisted parent")
+        .await
+        .unwrap();
+    let spawn = invoke(
+        &root_session,
+        "spawn_agent",
+        json!({"agent":"reviewer","task":"inspect once","detached":true}),
+    )
+    .await;
+    let agent_id = tool_details(&spawn)["agentId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    wait_for_agent_state(&root_session, &agent_id, "idle").await;
+    invoke(
+        &root_session,
+        "followup_task",
+        json!({"target":agent_id,"task":"inspect twice"}),
+    )
+    .await;
+    wait_for_agent_state(&root_session, &agent_id, "idle").await;
+
+    let checkpoints: Vec<Value> = root_session
+        .current()
+        .history()
+        .load()
+        .unwrap()
+        .entries
+        .into_iter()
+        .filter_map(|record| {
+            let value = serde_json::to_value(record).ok()?;
+            (value.get("customType").and_then(Value::as_str) == Some("pi.subagents.agent"))
+                .then(|| value["data"].clone())
+        })
+        .collect();
+    assert!(checkpoints.len() >= 4);
+    assert_eq!(checkpoints[0]["version"], 2);
+    assert_eq!(checkpoints[0]["kind"], "init");
+    assert!(checkpoints[0]["agent"]["profile"]["instructions"].is_string());
+    let init_bytes = serde_json::to_string(&checkpoints[0]).unwrap().len();
+    for update in &checkpoints[1..] {
+        assert_eq!(update["version"], 2);
+        assert_eq!(update["kind"], "update");
+        assert!(update.get("agent").is_none());
+        assert!(update["patch"].get("profile").is_none());
+        let update_bytes = serde_json::to_string(update).unwrap().len();
+        assert!(
+            update_bytes < init_bytes / 2,
+            "expected slim delta ({update_bytes} bytes vs init {init_bytes} bytes)"
+        );
+    }
+    let init_agent = checkpoints[0]["agent"].clone();
+    manager.shutdown().await.unwrap();
+    drop(root_session);
+
+    // Verify legacy v1 full-snapshot checkpoints remain readable across restart.
+    let legacy_dir = tempfile::tempdir().unwrap();
+    let legacy_path = legacy_dir.path().join("legacy-v1.jsonl");
+    let (legacy_manager, legacy_root) = root(
+        TestFactory::new([ScriptedTurn::Text("unused".into())]),
+        &legacy_dir,
+    )
+    .await;
+    let legacy_session = legacy_manager
+        .create_session(pi_session::CreateSessionOptions::new(
+            legacy_dir.path(),
+            &legacy_path,
+        ))
+        .await
+        .unwrap();
+    legacy_session
+        .current()
+        .prompt("materialize legacy root")
+        .await
+        .unwrap();
+    let mut v1_agent = init_agent;
+    v1_agent["id"] = json!("legacy-agent-1");
+    v1_agent["rootSessionId"] = json!(legacy_session.id());
+    v1_agent["parentSessionId"] = json!(legacy_session.id());
+    v1_agent["childSessionId"] = Value::Null;
+    v1_agent["childPath"] = Value::Null;
+    v1_agent["state"] = json!("idle");
+    v1_agent["task"] = json!("legacy task");
+    v1_agent["lastReport"] = json!({
+        "turnId": "legacy-turn",
+        "outcome": "succeeded",
+        "summary": "legacy v1 summary",
+        "truncated": false,
+        "usage": {
+            "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0,
+            "cost": { "input": 0.0, "output": 0.0, "cacheRead": 0.0, "cacheWrite": 0.0, "total": 0.0 }
+        }
+    });
+    legacy_session
+        .current()
+        .append_custom_record(
+            "pi.subagents.agent",
+            Some(raw_json_value(&json!({
+                "version": 1,
+                "rootSessionId": legacy_session.id(),
+                "agentId": "legacy-agent-1",
+                "agent": v1_agent,
+            }))),
+        )
+        .unwrap();
+    drop(legacy_root);
+    legacy_manager.shutdown().await.unwrap();
+
+    let reopen_factory = TestFactory::new([ScriptedTurn::Text("after v1".into())]);
+    let reopen_runtimes = Arc::clone(&reopen_factory.runtimes);
+    let reopen_manager = MultiSessionManager::new(reopen_factory);
+    let reopened = TestSession {
+        session: reopen_manager
+            .open_session(&legacy_path, Default::default())
+            .await
+            .unwrap(),
+        runtimes: reopen_runtimes,
+    };
+    let recovered = wait_for_agent_state(&reopened, "legacy-agent-1", "idle").await;
+    assert_eq!(recovered["lastReport"]["summary"], "legacy v1 summary");
+    reopen_manager.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn generic_sdk_harness_supports_subagents_without_custom_session_registered() {
+    use pi_core::ToolCall;
+    use pi_sdk::{AgentHarness, CreateSessionOptions, ModelSelection};
+
+    let directory = tempfile::tempdir().unwrap();
+    let parent_path = directory.path().join("sdk-root.jsonl");
+    let subagents = SubagentRuntime::default();
+    let generation_index = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let harness = AgentHarness::builder(
+        ModelSelection::new("scripted", "test"),
+        "SDK orchestrator prompt",
+    )
+    .provider_plugin_factory({
+        let generation_index = Arc::clone(&generation_index);
+        move || {
+            if generation_index.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                ScriptedProviderPlugin::scripted([
+                    ScriptedTurn::Text("seeded parent".into()),
+                    ScriptedTurn::Text("acknowledged child ping".into()),
+                ])
+            } else {
+                ScriptedProviderPlugin::scripted([
+                    ScriptedTurn::ToolCalls(vec![ToolCall::new(
+                        "call-send",
+                        "send_message",
+                        raw_json_value(&json!({"target": "parent", "message": "SDK_CHILD_PING"})),
+                    )]),
+                    ScriptedTurn::Text("sdk turn one done".into()),
+                ])
+            }
+        }
+    })
+    .provider_plugin_factory(|| TestModelCatalogPlugin)
+    .plugin_factory({
+        let subagents = subagents.clone();
+        move || SubagentsPlugin::new(subagents.clone())
+    })
+    .plugin_factory(|| ReadPlugin)
+    .plugin_factory(|| GrepPlugin)
+    .plugin_factory(|| FindPlugin)
+    .plugin_factory(|| LsPlugin)
+    .build();
+
+    let root = harness
+        .sessions()
+        .create_session(CreateSessionOptions::new(directory.path(), &parent_path))
+        .await
+        .unwrap();
+    root.current().prompt("seed sdk parent").await.unwrap();
+
+    let probe_runtime = PiRuntime::builder()
+        .plugin(SubagentsPlugin::new(subagents.clone()))
+        .build()
+        .unwrap();
+    let agent_runtime = probe_runtime.agent().runtime();
+    let probe_reg = agent_runtime.registries();
+    let spawn_tool = probe_reg.tool("spawn_agent").unwrap().clone();
+    let wait_tool = probe_reg.tool("wait_agent").unwrap().clone();
+    let context = pi_plugin::ToolContext::with_plugin_context(
+        directory.path().to_path_buf(),
+        pi_core::AbortHandle::new().1,
+        pi_plugin::ContextParts::new(
+            root.current()
+                .plugin_context(pi_plugin::PluginContextScope::Base),
+        ),
+    );
+    let (sink, _) = pi_plugin::ToolUpdateSink::channel();
+    let spawned = spawn_tool
+        .execute(
+            context.clone(),
+            ToolCallId::new("sdk-spawn"),
+            raw_json_value(&json!({"agent": "reviewer", "task": "ping parent", "detached": true})),
+            sink,
+        )
+        .await
+        .unwrap();
+    let agent_id = tool_details(&spawned)["agentId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (sink, _) = pi_plugin::ToolUpdateSink::channel();
+    let settled_wait = wait_tool
+        .execute(
+            context,
+            ToolCallId::new("sdk-wait-1"),
+            raw_json_value(&json!({"targets": [agent_id], "mode": "all", "timeoutMs": 2000})),
+            sink,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        tool_details(&settled_wait)["agents"][0]["lastReport"]["summary"],
+        "sdk turn one done"
+    );
+    root.current().wait_for_idle().await;
+    let parent_transcript =
+        serde_json::to_string(&root.current().history().load().unwrap().entries).unwrap();
+    assert!(parent_transcript.contains("SDK_CHILD_PING"));
+    assert!(parent_transcript.contains("acknowledged child ping"));
+
+    harness.sessions().shutdown().await.unwrap();
+    drop(root);
+
+    // Reopen through a fresh AgentHarness and verify followup_task works after restart.
+    let subagents = SubagentRuntime::default();
+    let harness = AgentHarness::builder(
+        ModelSelection::new("scripted", "test"),
+        "SDK orchestrator prompt",
+    )
+    .provider_plugin_factory(|| {
+        ScriptedProviderPlugin::scripted([ScriptedTurn::Text("sdk turn two done".into())])
+    })
+    .provider_plugin_factory(|| TestModelCatalogPlugin)
+    .plugin_factory({
+        let subagents = subagents.clone();
+        move || SubagentsPlugin::new(subagents.clone())
+    })
+    .plugin_factory(|| ReadPlugin)
+    .plugin_factory(|| GrepPlugin)
+    .plugin_factory(|| FindPlugin)
+    .plugin_factory(|| LsPlugin)
+    .build();
+    let reopened = harness
+        .sessions()
+        .open_session(&parent_path, Default::default())
+        .await
+        .unwrap();
+    let probe_runtime = PiRuntime::builder()
+        .plugin(SubagentsPlugin::new(subagents.clone()))
+        .build()
+        .unwrap();
+    let agent_runtime = probe_runtime.agent().runtime();
+    let probe_reg = agent_runtime.registries();
+    let followup_tool = probe_reg.tool("followup_task").unwrap().clone();
+    let wait_tool = probe_reg.tool("wait_agent").unwrap().clone();
+    let context = pi_plugin::ToolContext::with_plugin_context(
+        directory.path().to_path_buf(),
+        pi_core::AbortHandle::new().1,
+        pi_plugin::ContextParts::new(
+            reopened
+                .current()
+                .plugin_context(pi_plugin::PluginContextScope::Base),
+        ),
+    );
+    let (sink, _) = pi_plugin::ToolUpdateSink::channel();
+    followup_tool
+        .execute(
+            context.clone(),
+            ToolCallId::new("sdk-followup"),
+            raw_json_value(&json!({"target": agent_id, "task": "continue in sdk"})),
+            sink,
+        )
+        .await
+        .unwrap();
+    let (sink, _) = pi_plugin::ToolUpdateSink::channel();
+    let completed = wait_tool
+        .execute(
+            context,
+            ToolCallId::new("sdk-wait-3"),
+            raw_json_value(&json!({"targets": [agent_id], "mode": "all", "timeoutMs": 2000})),
+            sink,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        tool_details(&completed)["agents"][0]["lastReport"]["summary"],
+        "sdk turn two done"
+    );
+    harness.sessions().shutdown().await.unwrap();
 }

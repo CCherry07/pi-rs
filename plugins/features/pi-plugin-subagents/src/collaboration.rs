@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use pi_core::Message;
-use pi_session::{SessionEntry, SessionRecord};
+use pi_plugin::session::{SessionEntry, SessionRecord};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
 
@@ -105,6 +105,10 @@ pub(crate) fn consumed_event_ids_from_records<'a>(
                     if let Some(id) = projection_source_record_id(message) {
                         consumed.insert(id);
                     }
+                } else if let Some(raw) = entry.message.as_custom()
+                    && let Some(id) = custom_raw_source_record_id(raw)
+                {
+                    consumed.insert(id);
                 }
             }
             SessionEntry::CustomMessage(entry) => {
@@ -195,6 +199,18 @@ fn source_record_id(details: Option<&Arc<RawValue>>) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
+fn custom_raw_source_record_id(raw: &Arc<RawValue>) -> Option<String> {
+    let value = parse_json::<Value>(raw).ok()?;
+    if value.get("customType").and_then(Value::as_str) != Some("agent_message") {
+        return None;
+    }
+    value
+        .get("details")?
+        .get("sourceRecordId")?
+        .as_str()
+        .map(ToOwned::to_owned)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -239,5 +255,30 @@ mod tests {
 
         assert_eq!(consumed, HashSet::from(["event-1".to_string()]));
         assert_eq!(projected, vec![wait_result, unrelated]);
+    }
+
+    #[test]
+    fn consumed_records_include_agent_message_stored_in_wire_message_entry() {
+        let agent_msg =
+            pi_plugin::session::AgentMessage::from_message(Message::custom(CustomMessage {
+                custom_type: "agent_message".into(),
+                content: CustomMessageContent::Text("already delivered".into()),
+                display: true,
+                details: Some(raw_json(&json!({"sourceRecordId":"event-wire-1"}))),
+                timestamp_ms: 10,
+            }))
+            .unwrap();
+        let record = SessionRecord {
+            seq: 1,
+            id: "rec-1".into(),
+            parent_id: None,
+            timestamp_ms: 10,
+            entry: Arc::new(SessionEntry::message(agent_msg)),
+            raw: None,
+        };
+        assert_eq!(
+            consumed_event_ids_from_records([&record]),
+            HashSet::from(["event-wire-1".to_string()])
+        );
     }
 }

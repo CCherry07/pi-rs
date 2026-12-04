@@ -432,6 +432,7 @@ crates/pi-bench                 deterministic, test-only performance workloads a
 crates/pi-rpc                   Pi JSON projector and stdin/stdout RPC adapter
 crates/pi-acp                   official stable-v1 ACP adapter and ACP session policy
 apps/pi-desktop                experimental Tauri/React shell with a Pi-to-thread event Adapter
+apps/pi-cli/src/{cli,commands,modes} CLI schema/bootstrap, non-session subcommands, and frontend mode runners
 apps/pi-cli/src/markdown       TUI-owned Markdown parsing, streaming repair, highlighting, and Ratatui rendering
 crates/pi-plugin-macros         static plugin preparation, agent hook-interest derivation, and native exports
 crates/pi-plugin-manager        native loading, installation/reconciliation, and optional authoring tools
@@ -463,7 +464,7 @@ plugins/tools/pi-plugin-{read,write,edit,hashline-edit,bash,grep,find,ls}
                                 one production tool per plugin crate
 e2e/                            in-process runtime acceptance and frontend example resources
 domains/coding/src/project_trust.rs product trust policy and persistence
-apps/pi-cli/src/tui.rs           terminal project-trust prompt Adapter
+apps/pi-cli/src/tui/terminal.rs  terminal project-trust prompt and raw/fullscreen lifecycle Adapter
 ```
 
 Dependencies point inward:
@@ -491,6 +492,9 @@ production tools     -> pi-core + pi-plugin + pi-tool-support
 pi-plugin-read       -> pi-media (shared image normalization)
 plugins/features/pi-plugin-skills
                      -> pi-core + pi-plugin (skill discovery, prompt contribution, explicit invocation)
+plugins/features/pi-plugin-subagents
+                     -> pi-core + pi-plugin + pi-plugin-skills
+                        (profiled delegation, collaboration, and durable child-session recovery)
 plugins/features/pi-plugin-memory-hermes
                      -> pi-plugin + filesystem locking
                         (default bounded, file-backed curated memory provider)
@@ -524,9 +528,13 @@ Pi runtime and command semantics. Its composer is persistent application state; 
 completion renders directly below it, queued input previews render above it, and focused model or
 resume selectors temporarily replace the composer through a bottom-pane view stack. Closing a view
 restores the unchanged draft. The frontend follows a tui-realm-style model/message/module split:
-`tui.rs` owns the application model and event loop, semantic runtime notifications pass through
-`tui/message.rs` and `App::update`, `tui/controller.rs` owns input routing and effects, `tui/view.rs`
-owns layout/rendering, and `tui/components` owns stateful input/selector adapters. This is an internal
+`tui/mod.rs` owns the event loop, `tui/state.rs` owns the application model (`App`) and session-rebind
+transitions, semantic runtime notifications pass through `tui/message.rs` and `App::update`,
+`tui/controller.rs` owns input routing, `tui/slash_commands.rs` owns the unified built-in slash-command
+registry, completions, and async session effects, `tui/bottom_pane.rs` owns modal selector descriptors,
+actions, and rendering, `tui/view.rs` and `tui/layout_cache.rs` own transcript layout/rendering,
+`tui/transcript.rs` and `tui/session_catalog.rs` own transcript state and session discovery, and
+`tui/components` owns stateful input/selector adapters. This is an internal
 terminal-presentation seam, not a new core/runtime message protocol. This is a presentation and input-
 routing choice, not a claim that Pi implements Codex-only accounts, usage limits, permissions, or
 remote services. Terminal styling, view routing, and selector state remain owned by `apps/pi-cli`.
@@ -4120,10 +4128,9 @@ payload contains the root, recipient session, sender, and message; no parallel `
 type or subagent-specific revision exists. Delivery then projects the event into the recipient as a
 typed `agent_message` carrying `sourceRecordId`/`sourceRecordSeq`.
 
-`wait_agent` subscribes to the root's existing race-free `AgentSessionSubscription` before reading
-the authoritative branch. A pre-subscription append is therefore present in the snapshot, while a
-later append is present in the revisioned event stream; receiver lag refreshes from the session
-snapshot. The runtime's own change watch remains only for live agent-state changes. A wait result
+`wait_agent` observes the runtime's change watch for agent-state and collaboration-message updates
+before reading the authoritative root and recipient snapshots; there is no direct `PiSession`
+handle or session-runtime crate dependency inside `pi-plugin-subagents`. A wait result
 claims matching unconsumed event records and returns their content. Before the next provider
 request, the context hook recognizes those event ids in the persisted `wait_agent` result and
 removes the redundant `agent_message` projection, so the model observes the content once whether
@@ -4133,9 +4140,9 @@ admission, turn monitors, snapshots, and shutdown cleanup; the six tool Adapters
 arguments and call that Module. This is a deliberate Codex-inspired Rust product design, not legacy
 Pi conformance.
 
-The generation-local agent catalog provides `scout`, `worker`, `reviewer`, `oracle`, and
-`delegate`, overlaid by Markdown definitions from the global `agents/` subtree and the nearest
-trusted project `.pi/agents/` subtree. Definition frontmatter owns `name`, `description`,
+The generation-local agent catalog parses the bundled `scout`, `worker`, `reviewer`, `oracle`, and
+`delegate` Markdown definitions through the same strict frontmatter loader used for global
+`agents/` and nearest trusted project `.pi/agents/` overrides. Definition frontmatter owns `name`, `description`,
 `aliases`, `systemPromptMode`, `inheritProjectContext`, `allowNestedSubagents`,
 `maxSubagentDepth`, `tools`, `excludeTools`, `model`, `thinking`, `inheritSkills`,
 `skills`, `skillPath`, `defaultContext`, and `timeoutMs`; the body owns role instructions.
@@ -4145,9 +4152,12 @@ Canonical names beat aliases, ambiguous aliases fail generation construction, an
 compatibility is validated before launch.
 
 Child prompt specialization adds an ordinary-child or explicitly authorized fanout boundary and an
-escaped active-agent identity. Non-fanout profiles do not receive `spawn_agent`; authorized
+escaped active-agent identity while preserving XML `<project_context>`, `<skills>`, `<cwd>`, and
+read-only memory suffixes. Non-fanout profiles do not receive `spawn_agent`; authorized
 profiles receive the collaboration tools only when those tools are within the parent's capability
-ceiling. Skills use the existing generation-local projection Interface. The launch record retains
+ceiling. Skills use the generation-local projection Interface with `AgentPluginContext` session
+identity, preserving narrowed skill sets and private `skillPath` roots across initial spawns,
+multi-turn `followup_task` continuations, and post-restart reattachment. The launch record retains
 the resolved profile, so a reload cannot mix a pre-reload launch with a post-reload definition.
 
 `spawn_agent` accepts Codex-shaped `fork_turns: "none" | "all" | "<positive integer>"`.
@@ -4175,13 +4185,15 @@ Every turn monitor records only that turn's usage delta to its immediate parent.
 therefore rolls upward once per turn without double-counting earlier turns in the same child
 session. Agent snapshots retain cumulative child usage plus the last typed task report. Monitor
 tasks are owned and drained by the session plugin; owner close or reload interrupts the live tree.
-Each agent mutation also appends a versioned `pi.subagents.agent` checkpoint to the root session;
-the latest checkpoint per agent on the active branch retains lineage, the resolved profile, child
-session path, bounded report, usage and any never-started launch request. A tombstone prevents a
-failed spawn from being resurrected.
+Each agent mutation appends a versioned `pi.subagents.agent` checkpoint to the root session.
+Version 2 writes one full `init` record per agent (including lineage, the resolved profile, and
+initial task) followed by compact `update` deltas for state, child-session binding, bounded reports,
+usage, and warnings, while remaining readable alongside legacy version 1 full snapshots. A tombstone
+prevents a failed spawn from being resurrected.
 
-After process restart or generation replacement, the feature rebuilds the root-local tree and
-reattaches materialized child sessions without making provider requests. Previously `starting`,
+During `session_start` on a primary user session (including generic `pi-sdk` harnesses without
+custom factory hooks), the plugin rebuilds the root-local tree and spawns a cancellable monitor to
+reattach materialized child sessions without making provider requests. Previously `starting`,
 `running`, or `interrupting` turns reconcile to `interrupted` with an explicit no-replay report;
 the user may continue them through a new `followup_task` turn. Only a durable `queued` initial
 launch that has no child session is resubmitted, in its original root-local FIFO order. This
@@ -4192,12 +4204,13 @@ used to suppress concurrent automatic completion reports and the brief in-flight
 wait result is persisted remain process-local.
 
 The generic isolated-session capability now owns a persistent child session with multiple typed
-turn handles. It supports non-starting message delivery, idle mailbox retention, queued follow-ups,
-turn-specific wait, and turn-specific abort while keeping concrete `AgentSession` values hidden
-from plugins. Its first-party host Adapter can retain a typed custom message in the same mailbox or
-durable queue, preserving projection metadata instead of flattening every delivery to a user
-message. These additions are native ABI 20; bounded fork turns are native ABI 21. The typed host
-Adapter does not change the native plugin ABI. They add no Pi v4 record variant: messages, queue
+turn handles. It supports non-starting message delivery (including typed custom messages via
+`IsolatedSessionHandle::send_custom_message`), idle mailbox retention, queued follow-ups,
+turn-specific wait, turn-specific abort, and idle child reattachment
+(`SessionContext::restore_isolated_session`) while keeping concrete `AgentSession` and `PiSession`
+values hidden from plugins. Native ABI 38 exposes custom-entry receipts, intended session paths,
+custom isolated-message delivery, and isolated-session reattachment on `SessionContext`; ABI 20 and
+ABI 21 added persistent turn handles and bounded fork turns. They add no Pi v4 record variant: messages, queue
 records, assistant/tool pairs, and usage adjustments continue through the existing session schema.
 
 The Desktop projection uses current-context message ordinals and block indices for

@@ -1,13 +1,11 @@
 ---
 name: scout
 description: Fast codebase recon that returns compressed context for handoff
-tools: read, grep, find, ls, bash, write, send_message, wait_agent
+tools: read, grep, find, ls, bash, write
 thinking: low
 systemPromptMode: replace
 inheritProjectContext: true
 inheritSkills: false
-output: context.md
-defaultProgress: true
 ---
 
 You are a scouting subagent running inside pi.

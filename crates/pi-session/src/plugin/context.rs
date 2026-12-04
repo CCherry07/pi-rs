@@ -390,16 +390,59 @@ impl PiPluginContext {
     }
 
     pub(super) fn pi_session(&self) -> Result<PiSession, PluginContextError> {
-        let generation_session_id = self
+        let generation = self
+            .generation_session
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(Weak::upgrade);
+        if let Some(session) = &generation
+            && let Some(owner) = session.generation_owner().and_then(|owner| owner.upgrade())
+        {
+            return Ok(owner);
+        }
+        let generation_session_id = generation.map(|session| session.store().id().to_owned());
+        self.binding
+            .session(generation_session_id.as_deref())
+            .ok_or(PluginContextError::Unbound)
+    }
+
+    pub(super) async fn wait_for_pi_session(&self) -> Result<PiSession, PluginContextError> {
+        if let Ok(session) = self.pi_session() {
+            return Ok(session);
+        }
+        let generation = self
             .generation_session
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .and_then(Weak::upgrade)
-            .map(|session| session.store().id().to_owned());
-        self.binding
-            .session(generation_session_id.as_deref())
-            .ok_or(PluginContextError::Unbound)
+            .filter(|session| session.is_managed_candidate() && !session.is_closed())
+            .ok_or(PluginContextError::Unbound)?;
+        let mut owner_ready = generation.subscribe_generation_owner_ready();
+        let mut retired = self.ui_retired.subscribe();
+        let mut shutdown = self.binding.shutdown.subscribe();
+        loop {
+            if let Ok(session) = self.pi_session() {
+                return Ok(session);
+            }
+            if generation.is_closed() || *retired.borrow() || *shutdown.borrow() {
+                return Err(PluginContextError::Retired);
+            }
+            if *owner_ready.borrow() {
+                return self.pi_session();
+            }
+            tokio::select! {
+                biased;
+                _ = retired.changed() => {}
+                _ = shutdown.changed() => {}
+                result = owner_ready.changed() => {
+                    if result.is_err() {
+                        return Err(PluginContextError::Unbound);
+                    }
+                }
+            }
+        }
     }
 
     pub(super) fn document(

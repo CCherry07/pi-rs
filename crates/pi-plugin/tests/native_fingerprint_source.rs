@@ -74,7 +74,7 @@ fn raw_value_layout_changes_invalidate_native_fingerprint() {
 }
 
 #[test]
-fn abi37_exports_exact_current_constructor_symbol_set() {
+fn abi38_exports_exact_current_constructor_symbol_set() {
     let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
@@ -100,10 +100,10 @@ fn abi37_exports_exact_current_constructor_symbol_set() {
     assert_eq!(
         constructors,
         std::collections::BTreeSet::from([
-            "PluginCreateV37",
-            "ProviderPluginCreateV37",
-            "pi_plugin_create_v37",
-            "pi_provider_plugin_create_v37",
+            "PluginCreateV38",
+            "ProviderPluginCreateV38",
+            "pi_plugin_create_v38",
+            "pi_provider_plugin_create_v38",
         ])
     );
     assert!(sources.contains("pub type PluginDescriptorFnV1"));

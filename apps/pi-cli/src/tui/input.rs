@@ -61,8 +61,9 @@ impl InputDecoder {
     fn drain(&mut self) {
         while let Some(event) = self.parser.pop() {
             let bytes = std::mem::take(&mut self.pending);
+            let event = decode_fallback_csi_key(&bytes).or_else(|| native_event(event));
             self.packets.push_back(InputPacket {
-                event: native_event(event),
+                event,
                 data: Some(String::from_utf8_lossy(&bytes).into_owned()),
             });
         }
@@ -79,15 +80,67 @@ impl InputDecoder {
         self.parser.parse(&[], false);
         self.drain();
         if !self.pending.is_empty() {
+            let bytes = std::mem::take(&mut self.pending);
+            let event = decode_fallback_csi_key(&bytes);
             self.packets.push_back(InputPacket {
-                event: None,
-                data: Some(
-                    String::from_utf8_lossy(&std::mem::take(&mut self.pending)).into_owned(),
-                ),
+                event,
+                data: Some(String::from_utf8_lossy(&bytes).into_owned()),
             });
             self.parser = termina::Parser::default();
         }
     }
+}
+
+#[cfg(any(unix, test))]
+fn decode_xterm_modifier_mask(mask: u8) -> KeyModifiers {
+    let bits = mask.saturating_sub(1);
+    let mut modifiers = KeyModifiers::NONE;
+    if bits & 1 != 0 {
+        modifiers |= KeyModifiers::SHIFT;
+    }
+    if bits & 2 != 0 {
+        modifiers |= KeyModifiers::ALT;
+    }
+    if bits & 4 != 0 {
+        modifiers |= KeyModifiers::CONTROL;
+    }
+    if bits & 8 != 0 {
+        modifiers |= KeyModifiers::SUPER;
+    }
+    modifiers
+}
+
+/// Decode xterm `modifyOtherKeys` (`CSI 27 ; mod ; key ~`) and legacy `Shift+Enter` (`CSI 13 ; 2 ~`)
+/// sequences emitted by VS Code (`xterm.js`), iTerm2, and xterm when Kitty keyboard protocol is inactive.
+#[cfg(any(unix, test))]
+fn decode_fallback_csi_key(bytes: &[u8]) -> Option<Event> {
+    if bytes == b"\x1b[13;2~" {
+        return Some(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::SHIFT,
+        )));
+    }
+    let inner = bytes.strip_prefix(b"\x1b[27;")?.strip_suffix(b"~")?;
+    let text = std::str::from_utf8(inner).ok()?;
+    let (mod_part, key_part) = text.split_once(';')?;
+    let mod_mask = mod_part.split(':').next()?.parse::<u8>().ok()?;
+    let codepoint = key_part.split(':').next()?.parse::<u32>().ok()?;
+    let modifiers = decode_xterm_modifier_mask(mod_mask);
+    let code = match codepoint {
+        13 | 10 => KeyCode::Enter,
+        9 if modifiers.contains(KeyModifiers::SHIFT) => KeyCode::BackTab,
+        9 => KeyCode::Tab,
+        27 => KeyCode::Esc,
+        8 | 127 => KeyCode::Backspace,
+        cp => {
+            let ch = char::from_u32(cp)?;
+            if ch.is_control() {
+                return None;
+            }
+            KeyCode::Char(ch)
+        }
+    };
+    Some(Event::Key(KeyEvent::new(code, modifiers)))
 }
 
 #[cfg(any(unix, test))]
@@ -449,6 +502,40 @@ mod tests {
         assert_eq!(
             decoder.packets.pop_front().unwrap().event,
             Some(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)))
+        );
+    }
+
+    #[test]
+    fn vscode_modify_other_keys_and_legacy_shift_enter_decode_cleanly() {
+        let mut decoder = InputDecoder::default();
+        // VS Code / xterm modifyOtherKeys Shift+Enter
+        decoder.push(b"\x1b[27;2;13~");
+        assert_eq!(
+            decoder.packets.pop_front().unwrap().event,
+            Some(Event::Key(KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::SHIFT
+            )))
+        );
+
+        // VS Code legacy Shift+Enter
+        decoder.push(b"\x1b[13;2~");
+        assert_eq!(
+            decoder.packets.pop_front().unwrap().event,
+            Some(Event::Key(KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::SHIFT
+            )))
+        );
+
+        // modifyOtherKeys Shift+Backspace
+        decoder.push(b"\x1b[27;2;127~");
+        assert_eq!(
+            decoder.packets.pop_front().unwrap().event,
+            Some(Event::Key(KeyEvent::new(
+                KeyCode::Backspace,
+                KeyModifiers::SHIFT
+            )))
         );
     }
 }

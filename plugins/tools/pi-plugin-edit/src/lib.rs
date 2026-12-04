@@ -588,6 +588,71 @@ fn generate_edit_diff(
     })
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EditPreview {
+    pub diff: String,
+    pub first_changed_line: Option<usize>,
+}
+
+/// Side-effect-free edit diff preview used by the interactive TUI once `argsComplete` is true.
+/// Returns `None` when `args` does not yet contain a renderable `(path, edits)` payload.
+pub fn compute_edit_preview(
+    cwd: &std::path::Path,
+    args: &Value,
+) -> Option<Result<EditPreview, String>> {
+    let object = args.as_object()?;
+    let requested = object
+        .get("path")
+        .or_else(|| object.get("file_path"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())?;
+    let edits: Vec<EditInput> = if let Some(array) = object.get("edits").and_then(Value::as_array) {
+        if array.is_empty() {
+            return None;
+        }
+        serde_json::from_value(Value::Array(array.clone())).ok()?
+    } else if let (Some(old_text), Some(new_text)) = (
+        object.get("oldText").and_then(Value::as_str),
+        object.get("newText").and_then(Value::as_str),
+    ) {
+        vec![EditInput {
+            old_text: old_text.to_string(),
+            new_text: new_text.to_string(),
+        }]
+    } else {
+        return None;
+    };
+
+    let result = (|| -> Result<EditPreview, String> {
+        let path = resolve_to_cwd(cwd, requested).map_err(|error| error.to_string())?;
+        let bytes = std::fs::read(&path).map_err(|error| {
+            format!(
+                "Could not edit file: {requested}. {}.",
+                file_access_error(&error)
+            )
+        })?;
+        let original = String::from_utf8_lossy(&bytes);
+        let content = original
+            .strip_prefix('\u{feff}')
+            .unwrap_or(original.as_ref());
+        let base = normalize_lf_cow(content);
+        let applied = apply_edits(base.as_ref(), &edits, requested).map_err(|e| e.to_string())?;
+        let edit_diff = generate_edit_diff(
+            requested,
+            base.as_ref(),
+            &applied.new_content,
+            &applied.replacements,
+            4,
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(EditPreview {
+            diff: edit_diff.diff,
+            first_changed_line: edit_diff.first_changed_line,
+        })
+    })();
+    Some(result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

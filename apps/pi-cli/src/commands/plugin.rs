@@ -3,7 +3,7 @@ use std::io::IsTerminal;
 use pi_plugin_manager::install::{InstallScope, PluginManager, PluginManagerOptions};
 use pi_settings::SettingsManager;
 
-use crate::config::{AppConfig, Cli, PluginCommand, PluginPublishCommand};
+use crate::cli::{AppConfig, Cli, PluginCommand, PluginPublishCommand, resolve_project_trust};
 
 pub(crate) async fn run(
     cli: &Cli,
@@ -28,7 +28,7 @@ pub(crate) async fn run(
         _ => unreachable!("author commands were handled above"),
     };
     if local {
-        let trust = crate::resolve_project_trust(
+        let trust = resolve_project_trust(
             cli,
             config,
             std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),

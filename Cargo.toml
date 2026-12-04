@@ -88,6 +88,7 @@ tokio-util = "0.7.16"
 dotenvy = "0.15"
 libloading = "0.8.9"
 proptest = "1.11"
+similar = "2.7.0"
 toml = "0.8.23"
 url = "2.5"
 

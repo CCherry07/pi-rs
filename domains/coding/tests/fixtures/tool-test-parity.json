@@ -4018,7 +4018,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "apps/pi-cli/src/input.rs",
+          "path": "apps/pi-cli/src/modes/input.rs",
           "name": "unsafe_image_attachment_is_omitted_but_deferred_resize_preserves_its_bytes"
         }
       ]
@@ -4052,7 +4052,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "apps/pi-cli/src/input.rs",
+          "path": "apps/pi-cli/src/modes/input.rs",
           "name": "unsafe_image_attachment_is_omitted_but_deferred_resize_preserves_its_bytes"
         }
       ]

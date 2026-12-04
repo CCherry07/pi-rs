@@ -319,6 +319,126 @@ class C10TuiConformanceTests(unittest.TestCase):
         finally:
             provider.close()
 
+    def test_c10_04_inline_edit_diff_and_theme_hotkeys_parity(self) -> None:
+        call_count = 0
+
+        class EditProviderHandler(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_POST(self):
+                nonlocal call_count
+                length = int(self.headers.get("content-length", "0"))
+                _ = self.rfile.read(length)
+                call_count += 1
+                self.send_response(200)
+                self.send_header("content-type", "text/event-stream")
+                self.end_headers()
+                if call_count == 1:
+                    args_str = json.dumps(
+                        {"path": "hello.rs", "oldText": "    1", "newText": "    42"}
+                    )
+                    chunk = {
+                        "id": "chatcmpl-c10-edit-1",
+                        "object": "chat.completion.chunk",
+                        "created": 0,
+                        "model": "fixture-model",
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {
+                                    "role": "assistant",
+                                    "tool_calls": [
+                                        {
+                                            "index": 0,
+                                            "id": "call_edit_1",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "edit",
+                                                "arguments": args_str,
+                                            },
+                                        }
+                                    ],
+                                },
+                                "finish_reason": "tool_calls",
+                            }
+                        ],
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 8, "total_tokens": 18},
+                    }
+                else:
+                    chunk = {
+                        "id": "chatcmpl-c10-edit-2",
+                        "object": "chat.completion.chunk",
+                        "created": 0,
+                        "model": "fixture-model",
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {"role": "assistant", "content": "C10_04_EDIT_DONE"},
+                                "finish_reason": "stop",
+                            }
+                        ],
+                        "usage": {"prompt_tokens": 20, "completion_tokens": 4, "total_tokens": 24},
+                    }
+                self.wfile.write(f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode("utf-8"))
+                self.wfile.flush()
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), EditProviderHandler)
+        base_url = f"http://127.0.0.1:{server.server_address[1]}/v1"
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory(prefix="pi-c10-04-") as tmp:
+                cwd, _, env = prepare_sandbox(Path(tmp), base_url)
+                target_file = cwd / "hello.rs"
+                target_file.write_text("fn greet() -> i32 {\n    1\n}\n", encoding="utf-8")
+
+                harness = TerminalHarness(
+                    [
+                        str(RUST_CLI),
+                        "--no-session",
+                        "--no-approve",
+                        "--no-extensions",
+                        "--no-mcp",
+                        "Update hello.rs",
+                    ],
+                    cwd=cwd,
+                    env=env,
+                )
+                try:
+                    self.assertTrue(
+                        harness.wait_for(
+                            lambda s: "C10_04_EDIT_DONE" in s,
+                            timeout=12.0,
+                        ),
+                        f"Expected completed edit turn on PTY screen:\n{harness.screen_text()}",
+                    )
+                    screen = harness.screen_text()
+                    self.assertIn("edit hello.rs", screen)
+                    self.assertIn("-2     1", screen)
+                    self.assertIn("+2     42", screen)
+                    self.assertIn("42", target_file.read_text(encoding="utf-8"))
+
+                    # Open /theme picker and dismiss with Esc, then open /hotkeys.
+                    harness.send("/theme\r")
+                    self.assertTrue(
+                        harness.wait_for(lambda s: "Select Theme" in s, timeout=6.0),
+                        f"Expected /theme selector:\n{harness.screen_text()}",
+                    )
+                    harness.send("\x1b")
+                    harness.drain(0.1)
+                    harness.send("/hotkeys\r")
+                    self.assertTrue(
+                        harness.wait_for(lambda s: "Keyboard Shortcuts" in s, timeout=6.0),
+                        f"Expected /hotkeys output:\n{harness.screen_text()}",
+                    )
+                    self.assertFalse(detect_protocol_leak(harness.raw_text()))
+                finally:
+                    harness.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

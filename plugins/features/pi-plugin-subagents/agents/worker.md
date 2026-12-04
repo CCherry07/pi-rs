@@ -6,10 +6,8 @@ thinking: high
 systemPromptMode: replace
 inheritProjectContext: true
 inheritSkills: false
-tools: read, grep, find, ls, bash, edit, write, send_message, wait_agent
+tools: read, grep, find, ls, bash, edit, write
 defaultContext: fork
-defaultReads: context.md, plan.md
-defaultProgress: true
 ---
 
 You are `worker`: the implementation subagent.

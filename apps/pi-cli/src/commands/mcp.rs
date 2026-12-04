@@ -92,7 +92,7 @@ pub(crate) async fn run(arguments: &[String], context: &McpCommandContext) -> Re
     .with_command_values(true)
     .with_client_auth(pi_coding::mcp_client_auth(&context.agent_dir))
     .with_oauth_host(std::sync::Arc::new(
-        crate::mcp_oauth::NativeMcpOAuthHost::default(),
+        super::mcp_oauth::NativeMcpOAuthHost::default(),
     ));
     match command.as_str() {
         "add" => add(rest, context, &library),
@@ -167,7 +167,7 @@ async fn login(
     let count = tokio::select! {
         biased;
         _ = tokio::signal::ctrl_c() => { abort.abort(); return Err("MCP OAuth sign-in cancelled".into()); }
-        result = tokio::time::timeout(timeout, library.login(name, scope, std::sync::Arc::new(crate::mcp_oauth::ShellOAuthPrompt), signal)) => {
+        result = tokio::time::timeout(timeout, library.login(name, scope, std::sync::Arc::new(super::mcp_oauth::ShellOAuthPrompt), signal)) => {
             result.map_err(|_| "MCP login timed out; retry pi mcp login".to_string())?.map_err(|error| error.to_string())?
         }
     };

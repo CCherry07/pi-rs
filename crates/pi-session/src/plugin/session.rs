@@ -5,7 +5,7 @@ use crate::{MAIN_LANE, QueueKind, SessionDocument, SessionEntryType, SharedSessi
 use async_trait::async_trait;
 use pi_core::{AbortSignal, AssistantMessage, CustomMessageContent, CustomMessageInput, Usage};
 use pi_plugin::{
-    CompactOptions, CustomEntryInput, DirectCompletionRequest, ForkOptions,
+    CompactOptions, CustomEntryInput, CustomEntryReceipt, DirectCompletionRequest, ForkOptions,
     IsolatedFollowUpReceipt, IsolatedMessageReceipt, IsolatedSessionId, IsolatedSessionOutcome,
     IsolatedSessionRequest, IsolatedSessionTurnId, MessageDelivery, NavigateTreeOptions,
     NewSessionOptions, NoticeLevel, PluginContextError, PluginContextReplacement,
@@ -181,6 +181,10 @@ impl SessionContextAccess for PiPluginContext {
             .then(|| session.store().path().to_path_buf()))
     }
 
+    fn session_path(&self) -> Result<PathBuf, PluginContextError> {
+        Ok(self.session()?.store().path().to_path_buf())
+    }
+
     fn session_leaf_id(&self) -> Result<Option<String>, PluginContextError> {
         Ok(self.session()?.store().leaf_id())
     }
@@ -353,6 +357,21 @@ impl SessionContextAccess for PiPluginContext {
             .map_err(context_failed)
     }
 
+    fn append_entry_with_receipt(
+        &self,
+        entry: CustomEntryInput,
+    ) -> Result<CustomEntryReceipt, PluginContextError> {
+        let record = self
+            .session()?
+            .append_custom_record_from_plugin(entry.custom_type, entry.data)
+            .map_err(context_failed)?;
+        Ok(CustomEntryReceipt {
+            id: record.id.clone(),
+            sequence: record.seq,
+            timestamp_ms: record.timestamp_ms,
+        })
+    }
+
     fn record_usage(
         &self,
         usage: Usage,
@@ -454,7 +473,8 @@ impl SessionContextAccess for PiPluginContext {
         _scope: PluginContextScope,
         request: IsolatedSessionRequest,
     ) -> Result<IsolatedSessionId, PluginContextError> {
-        self.pi_session()?
+        self.wait_for_pi_session()
+            .await?
             .launch_isolated_session(request)
             .await
             .map_err(context_failed)
@@ -490,6 +510,37 @@ impl SessionContextAccess for PiPluginContext {
         content: CustomMessageContent,
     ) -> Result<IsolatedMessageReceipt, PluginContextError> {
         self.pi_session()?.send_to_isolated_session(&id, content)
+    }
+
+    fn send_custom_to_isolated_session(
+        &self,
+        _scope: PluginContextScope,
+        id: IsolatedSessionId,
+        message: CustomMessageInput,
+    ) -> Result<IsolatedMessageReceipt, PluginContextError> {
+        self.pi_session()?
+            .send_custom_to_isolated_session(&id, message)
+    }
+
+    async fn restore_isolated_session(
+        &self,
+        _scope: PluginContextScope,
+        path: PathBuf,
+        expected_session_id: String,
+    ) -> Result<IsolatedSessionId, PluginContextError> {
+        let pi_session = self.wait_for_pi_session().await?;
+        let (_, document) = crate::SessionStore::open(&path)
+            .map_err(|error| PluginContextError::Failed(error.to_string()))?;
+        if document.header.id != expected_session_id {
+            return Err(PluginContextError::Failed(format!(
+                "restored child id {:?} does not match checkpoint {:?}",
+                document.header.id, expected_session_id
+            )));
+        }
+        pi_session
+            .restore_isolated_session(&path)
+            .await
+            .map_err(context_failed)
     }
 
     async fn follow_up_isolated_session(

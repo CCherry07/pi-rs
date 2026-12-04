@@ -1,4 +1,9 @@
+pub mod diff;
 mod file_mutation;
+pub use diff::{
+    ContextDiff, LineEditSpan, generate_context_diff, generate_diff_with_offsets,
+    generate_windowed_line_diff,
+};
 pub use file_mutation::with_file_mutation_queue;
 
 use std::path::{Component, Path, PathBuf};

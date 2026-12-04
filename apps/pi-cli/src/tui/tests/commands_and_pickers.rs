@@ -1,0 +1,1373 @@
+use super::*;
+
+#[test]
+fn trust_prompt_replaces_chat_and_applies_the_selected_option() {
+    let directory = tempfile::tempdir().unwrap();
+    let project = directory.path().join("project");
+    std::fs::create_dir_all(project.join(".pi/skills")).unwrap();
+    let (service, _) = ProjectTrustService::new(
+        &directory.path().join("agent"),
+        None,
+        true,
+        pi_settings::DefaultProjectTrust::Ask,
+    )
+    .unwrap();
+    let mut app = demo_app();
+    app.trust_prompt = Some(TrustPromptState {
+        cwd: project.clone(),
+        options: service.manual_options(&project).unwrap(),
+        selected: 0,
+        response: None,
+    });
+
+    let screen = render_app(&app, 100, 24);
+
+    assert!(screen.contains("Trust project folder?"));
+    assert!(screen.contains("› Trust"));
+    assert!(!screen.contains("把插件 reload"));
+    assert!(handle_trust_prompt_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &mut app,
+        &service,
+    ));
+    assert!(app.trust_prompt.is_none());
+    assert_eq!(
+        service.evaluate(&project).unwrap(),
+        pi_coding::ProjectTrustEvaluation::Known(true)
+    );
+}
+
+#[test]
+fn multiline_command_results_are_added_to_the_transcript() {
+    let mut app = demo_app();
+
+    app.update(AppMessage::EffectCompleted(EffectDone {
+        epoch: app.epoch,
+        status: Ok("Session Info\n\nID: session-1".to_string()),
+        refresh_transcript: false,
+    }));
+
+    assert_eq!(
+        app.transcript.last(),
+        Some(&TranscriptItem::Notice(
+            "Session Info\n\nID: session-1".to_string()
+        ))
+    );
+    assert_eq!(app.status, "Ready");
+}
+
+#[test]
+fn common_session_commands_are_suggested_with_pi_compatible_arguments() {
+    let plugin_commands = [
+        CommandSpec {
+            name: "export".to_string(),
+            description: "Export session".to_string(),
+            argument_hint: Some("[file]".to_string()),
+        },
+        CommandSpec {
+            name: "import".to_string(),
+            description: "Import session".to_string(),
+            argument_hint: Some("<file.jsonl>".to_string()),
+        },
+        CommandSpec {
+            name: "share".to_string(),
+            description: "Share session".to_string(),
+            argument_hint: None,
+        },
+    ];
+    let suggestions = command_suggestions("/", &plugin_commands);
+
+    let compact = suggestions
+        .iter()
+        .find(|suggestion| suggestion.invocation == "/compact")
+        .unwrap();
+    assert_eq!(compact.argument_hint.as_deref(), Some("[instructions]"));
+    assert!(suggestions.iter().any(|item| item.invocation == "/name"));
+    assert!(suggestions.iter().any(|item| item.invocation == "/session"));
+    assert!(suggestions.iter().any(|item| item.invocation == "/copy"));
+    assert!(suggestions.iter().any(|item| item.invocation == "/fork"));
+    assert!(suggestions.iter().any(|item| item.invocation == "/clone"));
+    assert!(suggestions.iter().any(|item| item.invocation == "/tree"));
+    assert!(suggestions.iter().any(|item| item.invocation == "/export"));
+    assert!(suggestions.iter().any(|item| item.invocation == "/import"));
+    assert!(suggestions.iter().any(|item| item.invocation == "/share"));
+}
+
+#[test]
+fn help_text_is_a_readable_multiline_command_list() {
+    let help = builtin_help_text(&[]);
+
+    assert!(help.starts_with("Commands\n\n"));
+    assert!(help.lines().any(|line| line.starts_with("- `/new [path]`")));
+    assert!(help.lines().any(|line| line.starts_with("- `/help`")));
+    assert!(help.lines().any(|line| line.starts_with("- `!cmd`")));
+    assert!(help.lines().count() > 10);
+}
+
+#[tokio::test]
+async fn image_attachments_reach_provider_and_storage_in_each_frontend() {
+    use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
+
+    for mode in ["tui", "print", "json"] {
+        let directory = tempfile::tempdir().unwrap();
+        let png = pi_media::image::encode_rgba_png(1, 1, vec![1, 2, 3, 255]).unwrap();
+        std::fs::write(directory.path().join("a.png"), png).unwrap();
+        let input = crate::modes::input::prepare_input(
+            &["@a.png".to_string(), "inspect".to_string()],
+            None,
+            directory.path(),
+            &pi_media::image::ImagePolicy::default(),
+        )
+        .unwrap()
+        .unwrap();
+        let image = input.images()[0].clone();
+        let plugin = Arc::new(ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
+            "done".to_string(),
+        )]));
+        let provider = plugin.provider();
+        let sessions = MultiSessionManager::new(move |request: SessionGenerationRequest| {
+            let plugin = plugin.clone();
+            async move {
+                let runtime = pi_runtime::PiRuntime::builder()
+                    .provider_plugin_arc(plugin)
+                    .agent_options(pi_agent::AgentOptions {
+                        provider_id: ProviderId::new("scripted"),
+                        model_id: ModelId::new("test"),
+                        cwd: request.cwd,
+                        ..pi_agent::AgentOptions::default()
+                    })
+                    .system_prompt(pi_runtime::SystemPrompt::Final("test".to_string()))
+                    .build()?;
+                Ok(PreparedSessionGeneration::new(
+                    runtime,
+                    AgentSessionOptions::default(),
+                ))
+            }
+        });
+        let path = directory.path().join("session.jsonl");
+        let handle = sessions
+            .create_session(pi_session::CreateSessionOptions::new(
+                directory.path(),
+                &path,
+            ))
+            .await
+            .unwrap();
+        let session = handle.current();
+        assert!(!path.exists());
+        match mode {
+            "tui" => {
+                run_effect(&handle, &session, input, EffectMode::Submit)
+                    .await
+                    .unwrap();
+            }
+            "print" => crate::modes::print::run_print(handle.clone(), input)
+                .await
+                .unwrap(),
+            "json" => crate::modes::json::run_json(handle.clone(), input)
+                .await
+                .unwrap(),
+            _ => unreachable!(),
+        }
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 1, "{mode}");
+        assert!(matches!(&requests[0].messages[0], Message::User(user) if
+            user.content.iter().any(|block| matches!(block, ContentBlock::Image(actual) if actual == &image))));
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains(&image.data)
+        );
+        let document = session.history().load().unwrap();
+        assert!(
+            matches!(document.messages()[0].as_standard(), Some(Message::User(user)) if
+            user.content.iter().any(|block| matches!(block, ContentBlock::Image(actual) if actual == &image)))
+        );
+        sessions.shutdown().await.unwrap();
+    }
+}
+
+#[test]
+fn image_path_paste_edits_at_cursor_and_respects_focused_views() {
+    let mut app = demo_app();
+    app.input.set_text("look: ");
+    assert!(can_paste_to_composer(&app));
+    paste_into_composer(&mut app, "/tmp/pi-clipboard-test.png");
+    assert_eq!(app.input.text(), "look: /tmp/pi-clipboard-test.png");
+    app.push_bottom_view(BottomPaneView::Model);
+    assert!(!can_paste_to_composer(&app));
+    app.pop_bottom_view();
+    assert!(can_paste_to_composer(&app));
+}
+
+#[tokio::test]
+async fn name_and_session_commands_use_the_active_session_log() {
+    let directory = tempfile::tempdir().unwrap();
+    let sessions = MultiSessionManager::new(|request: SessionGenerationRequest| async move {
+        let pi_runtime = pi_runtime::PiRuntime::builder()
+            .provider_plugin(
+                pi_plugin_openai::OpenAiCompatiblePlugin::new(
+                    pi_plugin_openai::OpenAiCompatibleConfig::without_api_key(
+                        "https://example.invalid/v1",
+                    ),
+                )
+                .unwrap(),
+            )
+            .agent_options(pi_agent::AgentOptions {
+                provider_id: ProviderId::new("openai-compatible"),
+                cwd: request.cwd,
+                ..pi_agent::AgentOptions::default()
+            })
+            .system_prompt(pi_runtime::SystemPrompt::Final("test".to_string()))
+            .build()?;
+        Ok(PreparedSessionGeneration::new(
+            pi_runtime,
+            AgentSessionOptions::default(),
+        ))
+    });
+    let runtime = sessions
+        .create_session(pi_session::CreateSessionOptions::new(
+            directory.path(),
+            directory.path().join("session.jsonl"),
+        ))
+        .await
+        .unwrap();
+    let session = runtime.current();
+
+    let named = run_effect(
+        &runtime,
+        &session,
+        "/name release polish".to_string(),
+        EffectMode::Submit,
+    )
+    .await
+    .unwrap();
+    let info = run_effect(
+        &runtime,
+        &session,
+        "/session".to_string(),
+        EffectMode::Submit,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(named, "Session name set: release polish");
+    assert_eq!(session.history().name().as_deref(), Some("release polish"));
+    assert!(info.contains("Session Info"));
+    assert!(info.contains("Name: release polish"));
+    assert!(info.contains("Messages: 0"));
+    sessions.shutdown().await.unwrap();
+}
+
+#[test]
+fn copy_command_copies_the_last_completed_assistant_message() {
+    let mut app = demo_app();
+    app.transcript.push(TranscriptItem::Assistant {
+        thinking: String::new(),
+        text: "latest answer".to_string(),
+        streaming: false,
+        error: None,
+    });
+    let mut clipboard = RecordingClipboard::default();
+
+    assert!(handle_copy_command(&mut app, &mut clipboard));
+
+    assert_eq!(clipboard.text.as_deref(), Some("latest answer"));
+    assert_eq!(app.status, "Copied last assistant message to clipboard");
+}
+
+#[test]
+fn vertical_navigation_prefers_command_suggestions_over_input_history() {
+    let mut app = demo_app();
+    app.input.set_text("/h");
+    app.input_history.record("historic prompt");
+
+    assert!(handle_vertical_navigation(KeyCode::Down, &mut app));
+    assert_eq!(app.input.text(), "/h");
+    assert!(!app.input_history.is_browsing());
+}
+
+#[tokio::test]
+async fn slash_commands_do_not_show_working_before_agent_execution() {
+    struct Commands;
+    #[pi_plugin::plugin]
+    impl pi_plugin::Plugin for Commands {
+        fn id(&self) -> pi_core::PluginId {
+            pi_core::PluginId::new("command-feedback")
+        }
+        fn register(&self, context: &mut pi_plugin::RegisterContext<'_>) -> pi_plugin::Result<()> {
+            context.register_command(Arc::new(LocalCommand(false)))?;
+            context.register_command(Arc::new(LocalCommand(true)))
+        }
+    }
+    struct LocalCommand(bool);
+    #[async_trait::async_trait]
+    impl pi_plugin::Command for LocalCommand {
+        fn spec(&self) -> CommandSpec {
+            CommandSpec {
+                name: if self.0 { "ask" } else { "inspect" }.into(),
+                description: "Command feedback fixture".into(),
+                argument_hint: None,
+            }
+        }
+        async fn execute(
+            &self,
+            _: pi_plugin::CommandContext,
+            _: String,
+        ) -> Result<pi_plugin::CommandOutcome, pi_plugin::CommandError> {
+            Ok(if self.0 {
+                pi_plugin::CommandOutcome::TransformInput("hello".into())
+            } else {
+                pi_plugin::CommandOutcome::Handled
+            })
+        }
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let plugin = Arc::new(pi_test_support::ScriptedProviderPlugin::scripted(
+        (0..5).map(|_| pi_test_support::ScriptedTurn::Text("done".into())),
+    ));
+    let provider = plugin.provider();
+    let sessions = MultiSessionManager::new(move |request: SessionGenerationRequest| {
+        let plugin = plugin.clone();
+        async move {
+            let runtime = pi_runtime::PiRuntime::builder()
+                .provider_plugin_arc(plugin)
+                .plugin(Commands)
+                .agent_options(pi_agent::AgentOptions {
+                    provider_id: ProviderId::new("scripted"),
+                    model_id: ModelId::new("test"),
+                    cwd: request.cwd,
+                    ..pi_agent::AgentOptions::default()
+                })
+                .system_prompt(pi_runtime::SystemPrompt::Final("test".into()))
+                .build()?;
+            Ok(PreparedSessionGeneration::new(
+                runtime,
+                AgentSessionOptions::default(),
+            ))
+        }
+    });
+    let handle = sessions
+        .create_session(pi_session::CreateSessionOptions::new(
+            directory.path(),
+            directory.path().join("session.jsonl"),
+        ))
+        .await
+        .unwrap();
+    let session = handle.current();
+    let (trust, _) = ProjectTrustService::new(
+        &directory.path().join("agent"),
+        Some(false),
+        false,
+        pi_settings::DefaultProjectTrust::Ask,
+    )
+    .unwrap();
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    let mut clipboard = RecordingClipboard::default();
+
+    for from_editor in [true, false] {
+        for (input, starts_agent) in [
+            ("/help", false),
+            ("/session", false),
+            ("/inspect", false),
+            ("/ask", true),
+            ("hello", true),
+        ] {
+            let mut app = App::new(&session, &session.snapshot());
+            let mut events = session.subscribe().events;
+            let requests_before = provider.requests().len();
+            if from_editor {
+                app.input.set_text(input);
+                submit_editor(
+                    &mut app,
+                    &session,
+                    &handle,
+                    &trust,
+                    &sender,
+                    &mut clipboard,
+                    EffectMode::Submit,
+                );
+            } else {
+                spawn_effect(
+                    &mut app,
+                    session.clone(),
+                    handle.clone(),
+                    input,
+                    EffectMode::Submit,
+                    sender.clone(),
+                );
+            }
+            let screen = render_app(&app, 100, 24);
+            let immediate_feedback = input == "hello";
+            assert_eq!(
+                screen.contains("Working..."),
+                immediate_feedback,
+                "{input}, from_editor={from_editor}:\n{screen}"
+            );
+            assert_eq!(app.awaiting_assistant, immediate_feedback, "{input}");
+            assert_eq!(app.has_active_animation(), immediate_feedback, "{input}");
+            let done = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(done.status.is_ok(), "{:?}", done.status);
+            let mut saw_agent_start = false;
+            while let Ok(event) = events.try_recv() {
+                let is_start = matches!(
+                    &event.event,
+                    AgentSessionEvent::Agent(event) if matches!(event.as_ref(), AgentEvent::AgentStart)
+                );
+                app.apply_session_event(event.event);
+                if is_start {
+                    saw_agent_start = true;
+                    assert!(
+                        render_app(&app, 100, 24).contains("Working..."),
+                        "{input} should show actual agent work"
+                    );
+                    assert!(app.has_active_animation());
+                }
+            }
+            assert_eq!(saw_agent_start, starts_agent, "{input}");
+            assert_eq!(
+                provider.requests().len() - requests_before,
+                usize::from(starts_agent),
+                "{input}"
+            );
+            app.update(AppMessage::EffectCompleted(done));
+            app.sync_snapshot(&session.snapshot());
+            assert!(!render_app(&app, 100, 24).contains("Working..."), "{input}");
+        }
+    }
+
+    let mut app = App::new(&session, &session.snapshot());
+    app.apply_agent_event(AgentEvent::AgentStart);
+    let started_at = app.working_started_at;
+    let status = app.status.clone();
+    app.input.set_text("/help");
+    submit_editor(
+        &mut app,
+        &session,
+        &handle,
+        &trust,
+        &sender,
+        &mut clipboard,
+        EffectMode::Submit,
+    );
+    assert_eq!(
+        app.working_started_at, started_at,
+        "commands must not restart an existing timer"
+    );
+    assert_eq!(app.status, status);
+    assert!(app.has_active_animation());
+    assert!(receiver.recv().await.unwrap().status.is_ok());
+
+    let mut app = App::new(&session, &session.snapshot());
+    let prompt = SessionInput::new("/help").with_images([pi_core::ImageContent {
+        data: "fixture".into(),
+        mime_type: "image/png".into(),
+    }]);
+    spawn_effect(
+        &mut app,
+        session.clone(),
+        handle.clone(),
+        prompt,
+        EffectMode::Submit,
+        sender.clone(),
+    );
+    assert!(render_app(&app, 100, 24).contains("Working..."));
+    assert!(receiver.recv().await.unwrap().status.is_ok());
+    assert_eq!(
+        provider.requests().len(),
+        5,
+        "image-bearing startup input remains a prompt"
+    );
+    sessions.shutdown().await.unwrap();
+}
+
+#[test]
+fn bottom_pane_view_replaces_the_composer_without_losing_its_draft() {
+    let mut app = demo_app();
+    app.input.set_text("draft that must survive");
+    app.model_specs = vec![ModelSpec::new("custom", "alpha", "Alpha", "test")];
+    app.push_bottom_view(BottomPaneView::Model);
+
+    let areas = ui_areas(Rect::new(0, 0, 80, 20), &app);
+    let screen = render_app(&app, 80, 20);
+
+    assert!(areas.context.is_empty());
+    assert!(areas.footer.is_empty());
+    assert!(screen.contains("Select Model and Effort"));
+    assert!(!screen.contains("draft that must survive"));
+    app.pop_bottom_view();
+    assert_eq!(app.input.text(), "draft that must survive");
+}
+
+#[test]
+fn login_and_logout_commands_open_provider_specific_pickers() {
+    let mut app = demo_app();
+    app.login_providers = vec![
+        AuthProviderInfo {
+            id: "anthropic".to_string(),
+            supports_oauth: true,
+            stored_kind: Some("oauth"),
+        },
+        AuthProviderInfo {
+            id: "private-gateway".to_string(),
+            supports_oauth: false,
+            stored_kind: None,
+        },
+    ];
+    app.logout_providers = vec![app.login_providers[0].clone()];
+
+    assert!(activate_bottom_view_for_command(&mut app, "/login"));
+    assert_eq!(app.active_bottom_view(), Some(BottomPaneView::Login));
+    let login = render_app(&app, 90, 20);
+    assert!(login.contains("Select provider to configure"));
+    assert!(login.contains("anthropic"));
+    assert!(login.contains("OAuth or API key · oauth configured"));
+    assert!(login.contains("private-gateway"));
+    assert!(login.contains("API key · unconfigured"));
+
+    app.pop_bottom_view();
+    assert!(activate_bottom_view_for_command(&mut app, "/logout"));
+    assert_eq!(app.active_bottom_view(), Some(BottomPaneView::Logout));
+    let logout = render_app(&app, 90, 20);
+    assert!(logout.contains("Select provider to log out"));
+    assert!(logout.contains("stored oauth"));
+}
+
+#[test]
+fn auth_commands_only_queue_known_or_stored_providers() {
+    let mut app = demo_app();
+    app.login_providers = vec![AuthProviderInfo {
+        id: "openai-codex".to_string(),
+        supports_oauth: true,
+        stored_kind: None,
+    }];
+    app.logout_providers = vec![AuthProviderInfo {
+        id: "anthropic".to_string(),
+        supports_oauth: true,
+        stored_kind: Some("oauth"),
+    }];
+
+    assert_eq!(
+        auth_request_for_input(&app, "/login OPENAI-CODEX").unwrap(),
+        Some(AuthRequest {
+            operation: AuthOperation::Login,
+            provider: "openai-codex".to_string(),
+        })
+    );
+    assert_eq!(
+        auth_request_for_input(&app, "/logout anthropic").unwrap(),
+        Some(AuthRequest {
+            operation: AuthOperation::Logout,
+            provider: "anthropic".to_string(),
+        })
+    );
+    assert_eq!(
+        auth_request_for_input(&app, "/logout openai-codex").unwrap_err(),
+        "No stored credential for openai-codex"
+    );
+    assert_eq!(auth_request_for_input(&app, "/login").unwrap(), None);
+}
+
+#[test]
+fn auth_commands_are_discoverable_from_completion_and_help() {
+    let suggestions = command_suggestions("/log", &[]);
+    assert_eq!(
+        suggestions
+            .iter()
+            .map(|suggestion| suggestion.invocation.as_str())
+            .collect::<Vec<_>>(),
+        vec!["/login", "/logout"]
+    );
+    let help = builtin_help_text(&[]);
+    assert!(help.contains("`/login [provider]`"));
+    assert!(help.contains("`/logout`"));
+}
+
+#[test]
+fn selected_completion_row_uses_the_codex_accent_hierarchy() {
+    let mut app = demo_app();
+    app.input.set_text("/");
+    let backend = TestBackend::new(80, 20);
+    let mut terminal = Terminal::new(backend).unwrap();
+    let palette = UiPalette::from_background(Some(RgbColor::new(255, 255, 255)));
+
+    terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
+
+    let buffer = terminal.backend().buffer();
+    let (selected_x, selected_y) =
+        find_buffer_position(buffer, 80, 20, "/new").expect("selected command");
+    let (description_x, description_y) =
+        find_buffer_position(buffer, 80, 20, "new session").expect("selected description");
+    let (plain_x, plain_y) =
+        find_buffer_position(buffer, 80, 20, "/resume").expect("plain command");
+
+    assert_eq!(buffer[(selected_x, selected_y)].fg, Color::Rgb(0, 95, 135));
+    assert_eq!(
+        buffer[(description_x, description_y)].fg,
+        Color::Rgb(0, 95, 135)
+    );
+    assert!(
+        buffer[(selected_x, selected_y)]
+            .modifier
+            .contains(Modifier::BOLD)
+    );
+    assert_ne!(buffer[(plain_x, plain_y)].fg, Color::DarkGray);
+}
+
+#[test]
+fn skill_palette_never_shortens_the_skill_name_with_an_ellipsis() {
+    let mut app = demo_app();
+    app.command_specs = vec![CommandSpec {
+        name: "skill:a-very-long-skill-name".to_string(),
+        description: "A description that may be shortened instead".to_string(),
+        argument_hint: Some("[task]".to_string()),
+    }];
+    app.input.set_text("/skill:");
+
+    let screen = render_app(&app, 42, 12);
+
+    assert!(screen.contains("/skill:a-very-long-skill-name"));
+    assert!(!screen.contains("/skill:a-very-long-s…"));
+}
+
+#[test]
+fn skill_prefix_exposes_discovered_skill_commands() {
+    let specs = vec![CommandSpec {
+        name: "skill:code-review".to_string(),
+        description: "Review the current changes".to_string(),
+        argument_hint: Some("[task]".to_string()),
+    }];
+    let suggestions = command_suggestions("/skill:", &specs);
+    assert_eq!(suggestions.len(), 1);
+    assert_eq!(suggestions[0].invocation, "/skill:code-review");
+    assert_eq!(suggestions[0].description, "Review the current changes");
+
+    let mut app = demo_app();
+    app.input.set_text("/skill:");
+    let screen = render_app(&app, 100, 24);
+    assert!(screen.contains("/skill:code-review"));
+    assert!(screen.contains("Review changes against repository standards"));
+    assert!(!screen.contains("↑↓ select"));
+    complete_selected_command(&mut app);
+    assert_eq!(app.input.text(), "/skill:code-review ");
+}
+
+#[test]
+fn command_selection_moves_and_wraps() {
+    let mut app = demo_app();
+    app.input.set_text("/");
+    let suggestion_count = command_suggestions(&app.input.text(), &app.command_specs).len();
+
+    move_command_selection(&mut app, -1);
+    assert_eq!(
+        app.command_palette.borrow().selected(),
+        Some(suggestion_count - 1)
+    );
+
+    move_command_selection(&mut app, 1);
+    assert_eq!(app.command_palette.borrow().selected(), Some(0));
+
+    move_command_selection(&mut app, 1);
+    assert_eq!(app.command_palette.borrow().selected(), Some(1));
+}
+
+#[test]
+fn completion_uses_the_selected_command() {
+    let mut app = demo_app();
+    app.input.set_text("/");
+    let suggestions = suggestions_for_app(&app);
+    let reload = suggestions
+        .iter()
+        .position(|suggestion| suggestion.invocation == "/reload")
+        .unwrap();
+    app.command_palette
+        .get_mut()
+        .reconcile_len(suggestions.len());
+    app.command_palette.get_mut().select(reload);
+
+    assert!(complete_selected_command(&mut app));
+    assert_eq!(app.input.text(), "/reload");
+    assert_eq!(app.command_palette.borrow().selected(), Some(0));
+}
+
+#[test]
+fn command_panel_scrolls_to_keep_the_selection_visible() {
+    let mut app = demo_app();
+    app.command_specs = (0..12)
+        .map(|index| CommandSpec {
+            name: format!("custom:command-{index}"),
+            description: format!("Custom command number {index}"),
+            argument_hint: None,
+        })
+        .collect();
+    app.input.set_text("/custom:");
+    app.command_palette.get_mut().reconcile_len(12);
+    app.command_palette.get_mut().select(8);
+
+    let screen = render_app(&app, 100, 24);
+
+    assert!(screen.contains("/custom:command-8"));
+    assert!(!screen.contains("/custom:command-0"));
+    assert!(screen.contains("/custom:command-11"));
+    assert!(!screen.contains("↑↓ select"));
+}
+
+#[tokio::test]
+async fn app_reads_skill_commands_from_the_active_runtime_generation() {
+    let directory = tempfile::tempdir().unwrap();
+    let runtime = pi_runtime::PiRuntime::builder()
+        .provider_plugin(
+            pi_plugin_openai::OpenAiCompatiblePlugin::new(
+                pi_plugin_openai::OpenAiCompatibleConfig::without_api_key(
+                    "https://example.invalid/v1",
+                ),
+            )
+            .unwrap(),
+        )
+        .plugin(pi_plugin_skills::SkillsPlugin::from_skills([
+            pi_plugin_skills::SkillInfo {
+                name: "runtime-skill".to_string(),
+                description: "Loaded by the active runtime".to_string(),
+                file_path: directory.path().join("runtime-skill/SKILL.md"),
+                content: "runtime body".to_string(),
+                disable_model_invocation: false,
+            },
+        ]))
+        .agent_options(pi_agent::AgentOptions {
+            provider_id: pi_core::ProviderId::new("openai-compatible"),
+            cwd: directory.path().to_path_buf(),
+            ..pi_agent::AgentOptions::default()
+        })
+        .build()
+        .unwrap();
+    let session = AgentSession::create(
+        runtime,
+        directory.path().join("session.jsonl"),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+
+    let app = App::new(&session, &session.snapshot());
+    let suggestions = command_suggestions("/skill:", &app.command_specs);
+
+    assert_eq!(suggestions.len(), 1);
+    assert_eq!(suggestions[0].invocation, "/skill:runtime-skill");
+    assert_eq!(suggestions[0].description, "Loaded by the active runtime");
+    session.shutdown().await;
+}
+
+#[test]
+fn live_usage_counts_entries_and_detached_adjustments_once() {
+    let mut app = demo_app();
+    app.session_tokens = 0;
+    let mut tool_usage = billed_usage(20, 5, 6, 7);
+    tool_usage.total_tokens = 0;
+    app.apply_session_event(AgentSessionEvent::EntryAppended {
+        origin: pi_session::EntryAppendOrigin::Agent,
+        entry: Arc::new(SessionRecord {
+            id: "tool-entry".to_string(),
+            seq: 1,
+            parent_id: None,
+            timestamp_ms: 2,
+            entry: Arc::new(SessionEntry::message(agent_message(Message::tool_result(
+                pi_core::ToolResultMessage {
+                    duration_ms: None,
+                    tool_call_id: ToolCallId::new("metered-call"),
+                    tool_name: "metered".to_string(),
+                    content: vec![ContentBlock::Text(pi_core::TextContent::new("result"))],
+                    details: None,
+                    usage: Some(tool_usage),
+                    added_tool_names: None,
+                    is_error: false,
+                    timestamp_ms: 2,
+                },
+            )))),
+            raw: None,
+        }),
+    });
+    let compaction = CompactionEntry {
+        first_kept_entry_id: None,
+        from_hook: None,
+        system_message: None,
+        retained_entry_ids: Vec::new(),
+        summary: "summary".to_string(),
+        retained_tail: Vec::new(),
+        tokens_before: 1_000,
+        details: None,
+        usage: Some(billed_usage(30, 8, 9, 10)),
+    };
+    app.apply_session_event(AgentSessionEvent::EntryAppended {
+        origin: pi_session::EntryAppendOrigin::Explicit,
+        entry: Arc::new(SessionRecord {
+            id: "compaction-entry".to_string(),
+            seq: 2,
+            parent_id: Some("tool-entry".to_string()),
+            timestamp_ms: 3,
+            entry: Arc::new(SessionEntry::Compaction(compaction.clone())),
+            raw: None,
+        }),
+    });
+    app.apply_session_event(AgentSessionEvent::CompactionEnd {
+        estimated_tokens_after: None,
+        reason: pi_session::CompactionReason::Manual,
+        result: Some(Arc::new(SessionRecord {
+            id: "compaction-entry".to_string(),
+            seq: 2,
+            parent_id: Some("tool-entry".to_string()),
+            timestamp_ms: 3,
+            entry: Arc::new(SessionEntry::Compaction(compaction)),
+            raw: None,
+        })),
+        aborted: false,
+        will_retry: false,
+        error_message: None,
+    });
+    app.apply_session_event(AgentSessionEvent::UsageRecorded {
+        usage: billed_usage(2, 3, 4, 5),
+    });
+
+    assert_eq!(app.session_tokens, 109);
+    assert_eq!(app.context_tokens, None);
+    app.input.clear();
+    app.queue = QueueSnapshot::default();
+    let screen = render_app(&app, 100, 14);
+    assert!(screen.contains("? (auto)"), "{screen}");
+}
+
+#[tokio::test]
+async fn resumed_app_restores_all_entry_usage_and_unknown_compacted_context() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("session.jsonl");
+    let log =
+        SessionStore::create(&path, SessionHeader::new("usage-resume", directory.path())).unwrap();
+    let assistant = Message::assistant(pi_core::AssistantMessage {
+        duration_ms: None,
+        thinking_level: None,
+        provider_thinking_level: None,
+        content: vec![ContentBlock::Text(pi_core::TextContent::new("answer"))],
+        api: "openai-completions".to_string(),
+        provider: ProviderId::new("openai-compatible"),
+        model: ModelId::new("default"),
+        response_model: None,
+        response_id: None,
+        diagnostics: None,
+        usage: billed_usage(10, 2, 3, 4),
+        stop_reason: StopReason::Stop,
+        error_message: None,
+        deferred: None,
+        raw_stop_reason: None,
+        end_turn: None,
+        timestamp_ms: 2,
+    });
+    log.append_message(Message::User(pi_core::UserMessage::text("hello", 1)))
+        .unwrap();
+    log.append_message(assistant.clone()).unwrap();
+    log.append_message(Message::tool_result(pi_core::ToolResultMessage {
+        duration_ms: None,
+        tool_call_id: ToolCallId::new("metered-call"),
+        tool_name: "metered".to_string(),
+        content: vec![ContentBlock::Text(pi_core::TextContent::new("result"))],
+        details: None,
+        usage: Some(billed_usage(20, 5, 6, 7)),
+        added_tool_names: None,
+        is_error: false,
+        timestamp_ms: 3,
+    }))
+    .unwrap();
+    log.append(SessionEntry::Compaction(CompactionEntry {
+        first_kept_entry_id: None,
+        from_hook: None,
+        system_message: None,
+        retained_entry_ids: Vec::new(),
+        summary: "summary".to_string(),
+        retained_tail: vec![agent_message(assistant.clone())],
+        tokens_before: 10_000,
+        details: None,
+        usage: Some(billed_usage(30, 8, 9, 10)),
+    }))
+    .unwrap();
+    drop(log);
+
+    let runtime = pi_runtime::PiRuntime::builder()
+        .provider_plugin(
+            pi_plugin_openai::OpenAiCompatiblePlugin::new(
+                pi_plugin_openai::OpenAiCompatibleConfig::without_api_key(
+                    "https://example.invalid/v1",
+                ),
+            )
+            .unwrap(),
+        )
+        .agent_options(pi_agent::AgentOptions {
+            provider_id: ProviderId::new("openai-compatible"),
+            cwd: directory.path().to_path_buf(),
+            ..pi_agent::AgentOptions::default()
+        })
+        .system_prompt(pi_runtime::SystemPrompt::Final("test".to_string()))
+        .build()
+        .unwrap();
+    let session = AgentSession::open(runtime, &path, Default::default())
+        .await
+        .unwrap();
+
+    let mut app = App::new(&session, &session.snapshot());
+
+    assert_eq!(app.session_tokens, 114);
+    assert_eq!(app.context_tokens, None);
+    let mut stale_snapshot = session.snapshot();
+    stale_snapshot.agent.messages = Arc::new(vec![assistant]);
+    app.sync_snapshot(&stale_snapshot);
+    assert_eq!(app.context_tokens, None);
+    session.shutdown().await;
+}
+
+#[tokio::test]
+async fn model_command_opens_models_from_the_active_runtime_registry() {
+    let directory = tempfile::tempdir().unwrap();
+    let models_path = directory.path().join("models.json");
+    std::fs::write(
+        &models_path,
+        r#"{
+          "providers": {
+            "custom": {
+              "baseUrl": "https://example.invalid/v1",
+              "api": "openai-completions",
+              "apiKey": "test-key",
+              "models": [
+                { "id": "alpha", "name": "Alpha Registered" },
+                { "id": "beta", "name": "Beta Registered" }
+              ]
+            }
+          }
+        }"#,
+    )
+    .unwrap();
+    let runtime = pi_runtime::PiRuntime::builder()
+        .provider_plugin(
+            pi_plugin_models::ModelsPlugin::load(pi_plugin_models::ModelsPluginOptions::new(
+                &models_path,
+            ))
+            .unwrap(),
+        )
+        .agent_options(pi_agent::AgentOptions {
+            provider_id: ProviderId::new("custom"),
+            model_id: ModelId::new("alpha"),
+            cwd: directory.path().to_path_buf(),
+            ..pi_agent::AgentOptions::default()
+        })
+        .system_prompt(pi_runtime::SystemPrompt::Final("test".to_string()))
+        .build()
+        .unwrap();
+    let session = AgentSession::create(
+        runtime,
+        directory.path().join("session.jsonl"),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    let mut app = App::new(&session, &session.snapshot());
+    app.input.set_text("/model");
+    assert!(activate_bottom_view_for_command(&mut app, "/model"));
+
+    let screen = render_app(&app, 100, 24);
+
+    assert!(screen.contains("Select Model and Effort"));
+    assert!(screen.contains("custom/alpha (current)"));
+    assert!(screen.contains("Alpha Registered"));
+    assert!(screen.contains("custom/beta"));
+    assert!(screen.contains("Beta Registered"));
+    assert!(screen.contains("Press enter to confirm or esc to go back"));
+    session.shutdown().await;
+}
+
+#[test]
+fn resume_catalog_discovers_session_information_for_the_current_cwd() {
+    let directory = tempfile::tempdir().unwrap();
+    let sessions = directory.path().join("sessions");
+    let cwd = directory.path().join("workspace");
+    let other_cwd = directory.path().join("other-workspace");
+    std::fs::create_dir_all(&sessions).unwrap();
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::create_dir_all(&other_cwd).unwrap();
+
+    let current_path = sessions.join("current.jsonl");
+    let current = pi_session::SessionStore::create(
+        &current_path,
+        pi_session::SessionHeader::new("current", &cwd),
+    )
+    .unwrap();
+    current
+        .append_message(Message::User(pi_core::UserMessage::text(
+            "Current conversation",
+            0,
+        )))
+        .unwrap();
+
+    let previous_path = sessions.join("previous.jsonl");
+    let previous = pi_session::SessionStore::create(
+        &previous_path,
+        pi_session::SessionHeader::new("previous", &cwd),
+    )
+    .unwrap();
+    previous
+        .append_message(Message::User(pi_core::UserMessage::text(
+            "Fix the resume selector",
+            0,
+        )))
+        .unwrap();
+    previous
+        .set_name(Some("Resume polish".to_string()))
+        .unwrap();
+
+    pi_session::SessionStore::create(
+        sessions.join("other.jsonl"),
+        pi_session::SessionHeader::new("other", &other_cwd),
+    )
+    .unwrap();
+
+    let choices = discover_session_choices(&current_path, &cwd);
+
+    assert_eq!(choices.len(), 2);
+    assert!(choices.iter().any(|choice| choice.current));
+    let previous = choices
+        .iter()
+        .find(|choice| choice.id == "previous")
+        .unwrap();
+    assert_eq!(previous.name.as_deref(), Some("Resume polish"));
+    assert_eq!(previous.first_message, "Fix the resume selector");
+    assert_eq!(previous.message_count, 1);
+    assert_eq!(previous.path, previous_path);
+}
+
+#[test]
+fn resume_command_lists_filters_and_applies_session_information() {
+    let mut app = demo_app();
+    app.session_choices = vec![
+        SessionChoice {
+            path: PathBuf::from("/tmp/sessions/resume polish.jsonl"),
+            id: "resume-polish".to_string(),
+            cwd: PathBuf::from("/workspace/project"),
+            name: Some("Resume polish".to_string()),
+            first_message: "Improve the session picker".to_string(),
+            message_count: 12,
+            modified_at_ms: unix_time_ms(),
+            current: false,
+        },
+        SessionChoice {
+            path: PathBuf::from("/tmp/sessions/older.jsonl"),
+            id: "older".to_string(),
+            cwd: PathBuf::from("/workspace/project"),
+            name: None,
+            first_message: "Older conversation".to_string(),
+            message_count: 4,
+            modified_at_ms: 0,
+            current: true,
+        },
+    ];
+    app.input.set_text("/resume");
+    assert!(activate_bottom_view_for_command(&mut app, "/resume"));
+
+    let screen = render_app(&app, 100, 24);
+
+    assert!(screen.contains("Resume polish"));
+    assert!(screen.contains("resume-polish · now"));
+    assert!(screen.contains("Older conversation (current)"));
+    assert!(screen.contains("older ·"));
+    assert!(!screen.contains("msgs"));
+    assert!(screen.contains("Press enter to confirm or esc to go back"));
+
+    app.pop_bottom_view();
+    app.input.set_text("/resume polish");
+    let suggestions = suggestions_for_app(&app);
+    assert_eq!(suggestions.len(), 1);
+    assert_eq!(suggestions[0].label.as_deref(), Some("Resume polish"));
+    assert!(
+        suggestions[0]
+            .description
+            .starts_with("resume-polish · now · ")
+    );
+    assert!(!suggestions[0].description.contains("msgs"));
+    assert!(!complete_selected_command_for_enter(&mut app));
+    assert_eq!(
+        app.input.text(),
+        "/resume /tmp/sessions/resume polish.jsonl"
+    );
+}
+
+#[test]
+fn thinking_command_opens_an_option_picker_for_the_current_model() {
+    let mut app = demo_app();
+    let mut model = ModelSpec::new("openai-compatible", "gpt-5.6-sol", "GPT", "test");
+    model.reasoning = true;
+    model
+        .thinking_level_map
+        .insert("max".to_string(), Some("max".to_string()));
+    app.model_specs = vec![model];
+    app.input.set_text("/thinking");
+
+    assert!(activate_bottom_view_for_command(&mut app, "/thinking"));
+    assert_eq!(app.active_bottom_view(), Some(BottomPaneView::Thinking));
+    assert_eq!(app.view_selection.borrow().selected(), Some(4));
+
+    let screen = render_app(&app, 80, 20);
+    assert!(screen.contains("Select Thinking Level"));
+    assert!(screen.contains("No reasoning"));
+    assert!(screen.contains("Deep reasoning (~16k tokens)"));
+    assert!(screen.contains("Maximum reasoning"));
+    assert!(!screen.contains("Extra-high reasoning"));
+}
+
+#[test]
+fn non_reasoning_model_only_offers_thinking_off() {
+    let mut app = demo_app();
+    app.model_specs = vec![ModelSpec::new(
+        "openai-compatible",
+        "gpt-5.6-sol",
+        "GPT",
+        "test",
+    )];
+
+    let choices = app.thinking_choices();
+
+    assert_eq!(choices, vec![THINKING_CHOICES[0]]);
+}
+
+#[test]
+fn model_selector_filters_and_applies_the_selected_registered_model() {
+    let mut app = demo_app();
+    app.provider = "custom".to_string();
+    app.model = "alpha".to_string();
+    app.model_specs = vec![
+        ModelSpec::new("custom", "alpha", "Alpha Registered", "openai-completions"),
+        ModelSpec::new("custom", "beta", "Beta Registered", "openai-completions"),
+    ];
+    app.input.set_text("/model beta");
+
+    let suggestions = suggestions_for_app(&app);
+
+    assert_eq!(suggestions.len(), 1);
+    assert_eq!(suggestions[0].invocation, "/model custom/beta");
+    assert!(suggestions[0].apply_on_enter);
+    assert!(!complete_selected_command_for_enter(&mut app));
+    assert_eq!(app.input.text(), "/model custom/beta");
+}
+
+#[test]
+fn unmatched_command_query_uses_the_generic_empty_state() {
+    let mut app = demo_app();
+    app.command_specs.clear();
+    app.input.set_text("/missing");
+    let screen = render_app(&app, 80, 20);
+    assert!(screen.contains("No matching commands"));
+    assert!(!screen.contains("skill"));
+    assert_eq!(
+        incomplete_command_status(&app.input.text(), &app.command_specs),
+        Some("No matching commands")
+    );
+}
+
+#[test]
+fn command_submission_feedback_is_generic_for_every_registered_prefix() {
+    let specs = vec![CommandSpec {
+        name: "custom:deploy".to_string(),
+        description: "Deploy the project".to_string(),
+        argument_hint: None,
+    }];
+
+    assert_eq!(
+        incomplete_command_status("/custom:", &specs),
+        Some("Choose a command · ↑↓ select · Tab complete")
+    );
+    assert_eq!(incomplete_command_status("/custom:deploy", &specs), None);
+}
+
+#[tokio::test]
+async fn pi_hotkeys_theme_preview_and_settings_picker_persist_and_revert_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent_dir = dir.path().join("agent");
+    let cwd = dir.path().join("project");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    std::fs::create_dir_all(&cwd).unwrap();
+
+    let sessions = pi_session::MultiSessionManager::new(
+        |request: pi_session::SessionGenerationRequest| async move {
+            let runtime = pi_runtime::PiRuntime::builder()
+                .provider_plugin(pi_test_support::ScriptedProviderPlugin::scripted(
+                    std::iter::empty::<pi_test_support::ScriptedTurn>(),
+                ))
+                .agent_options(pi_agent::AgentOptions {
+                    provider_id: ProviderId::new("scripted"),
+                    model_id: ModelId::new("test"),
+                    cwd: request.cwd,
+                    ..pi_agent::AgentOptions::default()
+                })
+                .system_prompt(pi_runtime::SystemPrompt::Final("test".into()))
+                .build()?;
+            Ok(pi_session::PreparedSessionGeneration::new(
+                runtime,
+                pi_session::AgentSessionOptions::default(),
+            ))
+        },
+    );
+    let session_handle = sessions
+        .create_session(pi_session::CreateSessionOptions::new(
+            &cwd,
+            cwd.join("session.jsonl"),
+        ))
+        .await
+        .unwrap();
+    let session = session_handle.current();
+    let (project_trust, _) = ProjectTrustService::new(
+        &agent_dir,
+        Some(false),
+        false,
+        pi_settings::DefaultProjectTrust::Ask,
+    )
+    .unwrap();
+    let (sender, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut clipboard = RecordingClipboard::default();
+
+    let mut app = App::new(&session, &session.snapshot());
+    app.agent_dir = Some(agent_dir.clone());
+    app.appearance.set(TerminalAppearance::Dark);
+    app.transcript = vec![TranscriptItem::Assistant {
+        thinking: "Deep internal chain of thought".to_string(),
+        text: "Visible final answer".to_string(),
+        streaming: false,
+        error: None,
+    }];
+    app.input.clear();
+    app.queue = QueueSnapshot::default();
+
+    // 1. Ctrl+T hides thinking blocks and persists hideThinkingBlock: true.
+    assert!(render_app(&app, 90, 14).contains("Deep internal chain of thought"));
+    {
+        let mut ui = KeyUi {
+            clipboard: &mut clipboard,
+            transcript_viewport_height: 10,
+        };
+        handle_key(
+            KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL),
+            &mut app,
+            &session,
+            &session_handle,
+            &project_trust,
+            &sender,
+            &mut ui,
+        );
+    }
+    assert!(app.hide_thinking_block);
+    let hidden_screen = render_app(&app, 90, 14);
+    assert!(!hidden_screen.contains("Deep internal chain of thought"));
+    assert!(hidden_screen.contains("Thinking..."));
+    let saved = std::fs::read_to_string(agent_dir.join("settings.json")).unwrap();
+    assert!(saved.contains("\"hideThinkingBlock\": true"), "{saved}");
+
+    // 2. /theme previews live on Down and reverts on Esc without persisting.
+    assert!(activate_bottom_view_for_command(&mut app, "/theme"));
+    assert_eq!(app.active_bottom_view(), Some(BottomPaneView::Theme));
+    let original_theme = app.ui_settings.theme_name.clone();
+    controller::handle_bottom_pane_view_key(
+        KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+        &mut app,
+        &session,
+        &session_handle,
+        &project_trust,
+        &sender,
+        &mut clipboard,
+    );
+    assert_ne!(app.ui_settings.theme_name, original_theme);
+    controller::handle_bottom_pane_view_key(
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        &mut app,
+        &session,
+        &session_handle,
+        &project_trust,
+        &sender,
+        &mut clipboard,
+    );
+    assert_eq!(app.active_bottom_view(), None);
+    assert_eq!(app.ui_settings.theme_name, original_theme);
+
+    // 3. /settings toggles Hide thinking back to false and updates settings.json.
+    assert!(activate_bottom_view_for_command(&mut app, "/settings"));
+    assert_eq!(app.active_bottom_view(), Some(BottomPaneView::Settings));
+    // Move to row index 2 (HideThinking: Theme=0, ThinkingLevel=1, HideThinking=2)
+    for _ in 0..2 {
+        controller::handle_bottom_pane_view_key(
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            &mut app,
+            &session,
+            &session_handle,
+            &project_trust,
+            &sender,
+            &mut clipboard,
+        );
+    }
+    controller::handle_bottom_pane_view_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &mut app,
+        &session,
+        &session_handle,
+        &project_trust,
+        &sender,
+        &mut clipboard,
+    );
+    assert!(!app.hide_thinking_block);
+    let saved_after = std::fs::read_to_string(agent_dir.join("settings.json")).unwrap();
+    assert!(
+        !saved_after.contains("\"hideThinkingBlock\": true"),
+        "{saved_after}"
+    );
+}
+
+#[test]
+fn resume_scanner_handles_multibyte_cjk_at_128_and_256_byte_boundaries() {
+    let directory = tempfile::tempdir().unwrap();
+    let cwd = std::fs::canonicalize(directory.path()).unwrap();
+    let sessions = cwd.join("sessions");
+    let current_path = sessions.join("current.jsonl");
+
+    // Test every padding length 0..80 so multi-byte UTF-8 ('吗', 3 bytes) lands directly on
+    // both the `message_start + 128` slice boundary and the `256` head slice boundary.
+    for pad in 0..80 {
+        let candidate_path = sessions.join(format!("cjk-{pad}.jsonl"));
+        let store = pi_session::SessionStore::create(
+            &candidate_path,
+            pi_session::SessionHeader::new(format!("cjk-{pad}"), &cwd),
+        )
+        .unwrap();
+        let prefix = "a".repeat(pad);
+        let cjk_prompt = format!("{prefix}tui 这部分的功能OK吗？diff信息为啥不在tui中展示呢？");
+        store
+            .append_message(Message::System(pi_core::SystemMessage::text(
+                format!("{prefix}系统提示词检查吗？"),
+                1,
+            )))
+            .unwrap();
+        store
+            .append_message(Message::User(pi_core::UserMessage::text(&cjk_prompt, 2)))
+            .unwrap();
+        drop(store);
+        use std::io::Write as _;
+        let mut raw = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&candidate_path)
+            .unwrap();
+        writeln!(
+            raw,
+            r#"{{"kind":"entry","id":"lbl-{pad}","seq":3,"timestamp":"2026-01-01T00:00:00Z","type":"label","label":"{prefix}标签内容正常吗？测试256字节切片边界对齐"}}"#
+        )
+        .unwrap();
+    }
+
+    let choices = discover_session_choices(&current_path, &cwd);
+    assert_eq!(choices.len(), 80);
+    assert!(
+        choices
+            .iter()
+            .all(|choice| choice.first_message.contains("OK吗？"))
+    );
+}

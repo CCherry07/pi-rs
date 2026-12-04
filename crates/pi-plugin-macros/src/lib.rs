@@ -237,17 +237,17 @@ fn expand_export(
         PluginKind::Plugin => (
             quote!(::pi_plugin::native::NativePluginKind::Plugin as u32),
             quote!(::pi_plugin::Plugin),
-            Ident::new("pi_plugin_create_v37", proc_macro2::Span::call_site()),
-            quote!(::pi_plugin::native::PluginCreateV37),
+            Ident::new("pi_plugin_create_v38", proc_macro2::Span::call_site()),
+            quote!(::pi_plugin::native::PluginCreateV38),
         ),
         PluginKind::Provider => (
             quote!(::pi_plugin::native::NativePluginKind::Provider as u32),
             quote!(::pi_plugin::ProviderPlugin),
             Ident::new(
-                "pi_provider_plugin_create_v37",
+                "pi_provider_plugin_create_v38",
                 proc_macro2::Span::call_site(),
             ),
-            quote!(::pi_plugin::native::ProviderPluginCreateV37),
+            quote!(::pi_plugin::native::ProviderPluginCreateV38),
         ),
     };
 
