@@ -388,6 +388,7 @@ pub(crate) struct Theme {
     pub(crate) appearance: TerminalAppearance,
     fg_colors: [Option<Color>; FgToken::ALL.len()],
     bg_colors: [Option<Color>; BgToken::ALL.len()],
+    dim_tokens: [bool; FgToken::ALL.len()],
 }
 
 impl Theme {
@@ -408,6 +409,86 @@ impl Theme {
         };
         base.name = SYSTEM_THEME_NAME.to_string();
         base
+    }
+
+    /// Pi `indexedColors` tier (`legacy/pi/.../system-theme.ts`) for terminals that
+    /// report neither an OSC 11 background nor `COLORFGBG`.
+    ///
+    /// Body tokens stay `None` (`Color::Reset`), secondary neutral tokens use SGR 2
+    /// (`Modifier::DIM`), colored tokens use ANSI slots 1-13, and panel backgrounds
+    /// stay `None` so output remains readable on both light and dark profiles.
+    pub(crate) fn system_ansi(appearance: TerminalAppearance) -> Self {
+        let mut fg_colors = [None; FgToken::ALL.len()];
+        let mut dim_tokens = [false; FgToken::ALL.len()];
+        for &token in FgToken::ALL {
+            match token {
+                FgToken::Text | FgToken::UserMessageText | FgToken::ToolTitle => {}
+                FgToken::Muted
+                | FgToken::Dim
+                | FgToken::ThinkingText
+                | FgToken::ToolOutput
+                | FgToken::MdLinkUrl
+                | FgToken::MdQuote
+                | FgToken::MdQuoteBorder
+                | FgToken::MdHr
+                | FgToken::MdCodeBlockBorder
+                | FgToken::ToolDiffContext
+                | FgToken::SyntaxComment
+                | FgToken::SyntaxOperator
+                | FgToken::SyntaxPunctuation
+                | FgToken::ScrollbarTrack
+                | FgToken::ScrollbarThumb
+                | FgToken::SearchMatchText
+                | FgToken::BorderMuted
+                | FgToken::CustomMessageText
+                | FgToken::ThinkingOff => {
+                    dim_tokens[token.index()] = true;
+                }
+                FgToken::Accent
+                | FgToken::BorderAccent
+                | FgToken::CustomMessageLabel
+                | FgToken::MdCode
+                | FgToken::MdListBullet
+                | FgToken::SyntaxType
+                | FgToken::SyntaxNumber
+                | FgToken::ThinkingHigh => {
+                    fg_colors[token.index()] = Some(Color::Indexed(5));
+                }
+                FgToken::Border
+                | FgToken::MdLink
+                | FgToken::SyntaxKeyword
+                | FgToken::ThinkingMinimal
+                | FgToken::ThinkingLow => {
+                    fg_colors[token.index()] = Some(Color::Indexed(4));
+                }
+                FgToken::SyntaxVariable | FgToken::ThinkingMedium => {
+                    fg_colors[token.index()] = Some(Color::Indexed(6));
+                }
+                FgToken::Success
+                | FgToken::MdCodeBlock
+                | FgToken::ToolDiffAdded
+                | FgToken::BashMode
+                | FgToken::SyntaxString => {
+                    fg_colors[token.index()] = Some(Color::Indexed(2));
+                }
+                FgToken::Error | FgToken::ToolDiffRemoved | FgToken::ThinkingMax => {
+                    fg_colors[token.index()] = Some(Color::Indexed(1));
+                }
+                FgToken::Warning | FgToken::MdHeading | FgToken::SyntaxFunction => {
+                    fg_colors[token.index()] = Some(Color::Indexed(3));
+                }
+                FgToken::ThinkingXhigh => {
+                    fg_colors[token.index()] = Some(Color::Indexed(13));
+                }
+            }
+        }
+        Self {
+            name: SYSTEM_THEME_NAME.to_string(),
+            appearance,
+            fg_colors,
+            bg_colors: [None; BgToken::ALL.len()],
+            dim_tokens,
+        }
     }
 
     pub(crate) fn resolve(
@@ -540,6 +621,7 @@ impl Theme {
             appearance,
             fg_colors,
             bg_colors,
+            dim_tokens: [false; FgToken::ALL.len()],
         })
     }
 
@@ -556,7 +638,9 @@ impl Theme {
         if let Some(color) = self.fg_color(token) {
             style = style.fg(color);
         }
-        if matches!(token, FgToken::Dim) && self.fg_color(token).is_none() {
+        if self.dim_tokens[token.index()]
+            || (matches!(token, FgToken::Dim) && self.fg_color(token).is_none())
+        {
             style = style.add_modifier(Modifier::DIM);
         }
         style

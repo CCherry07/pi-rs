@@ -1,0 +1,55 @@
+use serde_json::{Map, Value};
+
+use crate::{DefaultProjectTrust, SettingsDiagnostic, SettingsValues};
+
+/// One immutable settings view used by a runtime generation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingsSnapshot {
+    pub(crate) global: SettingsValues,
+    pub(crate) project: SettingsValues,
+    pub(crate) effective: SettingsValues,
+    pub(crate) raw_global: Map<String, Value>,
+    pub(crate) raw_project: Map<String, Value>,
+    pub(crate) raw_effective: Map<String, Value>,
+    pub(crate) diagnostics: Vec<SettingsDiagnostic>,
+    pub(crate) project_trusted: bool,
+}
+
+impl SettingsSnapshot {
+    pub fn global(&self) -> &SettingsValues {
+        &self.global
+    }
+
+    pub fn project(&self) -> &SettingsValues {
+        &self.project
+    }
+
+    pub fn effective(&self) -> &SettingsValues {
+        &self.effective
+    }
+
+    pub fn raw_global(&self) -> &Map<String, Value> {
+        &self.raw_global
+    }
+
+    pub fn raw_project(&self) -> &Map<String, Value> {
+        &self.raw_project
+    }
+
+    pub fn raw_effective(&self) -> &Map<String, Value> {
+        &self.raw_effective
+    }
+
+    pub fn diagnostics(&self) -> &[SettingsDiagnostic] {
+        &self.diagnostics
+    }
+
+    pub fn project_trusted(&self) -> bool {
+        self.project_trusted
+    }
+
+    /// Project settings never influence the default trust policy.
+    pub fn default_project_trust(&self) -> DefaultProjectTrust {
+        self.global.default_project_trust
+    }
+}

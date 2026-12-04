@@ -1,0 +1,345 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use serde_json::{Map, Value};
+
+use crate::{
+    FeatureSettingsPatch, PackageSource, SessionPreference, SettingsContext, SettingsDiagnostic,
+    SettingsDiagnosticKind, SettingsError, SettingsScope, SettingsSnapshot, UiSettingUpdate,
+    document, store,
+};
+
+const CONFIG_DIRECTORY: &str = ".pi";
+
+#[derive(Default)]
+struct ManagerState {
+    last_valid: HashMap<PathBuf, Map<String, Value>>,
+    diagnostics: Vec<SettingsDiagnostic>,
+}
+
+/// Deep settings Module shared by trust, package, and runtime adapters.
+#[derive(Clone)]
+pub struct SettingsManager {
+    agent_dir: PathBuf,
+    state: Arc<Mutex<ManagerState>>,
+}
+
+impl SettingsManager {
+    pub fn new(agent_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            agent_dir: agent_dir.into(),
+            state: Arc::new(Mutex::new(ManagerState::default())),
+        }
+    }
+
+    pub fn agent_dir(&self) -> &Path {
+        &self.agent_dir
+    }
+
+    /// Reloads both scopes and returns a generation-local immutable snapshot.
+    /// A malformed scope retains that path's last valid document.
+    pub fn load(&self, context: &SettingsContext) -> SettingsSnapshot {
+        let global_path = self.global_path();
+        let (raw_global, mut diagnostics) = self.load_scope(SettingsScope::Global, &global_path);
+        let project_path = self.project_path(&context.cwd);
+        let raw_project = if context.project_trusted {
+            let (document, project_diagnostics) =
+                self.load_scope(SettingsScope::Project, &project_path);
+            diagnostics.extend(project_diagnostics);
+            document
+        } else {
+            Map::new()
+        };
+        let raw_effective = document::deep_merge(&raw_global, &raw_project);
+
+        let global = document::decode_values(
+            &raw_global,
+            Some((SettingsScope::Global, &global_path)),
+            &mut diagnostics,
+        );
+        let project = document::decode_values(
+            &raw_project,
+            context
+                .project_trusted
+                .then_some((SettingsScope::Project, project_path.as_path())),
+            &mut diagnostics,
+        );
+        let mut effective = document::decode_values(&raw_effective, None, &mut diagnostics);
+        effective.default_project_trust = global.default_project_trust;
+
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .diagnostics
+            .extend(diagnostics.iter().cloned());
+
+        SettingsSnapshot {
+            global,
+            project,
+            effective,
+            raw_global,
+            raw_project,
+            raw_effective,
+            diagnostics,
+            project_trusted: context.project_trusted,
+        }
+    }
+
+    /// Persists one session preference while preserving unrelated document fields.
+    pub fn set_session_preference(
+        &self,
+        preference: SessionPreference,
+    ) -> Result<(), SettingsError> {
+        let path = self.global_path();
+        let result = match preference {
+            SessionPreference::SteeringMode(mode) => store::replace_top_level(
+                &path,
+                "steeringMode",
+                serde_json::to_value(mode).expect("queue mode serializes"),
+            ),
+            SessionPreference::FollowUpMode(mode) => store::replace_top_level(
+                &path,
+                "followUpMode",
+                serde_json::to_value(mode).expect("queue mode serializes"),
+            ),
+            SessionPreference::AutoCompaction(enabled) => store::patch_object(
+                &path,
+                "compaction",
+                Map::from_iter([("enabled".into(), Value::Bool(enabled))]),
+            ),
+            SessionPreference::AutoRetry(enabled) => store::patch_object(
+                &path,
+                "retry",
+                Map::from_iter([("enabled".into(), Value::Bool(enabled))]),
+            ),
+        };
+        self.record_write_outcome(SettingsScope::Global, path, result)
+    }
+
+    /// Persists one interactive UI setting while preserving all unrelated JSON fields.
+    pub fn set_ui_setting(&self, update: UiSettingUpdate) -> Result<(), SettingsError> {
+        let path = self.global_path();
+        let result = match update {
+            UiSettingUpdate::Theme(theme) => {
+                store::set_or_remove_top_level(&path, "theme", theme.map(Value::String))
+            }
+            UiSettingUpdate::HideThinkingBlock(hidden) => {
+                store::replace_top_level(&path, "hideThinkingBlock", Value::Bool(hidden))
+            }
+            UiSettingUpdate::OutputPad(pad) => {
+                store::replace_top_level(&path, "outputPad", Value::from(u64::from(pad.min(1))))
+            }
+            UiSettingUpdate::EnabledModels(models) => store::set_or_remove_top_level(
+                &path,
+                "enabledModels",
+                models.map(|items| Value::Array(items.into_iter().map(Value::String).collect())),
+            ),
+            UiSettingUpdate::DefaultThinkingLevel(level) => store::replace_top_level(
+                &path,
+                "defaultThinkingLevel",
+                serde_json::to_value(level).expect("thinking level serializes"),
+            ),
+            UiSettingUpdate::ModelThinkingLevel { model_key, level } => {
+                store::set_or_remove_nested_field(
+                    &path,
+                    "modelThinkingLevels",
+                    &model_key,
+                    level.map(|level| {
+                        serde_json::to_value(level).expect("thinking level serializes")
+                    }),
+                )
+            }
+            UiSettingUpdate::ShowImages(enabled) => store::patch_object(
+                &path,
+                "terminal",
+                Map::from_iter([("showImages".into(), Value::Bool(enabled))]),
+            ),
+            UiSettingUpdate::AutoResizeImages(enabled) => store::patch_object(
+                &path,
+                "images",
+                Map::from_iter([("autoResize".into(), Value::Bool(enabled))]),
+            ),
+            UiSettingUpdate::BlockImages(blocked) => store::patch_object(
+                &path,
+                "images",
+                Map::from_iter([("blockImages".into(), Value::Bool(blocked))]),
+            ),
+            UiSettingUpdate::EnableSkillCommands(enabled) => {
+                store::replace_top_level(&path, "enableSkillCommands", Value::Bool(enabled))
+            }
+            UiSettingUpdate::DefaultProjectTrust(trust) => store::replace_top_level(
+                &path,
+                "defaultProjectTrust",
+                Value::String(trust.as_str().into()),
+            ),
+            UiSettingUpdate::Transport(transport) => store::replace_top_level(
+                &path,
+                "transport",
+                Value::String(transport.as_str().into()),
+            ),
+            UiSettingUpdate::SteeringMode(mode) => store::replace_top_level(
+                &path,
+                "steeringMode",
+                serde_json::to_value(mode).expect("queue mode serializes"),
+            ),
+            UiSettingUpdate::FollowUpMode(mode) => store::replace_top_level(
+                &path,
+                "followUpMode",
+                serde_json::to_value(mode).expect("queue mode serializes"),
+            ),
+            UiSettingUpdate::AutoCompaction(enabled) => store::patch_object(
+                &path,
+                "compaction",
+                Map::from_iter([("enabled".into(), Value::Bool(enabled))]),
+            ),
+        };
+        self.record_write_outcome(SettingsScope::Global, path, result)
+    }
+
+    /// Replaces the configured package list in one scope. The write is locked,
+    /// based on the latest disk document, and preserves every unrelated field.
+    pub fn replace_packages(
+        &self,
+        context: &SettingsContext,
+        scope: SettingsScope,
+        packages: &[PackageSource],
+    ) -> Result<SettingsSnapshot, SettingsError> {
+        let path = self.authorized_scope_path(context, scope)?;
+        let value = serde_json::to_value(packages).map_err(|error| SettingsError::Encode {
+            path: path.clone(),
+            message: error.to_string(),
+        })?;
+        let result = store::replace_top_level(&path, "packages", value);
+        self.record_write_outcome(scope, path, result)?;
+        Ok(self.load(context))
+    }
+
+    /// Patches individual feature flags in one scope under the settings file lock.
+    /// Unknown features, unedited flags and all other settings survive the write.
+    pub fn patch_features(
+        &self,
+        context: &SettingsContext,
+        scope: SettingsScope,
+        patch: FeatureSettingsPatch,
+    ) -> Result<SettingsSnapshot, SettingsError> {
+        let path = self.authorized_scope_path(context, scope)?;
+        if patch == FeatureSettingsPatch::default() {
+            return Ok(self.load(context));
+        }
+        let value = serde_json::to_value(patch).map_err(|error| SettingsError::Encode {
+            path: path.clone(),
+            message: error.to_string(),
+        })?;
+        let Value::Object(fields) = value else {
+            unreachable!("feature patches serialize as objects");
+        };
+        let result = store::patch_object(&path, "features", fields);
+        self.record_write_outcome(scope, path, result)?;
+        Ok(self.load(context))
+    }
+
+    pub fn drain_errors(&self) -> Vec<SettingsDiagnostic> {
+        std::mem::take(
+            &mut self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .diagnostics,
+        )
+    }
+
+    fn authorized_scope_path(
+        &self,
+        context: &SettingsContext,
+        scope: SettingsScope,
+    ) -> Result<PathBuf, SettingsError> {
+        match scope {
+            SettingsScope::Global => Ok(self.global_path()),
+            SettingsScope::Project if context.project_trusted => {
+                Ok(self.project_path(&context.cwd))
+            }
+            SettingsScope::Project => Err(SettingsError::ProjectNotTrusted),
+        }
+    }
+
+    fn record_write_outcome(
+        &self,
+        scope: SettingsScope,
+        path: PathBuf,
+        result: Result<Map<String, Value>, SettingsError>,
+    ) -> Result<(), SettingsError> {
+        match result {
+            Ok(document) => {
+                self.state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .last_valid
+                    .insert(path, document);
+                Ok(())
+            }
+            Err(error) => {
+                self.record_write_error(scope, &path, &error);
+                Err(error)
+            }
+        }
+    }
+
+    fn load_scope(
+        &self,
+        scope: SettingsScope,
+        path: &Path,
+    ) -> (Map<String, Value>, Vec<SettingsDiagnostic>) {
+        match document::read(path) {
+            Ok(document) => {
+                self.state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .last_valid
+                    .insert(path.to_path_buf(), document.clone());
+                (document, Vec::new())
+            }
+            Err(error) => {
+                let diagnostic = SettingsDiagnostic {
+                    scope,
+                    path: path.to_path_buf(),
+                    kind: match error {
+                        SettingsError::InvalidDocument { .. } => SettingsDiagnosticKind::Parse,
+                        _ => SettingsDiagnosticKind::Read,
+                    },
+                    message: error.to_string(),
+                };
+                let fallback = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .last_valid
+                    .get(path)
+                    .cloned()
+                    .unwrap_or_default();
+                (fallback, vec![diagnostic])
+            }
+        }
+    }
+
+    fn record_write_error(&self, scope: SettingsScope, path: &Path, error: &SettingsError) {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .diagnostics
+            .push(SettingsDiagnostic {
+                scope,
+                path: path.to_path_buf(),
+                kind: SettingsDiagnosticKind::Write,
+                message: error.to_string(),
+            });
+    }
+
+    fn global_path(&self) -> PathBuf {
+        self.agent_dir.join("settings.json")
+    }
+
+    fn project_path(&self, cwd: &Path) -> PathBuf {
+        cwd.join(CONFIG_DIRECTORY).join("settings.json")
+    }
+}

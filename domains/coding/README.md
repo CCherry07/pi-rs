@@ -30,22 +30,33 @@ let session = pi.sessions()
 
 ## Internal responsibilities
 
-- `generation`: complete generation preparation, trust gates, context binding and staged
-  product activation/rollback.
-- `composition`: plugin selection and registration order, cross-plugin wiring, memory
-  preparation and default/extension tool activation policy.
-- `configuration`: settings and explicit-selection adapters into domain-owned options; no
-  resource discovery or plugin activation.
-- `runtime_inventory`: labels for resolved JavaScript sources and loaded configured native plugins.
+- `host`: product entry points (`Pi`, `Config`), runtime feature ceilings and `/features`,
+  project trust policy/persistence (`host::trust`), and pure settings-to-domain option
+  adapters (`GenerationSettings`).
+- `auth`: locked `auth.json` storage, canonical provider environment resolution, OAuth token
+  refresh, JavaScript extension OAuth hooks, and non-session auth inspection (`check_auth`).
+- `providers`: built-in provider registration, live OpenRouter/Radius catalog refresh, and
+  dynamic extension provider overlays.
+- `mcp`: MCP client credential snapshots, session-keyed transport supervision, dynamic MCP
+  server mutations, and generation-scoped MCP plugin preparation.
+- `prompt`: system-prompt section rendering, project context (`AGENTS.md`/`CLAUDE.md`) and
+  append-prompt discovery, and workspace prompt hooks.
+- `generation`: candidate generation orchestration (`ProductSessionFactory`), staged product
+  activation/rollback, declarative built-in tool/feature composition, runtime inventory
+  labels, and multimodal tool-result image conversion.
+- `session`: Coding local shell execution (`CodingShellExecutor`) and summary compaction
+  policy (`CodingCompactionPolicy`).
 
 Runtime and session registration share one borrowed `GenerationComponents` view of already-prepared
-native/JavaScript/MCP/memory/subagent components. It carries no credentials, configuration or
-activation state. Runtime capabilities and overlays remain explicit inputs; built-in provider
-preparation owns the shared transport and keeps test credential overrides out of the runtime seam.
+native/JavaScript/MCP/memory/subagent components, while `GenerationSettings` keeps per-generation
+resolved settings and diagnostics out of caller-owned `Config`. `GenerationComponents` carries no
+credentials, configuration or activation state. Runtime capabilities and overlays remain explicit
+inputs; built-in provider preparation owns the shared transport and keeps test credential overrides
+out of the runtime seam.
 
-These modules are private. `Pi`, `Config`, and `ProductSessionFactory` moved from `pi-sdk`
-to `pi-coding`; managed-session operations retain their existing behavior. Configuration/registration tests live beside their owners; factory tests focus
-on lifecycle, trust and transactional preparation.
+These subsystems are private. `Pi`, `Config`, and `ProductSessionFactory` live in `pi-coding`;
+managed-session operations retain their existing behavior. Subsystem unit tests live beside their
+owners; factory and integration tests focus on lifecycle, trust and transactional preparation.
 
 ## Runtime features
 
@@ -134,7 +145,7 @@ the unified plugin lifecycle.
 
 `session::CodingShellExecutor` supplies local shell execution and configured defaults;
 `session::CodingCompactionPolicy` supplies Coding summary prompts and file-operation tracking.
-`composition` chooses the private `prompt::CodingSystemPrompt` adapter; `prompt` and `resources`
-own Coding prompt assembly and project-context rules within this crate. Generic sessions do not
+`generation::composition` chooses the private `prompt::CodingSystemPrompt` adapter; `prompt`
+owns Coding prompt assembly and project-context rules within this crate. Generic sessions do not
 select these policies implicitly. `settings/` remains the independent `pi-settings` crate shared
 with CLI and JS package management; it preserves the existing settings API and file format.

@@ -205,10 +205,14 @@ impl HistoryFixture {
     }
 
     fn host(&self) -> Pi {
-        let mut config = Config::new(
-            self.root.path().to_path_buf(),
-            self.root.path().join("agent"),
-        );
+        let agent_dir = self.root.path().join("agent");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        std::fs::write(
+            agent_dir.join("settings.json"),
+            r#"{"retry":{"enabled":false}}"#,
+        )
+        .unwrap();
+        let mut config = Config::new(self.root.path().to_path_buf(), agent_dir);
         config.base_url = self.base_url.clone();
         config.provider = "history-fixture".to_string();
         config.api_key = Some("fixture-key".to_string());
@@ -217,7 +221,6 @@ impl HistoryFixture {
         config.trust_override = Some(true);
         config.discover_extensions = false;
         config.load_mcp_config = false;
-        config.runtime_settings.retry.enabled = false;
         Pi::builder(config).build().unwrap()
     }
 

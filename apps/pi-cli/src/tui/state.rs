@@ -265,6 +265,7 @@ pub(in crate::tui) struct App {
     pub(in crate::tui) scoped_models_picker: settings_view::ScopedModelsPicker,
     pub(in crate::tui) last_transcript_area: Cell<Rect>,
     pub(in crate::tui) appearance: Cell<TerminalAppearance>,
+    pub(in crate::tui) has_terminal_background: Cell<bool>,
     pub(in crate::tui) animation_frame: usize,
     pub(in crate::tui) scroll_from_bottom: usize,
     pub(in crate::tui) scroll_input: ScrollInputNormalizer,
@@ -437,6 +438,7 @@ impl App {
             scoped_models_picker: settings_view::ScopedModelsPicker::default(),
             last_transcript_area: Cell::new(Rect::default()),
             appearance: Cell::new(TerminalAppearance::Dark),
+            has_terminal_background: Cell::new(true),
             animation_frame: 0,
             scroll_from_bottom: 0,
             scroll_input: ScrollInputNormalizer::for_terminal(),
@@ -460,6 +462,7 @@ impl App {
     ) {
         let extension_surface = std::mem::take(&mut self.extension_surface);
         let tools_expanded = self.tools_expanded;
+        let has_terminal_background = self.has_terminal_background.get();
         let mut next = app_for_session(
             session,
             snapshot,
@@ -470,6 +473,7 @@ impl App {
         next.extension_surface = extension_surface;
         next.async_edit_previews = true;
         next.tools_expanded = tools_expanded;
+        next.has_terminal_background.set(has_terminal_background);
 
         match scope {
             SessionRebindScope::Replacement {
@@ -508,7 +512,35 @@ impl App {
         if let Some(theme) = &self.theme_override {
             return Arc::clone(theme);
         }
+        if !self.has_terminal_background.get() {
+            return Arc::new(theme::Theme::system_ansi(appearance));
+        }
         Arc::new(theme::Theme::system(appearance))
+    }
+
+    pub(crate) fn effective_appearance(&self) -> TerminalAppearance {
+        self.theme_override
+            .as_ref()
+            .map_or_else(|| self.appearance.get(), |theme| theme.appearance)
+    }
+
+    pub(crate) fn effective_markdown_appearance(
+        &self,
+        fallback_appearance: TerminalAppearance,
+    ) -> crate::markdown::Appearance {
+        if let Some(theme) = &self.theme_override {
+            return match theme.appearance {
+                TerminalAppearance::Light => crate::markdown::Appearance::Light,
+                TerminalAppearance::Dark => crate::markdown::Appearance::Dark,
+            };
+        }
+        if !self.has_terminal_background.get() {
+            return crate::markdown::Appearance::Ansi;
+        }
+        match fallback_appearance {
+            TerminalAppearance::Light => crate::markdown::Appearance::Light,
+            TerminalAppearance::Dark => crate::markdown::Appearance::Dark,
+        }
     }
 
     pub(crate) fn set_theme_by_name(&mut self, name: &str, appearance: TerminalAppearance) {
@@ -526,7 +558,6 @@ impl App {
                 self.ui_settings.project_trusted,
                 &self.ui_settings.extra_themes,
             );
-            self.appearance.set(resolved.appearance);
             self.ui_settings.theme_name = resolved.name.clone();
             self.theme_override = Some(Arc::new(resolved));
         }

@@ -134,6 +134,7 @@ async fn run_loop(
     interactive_requests: InteractiveRequestReceivers,
     agent_dir: PathBuf,
 ) -> Result<(), String> {
+    let detected_palette = palette;
     let InteractiveRequestReceivers {
         project_trust: mut trust_requests,
         plugin_surface: mut surface_requests,
@@ -154,8 +155,10 @@ async fn run_loop(
         observation.snapshot(),
         &agent_dir,
         project_trusted,
-        palette.terminal_appearance,
+        detected_palette.terminal_appearance,
     );
+    app.has_terminal_background
+        .set(detected_palette.has_background());
     app.epoch = observation.version().epoch;
     app.async_edit_previews = true;
     let (effect_sender, mut effect_receiver) = tokio::sync::mpsc::unbounded_channel();
@@ -299,7 +302,7 @@ async fn run_loop(
                         &snapshot,
                         &agent_dir,
                         project_trusted,
-                        palette.terminal_appearance,
+                        detected_palette.terminal_appearance,
                         SessionRebindScope::Replacement {
                             epoch: version.epoch,
                             status_override: generation_status_override.take(),
@@ -313,7 +316,7 @@ async fn run_loop(
                         &snapshot,
                         &agent_dir,
                         project_trusted,
-                        palette.terminal_appearance,
+                        detected_palette.terminal_appearance,
                         SessionRebindScope::LagRecovery,
                     );
                 }
@@ -330,7 +333,7 @@ async fn run_loop(
                         &session.snapshot(),
                         &agent_dir,
                         project_trusted,
-                        palette.terminal_appearance,
+                        detected_palette.terminal_appearance,
                         SessionRebindScope::TranscriptRefresh,
                     );
                 } else if current_epoch {
@@ -450,11 +453,12 @@ async fn run_loop(
                                 extensions::host::set_title(&title)?;
                             }
                             pi_plugin::UiProductCommand::Theme { name } => {
-                                if let Some(next) = extensions::host::theme(&name) {
+                                if name.trim().eq_ignore_ascii_case(theme::SYSTEM_THEME_NAME) {
+                                    palette = detected_palette;
+                                } else if let Some(next) = extensions::host::theme(&name) {
                                     palette = next;
                                 }
-                                app.set_theme_by_name(&name, palette.terminal_appearance);
-                                palette.terminal_appearance = app.appearance.get();
+                                app.set_theme_by_name(&name, detected_palette.terminal_appearance);
                             }
                             pi_plugin::UiProductCommand::Progress { active } => {
                                 terminal.set_progress(&owner, active)?;

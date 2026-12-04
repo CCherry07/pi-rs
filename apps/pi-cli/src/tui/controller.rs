@@ -633,7 +633,7 @@ fn handle_transcript_click(app: &mut App, column: u16, row: u16) {
         return;
     }
     let gutter = horizontal_gutter(area.width);
-    let layout = cached_transcript_layout(app, area.width, gutter, app.appearance.get());
+    let layout = cached_transcript_layout(app, area.width, gutter, app.effective_appearance());
     let viewport = usize::from(area.height);
     let max_scroll = layout.line_count.saturating_sub(viewport);
     let from_bottom = app.scroll_from_bottom.min(max_scroll);

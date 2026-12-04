@@ -19,6 +19,10 @@ const CODE_BLOCK_HORIZONTAL_PADDING: &str = "  ";
 pub enum Appearance {
     Light,
     Dark,
+    /// Terminal did not report a background color: use `Color::Reset` body text,
+    /// `Modifier::DIM` secondary hierarchy, ANSI 16 token slots, and no opaque
+    /// RGB card fill so output stays readable on both light and dark profiles.
+    Ansi,
 }
 
 /// Semantic Markdown theme shared by every rendered node.
@@ -41,20 +45,33 @@ impl MarkdownTheme {
     /// Ratatui has no alpha channel, so the colors are pre-composited here and
     /// kept close to the surrounding transcript instead of forming a heavy panel.
     pub const fn code_background(self) -> Color {
-        self.inset()
+        match self.code_background_opt() {
+            Some(color) => color,
+            None => Color::Reset,
+        }
+    }
+
+    pub const fn code_background_opt(self) -> Option<Color> {
+        match self.appearance {
+            Appearance::Light => Some(Color::Rgb(242, 242, 244)),
+            Appearance::Dark => Some(Color::Rgb(31, 31, 33)),
+            Appearance::Ansi => None,
+        }
     }
 
     const fn text(self) -> Color {
         match self.appearance {
             Appearance::Light => Color::Rgb(29, 29, 31),
             Appearance::Dark => Color::Rgb(245, 245, 247),
+            Appearance::Ansi => Color::Reset,
         }
     }
 
-    const fn secondary(self) -> Color {
+    fn secondary_style(self) -> Style {
         match self.appearance {
-            Appearance::Light => Color::Rgb(81, 81, 84),
-            Appearance::Dark => Color::Rgb(199, 199, 204),
+            Appearance::Light => Style::default().fg(Color::Rgb(81, 81, 84)),
+            Appearance::Dark => Style::default().fg(Color::Rgb(199, 199, 204)),
+            Appearance::Ansi => Style::default().add_modifier(Modifier::DIM),
         }
     }
 
@@ -62,13 +79,22 @@ impl MarkdownTheme {
         match self.appearance {
             Appearance::Light => Color::Rgb(125, 125, 130),
             Appearance::Dark => Color::Rgb(142, 142, 147),
+            Appearance::Ansi => Color::Reset,
         }
     }
 
-    const fn ghost(self) -> Color {
+    fn tertiary_style(self) -> Style {
         match self.appearance {
-            Appearance::Light => Color::Rgb(166, 166, 171),
-            Appearance::Dark => Color::Rgb(99, 99, 102),
+            Appearance::Ansi => Style::default().add_modifier(Modifier::DIM),
+            _ => Style::default().fg(self.tertiary()),
+        }
+    }
+
+    fn ghost_style(self) -> Style {
+        match self.appearance {
+            Appearance::Light => Style::default().fg(Color::Rgb(166, 166, 171)),
+            Appearance::Dark => Style::default().fg(Color::Rgb(99, 99, 102)),
+            Appearance::Ansi => Style::default().add_modifier(Modifier::DIM),
         }
     }
 
@@ -78,22 +104,17 @@ impl MarkdownTheme {
             Appearance::Light => Color::Rgb(229, 229, 231),
             // Original: white at .09 over #171719.
             Appearance::Dark => Color::Rgb(44, 44, 46),
+            Appearance::Ansi => Color::Reset,
         }
     }
 
-    const fn inset(self) -> Color {
-        match self.appearance {
-            Appearance::Light => Color::Rgb(242, 242, 244),
-            Appearance::Dark => Color::Rgb(31, 31, 33),
-        }
-    }
-
-    const fn overlay(self) -> Color {
+    const fn overlay(self) -> Option<Color> {
         match self.appearance {
             // Original: hsla(240°, 5%, 10%, .055) over #f7f7f9.
-            Appearance::Light => Color::Rgb(235, 235, 237),
+            Appearance::Light => Some(Color::Rgb(235, 235, 237)),
             // Original: white at .07 over #171719.
-            Appearance::Dark => Color::Rgb(39, 39, 41),
+            Appearance::Dark => Some(Color::Rgb(39, 39, 41)),
+            Appearance::Ansi => None,
         }
     }
 
@@ -101,6 +122,7 @@ impl MarkdownTheme {
         match self.appearance {
             Appearance::Light => Color::Rgb(0, 113, 164),
             Appearance::Dark => Color::Rgb(100, 210, 255),
+            Appearance::Ansi => Color::Indexed(5),
         }
     }
 
@@ -108,6 +130,7 @@ impl MarkdownTheme {
         match self.appearance {
             Appearance::Light => Color::Rgb(0, 122, 255),
             Appearance::Dark => Color::Rgb(10, 132, 255),
+            Appearance::Ansi => Color::Indexed(4),
         }
     }
 
@@ -115,6 +138,7 @@ impl MarkdownTheme {
         match self.appearance {
             Appearance::Light => Color::Rgb(36, 138, 61),
             Appearance::Dark => Color::Rgb(48, 209, 88),
+            Appearance::Ansi => Color::Indexed(2),
         }
     }
 
@@ -122,6 +146,7 @@ impl MarkdownTheme {
         match self.appearance {
             Appearance::Light => Color::Rgb(215, 0, 21),
             Appearance::Dark => Color::Rgb(255, 69, 58),
+            Appearance::Ansi => Color::Indexed(1),
         }
     }
 
@@ -129,39 +154,64 @@ impl MarkdownTheme {
         match kind {
             AlertKind::Note => self.accent(),
             AlertKind::Tip => self.added(),
-            AlertKind::Important => self.token(TokenClass::Keyword),
-            AlertKind::Warning => self.token(TokenClass::Literal),
+            AlertKind::Important => match self.appearance {
+                Appearance::Light => Color::Rgb(154, 75, 146),
+                Appearance::Dark => Color::Rgb(201, 139, 192),
+                Appearance::Ansi => Color::Indexed(5),
+            },
+            AlertKind::Warning => match self.appearance {
+                Appearance::Light => Color::Rgb(154, 96, 25),
+                Appearance::Dark => Color::Rgb(217, 160, 91),
+                Appearance::Ansi => Color::Indexed(3),
+            },
             AlertKind::Caution => self.removed(),
         }
     }
 
-    fn token(self, class: TokenClass) -> Color {
+    fn token_style(self, class: TokenClass) -> Style {
         match (self.appearance, class) {
-            (Appearance::Light, TokenClass::Keyword) => Color::Rgb(154, 75, 146),
-            (Appearance::Dark, TokenClass::Keyword) => Color::Rgb(201, 139, 192),
+            (Appearance::Light, TokenClass::Keyword) => {
+                Style::default().fg(Color::Rgb(154, 75, 146))
+            }
+            (Appearance::Dark, TokenClass::Keyword) => {
+                Style::default().fg(Color::Rgb(201, 139, 192))
+            }
+            (Appearance::Ansi, TokenClass::Keyword) => Style::default().fg(Color::Indexed(4)),
             (Appearance::Light, TokenClass::Literal | TokenClass::Number) => {
-                Color::Rgb(154, 96, 25)
+                Style::default().fg(Color::Rgb(154, 96, 25))
             }
             (Appearance::Dark, TokenClass::Literal | TokenClass::Number) => {
-                Color::Rgb(217, 160, 91)
+                Style::default().fg(Color::Rgb(217, 160, 91))
             }
-            (Appearance::Light, TokenClass::String) => Color::Rgb(63, 122, 54),
-            (Appearance::Dark, TokenClass::String) => Color::Rgb(148, 192, 138),
-            (_, TokenClass::Comment) => self.ghost(),
+            (Appearance::Ansi, TokenClass::Literal | TokenClass::Number) => {
+                Style::default().fg(Color::Indexed(5))
+            }
+            (Appearance::Light, TokenClass::String) => Style::default().fg(Color::Rgb(63, 122, 54)),
+            (Appearance::Dark, TokenClass::String) => {
+                Style::default().fg(Color::Rgb(148, 192, 138))
+            }
+            (Appearance::Ansi, TokenClass::String) => Style::default().fg(Color::Indexed(2)),
+            (_, TokenClass::Comment) => self.ghost_style(),
             (Appearance::Light, TokenClass::Type | TokenClass::Function) => {
-                Color::Rgb(47, 102, 144)
+                Style::default().fg(Color::Rgb(47, 102, 144))
             }
             (Appearance::Dark, TokenClass::Type | TokenClass::Function) => {
-                Color::Rgb(143, 184, 217)
+                Style::default().fg(Color::Rgb(143, 184, 217))
             }
-            (_, TokenClass::Meta) => self.tertiary(),
-            (_, TokenClass::Added) => self.added(),
-            (_, TokenClass::Removed) => self.removed(),
+            (Appearance::Ansi, TokenClass::Type | TokenClass::Function) => {
+                Style::default().fg(Color::Indexed(6))
+            }
+            (_, TokenClass::Meta) => self.tertiary_style(),
+            (_, TokenClass::Added) => Style::default().fg(self.added()),
+            (_, TokenClass::Removed) => Style::default().fg(self.removed()),
         }
     }
 
     fn body(self) -> Style {
-        Style::default().fg(self.text())
+        match self.appearance {
+            Appearance::Ansi => Style::default(),
+            _ => Style::default().fg(self.text()),
+        }
     }
 
     fn heading(self, _level: u8) -> Style {
@@ -171,7 +221,11 @@ impl MarkdownTheme {
     }
 
     fn table_header(self) -> Style {
-        self.body().bg(self.overlay()).add_modifier(Modifier::BOLD)
+        let style = self.body().add_modifier(Modifier::BOLD);
+        match self.overlay() {
+            Some(bg) => style.bg(bg),
+            None => style,
+        }
     }
 
     fn table_cell(self) -> Style {
@@ -179,7 +233,10 @@ impl MarkdownTheme {
     }
 
     fn table_border(self) -> Style {
-        Style::default().fg(self.border())
+        match self.appearance {
+            Appearance::Ansi => Style::default().add_modifier(Modifier::DIM),
+            _ => Style::default().fg(self.border()),
+        }
     }
 }
 
@@ -315,10 +372,10 @@ impl Renderer {
                 (None, None) => format!("{STATUS_DOT} "),
             };
             let prefix_width = marker_width.max(UnicodeWidthStr::width(marker.as_str()));
-            let marker_color = match item.task {
-                Some(true) => self.theme.accent(),
-                Some(false) => self.theme.border(),
-                None => self.theme.tertiary(),
+            let marker_style = match item.task {
+                Some(true) => Style::default().fg(self.theme.accent()),
+                Some(false) => self.theme.table_border(),
+                None => self.theme.tertiary_style(),
             };
             let mut nested = Renderer::new(self.theme);
             nested.render_blocks(&item.blocks.iter().collect::<Vec<_>>());
@@ -331,8 +388,7 @@ impl Renderer {
                 } else {
                     " ".repeat(prefix_width)
                 };
-                line.spans
-                    .insert(0, Span::styled(prefix, Style::default().fg(marker_color)));
+                line.spans.insert(0, Span::styled(prefix, marker_style));
                 lines.push(line);
             }
         }
@@ -340,7 +396,11 @@ impl Renderer {
     }
 
     fn render_code(&self, language: Option<&str>, code: &str) -> Vec<Line<'static>> {
-        let background = self.theme.code_background();
+        let line_style = self
+            .theme
+            .code_background_opt()
+            .map_or_else(Style::default, |bg| Style::default().bg(bg));
+        let secondary = self.theme.secondary_style();
         let mut lines = Vec::new();
         if let Some(language) = language.filter(|language| !language.is_empty()) {
             lines.push(
@@ -349,11 +409,9 @@ impl Renderer {
                         "{CODE_BLOCK_HORIZONTAL_PADDING}{}{CODE_BLOCK_HORIZONTAL_PADDING}",
                         language.to_ascii_lowercase()
                     ),
-                    Style::default()
-                        .fg(self.theme.ghost())
-                        .add_modifier(Modifier::BOLD),
+                    self.theme.ghost_style().add_modifier(Modifier::BOLD),
                 ))
-                .style(Style::default().bg(background)),
+                .style(line_style),
             );
         }
         let language = language.and_then(highlight::lang_for_tag);
@@ -364,35 +422,26 @@ impl Renderer {
                 .and_then(|lines| lines.get(line_index))
                 .map(Vec::as_slice)
                 .unwrap_or_default();
-            let mut spans = vec![Span::styled(
-                CODE_BLOCK_HORIZONTAL_PADDING,
-                Style::default().fg(self.theme.secondary()),
-            )];
+            let mut spans = vec![Span::styled(CODE_BLOCK_HORIZONTAL_PADDING, secondary)];
             let mut cursor = 0usize;
             for token in tokens {
                 if cursor < token.range.start {
                     spans.push(Span::styled(
                         text[cursor..token.range.start].to_owned(),
-                        Style::default().fg(self.theme.secondary()),
+                        secondary,
                     ));
                 }
                 spans.push(Span::styled(
                     text[token.range.clone()].to_owned(),
-                    Style::default().fg(self.theme.token(token.class)),
+                    self.theme.token_style(token.class),
                 ));
                 cursor = token.range.end;
             }
             if cursor < text.len() || spans.is_empty() {
-                spans.push(Span::styled(
-                    text[cursor..].to_owned(),
-                    Style::default().fg(self.theme.secondary()),
-                ));
+                spans.push(Span::styled(text[cursor..].to_owned(), secondary));
             }
-            spans.push(Span::styled(
-                CODE_BLOCK_HORIZONTAL_PADDING,
-                Style::default().fg(self.theme.secondary()),
-            ));
-            lines.push(Line::from(spans).style(Style::default().bg(background)));
+            spans.push(Span::styled(CODE_BLOCK_HORIZONTAL_PADDING, secondary));
+            lines.push(Line::from(spans).style(line_style));
         }
         lines
     }
@@ -478,9 +527,12 @@ fn inline_style(style: &InlineStyle, base: Style, theme: MarkdownTheme) -> Style
         result = result.add_modifier(Modifier::CROSSED_OUT);
     }
     if style.link.is_some() {
-        result = result
-            .underline_color(theme.tertiary())
-            .add_modifier(Modifier::UNDERLINED);
+        result = match theme.appearance {
+            Appearance::Ansi => result.fg(theme.accent()).add_modifier(Modifier::UNDERLINED),
+            _ => result
+                .underline_color(theme.tertiary())
+                .add_modifier(Modifier::UNDERLINED),
+        };
     }
     if style.code {
         result = result.fg(theme.inline_code_text());
@@ -492,7 +544,7 @@ fn image_line(_url: &str, alt: &str, theme: MarkdownTheme) -> Line<'static> {
     let label = if alt.trim().is_empty() { "image" } else { alt };
     Line::from(Span::styled(
         format!("[image] {label}"),
-        Style::default().fg(theme.ghost()),
+        theme.ghost_style(),
     ))
 }
 

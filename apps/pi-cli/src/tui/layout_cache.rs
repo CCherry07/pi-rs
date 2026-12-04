@@ -46,6 +46,7 @@ struct TranscriptLayoutKey {
     width: u16,
     gutter: u16,
     appearance: TerminalAppearance,
+    markdown_appearance: crate::markdown::Appearance,
     working_elapsed_width: usize,
     tools_expanded: bool,
     hide_thinking: bool,
@@ -77,6 +78,7 @@ fn render_transcript_block(
     item: &TranscriptItem,
     width: u16,
     appearance: TerminalAppearance,
+    markdown_appearance: crate::markdown::Appearance,
     working_elapsed_seconds: u64,
 ) -> Option<CachedTranscriptBlock> {
     let rendered = app.extension_surface.transcript_lines(index);
@@ -144,6 +146,7 @@ fn render_transcript_block(
             item,
             width,
             appearance,
+            markdown_appearance,
             &theme,
             working_elapsed_seconds,
         );
@@ -219,11 +222,17 @@ pub(in crate::tui) fn cached_transcript_layout(
         && (app.working_started_at.is_some()
             || app.awaiting_assistant
             || app.status == "Working...");
+    let appearance = app
+        .theme_override
+        .as_ref()
+        .map_or(appearance, |theme| theme.appearance);
+    let markdown_appearance = app.effective_markdown_appearance(appearance);
     let working_elapsed_seconds = app.working_elapsed_seconds();
     let key = TranscriptLayoutKey {
         width,
         gutter,
         appearance,
+        markdown_appearance,
         working_elapsed_width: format_elapsed_compact(working_elapsed_seconds).len(),
         tools_expanded: app.tools_expanded,
         hide_thinking: app.hide_thinking_block,
@@ -266,6 +275,7 @@ pub(in crate::tui) fn cached_transcript_layout(
                             current,
                             width,
                             appearance,
+                            markdown_appearance,
                             working_elapsed_seconds,
                         );
                         entry.items[index].source.clone_from(current);
@@ -278,6 +288,7 @@ pub(in crate::tui) fn cached_transcript_layout(
                         current,
                         width,
                         appearance,
+                        markdown_appearance,
                         working_elapsed_seconds,
                     );
                     entry.items.push(CachedTranscriptItemRender {
@@ -300,6 +311,7 @@ pub(in crate::tui) fn cached_transcript_layout(
                         &placeholder,
                         width,
                         appearance,
+                        markdown_appearance,
                         working_elapsed_seconds,
                     )
                 })
@@ -323,6 +335,7 @@ pub(in crate::tui) fn cached_transcript_layout(
             current,
             width,
             appearance,
+            markdown_appearance,
             working_elapsed_seconds,
         );
         items.push(CachedTranscriptItemRender {
@@ -344,6 +357,7 @@ pub(in crate::tui) fn cached_transcript_layout(
                 &placeholder,
                 width,
                 appearance,
+                markdown_appearance,
                 working_elapsed_seconds,
             )
         })
@@ -365,7 +379,8 @@ pub(in crate::tui) fn cached_transcript_layout(
 }
 
 pub(in crate::tui) fn desired_transcript_height(app: &App, width: u16, gutter: u16) -> u16 {
-    let height = cached_transcript_layout(app, width, gutter, app.appearance.get()).line_count;
+    let height =
+        cached_transcript_layout(app, width, gutter, app.effective_appearance()).line_count;
     u16::try_from(height).unwrap_or(u16::MAX)
 }
 

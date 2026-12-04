@@ -155,6 +155,7 @@ pub(crate) mod bench_support {
                 scoped_models_picker: settings_view::ScopedModelsPicker::default(),
                 last_transcript_area: Cell::new(Rect::default()),
                 appearance: Cell::new(palette.terminal_appearance),
+                has_terminal_background: Cell::new(palette.has_background()),
                 animation_frame: 0,
                 scroll_from_bottom: 0,
                 scroll_input: ScrollInputNormalizer::with_events_per_tick(1),

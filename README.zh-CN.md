@@ -510,7 +510,7 @@ Agent 状态。Manager 会选择准确的 host target、保留声明顺序、校
 | `plugins/features/pi-plugin-mcp`           | MCP 客户端与工具、本地配置管理和 `/mcp` 命令                                 |
 | `crates/pi-telemetry`                      | 强类型 Provider/harness span schema 与 sink adapter                          |
 | `crates/pi-provider`                       | Provider-neutral HTTP transport 与 SSE                                       |
-| `domains/coding/src/{prompt,resources}.rs` | Coding 内部的系统 prompt 组装与项目上下文发现                                |
+| `domains/coding/src/prompt`                | Coding 内部的系统 prompt 组装与项目上下文发现                                |
 | `domains/coding/settings`                  | 独立的 Coding 设置格式与持久化 crate（`pi-settings`）                        |
 | `apps/pi-cli/src/markdown`                 | TUI 所有的 Markdown 解析、streaming mend、语法高亮和 Ratatui 渲染            |
 | `crates/pi-plugin-macros`                  | 静态与 native 插件过程宏                                                     |

@@ -57,9 +57,6 @@ pub(in crate::tui) fn theme(name: &str) -> Option<super::super::UiPalette> {
             255, 255, 255,
         )))),
         "dark" => Some(UiPalette::from_background(Some(RgbColor::new(0, 0, 0)))),
-        "system" => Some(UiPalette::from_background(
-            super::super::background_from_colorfgbg(),
-        )),
         _ => None,
     }
 }

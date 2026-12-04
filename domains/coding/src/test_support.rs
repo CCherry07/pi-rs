@@ -1,8 +1,11 @@
 //! Deterministic SDK configuration shared by composition and generation tests.
-use crate::Config;
+
+use std::sync::Arc;
+
 use serde::Serialize;
 use serde_json::{Value, value::RawValue};
-use std::sync::Arc;
+
+use crate::Config;
 
 pub(crate) fn raw_json(value: &impl Serialize) -> Arc<RawValue> {
     pi_test_support::raw_json_value(value)
@@ -36,9 +39,5 @@ pub(crate) fn app_config(agent_dir: &std::path::Path, model: Option<&str>) -> Co
         explicit_skill_paths: Vec::new(),
         load_mcp_config: true,
         extension_flag_values: std::collections::BTreeMap::new(),
-        runtime_settings: pi_settings::SettingsValues::default(),
-        settings_skill_paths: Vec::new(),
-        settings_prompt_paths: Vec::new(),
-        settings_diagnostics: Vec::new(),
     }
 }

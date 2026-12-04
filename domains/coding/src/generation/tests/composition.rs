@@ -1,0 +1,1049 @@
+use std::sync::Arc;
+
+use pi_agent::QueueMode;
+use pi_core::{ModelId, ProviderId, ThinkingBudgets, ThinkingLevel};
+use pi_js_plugin::JsPluginGeneration;
+use pi_plugin_manager::loader::NativePlugins;
+use pi_plugin_subagents::SubagentRuntime;
+use pi_runtime::{PiRuntime, RuntimeError};
+use pi_session::{
+    AgentSession, AgentSessionOptions, CompactionSettings as SessionCompactionSettings,
+    SessionGenerationOverlay,
+};
+use pi_settings::{QueueModeSetting, ThinkingLevelSetting};
+
+use super::super::composition::{
+    GenerationComponents, RuntimeBuildInput, additional_active_tools, prepare_memory,
+};
+use crate::Config;
+use crate::host::FeaturesPlugin;
+use crate::host::settings::{
+    GenerationSettings, initial_model_request, session_compaction_settings, settings_queue_mode,
+};
+use crate::providers::{BuiltinProviderSet, DynamicProviderCandidate, DynamicProviderOverlay};
+use crate::test_support::{app_config, json_value};
+
+fn build_test_runtime(
+    config: &Config,
+    settings: &GenerationSettings,
+    project_trusted: bool,
+    native_plugins: &NativePlugins,
+    js_generation: Option<&JsPluginGeneration>,
+    dynamic_providers: Option<&DynamicProviderCandidate>,
+) -> Result<PiRuntime, RuntimeError> {
+    build_runtime_with_codex_credentials(
+        config,
+        settings,
+        project_trusted,
+        native_plugins,
+        js_generation,
+        dynamic_providers,
+        None,
+    )
+}
+
+fn build_runtime_with_codex_credentials(
+    config: &Config,
+    settings: &GenerationSettings,
+    project_trusted: bool,
+    native_plugins: &NativePlugins,
+    js_generation: Option<&JsPluginGeneration>,
+    dynamic_providers: Option<&DynamicProviderCandidate>,
+    codex_credentials: Option<pi_plugin_openai::CodexCredentials>,
+) -> Result<PiRuntime, RuntimeError> {
+    GenerationComponents {
+        features: FeaturesPlugin::new(
+            pi_settings::SettingsManager::new(&config.agent_dir),
+            pi_settings::SettingsContext::new(&config.cwd, project_trusted),
+            config.features,
+        ),
+        native: native_plugins,
+        javascript: js_generation,
+        mcp: None,
+        memory: None,
+        subagents: &SubagentRuntime::default(),
+    }
+    .build_runtime(RuntimeBuildInput {
+        config,
+        settings,
+        project_trusted,
+        context: Arc::new(pi_plugin::UnavailablePluginContext),
+        overlay: &SessionGenerationOverlay::default(),
+        dynamic_providers,
+        builtin_providers: BuiltinProviderSet::prepare_for_test(
+            config,
+            &settings.values,
+            codex_credentials,
+            None,
+        )?,
+        telemetry: pi_telemetry::TelemetryContext::noop(),
+    })
+    .map(|built| built.runtime)
+}
+
+async fn build_runtime_with_first_party_memory(
+    config: &Config,
+    settings: &GenerationSettings,
+) -> Result<PiRuntime, RuntimeError> {
+    let memory = prepare_memory(config, settings, false).map_err(RuntimeError::Build)?;
+    GenerationComponents {
+        features: FeaturesPlugin::new(
+            pi_settings::SettingsManager::new(&config.agent_dir),
+            pi_settings::SettingsContext::new(&config.cwd, false),
+            config.features,
+        ),
+        native: &NativePlugins::default(),
+        javascript: None,
+        mcp: None,
+        memory: memory.as_ref(),
+        subagents: &SubagentRuntime::default(),
+    }
+    .build_runtime(RuntimeBuildInput {
+        config,
+        settings,
+        project_trusted: false,
+        context: Arc::new(pi_plugin::UnavailablePluginContext),
+        overlay: &SessionGenerationOverlay::default(),
+        dynamic_providers: None,
+        builtin_providers: BuiltinProviderSet::prepare_for_test(
+            config,
+            &settings.values,
+            Some(pi_plugin_openai::CodexCredentials::default()),
+            None,
+        )?,
+        telemetry: pi_telemetry::TelemetryContext::noop(),
+    })
+    .map(|built| built.runtime)
+}
+
+#[tokio::test]
+async fn prepared_memory_is_retained_by_both_runtime_and_session_registrations() {
+    for drop_runtime_first in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = app_config(directory.path(), None);
+        config.features = crate::Features {
+            memory: true,
+            ..crate::Features::none()
+        };
+        let mut settings = GenerationSettings::default();
+        settings.values.features.memory = true;
+        let (runtime, session_plugins, provider) = {
+            let memory = prepare_memory(&config, &settings, false).unwrap().unwrap();
+            let provider = Arc::downgrade(&memory);
+            let components = GenerationComponents {
+                features: FeaturesPlugin::new(
+                    pi_settings::SettingsManager::new(&config.agent_dir),
+                    pi_settings::SettingsContext::new(&config.cwd, false),
+                    config.features,
+                ),
+                native: &NativePlugins::default(),
+                javascript: None,
+                mcp: None,
+                memory: Some(&memory),
+                subagents: &SubagentRuntime::default(),
+            };
+            let runtime = components
+                .build_runtime(RuntimeBuildInput {
+                    config: &config,
+                    settings: &settings,
+                    project_trusted: false,
+                    context: Arc::new(pi_plugin::UnavailablePluginContext),
+                    overlay: &SessionGenerationOverlay::default(),
+                    dynamic_providers: None,
+                    builtin_providers: BuiltinProviderSet::prepare_for_test(
+                        &config,
+                        &settings.values,
+                        Some(pi_plugin_openai::CodexCredentials::default()),
+                        None,
+                    )
+                    .unwrap(),
+                    telemetry: pi_telemetry::TelemetryContext::noop(),
+                })
+                .unwrap()
+                .runtime;
+            let session_plugins = runtime.plugin_driver();
+            // The runtime and this view retain the same driver and prepared provider.
+            (runtime, session_plugins, provider)
+        };
+        assert!(provider.upgrade().is_some());
+        if drop_runtime_first {
+            drop(runtime);
+            assert!(
+                provider.upgrade().is_some(),
+                "session registrations must retain the same provider"
+            );
+            drop(session_plugins);
+        } else {
+            drop(session_plugins);
+            assert!(
+                provider.upgrade().is_some(),
+                "runtime registrations must retain the same provider"
+            );
+            drop(runtime);
+        }
+        assert!(
+            provider.upgrade().is_none(),
+            "component view must not create an extra lifetime owner"
+        );
+    }
+}
+
+#[test]
+fn javascript_provider_candidate_is_compiled_into_the_runtime_generation() {
+    let directory = tempfile::tempdir().unwrap();
+    let overlay = DynamicProviderOverlay::default();
+    let candidate = overlay
+        .candidate(&[pi_js_plugin::JsProviderRegistration {
+            plugin_id: "js:0:provider.ts".to_string(),
+            path: "/provider.ts".to_string(),
+            name: "extension-provider".to_string(),
+            config: serde_json::json!({
+                "baseUrl": "https://extension.example/v1",
+                "apiKey": "test-key",
+                "api": "openai-responses",
+                "models": [{
+                    "id": "extension-model",
+                    "name": "Extension Model",
+                    "reasoning": true,
+                    "input": ["text"],
+                    "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+                    "contextWindow": 64000,
+                    "maxTokens": 4096
+                }]
+            }),
+            stream_simple_callback_id: None,
+            refresh_models_callback_id: None,
+            oauth: None,
+        }])
+        .unwrap();
+
+    let runtime = build_runtime_with_codex_credentials(
+        &app_config(directory.path(), None),
+        &GenerationSettings::default(),
+        false,
+        &NativePlugins::default(),
+        None,
+        Some(&candidate),
+        Some(pi_plugin_openai::CodexCredentials::default()),
+    )
+    .unwrap();
+    let model = runtime
+        .model(
+            &ProviderId::new("extension-provider"),
+            &ModelId::new("extension-model"),
+        )
+        .unwrap();
+
+    assert_eq!(model.name, "Extension Model");
+    assert_eq!(model.context_window, 64_000);
+    assert_eq!(
+        model.base_url.as_deref(),
+        Some("https://extension.example/v1")
+    );
+}
+
+fn jwt(account_id: &str) -> String {
+    use base64::Engine;
+
+    let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+        serde_json::json!({
+            "https://api.openai.com/auth": {"chatgpt_account_id": account_id}
+        })
+        .to_string(),
+    );
+    format!("header.{payload}.signature")
+}
+
+#[test]
+fn tool_search_is_registered_inactive_without_mcp_and_can_be_selected_explicitly() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = app_config(directory.path(), None);
+    config.features = crate::Features::none();
+    let mut settings = GenerationSettings::default();
+    for tools in [
+        None,
+        Some(vec!["tool_search".to_string()]),
+        Some(Vec::new()),
+    ] {
+        settings.values.default_tools = tools.clone();
+        let runtime = build_runtime_with_codex_credentials(
+            &config,
+            &settings,
+            false,
+            &NativePlugins::default(),
+            None,
+            None,
+            Some(pi_plugin_openai::CodexCredentials::default()),
+        )
+        .unwrap();
+        assert_eq!(
+            runtime
+                .tool_specs()
+                .iter()
+                .filter(|tool| tool.name == "tool_search")
+                .count(),
+            1
+        );
+        assert_eq!(
+            runtime.active_tools(),
+            tools.unwrap_or_else(|| ["read", "bash", "edit", "write"]
+                .map(str::to_string)
+                .to_vec())
+        );
+        assert!(!additional_active_tools(&runtime, None).contains(&"tool_search".to_string()));
+    }
+}
+
+#[test]
+fn product_runtime_registers_schedule_without_creating_storage() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = app_config(directory.path(), None);
+    let mut settings = GenerationSettings::default();
+    settings.values.features.schedule = true;
+    let runtime = build_runtime_with_codex_credentials(
+        &config,
+        &settings,
+        false,
+        &NativePlugins::default(),
+        None,
+        None,
+        Some(pi_plugin_openai::CodexCredentials::default()),
+    )
+    .unwrap();
+    assert!(runtime.active_tools().iter().any(|tool| tool == "schedule"));
+    assert!(
+        runtime
+            .command_specs()
+            .iter()
+            .any(|command| command.name == "schedule")
+    );
+    assert!(!directory.path().join("schedule").exists());
+}
+
+#[test]
+fn product_runtime_registers_the_agent_collaboration_tools() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = app_config(directory.path(), None);
+    let mut settings = GenerationSettings::default();
+    settings.values.features.subagents = true;
+    let runtime = build_runtime_with_codex_credentials(
+        &config,
+        &settings,
+        false,
+        &NativePlugins::default(),
+        None,
+        None,
+        Some(pi_plugin_openai::CodexCredentials::default()),
+    )
+    .unwrap();
+
+    for name in [
+        "spawn_agent",
+        "send_message",
+        "followup_task",
+        "wait_agent",
+        "interrupt_agent",
+        "list_agents",
+    ] {
+        assert!(runtime.active_tools().iter().any(|tool| tool == name));
+    }
+    assert!(!runtime.active_tools().iter().any(|tool| tool == "subagent"));
+    let spec = runtime
+        .tool_specs()
+        .into_iter()
+        .find(|spec| spec.name == "spawn_agent")
+        .expect("spawn_agent should be registered");
+    let parameters = json_value(&spec.parameters);
+    assert_eq!(
+        parameters["properties"]["agent"]["enum"],
+        serde_json::json!([
+            "scout",
+            "worker",
+            "developer",
+            "coder",
+            "implementer",
+            "develop",
+            "reviewer",
+            "oracle",
+            "advisor",
+            "delegate"
+        ])
+    );
+    assert!(parameters.get("oneOf").is_none());
+    assert!(parameters["properties"].get("stages").is_none());
+}
+
+#[tokio::test]
+async fn product_runtime_registers_hermes_memory_tools_commands_and_skills() {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(directory.path().join("pi-hermes-memory/skills/deploy-demo")).unwrap();
+    std::fs::write(
+        directory
+            .path()
+            .join("pi-hermes-memory/skills/deploy-demo/SKILL.md"),
+        "---\nname: deploy-demo\ndescription: Deploy the demo safely\n---\n\n## Procedure\n1. Run tests\n",
+    )
+    .unwrap();
+    let config = app_config(directory.path(), None);
+    let mut settings = GenerationSettings::default();
+    settings.values.features.memory = true;
+    let runtime = build_runtime_with_first_party_memory(&config, &settings)
+        .await
+        .unwrap();
+    assert!(runtime.active_tools().iter().any(|tool| tool == "memory"));
+    assert!(
+        runtime
+            .active_tools()
+            .iter()
+            .any(|tool| tool == "session_search")
+    );
+    assert!(
+        runtime
+            .active_tools()
+            .iter()
+            .any(|tool| tool == "skill_manage")
+    );
+    assert!(
+        runtime
+            .command_specs()
+            .iter()
+            .any(|command| command.name == "skill:deploy-demo")
+    );
+    for command in [
+        "memory-consolidate",
+        "memory-index-sessions",
+        "memory-insights",
+        "memory-interview",
+        "learn-memory-tool",
+        "memory-preview-context",
+        "memory-skills",
+        "memory-sync-markdown",
+    ] {
+        assert!(
+            runtime
+                .command_specs()
+                .iter()
+                .any(|registered| registered.name == command),
+            "expected Hermes command {command}"
+        );
+    }
+    std::fs::write(
+        directory.path().join("memory.json"),
+        r#"{"version": 1, "enabled": false}"#,
+    )
+    .unwrap();
+    let disabled = build_runtime_with_first_party_memory(&config, &settings)
+        .await
+        .unwrap();
+    assert!(
+        !disabled
+            .tool_specs()
+            .iter()
+            .any(|tool| tool.name == "memory")
+    );
+    assert!(
+        !disabled
+            .command_specs()
+            .iter()
+            .any(|command| command.name.starts_with("memory-"))
+    );
+}
+
+#[tokio::test]
+async fn removed_local_memory_provider_is_rejected() {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(
+        directory.path().join("memory.json"),
+        r#"{"version": 1, "provider": "local"}"#,
+    )
+    .unwrap();
+    let config = app_config(directory.path(), None);
+    let mut settings = GenerationSettings::default();
+    settings.values.features.memory = true;
+
+    let error = match build_runtime_with_first_party_memory(&config, &settings).await {
+        Ok(_) => panic!("the removed local provider must not be accepted"),
+        Err(error) => error,
+    };
+
+    assert_eq!(
+        error.to_string(),
+        "runtime build failed: memory.json selects unknown provider local; registered providers: hermes"
+    );
+}
+
+#[test]
+fn trusted_project_markdown_agents_extend_the_subagent_catalog() {
+    let directory = tempfile::tempdir().unwrap();
+    let agent_dir = directory.path().join("agent");
+    let project = directory.path().join("project");
+    std::fs::create_dir_all(project.join(".git")).unwrap();
+    std::fs::create_dir_all(project.join(".pi/agents")).unwrap();
+    std::fs::write(
+        project.join(".pi/agents/project-scout.md"),
+        "---\nname: project-scout\ndescription: Project-only scout\nsystemPromptMode: append\n---\nInspect this project.",
+    )
+    .unwrap();
+    let mut config = app_config(&agent_dir, None);
+    config.cwd = project;
+    let mut settings = GenerationSettings::default();
+    settings.values.features.subagents = true;
+
+    let build = |project_trusted| {
+        build_runtime_with_codex_credentials(
+            &config,
+            &settings,
+            project_trusted,
+            &NativePlugins::default(),
+            None,
+            None,
+            Some(pi_plugin_openai::CodexCredentials::default()),
+        )
+        .unwrap()
+    };
+    let trusted = build(true);
+    let trusted_spec = trusted
+        .tool_specs()
+        .into_iter()
+        .find(|spec| spec.name == "spawn_agent")
+        .unwrap();
+    let trusted_parameters = json_value(&trusted_spec.parameters);
+    assert!(
+        trusted_parameters["properties"]["agent"]["enum"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("project-scout"))
+    );
+
+    let untrusted = build(false);
+    let untrusted_spec = untrusted
+        .tool_specs()
+        .into_iter()
+        .find(|spec| spec.name == "spawn_agent")
+        .unwrap();
+    let untrusted_parameters = json_value(&untrusted_spec.parameters);
+    assert!(
+        !untrusted_parameters["properties"]["agent"]["enum"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("project-scout"))
+    );
+}
+
+#[test]
+fn current_settings_configure_runtime_tools_thinking_queues_and_compaction() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = app_config(directory.path(), None);
+    let mut settings = GenerationSettings::default();
+    settings.values.default_thinking_level = Some(ThinkingLevelSetting::High);
+    settings.values.thinking_budgets = Some(pi_settings::ThinkingBudgetsSettings {
+        minimal: Some(111),
+        low: None,
+        medium: None,
+        high: Some(999),
+    });
+    settings.values.default_tools = Some(vec!["read".to_string(), "not-registered".to_string()]);
+    settings.values.steering_mode = QueueModeSetting::All;
+    settings.values.follow_up_mode = QueueModeSetting::OneAtATime;
+    settings.values.compaction = pi_settings::CompactionSettings {
+        enabled: false,
+        reserve_tokens: 123,
+        keep_recent_tokens: 456,
+    };
+
+    let runtime = build_runtime_with_codex_credentials(
+        &config,
+        &settings,
+        false,
+        &NativePlugins::default(),
+        None,
+        None,
+        Some(pi_plugin_openai::CodexCredentials::default()),
+    )
+    .unwrap();
+    let state = runtime.agent().state();
+
+    assert_eq!(state.thinking_level, ThinkingLevel::High);
+    assert_eq!(
+        runtime.agent().thinking_budgets(),
+        Some(ThinkingBudgets {
+            minimal: Some(111),
+            low: None,
+            medium: None,
+            high: Some(999),
+        })
+    );
+    assert_eq!(state.active_tools, ["read"]);
+    assert_eq!(
+        settings_queue_mode(settings.values.steering_mode),
+        QueueMode::All
+    );
+    assert_eq!(
+        settings_queue_mode(settings.values.follow_up_mode),
+        QueueMode::OneAtATime
+    );
+    assert_eq!(
+        session_compaction_settings(settings.values.compaction),
+        SessionCompactionSettings {
+            enabled: false,
+            reserve_tokens: 123,
+            keep_recent_tokens: 456,
+        }
+    );
+}
+
+#[test]
+fn codex_catalog_is_registered_even_when_another_provider_is_selected() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = app_config(directory.path(), None);
+
+    let runtime = build_runtime_with_codex_credentials(
+        &config,
+        &GenerationSettings::default(),
+        false,
+        &NativePlugins::default(),
+        None,
+        None,
+        Some(pi_plugin_openai::CodexCredentials::default()),
+    )
+    .unwrap();
+
+    assert!(
+        runtime
+            .model(
+                &ProviderId::new("openai-codex"),
+                &ModelId::new("gpt-5.6-sol")
+            )
+            .is_some()
+    );
+    assert!(runtime.available_models().is_empty());
+}
+
+#[test]
+fn xai_catalog_is_registered_but_unavailable_without_credentials() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = app_config(directory.path(), None);
+
+    let runtime = build_runtime_with_codex_credentials(
+        &config,
+        &GenerationSettings::default(),
+        false,
+        &NativePlugins::default(),
+        None,
+        None,
+        Some(pi_plugin_openai::CodexCredentials::default()),
+    )
+    .unwrap();
+
+    let model = runtime
+        .model(&ProviderId::new("xai"), &ModelId::new("grok-4.6"))
+        .unwrap();
+    assert_eq!(model.context_window, 500_000);
+    assert!(
+        runtime
+            .available_models()
+            .iter()
+            .all(|model| model.provider != ProviderId::new("xai"))
+    );
+}
+
+#[test]
+fn explicit_xai_selection_uses_cli_credentials_without_duplicate_registration() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = app_config(directory.path(), Some("grok-4.6"));
+    config.provider = "xai".to_string();
+    config.requested_provider = Some("xai".to_string());
+    config.api_key = Some("xai-test-token".to_string());
+
+    let runtime = build_runtime_with_codex_credentials(
+        &config,
+        &GenerationSettings::default(),
+        false,
+        &NativePlugins::default(),
+        None,
+        None,
+        Some(pi_plugin_openai::CodexCredentials::default()),
+    )
+    .unwrap();
+
+    assert_eq!(runtime.agent().state().provider_id.as_str(), "xai");
+    assert_eq!(runtime.agent().state().model_id.as_str(), "grok-4.6");
+    assert!(runtime.available_models().iter().any(|model| {
+        model.provider == ProviderId::new("xai") && model.id == ModelId::new("grok-4.6")
+    }));
+}
+
+#[test]
+fn stored_google_api_key_registers_and_selects_builtin_catalog() {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(
+        directory.path().join("auth.json"),
+        serde_json::json!({
+            "google": {"type": "api_key", "key": "gemini-test-key"}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut config = app_config(directory.path(), Some("gemini-3.1-pro-preview"));
+    config.provider = "google".to_string();
+    config.requested_provider = Some("google".to_string());
+
+    let runtime = build_runtime_with_codex_credentials(
+        &config,
+        &GenerationSettings::default(),
+        false,
+        &NativePlugins::default(),
+        None,
+        None,
+        Some(pi_plugin_openai::CodexCredentials::default()),
+    )
+    .unwrap();
+
+    let model = runtime
+        .model(
+            &ProviderId::new("google"),
+            &ModelId::new("gemini-3.1-pro-preview"),
+        )
+        .expect("the built-in Google catalog must be registered");
+    assert_eq!(model.context_window, 1_048_576);
+    assert_eq!(runtime.agent().state().provider_id.as_str(), "google");
+    assert!(runtime.available_models().iter().any(|model| {
+        model.provider == ProviderId::new("google")
+            && model.id == ModelId::new("gemini-3.1-pro-preview")
+    }));
+}
+
+#[test]
+fn expanded_provider_catalogs_use_stored_auth_and_copilot_account_filtering() {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(
+        directory.path().join("auth.json"),
+        serde_json::json!({
+            "amazon-bedrock": {"type": "api_key", "key": "bedrock-bearer"},
+            "google-vertex": {"type": "api_key", "key": "vertex-key"},
+            "mistral": {"type": "api_key", "key": "mistral-key"},
+            "openrouter": {
+                "type": "oauth",
+                "access": "openrouter-key",
+                "refresh": "",
+                "expires": 9_007_199_254_740_991_f64
+            },
+            "github-copilot": {
+                "type": "oauth",
+                "access": "copilot-token",
+                "refresh": "github-token",
+                "expires": 4_102_444_800_000_f64,
+                "availableModelIds": ["gemini-3.8-flash"]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let runtime = build_runtime_with_codex_credentials(
+        &app_config(directory.path(), None),
+        &GenerationSettings::default(),
+        false,
+        &NativePlugins::default(),
+        None,
+        None,
+        Some(pi_plugin_openai::CodexCredentials::default()),
+    )
+    .unwrap();
+
+    for (provider, model) in [
+        ("amazon-bedrock", "amazon.nova-2-lite-v1:0"),
+        ("azure-openai-responses", "gpt-5.4"),
+        ("google-vertex", "gemini-2.5-flash"),
+        ("mistral", "mistral-small-latest"),
+        ("openrouter", "openai/gpt-5.4"),
+        ("github-copilot", "gemini-3.8-flash"),
+    ] {
+        assert!(
+            runtime
+                .model(&ProviderId::new(provider), &ModelId::new(model))
+                .is_some(),
+            "missing {provider}/{model}"
+        );
+    }
+    for provider in [
+        "amazon-bedrock",
+        "google-vertex",
+        "mistral",
+        "openrouter",
+        "github-copilot",
+    ] {
+        assert!(
+            runtime
+                .available_models()
+                .iter()
+                .any(|model| model.provider == ProviderId::new(provider)),
+            "{provider} should be available"
+        );
+    }
+    assert!(
+        runtime
+            .model(&ProviderId::new("github-copilot"), &ModelId::new("gpt-5.4"))
+            .is_none()
+    );
+}
+
+#[test]
+fn anthropic_catalog_is_registered_and_cli_credentials_select_claude() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = app_config(directory.path(), Some("claude-sonnet-4-6"));
+    config.provider = "anthropic".to_string();
+    config.requested_provider = Some("anthropic".to_string());
+    config.api_key = Some("anthropic-test-token".to_string());
+
+    let runtime = build_runtime_with_codex_credentials(
+        &config,
+        &GenerationSettings::default(),
+        false,
+        &NativePlugins::default(),
+        None,
+        None,
+        Some(pi_plugin_openai::CodexCredentials::default()),
+    )
+    .unwrap();
+
+    assert_eq!(runtime.agent().state().provider_id.as_str(), "anthropic");
+    assert_eq!(
+        runtime.agent().state().model_id.as_str(),
+        "claude-sonnet-4-6"
+    );
+}
+
+#[test]
+fn stored_codex_oauth_credential_makes_the_catalog_available() {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(
+        directory.path().join("auth.json"),
+        serde_json::json!({
+            "openai-codex": {
+                "type": "oauth",
+                "access": jwt("acct-stored"),
+                "refresh": "refresh-token",
+                "expires": 4_102_444_800_000_f64,
+                "accountId": "acct-stored"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut config = app_config(directory.path(), Some("gpt-5.6-sol"));
+    config.provider = "openai-codex".to_string();
+    config.requested_provider = Some("openai-codex".to_string());
+
+    let runtime = build_runtime_with_codex_credentials(
+        &config,
+        &GenerationSettings::default(),
+        false,
+        &NativePlugins::default(),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(runtime.agent().state().provider_id.as_str(), "openai-codex");
+    assert!(runtime.available_models().iter().any(|model| {
+        model.provider == ProviderId::new("openai-codex") && model.id == ModelId::new("gpt-5.6-sol")
+    }));
+}
+
+#[test]
+fn openai_codex_provider_loads_its_builtin_model_catalog() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = app_config(directory.path(), Some("gpt-5.6-sol"));
+    config.provider = "openai-codex".to_string();
+    config.requested_provider = Some("openai-codex".to_string());
+    config.base_url = "https://chatgpt.com/backend-api".to_string();
+
+    let runtime = build_runtime_with_codex_credentials(
+        &config,
+        &GenerationSettings::default(),
+        false,
+        &NativePlugins::default(),
+        None,
+        None,
+        Some(pi_plugin_openai::CodexCredentials::default()),
+    )
+    .unwrap();
+
+    let model = runtime
+        .model(
+            &ProviderId::new("openai-codex"),
+            &ModelId::new("gpt-5.6-sol"),
+        )
+        .unwrap();
+    assert_eq!(model.context_window, 272_000);
+    assert_eq!(runtime.agent().state().model_id.as_str(), "gpt-5.6-sol");
+}
+
+#[test]
+fn models_json_catalog_owns_the_initial_provider_and_model() {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(
+        directory.path().join("models.json"),
+        r#"{
+          "providers": {
+            "catalog-provider": {
+              "baseUrl": "https://catalog.example/v1",
+              "api": "openai-completions",
+              "apiKey": "test-key",
+              "models": [
+                { "id": "catalog-first", "name": "Catalog First" },
+                { "id": "catalog-requested", "name": "Catalog Requested" }
+              ]
+            }
+          }
+        }"#,
+    )
+    .unwrap();
+
+    let runtime = build_test_runtime(
+        &app_config(directory.path(), None),
+        &GenerationSettings::default(),
+        true,
+        &NativePlugins::default(),
+        None,
+        None,
+    )
+    .unwrap();
+    let state = runtime.agent().state();
+
+    assert_eq!(state.provider_id.as_str(), "catalog-provider");
+    assert_eq!(state.model_id.as_str(), "catalog-first");
+}
+
+#[test]
+fn requested_model_id_resolves_to_its_models_json_provider() {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(
+        directory.path().join("models.json"),
+        r#"{
+          "providers": {
+            "catalog-provider": {
+              "baseUrl": "https://catalog.example/v1",
+              "api": "openai-completions",
+              "apiKey": "test-key",
+              "models": [
+                { "id": "catalog-first" },
+                { "id": "catalog-requested" }
+              ]
+            }
+          }
+        }"#,
+    )
+    .unwrap();
+
+    let runtime = build_test_runtime(
+        &app_config(directory.path(), Some("catalog-requested")),
+        &GenerationSettings::default(),
+        true,
+        &NativePlugins::default(),
+        None,
+        None,
+    )
+    .unwrap();
+    let state = runtime.agent().state();
+
+    assert_eq!(state.provider_id.as_str(), "catalog-provider");
+    assert_eq!(state.model_id.as_str(), "catalog-requested");
+}
+
+#[test]
+fn missing_models_json_keeps_the_cli_fallback() {
+    let directory = tempfile::tempdir().unwrap();
+
+    let runtime = build_runtime_with_codex_credentials(
+        &app_config(directory.path(), None),
+        &GenerationSettings::default(),
+        true,
+        &NativePlugins::default(),
+        None,
+        None,
+        Some(pi_plugin_openai::CodexCredentials::default()),
+    )
+    .unwrap();
+    let state = runtime.agent().state();
+
+    assert_eq!(state.provider_id.as_str(), "openai-compatible");
+    assert_eq!(state.model_id.as_str(), "gpt-4o-mini");
+}
+
+#[tokio::test]
+async fn explicit_model_wins_over_the_model_saved_in_a_resumed_session() {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(
+        directory.path().join("models.json"),
+        r#"{
+          "providers": {
+            "catalog-provider": {
+              "baseUrl": "https://catalog.example/v1",
+              "api": "openai-completions",
+              "apiKey": "test-key",
+              "models": [
+                { "id": "alpha" },
+                { "id": "beta" }
+              ]
+            }
+          }
+        }"#,
+    )
+    .unwrap();
+    let path = directory.path().join("resume.jsonl");
+    let settings = GenerationSettings::default();
+
+    pi_session::SessionStore::create(
+        &path,
+        pi_session::SessionHeader::new("resume", directory.path()),
+    )
+    .unwrap();
+    let original = AgentSession::open(
+        build_test_runtime(
+            &app_config(directory.path(), None),
+            &settings,
+            true,
+            &NativePlugins::default(),
+            None,
+            None,
+        )
+        .unwrap(),
+        &path,
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    original
+        .set_model(ProviderId::new("catalog-provider"), ModelId::new("beta"))
+        .unwrap();
+    original.shutdown().await;
+
+    let config = app_config(directory.path(), Some("alpha"));
+    let resumed = AgentSession::open(
+        build_test_runtime(
+            &config,
+            &settings,
+            true,
+            &NativePlugins::default(),
+            None,
+            None,
+        )
+        .unwrap(),
+        &path,
+        AgentSessionOptions::default().initial_model(initial_model_request(
+            config.requested_provider.as_deref(),
+            config.model.as_deref(),
+            &settings.values,
+        )),
+    )
+    .await
+    .unwrap();
+    let state = resumed.snapshot().agent;
+
+    assert_eq!(state.provider_id.as_str(), "catalog-provider");
+    assert_eq!(state.model_id.as_str(), "alpha");
+    resumed.shutdown().await;
+}

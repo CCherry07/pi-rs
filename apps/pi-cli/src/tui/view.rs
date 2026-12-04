@@ -22,7 +22,9 @@ use super::slash_commands::{
     suggestions_for_app,
 };
 use super::state::App;
-use super::terminal::{TerminalAppearance, UiPalette, markdown_theme, selection_background};
+use super::terminal::{
+    TerminalAppearance, UiPalette, markdown_theme, markdown_theme_for, selection_background,
+};
 use super::text_selection::ScreenTextSurface;
 use super::transcript::{TranscriptItem, truncate_end, truncate_start};
 use super::{COMPOSER_TEXT_OFFSET, STATUS_DOT, footer, theme, tool_renderers};
@@ -202,6 +204,10 @@ pub(in crate::tui) fn draw_with_areas(
 ) -> UiAreas {
     let root = frame.area();
     app.appearance.set(palette.terminal_appearance);
+    app.has_terminal_background.set(palette.has_background());
+    let effective_appearance = app.effective_appearance();
+    let palette =
+        palette.with_effective_appearance(effective_appearance, app.theme_override.is_some());
     app.extension_surface.set_palette(palette);
     if root.is_empty() {
         return UiAreas::default();
@@ -314,8 +320,15 @@ pub(in crate::tui) fn draw_transcript(
         return;
     }
     app.last_transcript_area.set(area);
-    let active_theme = app.active_theme(palette.terminal_appearance);
-    let layout = cached_transcript_layout(app, area.width, gutter, palette.terminal_appearance);
+    app.has_terminal_background.set(palette.has_background());
+    let effective_appearance = app
+        .theme_override
+        .as_ref()
+        .map_or(palette.terminal_appearance, |theme| theme.appearance);
+    let palette =
+        palette.with_effective_appearance(effective_appearance, app.theme_override.is_some());
+    let active_theme = app.active_theme(effective_appearance);
+    let layout = cached_transcript_layout(app, area.width, gutter, effective_appearance);
     let startup_height = layout.startup_height;
     let line_count = layout.line_count;
     let content_area = area;
@@ -1051,12 +1064,14 @@ pub(in crate::tui) fn transcript_lines(items: &[TranscriptItem]) -> Vec<Line<'st
     lines
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(in crate::tui) fn render_rich_transcript_item(
     app: &App,
     index: usize,
     item: &TranscriptItem,
     width: u16,
     appearance: TerminalAppearance,
+    markdown_appearance: crate::markdown::Appearance,
     theme: &theme::Theme,
     working_elapsed_seconds: u64,
 ) -> (Vec<Line<'static>>, Option<Color>) {
@@ -1135,7 +1150,7 @@ pub(in crate::tui) fn render_rich_transcript_item(
             app.item_expanded(index),
             &expand_hint,
             pad,
-            appearance,
+            markdown_appearance,
             theme,
         ),
         TranscriptItem::BranchSummary { summary } => render_custom_box_card(
@@ -1145,7 +1160,7 @@ pub(in crate::tui) fn render_rich_transcript_item(
             app.item_expanded(index),
             &expand_hint,
             pad,
-            appearance,
+            markdown_appearance,
             theme,
         ),
         TranscriptItem::SkillInvocation { name, content } => render_skill_box_card(
@@ -1154,7 +1169,7 @@ pub(in crate::tui) fn render_rich_transcript_item(
             app.item_expanded(index),
             &expand_hint,
             pad,
-            appearance,
+            markdown_appearance,
             theme,
         ),
         TranscriptItem::Custom {
@@ -1173,7 +1188,7 @@ pub(in crate::tui) fn render_rich_transcript_item(
                 &format!("[{custom_type}]"),
                 body,
                 pad,
-                appearance,
+                markdown_appearance,
                 theme,
             )
         }
@@ -1190,6 +1205,7 @@ pub(in crate::tui) fn render_rich_transcript_item(
                 error.as_deref(),
                 app.thinking_hidden(index),
                 appearance,
+                markdown_appearance,
                 theme,
                 app.animation_frame,
                 working_elapsed_seconds,
@@ -1217,6 +1233,7 @@ fn render_assistant_with_thinking(
     error: Option<&str>,
     hide_thinking: bool,
     appearance: TerminalAppearance,
+    markdown_appearance: crate::markdown::Appearance,
     theme: &theme::Theme,
     animation_frame: usize,
     working_elapsed_seconds: u64,
@@ -1230,9 +1247,12 @@ fn render_assistant_with_thinking(
         if hide_thinking {
             lines.push(Line::from(Span::styled("Thinking...", thinking_style)));
         } else {
-            let mut md_lines =
-                crate::markdown::render(trimmed_thinking, streaming, markdown_theme(appearance))
-                    .lines;
+            let mut md_lines = crate::markdown::render(
+                trimmed_thinking,
+                streaming,
+                markdown_theme_for(markdown_appearance),
+            )
+            .lines;
             for line in &mut md_lines {
                 for span in &mut line.spans {
                     span.style = thinking_style;
@@ -1246,10 +1266,11 @@ fn render_assistant_with_thinking(
         if !lines.is_empty() {
             lines.push(Line::default());
         }
-        lines.extend(render_assistant_markdown_at(
+        lines.extend(render_assistant_markdown_with_appearance(
             text,
             streaming,
             appearance,
+            markdown_appearance,
             animation_frame,
             working_elapsed_seconds,
         ));
@@ -1283,7 +1304,7 @@ fn render_custom_box_card(
     expanded: bool,
     expand_hint: &str,
     pad: usize,
-    appearance: TerminalAppearance,
+    markdown_appearance: crate::markdown::Appearance,
     theme: &theme::Theme,
 ) -> (Vec<Line<'static>>, Option<Color>) {
     let pad_str = " ".repeat(pad);
@@ -1301,7 +1322,9 @@ fn render_custom_box_card(
         Line::default(),
     ];
     if expanded && let Some(md) = expanded_markdown {
-        for md_line in crate::markdown::render(md, false, markdown_theme(appearance)).lines {
+        for md_line in
+            crate::markdown::render(md, false, markdown_theme_for(markdown_appearance)).lines
+        {
             let mut spans = vec![Span::raw(pad_str.clone())];
             spans.extend(md_line.spans);
             lines.push(Line::from(spans));
@@ -1327,7 +1350,7 @@ fn render_skill_box_card(
     expanded: bool,
     expand_hint: &str,
     pad: usize,
-    appearance: TerminalAppearance,
+    markdown_appearance: crate::markdown::Appearance,
     theme: &theme::Theme,
 ) -> (Vec<Line<'static>>, Option<Color>) {
     let pad_str = " ".repeat(pad);
@@ -1343,7 +1366,9 @@ fn render_skill_box_card(
             ),
         ]));
         let md = format!("**{name}**\n\n{content}");
-        for md_line in crate::markdown::render(&md, false, markdown_theme(appearance)).lines {
+        for md_line in
+            crate::markdown::render(&md, false, markdown_theme_for(markdown_appearance)).lines
+        {
             let mut spans = vec![Span::raw(pad_str.clone())];
             spans.extend(md_line.spans);
             lines.push(Line::from(spans));
@@ -1375,7 +1400,7 @@ fn render_always_open_custom_card(
     badge: &str,
     body: &str,
     pad: usize,
-    appearance: TerminalAppearance,
+    markdown_appearance: crate::markdown::Appearance,
     theme: &theme::Theme,
 ) -> (Vec<Line<'static>>, Option<Color>) {
     let pad_str = " ".repeat(pad);
@@ -1393,7 +1418,9 @@ fn render_always_open_custom_card(
     ];
     if !body.trim().is_empty() {
         lines.push(Line::default());
-        for md_line in crate::markdown::render(body, false, markdown_theme(appearance)).lines {
+        for md_line in
+            crate::markdown::render(body, false, markdown_theme_for(markdown_appearance)).lines
+        {
             let mut spans = vec![Span::raw(pad_str.clone())];
             spans.extend(md_line.spans);
             lines.push(Line::from(spans));
@@ -1451,6 +1478,7 @@ pub(in crate::tui) fn transcript_item_lines(
             streaming,
             error,
         } => {
+            let md_appearance = markdown_theme(terminal_appearance).appearance();
             lines.extend(render_assistant_with_thinking(
                 text,
                 thinking,
@@ -1458,6 +1486,7 @@ pub(in crate::tui) fn transcript_item_lines(
                 error.as_deref(),
                 false,
                 terminal_appearance,
+                md_appearance,
                 &theme,
                 animation_frame,
                 working_elapsed_seconds,
@@ -1529,7 +1558,7 @@ pub(in crate::tui) fn transcript_item_lines(
                 tools_expanded,
                 "ctrl+o",
                 1,
-                terminal_appearance,
+                markdown_theme(terminal_appearance).appearance(),
                 &theme,
             );
             lines.extend(card_lines);
@@ -1542,7 +1571,7 @@ pub(in crate::tui) fn transcript_item_lines(
                 tools_expanded,
                 "ctrl+o",
                 1,
-                terminal_appearance,
+                markdown_theme(terminal_appearance).appearance(),
                 &theme,
             );
             lines.extend(card_lines);
@@ -1554,7 +1583,7 @@ pub(in crate::tui) fn transcript_item_lines(
                 tools_expanded,
                 "ctrl+o",
                 1,
-                terminal_appearance,
+                markdown_theme(terminal_appearance).appearance(),
                 &theme,
             );
             lines.extend(card_lines);
@@ -1595,6 +1624,7 @@ pub(in crate::tui) fn render_assistant_markdown(
     lines
 }
 
+#[cfg(test)]
 pub(in crate::tui) fn render_assistant_markdown_at(
     text: &str,
     streaming: bool,
@@ -1602,8 +1632,26 @@ pub(in crate::tui) fn render_assistant_markdown_at(
     animation_frame: usize,
     working_elapsed_seconds: u64,
 ) -> Vec<Line<'static>> {
+    render_assistant_markdown_with_appearance(
+        text,
+        streaming,
+        terminal_appearance,
+        markdown_theme(terminal_appearance).appearance(),
+        animation_frame,
+        working_elapsed_seconds,
+    )
+}
+
+pub(in crate::tui) fn render_assistant_markdown_with_appearance(
+    text: &str,
+    streaming: bool,
+    terminal_appearance: TerminalAppearance,
+    markdown_appearance: crate::markdown::Appearance,
+    animation_frame: usize,
+    working_elapsed_seconds: u64,
+) -> Vec<Line<'static>> {
     let mut lines =
-        crate::markdown::render(text, streaming, markdown_theme(terminal_appearance)).lines;
+        crate::markdown::render(text, streaming, markdown_theme_for(markdown_appearance)).lines;
     while lines.first().is_some_and(markdown_line_is_blank) {
         lines.remove(0);
     }
@@ -1618,19 +1666,25 @@ pub(in crate::tui) fn render_assistant_markdown_at(
         )];
     }
     if let Some(first) = lines.first_mut() {
-        first.spans.insert(
-            0,
-            Span::styled(
-                format!("{STATUS_DOT} "),
-                Style::default()
-                    .fg(if streaming {
-                        activity_indicator_color(terminal_appearance, animation_frame)
-                    } else {
-                        Color::DarkGray
-                    })
-                    .add_modifier(Modifier::BOLD),
-            ),
-        );
+        let dot_style = if streaming {
+            Style::default()
+                .fg(activity_indicator_color(
+                    terminal_appearance,
+                    animation_frame,
+                ))
+                .add_modifier(Modifier::BOLD)
+        } else if markdown_appearance == crate::markdown::Appearance::Ansi {
+            Style::default()
+                .add_modifier(Modifier::DIM)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+                .fg(Color::DarkGray)
+                .add_modifier(Modifier::BOLD)
+        };
+        first
+            .spans
+            .insert(0, Span::styled(format!("{STATUS_DOT} "), dot_style));
     }
     lines
 }

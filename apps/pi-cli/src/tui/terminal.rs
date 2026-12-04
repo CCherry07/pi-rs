@@ -245,11 +245,18 @@ pub(in crate::tui) fn markdown_theme(
     crate::markdown::MarkdownTheme::new(appearance)
 }
 
+pub(in crate::tui) fn markdown_theme_for(
+    appearance: crate::markdown::Appearance,
+) -> crate::markdown::MarkdownTheme {
+    crate::markdown::MarkdownTheme::new(appearance)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::tui) struct UiPalette {
     pub(in crate::tui) composer_background: Option<Color>,
     pub(in crate::tui) accent: Color,
     pub(in crate::tui) terminal_appearance: TerminalAppearance,
+    has_background: bool,
 }
 
 impl UiPalette {
@@ -264,11 +271,38 @@ impl UiPalette {
             .unwrap_or(TerminalAppearance::Dark);
         Self {
             composer_background: background.map(composer_surface_color),
-            accent: match appearance {
-                TerminalAppearance::Light => Color::Rgb(0, 95, 135),
-                TerminalAppearance::Dark => Color::Cyan,
-            },
+            accent: Self::accent_for(appearance),
             terminal_appearance: appearance,
+            has_background: background.is_some(),
+        }
+    }
+
+    pub(in crate::tui) const fn has_background(self) -> bool {
+        self.has_background
+    }
+
+    pub(in crate::tui) const fn accent_for(appearance: TerminalAppearance) -> Color {
+        match appearance {
+            TerminalAppearance::Light => Color::Rgb(0, 95, 135),
+            TerminalAppearance::Dark => Color::Cyan,
+        }
+    }
+
+    pub(in crate::tui) fn with_effective_appearance(
+        self,
+        appearance: TerminalAppearance,
+        explicit_theme: bool,
+    ) -> Self {
+        if !explicit_theme {
+            return self;
+        }
+        Self {
+            composer_background: (self.terminal_appearance == appearance)
+                .then_some(self.composer_background)
+                .flatten(),
+            accent: Self::accent_for(appearance),
+            terminal_appearance: appearance,
+            has_background: true,
         }
     }
 }

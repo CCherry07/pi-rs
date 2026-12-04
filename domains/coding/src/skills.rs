@@ -1,24 +1,27 @@
 //! Read-only product configuration for the Desktop skill-file management seam.
 //! Does not initialize providers, sessions, native plugins or background memory work.
+
 use std::path::Path;
 
 use pi_plugin_memory_hermes::{HermesMemoryPlugin, managed_skill_roots};
 use pi_plugin_skills::{SkillLoaderOptions, management::SkillLibrary};
 use pi_settings::{SettingsContext, SettingsManager};
 
+use crate::host::settings::GenerationSettings;
 use crate::{Config, ProjectTrustEvaluation, ProjectTrustService};
 
 pub(crate) fn runtime_skill_options(
     config: &Config,
+    settings: &GenerationSettings,
     trusted: bool,
     hermes: bool,
 ) -> SkillLoaderOptions {
     let mut options = SkillLoaderOptions::new(&config.cwd, &config.agent_dir);
     options.project_trusted = trusted;
-    options.enable_commands = config.runtime_settings.enable_skill_commands;
+    options.enable_commands = settings.values.enable_skill_commands;
     options
         .additional_paths
-        .extend(config.settings_skill_paths.iter().cloned());
+        .extend(settings.skill_paths.iter().cloned());
     options
         .additional_paths
         .extend(config.explicit_skill_paths.iter().cloned());
@@ -47,17 +50,11 @@ pub fn desktop_skill_library(
         None => false,
     };
     let base = cwd.unwrap_or(agent_dir);
-    let settings = SettingsManager::new(agent_dir).load(&SettingsContext::new(base, trusted));
+    let snapshot = SettingsManager::new(agent_dir).load(&SettingsContext::new(base, trusted));
     let mut config = Config::new(base.to_path_buf(), agent_dir.to_path_buf());
-    config.runtime_settings = settings.effective().clone();
-    config.settings_skill_paths = crate::configuration::scoped_setting_paths(
-        &settings.global().skills,
-        agent_dir,
-        &settings.project().skills,
-        &base.join(".pi"),
-    );
     config.discover_extensions = false;
-    config.settings_skill_paths.extend(
+    let mut settings = GenerationSettings::from_snapshot(&config, &snapshot);
+    settings.skill_paths.extend(
         pi_js_package_manager::PackageManager::new(config.javascript_resolve_request(trusted))
             .installed_skill_paths(),
     );
@@ -66,7 +63,7 @@ pub fn desktop_skill_library(
             pi_plugin::PrepareError::InvalidOptions(message)
             | pi_plugin::PrepareError::Initialization(message) => message,
         })?;
-    let options = runtime_skill_options(&config, trusted, hermes);
+    let options = runtime_skill_options(&config, &settings, trusted, hermes);
     let destination = match cwd {
         Some(cwd) if trusted => Some(cwd.join(".pi/skills")),
         Some(_) => None,
@@ -84,22 +81,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().join("project");
         let agent_dir = dir.path().join("agent");
-        let mut config = Config::new(cwd.clone(), agent_dir.clone());
-        config
-            .settings_skill_paths
-            .push(cwd.join("configured-skills"));
-        config.runtime_settings.enable_skill_commands = false;
+        let config = Config::new(cwd.clone(), agent_dir.clone());
+        let mut settings = GenerationSettings::default();
+        settings.skill_paths.push(cwd.join("configured-skills"));
+        settings.values.enable_skill_commands = false;
 
-        let options = runtime_skill_options(&config, false, false);
+        let options = runtime_skill_options(&config, &settings, false, false);
         assert!(options.include_defaults);
         assert!(!options.project_trusted);
         assert!(!options.enable_commands);
-        assert_eq!(options.additional_paths, config.settings_skill_paths);
+        assert_eq!(options.additional_paths, settings.skill_paths);
 
-        let mut expected = config.settings_skill_paths.clone();
+        let mut expected = settings.skill_paths.clone();
         expected.extend(managed_skill_roots(&agent_dir, &cwd, false));
         assert_eq!(
-            runtime_skill_options(&config, false, true).additional_paths,
+            runtime_skill_options(&config, &settings, false, true).additional_paths,
             expected
         );
     }
@@ -109,15 +105,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cwd = std::path::PathBuf::from("project");
         let agent_dir = dir.path().join("agent");
-        let mut config = Config::new(cwd.clone(), agent_dir.clone());
+        let mut config = Config::new(cwd, agent_dir.clone());
         config.set_skill_paths(["extra-skills".into()]);
-        config.settings_skill_paths.push(cwd.join("old-settings"));
         config.cwd = dir.path().join("next-project");
-        let settings =
+        let snapshot =
             SettingsManager::new(&agent_dir).load(&SettingsContext::new(&config.cwd, false));
-        crate::configuration::apply_settings(&mut config, &settings);
+        let settings = GenerationSettings::from_snapshot(&config, &snapshot);
 
-        let options = runtime_skill_options(&config, false, false);
+        let options = runtime_skill_options(&config, &settings, false, false);
         assert_eq!(
             options.additional_paths,
             [std::env::current_dir()

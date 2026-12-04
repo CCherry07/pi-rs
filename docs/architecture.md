@@ -54,9 +54,10 @@ subagent wiring, and prepared package activation. CLI, Desktop and the Coding ev
 entry point. Rust embedders of the old product SDK migrate `pi_sdk::{Pi, Config}` to
 `pi_coding::{Pi, Config}`; the generic SDK does not import the Coding crate as a compatibility facade.
 Providers, tools and optional features remain independently reusable under `plugins/`. Coding
-prompt assembly and project resource discovery are private modules in
-`domains/coding/src/{prompt,resources}.rs`; the former `pi-prompt` and `pi-resources` crates have
-been removed. `pi-settings` remains an independent crate under `domains/coding/settings` so the
+prompt assembly and project resource discovery live in the private `domains/coding/src/prompt/`
+subsystem; the former `pi-prompt` and `pi-resources` crates have been removed. Resolved
+per-generation settings and diagnostics live in private `host::settings::GenerationSettings` rather
+than caller-owned `Config`. `pi-settings` remains an independent crate under `domains/coding/settings` so the
 CLI and JS package manager can share the current settings format without depending on the entire
 Coding product. Its package name and public API are unchanged.
 
@@ -420,9 +421,8 @@ crates/pi-media                 multimodal byte processing; image detection, con
 crates/pi-utils                 policy-free shared mechanics, namespaced by concept
 crates/pi-session               Pi v4 storage/runtime; re-exports shared lifecycle and wire values
 crates/pi-sdk                   explicit domain-neutral embedding and shared Project definitions
-domains/coding                 headless Coding product composition shared by CLI, desktop, and adapters
-domains/coding/src/prompt.rs    private Coding prompt assembly and generation-local rendering
-domains/coding/src/resources.rs private system/append prompts and project context discovery
+domains/coding                 headless Coding product composition ({host,auth,providers,mcp,prompt,generation,session})
+domains/coding/src/prompt      private Coding prompt assembly, rendering, and project context discovery
 domains/coding/settings        pi-settings: current-format documents, snapshots, and safe writes
 domains/coding/eval            pi-coding-eval: Coding eval configuration and isolated product preparation
 crates/pi-telemetry             typed Pi AI/harness span schemas and sink adapters
@@ -463,7 +463,7 @@ crates/pi-tool-support           shared path validation, argument, and truncatio
 plugins/tools/pi-plugin-{read,write,edit,hashline-edit,bash,grep,find,ls}
                                 one production tool per plugin crate
 e2e/                            in-process runtime acceptance and frontend example resources
-domains/coding/src/project_trust.rs product trust policy and persistence
+domains/coding/src/host/trust   product trust policy, resource gating, and persistence
 apps/pi-cli/src/tui/terminal.rs  terminal project-trust prompt and raw/fullscreen lifecycle Adapter
 ```
 

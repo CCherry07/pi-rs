@@ -75,8 +75,14 @@ pub(crate) fn decode_values(
             levels
                 .keys()
                 .filter_map(|key| {
-                    optional_enum(levels, key, origin, diagnostics, thinking_level)
-                        .map(|level| (key.clone(), level))
+                    optional_enum(
+                        levels,
+                        key,
+                        origin,
+                        diagnostics,
+                        ThinkingLevelSetting::parse_setting,
+                    )
+                    .map(|level| (key.clone(), level))
                 })
                 .collect()
         })
@@ -86,20 +92,14 @@ pub(crate) fn decode_values(
             "defaultThinkingLevel",
             origin,
             diagnostics,
-            thinking_level,
+            ThinkingLevelSetting::parse_setting,
         ),
         transport: optional_enum(
             document,
             "transport",
             origin,
             diagnostics,
-            |value| match value {
-                "sse" => Some(TransportSetting::Sse),
-                "websocket" => Some(TransportSetting::Websocket),
-                "websocket-cached" => Some(TransportSetting::WebsocketCached),
-                "auto" => Some(TransportSetting::Auto),
-                _ => None,
-            },
+            TransportSetting::parse_setting,
         )
         .unwrap_or_default(),
         steering_mode: queue_mode(document, "steeringMode", origin, diagnostics),
@@ -113,12 +113,7 @@ pub(crate) fn decode_values(
             "defaultProjectTrust",
             origin,
             diagnostics,
-            |value| match value {
-                "ask" => Some(DefaultProjectTrust::Ask),
-                "always" => Some(DefaultProjectTrust::Always),
-                "never" => Some(DefaultProjectTrust::Never),
-                _ => None,
-            },
+            DefaultProjectTrust::parse_setting,
         )
         .unwrap_or_default(),
         shell_path: optional_string(document, "shellPath", origin, diagnostics),
@@ -158,19 +153,6 @@ pub(crate) fn decode_values(
             diagnostics,
         ),
         images: decode_images(document, origin, diagnostics),
-    }
-}
-
-fn thinking_level(value: &str) -> Option<ThinkingLevelSetting> {
-    match value {
-        "off" => Some(ThinkingLevelSetting::Off),
-        "minimal" => Some(ThinkingLevelSetting::Minimal),
-        "low" => Some(ThinkingLevelSetting::Low),
-        "medium" => Some(ThinkingLevelSetting::Medium),
-        "high" => Some(ThinkingLevelSetting::High),
-        "xhigh" => Some(ThinkingLevelSetting::XHigh),
-        "max" => Some(ThinkingLevelSetting::Max),
-        _ => None,
     }
 }
 
@@ -349,11 +331,13 @@ fn queue_mode(
     origin: Option<(SettingsScope, &Path)>,
     diagnostics: &mut Vec<SettingsDiagnostic>,
 ) -> QueueModeSetting {
-    optional_enum(document, key, origin, diagnostics, |value| match value {
-        "all" => Some(QueueModeSetting::All),
-        "one-at-a-time" => Some(QueueModeSetting::OneAtATime),
-        _ => None,
-    })
+    optional_enum(
+        document,
+        key,
+        origin,
+        diagnostics,
+        QueueModeSetting::parse_setting,
+    )
     .unwrap_or_default()
 }
 

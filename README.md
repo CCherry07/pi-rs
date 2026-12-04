@@ -644,7 +644,7 @@ Type `/` and use the arrow keys to select a command; press `Tab` to complete it.
 | `plugins/features/pi-plugin-mcp`           | MCP client/tools, local configuration management and `/mcp` commands                           |
 | `crates/pi-telemetry`                      | Typed provider/harness span schemas and sink adapters                                          |
 | `crates/pi-provider`                       | Provider-neutral HTTP transport and SSE                                                        |
-| `domains/coding/src/{prompt,resources}.rs` | Private Coding prompt assembly and project context discovery                                   |
+| `domains/coding/src/prompt`                | Private Coding prompt assembly and project context discovery                                   |
 | `domains/coding/settings`                  | Shared Coding settings documents and persistence (`pi-settings`)                               |
 | `apps/pi-cli/src/markdown`                 | TUI-owned Markdown parsing, streaming repair, syntax highlighting, and Ratatui rendering       |
 | `crates/pi-plugin-macros`                  | Static/native plugin procedural macros                                                         |

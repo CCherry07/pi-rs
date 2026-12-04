@@ -130,7 +130,7 @@ mod tests {
         let session = AgentSession::create(
             runtime(directory.path(), [ScriptedTurn::Text("done".to_string())]),
             &path,
-            crate::configuration::session_options(&settings, InitialModelRequest::default()),
+            crate::host::settings::session_options(&settings, InitialModelRequest::default()),
         )
         .await
         .unwrap();

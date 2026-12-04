@@ -1371,3 +1371,93 @@ fn resume_scanner_handles_multibyte_cjk_at_128_and_256_byte_boundaries() {
             .all(|choice| choice.first_message.contains("OK吗？"))
     );
 }
+
+#[test]
+fn light_theme_applies_to_transcript_markdown_even_when_terminal_palette_is_unknown() {
+    let mut app = demo_app();
+    app.show_startup_header = false;
+    app.transcript = vec![TranscriptItem::Assistant {
+        thinking: String::new(),
+        text: concat!(
+            "这条。保留文件里的其他绑定：\n\n",
+            "```json\n{\n  \"key\": \"shift+enter\"\n}\n```\n\n",
+            "保存后，在 VS Code 的集成终端里试一下。"
+        )
+        .to_string(),
+        streaming: false,
+        error: None,
+    }];
+    app.input.clear();
+    app.queue = QueueSnapshot::default();
+
+    // Simulate a terminal (such as macOS Terminal.app) that does not answer OSC 11 or set COLORFGBG.
+    let unknown_palette = UiPalette::from_background(None);
+    assert_eq!(
+        unknown_palette.terminal_appearance,
+        TerminalAppearance::Dark
+    );
+
+    // 1. Default `system` theme on an unknown terminal must use terminal-default foreground
+    //    (`Color::Reset`) and no opaque dark code card so both light and dark profiles stay readable.
+    app.set_theme_by_name("system", unknown_palette.terminal_appearance);
+    let mut terminal = Terminal::new(TestBackend::new(90, 20)).unwrap();
+    terminal
+        .draw(|frame| draw(frame, &app, unknown_palette))
+        .unwrap();
+    let sys_buf = terminal.backend().buffer();
+    let (prose_x, prose_y) =
+        find_buffer_position(sys_buf, 90, 20, "保").expect("assistant prose rendered");
+    let (code_x, code_y) =
+        find_buffer_position(sys_buf, 90, 20, "\"shift+enter\"").expect("code block rendered");
+    assert_eq!(
+        sys_buf[(prose_x, prose_y)].fg,
+        Color::Reset,
+        "system theme without reported terminal background must use Color::Reset instead of near-white RGB"
+    );
+    assert_eq!(
+        sys_buf[(code_x, code_y)].bg,
+        Color::Reset,
+        "system theme without reported terminal background must not paint an opaque black code card"
+    );
+
+    // 2. Selecting `/theme light` must render dark readable prose and a light code card
+    //    even though `unknown_palette.terminal_appearance` is Dark.
+    app.set_theme_by_name("light", app.appearance.get());
+    terminal
+        .draw(|frame| draw(frame, &app, unknown_palette))
+        .unwrap();
+    let light_buf = terminal.backend().buffer();
+    let (prose_x, prose_y) =
+        find_buffer_position(light_buf, 90, 20, "保").expect("assistant prose rendered");
+    let (code_x, code_y) =
+        find_buffer_position(light_buf, 90, 20, "\"shift+enter\"").expect("code block rendered");
+    assert_eq!(
+        light_buf[(prose_x, prose_y)].fg,
+        Color::Rgb(29, 29, 31),
+        "light theme prose must be dark charcoal, not invisible near-white"
+    );
+    assert_eq!(
+        light_buf[(code_x, code_y)].bg,
+        Color::Rgb(242, 242, 244),
+        "light theme code block must use light gray inset, not pitch black"
+    );
+
+    // 3. `host::theme("system")` must not overwrite an OSC-11 detected palette, and
+    //    switching `/theme dark` -> `/theme system` must restore the detected Light appearance.
+    assert_eq!(extensions::host::theme("system"), None);
+    let light_detected = UiPalette::from_background(Some(RgbColor::new(255, 255, 255)));
+    app.set_theme_by_name("dark", light_detected.terminal_appearance);
+    terminal
+        .draw(|frame| draw(frame, &app, light_detected))
+        .unwrap();
+    let dark_buf = terminal.backend().buffer();
+    assert_eq!(dark_buf[(code_x, code_y)].bg, Color::Rgb(31, 31, 33));
+
+    app.set_theme_by_name("system", light_detected.terminal_appearance);
+    terminal
+        .draw(|frame| draw(frame, &app, light_detected))
+        .unwrap();
+    let restored_buf = terminal.backend().buffer();
+    assert_eq!(restored_buf[(prose_x, prose_y)].fg, Color::Rgb(29, 29, 31));
+    assert_eq!(restored_buf[(code_x, code_y)].bg, Color::Rgb(242, 242, 244));
+}
