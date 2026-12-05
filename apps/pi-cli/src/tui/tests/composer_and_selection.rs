@@ -179,6 +179,7 @@ fn mouse_wheel_changes_the_visible_transcript_viewport() {
         .map(|index| TranscriptItem::Assistant {
             thinking: String::new(),
             text: format!("message-{index:02}"),
+            segments: Vec::new(),
             streaming: false,
             error: None,
         })
@@ -206,6 +207,7 @@ fn mouse_drag_release_requests_copy_of_visible_assistant_text() {
     app.transcript = vec![TranscriptItem::Assistant {
         thinking: String::new(),
         text: "copy me".to_string(),
+        segments: Vec::new(),
         streaming: false,
         error: None,
     }];
@@ -299,6 +301,7 @@ fn dragged_screen_selection_is_visibly_highlighted() {
     app.transcript = vec![TranscriptItem::Assistant {
         thinking: String::new(),
         text: "highlight me".to_string(),
+        segments: Vec::new(),
         streaming: false,
         error: None,
     }];
@@ -335,9 +338,13 @@ fn dragged_screen_selection_is_visibly_highlighted() {
     terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
     let buffer = terminal.backend().buffer();
     for selected_x in x..=x + 8 {
-        assert_eq!(buffer[(selected_x, y)].bg, Color::Rgb(10, 78, 152));
+        assert!(
+            buffer[(selected_x, y)]
+                .modifier
+                .contains(Modifier::REVERSED)
+        );
     }
-    assert_ne!(buffer[(x + 9, y)].bg, Color::Rgb(10, 78, 152));
+    assert!(!buffer[(x + 9, y)].modifier.contains(Modifier::REVERSED));
 }
 
 #[test]
@@ -400,9 +407,10 @@ fn screen_selection_highlight_is_painted_after_the_footer() {
     terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
 
     for selected_x in x..=x + 5 {
-        assert_eq!(
-            terminal.backend().buffer()[(selected_x, y)].bg,
-            Color::Rgb(10, 78, 152)
+        assert!(
+            terminal.backend().buffer()[(selected_x, y)]
+                .modifier
+                .contains(Modifier::REVERSED)
         );
     }
 }
@@ -416,8 +424,7 @@ fn screen_selection_copies_bottom_view_text() {
     let palette = UiPalette::from_background(Some(RgbColor::new(0, 0, 0)));
     terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
     let buffer = terminal.backend().buffer();
-    let (x, y) = find_buffer_position(buffer, 100, 24, "Select Model and Effort")
-        .expect("bottom view title");
+    let (x, y) = find_buffer_position(buffer, 100, 24, "Select model").expect("bottom view title");
     let surface = ScreenTextSurface::capture(buffer);
 
     drag_screen_selection(&mut app, &surface, (x, y), (x + 5, y));
@@ -502,11 +509,13 @@ fn transcript_scrollbar_thumb_reaches_bottom_with_the_viewport() {
         .map(|index| TranscriptItem::Assistant {
             thinking: String::new(),
             text: format!("message-{index:02}"),
+            segments: Vec::new(),
             streaming: false,
             error: None,
         })
         .collect();
     app.scroll_from_bottom = 0;
+    app.ui_settings.fullscreen_scrollbar = pi_settings::FullscreenScrollbarSetting::Always;
 
     let backend = TestBackend::new(40, 10);
     let mut terminal = Terminal::new(backend).unwrap();
@@ -516,12 +525,118 @@ fn transcript_scrollbar_thumb_reaches_bottom_with_the_viewport() {
         .unwrap();
 
     let buffer = terminal.backend().buffer();
-    let thumb_rows = (0..9)
-        .filter(|&y| buffer[(39, y)].symbol() == "▐")
+    let thumb_rows = (0..10)
+        .filter(|&y| buffer[(39, y)].symbol() == "┃")
+        .collect::<Vec<_>>();
+    let track_rows = (0..10)
+        .filter(|&y| buffer[(39, y)].symbol() == "│")
         .collect::<Vec<_>>();
 
     assert!(!thumb_rows.is_empty(), "expected a visible scrollbar thumb");
-    assert_eq!(thumb_rows.last(), Some(&8));
+    assert!(!track_rows.is_empty(), "expected a visible scrollbar track");
+    assert_eq!(thumb_rows.last(), Some(&9));
+}
+
+#[test]
+fn jump_to_latest_pill_and_scrollbar_drag_control_scroll_position() {
+    let mut app = demo_app();
+    app.transcript = (0..30)
+        .map(|index| TranscriptItem::Assistant {
+            thinking: String::new(),
+            text: format!("line-{index:02}"),
+            segments: Vec::new(),
+            streaming: false,
+            error: None,
+        })
+        .collect();
+    app.input.clear();
+    app.queue = QueueSnapshot::default();
+    app.scroll_from_bottom = 12;
+    app.ui_settings.fullscreen_scrollbar = pi_settings::FullscreenScrollbarSetting::Always;
+
+    let backend = TestBackend::new(60, 14);
+    let mut terminal = Terminal::new(backend).unwrap();
+    let palette = UiPalette::from_background(Some(RgbColor::new(0, 0, 0)));
+    terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
+    let buffer = terminal.backend().buffer();
+    let surface = ScreenTextSurface::capture(buffer);
+
+    let pill_rect = app.jump_to_latest_rect.get().expect("jump pill visible");
+    assert!(find_buffer_row(buffer, 60, 14, "Jump to latest message").is_some());
+
+    // Hover over scrollbar column activates bold block thumb (`█`).
+    handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: 59,
+            row: 2,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut app,
+        &surface,
+    );
+    assert!(app.scrollbar_interaction.hovered);
+    terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
+    assert!((0..14).any(|y| terminal.backend().buffer()[(59, y)].symbol() == "█"));
+
+    // Clicking the jump-to-latest pill snaps back to the bottom.
+    handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: pill_rect.x + 2,
+            row: pill_rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut app,
+        &surface,
+    );
+    assert_eq!(app.scroll_from_bottom, 0);
+}
+
+#[test]
+fn copy_shows_inverse_top_right_flash_toast_and_ctrl_up_jumps_prompts() {
+    let mut app = demo_app();
+    app.transcript = (0..12)
+        .flat_map(|i| {
+            [
+                TranscriptItem::User(format!("prompt-{i:02}")),
+                TranscriptItem::Assistant {
+                    thinking: String::new(),
+                    text: format!("answer-{i:02}\nextra line"),
+                    segments: Vec::new(),
+                    streaming: false,
+                    error: None,
+                },
+            ]
+        })
+        .collect();
+    app.input.clear();
+    app.queue = QueueSnapshot::default();
+    let mut clipboard = RecordingClipboard::default();
+    assert!(handle_copy_command(&mut app, &mut clipboard));
+    assert_eq!(app.active_flash(Instant::now()), Some("Copied!"));
+
+    let backend = TestBackend::new(60, 12);
+    let mut terminal = Terminal::new(backend).unwrap();
+    let palette = UiPalette::from_background(Some(RgbColor::new(0, 0, 0)));
+    terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
+    let buffer = terminal.backend().buffer();
+    let (toast_x, toast_y) =
+        find_buffer_position(buffer, 60, 12, " Copied! ").expect("flash toast");
+    assert_eq!(toast_y, 0);
+    assert!(
+        buffer[(toast_x, toast_y)]
+            .modifier
+            .contains(Modifier::REVERSED)
+    );
+
+    assert_eq!(app.scroll_from_bottom, 0);
+    assert!(handle_transcript_navigation(
+        KeyEvent::new(KeyCode::Up, KeyModifiers::CONTROL),
+        &mut app,
+        8,
+    ));
+    assert!(app.scroll_from_bottom > 0);
 }
 
 #[test]
@@ -546,18 +661,18 @@ fn composer_surface_is_applied_to_the_whole_input_area() {
     let mut terminal = Terminal::new(backend).unwrap();
     let mut app = demo_app();
     let palette = UiPalette::from_background(Some(RgbColor::new(255, 255, 255)));
-    let light = theme::Theme::builtin_light();
 
     terminal
         .draw(|frame| draw_composer(frame, frame.area(), &app, palette))
         .unwrap();
+    let active_theme = app.active_theme(palette.terminal_appearance);
 
     let buffer = terminal.backend().buffer();
     assert_eq!(buffer[(0, 0)].symbol(), "─");
     assert_eq!(buffer[(39, 2)].symbol(), "─");
     assert_eq!(
         Some(buffer[(0, 0)].fg),
-        light.fg_color(theme::FgToken::ThinkingHigh)
+        active_theme.fg_color(theme::FgToken::ThinkingHigh)
     );
 
     app.input.set_text("!git status");
@@ -567,7 +682,7 @@ fn composer_surface_is_applied_to_the_whole_input_area() {
     let buffer = terminal.backend().buffer();
     assert_eq!(
         Some(buffer[(0, 0)].fg),
-        light.fg_color(theme::FgToken::BashMode)
+        active_theme.fg_color(theme::FgToken::BashMode)
     );
 }
 
@@ -746,20 +861,20 @@ fn composer_cjk_backspace_force_updates_trailing_half_and_supports_multiline_edi
     let frame2 = t2.backend().buffer().clone();
 
     let updates = frame1.diff(&frame2);
-    // "› " occupies x=0..2; "你" occupies x=2..4; deleted "好" occupied x=4..6.
-    let col4 = updates
+    // With default editor_padding_x = 0: "你" occupies x=0..2; deleted "好" occupied x=2..4.
+    let col2 = updates
         .iter()
-        .find(|(x, y, _)| *x == 4 && *y == 1)
+        .find(|(x, y, _)| *x == 2 && *y == 1)
         .map(|(_, _, cell)| *cell)
-        .expect("cursor cell x=4 emitted");
-    let col5 = updates
+        .expect("cursor cell x=2 emitted");
+    let col3 = updates
         .iter()
-        .find(|(x, y, _)| *x == 5 && *y == 1)
+        .find(|(x, y, _)| *x == 3 && *y == 1)
         .map(|(_, _, cell)| *cell)
-        .expect("trailing half cell x=5 of deleted CJK char must be force-emitted");
-    assert!(col4.modifier.contains(Modifier::REVERSED));
-    assert_eq!(col5.symbol(), " ");
-    assert!(!col5.modifier.contains(Modifier::REVERSED));
+        .expect("trailing half cell x=3 of deleted CJK char must be force-emitted");
+    assert!(col2.modifier.contains(Modifier::REVERSED));
+    assert_eq!(col3.symbol(), " ");
+    assert!(!col3.modifier.contains(Modifier::REVERSED));
 
     // Multiline cursor movement does not get hijacked by input_history until reaching row 0.
     app.input_history.record("older prompt");
@@ -777,4 +892,208 @@ fn composer_cjk_backspace_force_updates_trailing_half_and_supports_multiline_edi
     assert_eq!(app.input.cursor_row(), 0);
     assert!(handle_vertical_navigation(KeyCode::Up, &mut app));
     assert_eq!(app.input.text(), "older prompt");
+}
+
+#[test]
+fn ime_hardware_cursor_parks_at_composer_and_extension_inputs_after_always_update_flush() {
+    use pi_plugin::{
+        UiNode, UiNodeKind, UiRegion, UiRegionPlacement, UiSurfaceFrame, UiSurfaceSnapshot,
+    };
+
+    let mut app = demo_app();
+    app.queue = QueueSnapshot::default();
+    app.input.clear();
+    let palette = UiPalette::from_background(Some(RgbColor::new(255, 255, 255)));
+
+    // 1. Default mode (`show_hardware_cursor = false`): fake REVERSED cursor stays visible,
+    //    hardware cursor stays hidden, AND terminal cursor parks at the exact composer cell
+    //    rather than remaining at the rightmost AlwaysUpdate column of the composer row.
+    let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+    let mut areas = UiAreas::default();
+    terminal
+        .draw(|frame| {
+            areas = draw_with_areas_and_cursor_mode(frame, &app, palette, false);
+        })
+        .unwrap();
+    sync_ime_cursor(&mut terminal, areas.ime_cursor, false).unwrap();
+
+    let expected_empty = Position::new(COMPOSER_TEXT_OFFSET, areas.composer.y + 1);
+    assert_eq!(areas.ime_cursor, Some(expected_empty));
+    assert_eq!(terminal.get_cursor_position().unwrap(), expected_empty);
+    assert!(!terminal.backend().cursor_visible());
+    assert!(
+        terminal.backend().buffer()[(expected_empty.x, expected_empty.y)]
+            .modifier
+            .contains(Modifier::REVERSED)
+    );
+
+    // Verify raw ANSI bytes emitted by CrosstermBackend on a repeat frame where only
+    // `CellDiffOption::AlwaysUpdate` cells on the composer row are rewritten: the final
+    // CUP sequence (`\x1b[{row};{col}H`) must park at column 3 (1-based x=2), not column 79/80.
+    #[derive(Clone, Default)]
+    struct SharedBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl io::Write for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let sink = SharedBuf::default();
+    let mut ansi_terminal = Terminal::with_options(
+        CrosstermBackend::new(sink.clone()),
+        TerminalOptions {
+            viewport: Viewport::Fixed(Rect::new(0, 0, 80, 20)),
+        },
+    )
+    .unwrap();
+    for _ in 0..2 {
+        sink.0.lock().unwrap().clear();
+        let mut frame_areas = UiAreas::default();
+        ansi_terminal
+            .draw(|frame| {
+                frame_areas = draw_with_areas_and_cursor_mode(frame, &app, palette, false);
+            })
+            .unwrap();
+        sync_ime_cursor(&mut ansi_terminal, frame_areas.ime_cursor, false).unwrap();
+    }
+    let second_frame = String::from_utf8_lossy(&sink.0.lock().unwrap()).into_owned();
+    let expected_cup = format!("\x1b[{};{}H", expected_empty.y + 1, expected_empty.x + 1);
+    assert!(
+        second_frame.contains(&expected_cup),
+        "expected final IME CUP {expected_cup:?} in second frame output: {second_frame:?}"
+    );
+    let last_cup_pos = second_frame.rfind(&expected_cup).unwrap();
+    assert!(
+        !second_frame[last_cup_pos + expected_cup.len()..].contains(' '),
+        "no trailing composer spaces may be emitted after the final IME cursor move"
+    );
+
+    // 2. Typing wide CJK characters advances the IME cursor by display width (2 cells per char).
+    app.input.set_text("你好");
+    terminal
+        .draw(|frame| {
+            areas = draw_with_areas_and_cursor_mode(frame, &app, palette, false);
+        })
+        .unwrap();
+    sync_ime_cursor(&mut terminal, areas.ime_cursor, false).unwrap();
+    let expected_cjk = Position::new(COMPOSER_TEXT_OFFSET + 4, areas.composer.y + 1);
+    assert_eq!(areas.ime_cursor, Some(expected_cjk));
+    assert_eq!(terminal.get_cursor_position().unwrap(), expected_cjk);
+
+    // 3. Explicit hardware cursor mode (`show_hardware_cursor = true` / `PI_HARDWARE_CURSOR=1`):
+    //    strips the fake REVERSED block cursor and shows the real terminal cursor at `expected_cjk`.
+    terminal
+        .draw(|frame| {
+            areas = draw_with_areas_and_cursor_mode(frame, &app, palette, true);
+        })
+        .unwrap();
+    sync_ime_cursor(&mut terminal, areas.ime_cursor, true).unwrap();
+    assert_eq!(terminal.get_cursor_position().unwrap(), expected_cjk);
+    assert!(terminal.backend().cursor_visible());
+    assert!(
+        !terminal.backend().buffer()[(expected_cjk.x, expected_cjk.y)]
+            .modifier
+            .contains(Modifier::REVERSED)
+    );
+
+    // 4. Passive JS extension status regions (e.g. Footer / BelowEditor without focus) must keep
+    //    the IME cursor anchored to the main composer.
+    let (tx, _rx) = tokio::sync::oneshot::channel();
+    app.extension_surface.exchange(
+        UiSurfaceFrame {
+            owner: "status-ext".into(),
+            revision: 1,
+            regions: vec![UiRegion {
+                id: "footer-info".into(),
+                placement: UiRegionPlacement::BelowEditor,
+                root: UiNode {
+                    id: "model-line".into(),
+                    kind: UiNodeKind::Text {
+                        text: "Model: custom".into(),
+                        tone: pi_plugin::UiTone::Muted,
+                    },
+                },
+                overlay: None,
+            }],
+            ..UiSurfaceFrame::default()
+        },
+        tx,
+        &UiSurfaceSnapshot {
+            columns: 80,
+            rows: 20,
+            ..UiSurfaceSnapshot::default()
+        },
+    );
+    app.extension_surface.begin_frame();
+    terminal
+        .draw(|frame| {
+            areas = draw_with_areas_and_cursor_mode(frame, &app, palette, false);
+        })
+        .unwrap();
+    sync_ime_cursor(&mut terminal, areas.ime_cursor, false).unwrap();
+    assert!(!app.extension_surface.has_focused_region());
+    assert_eq!(
+        areas.ime_cursor,
+        Some(Position::new(
+            COMPOSER_TEXT_OFFSET + 4,
+            areas.composer.y + 1
+        ))
+    );
+
+    // 5. Focused extension overlay Input moves the IME cursor to the overlay input field.
+    let (tx2, _rx2) = tokio::sync::oneshot::channel();
+    app.extension_surface.exchange(
+        UiSurfaceFrame {
+            owner: "dialog-ext".into(),
+            revision: 1,
+            regions: vec![UiRegion {
+                id: "prompt-dialog".into(),
+                placement: UiRegionPlacement::Overlay,
+                root: UiNode {
+                    id: "query".into(),
+                    kind: UiNodeKind::Input {
+                        initial_value: "abc".into(),
+                        placeholder: String::new(),
+                        completions: Vec::new(),
+                    },
+                },
+                overlay: None,
+            }],
+            ..UiSurfaceFrame::default()
+        },
+        tx2,
+        &UiSurfaceSnapshot {
+            columns: 80,
+            rows: 20,
+            ..UiSurfaceSnapshot::default()
+        },
+    );
+    app.extension_surface.begin_frame();
+    terminal
+        .draw(|frame| {
+            areas = draw_with_areas_and_cursor_mode(frame, &app, palette, false);
+        })
+        .unwrap();
+    sync_ime_cursor(&mut terminal, areas.ime_cursor, false).unwrap();
+    assert!(app.extension_surface.has_focused_region());
+    let overlay_cursor = areas.ime_cursor.expect("focused overlay input cursor");
+    assert_ne!(
+        overlay_cursor,
+        Position::new(COMPOSER_TEXT_OFFSET + 4, areas.composer.y + 1)
+    );
+    assert_eq!(terminal.get_cursor_position().unwrap(), overlay_cursor);
+
+    // 6. Non-text bottom pane picker (`/model`) clears `ime_cursor` and keeps cursor hidden.
+    app.push_bottom_view(BottomPaneView::Model);
+    terminal
+        .draw(|frame| {
+            areas = draw_with_areas_and_cursor_mode(frame, &app, palette, false);
+        })
+        .unwrap();
+    sync_ime_cursor(&mut terminal, areas.ime_cursor, false).unwrap();
+    assert_eq!(areas.ime_cursor, None);
+    assert!(!terminal.backend().cursor_visible());
 }

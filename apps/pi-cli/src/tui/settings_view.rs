@@ -5,8 +5,10 @@
 #![allow(dead_code)]
 
 use pi_settings::{
-    DefaultProjectTrust, QueueModeSetting, SettingsContext, SettingsManager, SettingsValues,
-    TransportSetting, UiSettingUpdate,
+    DefaultProjectTrust, DoubleEscapeActionSetting, FullscreenExitOutputSetting,
+    FullscreenScrollbarSetting, MermaidModeSetting, QueueModeSetting, QuietStartupSetting,
+    SettingsContext, SettingsManager, SettingsValues, TransportSetting, TreeFilterModeSetting,
+    TuiModeSetting, UiSettingUpdate,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,12 +20,23 @@ pub(crate) enum SettingRowKind {
     SteeringMode,
     FollowUpMode,
     Transport,
+    TuiMode,
+    FullscreenExitOutput,
+    FullscreenScrollbar,
+    FullscreenCopyOnSelect,
+    QuietStartup,
+    EditorPaddingX,
+    OutputPad,
+    AutocompleteMaxVisible,
+    ShowHardwareCursor,
+    DoubleEscapeAction,
+    TreeFilterMode,
+    MermaidMode,
     ShowImages,
     AutoResizeImages,
     BlockImages,
     SkillCommands,
     DefaultProjectTrust,
-    OutputPad,
 }
 
 impl SettingRowKind {
@@ -35,12 +48,23 @@ impl SettingRowKind {
         Self::SteeringMode,
         Self::FollowUpMode,
         Self::Transport,
+        Self::TuiMode,
+        Self::FullscreenExitOutput,
+        Self::FullscreenScrollbar,
+        Self::FullscreenCopyOnSelect,
+        Self::QuietStartup,
+        Self::EditorPaddingX,
+        Self::OutputPad,
+        Self::AutocompleteMaxVisible,
+        Self::ShowHardwareCursor,
+        Self::DoubleEscapeAction,
+        Self::TreeFilterMode,
+        Self::MermaidMode,
         Self::ShowImages,
         Self::AutoResizeImages,
         Self::BlockImages,
         Self::SkillCommands,
         Self::DefaultProjectTrust,
-        Self::OutputPad,
     ];
 
     pub(crate) const fn label(self) -> &'static str {
@@ -52,12 +76,23 @@ impl SettingRowKind {
             Self::SteeringMode => "Steering mode",
             Self::FollowUpMode => "Follow-up mode",
             Self::Transport => "Transport",
+            Self::TuiMode => "TUI mode",
+            Self::FullscreenExitOutput => "Fullscreen exit output",
+            Self::FullscreenScrollbar => "Fullscreen scrollbar",
+            Self::FullscreenCopyOnSelect => "Copy on select",
+            Self::QuietStartup => "Quiet startup",
+            Self::EditorPaddingX => "Editor padding",
+            Self::OutputPad => "Output padding",
+            Self::AutocompleteMaxVisible => "Autocomplete max items",
+            Self::ShowHardwareCursor => "Hardware cursor",
+            Self::DoubleEscapeAction => "Double-escape action",
+            Self::TreeFilterMode => "Tree filter mode",
+            Self::MermaidMode => "Mermaid diagrams",
             Self::ShowImages => "Show images",
             Self::AutoResizeImages => "Auto-resize images",
             Self::BlockImages => "Block images",
             Self::SkillCommands => "Skill commands",
             Self::DefaultProjectTrust => "Default project trust",
-            Self::OutputPad => "Output padding",
         }
     }
 
@@ -70,12 +105,37 @@ impl SettingRowKind {
             Self::SteeringMode => "How queued steering messages are delivered during a turn",
             Self::FollowUpMode => "How queued follow-up messages are batched after a turn",
             Self::Transport => "Preferred streaming transport for supported providers",
+            Self::TuiMode => {
+                "Interactive terminal mode (fullscreen alt-screen or regular main-screen)"
+            }
+            Self::FullscreenExitOutput => {
+                "What to print on main screen when exiting fullscreen mode"
+            }
+            Self::FullscreenScrollbar => {
+                "Scrollbar visibility in fullscreen mode (auto, always, or hidden)"
+            }
+            Self::FullscreenCopyOnSelect => {
+                "Automatically copy dragged text selections in fullscreen mode"
+            }
+            Self::QuietStartup => "Suppress startup banner and/or loaded resource listing",
+            Self::EditorPaddingX => "Horizontal padding inside the prompt editor (0-3)",
+            Self::OutputPad => "Horizontal padding inside transcript cards (0 or 1)",
+            Self::AutocompleteMaxVisible => {
+                "Maximum visible suggestions in autocomplete dropdown (3-20)"
+            }
+            Self::ShowHardwareCursor => "Show terminal hardware cursor for IME / accessibility",
+            Self::DoubleEscapeAction => {
+                "Action triggered by pressing Esc twice with an empty editor"
+            }
+            Self::TreeFilterMode => "Default entry filter when opening /tree",
+            Self::MermaidMode => {
+                "Render mermaid code blocks as diagrams (streaming, final, or off)"
+            }
             Self::ShowImages => "Render inline images in supported terminals",
             Self::AutoResizeImages => "Fit attached images within 2000x2000",
             Self::BlockImages => "Omit image blocks before provider submission",
             Self::SkillCommands => "Register /skill:<name> slash commands",
             Self::DefaultProjectTrust => "Global trust policy for unseen project folders",
-            Self::OutputPad => "Horizontal padding inside transcript cards (0 or 1)",
         }
     }
 }
@@ -84,16 +144,30 @@ impl SettingRowKind {
 pub(crate) struct UiSettingsState {
     pub(crate) theme_name: String,
     pub(crate) hide_thinking_block: bool,
+    pub(crate) hidden_thinking_label: String,
     pub(crate) auto_compact: bool,
     pub(crate) steering_mode: QueueModeSetting,
     pub(crate) follow_up_mode: QueueModeSetting,
     pub(crate) transport: TransportSetting,
+    pub(crate) tui_mode: TuiModeSetting,
+    pub(crate) fullscreen_exit_output: FullscreenExitOutputSetting,
+    pub(crate) fullscreen_scrollbar: FullscreenScrollbarSetting,
+    pub(crate) fullscreen_copy_on_select: bool,
+    pub(crate) quiet_startup: QuietStartupSetting,
+    pub(crate) editor_padding_x: u8,
+    pub(crate) output_pad: u8,
+    pub(crate) autocomplete_max_visible: u8,
+    pub(crate) show_hardware_cursor: Option<bool>,
+    pub(crate) double_escape_action: DoubleEscapeActionSetting,
+    pub(crate) tree_filter_mode: TreeFilterModeSetting,
+    pub(crate) code_block_indent: String,
+    pub(crate) mermaid_mode: MermaidModeSetting,
     pub(crate) show_images: bool,
+    pub(crate) image_width_cells: u16,
     pub(crate) auto_resize_images: bool,
     pub(crate) block_images: bool,
     pub(crate) enable_skill_commands: bool,
     pub(crate) default_project_trust: DefaultProjectTrust,
-    pub(crate) output_pad: u8,
     pub(crate) enabled_models: Option<Vec<String>>,
     pub(crate) extra_themes: Vec<String>,
     pub(crate) project_trusted: bool,
@@ -105,16 +179,30 @@ impl Default for UiSettingsState {
         Self {
             theme_name: super::theme::SYSTEM_THEME_NAME.to_string(),
             hide_thinking_block: defaults.hide_thinking_block,
+            hidden_thinking_label: "Thinking...".to_string(),
             auto_compact: defaults.compaction.enabled,
             steering_mode: defaults.steering_mode,
             follow_up_mode: defaults.follow_up_mode,
             transport: defaults.transport,
+            tui_mode: defaults.tui_mode,
+            fullscreen_exit_output: defaults.fullscreen_exit_output,
+            fullscreen_scrollbar: defaults.fullscreen_scrollbar,
+            fullscreen_copy_on_select: defaults.fullscreen_copy_on_select,
+            quiet_startup: defaults.quiet_startup,
+            editor_padding_x: defaults.editor_padding_x,
+            output_pad: defaults.output_pad,
+            autocomplete_max_visible: defaults.autocomplete_max_visible,
+            show_hardware_cursor: defaults.show_hardware_cursor,
+            double_escape_action: defaults.double_escape_action,
+            tree_filter_mode: defaults.tree_filter_mode,
+            code_block_indent: defaults.markdown.code_block_indent,
+            mermaid_mode: defaults.markdown.mermaid,
             show_images: defaults.terminal.show_images,
+            image_width_cells: defaults.terminal.image_width_cells,
             auto_resize_images: defaults.images.auto_resize,
             block_images: defaults.images.block_images,
             enable_skill_commands: defaults.enable_skill_commands,
             default_project_trust: defaults.default_project_trust,
-            output_pad: defaults.output_pad,
             enabled_models: defaults.enabled_models,
             extra_themes: defaults.themes,
             project_trusted: false,
@@ -137,16 +225,30 @@ impl UiSettingsState {
                 .clone()
                 .unwrap_or_else(|| super::theme::SYSTEM_THEME_NAME.to_string()),
             hide_thinking_block: eff.hide_thinking_block,
+            hidden_thinking_label: "Thinking...".to_string(),
             auto_compact: eff.compaction.enabled,
             steering_mode: eff.steering_mode,
             follow_up_mode: eff.follow_up_mode,
             transport: eff.transport,
+            tui_mode: eff.tui_mode,
+            fullscreen_exit_output: eff.fullscreen_exit_output,
+            fullscreen_scrollbar: eff.fullscreen_scrollbar,
+            fullscreen_copy_on_select: eff.fullscreen_copy_on_select,
+            quiet_startup: eff.quiet_startup,
+            editor_padding_x: eff.editor_padding_x,
+            output_pad: eff.output_pad,
+            autocomplete_max_visible: eff.autocomplete_max_visible,
+            show_hardware_cursor: eff.show_hardware_cursor,
+            double_escape_action: eff.double_escape_action,
+            tree_filter_mode: eff.tree_filter_mode,
+            code_block_indent: eff.markdown.code_block_indent.clone(),
+            mermaid_mode: eff.markdown.mermaid,
             show_images: eff.terminal.show_images,
+            image_width_cells: eff.terminal.image_width_cells,
             auto_resize_images: eff.images.auto_resize,
             block_images: eff.images.block_images,
             enable_skill_commands: eff.enable_skill_commands,
             default_project_trust: snapshot.default_project_trust(),
-            output_pad: eff.output_pad,
             enabled_models: eff.enabled_models.clone(),
             extra_themes: eff.themes.clone(),
             project_trusted,
@@ -173,6 +275,23 @@ impl UiSettingsState {
                 TransportSetting::Websocket => "websocket".to_string(),
                 TransportSetting::WebsocketCached => "websocket-cached".to_string(),
             },
+            SettingRowKind::TuiMode => self.tui_mode.as_str().to_string(),
+            SettingRowKind::FullscreenExitOutput => {
+                self.fullscreen_exit_output.as_str().to_string()
+            }
+            SettingRowKind::FullscreenScrollbar => self.fullscreen_scrollbar.as_str().to_string(),
+            SettingRowKind::FullscreenCopyOnSelect => on_off(self.fullscreen_copy_on_select),
+            SettingRowKind::QuietStartup => self.quiet_startup.label().to_string(),
+            SettingRowKind::EditorPaddingX => self.editor_padding_x.to_string(),
+            SettingRowKind::OutputPad => self.output_pad.to_string(),
+            SettingRowKind::AutocompleteMaxVisible => self.autocomplete_max_visible.to_string(),
+            SettingRowKind::ShowHardwareCursor => on_off(
+                self.show_hardware_cursor
+                    .unwrap_or_else(super::terminal::hardware_cursor_enabled),
+            ),
+            SettingRowKind::DoubleEscapeAction => self.double_escape_action.as_str().to_string(),
+            SettingRowKind::TreeFilterMode => self.tree_filter_mode.as_str().to_string(),
+            SettingRowKind::MermaidMode => self.mermaid_mode.as_str().to_string(),
             SettingRowKind::ShowImages => on_off(self.show_images),
             SettingRowKind::AutoResizeImages => on_off(self.auto_resize_images),
             SettingRowKind::BlockImages => on_off(self.block_images),
@@ -182,7 +301,6 @@ impl UiSettingsState {
                 DefaultProjectTrust::Always => "always".to_string(),
                 DefaultProjectTrust::Never => "never".to_string(),
             },
-            SettingRowKind::OutputPad => self.output_pad.to_string(),
         }
     }
 
@@ -220,6 +338,95 @@ impl UiSettingsState {
                 };
                 UiSettingUpdate::Transport(self.transport)
             }
+            SettingRowKind::TuiMode => {
+                self.tui_mode = match self.tui_mode {
+                    TuiModeSetting::Fullscreen => TuiModeSetting::Regular,
+                    TuiModeSetting::Regular => TuiModeSetting::Fullscreen,
+                };
+                UiSettingUpdate::TuiMode(self.tui_mode)
+            }
+            SettingRowKind::FullscreenExitOutput => {
+                self.fullscreen_exit_output = match self.fullscreen_exit_output {
+                    FullscreenExitOutputSetting::Transcript => {
+                        FullscreenExitOutputSetting::ResumeHint
+                    }
+                    FullscreenExitOutputSetting::ResumeHint => {
+                        FullscreenExitOutputSetting::Transcript
+                    }
+                };
+                UiSettingUpdate::FullscreenExitOutput(self.fullscreen_exit_output)
+            }
+            SettingRowKind::FullscreenScrollbar => {
+                self.fullscreen_scrollbar = match self.fullscreen_scrollbar {
+                    FullscreenScrollbarSetting::Auto => FullscreenScrollbarSetting::Always,
+                    FullscreenScrollbarSetting::Always => FullscreenScrollbarSetting::Hidden,
+                    FullscreenScrollbarSetting::Hidden => FullscreenScrollbarSetting::Auto,
+                };
+                UiSettingUpdate::FullscreenScrollbar(self.fullscreen_scrollbar)
+            }
+            SettingRowKind::FullscreenCopyOnSelect => {
+                self.fullscreen_copy_on_select = !self.fullscreen_copy_on_select;
+                UiSettingUpdate::FullscreenCopyOnSelect(self.fullscreen_copy_on_select)
+            }
+            SettingRowKind::QuietStartup => {
+                self.quiet_startup = match self.quiet_startup {
+                    QuietStartupSetting::Off => QuietStartupSetting::Header,
+                    QuietStartupSetting::Header => QuietStartupSetting::All,
+                    QuietStartupSetting::All => QuietStartupSetting::Off,
+                };
+                UiSettingUpdate::QuietStartup(self.quiet_startup)
+            }
+            SettingRowKind::EditorPaddingX => {
+                self.editor_padding_x = (self.editor_padding_x + 1) % 4;
+                UiSettingUpdate::EditorPaddingX(self.editor_padding_x)
+            }
+            SettingRowKind::OutputPad => {
+                self.output_pad = if self.output_pad == 0 { 1 } else { 0 };
+                UiSettingUpdate::OutputPad(self.output_pad)
+            }
+            SettingRowKind::AutocompleteMaxVisible => {
+                self.autocomplete_max_visible = match self.autocomplete_max_visible {
+                    0..=4 => 5,
+                    5..=7 => 8,
+                    8..=11 => 12,
+                    12..=19 => 20,
+                    _ => 3,
+                };
+                UiSettingUpdate::AutocompleteMaxVisible(self.autocomplete_max_visible)
+            }
+            SettingRowKind::ShowHardwareCursor => {
+                let next = !self
+                    .show_hardware_cursor
+                    .unwrap_or_else(super::terminal::hardware_cursor_enabled);
+                self.show_hardware_cursor = Some(next);
+                UiSettingUpdate::ShowHardwareCursor(next)
+            }
+            SettingRowKind::DoubleEscapeAction => {
+                self.double_escape_action = match self.double_escape_action {
+                    DoubleEscapeActionSetting::Tree => DoubleEscapeActionSetting::Fork,
+                    DoubleEscapeActionSetting::Fork => DoubleEscapeActionSetting::None,
+                    DoubleEscapeActionSetting::None => DoubleEscapeActionSetting::Tree,
+                };
+                UiSettingUpdate::DoubleEscapeAction(self.double_escape_action)
+            }
+            SettingRowKind::TreeFilterMode => {
+                self.tree_filter_mode = match self.tree_filter_mode {
+                    TreeFilterModeSetting::Default => TreeFilterModeSetting::NoTools,
+                    TreeFilterModeSetting::NoTools => TreeFilterModeSetting::UserOnly,
+                    TreeFilterModeSetting::UserOnly => TreeFilterModeSetting::LabeledOnly,
+                    TreeFilterModeSetting::LabeledOnly => TreeFilterModeSetting::All,
+                    TreeFilterModeSetting::All => TreeFilterModeSetting::Default,
+                };
+                UiSettingUpdate::TreeFilterMode(self.tree_filter_mode)
+            }
+            SettingRowKind::MermaidMode => {
+                self.mermaid_mode = match self.mermaid_mode {
+                    MermaidModeSetting::Streaming => MermaidModeSetting::Final,
+                    MermaidModeSetting::Final => MermaidModeSetting::Off,
+                    MermaidModeSetting::Off => MermaidModeSetting::Streaming,
+                };
+                UiSettingUpdate::MermaidMode(self.mermaid_mode)
+            }
             SettingRowKind::ShowImages => {
                 self.show_images = !self.show_images;
                 UiSettingUpdate::ShowImages(self.show_images)
@@ -244,10 +451,6 @@ impl UiSettingsState {
                 };
                 UiSettingUpdate::DefaultProjectTrust(self.default_project_trust)
             }
-            SettingRowKind::OutputPad => {
-                self.output_pad = if self.output_pad == 0 { 1 } else { 0 };
-                UiSettingUpdate::OutputPad(self.output_pad)
-            }
         })
     }
 }
@@ -263,6 +466,7 @@ fn on_off(value: bool) -> String {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ScopedModelsPicker {
     pub(crate) items: Vec<(String, String, bool)>,
+    pub(crate) dirty: bool,
 }
 
 impl ScopedModelsPicker {
@@ -282,19 +486,61 @@ impl ScopedModelsPicker {
                 (key, m.name.clone(), checked)
             })
             .collect();
-        Self { items }
+        Self {
+            items,
+            dirty: false,
+        }
     }
 
     pub(crate) fn toggle(&mut self, index: usize) {
         if let Some(item) = self.items.get_mut(index) {
             item.2 = !item.2;
+            self.dirty = true;
         }
+    }
+
+    pub(crate) fn toggle_provider_at(&mut self, index: usize) {
+        let Some(provider) = self
+            .items
+            .get(index)
+            .and_then(|(key, _, _)| key.split('/').next())
+            .map(ToString::to_string)
+        else {
+            return;
+        };
+        let all_enabled = self
+            .items
+            .iter()
+            .filter(|(key, _, _)| key.split('/').next() == Some(provider.as_str()))
+            .all(|(_, _, checked)| *checked);
+        let next = !all_enabled;
+        for (key, _, checked) in &mut self.items {
+            if key.split('/').next() == Some(provider.as_str()) {
+                *checked = next;
+            }
+        }
+        self.dirty = true;
+    }
+
+    pub(crate) fn move_item(&mut self, index: usize, delta: isize) -> Option<usize> {
+        let target = index.checked_add_signed(delta)?;
+        if index >= self.items.len() || target >= self.items.len() {
+            return None;
+        }
+        self.items.swap(index, target);
+        self.dirty = true;
+        Some(target)
     }
 
     pub(crate) fn set_all(&mut self, value: bool) {
         for item in &mut self.items {
             item.2 = value;
         }
+        self.dirty = true;
+    }
+
+    pub(crate) fn enabled_count(&self) -> usize {
+        self.items.iter().filter(|(_, _, checked)| *checked).count()
     }
 
     pub(crate) fn selected_keys(&self) -> Option<Vec<String>> {

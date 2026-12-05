@@ -85,15 +85,9 @@ fn main() -> BenchResult {
             let host = Pi::builder(fixture.config.clone())
                 .presentation_mode(PresentationMode::Rpc)
                 .build()?;
-            let session =
-                executor.block_on(host.sessions().create_session(CreateSessionOptions {
-                    workspace: pi_core::WorkspaceSpec::from_cwd(&fixture.cwd),
-                    path: target.path.clone(),
-                    in_memory: false,
-                    session_id: Some(target.id),
-                    metadata: None,
-                    generation_overlay: Default::default(),
-                }))?;
+            let session = executor.block_on(host.sessions().create_session(
+                CreateSessionOptions::new(&fixture.cwd, &target.path).with_session_id(target.id),
+            ))?;
             let path = session.path();
             black_box(&session);
             executor.block_on(host.sessions().shutdown())?;
@@ -115,14 +109,9 @@ fn run_create_session(
         .build()?;
     let repo = JsonlSessionRepo::new(fixture.agent_dir.join("sessions"));
     let target = repo.allocate_new(&fixture.cwd)?;
-    let session = executor.block_on(host.sessions().create_session(CreateSessionOptions {
-        workspace: pi_core::WorkspaceSpec::from_cwd(&fixture.cwd),
-        path: target.path,
-        in_memory: false,
-        session_id: Some(target.id),
-        metadata: None,
-        generation_overlay: Default::default(),
-    }))?;
+    let session = executor.block_on(host.sessions().create_session(
+        CreateSessionOptions::new(&fixture.cwd, target.path).with_session_id(target.id),
+    ))?;
     let live = session.current();
     if expect_skills {
         let skill_commands = live

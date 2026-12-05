@@ -5,6 +5,7 @@
 //! crate root re-exports the stable session interface; the module layout keeps
 //! persistence details local to their owning implementation.
 
+mod backend;
 mod jsonl;
 mod reducer;
 mod repo;
@@ -14,6 +15,7 @@ mod usage;
 mod validation;
 mod writer;
 
+pub use backend::{JsonlJournalBackend, SessionJournalBackend};
 pub(crate) use jsonl::decode_mutation_raw;
 #[cfg(test)]
 pub(crate) use jsonl::decode_session_record;

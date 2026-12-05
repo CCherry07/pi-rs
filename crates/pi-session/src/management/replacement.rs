@@ -10,6 +10,7 @@ use pi_runtime::{PiRuntime, PiRuntimeBuilder};
 use tokio::sync::watch;
 
 use super::LiveRuntimeScopeId;
+use super::options::SessionPersistenceConfig;
 use super::paths::comparable_path;
 use crate::runtime::{RestoredSessionConfiguration, SessionRecoveryPlan};
 use crate::{
@@ -24,8 +25,7 @@ pub(crate) enum SessionTarget {
     Create {
         workspace: pi_core::WorkspaceSnapshot,
         metadata: Option<Arc<serde_json::value::RawValue>>,
-        path: PathBuf,
-        in_memory: bool,
+        persistence: SessionPersistenceConfig,
         parent_session_id: Option<String>,
         session_id: Option<String>,
     },
@@ -42,8 +42,17 @@ impl SessionTarget {
         Self::Create {
             workspace: pi_core::WorkspaceSpec::from_cwd(cwd).snapshot(),
             metadata: None,
-            path: path.into(),
-            in_memory: false,
+            persistence: SessionPersistenceConfig::Jsonl(path.into()),
+            parent_session_id: None,
+            session_id: None,
+        }
+    }
+
+    pub(crate) fn create_ephemeral(cwd: impl Into<PathBuf>) -> Self {
+        Self::Create {
+            workspace: pi_core::WorkspaceSpec::from_cwd(cwd).snapshot(),
+            metadata: None,
+            persistence: SessionPersistenceConfig::Ephemeral,
             parent_session_id: None,
             session_id: None,
         }
@@ -57,8 +66,7 @@ impl SessionTarget {
         Self::Create {
             workspace: pi_core::WorkspaceSpec::from_cwd(cwd).snapshot(),
             metadata: None,
-            path: path.into(),
-            in_memory: false,
+            persistence: SessionPersistenceConfig::Jsonl(path.into()),
             parent_session_id: Some(parent_session_id),
             session_id: None,
         }
@@ -91,21 +99,38 @@ impl SessionTarget {
         Self::Reuse { store }
     }
 
-    fn with_in_memory(mut self, in_memory: bool) -> Self {
-        if let Self::Create {
-            in_memory: mode, ..
-        } = &mut self
-        {
-            *mode = in_memory;
+    fn without_persistence(mut self) -> Self {
+        if let Self::Create { persistence, .. } = &mut self {
+            *persistence = match std::mem::take(persistence) {
+                SessionPersistenceConfig::Jsonl(path)
+                | SessionPersistenceConfig::EphemeralAt(path) => {
+                    SessionPersistenceConfig::EphemeralAt(path)
+                }
+                SessionPersistenceConfig::Ephemeral | SessionPersistenceConfig::Custom(_) => {
+                    SessionPersistenceConfig::Ephemeral
+                }
+            };
         }
         self
     }
 
-    pub(crate) fn path(&self) -> &std::path::Path {
+    pub(crate) fn route_path(&self) -> Option<&std::path::Path> {
         match self {
-            Self::Create { path, .. } => path,
-            Self::Open { source, .. } => source,
-            Self::Reuse { store } => store.path(),
+            Self::Create {
+                persistence:
+                    SessionPersistenceConfig::Jsonl(path) | SessionPersistenceConfig::EphemeralAt(path),
+                ..
+            } => (!path.as_os_str().is_empty()).then_some(path.as_path()),
+            Self::Create {
+                persistence:
+                    SessionPersistenceConfig::Ephemeral | SessionPersistenceConfig::Custom(_),
+                ..
+            } => None,
+            Self::Open { source } => (!source.as_os_str().is_empty()).then_some(source.as_path()),
+            Self::Reuse { store } => {
+                let path = store.path();
+                (!path.as_os_str().is_empty()).then_some(path)
+            }
         }
     }
 }
@@ -413,8 +438,7 @@ impl Drop for CloseObservation<'_> {
 
 enum ResolvedSessionTarget {
     Create {
-        path: PathBuf,
-        in_memory: bool,
+        persistence: SessionPersistenceConfig,
         parent_session_id: Option<String>,
         session_id: Option<String>,
         metadata: Option<Arc<serde_json::value::RawValue>>,
@@ -453,16 +477,22 @@ impl ResolvedSessionTarget {
             SessionTarget::Create {
                 workspace,
                 metadata,
-                path,
-                in_memory,
+                persistence,
                 parent_session_id,
                 session_id,
             } => {
+                let session_path = match &persistence {
+                    SessionPersistenceConfig::Jsonl(path)
+                    | SessionPersistenceConfig::EphemeralAt(path) => path.clone(),
+                    SessionPersistenceConfig::Ephemeral | SessionPersistenceConfig::Custom(_) => {
+                        PathBuf::new()
+                    }
+                };
                 let request = SessionGenerationRequest {
                     runtime_scope,
                     cwd: workspace.cwd().to_path_buf(),
                     workspace,
-                    session_path: path.clone(),
+                    session_path,
                     reason,
                     generation_overlay,
                     initial_state,
@@ -472,8 +502,7 @@ impl ResolvedSessionTarget {
                 };
                 Ok((
                     Self::Create {
-                        path,
-                        in_memory,
+                        persistence,
                         parent_session_id,
                         session_id,
                         metadata,
@@ -715,11 +744,13 @@ impl SessionSlot {
                     parent_reference,
                 } => {
                     let inherit_workspace = cwd == current.runtime().cwd();
-                    let target = match parent_session_id {
+                    let mut target = match parent_session_id {
                         Some(parent) => SessionTarget::create_with_parent(cwd, &path, parent),
                         None => SessionTarget::create(cwd, &path),
+                    };
+                    if !current.store().is_persistent() {
+                        target = target.without_persistence();
                     }
-                    .with_in_memory(!current.store().is_persistent());
                     let mut target = if inherit_workspace {
                         let header = current.store().header();
                         target.with_workspace(
@@ -751,7 +782,9 @@ impl SessionSlot {
                 } => {
                     let target = if let Some(store) = store {
                         SessionTarget::reuse_store(store)
-                    } else if comparable_path(&previous_session_file) == comparable_path(&path) {
+                    } else if !previous_session_file.as_os_str().is_empty()
+                        && comparable_path(&previous_session_file) == comparable_path(&path)
+                    {
                         SessionTarget::reuse_store(current.store().clone())
                     } else {
                         SessionTarget::open(&path)
@@ -1035,17 +1068,15 @@ impl SessionSlot {
 
         let prepared = match target {
             ResolvedSessionTarget::Create {
-                path,
-                in_memory,
+                persistence,
                 parent_session_id,
                 session_id,
                 metadata,
             } => {
                 options.parent_session_id = parent_session_id;
-                options.in_memory = in_memory;
                 options.session_id = session_id;
                 options.header_metadata = metadata;
-                AgentSession::prepare_create(runtime, path, options)
+                AgentSession::prepare_create_with_persistence(runtime, persistence, options)
             }
             ResolvedSessionTarget::Existing { store, recovery } => {
                 options.parent_session_id = None;

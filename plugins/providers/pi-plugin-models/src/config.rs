@@ -747,6 +747,9 @@ pub(crate) fn load_models_file(
     path: &Path,
     runtime_api_keys: &BTreeMap<ProviderId, String>,
 ) -> Result<Vec<PreparedProvider>, ModelsPluginError> {
+    if path.as_os_str().is_empty() {
+        return Ok(Vec::new());
+    }
     let content = match std::fs::read_to_string(path) {
         Ok(content) => content,
         Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -757,7 +760,15 @@ pub(crate) fn load_models_file(
             });
         }
     };
-    let stripped = strip_json_comments(&content).map_err(|message| ModelsPluginError::Parse {
+    compile_models_document(path, &content, runtime_api_keys)
+}
+
+pub(crate) fn compile_models_document(
+    path: &Path,
+    content: &str,
+    runtime_api_keys: &BTreeMap<ProviderId, String>,
+) -> Result<Vec<PreparedProvider>, ModelsPluginError> {
+    let stripped = strip_json_comments(content).map_err(|message| ModelsPluginError::Parse {
         path: path.to_path_buf(),
         message,
     })?;

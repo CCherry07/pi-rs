@@ -160,8 +160,15 @@ const uiSurfaceCommandSchema = z.discriminatedUnion("type", [
   ]).nullish() }),
   z.strictObject({ type: z.literal("mouseResult"), id: z.number().int().nonnegative(), result: uiMouseResultSchema }),
 ]);
+const uiAppActionSchema = z.enum([
+  "clear", "interrupt", "exit", "paste", "copy", "followUp", "dequeue",
+  "newSession", "tree", "fork", "resume",
+  "modelSelect", "modelCycleForward", "modelCycleBackward",
+  "thinkingCycle", "thinkingToggle", "thinkingSave", "toolsExpand",
+]);
+export type UiAppAction = z.infer<typeof uiAppActionSchema>;
 const uiProductCommandSchema = z.discriminatedUnion("type", [
-  z.strictObject({ type: z.literal("appAction"), action: z.enum(["clear", "interrupt", "exit", "paste", "copy", "followUp", "dequeue", "newSession", "tree", "fork", "resume"]) }),
+  z.strictObject({ type: z.literal("appAction"), action: uiAppActionSchema }),
   z.strictObject({ type: z.literal("editorText"), text: z.string(), append: z.boolean() }),
   z.strictObject({ type: z.literal("toolsExpanded"), expanded: z.boolean() }),
   z.strictObject({ type: z.literal("title"), title: z.string() }),

@@ -654,7 +654,7 @@ fn render_prompt_template(
 mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use pi_sdk::{AgentHarness, ModelSelection};
+    use pi::{AgentHarness, ModelSelection};
 
     use super::*;
 

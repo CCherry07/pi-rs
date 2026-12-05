@@ -16,7 +16,7 @@ use ratatui::{
 };
 use tokio::sync::oneshot;
 
-use super::super::super::UiPalette;
+use super::super::super::theme::Theme;
 use super::super::graphics::Graphics;
 use super::runtime::{self, TreeRuntime};
 #[path = "mouse.rs"]
@@ -193,6 +193,22 @@ impl SurfaceOwners {
             }
         }
     }
+    pub(super) fn has_focused_region(&self) -> bool {
+        self.focused.is_some()
+    }
+    pub(super) fn focused_cursor_position(&self) -> Option<ratatui::layout::Position> {
+        let target = self.focused.as_ref()?;
+        let owner = self
+            .owners
+            .iter()
+            .find(|entry| entry.frame.owner == target.owner)?;
+        let region = owner
+            .regions
+            .iter()
+            .find(|state| state.id == target.region)?;
+        region.bounds.get()?;
+        region.tree.borrow().cursor_position()
+    }
     pub(super) fn snapshots(&self) -> Vec<UiRegionSnapshot> {
         self.owners
             .iter()
@@ -354,6 +370,19 @@ impl SurfaceOwners {
                             .overlay
                             .as_ref()
                             .is_some_and(|options| options.non_capturing)
+                    } else if region.placement == UiRegionPlacement::Editor {
+                        let focused_is_overlay = self
+                            .focused
+                            .as_ref()
+                            .and_then(|target| self.locate(target))
+                            .is_some_and(|(o, r)| {
+                                self.owners[o].frame.regions[r].placement
+                                    == UiRegionPlacement::Overlay
+                            });
+                        !focused_is_overlay
+                            && self.owners[index].regions.iter().any(|state| {
+                                state.id == region.id && state.tree.borrow().interactive()
+                            })
                     } else {
                         self.focused.is_none()
                             && self.owners[index].regions.iter().any(|state| {
@@ -631,9 +660,10 @@ impl SurfaceOwners {
         frame: &mut ratatui::Frame<'_>,
         placement: UiRegionPlacement,
         mut area: Rect,
-        palette: UiPalette,
+        theme: &Theme,
         graphics: &mut Graphics,
     ) {
+        let inline_editor = placement == UiRegionPlacement::Editor;
         for (index, owner) in self.owners.iter().enumerate() {
             if !self.visible(index, placement) {
                 continue;
@@ -641,13 +671,15 @@ impl SurfaceOwners {
             for region in owner.frame.regions.iter().filter(|region| {
                 region.placement == placement && self.region_visible(index, region)
             }) {
-                let height = runtime::measure(&region.root, area.width, palette).min(area.height);
+                let height = runtime::measure(&region.root, area.width, theme, inline_editor)
+                    .min(area.height);
                 self.draw_region(
                     index,
                     region,
                     frame,
                     Rect::new(area.x, area.y, area.width, height),
-                    palette,
+                    theme,
+                    inline_editor,
                     graphics,
                 );
                 area.y += height;
@@ -658,7 +690,7 @@ impl SurfaceOwners {
     pub(super) fn draw_overlays(
         &self,
         frame: &mut ratatui::Frame<'_>,
-        palette: UiPalette,
+        theme: &Theme,
         graphics: &mut Graphics,
     ) {
         let root = frame.area();
@@ -681,18 +713,20 @@ impl SurfaceOwners {
                 root,
                 &region.root,
                 &region.overlay.clone().unwrap_or_default(),
-                palette,
+                theme,
             );
-            self.draw_region(index, region, frame, area, palette, graphics);
+            self.draw_region(index, region, frame, area, theme, false, graphics);
         }
     }
+    #[allow(clippy::too_many_arguments)]
     fn draw_region(
         &self,
         index: usize,
         region: &UiRegion,
         frame: &mut ratatui::Frame<'_>,
         area: Rect,
-        palette: UiPalette,
+        theme: &Theme,
+        inline_editor: bool,
         graphics: &mut Graphics,
     ) {
         let runtime = self.owners[index]
@@ -705,7 +739,7 @@ impl SurfaceOwners {
         graphics.occlude(area);
         frame.render_widget(Clear, area);
         let mut tree = runtime.tree.borrow_mut();
-        tree.render(&region.root, frame, area, palette, active);
+        tree.render(&region.root, frame, area, theme, active, inline_editor);
         tree.record_graphics(&region.root, area, graphics);
     }
 }

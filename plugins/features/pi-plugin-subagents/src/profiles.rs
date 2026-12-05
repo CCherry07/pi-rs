@@ -8,34 +8,129 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum SystemPromptMode {
+pub enum SystemPromptMode {
     Append,
     Replace,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct SubagentProfile {
-    pub(crate) name: String,
-    pub(crate) aliases: Vec<String>,
-    pub(crate) description: String,
-    pub(crate) instructions: String,
-    pub(crate) system_prompt_mode: SystemPromptMode,
-    pub(crate) inherit_project_context: bool,
-    pub(crate) allow_nested_subagents: bool,
-    pub(crate) max_subagent_depth: Option<usize>,
+pub struct SubagentProfile {
+    pub name: String,
+    pub aliases: Vec<String>,
+    pub description: String,
+    pub instructions: String,
+    pub system_prompt_mode: SystemPromptMode,
+    pub inherit_project_context: bool,
+    pub allow_nested_subagents: bool,
+    pub max_subagent_depth: Option<usize>,
     /// `None` inherits the calling session; `Some([])` selects no tools.
-    pub(crate) tools: Option<Vec<String>>,
+    pub tools: Option<Vec<String>>,
     /// Applied after inherited or explicit tool selection. Unknown names are ignored.
-    pub(crate) excluded_tools: Vec<String>,
+    pub excluded_tools: Vec<String>,
     /// Normalized model reference. `None` inherits the calling session.
-    pub(crate) model: Option<String>,
-    pub(crate) thinking_level: Option<ThinkingLevel>,
-    pub(crate) default_context: IsolatedContextMode,
-    pub(crate) inherit_skills: bool,
-    pub(crate) skills: Vec<String>,
-    pub(crate) skill_paths: Vec<PathBuf>,
-    pub(crate) timeout: Option<Duration>,
+    pub model: Option<String>,
+    pub thinking_level: Option<ThinkingLevel>,
+    pub default_context: IsolatedContextMode,
+    pub inherit_skills: bool,
+    pub skills: Vec<String>,
+    pub skill_paths: Vec<PathBuf>,
+    pub timeout: Option<Duration>,
+}
+
+impl SubagentProfile {
+    /// Constructs a pure in-memory subagent profile without reading `.pi/agents/*.md` files.
+    pub fn new(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        instructions: impl Into<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            aliases: Vec::new(),
+            description: description.into(),
+            instructions: instructions.into(),
+            system_prompt_mode: SystemPromptMode::Replace,
+            inherit_project_context: false,
+            allow_nested_subagents: false,
+            max_subagent_depth: None,
+            tools: None,
+            excluded_tools: Vec::new(),
+            model: None,
+            thinking_level: None,
+            default_context: IsolatedContextMode::Fresh,
+            inherit_skills: false,
+            skills: Vec::new(),
+            skill_paths: Vec::new(),
+            timeout: None,
+        }
+    }
+
+    pub fn with_aliases<I, S>(mut self, aliases: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.aliases = aliases.into_iter().map(Into::into).collect();
+        self
+    }
+
+    pub fn with_system_prompt_mode(mut self, mode: SystemPromptMode) -> Self {
+        self.system_prompt_mode = mode;
+        self
+    }
+
+    pub fn with_tools<I, S>(mut self, tools: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.tools = Some(tools.into_iter().map(Into::into).collect());
+        self
+    }
+
+    pub fn with_excluded_tools<I, S>(mut self, tools: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.excluded_tools = tools.into_iter().map(Into::into).collect();
+        self
+    }
+
+    pub fn with_model(mut self, model: impl Into<String>) -> Self {
+        self.model = Some(model.into());
+        self
+    }
+
+    pub fn with_thinking_level(mut self, level: ThinkingLevel) -> Self {
+        self.thinking_level = Some(level);
+        self
+    }
+
+    pub fn with_default_context(mut self, context: IsolatedContextMode) -> Self {
+        self.default_context = context;
+        self
+    }
+
+    pub fn with_allow_nested_subagents(mut self, allow: bool) -> Self {
+        self.allow_nested_subagents = allow;
+        self
+    }
+
+    pub fn with_skills<I, S>(mut self, skills: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.skills = skills.into_iter().map(Into::into).collect();
+        self
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
 }
 
 pub(crate) fn builtin_profiles() -> Vec<SubagentProfile> {

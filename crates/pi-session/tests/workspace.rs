@@ -179,26 +179,23 @@ async fn multi_root_workspace_survives_execution_reload_resume_and_fork() {
     let path = root.path().join("a.jsonl");
     let metadata = serde_json::Map::from_iter([("unrelated".into(), json!({"preserve":true}))]);
     let first = manager
-        .create_session(pi_session::CreateSessionOptions {
-            workspace: first_spec.clone(),
-            path: path.clone(),
-            in_memory: false,
-            session_id: Some("workspace-session".into()),
-            metadata: Some(metadata),
-            generation_overlay: pi_session::SessionGenerationOverlay::new()
-                .with_execution_origin(pi_plugin::SessionExecutionOrigin::Subagent),
-        })
+        .create_session(
+            pi_session::CreateSessionOptions::new(first_spec.cwd(), &path)
+                .with_workspace(first_spec.clone())
+                .with_session_id("workspace-session")
+                .with_metadata(metadata)
+                .with_overlay(
+                    pi_session::SessionGenerationOverlay::new()
+                        .with_execution_origin(pi_plugin::SessionExecutionOrigin::Subagent),
+                ),
+        )
         .await
         .unwrap();
     let second = manager
-        .create_session(pi_session::CreateSessionOptions {
-            workspace: second_spec.clone(),
-            path: root.path().join("b.jsonl"),
-            in_memory: false,
-            session_id: None,
-            metadata: None,
-            generation_overlay: Default::default(),
-        })
+        .create_session(
+            pi_session::CreateSessionOptions::new(second_spec.cwd(), root.path().join("b.jsonl"))
+                .with_workspace(second_spec.clone()),
+        )
         .await
         .unwrap();
     assert!(!path.exists());

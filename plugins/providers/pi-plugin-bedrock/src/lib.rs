@@ -111,6 +111,21 @@ impl AmazonBedrockPlugin {
         Self::from_stored_with_transport(bearer_token, overrides, Arc::new(ReqwestTransport::new()))
     }
 
+    pub fn new_isolated_with_transport(
+        bearer_token: Option<String>,
+        values: BTreeMap<String, String>,
+        transport: Arc<dyn HttpTransport>,
+    ) -> Result<Self, ProviderError> {
+        let prefer_profile = values.contains_key("AWS_PROFILE");
+        let config = BedrockConfig::from_settings(
+            bearer_token,
+            AwsCredentialSettings::from_values_with_defaults(values, prefer_profile, false),
+        )?;
+        Ok(Self {
+            provider: Arc::new(AmazonBedrockProvider::with_transport(config, transport)?),
+        })
+    }
+
     pub fn from_stored_with_transport(
         bearer_token: Option<String>,
         overrides: BTreeMap<String, String>,

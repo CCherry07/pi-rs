@@ -14,7 +14,9 @@ use pi_core::{PluginId, ProviderId};
 use pi_plugin::{ProviderError, ProviderPlugin, ProviderRegisterContext, Result};
 use pi_provider::{HttpTransport, ReqwestTransport};
 
-use config::{PreparedProvider, compile_extension_provider, load_models_file};
+use config::{
+    PreparedProvider, compile_extension_provider, compile_models_document, load_models_file,
+};
 use provider::ModelsJsonProvider;
 use resolver::ConfigValueResolver;
 
@@ -34,6 +36,7 @@ pub struct ModelsPluginOptions {
     pub path: PathBuf,
     pub runtime_api_keys: BTreeMap<ProviderId, String>,
     pub extension_provider_configs: BTreeMap<ProviderId, serde_json::Value>,
+    models_document: Option<(PathBuf, String)>,
     base_provider_configs: BTreeMap<ProviderId, serde_json::Value>,
     credential_sources: BTreeMap<ProviderId, ModelCredentialSource>,
     credential_source_factory: Option<Arc<CredentialSourceFactory>>,
@@ -70,10 +73,26 @@ impl ModelsPluginOptions {
             path: path.into(),
             runtime_api_keys: BTreeMap::new(),
             extension_provider_configs: BTreeMap::new(),
+            models_document: None,
             base_provider_configs: BTreeMap::new(),
             credential_sources: BTreeMap::new(),
             credential_source_factory: None,
         }
+    }
+
+    /// Creates programmable options that perform no filesystem reads.
+    pub fn programmatic() -> Self {
+        Self::new(PathBuf::new())
+    }
+
+    /// Supplies raw `models.json` text already loaded by a caller or host.
+    pub fn with_models_document(
+        mut self,
+        source_label: impl Into<PathBuf>,
+        content: impl Into<String>,
+    ) -> Self {
+        self.models_document = Some((source_label.into(), content.into()));
+        self
     }
 
     pub fn for_agent_dir(agent_dir: impl AsRef<Path>) -> Self {
@@ -200,7 +219,12 @@ impl ModelsPlugin {
         options: ModelsPluginOptions,
         transport: Arc<dyn HttpTransport>,
     ) -> std::result::Result<Self, ModelsPluginError> {
-        let file_providers = load_models_file(&options.path, &options.runtime_api_keys)?;
+        let file_providers = match &options.models_document {
+            Some((label, content)) => {
+                compile_models_document(label, content, &options.runtime_api_keys)?
+            }
+            None => load_models_file(&options.path, &options.runtime_api_keys)?,
+        };
         let mut providers = BTreeMap::<ProviderId, PreparedProviderLayers>::new();
         for provider in file_providers {
             providers.insert(

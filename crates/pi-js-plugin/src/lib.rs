@@ -332,6 +332,8 @@ pub struct JsGenerationRequest {
     pub reason: JsResourceDiscoverReason,
     #[serde(default, skip_serializing_if = "is_false")]
     pub offline: bool,
+    #[serde(default = "default_json_object")]
+    pub settings: Value,
 }
 
 const fn default_output_pad() -> u8 {
@@ -344,6 +346,10 @@ const fn default_show_images() -> bool {
 
 const fn is_false(value: &bool) -> bool {
     !*value
+}
+
+fn default_json_object() -> Value {
+    Value::Object(serde_json::Map::new())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -588,6 +594,9 @@ mod wire_tests {
                 mcp_servers_changed: false,
                 reason: super::JsResourceDiscoverReason::Startup,
                 offline: false,
+                settings: json!({
+                    "compaction": { "enabled": true, "reserveTokens": 8192 }
+                }),
             },
         })
         .unwrap();
@@ -599,6 +608,7 @@ mod wire_tests {
         assert_eq!(request["mode"], "print");
         assert_eq!(request["cwd"], "/workspace");
         assert_eq!(request["flagValues"]["fixture"], true);
+        assert_eq!(request["settings"]["compaction"]["reserveTokens"], 8192);
         assert!(request.get("mcpServerMutations").is_none());
         assert!(request.get("mcpServersChanged").is_none());
         assert!(request.get("explicitPaths").is_none());

@@ -362,6 +362,12 @@ and active-selection setter. Tools that execute or activate other tools should o
 ordinary tools default to false. Retained Session capabilities reject selection/query calls after
 generation retirement. Rebuild native plugins against this exact SDK after these contract changes.
 
+`UiAppAction` additionally includes `ModelSelect`, `ModelCycleForward`, `ModelCycleBackward`,
+`ThinkingCycle`, `ThinkingToggle`, `ThinkingSave`, and `ToolsExpand` so custom editor components
+forward all app-level shortcuts through the shared product command channel. This additive enum
+change is covered by the exact-build source fingerprint; native plugins must rebuild against the
+updated SDK.
+
 `UiContextAccess::ui_dialog` adds typed semantic confirmation, selection and text-entry requests.
 `UiContext` uses these capabilities in RPC frontends and retains declarative rendering in TUI
 frontends. Cancelled dialogs do not open a fallback surface. The extended trait is covered by the

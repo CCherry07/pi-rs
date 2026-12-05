@@ -162,6 +162,13 @@ impl ToolContext {
         &self.workspace
     }
 
+    /// Returns a cloned context rebound to `workspace` while retaining session,
+    /// model, UI, cancellation, and nested-tool capabilities.
+    pub fn with_workspace(mut self, workspace: crate::WorkspaceSnapshot) -> Self {
+        self.workspace = workspace;
+        self
+    }
+
     pub fn cwd(&self) -> &std::path::Path {
         self.workspace.cwd()
     }

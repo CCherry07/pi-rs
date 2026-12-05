@@ -19,12 +19,14 @@ use super::theme::{BgToken, FgToken, Theme};
 use super::{ShellState, ToolState};
 
 const BASH_PREVIEW_LINES: usize = 5;
+const SHELL_CARD_PREVIEW_LINES: usize = 20;
 const FALLBACK_PREVIEW_LINES: usize = 10;
 const WRITE_PREVIEW_LINES: usize = 10;
 const READ_PREVIEW_LINES: usize = 10;
 const GREP_PREVIEW_LINES: usize = 15;
 const FIND_PREVIEW_LINES: usize = 20;
 const LS_PREVIEW_LINES: usize = 20;
+const DEFAULT_MAX_LINES: u64 = 2_000;
 const DEFAULT_MAX_BYTES: u64 = 50 * 1024;
 const COLLAPSED_ARGS_CHARS: usize = 100;
 
@@ -32,6 +34,7 @@ const COLLAPSED_ARGS_CHARS: usize = 100;
 pub(crate) struct RenderedCard {
     pub(crate) lines: Vec<Line<'static>>,
     pub(crate) background: Option<Color>,
+    pub(crate) images: Vec<crate::markdown::RenderedImage>,
 }
 
 pub(crate) struct ToolRenderInput<'a> {
@@ -52,6 +55,13 @@ pub(crate) struct ToolRenderInput<'a> {
 }
 
 pub(crate) fn render_tool_card(input: ToolRenderInput<'_>) -> RenderedCard {
+    render_tool_card_with_images(input, false)
+}
+
+pub(crate) fn render_tool_card_with_images(
+    input: ToolRenderInput<'_>,
+    show_images: bool,
+) -> RenderedCard {
     let pad = " ".repeat(input.output_pad);
     let is_partial = matches!(input.state, ToolState::Pending | ToolState::Running);
     let is_error = matches!(input.state, ToolState::Failed(_));
@@ -63,6 +73,7 @@ pub(crate) fn render_tool_card(input: ToolRenderInput<'_>) -> RenderedCard {
         BgToken::ToolSuccessBg
     };
 
+    let is_diff_tool = matches!(input.name, "edit" | "hashline_edit");
     let mut body = match input.name {
         "edit" | "hashline_edit" => render_edit_tool(&input, &pad, is_error, &mut bg_token),
         "write" => render_write_tool(&input, &pad, is_error),
@@ -75,15 +86,128 @@ pub(crate) fn render_tool_card(input: ToolRenderInput<'_>) -> RenderedCard {
         _ => render_fallback_tool(&input, &pad, is_error),
     };
 
+    if !is_diff_tool
+        && let Some(max_width) = input.max_width
+        && max_width > 0
+        && input.output_pad > 0
+    {
+        body = wrap_padded_card_lines(body, usize::from(max_width), input.output_pad);
+    }
+
     // Match legacy/pi Box(paddingX = outputPad, paddingY = 1)
     let mut framed = Vec::with_capacity(body.len() + 2);
     framed.push(Line::default());
     framed.append(&mut body);
+
+    let mut images = Vec::new();
+    let result_images = extract_result_images(input.render_result);
+    if !result_images.is_empty() {
+        const TOOL_IMAGE_ROWS: u16 = 10;
+        for (mime, data) in result_images {
+            let line_idx = framed.len();
+            let height = if show_images { TOOL_IMAGE_ROWS } else { 1 };
+            images.push(crate::markdown::RenderedImage {
+                line: line_idx,
+                height,
+                url: format!("data:{mime};base64,{data}"),
+                alt: mime.clone(),
+            });
+            framed.push(Line::from(vec![
+                Span::raw(pad.clone()),
+                Span::styled(format!("[image: {mime}]"), input.theme.fg(FgToken::Dim)),
+            ]));
+            for _ in 1..height {
+                framed.push(Line::default());
+            }
+        }
+    }
+
     framed.push(Line::default());
 
     RenderedCard {
         lines: framed,
         background: input.theme.bg_color(bg_token),
+        images,
+    }
+}
+
+fn extract_result_images(render_result: Option<&Value>) -> Vec<(String, String)> {
+    let Some(blocks) = render_result
+        .and_then(|v| v.get("content"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for block in blocks {
+        if block.get("type").and_then(Value::as_str) != Some("image") {
+            continue;
+        }
+        let mime = block
+            .get("mimeType")
+            .or_else(|| block.get("mime_type"))
+            .and_then(Value::as_str)
+            .unwrap_or("image/png");
+        if let Some(data) = block.get("data").and_then(Value::as_str)
+            && !data.is_empty()
+        {
+            out.push((mime.to_string(), data.to_string()));
+        }
+    }
+    out
+}
+
+fn wrap_padded_card_lines(
+    lines: Vec<Line<'static>>,
+    total_width: usize,
+    pad: usize,
+) -> Vec<Line<'static>> {
+    let prefix = " ".repeat(pad);
+    let stripped: Vec<Line<'static>> = lines
+        .into_iter()
+        .map(|mut line| {
+            if let Some(first) = line.spans.first_mut()
+                && first.style == Style::default()
+                && first.content.as_ref() == prefix.as_str()
+            {
+                line.spans.remove(0);
+            }
+            line
+        })
+        .collect();
+    crate::markdown::render::wrap_lines_with_padding(stripped, total_width, pad)
+}
+
+/// Truncates styled lines to the last `max_visual_lines` wrapped visual lines,
+/// returning `(kept_visual_lines, hidden_visual_line_count)` matching `legacy/pi` `visual-truncate.ts`.
+fn visual_truncate_tail(
+    lines: Vec<Line<'static>>,
+    max_visual_lines: usize,
+    total_width: Option<u16>,
+    pad: usize,
+) -> (Vec<Line<'static>>, usize) {
+    let visual = match total_width {
+        Some(w) if w > 0 => {
+            crate::markdown::render::wrap_lines_with_padding(lines, usize::from(w), pad)
+        }
+        _ => {
+            let prefix = " ".repeat(pad);
+            lines
+                .into_iter()
+                .map(|mut line| {
+                    if pad > 0 {
+                        line.spans.insert(0, Span::raw(prefix.clone()));
+                    }
+                    line
+                })
+                .collect()
+        }
+    };
+    if visual.len() <= max_visual_lines {
+        (visual, 0)
+    } else {
+        let hidden = visual.len() - max_visual_lines;
+        (visual.into_iter().skip(hidden).collect(), hidden)
     }
 }
 
@@ -96,107 +220,154 @@ pub(crate) fn render_interactive_shell_card(
     expanded: bool,
     expand_key_hint: &str,
     output_pad: usize,
+    max_width: Option<u16>,
+    animation_frame: usize,
     theme: &Theme,
 ) -> RenderedCard {
+    const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
     let pad = " ".repeat(output_pad);
-    let (bg_token, status_span) = match state {
-        ShellState::Running => (
-            BgToken::ToolPendingBg,
-            Some(Span::styled("  running", theme.fg(FgToken::Warning))),
-        ),
-        ShellState::Finished {
-            cancelled: true, ..
-        } => (
-            BgToken::ToolErrorBg,
-            Some(Span::styled("  cancelled", theme.fg(FgToken::Warning))),
-        ),
-        ShellState::Finished {
-            timed_out: true, ..
-        } => (
-            BgToken::ToolErrorBg,
-            Some(Span::styled("  timed out", theme.fg(FgToken::Error))),
-        ),
-        ShellState::Finished {
-            exit_code: Some(code),
-            ..
-        } if *code != 0 => (
-            BgToken::ToolErrorBg,
-            Some(Span::styled(
-                format!("  exit {code}"),
-                theme.fg(FgToken::Error),
-            )),
-        ),
-        ShellState::Finished {
-            truncated: true, ..
-        } => (
-            BgToken::ToolSuccessBg,
-            Some(Span::styled("  truncated", theme.fg(FgToken::Warning))),
-        ),
-        ShellState::Finished { .. } => (BgToken::ToolSuccessBg, None),
-        ShellState::Failed(_) => (BgToken::ToolErrorBg, None),
+    let color_token = if excluded_from_context {
+        FgToken::Dim
+    } else {
+        FgToken::BashMode
     };
+    let border_style = theme.fg(color_token);
+    let border_width = usize::from(max_width.unwrap_or(80).max(1));
+    let border_line = Line::from(Span::styled("─".repeat(border_width), border_style));
 
-    let prefix = if excluded_from_context { "!!" } else { "!" };
-    let mut header = vec![
+    // Match legacy/pi BashExecutionComponent: borderless bg, top/bottom DynamicBorder, bold `$ cmd`.
+    let mut lines = vec![border_line.clone()];
+    lines.push(Line::from(vec![
         Span::raw(pad.clone()),
         Span::styled(
-            format!("{prefix} {command}"),
-            theme.fg(FgToken::BashMode).add_modifier(Modifier::BOLD),
+            format!("$ {}", replace_tabs(&normalize_display_text(command))),
+            border_style.add_modifier(Modifier::BOLD),
         ),
-    ];
-    if excluded_from_context {
-        header.push(Span::styled(
-            " (excluded from context)",
-            theme.fg(FgToken::Dim),
-        ));
-    }
-    if let Some(status_span) = status_span {
-        header.push(status_span);
-    }
+    ]));
 
-    let mut lines = vec![Line::default(), Line::from(header)];
     let cleaned = normalize_display_text(output);
     let trimmed = cleaned.trim_end_matches('\n');
+    let mut hidden_visual_lines = 0usize;
+    let mut total_output_visual_lines = 0usize;
     if !trimmed.is_empty() {
         lines.push(Line::default());
-        let raw_lines = trimmed.split('\n').collect::<Vec<_>>();
-        if expanded || raw_lines.len() <= 12 {
-            for line in raw_lines {
+        let styled_lines: Vec<Line<'static>> = trimmed
+            .split('\n')
+            .map(|line| Line::from(Span::styled(replace_tabs(line), theme.fg(FgToken::Muted))))
+            .collect();
+        if expanded {
+            let wrapped = match max_width {
+                Some(w) if w > 0 => crate::markdown::render::wrap_lines_with_padding(
+                    styled_lines,
+                    usize::from(w),
+                    output_pad,
+                ),
+                _ => styled_lines
+                    .into_iter()
+                    .map(|mut line| {
+                        if output_pad > 0 {
+                            line.spans.insert(0, Span::raw(pad.clone()));
+                        }
+                        line
+                    })
+                    .collect(),
+            };
+            total_output_visual_lines = wrapped.len();
+            lines.extend(wrapped);
+        } else {
+            let (kept, hidden) = visual_truncate_tail(
+                styled_lines,
+                SHELL_CARD_PREVIEW_LINES,
+                max_width,
+                output_pad,
+            );
+            hidden_visual_lines = hidden;
+            total_output_visual_lines = kept.len() + hidden;
+            lines.extend(kept);
+        }
+    }
+
+    // Status & expand/collapse hints below output (matching bash-execution.ts)
+    match state {
+        ShellState::Running => {
+            let spinner = SPINNER[animation_frame % SPINNER.len()];
+            lines.push(Line::default());
+            lines.push(Line::from(vec![
+                Span::raw(pad.clone()),
+                Span::styled(format!("{spinner} "), border_style),
+                Span::styled("Running... (esc to cancel)", theme.fg(FgToken::Muted)),
+            ]));
+        }
+        ShellState::Finished {
+            exit_code,
+            cancelled,
+            timed_out,
+            truncated,
+        } => {
+            if *cancelled {
+                lines.push(Line::default());
                 lines.push(Line::from(vec![
                     Span::raw(pad.clone()),
-                    Span::styled(replace_tabs(line), theme.fg(FgToken::ToolOutput)),
+                    Span::styled("(cancelled)", theme.fg(FgToken::Warning)),
+                ]));
+            } else if *timed_out {
+                lines.push(Line::default());
+                lines.push(Line::from(vec![
+                    Span::raw(pad.clone()),
+                    Span::styled("(timed out)", theme.fg(FgToken::Error)),
+                ]));
+            } else if let Some(code) = exit_code
+                && *code != 0
+            {
+                lines.push(Line::default());
+                lines.push(Line::from(vec![
+                    Span::raw(pad.clone()),
+                    Span::styled(format!("(exit {code})"), theme.fg(FgToken::Error)),
                 ]));
             }
-        } else {
-            let hidden = raw_lines.len() - 12;
-            lines.push(earlier_lines_hint(&pad, hidden, expand_key_hint, theme));
-            for line in &raw_lines[hidden..] {
+            if *truncated {
+                lines.push(Line::default());
                 lines.push(Line::from(vec![
                     Span::raw(pad.clone()),
-                    Span::styled(replace_tabs(line), theme.fg(FgToken::ToolOutput)),
+                    Span::styled("[Truncated]", theme.fg(FgToken::Warning)),
+                ]));
+            }
+            if !expanded && hidden_visual_lines > 0 {
+                lines.push(Line::from(vec![
+                    Span::raw(pad.clone()),
+                    Span::styled(
+                        format!("... {hidden_visual_lines} more lines ("),
+                        theme.fg(FgToken::Muted),
+                    ),
+                    Span::styled(expand_key_hint.to_string(), theme.fg(FgToken::Dim)),
+                    Span::styled(" to expand)", theme.fg(FgToken::Muted)),
+                ]));
+            } else if expanded && total_output_visual_lines > SHELL_CARD_PREVIEW_LINES {
+                lines.push(Line::from(vec![
+                    Span::raw(pad.clone()),
+                    Span::styled("(", theme.fg(FgToken::Muted)),
+                    Span::styled(expand_key_hint.to_string(), theme.fg(FgToken::Dim)),
+                    Span::styled(" to collapse)", theme.fg(FgToken::Muted)),
                 ]));
             }
         }
-    } else if !matches!(state, ShellState::Running) && !matches!(state, ShellState::Failed(_)) {
-        lines.push(Line::from(vec![
-            Span::raw(pad.clone()),
-            Span::styled("(no output)", theme.fg(FgToken::Muted)),
-        ]));
+        ShellState::Failed(error) => {
+            if !error.is_empty() {
+                lines.push(Line::default());
+                lines.push(Line::from(vec![
+                    Span::raw(pad),
+                    Span::styled(replace_tabs(error), theme.fg(FgToken::Error)),
+                ]));
+            }
+        }
     }
-    if let ShellState::Failed(error) = state
-        && !error.is_empty()
-    {
-        lines.push(Line::default());
-        lines.push(Line::from(vec![
-            Span::raw(pad),
-            Span::styled(replace_tabs(error), theme.fg(FgToken::Error)),
-        ]));
-    }
-    lines.push(Line::default());
+
+    lines.push(border_line);
 
     RenderedCard {
         lines,
-        background: theme.bg_color(bg_token),
+        background: None,
+        images: Vec::new(),
     }
 }
 
@@ -439,33 +610,35 @@ fn render_shell_tool(
     let trimmed = output.trim();
     if !trimmed.is_empty() {
         lines.push(Line::default());
-        let out_lines = trimmed.split('\n').collect::<Vec<_>>();
-        let out_style = if is_error {
-            theme.fg(FgToken::Error)
-        } else {
-            theme.fg(FgToken::ToolOutput)
-        };
-        if input.expanded || out_lines.len() <= BASH_PREVIEW_LINES {
-            for line in out_lines {
-                lines.push(Line::from(vec![
-                    Span::raw(pad.to_string()),
-                    Span::styled(replace_tabs(line), out_style),
-                ]));
+        // Match legacy/pi bash.ts:55: output uses ToolOutput even on error (ToolErrorBg signals error).
+        let out_style = theme.fg(FgToken::ToolOutput);
+        let styled_lines: Vec<Line<'static>> = trimmed
+            .split('\n')
+            .map(|line| Line::from(Span::styled(replace_tabs(line), out_style)))
+            .collect();
+        if input.expanded {
+            for mut line in styled_lines {
+                if !pad.is_empty() {
+                    line.spans.insert(0, Span::raw(pad.to_string()));
+                }
+                lines.push(line);
             }
         } else {
-            let hidden = out_lines.len() - BASH_PREVIEW_LINES;
-            lines.push(earlier_lines_hint(
-                pad,
-                hidden,
-                input.expand_key_hint,
-                theme,
-            ));
-            for line in &out_lines[hidden..] {
-                lines.push(Line::from(vec![
-                    Span::raw(pad.to_string()),
-                    Span::styled(replace_tabs(line), out_style),
-                ]));
+            let (kept, hidden) = visual_truncate_tail(
+                styled_lines,
+                BASH_PREVIEW_LINES,
+                input.max_width,
+                input.output_pad,
+            );
+            if hidden > 0 {
+                lines.push(earlier_lines_hint(
+                    pad,
+                    hidden,
+                    input.expand_key_hint,
+                    theme,
+                ));
             }
+            lines.extend(kept);
         }
     } else if is_error {
         let error_text = extract_error_text(input);
@@ -507,6 +680,7 @@ fn render_shell_tool(
             }
         }
         if !warnings.is_empty() {
+            lines.push(Line::default());
             lines.push(Line::from(vec![
                 Span::raw(pad.to_string()),
                 Span::styled(
@@ -524,6 +698,7 @@ fn render_shell_tool(
         .or(input.elapsed_ms);
     if let Some(ms) = recorded_ms {
         let prefix = if is_partial { "Elapsed" } else { "Took" };
+        lines.push(Line::default());
         lines.push(Line::from(vec![
             Span::raw(pad.to_string()),
             Span::styled(
@@ -610,28 +785,27 @@ fn render_read_tool(input: &ToolRenderInput<'_>, pad: &str, is_error: bool) -> V
         return lines;
     }
 
+    // Match legacy/pi renderers/read.ts:122-124: collapsed successful `read` shows header only.
+    if !input.expanded {
+        if let Some(model) = unsupported_by {
+            lines.push(Line::from(vec![
+                Span::raw(pad.to_string()),
+                Span::styled(
+                    format!("[{model} does not support images; it saw a placeholder instead]"),
+                    theme.fg(FgToken::Warning),
+                ),
+            ]));
+        }
+        return lines;
+    }
+
     let output = extract_result_text(input);
     if !output.trim().is_empty() {
         let mut rendered = highlight_source_lines(&output, path_str, pad, theme);
         trim_trailing_blank_lines(&mut rendered, pad);
         if !rendered.is_empty() {
-            let total = rendered.len();
-            let max_lines = if input.expanded {
-                total
-            } else {
-                READ_PREVIEW_LINES
-            };
             lines.push(Line::default());
-            lines.extend(rendered.into_iter().take(max_lines));
-            if total > max_lines {
-                lines.push(more_lines_with_total_hint(
-                    pad,
-                    total - max_lines,
-                    total,
-                    input.expand_key_hint,
-                    theme,
-                ));
-            }
+            lines.extend(rendered);
         }
     }
 
@@ -641,6 +815,10 @@ fn render_read_tool(input: &ToolRenderInput<'_>, pad: &str, is_error: bool) -> V
             .and_then(Value::as_bool)
             .unwrap_or(false)
     {
+        let first_line_exceeds = truncation
+            .get("firstLineExceedsLimit")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let output_lines = truncation
             .get("outputLines")
             .and_then(Value::as_u64)
@@ -649,12 +827,29 @@ fn render_read_tool(input: &ToolRenderInput<'_>, pad: &str, is_error: bool) -> V
             .get("totalLines")
             .and_then(Value::as_u64)
             .unwrap_or(output_lines);
+        let max_lines = truncation
+            .get("maxLines")
+            .and_then(Value::as_u64)
+            .unwrap_or(DEFAULT_MAX_LINES);
+        let max_bytes = truncation
+            .get("maxBytes")
+            .and_then(Value::as_u64)
+            .unwrap_or(DEFAULT_MAX_BYTES);
+        let warning = if first_line_exceeds {
+            format!("[First line exceeds {} limit]", format_size(max_bytes))
+        } else if truncation.get("truncatedBy").and_then(Value::as_str) == Some("lines") {
+            format!(
+                "[Truncated: showing {output_lines} of {total_lines} lines ({max_lines} line limit)]"
+            )
+        } else {
+            format!(
+                "[Truncated: {output_lines} lines shown ({} limit)]",
+                format_size(max_bytes)
+            )
+        };
         lines.push(Line::from(vec![
             Span::raw(pad.to_string()),
-            Span::styled(
-                format!("[Truncated: showing {output_lines} of {total_lines} lines]"),
-                theme.fg(FgToken::Warning),
-            ),
+            Span::styled(warning, theme.fg(FgToken::Warning)),
         ]));
     }
 
@@ -1070,6 +1265,14 @@ fn classify_compact_read(raw_path: &str, cwd: &str) -> Option<(&'static str, Str
             "resource",
             format_path_relative_or_short(&resolved.to_string_lossy(), cwd),
         ));
+    }
+    let rel_posix =
+        format_path_relative_or_short(&resolved.to_string_lossy(), cwd).replace('\\', "/");
+    if rel_posix == "README.md"
+        || rel_posix.starts_with("docs/")
+        || rel_posix.starts_with("examples/")
+    {
+        return Some(("docs", rel_posix));
     }
     None
 }

@@ -493,7 +493,11 @@ Agent 状态。Manager 会选择准确的 host target、保留声明顺序、校
 | 目录                                       | 职责                                                                         |
 | ------------------------------------------ | ---------------------------------------------------------------------------- |
 | `apps/pi-cli`                              | CLI、TUI 和终端生命周期 Adapter                                              |
-| `crates/pi-sdk`                            | 显式配置的通用 Agent 嵌入入口与共享 Project 定义                             |
+| `crates/pi`                                | 单入口 Rig 风格纯可编程 SDK（`providers::*`、`#[pi::tool]`、`Agent`、`AgentHarness`） |
+| `crates/pi-provider`                       | 厂商无关 HTTP/SSE 传输层、`CredentialRepository` 与单飞 OAuth 刷新           |
+| `plugins/providers/pi-provider-catalog`    | 领域无关的内置 LLM 模型目录、可编程路由、目录刷新与鉴权探测                  |
+| `plugins/features/pi-plugin-mcp-session`   | 会话级 MCP 连接池监督、凭据快照与动态挂载覆盖                                |
+| `plugins/features/pi-plugin-tool-images`   | 工具返回图片的多模态格式转换与模型规格缩放                                   |
 | `domains/coding`                           | Coding 默认配置、项目资源、工具与产品 generation 装配                        |
 | `crates/pi-eval`                           | 通用评测执行、评分、产物和对比报告                                           |
 | `domains/coding/eval`                      | Coding 评测配置与隔离产品环境准备（`pi-coding-eval`）                        |
@@ -518,9 +522,8 @@ Agent 状态。Manager 会选择准确的 host target、保留声明顺序、校
 | `crates/pi-js-package-manager`             | Pi 兼容的 JS/TS 发现与本地/npm/git package 管理                              |
 | `crates/pi-js-plugin` / `bindings/pi-napi` | 强类型 JS lifecycle adapter 与 Node/NAPI 边界                                |
 | `packages/pi`                              | Node 启动层、Pi extension 发现、Jiti loader 和 callback generations          |
-| `plugins/`                                 | Prompt/Skill features、Provider catalog 和独立生产工具插件                   |
-| `plugins/features/pi-plugin-memory-hermes` | 持久化记忆、后台学习和分 Scope 的 Skill 整理                                 |
-| `plugins/features/pi-plugin-schedule`      | 持久化定时 Prompt 与隔离会话调度                                             |
+| `plugins/`                                 | 跨领域通用 Provider（`providers/*`）与通用编排能力（`skills`、`prompts`、`subagents`、`mcp`） |
+| `domains/coding/plugins/`                  | Coding 专属插件（`workspace`/Project、本地文件与终端工具、`codemode`、`memory-hermes`、`schedule`、`session-transfer`） |
 | `legacy/pi`                                | 当前 TypeScript Pi 行为参照                                                  |
 | `e2e`                                      | runtime acceptance、黑盒产品 E2E 与示例项目                                  |
 

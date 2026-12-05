@@ -4,20 +4,20 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use axum::response::IntoResponse;
+use pi::session::{
+    self as pi_session, MultiSessionManager, PluginContextBinding, SessionGenerationFactory,
+    SessionGenerationOverlay, SessionGenerationRequest,
+};
 use pi_core::ProviderId;
 use pi_js_plugin::{
     JsGenerationRequest, JsPluginHost, JsProviderOAuthManifest, JsResourceDiscoverReason,
 };
 use pi_plugin::PresentationMode;
-use pi_session::{
-    MultiSessionManager, PluginContextBinding, SessionGenerationFactory, SessionGenerationOverlay,
-    SessionGenerationRequest,
-};
 use pi_settings::SettingsManager;
 
 use super::super::ProductSessionFactory;
 use super::super::activation::prepare_native_packages;
-use crate::auth::read_stored_credential;
+use crate::read_stored_credential;
 use crate::test_support::app_config;
 use crate::{Config, ProjectTrustService};
 
@@ -1353,4 +1353,70 @@ async fn custom_stream_provider_without_base_url_and_oauth_refresh_run_through_s
         .unwrap();
     assert_eq!(updated.secret(), Some("fresh-access"));
     manager.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn js_generation_request_receives_effective_trust_gated_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent_dir = dir.path().join("agent");
+    let project = dir.path().join("project");
+    let extension = agent_dir.join("extensions/settings-probe.ts");
+    std::fs::create_dir_all(extension.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(project.join(".pi")).unwrap();
+    std::fs::write(&extension, "export default function () {}").unwrap();
+    std::fs::write(
+        agent_dir.join("settings.json"),
+        serde_json::json!({
+            "theme": "dark",
+            "compaction": { "enabled": true, "reserveTokens": 12000 }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        project.join(".pi/settings.json"),
+        serde_json::json!({
+            "compaction": { "reserveTokens": 4096 }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    for (trusted, expected_reserve) in [(true, 4096), (false, 12000)] {
+        let mut config = app_config(&agent_dir, None);
+        config.cwd = project.clone();
+        config.session_path = agent_dir.join(format!("settings-{trusted}.jsonl"));
+        config.trust_override = Some(trusted);
+        let (trust, _) = ProjectTrustService::new(
+            &agent_dir,
+            Some(trusted),
+            false,
+            pi_settings::DefaultProjectTrust::Ask,
+        )
+        .unwrap();
+        let host = Arc::new(RecordingJsHost::default());
+        let factory =
+            ProductSessionFactory::new(config.clone(), trust, SettingsManager::new(&agent_dir))
+                .with_plugin_context(PresentationMode::Tui, PluginContextBinding::new())
+                .with_js_plugin_host(host.clone());
+        let manager = MultiSessionManager::new(factory);
+        let _session = manager
+            .create_session(pi_session::CreateSessionOptions::new(
+                &project,
+                &config.session_path,
+            ))
+            .await
+            .unwrap();
+
+        {
+            let requests = host.requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].settings["theme"], "dark");
+            assert_eq!(
+                requests[0].settings["compaction"]["reserveTokens"],
+                expected_reserve
+            );
+        }
+        manager.shutdown().await.unwrap();
+    }
 }

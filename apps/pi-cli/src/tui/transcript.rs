@@ -29,6 +29,12 @@ pub(crate) enum ShellState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::tui) enum AssistantSegment {
+    Thinking(String),
+    Text(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::tui) enum TranscriptItem {
     User(String),
     Notice(String),
@@ -40,6 +46,7 @@ pub(in crate::tui) enum TranscriptItem {
     Assistant {
         text: String,
         thinking: String,
+        segments: Vec<AssistantSegment>,
         streaming: bool,
         error: Option<String>,
     },
@@ -134,6 +141,42 @@ pub(in crate::tui) fn thinking_text(content: &[ContentBlock]) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Extract ordered `Thinking` / `Text` segments from an assistant message's content blocks,
+/// merging adjacent thinking runs with `"\n\n"` identically to `legacy/pi` `assistant-message.ts`.
+pub(in crate::tui) fn assistant_segments(content: &[ContentBlock]) -> Vec<AssistantSegment> {
+    let mut segments: Vec<AssistantSegment> = Vec::new();
+    for block in content {
+        match block {
+            ContentBlock::Thinking(thinking) => {
+                let trimmed = thinking.thinking.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Some(AssistantSegment::Thinking(existing)) = segments.last_mut() {
+                    existing.push_str("\n\n");
+                    existing.push_str(trimmed);
+                } else {
+                    segments.push(AssistantSegment::Thinking(trimmed.to_string()));
+                }
+            }
+            ContentBlock::Text(text) => {
+                let trimmed = text.text.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Some(AssistantSegment::Text(existing)) = segments.last_mut() {
+                    existing.push_str("\n\n");
+                    existing.push_str(trimmed);
+                } else {
+                    segments.push(AssistantSegment::Text(trimmed.to_string()));
+                }
+            }
+            _ => {}
+        }
+    }
+    segments
 }
 
 pub(in crate::tui) fn push_history_entry(
@@ -244,11 +287,13 @@ pub(in crate::tui) fn push_history_message(
             Message::Assistant(assistant) => {
                 let text = assistant_text(standard).unwrap_or_default();
                 let thinking = thinking_text(&assistant.content);
+                let segments = assistant_segments(&assistant.content);
                 let error = assistant_error(assistant);
                 if !text.trim().is_empty() || !thinking.is_empty() || error.is_some() {
                     transcript.push(TranscriptItem::Assistant {
                         thinking,
                         text,
+                        segments,
                         streaming: false,
                         error,
                     });
@@ -361,22 +406,35 @@ pub(in crate::tui) fn push_history_message(
 }
 
 pub(in crate::tui) fn assistant_error(message: &pi_core::AssistantMessage) -> Option<String> {
-    if message.stop_reason != StopReason::Error {
-        return None;
-    }
-    let detail = message
-        .error_message
-        .as_deref()
-        .map(str::trim)
-        .filter(|detail| !detail.is_empty())
-        .unwrap_or("Unknown error");
-    if detail
-        .get(.."Error:".len())
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("Error:"))
-    {
-        Some(detail.to_string())
-    } else {
-        Some(format!("Error: {detail}"))
+    let has_tool_calls = !message.tool_calls().is_empty();
+    match message.stop_reason {
+        StopReason::Length => Some("Response was truncated before completion.".to_string()),
+        StopReason::Aborted if !has_tool_calls => {
+            let detail = message
+                .error_message
+                .as_deref()
+                .map(str::trim)
+                .filter(|detail| !detail.is_empty() && *detail != "Request was aborted")
+                .unwrap_or("Operation aborted");
+            Some(detail.to_string())
+        }
+        StopReason::Error if !has_tool_calls => {
+            let detail = message
+                .error_message
+                .as_deref()
+                .map(str::trim)
+                .filter(|detail| !detail.is_empty())
+                .unwrap_or("Unknown error");
+            if detail
+                .get(.."Error:".len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("Error:"))
+            {
+                Some(detail.to_string())
+            } else {
+                Some(format!("Error: {detail}"))
+            }
+        }
+        _ => None,
     }
 }
 
@@ -532,6 +590,7 @@ pub(in crate::tui) fn truncate_end(text: &str, max_width: usize) -> String {
     output
 }
 
+#[cfg(test)]
 pub(in crate::tui) fn truncate_start(text: &str, max_width: usize) -> String {
     if UnicodeWidthStr::width(text) <= max_width {
         return text.to_string();

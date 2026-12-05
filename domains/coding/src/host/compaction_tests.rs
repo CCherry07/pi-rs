@@ -4,7 +4,11 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use pi_agent::AgentOptions;
+use pi::runtime::{AgentOptions, PiRuntime};
+use pi::session::{
+    AgentSession, CompactionEntry, CompactionReason, CompactionSettings, ModelChangeEntry,
+    SessionEntry, SessionHeader, SessionStore,
+};
 use pi_core::{
     AssistantMessage, Message, ModelId, ModelSpec, PluginId, ProviderId, ResponseMetadata,
     StopReason, StreamEvent, Usage, UserMessage,
@@ -12,11 +16,6 @@ use pi_core::{
 use pi_plugin::{
     Plugin, ProviderPlugin, ProviderRegisterContext, SessionBeforeCompactEvent,
     SessionBeforeCompactResult, SessionPluginContext,
-};
-use pi_runtime::PiRuntime;
-use pi_session::{
-    AgentSession, CompactionEntry, CompactionReason, ModelChangeEntry, SessionEntry, SessionHeader,
-    SessionStore,
 };
 use pi_settings::{SettingsContext, SettingsManager};
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
@@ -199,7 +198,7 @@ async fn model_overrides_reach_manual_pre_prompt_post_run_and_overflow_preparati
         assert_eq!(events.len(), 1, "{path_kind}");
         assert_eq!(
             events[0].preparation.settings,
-            pi_session::CompactionSettings {
+            CompactionSettings {
                 enabled: path_kind != "manual",
                 reserve_tokens: 2000,
                 keep_recent_tokens: 150,

@@ -65,6 +65,7 @@ const generationRequestSchema = z.strictObject({
   mcpServersChanged: z.boolean().default(false),
   reason: resourceDiscoverReasonSchema.default('startup'),
   offline: z.boolean().default(false),
+  settings: z.record(z.string(), z.unknown()).default({}),
 })
 
 const invocationSchema = z.strictObject({

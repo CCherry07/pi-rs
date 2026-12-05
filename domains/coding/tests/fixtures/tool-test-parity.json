@@ -121,7 +121,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-read/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-read/src/lib.rs",
           "name": "hashline_is_explicitly_enabled_and_plain_reads_return_structured_text"
         }
       ]
@@ -139,7 +139,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-read/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-read/src/lib.rs",
           "name": "nonexistent_and_out_of_range_files_report_legacy_errors"
         }
       ]
@@ -157,7 +157,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-read/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-read/src/lib.rs",
           "name": "truncates_at_legacy_line_limit_and_reports_details"
         }
       ]
@@ -175,7 +175,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-read/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-read/src/lib.rs",
           "name": "byte_limit_keeps_complete_utf8_lines_and_reports_exact_details"
         }
       ]
@@ -193,7 +193,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-read/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-read/src/lib.rs",
           "name": "offset_and_limit_windows_match_legacy_continuation_notices"
         }
       ]
@@ -211,7 +211,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-read/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-read/src/lib.rs",
           "name": "offset_and_limit_windows_match_legacy_continuation_notices"
         }
       ]
@@ -229,7 +229,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-read/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-read/src/lib.rs",
           "name": "offset_and_limit_windows_match_legacy_continuation_notices"
         }
       ]
@@ -247,7 +247,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-read/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-read/src/lib.rs",
           "name": "nonexistent_and_out_of_range_files_report_legacy_errors"
         }
       ]
@@ -265,7 +265,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-read/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-read/src/lib.rs",
           "name": "truncates_at_legacy_line_limit_and_reports_details"
         }
       ]
@@ -283,7 +283,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-read/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-read/src/lib.rs",
           "name": "image_detection_uses_magic_not_the_filename_suffix"
         }
       ]
@@ -301,7 +301,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-read/tests/images.rs",
+          "path": "domains/coding/plugins/pi-plugin-read/tests/images.rs",
           "name": "resize_disabled_preserves_bytes_and_reports_text_only_model_without_dropping_image"
         }
       ],
@@ -320,7 +320,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-read/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-read/src/lib.rs",
           "name": "converts_bmp_to_png"
         }
       ]
@@ -338,7 +338,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-read/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-read/src/lib.rs",
           "name": "image_detection_uses_magic_not_the_filename_suffix"
         }
       ]
@@ -356,7 +356,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-edit/tests/legacy_parity.rs",
+          "path": "domains/coding/plugins/pi-plugin-edit/tests/legacy_parity.rs",
           "name": "write_overwrites_and_creates_parents_from_context_cwd"
         }
       ]
@@ -374,7 +374,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-edit/tests/legacy_parity.rs",
+          "path": "domains/coding/plugins/pi-plugin-edit/tests/legacy_parity.rs",
           "name": "write_overwrites_and_creates_parents_from_context_cwd"
         }
       ]
@@ -392,7 +392,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-edit/tests/legacy_parity.rs",
+          "path": "domains/coding/plugins/pi-plugin-edit/tests/legacy_parity.rs",
           "name": "single_edit_uses_context_cwd_and_returns_an_applicable_patch"
         }
       ]
@@ -410,7 +410,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-edit/tests/legacy_parity.rs",
+          "path": "domains/coding/plugins/pi-plugin-edit/tests/legacy_parity.rs",
           "name": "missing_duplicate_empty_and_overlapping_edits_are_rejected_atomically"
         }
       ]
@@ -428,7 +428,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-edit/tests/legacy_parity.rs",
+          "path": "domains/coding/plugins/pi-plugin-edit/tests/legacy_parity.rs",
           "name": "missing_edit_target_reports_pi_enoent_wording"
         }
       ]
@@ -446,7 +446,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-edit/tests/legacy_parity.rs",
+          "path": "domains/coding/plugins/pi-plugin-edit/tests/legacy_parity.rs",
           "name": "missing_duplicate_empty_and_overlapping_edits_are_rejected_atomically"
         }
       ]
@@ -464,7 +464,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-edit/tests/legacy_parity.rs",
+          "path": "domains/coding/plugins/pi-plugin-edit/tests/legacy_parity.rs",
           "name": "multi_edit_matches_original_regions_and_collapses_distant_diff_context"
         }
       ]
@@ -482,7 +482,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-edit/tests/legacy_parity.rs",
+          "path": "domains/coding/plugins/pi-plugin-edit/tests/legacy_parity.rs",
           "name": "multi_edit_matches_original_regions_and_collapses_distant_diff_context"
         }
       ]
@@ -500,7 +500,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-edit/tests/legacy_parity.rs",
+          "path": "domains/coding/plugins/pi-plugin-edit/tests/legacy_parity.rs",
           "name": "multi_edit_matches_original_regions_and_collapses_distant_diff_context"
         }
       ]
@@ -518,7 +518,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-edit/tests/legacy_parity.rs",
+          "path": "domains/coding/plugins/pi-plugin-edit/tests/legacy_parity.rs",
           "name": "missing_duplicate_empty_and_overlapping_edits_are_rejected_atomically"
         }
       ]
@@ -536,7 +536,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-edit/tests/legacy_parity.rs",
+          "path": "domains/coding/plugins/pi-plugin-edit/tests/legacy_parity.rs",
           "name": "missing_duplicate_empty_and_overlapping_edits_are_rejected_atomically"
         }
       ]
@@ -554,7 +554,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-edit/tests/legacy_parity.rs",
+          "path": "domains/coding/plugins/pi-plugin-edit/tests/legacy_parity.rs",
           "name": "missing_duplicate_empty_and_overlapping_edits_are_rejected_atomically"
         }
       ]
@@ -572,7 +572,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-edit/tests/legacy_parity.rs",
+          "path": "domains/coding/plugins/pi-plugin-edit/tests/legacy_parity.rs",
           "name": "read_only_edit_target_reports_pi_eacces_wording_without_mutation"
         }
       ]
@@ -590,7 +590,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-edit/tests/legacy_parity.rs",
+          "path": "domains/coding/plugins/pi-plugin-edit/tests/legacy_parity.rs",
           "name": "unknown_edit_access_errors_preserve_original_os_message"
         }
       ]
@@ -636,7 +636,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-bash/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-bash/src/lib.rs",
           "name": "executes_simple_commands"
         }
       ]
@@ -654,7 +654,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-bash/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-bash/src/lib.rs",
           "name": "nonzero_and_empty_results_match_the_shell_tool_contract"
         }
       ]
@@ -672,11 +672,11 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-bash/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-bash/src/lib.rs",
           "name": "large_output_is_bounded_and_keeps_tail"
         },
         {
-          "path": "plugins/tools/pi-plugin-bash/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-bash/src/lib.rs",
           "name": "programmatic_output_links_complete_file_above_one_mebibyte"
         },
         {
@@ -698,7 +698,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-bash/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-bash/src/lib.rs",
           "name": "signal_exit_remains_a_structured_failed_result"
         }
       ]
@@ -716,7 +716,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-bash/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-bash/src/lib.rs",
           "name": "signal_exit_remains_a_structured_failed_result"
         }
       ]
@@ -748,7 +748,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-bash/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-bash/src/lib.rs",
           "name": "supports_fractional_timeouts"
         }
       ]
@@ -766,7 +766,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-bash/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-bash/src/lib.rs",
           "name": "truncated_timeout_and_abort_errors_link_complete_output"
         }
       ]
@@ -784,7 +784,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-bash/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-bash/src/lib.rs",
           "name": "missing_cwd_and_shell_path_report_actionable_errors"
         },
         {
@@ -824,11 +824,11 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-bash/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-bash/src/lib.rs",
           "name": "configured_tool_uses_the_selected_shell_path"
         },
         {
-          "path": "plugins/tools/pi-plugin-bash/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-bash/src/lib.rs",
           "name": "missing_cwd_and_shell_path_report_actionable_errors"
         }
       ]
@@ -882,7 +882,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-bash/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-bash/src/lib.rs",
           "name": "configured_tool_prepends_the_command_prefix"
         }
       ]
@@ -900,7 +900,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-bash/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-bash/src/lib.rs",
           "name": "configured_tool_includes_prefix_and_command_output"
         }
       ]
@@ -918,7 +918,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-bash/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-bash/src/lib.rs",
           "name": "executes_simple_commands"
         }
       ]
@@ -936,7 +936,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-bash/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-bash/src/lib.rs",
           "name": "chatty_output_updates_are_coalesced_and_keep_the_tail"
         }
       ]
@@ -980,7 +980,7 @@
           "name": "overlong_line_before_blank_lines_keeps_its_tail"
         },
         {
-          "path": "plugins/tools/pi-plugin-bash/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-bash/src/lib.rs",
           "name": "partial_long_line_notice_uses_the_first_retained_line"
         }
       ]
@@ -1002,7 +1002,7 @@
           "name": "overlong_line_before_blank_lines_keeps_its_tail"
         },
         {
-          "path": "plugins/tools/pi-plugin-bash/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-bash/src/lib.rs",
           "name": "partial_long_line_notice_uses_the_first_retained_line"
         }
       ]
@@ -1112,7 +1112,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-bash/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-bash/src/lib.rs",
           "name": "large_output_is_bounded_and_keeps_tail"
         }
       ]
@@ -1148,7 +1148,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-grep/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-grep/src/lib.rs",
           "name": "single_file_search_includes_basename_and_accepts_flag_like_literals"
         }
       ]
@@ -1166,7 +1166,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-grep/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-grep/src/lib.rs",
           "name": "respects_global_match_limit_and_includes_context_lines"
         }
       ]
@@ -1184,7 +1184,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-grep/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-grep/src/lib.rs",
           "name": "keeps_lone_cr_context_line_numbers_and_strips_only_terminators"
         }
       ]
@@ -1202,7 +1202,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-grep/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-grep/src/lib.rs",
           "name": "prints_overlapping_context_once_and_keeps_last_match_trailing_context"
         }
       ]
@@ -1220,7 +1220,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-grep/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-grep/src/lib.rs",
           "name": "counts_allowed_matches_past_byte_cap_for_limit_and_continuation_details"
         }
       ]
@@ -1238,7 +1238,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-grep/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-grep/src/lib.rs",
           "name": "reports_truncation_when_stored_output_ends_exactly_at_byte_cap"
         }
       ]
@@ -1256,7 +1256,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-grep/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-grep/src/lib.rs",
           "name": "accepts_huge_context_without_exponent_or_allocation_failures"
         }
       ]
@@ -1274,7 +1274,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-grep/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-grep/src/lib.rs",
           "name": "decodes_utf16_context_and_lossy_utf8_search_rows"
         }
       ],
@@ -1293,11 +1293,11 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-grep/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-grep/src/lib.rs",
           "name": "keeps_lone_cr_context_line_numbers_and_strips_only_terminators"
         },
         {
-          "path": "plugins/tools/pi-plugin-grep/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-grep/src/lib.rs",
           "name": "preserves_embedded_cr_and_truncates_at_utf16_boundaries"
         }
       ]
@@ -1315,7 +1315,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-grep/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-grep/src/lib.rs",
           "name": "exact_match_limit_has_no_notice_and_fractional_limit_is_floored"
         }
       ]
@@ -1333,7 +1333,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-grep/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-grep/src/lib.rs",
           "name": "ignores_ripgrep_configuration_and_external_binary_state"
         }
       ],
@@ -1352,11 +1352,11 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-grep/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-grep/src/lib.rs",
           "name": "roots_folder_globs_at_real_and_symlinked_search_paths"
         },
         {
-          "path": "plugins/tools/pi-plugin-grep/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-grep/src/lib.rs",
           "name": "globs_are_root_relative_and_strip_dot_slash_prefixes"
         }
       ]
@@ -1374,7 +1374,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-grep/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-grep/src/lib.rs",
           "name": "treats_flag_like_pattern_as_text_without_executing_it"
         }
       ]
@@ -1392,7 +1392,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-find/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-find/src/lib.rs",
           "name": "includes_hidden_files_and_respects_gitignore_outside_a_repository"
         }
       ]
@@ -1410,11 +1410,11 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-find/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-find/src/lib.rs",
           "name": "respects_gitignore"
         },
         {
-          "path": "plugins/tools/pi-plugin-find/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-find/src/lib.rs",
           "name": "includes_hidden_files_and_respects_gitignore_outside_a_repository"
         }
       ]
@@ -1432,7 +1432,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-find/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-find/src/lib.rs",
           "name": "surfaces_invalid_glob_patterns"
         }
       ],
@@ -1451,7 +1451,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-find/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-find/src/lib.rs",
           "name": "reports_empty_and_limited_results_like_pi"
         }
       ]
@@ -1469,7 +1469,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-find/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-find/src/lib.rs",
           "name": "anchors_path_globs_at_the_search_root_and_strips_dot_slash"
         }
       ]
@@ -1487,11 +1487,11 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-find/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-find/src/lib.rs",
           "name": "does_not_report_a_limit_when_the_result_count_is_exact"
         },
         {
-          "path": "plugins/tools/pi-plugin-find/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-find/src/lib.rs",
           "name": "reports_empty_and_limited_results_like_pi"
         }
       ]
@@ -1509,7 +1509,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-find/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-find/src/lib.rs",
           "name": "floors_numeric_result_limits_like_pi"
         }
       ]
@@ -1527,7 +1527,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-find/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-find/src/lib.rs",
           "name": "reports_full_output_totals_past_the_byte_cap"
         }
       ]
@@ -1544,7 +1544,7 @@
       "definitionHash": "f047638d1da31f9a8d6c163b8af0515b635680d7784f15cd527c84302e3bbe08",
       "disposition": "not-applicable",
       "rustTests": [],
-      "reason": "The built-in Rust find tool intentionally has no JavaScript FindOperations adapter. Its in-process walker itself reads one result beyond the limit; the listed tests prove the equivalent exact-N versus N+1 observable behavior without adding a fake adapter API. Related Rust regressions (not substitutes for this absent adapter API): plugins/tools/pi-plugin-find/src/lib.rs::does_not_report_a_limit_when_the_result_count_is_exact, plugins/tools/pi-plugin-find/src/lib.rs::reports_empty_and_limited_results_like_pi."
+      "reason": "The built-in Rust find tool intentionally has no JavaScript FindOperations adapter. Its in-process walker itself reads one result beyond the limit; the listed tests prove the equivalent exact-N versus N+1 observable behavior without adding a fake adapter API. Related Rust regressions (not substitutes for this absent adapter API): domains/coding/plugins/pi-plugin-find/src/lib.rs::does_not_report_a_limit_when_the_result_count_is_exact, domains/coding/plugins/pi-plugin-find/src/lib.rs::reports_empty_and_limited_results_like_pi."
     },
     {
       "id": "tools.test.ts::Coding Agent Tools > ls tool > should list dotfiles and directories",
@@ -1559,11 +1559,11 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-ls/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-ls/src/lib.rs",
           "name": "lists_hidden_files_and_hidden_directories_with_suffixes"
         },
         {
-          "path": "plugins/tools/pi-plugin-ls/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-ls/src/lib.rs",
           "name": "sorts_and_marks_directories"
         }
       ]
@@ -1581,7 +1581,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-ls/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-ls/src/lib.rs",
           "name": "floors_numeric_entry_limits_like_pi"
         }
       ]
@@ -1599,11 +1599,11 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-ls/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-ls/src/lib.rs",
           "name": "exact_entry_limit_has_no_notice_or_details"
         },
         {
-          "path": "plugins/tools/pi-plugin-ls/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-ls/src/lib.rs",
           "name": "reports_entry_limit_with_an_actionable_notice"
         }
       ]
@@ -1620,7 +1620,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-read/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-read/src/lib.rs",
           "name": "relative_reads_use_the_tool_context_cwd"
         }
       ]
@@ -1637,7 +1637,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-edit/tests/legacy_parity.rs",
+          "path": "domains/coding/plugins/pi-plugin-edit/tests/legacy_parity.rs",
           "name": "write_overwrites_and_creates_parents_from_context_cwd"
         }
       ]
@@ -1654,7 +1654,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-edit/tests/legacy_parity.rs",
+          "path": "domains/coding/plugins/pi-plugin-edit/tests/legacy_parity.rs",
           "name": "single_edit_uses_context_cwd_and_returns_an_applicable_patch"
         }
       ]
@@ -1671,7 +1671,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-grep/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-grep/src/lib.rs",
           "name": "uses_tool_context_cwd_for_relative_search_paths"
         }
       ],
@@ -1689,7 +1689,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-find/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-find/src/lib.rs",
           "name": "uses_tool_context_cwd_for_relative_search_paths"
         }
       ],
@@ -1707,7 +1707,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-ls/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-ls/src/lib.rs",
           "name": "uses_tool_context_cwd_for_default_listing_path"
         }
       ],
@@ -1725,7 +1725,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-bash/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-bash/src/lib.rs",
           "name": "tool_uses_the_context_cwd"
         }
       ]
@@ -1742,7 +1742,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-edit/tests/legacy_parity.rs",
+          "path": "domains/coding/plugins/pi-plugin-edit/tests/legacy_parity.rs",
           "name": "fuzzy_unicode_equivalence_matches_legacy_cases"
         }
       ]
@@ -1759,7 +1759,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-edit/tests/legacy_parity.rs",
+          "path": "domains/coding/plugins/pi-plugin-edit/tests/legacy_parity.rs",
           "name": "fuzzy_unicode_equivalence_matches_legacy_cases"
         }
       ]
@@ -1776,7 +1776,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-edit/tests/legacy_parity.rs",
+          "path": "domains/coding/plugins/pi-plugin-edit/tests/legacy_parity.rs",
           "name": "fuzzy_unicode_equivalence_matches_legacy_cases"
         }
       ]
@@ -1793,7 +1793,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-edit/tests/legacy_parity.rs",
+          "path": "domains/coding/plugins/pi-plugin-edit/tests/legacy_parity.rs",
           "name": "fuzzy_unicode_equivalence_matches_legacy_cases"
         }
       ]
@@ -1810,7 +1810,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-edit/tests/legacy_parity.rs",
+          "path": "domains/coding/plugins/pi-plugin-edit/tests/legacy_parity.rs",
           "name": "fuzzy_unicode_equivalence_matches_legacy_cases"
         }
       ]
@@ -1827,7 +1827,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-edit/tests/legacy_parity.rs",
+          "path": "domains/coding/plugins/pi-plugin-edit/tests/legacy_parity.rs",
           "name": "fuzzy_unicode_equivalence_matches_legacy_cases"
         }
       ]
@@ -1844,7 +1844,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-edit/tests/legacy_parity.rs",
+          "path": "domains/coding/plugins/pi-plugin-edit/tests/legacy_parity.rs",
           "name": "fuzzy_unicode_equivalence_matches_legacy_cases"
         }
       ]
@@ -1861,7 +1861,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-edit/tests/legacy_parity.rs",
+          "path": "domains/coding/plugins/pi-plugin-edit/tests/legacy_parity.rs",
           "name": "fuzzy_matching_prefers_exact_but_counts_fuzzy_equivalent_duplicates"
         }
       ]
@@ -1878,7 +1878,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-edit/tests/legacy_parity.rs",
+          "path": "domains/coding/plugins/pi-plugin-edit/tests/legacy_parity.rs",
           "name": "missing_duplicate_empty_and_overlapping_edits_are_rejected_atomically"
         }
       ]
@@ -1895,7 +1895,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-edit/tests/legacy_parity.rs",
+          "path": "domains/coding/plugins/pi-plugin-edit/tests/legacy_parity.rs",
           "name": "fuzzy_matching_prefers_exact_but_counts_fuzzy_equivalent_duplicates"
         }
       ]
@@ -1912,7 +1912,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-edit/tests/legacy_parity.rs",
+          "path": "domains/coding/plugins/pi-plugin-edit/tests/legacy_parity.rs",
           "name": "fuzzy_multi_edit_preserves_untouched_bytes_and_patch_target_occurrences"
         }
       ]
@@ -1929,7 +1929,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-edit/tests/legacy_parity.rs",
+          "path": "domains/coding/plugins/pi-plugin-edit/tests/legacy_parity.rs",
           "name": "fuzzy_multi_edit_preserves_untouched_bytes_and_patch_target_occurrences"
         }
       ]
@@ -1946,7 +1946,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-edit/tests/legacy_parity.rs",
+          "path": "domains/coding/plugins/pi-plugin-edit/tests/legacy_parity.rs",
           "name": "fuzzy_multi_edit_preserves_untouched_bytes_and_patch_target_occurrences"
         }
       ]
@@ -1963,7 +1963,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-edit/tests/legacy_parity.rs",
+          "path": "domains/coding/plugins/pi-plugin-edit/tests/legacy_parity.rs",
           "name": "crlf_lf_bom_and_mixed_endings_follow_the_replaced_line"
         }
       ]
@@ -1980,7 +1980,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-edit/tests/legacy_parity.rs",
+          "path": "domains/coding/plugins/pi-plugin-edit/tests/legacy_parity.rs",
           "name": "crlf_lf_bom_and_mixed_endings_follow_the_replaced_line"
         }
       ]
@@ -1997,7 +1997,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-edit/tests/legacy_parity.rs",
+          "path": "domains/coding/plugins/pi-plugin-edit/tests/legacy_parity.rs",
           "name": "crlf_lf_bom_and_mixed_endings_follow_the_replaced_line"
         }
       ]
@@ -2014,7 +2014,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-edit/tests/legacy_parity.rs",
+          "path": "domains/coding/plugins/pi-plugin-edit/tests/legacy_parity.rs",
           "name": "crlf_and_lf_variants_count_as_fuzzy_duplicates"
         }
       ]
@@ -2031,7 +2031,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-edit/tests/legacy_parity.rs",
+          "path": "domains/coding/plugins/pi-plugin-edit/tests/legacy_parity.rs",
           "name": "crlf_lf_bom_and_mixed_endings_follow_the_replaced_line"
         }
       ]
@@ -2048,7 +2048,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-edit/tests/legacy_parity.rs",
+          "path": "domains/coding/plugins/pi-plugin-edit/tests/legacy_parity.rs",
           "name": "crlf_lf_bom_and_mixed_endings_follow_the_replaced_line"
         }
       ]
@@ -2065,7 +2065,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-edit/tests/legacy_parity.rs",
+          "path": "domains/coding/plugins/pi-plugin-edit/tests/legacy_parity.rs",
           "name": "crlf_lf_bom_and_mixed_endings_follow_the_replaced_line"
         }
       ]
@@ -2082,7 +2082,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-edit/tests/legacy_parity.rs",
+          "path": "domains/coding/plugins/pi-plugin-edit/tests/legacy_parity.rs",
           "name": "crlf_lf_bom_and_mixed_endings_follow_the_replaced_line"
         }
       ]
@@ -2099,7 +2099,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-edit/tests/legacy_parity.rs",
+          "path": "domains/coding/plugins/pi-plugin-edit/tests/legacy_parity.rs",
           "name": "crlf_lf_bom_and_mixed_endings_follow_the_replaced_line"
         }
       ]
@@ -2116,7 +2116,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-edit/tests/legacy_parity.rs",
+          "path": "domains/coding/plugins/pi-plugin-edit/tests/legacy_parity.rs",
           "name": "crlf_lf_bom_and_mixed_endings_follow_the_replaced_line"
         }
       ]
@@ -2133,7 +2133,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-edit/tests/legacy_parity.rs",
+          "path": "domains/coding/plugins/pi-plugin-edit/tests/legacy_parity.rs",
           "name": "crlf_lf_bom_and_mixed_endings_follow_the_replaced_line"
         }
       ]
@@ -2150,7 +2150,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-edit/tests/legacy_parity.rs",
+          "path": "domains/coding/plugins/pi-plugin-edit/tests/legacy_parity.rs",
           "name": "crlf_lf_bom_and_mixed_endings_follow_the_replaced_line"
         }
       ]
@@ -2167,7 +2167,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-edit/tests/legacy_parity.rs",
+          "path": "domains/coding/plugins/pi-plugin-edit/tests/legacy_parity.rs",
           "name": "crlf_lf_bom_and_mixed_endings_follow_the_replaced_line"
         }
       ]
@@ -2184,7 +2184,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-edit/tests/legacy_parity.rs",
+          "path": "domains/coding/plugins/pi-plugin-edit/tests/legacy_parity.rs",
           "name": "cr_lf_splice_seams_remain_two_logical_line_breaks_and_patch_applies"
         }
       ]
@@ -2201,7 +2201,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-edit/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-edit/src/lib.rs",
           "name": "inserted_cr_and_kept_lf_remain_two_breaks_at_splice_seam"
         }
       ]
@@ -2218,7 +2218,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-edit/tests/legacy_parity.rs",
+          "path": "domains/coding/plugins/pi-plugin-edit/tests/legacy_parity.rs",
           "name": "deterministic_random_mixed_endings_normalize_to_patch_result"
         }
       ]
@@ -2235,7 +2235,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-read/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-read/src/lib.rs",
           "name": "streaming_matches_whole_file_output_ranges_bytes_and_utf8"
         }
       ]
@@ -2252,7 +2252,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-read/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-read/src/lib.rs",
           "name": "streaming_details_keep_legacy_serialization_order"
         }
       ]
@@ -2269,7 +2269,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-read/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-read/src/lib.rs",
           "name": "streaming_decoder_matches_lossy_whole_file_for_split_and_invalid_utf8"
         }
       ]
@@ -2286,7 +2286,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-read/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-read/src/lib.rs",
           "name": "numeric_ranges_follow_pi_line_slicing"
         }
       ],
@@ -2304,11 +2304,11 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-read/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-read/src/lib.rs",
           "name": "relative_reads_use_the_tool_context_cwd"
         },
         {
-          "path": "plugins/tools/pi-plugin-read/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-read/src/lib.rs",
           "name": "nonexistent_and_out_of_range_files_report_legacy_errors"
         }
       ],
@@ -2326,7 +2326,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-read/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-read/src/lib.rs",
           "name": "snapshot_length_excludes_bytes_appended_after_open"
         }
       ]
@@ -2343,11 +2343,11 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-read/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-read/src/lib.rs",
           "name": "abort_before_open_wins_over_filesystem_errors"
         },
         {
-          "path": "plugins/tools/pi-plugin-read/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-read/src/lib.rs",
           "name": "abort_during_open_cancels_and_drops_the_open_operation"
         }
       ],
@@ -2365,7 +2365,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-read/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-read/src/lib.rs",
           "name": "abort_midstream_stops_consumption_and_drops_the_reader"
         }
       ]
@@ -2382,7 +2382,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-read/tests/streaming_resource.rs",
+          "path": "domains/coding/plugins/pi-plugin-read/tests/streaming_resource.rs",
           "name": "reads_sparse_200mb_single_line_in_a_memory_capped_child"
         }
       ],
@@ -2400,7 +2400,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-read/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-read/src/lib.rs",
           "name": "abort_midstream_stops_consumption_and_drops_the_reader"
         }
       ]
@@ -2651,7 +2651,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-grep/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-grep/src/lib.rs",
           "name": "public_grep_truncation_drops_or_keeps_complete_surrogate_pairs_at_utf16_boundary"
         }
       ],
@@ -2669,7 +2669,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-grep/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-grep/src/lib.rs",
           "name": "public_grep_truncation_drops_or_keeps_complete_surrogate_pairs_at_utf16_boundary"
         }
       ],
@@ -2713,7 +2713,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-edit/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-edit/src/lib.rs",
           "name": "schema_exposes_only_the_current_edits_shape"
         }
       ]
@@ -2730,7 +2730,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-edit/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-edit/src/lib.rs",
           "name": "legacy_fields_are_converted_when_edits_are_absent"
         }
       ]
@@ -2747,7 +2747,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-edit/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-edit/src/lib.rs",
           "name": "legacy_fields_are_appended_to_explicit_edits_like_pi"
         }
       ]
@@ -2764,7 +2764,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-edit/tests/legacy_parity.rs",
+          "path": "domains/coding/plugins/pi-plugin-edit/tests/legacy_parity.rs",
           "name": "prepare_arguments_matches_legacy_and_stringified_input_contract"
         }
       ]
@@ -2781,7 +2781,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-edit/tests/legacy_parity.rs",
+          "path": "domains/coding/plugins/pi-plugin-edit/tests/legacy_parity.rs",
           "name": "prepare_arguments_matches_legacy_and_stringified_input_contract"
         }
       ]
@@ -2798,7 +2798,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-edit/tests/legacy_parity.rs",
+          "path": "domains/coding/plugins/pi-plugin-edit/tests/legacy_parity.rs",
           "name": "prepare_arguments_matches_legacy_and_stringified_input_contract"
         }
       ]
@@ -2815,7 +2815,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-edit/tests/legacy_parity.rs",
+          "path": "domains/coding/plugins/pi-plugin-edit/tests/legacy_parity.rs",
           "name": "prepare_arguments_matches_legacy_and_stringified_input_contract"
         }
       ]
@@ -2832,7 +2832,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-edit/tests/legacy_parity.rs",
+          "path": "domains/coding/plugins/pi-plugin-edit/tests/legacy_parity.rs",
           "name": "prepare_arguments_matches_legacy_and_stringified_input_contract"
         }
       ]
@@ -2849,7 +2849,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-edit/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-edit/src/lib.rs",
           "name": "diff_planning_failure_does_not_call_the_writer_or_mutate_the_file"
         }
       ]
@@ -2866,7 +2866,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-edit/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-edit/src/lib.rs",
           "name": "windowed_diff_matches_whole_file_for_two_thousand_distinct_line_cases"
         }
       ]
@@ -2883,7 +2883,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-edit/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-edit/src/lib.rs",
           "name": "windowed_patch_applies_for_two_thousand_repeated_line_cases"
         }
       ]
@@ -2900,7 +2900,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-edit/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-edit/src/lib.rs",
           "name": "windowed_diff_handles_a_replacement_of_one_hundred_fifty_thousand_lines"
         }
       ]
@@ -2917,7 +2917,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-edit/tests/resource_limit.rs",
+          "path": "domains/coding/plugins/pi-plugin-edit/tests/resource_limit.rs",
           "name": "edits_twenty_megabyte_file_under_ninety_six_mib_live_allocation_budget"
         }
       ]
@@ -2985,7 +2985,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-edit/tests/legacy_parity.rs",
+          "path": "domains/coding/plugins/pi-plugin-edit/tests/legacy_parity.rs",
           "name": "parallel_real_edits_on_one_file_preserve_both_changes"
         }
       ]
@@ -3002,7 +3002,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-edit/tests/legacy_parity.rs",
+          "path": "domains/coding/plugins/pi-plugin-edit/tests/legacy_parity.rs",
           "name": "real_write_then_edit_share_one_ordered_mutation_queue"
         }
       ]
@@ -3023,7 +3023,7 @@
           "name": "same_file_waits_through_caller_cancellation_and_other_files_do_not"
         },
         {
-          "path": "plugins/tools/pi-plugin-edit/tests/legacy_parity.rs",
+          "path": "domains/coding/plugins/pi-plugin-edit/tests/legacy_parity.rs",
           "name": "cancelled_real_write_keeps_its_queue_position_before_following_edit"
         }
       ]
@@ -3044,7 +3044,7 @@
           "name": "same_file_waits_through_caller_cancellation_and_other_files_do_not"
         },
         {
-          "path": "plugins/tools/pi-plugin-edit/tests/legacy_parity.rs",
+          "path": "domains/coding/plugins/pi-plugin-edit/tests/legacy_parity.rs",
           "name": "cancelled_real_edit_keeps_its_queue_position_before_following_write"
         }
       ]
@@ -3060,7 +3060,7 @@
       "definitionHash": "e25fce9cdf8cec0a98f0c0e2f02b59d8dc98c8111a08687bc2e9ca6baab15a29",
       "disposition": "not-applicable",
       "rustTests": [],
-      "reason": "Rust deliberately exposes no JavaScript GrepOperations or deprecated readFile hook. grep-searcher emits matches and context from the same decoded search stream; the listed public-result regressions cover the equivalent context behavior without inventing an adapter API. Related Rust regressions (not substitutes for this absent adapter API): plugins/tools/pi-plugin-grep/src/lib.rs::prints_overlapping_context_once_and_keeps_last_match_trailing_context, plugins/tools/pi-plugin-grep/src/lib.rs::decodes_utf16_context_and_lossy_utf8_search_rows."
+      "reason": "Rust deliberately exposes no JavaScript GrepOperations or deprecated readFile hook. grep-searcher emits matches and context from the same decoded search stream; the listed public-result regressions cover the equivalent context behavior without inventing an adapter API. Related Rust regressions (not substitutes for this absent adapter API): domains/coding/plugins/pi-plugin-grep/src/lib.rs::prints_overlapping_context_once_and_keeps_last_match_trailing_context, domains/coding/plugins/pi-plugin-grep/src/lib.rs::decodes_utf16_context_and_lossy_utf8_search_rows."
     },
     {
       "id": "grep-operations.test.ts::GrepOperations > allows custom operations without a readFile hook",
@@ -3073,7 +3073,7 @@
       "definitionHash": "ec422b861e41bdc67601dcf166406943a9c6023f338ead04bb0276d3228108f2",
       "disposition": "not-applicable",
       "rustTests": [],
-      "reason": "Rust's built-in grep is intentionally an in-process implementation with no JavaScript custom-operations seam. Context works without any readFile callback or external rg process, as covered by the listed tests. Related Rust regressions (not substitutes for this absent adapter API): plugins/tools/pi-plugin-grep/src/lib.rs::prints_overlapping_context_once_and_keeps_last_match_trailing_context, plugins/tools/pi-plugin-grep/src/lib.rs::ignores_ripgrep_configuration_and_external_binary_state."
+      "reason": "Rust's built-in grep is intentionally an in-process implementation with no JavaScript custom-operations seam. Context works without any readFile callback or external rg process, as covered by the listed tests. Related Rust regressions (not substitutes for this absent adapter API): domains/coding/plugins/pi-plugin-grep/src/lib.rs::prints_overlapping_context_once_and_keeps_last_match_trailing_context, domains/coding/plugins/pi-plugin-grep/src/lib.rs::ignores_ripgrep_configuration_and_external_binary_state."
     },
     {
       "id": "find-abort-before-spawn.test.ts::find abort before fd starts > does not start fd after an abort during the .git lookup",
@@ -3086,7 +3086,7 @@
       "definitionHash": "aa5e28c19400b79888ec569ef0d0e657496c6df3d7ebdb2661222f5cdbb6c0eb",
       "disposition": "not-applicable",
       "rustTests": [],
-      "reason": "Rust intentionally has no fd child process or asynchronous JavaScript pathExists hook to observe during .git lookup. The equivalent cancellation boundary rejects before glob/filesystem traversal, ancestor lookup checks the signal on every step, and the external-fd independence test proves no fd executable is started. Related Rust regressions (not substitutes for this absent adapter API): plugins/tools/pi-plugin-find/src/lib.rs::pre_aborted_find_returns_before_glob_or_filesystem_work, plugins/tools/pi-plugin-find/src/lib.rs::is_independent_of_external_fd_binary_configuration."
+      "reason": "Rust intentionally has no fd child process or asynchronous JavaScript pathExists hook to observe during .git lookup. The equivalent cancellation boundary rejects before glob/filesystem traversal, ancestor lookup checks the signal on every step, and the external-fd independence test proves no fd executable is started. Related Rust regressions (not substitutes for this absent adapter API): domains/coding/plugins/pi-plugin-find/src/lib.rs::pre_aborted_find_returns_before_glob_or_filesystem_work, domains/coding/plugins/pi-plugin-find/src/lib.rs::is_independent_of_external_fd_binary_configuration."
     },
     {
       "id": "bash-executor-truncation.test.ts::user bash output truncation (#10164) > reports discarded chunks when cancelled=%s",
@@ -3345,7 +3345,7 @@
           "name": "external_sigkill_reports_137_without_cancellation_or_truncation"
         },
         {
-          "path": "plugins/tools/pi-plugin-bash/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-bash/src/lib.rs",
           "name": "signal_exit_remains_a_structured_failed_result"
         }
       ],
@@ -3491,7 +3491,7 @@
           "name": "windows_shell_resolution_prefers_git_and_accepts_path_aliases"
         },
         {
-          "path": "plugins/tools/pi-plugin-powershell/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-powershell/src/lib.rs",
           "name": "powershell_path_lookup_may_return_a_windows_store_alias"
         }
       ]
@@ -3529,7 +3529,7 @@
           "name": "windows_shell_resolution_prefers_git_and_accepts_path_aliases"
         },
         {
-          "path": "plugins/tools/pi-plugin-powershell/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-powershell/src/lib.rs",
           "name": "powershell_resolution_matches_path_and_known_location_precedence"
         }
       ]
@@ -3601,7 +3601,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-powershell/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-powershell/src/lib.rs",
           "name": "process_arguments_match_current_pi"
         }
       ]
@@ -3618,7 +3618,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-powershell/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-powershell/src/lib.rs",
           "name": "executes_powershell_commands_with_utf8_output"
         }
       ],
@@ -3636,7 +3636,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-powershell/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-powershell/src/lib.rs",
           "name": "powershell_exit_codes_match_powershell_seven"
         }
       ],
@@ -3654,7 +3654,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-powershell/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-powershell/src/lib.rs",
           "name": "powershell_resolution_matches_path_and_known_location_precedence"
         }
       ]
@@ -3671,7 +3671,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-powershell/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-powershell/src/lib.rs",
           "name": "powershell_resolution_matches_path_and_known_location_precedence"
         }
       ]
@@ -3688,7 +3688,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-powershell/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-powershell/src/lib.rs",
           "name": "powershell_resolution_matches_path_and_known_location_precedence"
         }
       ]
@@ -3705,7 +3705,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-powershell/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-powershell/src/lib.rs",
           "name": "powershell_resolution_matches_path_and_known_location_precedence"
         }
       ]
@@ -3722,11 +3722,11 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-powershell/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-powershell/src/lib.rs",
           "name": "powershell_resolution_matches_path_and_known_location_precedence"
         },
         {
-          "path": "plugins/tools/pi-plugin-powershell/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-powershell/src/lib.rs",
           "name": "execution_reports_windows_requirement"
         }
       ]
@@ -3778,7 +3778,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-bash/src/lib.rs",
+          "path": "domains/coding/plugins/pi-plugin-bash/src/lib.rs",
           "name": "windows_bash_tool_releases_quiet_inherited_handles"
         }
       ],
@@ -3997,11 +3997,11 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-read/tests/images.rs",
+          "path": "domains/coding/plugins/pi-plugin-read/tests/images.rs",
           "name": "conversion_and_resize_failures_are_successful_structured_text_omissions"
         },
         {
-          "path": "plugins/tools/pi-plugin-read/tests/images.rs",
+          "path": "domains/coding/plugins/pi-plugin-read/tests/images.rs",
           "name": "model_encoded_size_limit_produces_omission_instead_of_a_tool_error"
         }
       ]
@@ -4035,7 +4035,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "plugins/tools/pi-plugin-read/tests/images.rs",
+          "path": "domains/coding/plugins/pi-plugin-read/tests/images.rs",
           "name": "registered_tool_reads_current_model_profile_and_falls_back_only_when_absent"
         }
       ]

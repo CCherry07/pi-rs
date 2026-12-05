@@ -190,10 +190,7 @@ async fn in_memory_session_stays_in_memory_after_response_reload_fork_and_new_se
     let path = directory.path().join("history/session.jsonl");
     let manager = test_manager_with_turns([ScriptedTurn::Text("answer".into())]);
     let session = manager
-        .create_session(CreateSessionOptions {
-            in_memory: true,
-            ..CreateSessionOptions::new(directory.path(), &path)
-        })
+        .create_session(CreateSessionOptions::new(directory.path(), &path).without_persistence())
         .await
         .unwrap();
 
@@ -271,11 +268,11 @@ async fn in_memory_session_does_not_read_or_write_its_existing_identity_path() {
     std::fs::write(&path, original).unwrap();
     let manager = test_manager_with_turns([ScriptedTurn::Text("answer".into())]);
     let session = manager
-        .create_session(CreateSessionOptions {
-            in_memory: true,
-            session_id: Some("requested-id".into()),
-            ..CreateSessionOptions::new(directory.path(), &path)
-        })
+        .create_session(
+            CreateSessionOptions::new(directory.path(), &path)
+                .without_persistence()
+                .with_session_id("requested-id"),
+        )
         .await
         .unwrap();
 
@@ -284,6 +281,98 @@ async fn in_memory_session_does_not_read_or_write_its_existing_identity_path() {
     manager.shutdown().await.unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), original);
     assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+}
+
+#[tokio::test]
+async fn pathless_ephemeral_and_custom_backend_sessions_coexist_without_filesystem_paths() {
+    #[derive(Default)]
+    struct RecordingBackend {
+        materialized: bool,
+        lines: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl crate::SessionJournalBackend for RecordingBackend {
+        fn append_encoded(&mut self, encoded_lines: &[u8]) -> Result<(), crate::HistoryError> {
+            let chunk = std::str::from_utf8(encoded_lines).unwrap();
+            self.lines
+                .lock()
+                .unwrap()
+                .extend(chunk.lines().map(str::to_owned));
+            Ok(())
+        }
+
+        fn materialize(
+            &mut self,
+            header: &crate::SessionHeader,
+        ) -> Result<bool, crate::HistoryError> {
+            if self.materialized {
+                return Ok(false);
+            }
+            self.materialized = true;
+            self.lines
+                .lock()
+                .unwrap()
+                .insert(0, serde_json::to_string(header).unwrap());
+            Ok(true)
+        }
+
+        fn is_materialized(&self) -> bool {
+            self.materialized
+        }
+    }
+
+    let manager = test_manager_with_turns([
+        ScriptedTurn::Text("first".into()),
+        ScriptedTurn::Text("second".into()),
+        ScriptedTurn::Text("persisted".into()),
+    ]);
+    let first = manager
+        .create_session(CreateSessionOptions::ephemeral())
+        .await
+        .unwrap();
+    let second = manager
+        .create_session(CreateSessionOptions::ephemeral())
+        .await
+        .unwrap();
+    assert_ne!(first.id(), second.id());
+    assert!(first.path().as_os_str().is_empty());
+    assert!(!first.current().history().is_persistent());
+
+    first.current().prompt("hello 1").await.unwrap();
+    second.current().prompt("hello 2").await.unwrap();
+    assert_eq!(
+        first.current().history().load().unwrap().messages().len(),
+        2
+    );
+    assert_eq!(
+        second.current().history().load().unwrap().messages().len(),
+        2
+    );
+
+    let recorded = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let lines_for_factory = Arc::clone(&recorded);
+    let custom = manager
+        .create_session(CreateSessionOptions::with_backend(move || {
+            Ok(RecordingBackend {
+                materialized: false,
+                lines: Arc::clone(&lines_for_factory),
+            })
+        }))
+        .await
+        .unwrap();
+    assert!(custom.current().history().is_persistent());
+    assert!(!custom.current().history().is_materialized());
+    custom.current().prompt("persist me").await.unwrap();
+    assert!(custom.current().history().is_materialized());
+    assert!(
+        custom
+            .current()
+            .history()
+            .materialized_file_path()
+            .is_none()
+    );
+    assert!(recorded.lock().unwrap().len() >= 3);
+    manager.shutdown().await.unwrap();
 }
 
 #[tokio::test]

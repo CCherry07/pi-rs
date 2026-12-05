@@ -10,8 +10,13 @@
 #![allow(dead_code, unreachable_pub)]
 
 pub mod highlight;
+pub mod latex;
 pub mod mend;
+pub mod mermaid;
 pub mod parser;
 pub mod render;
 
-pub use render::{Appearance, MarkdownTheme, render};
+pub use render::{
+    Appearance, MarkdownRenderOptions, MarkdownTheme, RenderedImage, RenderedLink, render,
+    render_with_options,
+};

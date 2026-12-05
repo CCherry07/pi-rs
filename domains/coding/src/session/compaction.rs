@@ -3,11 +3,11 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use pi_core::Message;
-use pi_session::{
+use pi::session::{
     AgentMessage, CompactionPreparation, FileOperations, SessionCompactionPolicy, SessionEntry,
     SharedSessionRecord,
 };
+use pi_core::Message;
 use serde_json::{Value, json, value::RawValue};
 
 const SUMMARIZATION_PROMPT: &str = r#"The messages above are a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work.

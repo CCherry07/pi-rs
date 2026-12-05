@@ -175,12 +175,6 @@ fn check_storage(agent_dir: &Path) -> DoctorCheck {
         ));
     }
 
-    let projects_store = pi_coding::projects::ProjectStore::new(agent_dir.join("projects.json"));
-    if let Err(error) = projects_store.list() {
-        status = CheckLevel::Error;
-        details.push(format!("projects.json failed validation: {error}"));
-    }
-
     let summary = match status {
         CheckLevel::Ok => format!("agent profile root ready at {}", agent_dir.display()),
         CheckLevel::Warn => format!("storage warnings under {}", agent_dir.display()),

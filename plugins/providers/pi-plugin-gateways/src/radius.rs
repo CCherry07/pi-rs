@@ -145,7 +145,10 @@ pub fn parse_radius_models_from_config(
         .collect()
 }
 
-fn read_models_store_chat_models(agent_dir: &Path, provider_id: &str) -> Option<Vec<ModelSpec>> {
+pub fn read_models_store_chat_models(
+    agent_dir: &Path,
+    provider_id: &str,
+) -> Option<Vec<ModelSpec>> {
     let path = agent_dir.join("models-store.json");
     let content = std::fs::read_to_string(path).ok()?;
     let content = content.strip_prefix('\u{feff}').unwrap_or(&content);
@@ -161,7 +164,7 @@ fn read_models_store_chat_models(agent_dir: &Path, provider_id: &str) -> Option<
     Some(models)
 }
 
-fn write_models_store_chat_models(
+pub fn write_models_store_chat_models(
     agent_dir: &Path,
     provider_id: &str,
     models: &[ModelSpec],
@@ -198,6 +201,84 @@ fn write_models_store_chat_models(
         let _ = std::fs::remove_file(&temp);
         error.to_string()
     })
+}
+
+/// Resolves initial Radius chat models from caller-supplied cached models, legacy metadata,
+/// or the checked-in baseline without performing any filesystem I/O.
+pub fn resolve_radius_models(
+    provider_id: &str,
+    gateway: &str,
+    cached: Option<Vec<ModelSpec>>,
+    legacy_gateway_config: Option<&Value>,
+) -> Vec<ModelSpec> {
+    if let Some(stored) = cached {
+        return stored;
+    }
+    if let Some(legacy) = legacy_gateway_config
+        && let Ok(parsed) = serde_json::from_value::<RadiusGatewayConfig>(legacy.clone())
+    {
+        let models = parse_radius_models_from_config(provider_id, &parsed);
+        if !models.is_empty() {
+            return models;
+        }
+    }
+    radius_baseline_models_for(provider_id, gateway)
+}
+
+/// Fetches live Radius `/v1/config` models over HTTP without writing local cache files.
+/// Returns `(models, true)` when refreshed over the network, or `(fallback, false)` when
+/// skipped due to missing credentials or offline mode.
+pub async fn fetch_radius_catalog_models(
+    provider_id: &str,
+    gateway: &str,
+    api_key: Option<&str>,
+    headers: &BTreeMap<String, String>,
+    proxy: Option<&str>,
+    offline: bool,
+    fallback: Vec<ModelSpec>,
+) -> Result<(Vec<ModelSpec>, bool), String> {
+    let gateway = normalize_radius_gateway_url(gateway);
+    let Some(api_key) = api_key.map(str::trim).filter(|key| !key.is_empty()) else {
+        return Ok((fallback, false));
+    };
+    if offline {
+        return Ok((fallback, false));
+    }
+
+    let mut builder = Client::builder().timeout(Duration::from_secs(15));
+    if let Some(proxy) = proxy.map(str::trim).filter(|proxy| !proxy.is_empty()) {
+        builder = builder.proxy(reqwest::Proxy::all(proxy).map_err(|error| error.to_string())?);
+    }
+    let client = builder.build().map_err(|error| error.to_string())?;
+    let mut request = client
+        .get(format!("{gateway}/v1/config"))
+        .header("accept", "application/json")
+        .bearer_auth(api_key);
+    for (name, value) in headers {
+        request = request.header(name, value);
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|error| format!("Could not load Radius config from {gateway}: {error}"))?;
+    let status = response.status();
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
+        let trimmed = body.trim();
+        let snippet: String = trimmed.chars().take(512).collect();
+        return Err(format!(
+            "Could not load Radius config from {gateway}: {}: {snippet}",
+            status.as_u16()
+        ));
+    }
+    let config: RadiusGatewayConfig = response
+        .json()
+        .await
+        .map_err(|_| format!("Invalid Radius config from {gateway}"))?;
+    if config.base_url.trim().is_empty() {
+        return Err(format!("Invalid Radius config from {gateway}"));
+    }
+    Ok((parse_radius_models_from_config(provider_id, &config), true))
 }
 
 pub fn initial_radius_models(
@@ -247,49 +328,20 @@ pub async fn refresh_radius_catalog(
     } = request;
     let gateway = normalize_radius_gateway_url(gateway);
     let fallback = initial_radius_models(agent_dir, provider_id, &gateway, legacy_gateway_config);
-    let Some(api_key) = api_key.map(str::trim).filter(|key| !key.is_empty()) else {
-        return Ok(fallback);
-    };
-    if offline {
-        return Ok(fallback);
+    let (models, refreshed) = fetch_radius_catalog_models(
+        provider_id,
+        &gateway,
+        api_key,
+        headers,
+        proxy,
+        offline,
+        fallback,
+    )
+    .await?;
+    if refreshed {
+        write_models_store_chat_models(agent_dir, provider_id, &models)?;
     }
-
-    let mut builder = Client::builder().timeout(Duration::from_secs(15));
-    if let Some(proxy) = proxy.map(str::trim).filter(|proxy| !proxy.is_empty()) {
-        builder = builder.proxy(reqwest::Proxy::all(proxy).map_err(|error| error.to_string())?);
-    }
-    let client = builder.build().map_err(|error| error.to_string())?;
-    let mut request = client
-        .get(format!("{gateway}/v1/config"))
-        .header("accept", "application/json")
-        .bearer_auth(api_key);
-    for (name, value) in headers {
-        request = request.header(name, value);
-    }
-    let response = request
-        .send()
-        .await
-        .map_err(|error| format!("Could not load Radius config from {gateway}: {error}"))?;
-    let status = response.status();
-    if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
-        let trimmed = body.trim();
-        let snippet: String = trimmed.chars().take(512).collect();
-        return Err(format!(
-            "Could not load Radius config from {gateway}: {}: {snippet}",
-            status.as_u16()
-        ));
-    }
-    let config: RadiusGatewayConfig = response
-        .json()
-        .await
-        .map_err(|_| format!("Invalid Radius config from {gateway}"))?;
-    if config.base_url.trim().is_empty() {
-        return Err(format!("Invalid Radius config from {gateway}"));
-    }
-    let refreshed = parse_radius_models_from_config(provider_id, &config);
-    write_models_store_chat_models(agent_dir, provider_id, &refreshed)?;
-    Ok(refreshed)
+    Ok(models)
 }
 
 pub struct RadiusPlugin {

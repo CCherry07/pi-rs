@@ -4,6 +4,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use pi::{
+    AgentHarness, ModelSelection, PreparedSystemPrompt, PromptContext, PromptOutput, SystemPrompt,
+};
+use pi_core::WorkspaceSnapshot;
 use pi_core::{PluginId, ToolCall, ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
 use pi_eval::{
     ArtifactStore, EvalCase, EvalError, EvalExecutionOutcome, EvalFixture, EvalLimits, EvalRunner,
@@ -12,10 +16,6 @@ use pi_eval::{
 use pi_plugin::{
     Plugin, RegisterContext, SessionPluginContext, SessionShutdownEvent, Tool, ToolContext,
     ToolError, ToolUpdateSink,
-};
-use pi_sdk::{
-    AgentHarness, ModelSelection, PreparedSystemPrompt, PromptContext, PromptOutput, SystemPrompt,
-    WorkspaceSnapshot,
 };
 use pi_session::MultiSessionManager;
 use pi_test_support::{ScriptedProvider, ScriptedProviderPlugin, ScriptedTurn, raw_json_value};

@@ -382,6 +382,13 @@ impl BgToken {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ExportColors {
+    pub(crate) page_bg: Option<Color>,
+    pub(crate) card_bg: Option<Color>,
+    pub(crate) info_bg: Option<Color>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Theme {
     pub(crate) name: String,
@@ -389,9 +396,47 @@ pub(crate) struct Theme {
     fg_colors: [Option<Color>; FgToken::ALL.len()],
     bg_colors: [Option<Color>; BgToken::ALL.len()],
     dim_tokens: [bool; FgToken::ALL.len()],
+    pub(crate) export: ExportColors,
+    pub(crate) source_path: Option<PathBuf>,
 }
 
 impl Theme {
+    pub(crate) fn from_raw_tokens(
+        name: String,
+        appearance: TerminalAppearance,
+        fg_colors: [Option<Color>; FgToken::ALL.len()],
+        bg_colors: [Option<Color>; BgToken::ALL.len()],
+        dim_tokens: [bool; FgToken::ALL.len()],
+    ) -> Self {
+        Self {
+            name,
+            appearance,
+            fg_colors,
+            bg_colors,
+            dim_tokens,
+            export: ExportColors::default(),
+            source_path: None,
+        }
+    }
+
+    pub(crate) fn clear_ansi_hues_for_pending(&mut self) {
+        self.fg_colors.fill(None);
+    }
+
+    pub(crate) fn quantized_256(&self) -> Self {
+        let mut copy = self.clone();
+        for slot in &mut copy.fg_colors {
+            if let Some(Color::Rgb(r, g, b)) = *slot {
+                *slot = Some(Color::Indexed(quantize_rgb_to_256(r, g, b)));
+            }
+        }
+        for slot in &mut copy.bg_colors {
+            if let Some(Color::Rgb(r, g, b)) = *slot {
+                *slot = Some(Color::Indexed(quantize_rgb_to_256(r, g, b)));
+            }
+        }
+        copy
+    }
     pub(crate) fn builtin_dark() -> Self {
         Self::from_json_str("dark", BUILTIN_DARK_JSON, TerminalAppearance::Dark)
             .expect("embedded dark.json theme is valid")
@@ -488,6 +533,8 @@ impl Theme {
             fg_colors,
             bg_colors: [None; BgToken::ALL.len()],
             dim_tokens,
+            export: ExportColors::default(),
+            source_path: None,
         }
     }
 
@@ -499,10 +546,18 @@ impl Theme {
         project_trusted: bool,
         extra_themes: &[String],
     ) -> Self {
-        let name = requested
+        let raw = requested
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .unwrap_or(SYSTEM_THEME_NAME);
+        let name = if let Some((light_name, dark_name)) = parse_auto_theme_setting(raw) {
+            match appearance {
+                TerminalAppearance::Light => light_name,
+                TerminalAppearance::Dark => dark_name,
+            }
+        } else {
+            raw
+        };
         if name.eq_ignore_ascii_case(SYSTEM_THEME_NAME) {
             return Self::system(appearance);
         }
@@ -516,8 +571,9 @@ impl Theme {
         for candidate in discover_theme_files(agent_dir, cwd, project_trusted, extra_themes) {
             if candidate.name.eq_ignore_ascii_case(name)
                 && let Ok(content) = std::fs::read_to_string(&candidate.path)
-                && let Ok(theme) = Self::from_json_str(&candidate.name, &content, appearance)
+                && let Ok(mut theme) = Self::from_json_str(&candidate.name, &content, appearance)
             {
+                theme.source_path = Some(candidate.path);
                 return theme;
             }
         }
@@ -616,12 +672,31 @@ impl Theme {
             .or_else(|| infer_appearance(&fg_samples, &bg_samples))
             .unwrap_or(fallback_appearance);
 
+        let export = if let Some(export_obj) = object.get("export").and_then(Value::as_object) {
+            let parse_export = |key: &str| -> Result<Option<Color>, String> {
+                let Some(raw) = export_obj.get(key) else {
+                    return Ok(None);
+                };
+                let resolved = resolve_var_ref(raw, vars, &mut BTreeSet::new())?;
+                parse_theme_color(&resolved)
+            };
+            ExportColors {
+                page_bg: parse_export("pageBg")?,
+                card_bg: parse_export("cardBg")?,
+                info_bg: parse_export("infoBg")?,
+            }
+        } else {
+            ExportColors::default()
+        };
+
         Ok(Self {
             name,
             appearance,
             fg_colors,
             bg_colors,
             dim_tokens: [false; FgToken::ALL.len()],
+            export,
+            source_path: None,
         })
     }
 
@@ -666,6 +741,60 @@ impl Theme {
             _ => FgToken::Border,
         };
         self.fg(token)
+    }
+}
+
+/// Parse Pi's `"lightTheme/darkTheme"` automatic appearance-pair setting.
+pub(crate) fn parse_auto_theme_setting(value: &str) -> Option<(&str, &str)> {
+    let trimmed = value.trim();
+    let (light, dark) = trimmed.split_once('/')?;
+    if dark.contains('/') {
+        return None;
+    }
+    let light = light.trim();
+    let dark = dark.trim();
+    if light.is_empty() || dark.is_empty() {
+        return None;
+    }
+    Some((light, dark))
+}
+
+/// Detect whether the terminal advertises 24-bit truecolor support.
+pub(crate) fn supports_truecolor() -> bool {
+    if let Ok(colorterm) = std::env::var("COLORTERM") {
+        let lower = colorterm.to_ascii_lowercase();
+        if lower.contains("truecolor") || lower.contains("24bit") {
+            return true;
+        }
+    }
+    if let Ok(term) = std::env::var("TERM") {
+        let lower = term.to_ascii_lowercase();
+        if lower.contains("direct") || lower.contains("truecolor") {
+            return true;
+        }
+    }
+    matches!(
+        std::env::var("TERM_PROGRAM").as_deref(),
+        Ok("iTerm.app" | "WezTerm" | "ghostty" | "kitty" | "vscode" | "WarpTerminal")
+    ) || std::env::var("WT_SESSION").is_ok()
+}
+
+/// Lightweight custom-theme file stamp for hot-reloading edited theme JSON files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ThemeFileStamp {
+    pub(crate) path: PathBuf,
+    pub(crate) modified: Option<std::time::SystemTime>,
+    pub(crate) len: u64,
+}
+
+impl ThemeFileStamp {
+    pub(crate) fn capture(path: &Path) -> Option<Self> {
+        let metadata = std::fs::metadata(path).ok()?;
+        Some(Self {
+            path: path.to_path_buf(),
+            modified: metadata.modified().ok(),
+            len: metadata.len(),
+        })
     }
 }
 
@@ -1062,6 +1191,10 @@ fn mat_mul(m: &Mat3, [x, y, z]: Vec3) -> Vec3 {
     ]
 }
 
+pub(crate) fn oklab_to_okhsl_lightness(x: f64) -> f64 {
+    0.5 * (K3 * x - K1 + ((K3 * x - K1).powi(2) + 4.0 * K2 * K3 * x).sqrt())
+}
+
 fn okhsl_to_oklab_lightness(x: f64) -> f64 {
     (x * x + K1 * x) / (K3 * (x + K2))
 }
@@ -1090,7 +1223,7 @@ fn oklab_to_linear_srgb(lab: Vec3) -> Vec3 {
     )
 }
 
-fn rgb_to_oklab(r: u8, g: u8, b: u8) -> Vec3 {
+pub(crate) fn rgb_to_oklab(r: u8, g: u8, b: u8) -> Vec3 {
     let linear = [
         srgb_to_linear(f64::from(r) / 255.0),
         srgb_to_linear(f64::from(g) / 255.0),
@@ -1098,6 +1231,69 @@ fn rgb_to_oklab(r: u8, g: u8, b: u8) -> Vec3 {
     ];
     let lms = mat_mul(&LINEAR_SRGB_TO_LMS, linear);
     mat_mul(&LMS_TO_LAB, [lms[0].cbrt(), lms[1].cbrt(), lms[2].cbrt()])
+}
+
+pub(crate) fn rgb_to_oklch(r: u8, g: u8, b: u8) -> (f64, f64, f64) {
+    let [l, a, b_ch] = rgb_to_oklab(r, g, b);
+    let c = a.hypot(b_ch);
+    let h = if c < 1e-9 {
+        0.0
+    } else {
+        (b_ch.atan2(a).to_degrees() + 360.0) % 360.0
+    };
+    (l, c, h)
+}
+
+pub(crate) fn rgb_to_okhsl(r: u8, g: u8, b: u8) -> (f64, f64, f64) {
+    let [l_lab, lab_a, lab_b] = rgb_to_oklab(r, g, b);
+    let chroma = lab_a.hypot(lab_b);
+    let lightness = oklab_to_okhsl_lightness(l_lab);
+    if chroma < 1e-9 || lightness <= 0.0 || lightness >= 1.0 {
+        return (0.0, 0.0, lightness);
+    }
+    let hue = (lab_b.atan2(lab_a).to_degrees() + 360.0) % 360.0;
+    let (c0, c_mid, c_max) = chroma_stops(l_lab, lab_a / chroma, lab_b / chroma);
+    let saturation = if chroma < c_mid {
+        let k1 = 0.8 * c0;
+        0.8 * (chroma / (k1 + (1.0 - k1 / c_mid) * chroma))
+    } else {
+        let k1 = (0.2 * c_mid.powi(2) * 1.25_f64.powi(2)) / c0;
+        let offset = chroma - c_mid;
+        0.8 + 0.2 * (offset / (k1 + (1.0 - k1 / (c_max - c_mid)) * offset))
+    };
+    (hue, saturation.clamp(0.0, 1.0), lightness)
+}
+
+/// Quantize an sRGB triplet to the nearest xterm 256-color palette slot (16..=255).
+pub(crate) fn quantize_rgb_to_256(r: u8, g: u8, b: u8) -> u8 {
+    const CUBE: [u8; 6] = [0, 95, 135, 175, 215, 255];
+    let nearest_cube = |v: u8| -> usize {
+        CUBE.iter()
+            .enumerate()
+            .min_by_key(|(_, c)| v.abs_diff(**c))
+            .map_or(0, |(idx, _)| idx)
+    };
+    let ri = nearest_cube(r);
+    let gi = nearest_cube(g);
+    let bi = nearest_cube(b);
+    let cube_idx = 16 + (36 * ri + 6 * gi + bi) as u8;
+    let dist_sq = |a: (u8, u8, u8), c: (u8, u8, u8)| -> i32 {
+        let dr = i32::from(a.0) - i32::from(c.0);
+        let dg = i32::from(a.1) - i32::from(c.1);
+        let db = i32::from(a.2) - i32::from(c.2);
+        dr * dr + dg * dg + db * db
+    };
+    let cube_rgb = (CUBE[ri], CUBE[gi], CUBE[bi]);
+    let gray_avg = ((u16::from(r) + u16::from(g) + u16::from(b)) / 3) as u8;
+    let gray_slot = ((i32::from(gray_avg) - 8).clamp(0, 230) as u8 + 5) / 10;
+    let gray_slot = gray_slot.min(23);
+    let gray_val = 8 + gray_slot * 10;
+    let gray_idx = 232 + gray_slot;
+    if dist_sq((r, g, b), (gray_val, gray_val, gray_val)) < dist_sq((r, g, b), cube_rgb) {
+        gray_idx
+    } else {
+        cube_idx
+    }
 }
 
 fn linear_srgb_to_rgb(linear: Vec3) -> (u8, u8, u8) {
@@ -1358,6 +1554,64 @@ mod tests {
         }
         assert!(
             Theme::from_json_str("broken", &base.to_string(), TerminalAppearance::Dark).is_err()
+        );
+    }
+
+    #[test]
+    fn auto_theme_pair_quantization_and_osc_parsers_match_legacy_pi() {
+        assert_eq!(
+            parse_auto_theme_setting("light/dark"),
+            Some(("light", "dark"))
+        );
+        assert_eq!(parse_auto_theme_setting("single"), None);
+        assert_eq!(parse_auto_theme_setting("a/b/c"), None);
+
+        let dark_from_pair = Theme::resolve(
+            Some("light/dark"),
+            TerminalAppearance::Dark,
+            None,
+            None,
+            false,
+            &[],
+        );
+        let light_from_pair = Theme::resolve(
+            Some("light/dark"),
+            TerminalAppearance::Light,
+            None,
+            None,
+            false,
+            &[],
+        );
+        assert_eq!(dark_from_pair.name, "dark");
+        assert_eq!(light_from_pair.name, "light");
+
+        let quantized = dark_from_pair.quantized_256();
+        assert!(matches!(
+            quantized.fg_color(FgToken::Accent),
+            Some(Color::Indexed(_))
+        ));
+
+        assert_eq!(
+            super::super::terminal::parse_color_scheme_report("\x1b[?997;1n"),
+            Some(TerminalAppearance::Dark)
+        );
+        assert_eq!(
+            super::super::terminal::parse_color_scheme_report("\x1b[?997;2n"),
+            Some(TerminalAppearance::Light)
+        );
+        assert_eq!(
+            super::super::terminal::parse_osc_color_response("\x1b]11;rgb:1e1e/2020/2828\x07"),
+            Some((
+                super::super::terminal::OscColorTarget::Background,
+                Some(super::super::terminal::RgbColor::new(30, 32, 40))
+            ))
+        );
+        assert_eq!(
+            super::super::terminal::parse_osc_color_response("\x1b]4;5;#f4b8e4\x1b\\"),
+            Some((
+                super::super::terminal::OscColorTarget::Palette(5),
+                Some(super::super::terminal::RgbColor::new(244, 184, 228))
+            ))
         );
     }
 }

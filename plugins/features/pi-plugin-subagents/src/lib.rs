@@ -31,6 +31,7 @@ use crate::runtime::run_marker;
 use crate::tool::{AgentTool, AgentToolKind};
 
 pub use crate::catalog::{SubagentCatalogError, SubagentLoaderOptions};
+pub use crate::profiles::{SubagentProfile, SystemPromptMode};
 pub use crate::runtime::SubagentRuntime;
 pub use crate::skills::SubagentSkillPromptProjector;
 use pi_plugin::{
@@ -86,6 +87,38 @@ impl SubagentsPlugin {
             catalog: SubagentCatalog::builtins(),
             max_depth,
         }
+    }
+
+    /// Constructs a subagent plugin from an explicit in-memory profile list (replacing builtins)
+    /// without reading `.pi/agents/` directories on disk.
+    pub fn from_profiles(
+        runtime: SubagentRuntime,
+        profiles: impl IntoIterator<Item = SubagentProfile>,
+    ) -> Result<Self, SubagentCatalogError> {
+        let max_depth = runtime.default_max_depth();
+        Ok(Self {
+            runtime,
+            catalog: SubagentCatalog::from_profiles(profiles)?,
+            max_depth,
+        })
+    }
+
+    /// Constructs a subagent plugin by merging explicit in-memory profiles onto built-in roles.
+    pub fn with_profiles(
+        runtime: SubagentRuntime,
+        additional_profiles: impl IntoIterator<Item = SubagentProfile>,
+    ) -> Result<Self, SubagentCatalogError> {
+        let max_depth = runtime.default_max_depth();
+        Ok(Self {
+            runtime,
+            catalog: SubagentCatalog::with_profiles(additional_profiles)?,
+            max_depth,
+        })
+    }
+
+    pub fn with_max_depth(mut self, max_depth: usize) -> Self {
+        self.max_depth = max_depth;
+        self
     }
 
     pub fn load(

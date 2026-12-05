@@ -2,7 +2,6 @@
 
 mod render;
 pub(crate) mod resources;
-mod workspace;
 
 #[cfg(test)]
 mod oracle_tests;
@@ -12,11 +11,11 @@ mod tests;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use pi_core::WorkspaceSnapshot;
-use pi_runtime::{
+use pi::{
     PreparedSystemPrompt, PromptContext, PromptOutput, SystemPrompt, SystemPromptFactory,
     SystemPromptRenderer,
 };
+use pi_core::WorkspaceSnapshot;
 use pi_utils::path::slash_path;
 use serde_json::value::RawValue;
 
@@ -27,7 +26,6 @@ use render::ContextFile;
 use render::build_system_prompt_sections;
 pub(crate) use render::{BuildSystemPromptOptions, build_system_prompt};
 pub(crate) use resources::{ResourceLoaderOptions, load_resources};
-pub(crate) use workspace::WorkspacePromptPlugin;
 
 pub(crate) fn documentation_root() -> PathBuf {
     let source_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/pi");
@@ -178,7 +176,7 @@ impl SystemPromptRenderer for CodingPromptRenderer {
 }
 
 pub(crate) fn render_options(options: BuildSystemPromptOptions) -> Result<PromptOutput, String> {
-    let skills = pi_plugin_skills::render_skill_prompt_options(
+    let skills = pi::skills::render_skill_prompt_options(
         &options.skills,
         &options.selected_tools,
         &options.hidden_tools,

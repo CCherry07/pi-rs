@@ -16,7 +16,7 @@ building the target, before its initial dynamic prompt render.
 
 ```rust,no_run
 use pi_eval::{ArtifactStore, EvalCase, EvalRunner, EvalStep, PreparedEvalTarget};
-use pi_sdk::{AgentHarness, ModelSelection};
+use pi::{AgentHarness, ModelSelection};
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 
 # async fn example() -> Result<(), pi_eval::EvalError> {

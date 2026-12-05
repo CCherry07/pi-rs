@@ -11,13 +11,13 @@ mod types;
 
 pub use import::{StagedSessionImport, stage_session_import};
 pub use journal::{
-    EffectiveLaneConfiguration, ExactSessionIdResolution, IntoJournalMessage, JsonlSessionRepo,
-    LaneOperationState, LaneReductionInput, LaneReductionResult, LaneState, LaneStepState,
-    NewSessionTarget, NewestOwnEntryState, OperationTargetState, RecordLogCorruption,
-    RecordLogCorruptionReason, RecordLogSlice, SessionStore, TerminalFailureSource,
-    TerminalFailureState, ToolBatchCallState, ToolBatchState, aggregate_document_usage,
-    aggregate_session_usage, normalize_entry_for_commit, reduce_lane_state, session_entry_usage,
-    validate_record_log,
+    EffectiveLaneConfiguration, ExactSessionIdResolution, IntoJournalMessage, JsonlJournalBackend,
+    JsonlSessionRepo, LaneOperationState, LaneReductionInput, LaneReductionResult, LaneState,
+    LaneStepState, NewSessionTarget, NewestOwnEntryState, OperationTargetState,
+    RecordLogCorruption, RecordLogCorruptionReason, RecordLogSlice, SessionJournalBackend,
+    SessionStore, TerminalFailureSource, TerminalFailureState, ToolBatchCallState, ToolBatchState,
+    aggregate_document_usage, aggregate_session_usage, normalize_entry_for_commit,
+    reduce_lane_state, session_entry_usage, validate_record_log,
 };
 pub use projection::{
     ContextEntryTransform, CustomEntryContextMessageProjector, SessionContext,

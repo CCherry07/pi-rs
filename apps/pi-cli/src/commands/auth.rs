@@ -15,6 +15,168 @@ pub(crate) struct AuthProviderInfo {
     pub(crate) stored_kind: Option<&'static str>,
 }
 
+/// Interactive prompt abstraction shared between CLI stdio (`pi auth login`) and the
+/// inline TUI `/login` dialog (`apps/pi-cli/src/tui/login_dialog.rs`).
+#[async_trait::async_trait]
+pub(crate) trait AuthPrompter: Send + Sync {
+    fn is_interactive(&self) -> bool {
+        true
+    }
+    async fn show_info(&self, message: &str);
+    async fn show_auth_url(&self, url: &str, instructions: Option<&str>);
+    async fn show_device_code(&self, verification_uri: &str, user_code: &str);
+    async fn prompt_select(&self, title: &str, options: &[&str]) -> Result<usize, String>;
+    async fn prompt_input(
+        &self,
+        message: &str,
+        placeholder: Option<&str>,
+        secret: bool,
+    ) -> Result<String, String>;
+}
+
+struct StdioAuthPrompter;
+
+#[async_trait::async_trait]
+impl AuthPrompter for StdioAuthPrompter {
+    fn is_interactive(&self) -> bool {
+        std::io::stdin().is_terminal()
+    }
+
+    async fn show_info(&self, message: &str) {
+        println!("{message}");
+    }
+
+    async fn show_auth_url(&self, url: &str, instructions: Option<&str>) {
+        if let Some(instructions) = instructions {
+            println!("{instructions}\n{url}");
+        } else {
+            println!("Open this URL to authorize:\n{url}");
+        }
+        if let Err(error) = open_browser(url) {
+            eprintln!("Could not open the browser automatically: {error}");
+        }
+    }
+
+    async fn show_device_code(&self, verification_uri: &str, user_code: &str) {
+        println!("Open this URL to authorize:\n{verification_uri}");
+        println!("Verification code: {user_code}");
+        if let Err(error) = open_browser(verification_uri) {
+            eprintln!("Could not open the browser automatically: {error}");
+        }
+    }
+
+    async fn prompt_select(&self, title: &str, options: &[&str]) -> Result<usize, String> {
+        println!("{title}:");
+        for (idx, option) in options.iter().enumerate() {
+            println!("  {}) {option}", idx + 1);
+        }
+        let raw = prompt_line("Selection number: ")?;
+        if raw.is_empty() && !options.is_empty() {
+            return Ok(0);
+        }
+        if let Ok(num) = raw.parse::<usize>()
+            && let Some(idx) = num.checked_sub(1)
+            && idx < options.len()
+        {
+            return Ok(idx);
+        }
+        let lower = raw.to_ascii_lowercase();
+        if let Some(idx) = options
+            .iter()
+            .position(|opt| opt.to_ascii_lowercase().starts_with(&lower))
+        {
+            return Ok(idx);
+        }
+        Err(format!("unknown selection {raw:?}"))
+    }
+
+    async fn prompt_input(
+        &self,
+        message: &str,
+        _placeholder: Option<&str>,
+        secret: bool,
+    ) -> Result<String, String> {
+        if secret {
+            if !std::io::stdin().is_terminal() {
+                return Err(format!("{message} requires an interactive terminal"));
+            }
+            rpassword::prompt_password(format!("{message}: "))
+                .map_err(|error| format!("failed to read secret: {error}"))
+                .map(|s| s.trim().to_string())
+        } else {
+            prompt_line(&format!("{message}: "))
+        }
+    }
+}
+
+pub(crate) fn run_logout(agent_dir: &Path, provider: &str) -> Result<String, String> {
+    validate_provider_id(provider)?;
+    let removed = modify_credentials(agent_dir, |credentials| credentials.remove(provider))?;
+    if removed.is_some() {
+        Ok(format!(
+            "Removed stored credential for {provider} · environment and models.json credentials are unchanged"
+        ))
+    } else {
+        Ok(format!("No stored credential for {provider}."))
+    }
+}
+
+pub(crate) async fn run_login_with_prompter(
+    agent_dir: &Path,
+    provider: &str,
+    prompter: &dyn AuthPrompter,
+) -> Result<String, String> {
+    validate_provider_id(provider)?;
+    let radius_gateway = radius_oauth_gateway(agent_dir, provider);
+    let specialized = match provider {
+        "amazon-bedrock" => Some(run_amazon_bedrock_auth_with(prompter).await?),
+        "google-vertex" => Some(run_google_vertex_auth_with(prompter).await?),
+        "cloudflare-workers-ai" | "cloudflare-ai-gateway" => {
+            Some(run_cloudflare_auth_with(provider, prompter).await?)
+        }
+        _ => None,
+    };
+    if let Some(credential) = specialized {
+        modify_credentials(agent_dir, |credentials| {
+            credentials.insert(provider.to_string(), credential);
+        })?;
+        return Ok(format!("Configured authentication for {provider}"));
+    }
+
+    let use_oauth = if oauth_supported_in(agent_dir, provider) {
+        let choice = prompter
+            .prompt_select(
+                &format!("Select authentication for {provider}"),
+                &["OAuth subscription/browser login", "API key"],
+            )
+            .await?;
+        choice == 0
+    } else {
+        false
+    };
+
+    let credential = if use_oauth {
+        run_provider_oauth_with(agent_dir, provider, radius_gateway.is_some(), prompter).await?
+    } else {
+        let secret = prompter
+            .prompt_input(&format!("API key for {provider}"), None, true)
+            .await?;
+        let trimmed = secret.trim().to_string();
+        if trimmed.is_empty() {
+            return Err("credential cannot be empty".to_string());
+        }
+        StoredCredential::ApiKey {
+            key: Some(trimmed),
+            env: BTreeMap::new(),
+            extra: BTreeMap::new(),
+        }
+    };
+    modify_credentials(agent_dir, |credentials| {
+        credentials.insert(provider.to_string(), credential);
+    })?;
+    Ok(format!("Configured authentication for {provider}"))
+}
+
 pub(crate) fn login_provider_catalog(agent_dir: &Path) -> Result<Vec<AuthProviderInfo>, String> {
     let credentials = read_credentials(&agent_dir.join("auth.json"))?;
     Ok(provider_catalog(agent_dir)?
@@ -232,39 +394,52 @@ async fn run_provider_oauth(
     provider: &str,
     has_radius_gateway: bool,
 ) -> Result<StoredCredential, String> {
+    run_provider_oauth_with(agent_dir, provider, has_radius_gateway, &StdioAuthPrompter).await
+}
+
+async fn run_provider_oauth_with(
+    agent_dir: &Path,
+    provider: &str,
+    has_radius_gateway: bool,
+    prompter: &dyn AuthPrompter,
+) -> Result<StoredCredential, String> {
     match provider {
-        "xai" => run_xai_oauth().await,
-        "anthropic" => run_anthropic_oauth().await,
-        "openai-codex" => run_openai_oauth().await,
-        "openai" => run_chatgpt_oauth(agent_dir).await,
-        "kimi-coding" => run_kimi_oauth().await,
-        "meta" => run_meta_oauth().await,
-        "radius" => run_radius_oauth(agent_dir, provider).await,
-        "github-copilot" => run_github_copilot_oauth().await,
-        "openrouter" => run_openrouter_oauth().await,
-        _ if has_radius_gateway => run_radius_oauth(agent_dir, provider).await,
+        "xai" => run_xai_oauth(prompter).await,
+        "anthropic" => run_anthropic_oauth(prompter).await,
+        "openai-codex" => run_openai_oauth(prompter).await,
+        "openai" => run_chatgpt_oauth(agent_dir, prompter).await,
+        "kimi-coding" => run_kimi_oauth(prompter).await,
+        "meta" => run_meta_oauth(prompter).await,
+        "radius" => run_radius_oauth(agent_dir, provider, prompter).await,
+        "github-copilot" => run_github_copilot_oauth(prompter).await,
+        "openrouter" => run_openrouter_oauth(prompter).await,
+        _ if has_radius_gateway => run_radius_oauth(agent_dir, provider, prompter).await,
         _ => Err(format!(
             "provider {provider:?} does not support browser/device OAuth"
         )),
     }
 }
 
-async fn run_anthropic_oauth() -> Result<StoredCredential, String> {
+async fn run_anthropic_oauth(prompter: &dyn AuthPrompter) -> Result<StoredCredential, String> {
     let start = pi_plugin_anthropic::start_oauth()?;
-    println!(
-        "Open this URL to authorize Anthropic/Claude:\n{}",
-        start.url
-    );
-    if let Err(error) = open_browser(&start.url) {
-        eprintln!("Could not open the browser automatically: {error}");
-    }
-    if !std::io::stdin().is_terminal() {
+    prompter
+        .show_auth_url(
+            &start.url,
+            Some("Open this URL to authorize Anthropic/Claude:"),
+        )
+        .await;
+    if !prompter.is_interactive() {
         return Err(
             "Anthropic OAuth requires a terminal to paste the callback URL/code".to_string(),
         );
     }
-    let input = rpassword::prompt_password("Paste the final callback URL or authorization code: ")
-        .map_err(|error| format!("failed to read authorization code: {error}"))?;
+    let input = prompter
+        .prompt_input(
+            "Paste the final callback URL or authorization code",
+            Some("https://... or code"),
+            true,
+        )
+        .await?;
     let credential = pi_plugin_anthropic::complete_oauth(&input, &start.verifier).await?;
     Ok(StoredCredential::Oauth {
         access: credential.access,
@@ -274,16 +449,11 @@ async fn run_anthropic_oauth() -> Result<StoredCredential, String> {
     })
 }
 
-async fn run_openai_oauth() -> Result<StoredCredential, String> {
+async fn run_openai_oauth(prompter: &dyn AuthPrompter) -> Result<StoredCredential, String> {
     let authorization = pi_plugin_openai::start_openai_device_authorization().await?;
-    println!(
-        "Open this URL to authorize OpenAI Codex:\n{}",
-        authorization.verification_uri
-    );
-    println!("Verification code: {}", authorization.user_code);
-    if let Err(error) = open_browser(&authorization.verification_uri) {
-        eprintln!("Could not open the browser automatically: {error}");
-    }
+    prompter
+        .show_device_code(&authorization.verification_uri, &authorization.user_code)
+        .await;
     let credential = pi_plugin_openai::poll_openai_device_authorization(&authorization).await?;
     Ok(StoredCredential::Oauth {
         access: credential.access,
@@ -293,17 +463,15 @@ async fn run_openai_oauth() -> Result<StoredCredential, String> {
     })
 }
 
-async fn run_xai_oauth() -> Result<StoredCredential, String> {
+async fn run_xai_oauth(prompter: &dyn AuthPrompter) -> Result<StoredCredential, String> {
     let authorization = pi_plugin_xai::start_device_authorization().await?;
     let url = authorization
         .verification_uri_complete
         .as_deref()
         .unwrap_or(&authorization.verification_uri);
-    println!("Open this URL to authorize xAI/Grok:\n{url}");
-    println!("Verification code: {}", authorization.user_code);
-    if let Err(error) = open_browser(url) {
-        eprintln!("Could not open the browser automatically: {error}");
-    }
+    prompter
+        .show_device_code(url, &authorization.user_code)
+        .await;
     let credential = pi_plugin_xai::poll_device_authorization(&authorization).await?;
     Ok(StoredCredential::Oauth {
         access: credential.access,
@@ -313,20 +481,21 @@ async fn run_xai_oauth() -> Result<StoredCredential, String> {
     })
 }
 
-async fn run_github_copilot_oauth() -> Result<StoredCredential, String> {
-    let enterprise = prompt_line("GitHub Enterprise URL/domain (blank for github.com): ")?;
+async fn run_github_copilot_oauth(prompter: &dyn AuthPrompter) -> Result<StoredCredential, String> {
+    let enterprise = prompter
+        .prompt_input(
+            "GitHub Enterprise URL/domain (blank for github.com)",
+            Some("github.example.com"),
+            false,
+        )
+        .await?;
     let enterprise_domain = pi_plugin_copilot::normalize_enterprise_domain(&enterprise)?;
     let authorization =
         pi_plugin_copilot::start_github_copilot_device_authorization(enterprise_domain.as_deref())
             .await?;
-    println!(
-        "Open this URL to authorize GitHub Copilot:\n{}",
-        authorization.verification_uri
-    );
-    println!("Verification code: {}", authorization.user_code);
-    if let Err(error) = open_browser(&authorization.verification_uri) {
-        eprintln!("Could not open the browser automatically: {error}");
-    }
+    prompter
+        .show_device_code(&authorization.verification_uri, &authorization.user_code)
+        .await;
     let credential =
         pi_plugin_copilot::poll_github_copilot_device_authorization(&authorization).await?;
     let mut extra = BTreeMap::new();
@@ -348,20 +517,154 @@ async fn run_github_copilot_oauth() -> Result<StoredCredential, String> {
     })
 }
 
-async fn run_openrouter_oauth() -> Result<StoredCredential, String> {
+async fn run_openrouter_oauth(prompter: &dyn AuthPrompter) -> Result<StoredCredential, String> {
     let login = pi_plugin_openrouter::start_openrouter_oauth().await?;
-    println!(
-        "Open this URL to authorize OpenRouter:\n{}\nListening for the callback on {}",
-        login.url, login.callback_url
-    );
-    if let Err(error) = open_browser(&login.url) {
-        eprintln!("Could not open the browser automatically: {error}");
-    }
+    prompter
+        .show_auth_url(
+            &login.url,
+            Some(&format!(
+                "Open this URL to authorize OpenRouter (listening on {}):",
+                login.callback_url
+            )),
+        )
+        .await;
     let credential = login.wait_for_credential().await?;
     Ok(StoredCredential::Oauth {
         access: credential.access,
         refresh: credential.refresh,
         expires: credential.expires as f64,
+        extra: BTreeMap::new(),
+    })
+}
+
+async fn run_amazon_bedrock_auth_with(
+    prompter: &dyn AuthPrompter,
+) -> Result<StoredCredential, String> {
+    let selection = prompter
+        .prompt_select(
+            "Select Amazon Bedrock authentication method",
+            &[
+                "Bearer token",
+                "AWS profile",
+                "Existing AWS credential chain",
+            ],
+        )
+        .await?;
+    match selection {
+        0 => {
+            let token = prompter
+                .prompt_input("Amazon Bedrock bearer token", None, true)
+                .await?;
+            let token = token.trim();
+            if token.is_empty() {
+                return Err("Amazon Bedrock bearer token cannot be empty".to_string());
+            }
+            Ok(StoredCredential::ApiKey {
+                key: Some(token.to_string()),
+                env: BTreeMap::new(),
+                extra: BTreeMap::new(),
+            })
+        }
+        1 => {
+            let profile = prompter
+                .prompt_input("AWS profile name", Some("default"), false)
+                .await?;
+            validate_environment_value("AWS profile", &profile)?;
+            Ok(StoredCredential::ApiKey {
+                key: None,
+                env: BTreeMap::from([("AWS_PROFILE".to_string(), profile)]),
+                extra: BTreeMap::new(),
+            })
+        }
+        _ => Ok(StoredCredential::ApiKey {
+            key: None,
+            env: BTreeMap::new(),
+            extra: BTreeMap::new(),
+        }),
+    }
+}
+
+async fn run_google_vertex_auth_with(
+    prompter: &dyn AuthPrompter,
+) -> Result<StoredCredential, String> {
+    let selection = prompter
+        .prompt_select(
+            "Select Google Vertex AI authentication method",
+            &[
+                "Google Cloud API key",
+                "Application Default Credentials",
+                "Service account credentials file",
+            ],
+        )
+        .await?;
+    if selection == 0 {
+        let key = prompter
+            .prompt_input("Google Cloud API key", None, true)
+            .await?;
+        let key = key.trim();
+        if key.is_empty() {
+            return Err("Google Cloud API key cannot be empty".to_string());
+        }
+        return Ok(StoredCredential::ApiKey {
+            key: Some(key.to_string()),
+            env: BTreeMap::new(),
+            extra: BTreeMap::new(),
+        });
+    }
+    let service_account = selection == 2;
+    let project = prompter
+        .prompt_input("Google Cloud project ID", Some("my-gcp-project"), false)
+        .await?;
+    validate_environment_value("Google Cloud project ID", &project)?;
+    let location = prompter
+        .prompt_input("Google Cloud location", Some("us-central1"), false)
+        .await?;
+    validate_environment_value("Google Cloud location", &location)?;
+    let mut env = BTreeMap::from([
+        ("GOOGLE_CLOUD_PROJECT".to_string(), project),
+        ("GOOGLE_CLOUD_LOCATION".to_string(), location),
+    ]);
+    if service_account {
+        let path = prompter
+            .prompt_input(
+                "Service account credentials file path",
+                Some("/path/to/key.json"),
+                false,
+            )
+            .await?;
+        validate_environment_value("service account credentials path", &path)?;
+        env.insert("GOOGLE_APPLICATION_CREDENTIALS".to_string(), path);
+    }
+    Ok(StoredCredential::ApiKey {
+        key: None,
+        env,
+        extra: BTreeMap::new(),
+    })
+}
+
+async fn run_cloudflare_auth_with(
+    provider: &str,
+    prompter: &dyn AuthPrompter,
+) -> Result<StoredCredential, String> {
+    let key = prompter
+        .prompt_input("Cloudflare API key", None, true)
+        .await?;
+    validate_environment_value("Cloudflare API key", &key)?;
+    let account = prompter
+        .prompt_input("Cloudflare account ID", None, false)
+        .await?;
+    validate_environment_value("Cloudflare account ID", &account)?;
+    let mut env = BTreeMap::from([("CLOUDFLARE_ACCOUNT_ID".into(), account)]);
+    if provider == "cloudflare-ai-gateway" {
+        let gateway = prompter
+            .prompt_input("Cloudflare AI Gateway ID", None, false)
+            .await?;
+        validate_environment_value("Cloudflare AI Gateway ID", &gateway)?;
+        env.insert("CLOUDFLARE_GATEWAY_ID".into(), gateway);
+    }
+    Ok(StoredCredential::ApiKey {
+        key: Some(key),
+        env,
         extra: BTreeMap::new(),
     })
 }
@@ -470,7 +773,7 @@ fn validate_environment_value(label: &str, value: &str) -> Result<(), String> {
     }
 }
 
-fn open_browser(url: &str) -> Result<(), String> {
+pub(crate) fn open_browser(url: &str) -> Result<(), String> {
     let status = if cfg!(target_os = "macos") {
         std::process::Command::new("open").arg(url).status()
     } else if cfg!(target_os = "windows") {
@@ -628,7 +931,10 @@ fn validate_provider_id(provider: &str) -> Result<(), String> {
     Ok(())
 }
 
-async fn run_chatgpt_oauth(agent_dir: &Path) -> Result<StoredCredential, String> {
+async fn run_chatgpt_oauth(
+    agent_dir: &Path,
+    prompter: &dyn AuthPrompter,
+) -> Result<StoredCredential, String> {
     std::fs::create_dir_all(agent_dir).map_err(|error| error.to_string())?;
     let path = agent_dir.join("device-id");
     let device = match std::fs::read_to_string(&path) {
@@ -641,10 +947,9 @@ async fn run_chatgpt_oauth(agent_dir: &Path) -> Result<StoredCredential, String>
         Err(error) => return Err(error.to_string()),
     };
     let login = pi_plugin_openai::chatgpt_oauth::start(&device).await?;
-    println!("Open this URL to sign in with ChatGPT:\n{}", login.url);
-    if let Err(error) = open_browser(&login.url) {
-        eprintln!("Could not open browser: {error}");
-    }
+    prompter
+        .show_auth_url(&login.url, Some("Open this URL to sign in with ChatGPT:"))
+        .await;
     let value = login.wait().await?;
     Ok(StoredCredential::Oauth {
         access: value.access,
@@ -654,15 +959,11 @@ async fn run_chatgpt_oauth(agent_dir: &Path) -> Result<StoredCredential, String>
     })
 }
 
-async fn run_kimi_oauth() -> Result<StoredCredential, String> {
+async fn run_kimi_oauth(prompter: &dyn AuthPrompter) -> Result<StoredCredential, String> {
     let device = pi_coding::kimi_oauth::start().await?;
-    println!(
-        "Open this URL to sign in with Kimi Code:\n{}\nVerification code: {}",
-        device.verification_uri_complete, device.user_code
-    );
-    if let Err(error) = open_browser(&device.verification_uri_complete) {
-        eprintln!("Could not open browser: {error}");
-    }
+    prompter
+        .show_device_code(&device.verification_uri_complete, &device.user_code)
+        .await;
     let value = pi_coding::kimi_oauth::poll(&device).await?;
     Ok(StoredCredential::Oauth {
         access: value.access,
@@ -672,16 +973,14 @@ async fn run_kimi_oauth() -> Result<StoredCredential, String> {
     })
 }
 
-async fn run_meta_oauth() -> Result<StoredCredential, String> {
+async fn run_meta_oauth(prompter: &dyn AuthPrompter) -> Result<StoredCredential, String> {
     let device = pi_coding::meta_oauth::start().await?;
-    println!(
-        "Open this URL to sign in with Meta:\n{}\nVerification code: {}",
-        device.verification_uri, device.user_code
-    );
-    if let Err(error) = open_browser(&device.verification_uri) {
-        eprintln!("Could not open browser: {error}");
-    }
-    println!("Waiting for authorization and enabling Meta Model API access...");
+    prompter
+        .show_device_code(&device.verification_uri, &device.user_code)
+        .await;
+    prompter
+        .show_info("Waiting for authorization and enabling Meta Model API access...")
+        .await;
     let value = pi_coding::meta_oauth::poll(&device).await?;
     Ok(StoredCredential::Oauth {
         access: value.access,
@@ -691,32 +990,36 @@ async fn run_meta_oauth() -> Result<StoredCredential, String> {
     })
 }
 
-async fn run_radius_oauth(agent_dir: &Path, provider: &str) -> Result<StoredCredential, String> {
+async fn run_radius_oauth(
+    agent_dir: &Path,
+    provider: &str,
+    prompter: &dyn AuthPrompter,
+) -> Result<StoredCredential, String> {
     let (display_name, gateway) = radius_oauth_gateway(agent_dir, provider).unwrap_or_else(|| {
         (
             "Radius".to_string(),
             pi_coding::radius::radius_gateway_url(),
         )
     });
-    let use_browser = if std::io::stdin().is_terminal() {
-        println!(
-            "Sign in to {display_name}:\n  1) Sign in with browser (recommended)\n  2) Sign in with device code (when signing in from another device)"
-        );
-        match prompt_line("Authentication number [1]: ")?.as_str() {
-            "" | "1" | "browser" => true,
-            "2" | "device" | "device-code" => false,
-            other => {
-                return Err(format!("unknown {display_name} sign-in method {other:?}"));
-            }
-        }
+    let use_browser = if prompter.is_interactive() {
+        prompter
+            .prompt_select(
+                &format!("Sign in to {display_name}"),
+                &[
+                    "Sign in with browser (recommended)",
+                    "Sign in with device code (when signing in from another device)",
+                ],
+            )
+            .await?
+            == 0
     } else {
         false
     };
 
     let value = if use_browser {
-        run_radius_browser_oauth(&display_name, &gateway).await?
+        run_radius_browser_oauth(&display_name, &gateway, prompter).await?
     } else {
-        run_radius_device_oauth(&display_name, &gateway).await?
+        run_radius_device_oauth(&display_name, &gateway, prompter).await?
     };
 
     let mut extra = BTreeMap::from([
@@ -737,21 +1040,24 @@ async fn run_radius_oauth(agent_dir: &Path, provider: &str) -> Result<StoredCred
 async fn run_radius_device_oauth(
     display_name: &str,
     gateway: &str,
+    prompter: &dyn AuthPrompter,
 ) -> Result<pi_coding::radius::oauth::Credential, String> {
     let device = pi_coding::radius::oauth::start_device_authorization(gateway).await?;
-    println!(
-        "Open this URL to sign in to {display_name}:\n{}\nVerification code: {}",
-        device.verification_uri, device.user_code
-    );
-    if let Err(error) = open_browser(&device.verification_uri) {
-        eprintln!("Could not open browser: {error}");
-    }
+    prompter
+        .show_device_code(&device.verification_uri, &device.user_code)
+        .await;
+    prompter
+        .show_info(&format!(
+            "Waiting for {display_name} device authorization..."
+        ))
+        .await;
     pi_coding::radius::oauth::poll_device_authorization(&device).await
 }
 
 async fn run_radius_browser_oauth(
     display_name: &str,
     gateway: &str,
+    prompter: &dyn AuthPrompter,
 ) -> Result<pi_coding::radius::oauth::Credential, String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -782,13 +1088,15 @@ async fn run_radius_browser_oauth(
         &challenge,
         &state,
     )?;
-    println!(
-        "Listening for OAuth callback on {}\nOpen this URL to sign in to {display_name}:\n{authorize_url}",
-        pi_coding::radius::RADIUS_REDIRECT_URI
-    );
-    if let Err(error) = open_browser(&authorize_url) {
-        eprintln!("Could not open browser: {error}");
-    }
+    prompter
+        .show_auth_url(
+            &authorize_url,
+            Some(&format!(
+                "Listening on {} — open this URL to sign in to {display_name}:",
+                pi_coding::radius::RADIUS_REDIRECT_URI
+            )),
+        )
+        .await;
 
     tokio::time::timeout(std::time::Duration::from_secs(300), async {
         loop {

@@ -102,6 +102,20 @@ impl GoogleVertexPlugin {
         )
     }
 
+    pub fn new_isolated_with_transport(
+        api_key: Option<String>,
+        values: BTreeMap<String, String>,
+        transport: Arc<dyn HttpTransport>,
+    ) -> Result<Self, ProviderError> {
+        let mut config = GoogleVertexCompatibleConfig::from_values(api_key, values)?;
+        config.allow_adc = false;
+        Ok(Self {
+            provider: Arc::new(GoogleVertexCompatibleProvider::with_transport(
+                config, transport,
+            )?),
+        })
+    }
+
     pub fn new_with_transport(
         api_key: Option<String>,
         transport: Arc<dyn HttpTransport>,

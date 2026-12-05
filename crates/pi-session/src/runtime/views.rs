@@ -205,6 +205,10 @@ impl<'a> SessionHistory<'a> {
         self.store.path()
     }
 
+    pub fn materialized_file_path(&self) -> Option<std::path::PathBuf> {
+        self.store.materialized_file_path()
+    }
+
     pub fn header(&self) -> SessionHeader {
         self.store.header()
     }

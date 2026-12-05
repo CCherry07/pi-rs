@@ -76,13 +76,14 @@ models (including the resolved `enabledModels` scope), idle/queue state, context
 system prompt, and the read-only `sessionManager` tree/branch/identity surface. `abort`, background
 compaction, and graceful product shutdown are explicit non-replacing controls. `modelRegistry`
 provides `getAll`, `getAvailable`, `find`, `hasConfiguredAuth`, `getProviderDisplayName`,
-`isUsingOAuth`, `getApiKeyForProvider`, and `refreshModels`. Configuration-form
+`isUsingOAuth`, `getApiKeyForProvider`, `getApiKeyAndHeaders`, and `refreshModels`. Configuration-form
 `pi.registerProvider(name, config)`, the full `pi.registerProvider(provider)` object overload, and
 `pi.unregisterProvider(name)` are active. A command's immediately following `pi.setModel` flushes a
 pending provider generation first; calls from active hooks become visible after that run settles so
 one run never mixes immutable generations.
 
-The generation-local `pi` API also exposes the active/all tool and command catalogs, model and
+The generation-local `pi` API also exposes the active/all tool and command catalogs, merged
+generation settings (`pi.getSettings()`), model and
 thinking selection, session name/labels, custom context messages, user messages, durable custom
 entries, and active-tool mutation through the same native session capability. These mutations use
 `AgentSession` rather than editing JSONL in Node, so queued custom messages are durable before the
@@ -124,7 +125,7 @@ the upstream terminal loop or install the Coding Agent npm runtime. Node 22.19+ 
 | Themes | Shared built-in light/dark/system palettes; Pi formatting and editor/selection/Markdown theme helpers use terminal palette colors. `getSettingsListTheme` supplies the theme contract for upstream `SettingsList` components. Complete upstream themes, JSON discovery/watchers and custom keybinding files remain unsupported. |
 | Transcript renderers | Message, entry and tool callbacks return nodes or Pi components; Markdown transformers return text. Tool metadata retains arguments, details, shared state, separate call/result `lastComponent`, output padding, image policy and duration. |
 | System operations | Rust-owned title, progress/program status, clipboard, suspend and external editor. Image data is decoded/encoded by Rust for Kitty/iTerm; Link becomes a clipped terminal hyperlink. |
-| Editor/working state | Read/replace/paste composer text, tool expansion, working message/visibility and hidden-thinking labels. Custom editor UI uses the shared Editor node. |
+| Editor/working state | Read/replace/paste composer text, tool expansion, working message/visibility, hidden-thinking labels, and custom editor components via `ctx.ui.setEditorComponent` / `getEditorComponent` (with `CustomEditor`, `keyText`, slash/file autocomplete, app-action routing, embedded working status indicators, and editor-slot dialog stacking). |
 
 Stable node IDs preserve Rust editing state across description changes. Semantic controls edit
 locally; Pi components process their internal state in JS. Removed/replaced nodes cannot receive queued events; retained nodes keep valid queued
@@ -138,8 +139,11 @@ disconnect release pending dialogs. Startup, reload and ordinary notifications u
 channel and are emitted once. RPC leaves arbitrary custom terminal components, component widgets,
 headers and footers inactive, matching legacy Pi's RPC behavior.
 
-This adapter is a compatibility subset. Custom editor subclasses,
-complete theme configuration and arbitrary terminal operations are not supported. Use the existing
+This adapter is a compatibility subset. Complete theme configuration, JSON theme discovery/watchers,
+upstream TypeScript internal class monkey-patches (`InteractiveMode`, `AgentSession`, `TuiAltScreen`),
+and arbitrary terminal operations are not supported (inert `ModelSelectorComponent` /
+`SettingsSelectorComponent` compatibility stubs are exported so unguarded selector prototype patches
+do not fail at startup while Rust continues to render native selectors). Use the existing
 semantic surfaces and host operations where available. Dynamic overlay option functions are
 reevaluated on refresh/resize; local upstream currently evaluates them only when opening.
 An overlay's `hide()` removes its region without settling `custom`; completion/cancellation or

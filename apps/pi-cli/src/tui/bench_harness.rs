@@ -15,6 +15,7 @@ use termina::style::RgbColor;
 use super::components::{ComposerInput, SelectionList};
 use super::layout_cache::TranscriptLayoutCache;
 use super::session_catalog::discover_session_choices;
+use super::state::SelectorState;
 use super::terminal::{ScrollInputNormalizer, UiPalette};
 use super::text_selection::ScreenTextSurface;
 use super::transcript::{ToolState, TranscriptItem, latest_context_usage};
@@ -59,6 +60,7 @@ pub(crate) mod bench_support {
                     text: format!(
                         "## Step {index}\n\n- Checked module `pi_cli::tui::view`\n- Verified layout pass {index}\n\n```rust\nfn step_{index}(items: usize) -> usize {{\n    items.saturating_add({index})\n}}\n```"
                     ),
+                    segments: Vec::new(),
                     streaming: false,
                     error: None,
                 });
@@ -79,6 +81,7 @@ pub(crate) mod bench_support {
             transcript.push(TranscriptItem::Assistant {
                 thinking: String::new(),
                 text: base_streaming_text.clone(),
+                segments: Vec::new(),
                 streaming: true,
                 error: None,
             });
@@ -111,6 +114,7 @@ pub(crate) mod bench_support {
                 dismissed_completion: None,
                 view_stack: Vec::new(),
                 view_selection: RefCell::new(SelectionList::default()),
+                selector_state: SelectorState::default(),
                 streaming_assistant: Some(streaming_index),
                 awaiting_assistant: false,
                 working_started_at: Some(Instant::now()),
@@ -143,6 +147,7 @@ pub(crate) mod bench_support {
                 pending_edit_preview_jobs: Vec::new(),
                 agent_dir: None,
                 theme_override: None,
+                theme_file_stamp: None,
                 theme_revision: 0,
                 theme_preview_backup: None,
                 available_themes: vec![
@@ -150,18 +155,30 @@ pub(crate) mod bench_support {
                     "dark".to_string(),
                     "light".to_string(),
                 ],
+                quantize_256: false,
                 keybindings: keybindings::KeybindingsManager::default(),
                 ui_settings: settings_view::UiSettingsState::default(),
                 scoped_models_picker: settings_view::ScopedModelsPicker::default(),
                 last_transcript_area: Cell::new(Rect::default()),
+                jump_to_latest_rect: Cell::new(None),
+                fullscreen: true,
+                scrollbar_interaction:
+                    super::super::components::scrollbar::ScrollbarInteraction::default(),
+                flash_toast: None,
+                last_click: None,
+                selection_auto_scroll: None,
                 appearance: Cell::new(palette.terminal_appearance),
                 has_terminal_background: Cell::new(palette.has_background()),
+                terminal_colors: Cell::new(palette.terminal_colors),
                 animation_frame: 0,
                 scroll_from_bottom: 0,
                 scroll_input: ScrollInputNormalizer::with_events_per_tick(1),
                 screen_selection: None,
+                search: super::super::search::TranscriptSearchState::default(),
+                image_cache: RefCell::new(HashMap::new()),
                 trust_prompt: None,
                 pending_auth: None,
+                login_dialog: None,
                 pending_host_op: None,
                 epoch: 1,
                 quit: false,

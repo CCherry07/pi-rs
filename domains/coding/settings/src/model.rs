@@ -214,6 +214,201 @@ impl Default for ImageSettings {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TuiModeSetting {
+    #[default]
+    Fullscreen,
+    Regular,
+}
+
+impl TuiModeSetting {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fullscreen => "fullscreen",
+            Self::Regular => "regular",
+        }
+    }
+
+    pub(crate) fn parse_setting(value: &str) -> Option<Self> {
+        match value {
+            "fullscreen" => Some(Self::Fullscreen),
+            "regular" => Some(Self::Regular),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FullscreenExitOutputSetting {
+    #[default]
+    Transcript,
+    ResumeHint,
+}
+
+impl FullscreenExitOutputSetting {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Transcript => "transcript",
+            Self::ResumeHint => "resume-hint",
+        }
+    }
+
+    pub(crate) fn parse_setting(value: &str) -> Option<Self> {
+        match value {
+            "transcript" => Some(Self::Transcript),
+            "resume-hint" => Some(Self::ResumeHint),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FullscreenScrollbarSetting {
+    #[default]
+    Auto,
+    Always,
+    Hidden,
+}
+
+impl FullscreenScrollbarSetting {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Always => "always",
+            Self::Hidden => "hidden",
+        }
+    }
+
+    pub(crate) fn parse_setting(value: &str) -> Option<Self> {
+        match value {
+            "auto" => Some(Self::Auto),
+            "always" => Some(Self::Always),
+            "hidden" => Some(Self::Hidden),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum QuietStartupSetting {
+    #[default]
+    Off,
+    Header,
+    All,
+}
+
+impl QuietStartupSetting {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Header => "header",
+            Self::All => "all",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MermaidModeSetting {
+    Off,
+    Final,
+    #[default]
+    Streaming,
+}
+
+impl MermaidModeSetting {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Final => "final",
+            Self::Streaming => "streaming",
+        }
+    }
+
+    pub(crate) fn parse_setting(value: &str) -> Option<Self> {
+        match value {
+            "off" => Some(Self::Off),
+            "final" => Some(Self::Final),
+            "streaming" => Some(Self::Streaming),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TreeFilterModeSetting {
+    #[default]
+    Default,
+    NoTools,
+    UserOnly,
+    LabeledOnly,
+    All,
+}
+
+impl TreeFilterModeSetting {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::NoTools => "no-tools",
+            Self::UserOnly => "user-only",
+            Self::LabeledOnly => "labeled-only",
+            Self::All => "all",
+        }
+    }
+
+    pub(crate) fn parse_setting(value: &str) -> Option<Self> {
+        match value {
+            "default" => Some(Self::Default),
+            "no-tools" => Some(Self::NoTools),
+            "user-only" => Some(Self::UserOnly),
+            "labeled-only" => Some(Self::LabeledOnly),
+            "all" => Some(Self::All),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DoubleEscapeActionSetting {
+    #[default]
+    Tree,
+    Fork,
+    None,
+}
+
+impl DoubleEscapeActionSetting {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Tree => "tree",
+            Self::Fork => "fork",
+            Self::None => "none",
+        }
+    }
+
+    pub(crate) fn parse_setting(value: &str) -> Option<Self> {
+        match value {
+            "tree" => Some(Self::Tree),
+            "fork" => Some(Self::Fork),
+            "none" => Some(Self::None),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarkdownSettings {
+    pub code_block_indent: String,
+    pub mermaid: MermaidModeSetting,
+}
+
+impl Default for MarkdownSettings {
+    fn default() -> Self {
+        Self {
+            code_block_indent: "  ".to_string(),
+            mermaid: MermaidModeSetting::Streaming,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TerminalSettings {
     pub show_images: bool,
@@ -399,6 +594,17 @@ pub struct SettingsValues {
     pub hide_thinking_block: bool,
     pub external_editor: Option<String>,
     pub output_pad: u8,
+    pub editor_padding_x: u8,
+    pub autocomplete_max_visible: u8,
+    pub quiet_startup: QuietStartupSetting,
+    pub show_hardware_cursor: Option<bool>,
+    pub tui_mode: TuiModeSetting,
+    pub fullscreen_exit_output: FullscreenExitOutputSetting,
+    pub fullscreen_scrollbar: FullscreenScrollbarSetting,
+    pub fullscreen_copy_on_select: bool,
+    pub tree_filter_mode: TreeFilterModeSetting,
+    pub double_escape_action: DoubleEscapeActionSetting,
+    pub markdown: MarkdownSettings,
     pub terminal: TerminalSettings,
     pub enable_skill_commands: bool,
     pub enabled_models: Option<Vec<String>>,
@@ -440,6 +646,17 @@ impl Default for SettingsValues {
             hide_thinking_block: false,
             external_editor: None,
             output_pad: 1,
+            editor_padding_x: 0,
+            autocomplete_max_visible: 5,
+            quiet_startup: QuietStartupSetting::Off,
+            show_hardware_cursor: None,
+            tui_mode: TuiModeSetting::Fullscreen,
+            fullscreen_exit_output: FullscreenExitOutputSetting::Transcript,
+            fullscreen_scrollbar: FullscreenScrollbarSetting::Auto,
+            fullscreen_copy_on_select: true,
+            tree_filter_mode: TreeFilterModeSetting::Default,
+            double_escape_action: DoubleEscapeActionSetting::Tree,
+            markdown: MarkdownSettings::default(),
             terminal: TerminalSettings::default(),
             enable_skill_commands: true,
             enabled_models: None,
@@ -479,6 +696,21 @@ pub enum UiSettingUpdate {
     Theme(Option<String>),
     HideThinkingBlock(bool),
     OutputPad(u8),
+    EditorPaddingX(u8),
+    AutocompleteMaxVisible(u8),
+    QuietStartup(QuietStartupSetting),
+    ShowHardwareCursor(bool),
+    TuiMode(TuiModeSetting),
+    FullscreenExitOutput(FullscreenExitOutputSetting),
+    FullscreenScrollbar(FullscreenScrollbarSetting),
+    FullscreenCopyOnSelect(bool),
+    TreeFilterMode(TreeFilterModeSetting),
+    DoubleEscapeAction(DoubleEscapeActionSetting),
+    MermaidMode(MermaidModeSetting),
+    DefaultModel {
+        provider: String,
+        model: String,
+    },
     EnabledModels(Option<Vec<String>>),
     DefaultThinkingLevel(ThinkingLevelSetting),
     ModelThinkingLevel {

@@ -120,12 +120,17 @@ impl PiSession {
         let allowed_tools = isolated_tool_scope(&parent, &initial_state.active_tools);
         let parent_header = parent.store().header();
         let parent_session_id = parent.store().id().to_owned();
-        let path = isolated_session_path(&self.path());
+        let owner_path = self.path();
+        let base_target = if parent.store().is_persistent() && !owner_path.as_os_str().is_empty() {
+            SessionTarget::create(self.cwd(), isolated_session_path(&owner_path))
+        } else {
+            SessionTarget::create_ephemeral(self.cwd())
+        };
         let acquired = Arc::clone(&manager)
             .acquire_with_guard(
                 operation,
                 SessionAcquisition {
-                    target: SessionTarget::create(self.cwd(), path).with_workspace(
+                    target: base_target.with_workspace(
                         parent.runtime().workspace().spec().clone(),
                         parent_header.metadata,
                     ),

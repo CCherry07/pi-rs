@@ -2,15 +2,10 @@
 use pi_plugin::{UiNode, UiOverlayAnchor, UiOverlayOptions, UiOverlayPosition};
 use ratatui::layout::Rect;
 
-use super::super::super::UiPalette;
+use super::super::super::theme::Theme;
 use super::runtime;
 
-pub(super) fn bounds(
-    root: Rect,
-    node: &UiNode,
-    options: &UiOverlayOptions,
-    palette: UiPalette,
-) -> Rect {
+pub(super) fn bounds(root: Rect, node: &UiNode, options: &UiOverlayOptions, theme: &Theme) -> Rect {
     let left = options.margin.left.min(root.width);
     let top = options.margin.top.min(root.height);
     let available_width = root
@@ -25,7 +20,7 @@ pub(super) fn bounds(
         .width
         .unwrap_or(root.width.saturating_sub(4).max(1))
         .min(available_width);
-    let height = runtime::measure(node, width.max(1), palette)
+    let height = runtime::measure(node, width.max(1), theme, false)
         .min(options.max_height.unwrap_or(available_height))
         .min(available_height);
     let (horizontal, vertical) = match options.anchor {
@@ -101,7 +96,7 @@ mod tests {
 
     #[test]
     fn positioning_respects_content_margins_percentages_and_offsets() {
-        let palette = UiPalette::from_background(None);
+        let theme = Theme::builtin_dark();
         let mut options = UiOverlayOptions {
             width: Some(20),
             anchor: UiOverlayAnchor::BottomRight,
@@ -115,23 +110,23 @@ mod tests {
         };
         let root = Rect::new(0, 0, 80, 24);
         assert_eq!(
-            bounds(root, &content(), &options, palette),
+            bounds(root, &content(), &options, &theme),
             Rect::new(57, 17, 20, 5)
         );
         options.row = Some(UiOverlayPosition::Percent(5_000));
         options.col = Some(UiOverlayPosition::Percent(0));
         options.offset_x = 2;
         assert_eq!(
-            bounds(root, &content(), &options, palette),
+            bounds(root, &content(), &options, &theme),
             Rect::new(6, 9, 20, 5)
         );
         options.offset_x = i32::MAX;
         options.offset_y = i32::MIN;
         assert_eq!(
-            bounds(root, &content(), &options, palette),
+            bounds(root, &content(), &options, &theme),
             Rect::new(57, 1, 20, 5)
         );
-        let small = bounds(Rect::new(0, 0, 6, 3), &content(), &options, palette);
+        let small = bounds(Rect::new(0, 0, 6, 3), &content(), &options, &theme);
         assert_eq!(small.intersection(Rect::new(0, 0, 6, 3)), small);
     }
 }

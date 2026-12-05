@@ -21,9 +21,11 @@ pub use error::{SettingsDiagnostic, SettingsDiagnosticKind, SettingsError};
 pub use manager::SettingsManager;
 pub use model::{
     BranchSummarySettings, CodemodeModeSetting, CodemodeSettings, CompactionSettings,
-    DefaultProjectTrust, FeatureSettings, FeatureSettingsPatch, ImageSettings, PackageFilter,
-    PackageSource, ProviderRetrySettings, QueueModeSetting, RetrySettings, SessionPreference,
-    SettingsContext, SettingsScope, SettingsValues, TerminalSettings, ThinkingBudgetsSettings,
-    ThinkingLevelSetting, TransportSetting, UiSettingUpdate,
+    DefaultProjectTrust, DoubleEscapeActionSetting, FeatureSettings, FeatureSettingsPatch,
+    FullscreenExitOutputSetting, FullscreenScrollbarSetting, ImageSettings, MarkdownSettings,
+    MermaidModeSetting, PackageFilter, PackageSource, ProviderRetrySettings, QueueModeSetting,
+    QuietStartupSetting, RetrySettings, SessionPreference, SettingsContext, SettingsScope,
+    SettingsValues, TerminalSettings, ThinkingBudgetsSettings, ThinkingLevelSetting,
+    TransportSetting, TreeFilterModeSetting, TuiModeSetting, UiSettingUpdate,
 };
 pub use snapshot::SettingsSnapshot;

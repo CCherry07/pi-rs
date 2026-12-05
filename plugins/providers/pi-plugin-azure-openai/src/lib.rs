@@ -100,6 +100,54 @@ impl AzureOpenAiPlugin {
         )
     }
 
+    pub fn new_isolated_with_transport(
+        api_key: Option<String>,
+        values: &BTreeMap<String, String>,
+        transport: Arc<dyn HttpTransport>,
+    ) -> Result<Self, ProviderError> {
+        let lookup = |name: &str| {
+            values
+                .get(name)
+                .map(|value| value.trim())
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        };
+        let base_url = lookup("AZURE_OPENAI_BASE_URL").or_else(|| {
+            lookup("AZURE_OPENAI_RESOURCE_NAME")
+                .map(|resource| format!("https://{resource}.openai.azure.com/openai/v1"))
+        });
+        let api_version =
+            lookup("AZURE_OPENAI_API_VERSION").unwrap_or_else(|| DEFAULT_API_VERSION.to_string());
+        let deployment_names = parse_deployment_name_map(
+            values
+                .get("AZURE_OPENAI_DEPLOYMENT_NAME_MAP")
+                .map(String::as_str)
+                .unwrap_or_default(),
+        );
+        let config = AzureOpenAiResponsesConfig {
+            provider_id: ProviderId::new(AZURE_PROVIDER_ID),
+            base_url,
+            api_key,
+            api_version,
+            deployment_names,
+            headers: BTreeMap::new(),
+        };
+        config.validate()?;
+        let provider = Arc::new(AzureOpenAiResponsesProvider::with_transport(
+            config.clone(),
+            Arc::clone(&transport),
+        )?);
+        let mut canonical = config;
+        canonical.provider_id = "azure".into();
+        let canonical_provider = Arc::new(AzureOpenAiResponsesProvider::with_transport(
+            canonical, transport,
+        )?);
+        Ok(Self {
+            provider,
+            canonical_provider,
+        })
+    }
+
     pub fn new_with_transport(
         api_key: Option<String>,
         transport: Arc<dyn HttpTransport>,

@@ -16,8 +16,6 @@ use crate::{
 
 #[derive(Clone, Default)]
 pub struct AgentSessionOptions {
-    /// Keep session history in memory for the lifetime of this session.
-    pub in_memory: bool,
     pub context: SessionContextBuildOptions,
     pub compaction: CompactionSettings,
     /// Optional product token policy, resolved against the selected model at use
@@ -247,10 +245,32 @@ pub trait SessionSettingsWriter: Send + Sync {
     fn write(&self, setting: SessionSetting) -> Result<(), String>;
 }
 
+/// Presentation-neutral startup resource entry displayed by interactive frontends.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StartupResourceEntry {
+    pub scope: String,
+    pub source: Option<String>,
+    pub name: String,
+    pub path: String,
+}
+
+/// Presentation-neutral startup resource diagnostic displayed by interactive frontends.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StartupResourceDiagnostic {
+    pub category: String,
+    pub message: String,
+    pub winner: Option<String>,
+    pub loser: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SessionRuntimeInventory {
     js_extensions: Vec<String>,
     configured_native_plugins: Vec<PluginId>,
+    context_files: Vec<StartupResourceEntry>,
+    skills: Vec<StartupResourceEntry>,
+    prompts: Vec<StartupResourceEntry>,
+    diagnostics: Vec<StartupResourceDiagnostic>,
 }
 
 impl SessionRuntimeInventory {
@@ -261,7 +281,37 @@ impl SessionRuntimeInventory {
         Self {
             js_extensions: js_extensions.into_iter().collect(),
             configured_native_plugins: configured_native_plugins.into_iter().collect(),
+            context_files: Vec::new(),
+            skills: Vec::new(),
+            prompts: Vec::new(),
+            diagnostics: Vec::new(),
         }
+    }
+
+    pub fn with_context_files(
+        mut self,
+        context_files: impl IntoIterator<Item = StartupResourceEntry>,
+    ) -> Self {
+        self.context_files = context_files.into_iter().collect();
+        self
+    }
+
+    pub fn with_skills(mut self, skills: impl IntoIterator<Item = StartupResourceEntry>) -> Self {
+        self.skills = skills.into_iter().collect();
+        self
+    }
+
+    pub fn with_prompts(mut self, prompts: impl IntoIterator<Item = StartupResourceEntry>) -> Self {
+        self.prompts = prompts.into_iter().collect();
+        self
+    }
+
+    pub fn with_diagnostics(
+        mut self,
+        diagnostics: impl IntoIterator<Item = StartupResourceDiagnostic>,
+    ) -> Self {
+        self.diagnostics = diagnostics.into_iter().collect();
+        self
     }
 
     pub fn js_extensions(&self) -> &[String] {
@@ -270,6 +320,22 @@ impl SessionRuntimeInventory {
 
     pub fn configured_native_plugins(&self) -> &[PluginId] {
         &self.configured_native_plugins
+    }
+
+    pub fn context_files(&self) -> &[StartupResourceEntry] {
+        &self.context_files
+    }
+
+    pub fn skills(&self) -> &[StartupResourceEntry] {
+        &self.skills
+    }
+
+    pub fn prompts(&self) -> &[StartupResourceEntry] {
+        &self.prompts
+    }
+
+    pub fn diagnostics(&self) -> &[StartupResourceDiagnostic] {
+        &self.diagnostics
     }
 }
 

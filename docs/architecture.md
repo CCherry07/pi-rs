@@ -28,19 +28,23 @@ product seam.
 ## Domain composition
 
 The reusable framework and the Coding product share one Agent loop, Plugin/ProviderPlugin contract,
-`MultiSessionManager`, and generation transaction. `crates/pi-sdk` exposes `AgentHarness` and
-`AgentHarnessBuilder` for explicit model, prompt, tool and provider factory composition. It owns
-shared Project definitions and has no dependency on `pi-coding`, settings/resource discovery,
-provider implementations, native package discovery, or first-party tool/feature plugins. Creating
+`MultiSessionManager`, and generation transaction. `crates/pi` exposes both the fluent Rig-style `Client` / `Catalog` / `Agent` API (with `#[pi::tool]`
+via `crates/pi-macros`) and the lower-level `AgentHarness` / `AgentHarnessBuilder` /
+`GenerationBuilder` for explicit model, prompt, tool, provider, and dynamic session-generation
+composition. It exposes no Project or Workspace APIs on its top-level surface and has no dependency on `pi-coding`,
+settings/resource discovery, native package discovery, or Coding-specific filesystem/shell plugins
+(`pi` with `default-features = false` pulls zero `plugins/*` crates). Creating
 an embedded harness does not read `.pi`, AGENTS.md, skills, credentials, or environment model defaults.
 The caller chooses plugin factories and session options. Each session binds its own generation
-capabilities, preserves its WorkspaceSnapshot, and retains current/restored model and tool selections.
+capabilities, preserves its internal environment snapshot, and retains current/restored model and tool selections.
 
 `AgentHarnessBuilder` owns its configuration and implements `SessionGenerationFactory` directly.
-`build(self)` moves it into `MultiSessionManager`, which retains it behind the shared factory trait
-for session creation, resume, and reload. Applications constructing their own manager can pass the
-builder directly to `MultiSessionManager::new`. This is a deliberate Rust composition choice; the
-shared generation preparation, activation, rollback, and session-binding contract is unchanged.
+`build(self)` moves it into `MultiSessionManager`, while `AgentHarness::from_factory(...)` and
+`GenerationBuilder` allow dynamic domain hosts (such as `domains/coding`) to construct candidate
+runtime generations through the same `pi` SDK seam rather than depending directly on lower-level
+`pi-agent`, `pi-runtime`, `pi-session`, or `pi-provider-catalog` crates. This is a deliberate Rust
+composition choice; the shared generation preparation, activation, rollback, and session-binding
+contract is unchanged.
 
 For a fresh SDK session, a configured AgentSessionOptions.initial_model request is resolved through
 InitialModelRequest before the initial runtime model is recorded. Resume still resolves against the
@@ -48,16 +52,31 @@ saved model, isolated sessions retain their supplied initial state, and reload r
 An absent options-level request preserves the model supplied to AgentHarness::builder. This keeps
 domain model/settings selection out of catalog loading and avoids recording a bootstrap fallback.
 
-`domains/coding` is the `pi-coding` crate. It owns `Pi`, `Config`, `Features`,
-`ProductSessionFactory`, configured providers/tools, project trust, local discovery, memory and
-subagent wiring, and prepared package activation. CLI, Desktop and the Coding eval harness use this
-entry point. Rust embedders of the old product SDK migrate `pi_sdk::{Pi, Config}` to
-`pi_coding::{Pi, Config}`; the generic SDK does not import the Coding crate as a compatibility facade.
-Providers, tools and optional features remain independently reusable under `plugins/`. Coding
-prompt assembly and project resource discovery live in the private `domains/coding/src/prompt/`
-subsystem; the former `pi-prompt` and `pi-resources` crates have been removed. Resolved
-per-generation settings and diagnostics live in private `host::settings::GenerationSettings` rather
-than caller-owned `Config`. `pi-settings` remains an independent crate under `domains/coding/settings` so the
+`domains/coding` is the `pi-coding` crate, built directly on `crates/pi` (`AgentHarness::from_factory`
+and `GenerationBuilder`). It owns `Pi`, `Config`, `Features`, `ProductSessionFactory`, configured
+providers/tools, project trust, local discovery, memory and subagent wiring, and prepared package
+activation, while Coding-specific plugins (including `pi-plugin-workspace` for multi-root
+workspaces, `workspace.json` presets/project overrides, `/workspace`, symlink-safe root confinement,
+and tiered SDK toolsets; local filesystem/shell tools
+`pi-plugin-{read,write,edit,hashline-edit,grep,find,ls,bash,powershell}`; `pi-plugin-codemode`;
+`pi-plugin-memory-hermes`; `pi-plugin-schedule`; and `pi-plugin-session-transfer`) live colocated
+under `domains/coding/plugins/`. CLI, Desktop and the Coding eval harness use this entry point.
+Rust embedders of the old product SDK migrate `pi_sdk::{Pi, Config}` to `pi_coding::{Pi, Config}`;
+the generic SDK does not import the Coding crate as a compatibility facade.
+Cross-domain providers and generic orchestration features remain independently reusable under `plugins/`. Pure
+programmable credential ports and single-flight OAuth orchestration (`crates/pi-provider`),
+data-driven built-in LLM catalog assembly and auth readiness (`plugins/providers/pi-provider-catalog`),
+trait-backed MCP session supervision (`plugins/features/pi-plugin-mcp-session`), multimodal
+tool-result image normalization (`plugins/features/pi-plugin-tool-images`), and the single-crate
+Rig-style programmable SDK (`crates/pi` + `crates/pi-macros`) accept values and traits
+without filesystem paths, `memory`/`disk` mode flags, or implicit ambient environment reads.
+`domains/coding` acts as the workspace disk shell (`auth::file_store`, `host::disk_bridge`),
+loading `auth.json`, `models.json`, `models-store.json`, `workspace.json` (`<agent_dir>/workspace.json`
+and trusted `<cwd>/.pi/workspace.json`), `~/.codex`, `.pi/mcp.json`, and process environment values
+and feeding them into `crates/pi` without introducing dependencies into `GENERIC_PACKAGES`. Coding prompt assembly and project resource discovery live in the private
+`domains/coding/src/prompt/` subsystem; the former `pi-prompt` and `pi-resources` crates have been
+removed. Resolved per-generation settings and diagnostics live in private
+`host::settings::GenerationSettings` rather than caller-owned `Config`. `pi-settings` remains an independent crate under `domains/coding/settings` so the
 CLI and JS package manager can share the current settings format without depending on the entire
 Coding product. Its package name and public API are unchanged.
 
@@ -67,7 +86,7 @@ Rendering receives the immutable workspace and currently active ToolSpecs; tool-
 including state restoration, rerender those frozen inputs before publication. Restoring the same
 selection reuses the prepared prompt and inspection data. Failed preparation/rendering preserves
 the previous generation/selection. Final text stays exact while tools can change independently.
-`pi-sdk::AgentHarnessBuilder::system_prompt` exposes this same prompt contract for domain-specific
+`pi::AgentHarnessBuilder::system_prompt` exposes this same prompt contract for domain-specific
 composition. Default tool selection is resolved after registration and before the first render;
 explicit selections preserve their order. `SessionGenerationRequest::restored_configuration`
 previews the effective tool selection through the same read-only recovery plan later used to
@@ -86,8 +105,10 @@ section validation/rendering; a controller's run-local text replacement also upd
 state so the next loadout render cannot silently undo it. This is not a new plugin lifecycle or a
 claim that optional Rust product extensions or every provider request are identical to Pi.
 
-`crates/pi-sdk/tests/dependency_graph.rs` enforces the production dependency boundary for
-`pi-core`, `pi-plugin`, `pi-agent`, `pi-runtime`, `pi-session`, `pi-sdk`, and `pi-eval`. It walks Cargo's
+`crates/pi/tests/dependency_graph.rs` enforces the production dependency boundary for
+`pi-core`, `pi-plugin`, `pi-agent`, `pi-runtime`, `pi-session`, `pi-eval`, and `pi` (verifying zero
+`domains/apps/bindings/packages` edges under `--all-features` and zero `plugins/` edges under
+`--no-default-features`). It walks Cargo's
 resolved normal/build dependency graph with all features and targets, rejecting direct or
 transitive dependencies into repository `domains/`, `apps/`, `plugins/`, `bindings/`, or
 `packages/`. A second rule automatically includes every workspace package under `crates/` and
@@ -228,12 +249,14 @@ reload, shutdown-hook checkpoint writes, ordered lifecycle hooks, and assistant/
 pairing before the next provider request. History performs pure interrupted-state reduction;
 Session Runtime applies accepted recovery writes. It does not replay external tool side effects.
 
-`SessionStore` distinguishes deferred persistent journals from explicitly in-memory journals.
-`AgentSessionOptions::in_memory` and `CreateSessionOptions::in_memory` select the latter; the CLI
-exposes it as `--no-session`. Memory journals validate and reduce the same v4 mutations but never
-materialize a file. Their internal path remains a routing identity. New-session replacements,
-reloads and forks preserve that mode. Explicitly opening saved history selects its persistent
-store. A deferred persistent draft still cannot be forked until it materializes on its first user or assistant message.
+`SessionStore` decouples v4 history/reducer state from external storage via `SessionJournalBackend`.
+Without an attached backend (`CreateSessionOptions::ephemeral()` or `CreateSessionOptions::without_persistence()`,
+exposed by the CLI as `--no-session`), sessions run purely in memory with no file path or disk/memory
+boolean. `JsonlJournalBackend` implements Pi's deferred local `.jsonl` file storage, while server
+embedders can attach custom `SessionJournalBackend` implementations (`CreateSessionOptions::with_backend(...)`).
+New-session replacements, reloads and forks preserve non-persistent mode. Explicitly opening saved
+history selects its persistent store. A deferred persistent draft still cannot be forked until it
+materializes on its first user or assistant message.
 
 ## Workspace
 
@@ -245,8 +268,9 @@ directories or managed worktrees; it never grants permission to delete them. Wor
 with no independent ID, registry, handoff lifecycle, or automatic worktree cleanup. Desktop records
 ownership of created worktrees separately from these execution values.
 
-`pi-sdk::projects` owns stable Project identities, root configuration, filesystem resolution, and a
-versioned `projects.json` store. An optional `executionDir` retains a working directory below the
+`pi-plugin-workspace` (`domains/coding/plugins/pi-plugin-workspace`, re-exported as `pi-coding::projects`)
+owns `WorkspacePlugin` (`pi.workspace`), stable Project identities, root configuration, worktree path
+mapping, and the file-locked versioned `projects.json` `ProjectStore`. An optional `executionDir` retains a working directory below the
 primary root; older records still execute at that root. Store transactions reread under a cross-process OS lock and use
 atomic replacement; corruption and unsupported versions are errors. Project edits affect newly
 created sessions. Standalone cwd entry points remain single-root adapters and need no Project.
@@ -330,7 +354,7 @@ Desktop managed worktree creation prepares a durable native plan before changing
 captures the source session's WorkspaceSpec, actual checkout membership, new branches, pinned commit
 IDs, destination paths, and resulting roots. Roots within one checkout share one new worktree;
 separate linked worktrees remain separate members even when they share a Git common directory.
-`pi-sdk::projects::realize_worktrees` preserves root identities and checkout-relative offsets,
+`pi-plugin-workspace::realize_worktrees` preserves root identities and checkout-relative offsets,
 including an execution directory below a root. Unselected roots keep their original paths. When
 the source cwd is not selected, an explicit execution root is required. Nested repositories must
 be explicit Project roots before isolation; lexical containment alone never relocates a root.
@@ -416,12 +440,19 @@ crates/pi-plugin                Plugin/ProviderPlugin contracts, prepare factori
                                 registries, drivers and ModelRuntime
 crates/pi-agent                 Agent façade, AgentLoop, StreamAssembler, ToolScheduler
 crates/pi-runtime               plugin registration and Agent construction
-crates/pi-provider              vendor-neutral HTTP transport and SSE framing
+crates/pi-provider              vendor-neutral HTTP transport, SSE framing, and programmable credential stores
 crates/pi-media                 multimodal byte processing; image detection, conversion and inline limits
 crates/pi-utils                 policy-free shared mechanics, namespaced by concept
-crates/pi-session               Pi v4 storage/runtime; re-exports shared lifecycle and wire values
-crates/pi-sdk                   explicit domain-neutral embedding and shared Project definitions
-domains/coding                 headless Coding product composition ({host,auth,providers,mcp,prompt,generation,session})
+crates/pi-session               Pi v4 storage/runtime, SessionJournalBackend port, and shared lifecycle values
+crates/pi-macros                #[pi::tool] typed JSON-schema tool proc-macro
+crates/pi                       single-crate Rig-style programmable SDK (Client, Catalog, Agent, AgentHarness)
+domains/coding                 headless Coding product composition ({host,auth,prompt,generation,session})
+domains/coding/plugins/pi-plugin-workspace
+                                WorkspacePlugin (`pi.workspace`), Project/worktree mapping, and locked ProjectStore
+domains/coding/plugins/pi-plugin-{read,write,edit,hashline-edit,bash,powershell,grep,find,ls}
+                                Coding filesystem and local shell tool plugins
+domains/coding/plugins/pi-plugin-{codemode,memory-hermes,schedule,session-transfer}
+                                Coding sandboxed script runtime, local memory, cron schedules, and session transfer
 domains/coding/src/prompt      private Coding prompt assembly, rendering, and project context discovery
 domains/coding/settings        pi-settings: current-format documents, snapshots, and safe writes
 domains/coding/eval            pi-coding-eval: Coding eval configuration and isolated product preparation
@@ -447,21 +478,18 @@ plugins/providers/pi-plugin-anthropic     Anthropic Messages, Claude Code mode, 
 plugins/providers/pi-plugin-xai           xAI Responses provider and Grok catalog
 plugins/providers/pi-plugin-google        Google Generative AI provider and Gemini catalog
 plugins/providers/pi-plugin-models        models.json catalog, routing, and request-time config
+plugins/providers/pi-provider-catalog     domain-neutral built-in LLM catalog, live refresh, and auth check
 plugins/features/pi-plugin-mcp
                                 MCP client/transports, tool projection, local config management and /mcp
+plugins/features/pi-plugin-mcp-session
+                                session-scoped MCP supervision, credential snapshots, and dynamic overlays
+plugins/features/pi-plugin-tool-images
+                                multimodal tool-result image conversion and inline model-profile resizing
 plugins/features/pi-plugin-{prompts,skills}
-                                generation-local prompt-template and skill discovery/commands
-plugins/features/pi-plugin-session-transfer
-                                first-party export/import/share commands
+                                generation-local prompt-template and skill discovery/inline injection
 plugins/features/pi-plugin-subagents
                                 profiled delegation and bounded recursive child-session policy
-plugins/features/pi-plugin-schedule
-                                persistent schedules, claim locks, isolated runs, history, lifecycle cleanup
-plugins/features/pi-plugin-memory-hermes
-                                default curated USER.md/MEMORY.md provider with frozen prompt snapshots
 crates/pi-tool-support           shared path validation, argument, and truncation helpers
-plugins/tools/pi-plugin-{read,write,edit,hashline-edit,bash,grep,find,ls}
-                                one production tool per plugin crate
 e2e/                            in-process runtime acceptance and frontend example resources
 domains/coding/src/host/trust   product trust policy, resource gating, and persistence
 apps/pi-cli/src/tui/terminal.rs  terminal project-trust prompt and raw/fullscreen lifecycle Adapter
@@ -477,9 +505,8 @@ pi-media             -> pi-core + image codecs
 pi-utils             -> standard library; serde + YAML decoding behind its `frontmatter` feature
 pi-session           -> pi-core + pi-plugin + pi-runtime
 pi-settings          -> serde JSON + filesystem persistence only
-pi-sdk               -> pi-session + pi-runtime + pi-core + pi-plugin
-pi-coding            -> pi-sdk + pi-session + pi-settings + pi-runtime + product providers, tools, resources,
-                        memory, skills, subagents, and plugin loaders
+pi                   -> pi-session + pi-runtime + pi-core + pi-plugin + pi-provider + optional generic plugins
+pi-coding            -> pi + pi-session + pi-settings + pi-runtime + domains/coding/plugins/* + plugin loaders
 pi-rpc               -> pi-agent + pi-core + pi-session
 pi-plugin-mcp        -> pi-core + pi-plugin + Pi-owned MCP protocol/transports + rmcp OAuth + filesystem configuration persistence
 pi-acp               -> pi-agent + pi-core + pi-plugin + pi-plugin-mcp + pi-session + official ACP SDK
@@ -495,7 +522,7 @@ plugins/features/pi-plugin-skills
 plugins/features/pi-plugin-subagents
                      -> pi-core + pi-plugin + pi-plugin-skills
                         (profiled delegation, collaboration, and durable child-session recovery)
-plugins/features/pi-plugin-memory-hermes
+domains/coding/plugins/pi-plugin-memory-hermes
                      -> pi-plugin + filesystem locking
                         (default bounded, file-backed curated memory provider)
 plugins/providers/pi-plugin-models
@@ -504,7 +531,7 @@ other plugins/*      -> pi-core + pi-plugin
 pi-runtime           -> pi-core + pi-plugin + pi-agent
 apps/pi-cli          -> pi-coding + pi-rpc + pi-acp + terminal and Markdown adapters
                         + pi-media (attachments) + pi-tool-support (Pi read-path semantics)
-apps/pi-desktop      -> pi-coding + pi-sdk::projects + pi-session + Tauri
+apps/pi-desktop      -> pi-coding + pi-coding::projects + pi-session + Tauri
 pi-plugin-manager    -> pi-plugin (native) + pi-runtime + dynamic loading, HTTP/filesystem installation
                         + optional Cargo/GitHub authoring tools
 pi-js-package-manager -> filesystem + npm/git process adapters (no Node dependency)
@@ -639,7 +666,7 @@ those hooks. The runner never discovers `.pi` resources or constructs a Coding p
 and snapshot directory exclusions are explicit runner configuration with no default Coding exclusions.
 Case-local Rust `Plugin` factories and prompt capture use `SessionGenerationOverlay`, preserving
 factory-backed reload without serializing executable code. Deterministic tests prepare a non-Coding
-`pi-sdk::AgentHarness` through this same Interface.
+`pi::AgentHarness` through this same Interface.
 
 `CodingEvalHarness` prepares `pi-coding::Pi` in print presentation mode. It creates the isolated
 home/agent directory, copies credential and model bootstrap files, disables memory and MCP discovery,
@@ -877,7 +904,7 @@ through input hooks, durable queue records, and provider projection.
 Desktop uses app-owned components for tool results and displayed custom plugin messages.
 The React desktop SDK, extension discovery/reload, custom views, widget publisher and dedicated
 presentation IPC (including live child-view observation) have been removed. This is a deliberate
-Desktop product change; Rust embedding through `pi-sdk`, native plugin execution and Pi's terminal
+Desktop product change; Rust embedding through `pi`, native plugin execution and Pi's terminal
 presentation interfaces remain separate.
 
 Subagent results use the ordinary tool/custom-message transcript. The native plugin still registers
@@ -4191,7 +4218,7 @@ initial task) followed by compact `update` deltas for state, child-session bindi
 usage, and warnings, while remaining readable alongside legacy version 1 full snapshots. A tombstone
 prevents a failed spawn from being resurrected.
 
-During `session_start` on a primary user session (including generic `pi-sdk` harnesses without
+During `session_start` on a primary user session (including generic `pi` harnesses without
 custom factory hooks), the plugin rebuilds the root-local tree and spawns a cancellable monitor to
 reattach materialized child sessions without making provider requests. Previously `starting`,
 `running`, or `interrupting` turns reconcile to `interrupted` with an explicit no-replay report;
@@ -4604,10 +4631,11 @@ The rich searchable multi-selector is a `UiNodeKind::MultiSelect` control in thi
 independent multi-selection request channel or app-level prompt state.
 
 Standard select/confirm/input/editor helpers compose the same Panel and control nodes in native
-Rust and JavaScript. They use compact centered overlays (up to 60 cells), separate multiline
-descriptions from the title, and include keyboard hints. Rust owns rounded borders, padding,
-selection markers and a dimmed modal backdrop. This is a deliberate product presentation choice; upstream Pi places these
-dialogs in its editor region. Input and result semantics are unchanged.
+Rust and JavaScript. Matching upstream Pi, they mount inline in the `Editor` region framed by
+theme-colored top/bottom `DynamicBorder` lines (keeping the transcript above and footer below
+visible), separate multiline descriptions from the title, and include keyboard hints. Explicit
+`{ overlay: true }` custom components mount in the `Overlay` placement and retain centered rounded
+borders, padding, and a dimmed modal backdrop. Input and result semantics are unchanged.
 
 The app services the same channel during `session_start`, before the session frontend exists,
 then transfers the component state, pending events and input decoder to the full TUI. The native

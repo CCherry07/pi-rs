@@ -69,6 +69,49 @@ impl SubagentCatalog {
         }
     }
 
+    pub(crate) fn from_profiles(
+        profiles: impl IntoIterator<Item = SubagentProfile>,
+    ) -> Result<Self, SubagentCatalogError> {
+        let mut collected = Vec::new();
+        let mut seen = HashSet::new();
+        for profile in profiles {
+            validate_programmatic_profile(&profile)?;
+            if !seen.insert(profile.name.clone()) {
+                return Err(SubagentCatalogError::Duplicate {
+                    name: profile.name,
+                    first: PathBuf::from("<programmatic>"),
+                    second: PathBuf::from("<programmatic>"),
+                });
+            }
+            collected.push(profile);
+        }
+        validate_aliases(&collected)?;
+        Ok(Self {
+            profiles: Arc::new(collected),
+        })
+    }
+
+    pub(crate) fn with_profiles(
+        additional: impl IntoIterator<Item = SubagentProfile>,
+    ) -> Result<Self, SubagentCatalogError> {
+        let mut profiles = builtin_profiles();
+        for profile in additional {
+            validate_programmatic_profile(&profile)?;
+            if let Some(index) = profiles
+                .iter()
+                .position(|candidate| candidate.name == profile.name)
+            {
+                profiles[index] = profile;
+            } else {
+                profiles.push(profile);
+            }
+        }
+        validate_aliases(&profiles)?;
+        Ok(Self {
+            profiles: Arc::new(profiles),
+        })
+    }
+
     pub(crate) fn load(options: &SubagentLoaderOptions) -> Result<Self, SubagentCatalogError> {
         let cwd = absolute(&options.cwd);
         let agent_dir = absolute(&options.agent_dir);
@@ -128,6 +171,40 @@ impl SubagentCatalog {
             .filter(|name| seen.insert(name.clone()))
             .collect()
     }
+}
+
+fn validate_programmatic_profile(profile: &SubagentProfile) -> Result<(), SubagentCatalogError> {
+    let source = Path::new("<programmatic>");
+    if !valid_name(&profile.name) {
+        return Err(definition_error(
+            source,
+            "name must use lowercase letters, digits, hyphens, and optional dot-separated namespaces"
+                .to_string(),
+        ));
+    }
+    if profile.description.trim().is_empty() {
+        return Err(definition_error(
+            source,
+            "description must not be empty".to_string(),
+        ));
+    }
+    if profile.instructions.trim().is_empty() {
+        return Err(definition_error(
+            source,
+            "system prompt body must not be empty".to_string(),
+        ));
+    }
+    for alias in &profile.aliases {
+        if !valid_name(alias) {
+            return Err(definition_error(
+                source,
+                format!(
+                    "alias {alias:?} must use lowercase letters, digits, hyphens, and optional dot-separated namespaces"
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn validate_aliases(profiles: &[SubagentProfile]) -> Result<(), SubagentCatalogError> {

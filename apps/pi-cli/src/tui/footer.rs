@@ -219,12 +219,12 @@ pub(crate) fn render_footer_lines(
     {
         left_prefix_parts.push(format!("CH{rate:.1}%"));
     }
-    if data.usage.cost.total > 0.0 {
-        let sub_suffix = if data.provider == "kimi-coding" {
-            " (sub)"
-        } else {
-            ""
-        };
+    let is_subscription = matches!(
+        data.provider,
+        "kimi-coding" | "github-copilot" | "anthropic-oauth" | "openai-codex"
+    );
+    if data.usage.cost.total > 0.0 || is_subscription {
+        let sub_suffix = if is_subscription { " (sub)" } else { "" };
         left_prefix_parts.push(format!("${:.3}{sub_suffix}", data.usage.cost.total));
     }
 
@@ -343,39 +343,24 @@ pub(crate) fn render_footer_lines(
 
     let mut lines = vec![pwd_line, stats_line];
 
-    // Optional Line 3: extension statuses + transient status/queue notice
-    let mut status_parts = Vec::new();
+    // Optional Line 3: extension statuses (space-joined, matching legacy/pi footer.ts:295) + transient status
+    let mut ext_parts = Vec::new();
     let mut sorted_ext = data.extension_statuses.to_vec();
     sorted_ext.sort_by(|a, b| a.0.cmp(&b.0));
     for (_, text) in sorted_ext {
         let clean = sanitize_status_text(&text);
         if !clean.is_empty() {
-            status_parts.push((clean, dim_style));
+            ext_parts.push(clean);
         }
-    }
-    if data.queued_count > 0 {
-        status_parts.push((
-            format!("{} queued", data.queued_count),
-            theme.fg(FgToken::Accent),
-        ));
     }
     if has_transient_status(data.status, 0) {
         let clean = sanitize_status_text(data.status);
         if !clean.is_empty() {
-            let st = if data.status_is_error {
-                theme.fg(FgToken::Error)
-            } else {
-                dim_style
-            };
-            status_parts.push((clean, st));
+            ext_parts.push(clean);
         }
     }
-    if !status_parts.is_empty() {
-        let joined = status_parts
-            .iter()
-            .map(|(t, _)| t.as_str())
-            .collect::<Vec<_>>()
-            .join(" · ");
+    if !ext_parts.is_empty() {
+        let joined = ext_parts.join(" ");
         let style = if data.status_is_error {
             theme.fg(FgToken::Error)
         } else {

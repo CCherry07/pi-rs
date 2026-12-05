@@ -5,14 +5,18 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use pi::provider::{
+    AuthCredentialSource, CredentialKind, CredentialSource, ProviderCredential, StoredCredential,
+    process_env_lookup, raw_metadata, resolve_configured_api_key,
+};
+use pi::providers::catalog::builtin_credential_source;
+use pi::session::PluginProviderAuthAccess;
 use pi_js_plugin::{
     JsProviderCallbackClient, JsProviderCredentialResolver, JsProviderOAuthManifest,
 };
-use pi_session::PluginProviderAuthAccess;
 
-use super::provider_env::resolve_configured_api_key;
-use super::source::StoredCredentialSource;
-use super::store::{StoredCredential, raw_metadata, read_stored_credential};
+use super::file_store::{FileCredentialRepository, read_stored_credential};
+use crate::host::disk_bridge::configured_radius_gateways_on_disk;
 
 pub(crate) struct JsOAuthCredentialSource {
     pub(crate) agent_dir: PathBuf,
@@ -25,27 +29,26 @@ impl JsOAuthCredentialSource {
     async fn resolve_credential_with_secret(
         &self,
         signal: &pi_core::AbortSignal,
-    ) -> Result<Option<pi_provider::ProviderCredential>, pi_plugin::ProviderError> {
+    ) -> Result<Option<ProviderCredential>, pi_plugin::ProviderError> {
         let client = self.client.clone();
         let refresh_callback_id = self.oauth.refresh_token_callback_id.clone();
         let provider = self.provider.clone();
-        let stored = StoredCredentialSource::resolve_stored_oauth_with(
-            &self.agent_dir,
+        let stored = AuthCredentialSource::new(
+            FileCredentialRepository::new(&self.agent_dir),
             &self.provider,
-            signal,
-            move |credential| async move {
-                let Some(callback_id) = refresh_callback_id else {
-                    return Err(format!(
-                        "stored {provider} OAuth token expired and no oauth.refreshToken callback is registered"
-                    ));
-                };
-                let refreshed = client
-                    .invoke_oauth_refresh(&callback_id, oauth_to_json(&credential))
-                    .await
-                    .map_err(|error| error.message)?;
-                oauth_from_json(refreshed, &provider)
-            },
         )
+        .resolve_stored_with(signal, move |credential| async move {
+            let Some(callback_id) = refresh_callback_id else {
+                return Err(format!(
+                    "stored {provider} OAuth token expired and no oauth.refreshToken callback is registered"
+                ));
+            };
+            let refreshed = client
+                .invoke_oauth_refresh(&callback_id, oauth_to_json(&credential))
+                .await
+                .map_err(|error| error.message)?;
+            oauth_from_json(refreshed, &provider)
+        })
         .await
         .map_err(pi_plugin::ProviderError::Failure)?;
 
@@ -67,20 +70,20 @@ impl JsOAuthCredentialSource {
         if secret.trim().is_empty() {
             return Ok(None);
         }
-        Ok(Some(pi_provider::ProviderCredential {
+        Ok(Some(ProviderCredential {
             secret,
-            kind: pi_provider::CredentialKind::OAuth,
+            kind: CredentialKind::OAuth,
             metadata: raw_metadata(&extra),
         }))
     }
 }
 
 #[async_trait]
-impl pi_provider::CredentialSource for JsOAuthCredentialSource {
+impl CredentialSource for JsOAuthCredentialSource {
     async fn check(
         &self,
         signal: &pi_core::AbortSignal,
-    ) -> Result<Option<pi_provider::ProviderCredential>, pi_plugin::ProviderError> {
+    ) -> Result<Option<ProviderCredential>, pi_plugin::ProviderError> {
         if signal.is_aborted() {
             return Err(pi_plugin::ProviderError::Aborted);
         }
@@ -88,9 +91,9 @@ impl pi_provider::CredentialSource for JsOAuthCredentialSource {
             .map_err(pi_plugin::ProviderError::Failure)?;
         Ok(stored.and_then(|value| match value {
             StoredCredential::Oauth { access, extra, .. } if !access.trim().is_empty() => {
-                Some(pi_provider::ProviderCredential {
+                Some(ProviderCredential {
                     secret: access,
-                    kind: pi_provider::CredentialKind::OAuth,
+                    kind: CredentialKind::OAuth,
                     metadata: raw_metadata(&extra),
                 })
             }
@@ -101,7 +104,7 @@ impl pi_provider::CredentialSource for JsOAuthCredentialSource {
     async fn resolve(
         &self,
         signal: &pi_core::AbortSignal,
-    ) -> Result<Option<pi_provider::ProviderCredential>, pi_plugin::ProviderError> {
+    ) -> Result<Option<ProviderCredential>, pi_plugin::ProviderError> {
         self.resolve_credential_with_secret(signal).await
     }
 }
@@ -122,9 +125,7 @@ impl JsProviderCredentialResolver for JsOAuthCredentialSource {
         &self,
         signal: &pi_core::AbortSignal,
     ) -> Result<bool, pi_plugin::ProviderError> {
-        Ok(pi_provider::CredentialSource::check(self, signal)
-            .await?
-            .is_some())
+        Ok(CredentialSource::check(self, signal).await?.is_some())
     }
 }
 
@@ -147,7 +148,7 @@ impl PluginProviderAuthAccess for CodingProviderAuthAccess {
     ) -> Result<Option<String>, String> {
         let (_abort, signal) = pi_core::AbortHandle::new();
         if let Some(source) = self.oauth_sources.get(provider) {
-            return match pi_provider::CredentialSource::resolve(source.as_ref(), &signal).await {
+            return match CredentialSource::resolve(source.as_ref(), &signal).await {
                 Ok(Some(cred)) if !cred.secret.trim().is_empty() => Ok(Some(cred.secret)),
                 Ok(_) => Ok(None),
                 Err(error) => Err(error.to_string()),
@@ -158,7 +159,14 @@ impl PluginProviderAuthAccess for CodingProviderAuthAccess {
         {
             return Ok(Some(resolved));
         }
-        let builtin = StoredCredentialSource::builtin(&self.agent_dir, provider.as_str(), None);
+        let gateways = configured_radius_gateways_on_disk(&self.agent_dir);
+        let builtin = builtin_credential_source(
+            FileCredentialRepository::new(&self.agent_dir),
+            &gateways,
+            Some(process_env_lookup()),
+            provider.as_str(),
+            None,
+        );
         match builtin.resolve(&signal).await {
             Ok(Some(cred)) if !cred.secret.trim().is_empty() => Ok(Some(cred.secret)),
             Ok(_) => Ok(None),

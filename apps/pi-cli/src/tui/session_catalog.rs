@@ -1,12 +1,12 @@
 //! Session picker, tree, and fork catalog discovery for `/resume`, `/tree`, and `/fork`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use pi_core::Message;
-use pi_session::{AgentSession, EntryOrder, EntryQuery, SessionEntry};
+use pi_session::{AgentSession, EntryOrder, EntryQuery, SessionEntry, SessionStore};
 
 use super::transcript::user_text;
 use crate::modes::assistant_text;
@@ -15,6 +15,7 @@ use crate::modes::assistant_text;
 pub(in crate::tui) struct SessionChoice {
     pub(in crate::tui) path: PathBuf,
     pub(in crate::tui) id: String,
+    pub(in crate::tui) parent_session_id: Option<String>,
     pub(in crate::tui) cwd: PathBuf,
     pub(in crate::tui) name: Option<String>,
     pub(in crate::tui) first_message: String,
@@ -26,6 +27,11 @@ pub(in crate::tui) struct SessionChoice {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::tui) struct SessionEntryChoice {
     pub(in crate::tui) id: String,
+    pub(in crate::tui) parent_id: Option<String>,
+    pub(in crate::tui) role: String,
+    pub(in crate::tui) label_tag: Option<String>,
+    pub(in crate::tui) seq: u64,
+    pub(in crate::tui) is_active_path: bool,
     pub(in crate::tui) label: String,
     pub(in crate::tui) description: String,
     pub(in crate::tui) current: bool,
@@ -35,44 +41,89 @@ pub(in crate::tui) fn session_entry_choices(
     session: &AgentSession,
 ) -> (Vec<SessionEntryChoice>, Vec<SessionEntryChoice>) {
     let current = session.history().leaf_id();
-    let records = session
-        .history()
-        .find_entries(&EntryQuery {
-            order: EntryOrder::OldestFirst,
-            ..EntryQuery::default()
-        })
-        .unwrap_or_default();
+    let (records, labels) = match session.history().load() {
+        Ok(document) => {
+            let mut entries = document.entries;
+            entries.sort_by_key(|record| record.seq);
+            (entries, document.labels)
+        }
+        Err(_) => (
+            session
+                .history()
+                .find_entries(&EntryQuery {
+                    order: EntryOrder::OldestFirst,
+                    ..EntryQuery::default()
+                })
+                .unwrap_or_default(),
+            HashMap::new(),
+        ),
+    };
+
+    let parent_by_id: HashMap<&str, Option<&str>> = records
+        .iter()
+        .map(|record| (record.id.as_str(), record.parent_id.as_deref()))
+        .collect();
+    let mut active_path = HashSet::<String>::new();
+    let mut cursor = current.as_deref();
+    while let Some(id) = cursor {
+        if !active_path.insert(id.to_string()) {
+            break;
+        }
+        cursor = parent_by_id.get(id).copied().flatten();
+    }
+
     let mut tree = Vec::new();
     let mut forks = Vec::new();
     for record in records {
-        let label = match record.entry.as_ref() {
-            SessionEntry::Message(entry) => entry
-                .message
-                .as_standard()
-                .map(message_choice_text)
-                .unwrap_or_else(|| format!("{} message", entry.message.role())),
-            SessionEntry::CustomMessage(message) => message.custom_type.clone(),
-            SessionEntry::ModelChange(change) => {
-                format!("Model: {}/{}", change.provider, change.model_id)
+        let (role, label) = match record.entry.as_ref() {
+            SessionEntry::Message(entry) => {
+                let role_str = match entry.message.role() {
+                    "user" => "user",
+                    "assistant" => "assistant",
+                    "toolResult" | "tool" => "tool",
+                    other => other,
+                };
+                let text = entry
+                    .message
+                    .as_standard()
+                    .map(message_choice_text)
+                    .unwrap_or_else(|| format!("{} message", entry.message.role()));
+                (role_str.to_string(), text)
             }
-            SessionEntry::ThinkingLevelChange(change) => {
-                format!("Thinking: {}", change.thinking_level)
+            SessionEntry::CustomMessage(message) => {
+                ("custom".to_string(), message.custom_type.clone())
             }
-            SessionEntry::ActiveToolsChange(_) => "Active tools changed".to_string(),
-            SessionEntry::Compaction(_) => "Compaction summary".to_string(),
-            SessionEntry::BranchSummary(_) => "Branch summary".to_string(),
-            SessionEntry::Custom(change) => change.custom_type.clone(),
-            SessionEntry::ContextEdit(_) => "Context edited".to_string(),
+            SessionEntry::ModelChange(change) => (
+                "model".to_string(),
+                format!("Model: {}/{}", change.provider, change.model_id),
+            ),
+            SessionEntry::ThinkingLevelChange(change) => (
+                "thinking".to_string(),
+                format!("Thinking: {}", change.thinking_level),
+            ),
+            SessionEntry::ActiveToolsChange(_) => {
+                ("other".to_string(), "Active tools changed".to_string())
+            }
+            SessionEntry::Compaction(_) => {
+                ("compaction".to_string(), "Compaction summary".to_string())
+            }
+            SessionEntry::BranchSummary(_) => ("branch".to_string(), "Branch summary".to_string()),
+            SessionEntry::Custom(change) => ("custom".to_string(), change.custom_type.clone()),
+            SessionEntry::ContextEdit(_) => ("other".to_string(), "Context edited".to_string()),
         };
         let id = record.id.clone();
         let choice = SessionEntryChoice {
             current: current.as_deref() == Some(id.as_str()),
+            is_active_path: active_path.contains(&id),
+            parent_id: record.parent_id.clone(),
+            label_tag: labels.get(&id).cloned(),
+            seq: record.seq,
+            role,
             id,
             label,
             description: format!("entry {}", record.seq),
         };
-        if matches!(record.entry.as_ref(), SessionEntry::Message(entry) if entry.message.role() == "user")
-        {
+        if choice.role == "user" {
             forks.push(choice.clone());
         }
         tree.push(choice);
@@ -105,6 +156,14 @@ pub(in crate::tui) fn discover_session_choices(
     current_path: &Path,
     current_cwd: &Path,
 ) -> Vec<SessionChoice> {
+    discover_session_choices_with_scope(current_path, current_cwd, false)
+}
+
+pub(in crate::tui) fn discover_session_choices_with_scope(
+    current_path: &Path,
+    current_cwd: &Path,
+    all_folders: bool,
+) -> Vec<SessionChoice> {
     let root = session_catalog_root(current_path);
     let mut canonical_cache = HashMap::<PathBuf, PathBuf>::new();
     let current_path = canonical_path_cached(current_path, &mut canonical_cache);
@@ -117,6 +176,7 @@ pub(in crate::tui) fn discover_session_choices(
                 &path,
                 &current_path,
                 &current_cwd,
+                all_folders,
                 &mut canonical_cache,
                 &mut line,
             )
@@ -129,6 +189,21 @@ pub(in crate::tui) fn discover_session_choices(
             .then_with(|| left.id.cmp(&right.id))
     });
     choices
+}
+
+pub(in crate::tui) fn rename_session_file(
+    path: &Path,
+    new_name: Option<String>,
+) -> Result<(), String> {
+    let store = SessionStore::open(path).map_err(|error| error.to_string())?;
+    store
+        .0
+        .set_name(new_name)
+        .map_err(|error| error.to_string())
+}
+
+pub(in crate::tui) fn delete_session_file(path: &Path) -> Result<(), String> {
+    std::fs::remove_file(path).map_err(|error| error.to_string())
 }
 
 fn canonical_path_cached(path: &Path, cache: &mut HashMap<PathBuf, PathBuf>) -> PathBuf {
@@ -165,6 +240,7 @@ fn summarize_session_choice(
     path: &Path,
     current_path: &Path,
     current_cwd: &Path,
+    all_folders: bool,
     canonical_cache: &mut HashMap<PathBuf, PathBuf>,
     line: &mut String,
 ) -> Option<SessionChoice> {
@@ -184,7 +260,7 @@ fn summarize_session_choice(
     }
     let header: pi_session::SessionHeader =
         serde_json::from_str(line.trim_end_matches(['\r', '\n'])).ok()?;
-    if canonical_path_cached(&header.cwd, canonical_cache) != current_cwd {
+    if !all_folders && canonical_path_cached(&header.cwd, canonical_cache) != current_cwd {
         return None;
     }
 
@@ -259,6 +335,7 @@ fn summarize_session_choice(
         current: canonical_path_cached(path, canonical_cache) == current_path,
         path: path.to_path_buf(),
         id: header.id,
+        parent_session_id: header.parent_session_id,
         cwd: header.cwd,
         name: name.and_then(|value| {
             let trimmed = value.trim().to_string();

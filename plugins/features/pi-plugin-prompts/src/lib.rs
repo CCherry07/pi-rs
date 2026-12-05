@@ -67,6 +67,32 @@ pub struct PromptTemplate {
     pub source: PromptTemplateSource,
 }
 
+impl PromptTemplate {
+    /// Constructs a pure in-memory prompt template without any local filesystem path.
+    pub fn inline(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        content: impl Into<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            description: description.into(),
+            argument_hint: None,
+            content: content.into(),
+            file_path: PathBuf::new(),
+            source: PromptTemplateSource {
+                kind: PromptTemplateSourceKind::Additional,
+                root: PathBuf::new(),
+            },
+        }
+    }
+
+    pub fn with_argument_hint(mut self, argument_hint: impl Into<String>) -> Self {
+        self.argument_hint = Some(argument_hint.into());
+        self
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PromptTemplateDiagnosticCode {
@@ -243,11 +269,16 @@ impl Command for PromptTemplateCommand {
 
     fn metadata(&self) -> Option<pi_plugin::CommandMetadata> {
         let source = &self.template.source;
+        let is_inline = self.template.file_path.as_os_str().is_empty();
         Some(pi_plugin::CommandMetadata {
             source: pi_plugin::CommandSource::Prompt,
             source_info: pi_plugin::CommandSourceInfo {
                 path: self.template.file_path.to_string_lossy().into_owned(),
-                source: "local".to_string(),
+                source: if is_inline {
+                    "inline".to_string()
+                } else {
+                    "local".to_string()
+                },
                 scope: match source.kind {
                     PromptTemplateSourceKind::Project => pi_plugin::CommandSourceScope::Project,
                     PromptTemplateSourceKind::User => pi_plugin::CommandSourceScope::User,
@@ -256,15 +287,15 @@ impl Command for PromptTemplateCommand {
                     }
                 },
                 origin: pi_plugin::CommandSourceOrigin::TopLevel,
-                base_dir: Some(
+                base_dir: (!source.root.as_os_str().is_empty()).then(|| {
                     if source.root.is_file() {
                         source.root.parent().unwrap_or(&source.root)
                     } else {
                         &source.root
                     }
                     .to_string_lossy()
-                    .into_owned(),
-                ),
+                    .into_owned()
+                }),
                 changelog_path: None,
             },
         })

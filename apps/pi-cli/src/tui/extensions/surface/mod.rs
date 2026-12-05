@@ -2,6 +2,7 @@
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, VecDeque},
+    sync::Arc,
 };
 
 use crossterm::event::Event;
@@ -12,7 +13,7 @@ use pi_plugin::{
 use ratatui::{layout::Rect, text::Line};
 use tokio::sync::oneshot;
 
-use super::super::UiPalette;
+use super::super::{UiPalette, terminal::TerminalAppearance, theme::Theme};
 use super::bridge::SurfaceRequest;
 mod custom;
 #[cfg(test)]
@@ -30,6 +31,7 @@ pub(in crate::tui) struct ExtensionSurface {
     transcript_revision: u64,
     snapshot: UiSurfaceSnapshot,
     palette: Cell<UiPalette>,
+    theme: RefCell<Arc<Theme>>,
 }
 
 /// Product work left after the surface has consumed protocol-local state changes.
@@ -75,6 +77,7 @@ impl Default for ExtensionSurface {
             transcript_revision: 0,
             snapshot: UiSurfaceSnapshot::default(),
             palette: Cell::new(UiPalette::from_background(None)),
+            theme: RefCell::new(Arc::new(Theme::system(TerminalAppearance::Dark))),
         }
     }
 }
@@ -171,6 +174,23 @@ impl ExtensionSurface {
     pub(in crate::tui) fn set_images_enabled(&self, enabled: bool) {
         self.graphics.borrow_mut().set_enabled(enabled);
     }
+    pub(in crate::tui) fn image_protocol_supported() -> bool {
+        super::graphics::Graphics::protocol_supported()
+    }
+    pub(in crate::tui) fn record_image(
+        &self,
+        data: &str,
+        mime_type: &str,
+        alt: &str,
+        area: Rect,
+    ) -> bool {
+        self.graphics
+            .borrow_mut()
+            .record_image(data, mime_type, alt, area)
+    }
+    pub(in crate::tui) fn record_link(&self, url: &str, area: Rect) {
+        self.graphics.borrow_mut().record_link(url, area);
+    }
     pub(in crate::tui) fn begin_frame(&self) {
         self.owners.begin_frame();
         self.graphics.borrow_mut().begin();
@@ -190,6 +210,9 @@ impl ExtensionSurface {
     }
     pub(in crate::tui) fn set_palette(&self, palette: UiPalette) {
         self.palette.set(palette);
+    }
+    pub(in crate::tui) fn set_theme(&self, theme: Arc<Theme>) {
+        *self.theme.borrow_mut() = theme;
     }
     pub(in crate::tui) fn exchange(
         &mut self,
@@ -288,7 +311,14 @@ impl ExtensionSurface {
     pub(in crate::tui) fn has_regions(&self) -> bool {
         !self.frame.regions.is_empty()
     }
+    pub(in crate::tui) fn has_focused_region(&self) -> bool {
+        self.owners.has_focused_region()
+    }
+    pub(in crate::tui) fn ime_cursor_position(&self) -> Option<ratatui::layout::Position> {
+        self.owners.focused_cursor_position()
+    }
     pub(in crate::tui) fn transcript_lines(&self, index: usize) -> Option<Vec<Line<'static>>> {
+        let theme = self.theme.borrow();
         self.frame
             .transcript
             .iter()
@@ -297,11 +327,7 @@ impl ExtensionSurface {
                     && self.expected_transcript.get(&index) == Some(&item.fingerprint)
             })
             .map(|item| {
-                runtime::render_lines(
-                    &item.root,
-                    self.snapshot.transcript_width.max(1),
-                    self.palette.get(),
-                )
+                runtime::render_lines(&item.root, self.snapshot.transcript_width.max(1), &theme)
             })
     }
     pub(in crate::tui) fn record_transcript_graphics(
@@ -310,41 +336,66 @@ impl ExtensionSurface {
         area: Rect,
         scroll: usize,
     ) {
+        let theme = self.theme.borrow();
         if let Some(item) = self.frame.transcript.iter().find(|item| {
             item.index == index && self.expected_transcript.get(&index) == Some(&item.fingerprint)
         }) {
-            runtime::visit_paint_nodes(
-                &item.root,
-                area.width,
-                self.palette.get(),
-                &mut |node, image| {
-                    let scroll = scroll.min(usize::from(u16::MAX)) as u16;
-                    if image.y < scroll {
-                        return;
-                    }
-                    let target = Rect::new(
-                        area.x.saturating_add(image.x),
-                        area.y.saturating_add(image.y - scroll),
-                        image.width,
-                        image.height,
-                    );
-                    if target.intersection(area) == target {
-                        runtime::paint_graphics(node, target, &mut self.graphics.borrow_mut());
-                    }
-                },
-            );
+            runtime::visit_paint_nodes(&item.root, area.width, &theme, &mut |node, image| {
+                let scroll = scroll.min(usize::from(u16::MAX)) as u16;
+                if image.y < scroll {
+                    return;
+                }
+                let target = Rect::new(
+                    area.x.saturating_add(image.x),
+                    area.y.saturating_add(image.y - scroll),
+                    image.width,
+                    image.height,
+                );
+                if target.intersection(area) == target {
+                    runtime::paint_graphics(node, target, &mut self.graphics.borrow_mut());
+                }
+            });
         }
     }
-    pub(in crate::tui) fn height(&self, placement: UiRegionPlacement, max: u16) -> u16 {
+    pub(in crate::tui) fn has_custom_footer(&self) -> bool {
         self.frame
             .regions
             .iter()
-            .filter(|region| region.placement == placement)
+            .any(|region| region.placement == UiRegionPlacement::Footer && region.id != "_statuses")
+    }
+
+    pub(in crate::tui) fn extension_statuses(&self) -> Vec<(String, String)> {
+        let mut statuses = Vec::new();
+        for region in &self.frame.regions {
+            if region.placement == UiRegionPlacement::Footer
+                && region.id == "_statuses"
+                && let pi_plugin::UiNodeKind::Text { text, .. } = &region.root.kind
+            {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    statuses.push((region.id.clone(), trimmed.to_string()));
+                }
+            }
+        }
+        statuses
+    }
+
+    pub(in crate::tui) fn height(&self, placement: UiRegionPlacement, max: u16) -> u16 {
+        let theme = self.theme.borrow();
+        let inline_editor = placement == UiRegionPlacement::Editor;
+        self.frame
+            .regions
+            .iter()
+            .filter(|region| {
+                region.placement == placement
+                    && !(placement == UiRegionPlacement::Footer && region.id == "_statuses")
+            })
             .map(|region| {
                 usize::from(runtime::measure(
                     &region.root,
                     self.snapshot.columns,
-                    self.palette.get(),
+                    &theme,
+                    inline_editor,
                 ))
             })
             .sum::<usize>()
@@ -356,6 +407,7 @@ impl ExtensionSurface {
         rows: u16,
     ) -> Vec<pi_plugin::UiSurfaceArea> {
         use UiRegionPlacement as P;
+        let theme = self.theme.borrow();
         let mut row = 0;
         [
             P::Header,
@@ -366,13 +418,19 @@ impl ExtensionSurface {
         ]
         .into_iter()
         .map(|placement| {
+            let inline_editor = placement == P::Editor;
             let height = self
                 .frame
                 .regions
                 .iter()
                 .filter(|region| region.placement == placement)
                 .map(|region| {
-                    usize::from(runtime::measure(&region.root, columns, self.palette.get()))
+                    usize::from(runtime::measure(
+                        &region.root,
+                        columns,
+                        &theme,
+                        inline_editor,
+                    ))
                 })
                 .sum::<usize>()
                 .min(usize::from(rows.saturating_sub(row))) as u16;
@@ -394,17 +452,19 @@ impl ExtensionSurface {
         placement: UiRegionPlacement,
         area: Rect,
     ) {
+        let theme = self.theme.borrow();
         self.owners.draw_regions(
             frame,
             placement,
             area,
-            self.palette.get(),
+            &theme,
             &mut self.graphics.borrow_mut(),
         );
     }
     pub(in crate::tui) fn draw_overlays(&self, frame: &mut ratatui::Frame<'_>) {
+        let theme = self.theme.borrow();
         self.owners
-            .draw_overlays(frame, self.palette.get(), &mut self.graphics.borrow_mut());
+            .draw_overlays(frame, &theme, &mut self.graphics.borrow_mut());
     }
 }
 
@@ -886,12 +946,16 @@ mod tests {
             let selected = buffer
                 .content
                 .iter()
-                .find(|cell| cell.symbol() == "›")
+                .find(|cell| cell.symbol() == "→")
                 .unwrap();
-            assert_eq!(selected.fg, Color::Cyan);
+            let expected_accent = Theme::system(TerminalAppearance::Dark)
+                .fg(crate::tui::theme::FgToken::Accent)
+                .fg
+                .unwrap();
+            assert_eq!(selected.fg, expected_accent);
             assert!(!selected.modifier.contains(Modifier::DIM));
             surface.input(key(KeyCode::Down), &UiSurfaceSnapshot::default());
-            assert!(visible_at(&surface, 80, 16).contains("› Create task"));
+            assert!(visible_at(&surface, 80, 16).contains("→ Create task"));
         }
     }
 

@@ -1,256 +1,234 @@
-//! [`BlockTree`](crate::parser::BlockTree) to Ratatui text.
+//! [`BlockTree`](crate::markdown::parser::BlockTree) to Ratatui text, aligned with
+//! `legacy/pi/packages/tui/src/components/markdown.ts` and `theme.ts`.
 //!
-//! Geometry stays in the Ratatui caller. This adapter owns Markdown semantics,
-//! block decoration, syntax paint, and light/dark theme choices, and returns
-//! ordinary [`Line`] values that can be wrapped or virtualized by any widget.
+//! Uses the active `tui::theme::Theme` semantic tokens (`mdHeading`, `mdLink`, `mdLinkUrl`,
+//! `mdCode`, `mdCodeBlock`, `mdCodeBlockBorder`, `mdQuote`, `mdQuoteBorder`, `mdHr`,
+//! `mdListBullet`, `syntax*`, `toolDiffAdded`/`Removed`) and width-aware wrapping for
+//! paragraphs, blockquotes, lists, tables, and padded transcript cards.
 
+use pi_settings::MermaidModeSetting as MermaidRenderingMode;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::highlight::{self, TokenClass};
+use super::latex;
+use super::mermaid;
 use super::parser::{self, AlertKind, Block, InlineRun, InlineStyle, ListItem, TableAlign};
+use crate::tui::TerminalAppearance;
+use crate::tui::theme::{FgToken, Theme};
 
-const STATUS_DOT: &str = "•";
-const CODE_BLOCK_HORIZONTAL_PADDING: &str = "  ";
-
-/// Terminal color scheme used for Markdown paint.
+/// Terminal color scheme used for standalone Markdown construction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Appearance {
     Light,
     Dark,
     /// Terminal did not report a background color: use `Color::Reset` body text,
-    /// `Modifier::DIM` secondary hierarchy, ANSI 16 token slots, and no opaque
-    /// RGB card fill so output stays readable on both light and dark profiles.
+    /// `Modifier::DIM` secondary hierarchy, ANSI 16 token slots, and no opaque RGB fill.
     Ansi,
 }
 
-/// Semantic Markdown theme shared by every rendered node.
+/// Semantic Markdown theme wired to `tui::theme::Theme` tokens.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MarkdownTheme {
     appearance: Appearance,
+    pub(crate) body: Style,
+    pub(crate) heading: Style,
+    pub(crate) link: Style,
+    pub(crate) link_url: Style,
+    pub(crate) code: Style,
+    pub(crate) code_block: Style,
+    pub(crate) code_block_border: Style,
+    pub(crate) quote: Style,
+    pub(crate) quote_border: Style,
+    pub(crate) border_muted: Style,
+    pub(crate) hr: Style,
+    pub(crate) list_bullet: Style,
+    pub(crate) muted: Style,
+    pub(crate) dim: Style,
+    pub(crate) accent: Style,
+    pub(crate) warning: Style,
+    pub(crate) error: Style,
+    pub(crate) success: Style,
+    pub(crate) syntax_comment: Style,
+    pub(crate) syntax_keyword: Style,
+    pub(crate) syntax_function: Style,
+    pub(crate) syntax_variable: Style,
+    pub(crate) syntax_string: Style,
+    pub(crate) syntax_number: Style,
+    pub(crate) syntax_type: Style,
+    pub(crate) syntax_operator: Style,
+    pub(crate) syntax_punctuation: Style,
+    pub(crate) diff_added: Style,
+    pub(crate) diff_removed: Style,
 }
 
 impl MarkdownTheme {
-    pub const fn new(appearance: Appearance) -> Self {
-        Self { appearance }
+    pub fn new(appearance: Appearance) -> Self {
+        let theme = match appearance {
+            Appearance::Light => Theme::builtin_light(),
+            Appearance::Dark => Theme::builtin_dark(),
+            Appearance::Ansi => Theme::system_ansi(TerminalAppearance::Dark),
+        };
+        Self::from_theme_with_appearance(&theme, appearance)
+    }
+
+    pub(crate) fn from_theme(theme: &Theme) -> Self {
+        let appearance = if theme.fg_color(FgToken::Text).is_none()
+            && theme.fg_color(FgToken::Muted).is_none()
+        {
+            Appearance::Ansi
+        } else {
+            match theme.appearance {
+                TerminalAppearance::Light => Appearance::Light,
+                TerminalAppearance::Dark => Appearance::Dark,
+            }
+        };
+        Self::from_theme_with_appearance(theme, appearance)
+    }
+
+    fn from_theme_with_appearance(theme: &Theme, appearance: Appearance) -> Self {
+        Self {
+            appearance,
+            body: theme.fg(FgToken::Text),
+            heading: theme.fg(FgToken::MdHeading),
+            link: theme.fg(FgToken::MdLink),
+            link_url: theme.fg(FgToken::MdLinkUrl),
+            code: theme.fg(FgToken::MdCode),
+            code_block: theme.fg(FgToken::MdCodeBlock),
+            code_block_border: theme.fg(FgToken::MdCodeBlockBorder),
+            quote: theme.fg(FgToken::MdQuote),
+            quote_border: theme.fg(FgToken::MdQuoteBorder),
+            border_muted: theme.fg(FgToken::BorderMuted),
+            hr: theme.fg(FgToken::MdHr),
+            list_bullet: theme.fg(FgToken::MdListBullet),
+            muted: theme.fg(FgToken::Muted),
+            dim: theme.fg(FgToken::Dim),
+            accent: theme.fg(FgToken::Accent),
+            warning: theme.fg(FgToken::Warning),
+            error: theme.fg(FgToken::Error),
+            success: theme.fg(FgToken::Success),
+            syntax_comment: theme.fg(FgToken::SyntaxComment),
+            syntax_keyword: theme.fg(FgToken::SyntaxKeyword),
+            syntax_function: theme.fg(FgToken::SyntaxFunction),
+            syntax_variable: theme.fg(FgToken::SyntaxVariable),
+            syntax_string: theme.fg(FgToken::SyntaxString),
+            syntax_number: theme.fg(FgToken::SyntaxNumber),
+            syntax_type: theme.fg(FgToken::SyntaxType),
+            syntax_operator: theme.fg(FgToken::SyntaxOperator),
+            syntax_punctuation: theme.fg(FgToken::SyntaxPunctuation),
+            diff_added: theme.fg(FgToken::ToolDiffAdded),
+            diff_removed: theme.fg(FgToken::ToolDiffRemoved),
+        }
     }
 
     pub const fn appearance(self) -> Appearance {
         self.appearance
     }
 
-    /// Subtle solid surface for fenced code in light and dark terminals.
-    ///
-    /// Ratatui has no alpha channel, so the colors are pre-composited here and
-    /// kept close to the surrounding transcript instead of forming a heavy panel.
+    /// Pi renders fenced code blocks without a background fill (`legacy/pi` `markdown.ts:642-667`).
     pub const fn code_background(self) -> Color {
-        match self.code_background_opt() {
-            Some(color) => color,
-            None => Color::Reset,
-        }
+        Color::Reset
     }
 
     pub const fn code_background_opt(self) -> Option<Color> {
-        match self.appearance {
-            Appearance::Light => Some(Color::Rgb(242, 242, 244)),
-            Appearance::Dark => Some(Color::Rgb(31, 31, 33)),
-            Appearance::Ansi => None,
-        }
-    }
-
-    const fn text(self) -> Color {
-        match self.appearance {
-            Appearance::Light => Color::Rgb(29, 29, 31),
-            Appearance::Dark => Color::Rgb(245, 245, 247),
-            Appearance::Ansi => Color::Reset,
-        }
-    }
-
-    fn secondary_style(self) -> Style {
-        match self.appearance {
-            Appearance::Light => Style::default().fg(Color::Rgb(81, 81, 84)),
-            Appearance::Dark => Style::default().fg(Color::Rgb(199, 199, 204)),
-            Appearance::Ansi => Style::default().add_modifier(Modifier::DIM),
-        }
-    }
-
-    const fn tertiary(self) -> Color {
-        match self.appearance {
-            Appearance::Light => Color::Rgb(125, 125, 130),
-            Appearance::Dark => Color::Rgb(142, 142, 147),
-            Appearance::Ansi => Color::Reset,
-        }
-    }
-
-    fn tertiary_style(self) -> Style {
-        match self.appearance {
-            Appearance::Ansi => Style::default().add_modifier(Modifier::DIM),
-            _ => Style::default().fg(self.tertiary()),
-        }
-    }
-
-    fn ghost_style(self) -> Style {
-        match self.appearance {
-            Appearance::Light => Style::default().fg(Color::Rgb(166, 166, 171)),
-            Appearance::Dark => Style::default().fg(Color::Rgb(99, 99, 102)),
-            Appearance::Ansi => Style::default().add_modifier(Modifier::DIM),
-        }
-    }
-
-    const fn border(self) -> Color {
-        match self.appearance {
-            // Original: hsla(240°, 5%, 10%, .08) over #f7f7f9.
-            Appearance::Light => Color::Rgb(229, 229, 231),
-            // Original: white at .09 over #171719.
-            Appearance::Dark => Color::Rgb(44, 44, 46),
-            Appearance::Ansi => Color::Reset,
-        }
-    }
-
-    const fn overlay(self) -> Option<Color> {
-        match self.appearance {
-            // Original: hsla(240°, 5%, 10%, .055) over #f7f7f9.
-            Appearance::Light => Some(Color::Rgb(235, 235, 237)),
-            // Original: white at .07 over #171719.
-            Appearance::Dark => Some(Color::Rgb(39, 39, 41)),
-            Appearance::Ansi => None,
-        }
-    }
-
-    const fn inline_code_text(self) -> Color {
-        match self.appearance {
-            Appearance::Light => Color::Rgb(0, 113, 164),
-            Appearance::Dark => Color::Rgb(100, 210, 255),
-            Appearance::Ansi => Color::Indexed(5),
-        }
-    }
-
-    const fn accent(self) -> Color {
-        match self.appearance {
-            Appearance::Light => Color::Rgb(0, 122, 255),
-            Appearance::Dark => Color::Rgb(10, 132, 255),
-            Appearance::Ansi => Color::Indexed(4),
-        }
-    }
-
-    const fn added(self) -> Color {
-        match self.appearance {
-            Appearance::Light => Color::Rgb(36, 138, 61),
-            Appearance::Dark => Color::Rgb(48, 209, 88),
-            Appearance::Ansi => Color::Indexed(2),
-        }
-    }
-
-    const fn removed(self) -> Color {
-        match self.appearance {
-            Appearance::Light => Color::Rgb(215, 0, 21),
-            Appearance::Dark => Color::Rgb(255, 69, 58),
-            Appearance::Ansi => Color::Indexed(1),
-        }
-    }
-
-    fn alert(self, kind: AlertKind) -> Color {
-        match kind {
-            AlertKind::Note => self.accent(),
-            AlertKind::Tip => self.added(),
-            AlertKind::Important => match self.appearance {
-                Appearance::Light => Color::Rgb(154, 75, 146),
-                Appearance::Dark => Color::Rgb(201, 139, 192),
-                Appearance::Ansi => Color::Indexed(5),
-            },
-            AlertKind::Warning => match self.appearance {
-                Appearance::Light => Color::Rgb(154, 96, 25),
-                Appearance::Dark => Color::Rgb(217, 160, 91),
-                Appearance::Ansi => Color::Indexed(3),
-            },
-            AlertKind::Caution => self.removed(),
-        }
+        None
     }
 
     fn token_style(self, class: TokenClass) -> Style {
-        match (self.appearance, class) {
-            (Appearance::Light, TokenClass::Keyword) => {
-                Style::default().fg(Color::Rgb(154, 75, 146))
-            }
-            (Appearance::Dark, TokenClass::Keyword) => {
-                Style::default().fg(Color::Rgb(201, 139, 192))
-            }
-            (Appearance::Ansi, TokenClass::Keyword) => Style::default().fg(Color::Indexed(4)),
-            (Appearance::Light, TokenClass::Literal | TokenClass::Number) => {
-                Style::default().fg(Color::Rgb(154, 96, 25))
-            }
-            (Appearance::Dark, TokenClass::Literal | TokenClass::Number) => {
-                Style::default().fg(Color::Rgb(217, 160, 91))
-            }
-            (Appearance::Ansi, TokenClass::Literal | TokenClass::Number) => {
-                Style::default().fg(Color::Indexed(5))
-            }
-            (Appearance::Light, TokenClass::String) => Style::default().fg(Color::Rgb(63, 122, 54)),
-            (Appearance::Dark, TokenClass::String) => {
-                Style::default().fg(Color::Rgb(148, 192, 138))
-            }
-            (Appearance::Ansi, TokenClass::String) => Style::default().fg(Color::Indexed(2)),
-            (_, TokenClass::Comment) => self.ghost_style(),
-            (Appearance::Light, TokenClass::Type | TokenClass::Function) => {
-                Style::default().fg(Color::Rgb(47, 102, 144))
-            }
-            (Appearance::Dark, TokenClass::Type | TokenClass::Function) => {
-                Style::default().fg(Color::Rgb(143, 184, 217))
-            }
-            (Appearance::Ansi, TokenClass::Type | TokenClass::Function) => {
-                Style::default().fg(Color::Indexed(6))
-            }
-            (_, TokenClass::Meta) => self.tertiary_style(),
-            (_, TokenClass::Added) => Style::default().fg(self.added()),
-            (_, TokenClass::Removed) => Style::default().fg(self.removed()),
+        match class {
+            TokenClass::Keyword => self.syntax_keyword,
+            TokenClass::Number | TokenClass::Literal => self.syntax_number,
+            TokenClass::String => self.syntax_string,
+            TokenClass::Comment => self.syntax_comment,
+            TokenClass::Type => self.syntax_type,
+            TokenClass::Function => self.syntax_function,
+            TokenClass::Meta => self.syntax_operator,
+            TokenClass::Added => self.diff_added,
+            TokenClass::Removed => self.diff_removed,
         }
     }
 
-    fn body(self) -> Style {
-        match self.appearance {
-            Appearance::Ansi => Style::default(),
-            _ => Style::default().fg(self.text()),
+    fn heading_style(self, level: u8) -> Style {
+        if level == 1 {
+            self.heading
+                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+        } else {
+            self.heading.add_modifier(Modifier::BOLD)
         }
     }
+}
 
-    fn heading(self, _level: u8) -> Style {
-        // A terminal cannot reproduce the original size scale, so preserve its
-        // weight hierarchy without inventing underline or italic semantics.
-        self.body().add_modifier(Modifier::BOLD)
-    }
+/// Options controlling width-aware layout, padding, link presentation, rich media, and overrides.
+#[derive(Clone, Copy, Debug)]
+pub struct MarkdownRenderOptions<'a> {
+    pub width: Option<usize>,
+    pub padding_x: usize,
+    pub padding_y: usize,
+    pub code_block_indent: &'a str,
+    pub default_style: Option<Style>,
+    pub hyperlinks: bool,
+    pub mermaid_mode: MermaidRenderingMode,
+    pub allow_mermaid: bool,
+    pub show_images: bool,
+    pub image_rows: u16,
+}
 
-    fn table_header(self) -> Style {
-        let style = self.body().add_modifier(Modifier::BOLD);
-        match self.overlay() {
-            Some(bg) => style.bg(bg),
-            None => style,
+impl Default for MarkdownRenderOptions<'_> {
+    fn default() -> Self {
+        Self {
+            width: None,
+            padding_x: 0,
+            padding_y: 0,
+            code_block_indent: "  ",
+            default_style: None,
+            hyperlinks: false,
+            mermaid_mode: MermaidRenderingMode::Off,
+            allow_mermaid: false,
+            show_images: false,
+            image_rows: 10,
         }
     }
+}
 
-    fn table_cell(self) -> Style {
-        self.body()
-    }
+/// Clickable link span recorded during Markdown layout (row relative to block start).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenderedLink {
+    pub line: usize,
+    pub col_start: usize,
+    pub col_end: usize,
+    pub url: String,
+}
 
-    fn table_border(self) -> Style {
-        match self.appearance {
-            Appearance::Ansi => Style::default().add_modifier(Modifier::DIM),
-            _ => Style::default().fg(self.border()),
-        }
-    }
+/// Image placeholder recorded during Markdown layout (row relative to block start).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenderedImage {
+    pub line: usize,
+    pub height: u16,
+    pub url: String,
+    pub alt: String,
 }
 
 /// Result of rendering one Markdown document.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct RenderedMarkdown {
     pub lines: Vec<Line<'static>>,
+    pub links: Vec<RenderedLink>,
+    pub images: Vec<RenderedImage>,
 }
 
-/// Render Markdown through the copied Pi document model into Ratatui text.
-///
-/// When `streaming` is true, hanging inline delimiters are repaired only for
-/// the display parse. The original source is never changed.
+/// Render Markdown into Ratatui lines with default unpadded options.
 pub fn render(source: &str, streaming: bool, theme: MarkdownTheme) -> RenderedMarkdown {
+    render_with_options(source, streaming, theme, MarkdownRenderOptions::default())
+}
+
+/// Render Markdown with explicit width, horizontal/vertical padding, base style, and hyperlink mode.
+pub fn render_with_options(
+    source: &str,
+    streaming: bool,
+    theme: MarkdownTheme,
+    options: MarkdownRenderOptions<'_>,
+) -> RenderedMarkdown {
     if source.is_empty() {
         return RenderedMarkdown::default();
     }
@@ -258,261 +236,738 @@ pub fn render(source: &str, streaming: bool, theme: MarkdownTheme) -> RenderedMa
         .then(|| super::mend::close_hanging(source))
         .flatten();
     let tree = parser::parse(mended.as_deref().unwrap_or(source));
-    let mut renderer = Renderer::new(theme);
-    renderer.render_blocks(
-        &tree
-            .blocks
-            .iter()
-            .map(|block| &block.block)
-            .collect::<Vec<_>>(),
-    );
+    let inner_width = options
+        .width
+        .map(|w| w.saturating_sub(options.padding_x.saturating_mul(2)).max(1));
+    let base_style = options.default_style.unwrap_or(theme.body);
+
+    let mut renderer = Renderer {
+        theme,
+        base_style,
+        code_block_indent: options.code_block_indent,
+        hyperlinks: options.hyperlinks,
+        streaming,
+        mermaid_mode: options.mermaid_mode,
+        allow_mermaid: options.allow_mermaid,
+        show_images: options.show_images,
+        image_rows: options.image_rows.max(1),
+        lines: Vec::new(),
+        links: Vec::new(),
+        images: Vec::new(),
+    };
+    let top_blocks = tree
+        .blocks
+        .iter()
+        .map(|block| &block.block)
+        .collect::<Vec<_>>();
+    renderer.render_blocks(&top_blocks, inner_width);
+
+    let pad_x = options.padding_x;
+    let pad_y = options.padding_y;
+    let mut lines = Vec::with_capacity(renderer.lines.len() + pad_y * 2);
+    for _ in 0..pad_y {
+        lines.push(Line::default());
+    }
+    if pad_x > 0 {
+        let prefix = " ".repeat(pad_x);
+        for mut line in renderer.lines {
+            line.spans.insert(0, Span::raw(prefix.clone()));
+            lines.push(line);
+        }
+    } else {
+        lines.extend(renderer.lines);
+    }
+    for _ in 0..pad_y {
+        lines.push(Line::default());
+    }
+
+    let links = renderer
+        .links
+        .into_iter()
+        .map(|mut link| {
+            link.line += pad_y;
+            link.col_start += pad_x;
+            link.col_end += pad_x;
+            link
+        })
+        .collect();
+    let images = renderer
+        .images
+        .into_iter()
+        .map(|mut image| {
+            image.line += pad_y;
+            image
+        })
+        .collect();
+
     RenderedMarkdown {
-        lines: renderer.lines,
+        lines,
+        links,
+        images,
     }
 }
 
-struct Renderer {
+struct Renderer<'a> {
     theme: MarkdownTheme,
+    base_style: Style,
+    code_block_indent: &'a str,
+    hyperlinks: bool,
+    streaming: bool,
+    mermaid_mode: MermaidRenderingMode,
+    allow_mermaid: bool,
+    show_images: bool,
+    image_rows: u16,
     lines: Vec<Line<'static>>,
+    links: Vec<RenderedLink>,
+    images: Vec<RenderedImage>,
 }
 
-impl Renderer {
-    fn new(theme: MarkdownTheme) -> Self {
+impl<'a> Renderer<'a> {
+    fn child(&self, base_style: Style) -> Self {
         Self {
-            theme,
+            theme: self.theme,
+            base_style,
+            code_block_indent: self.code_block_indent,
+            hyperlinks: self.hyperlinks,
+            streaming: self.streaming,
+            mermaid_mode: self.mermaid_mode,
+            allow_mermaid: false,
+            show_images: self.show_images,
+            image_rows: self.image_rows,
             lines: Vec::new(),
+            links: Vec::new(),
+            images: Vec::new(),
         }
     }
 
-    fn render_blocks(&mut self, blocks: &[&Block]) {
+    fn render_blocks(&mut self, blocks: &[&Block], width: Option<usize>) {
         for (index, block) in blocks.iter().enumerate() {
             if index > 0 && self.lines.last().is_some_and(|line| !line.spans.is_empty()) {
                 self.lines.push(Line::default());
             }
-            self.lines.extend(self.render_block(block));
+            self.render_block(block, width);
         }
     }
 
-    fn render_block(&self, block: &Block) -> Vec<Line<'static>> {
+    fn render_block(&mut self, block: &Block, width: Option<usize>) {
         match block {
-            Block::Paragraph { runs } => inline_lines(runs, self.theme.body(), self.theme),
-            Block::Image { url, alt } => vec![image_line(url, alt, self.theme)],
-            Block::Heading { level, runs } => {
-                inline_lines(runs, self.theme.heading(*level), self.theme)
+            Block::Paragraph { runs } => {
+                self.push_inline_lines(runs, self.base_style, width);
             }
-            Block::CodeBlock { language, code } => self.render_code(language.as_deref(), code),
-            Block::BlockQuote { kind, children } => self.render_quote(*kind, children),
+            Block::Image { url, alt } => {
+                let line_idx = self.lines.len();
+                let inlineable = self.show_images && is_inlineable_image_url(url);
+                let height = if inlineable { self.image_rows } else { 1 };
+                self.images.push(RenderedImage {
+                    line: line_idx,
+                    height,
+                    url: url.clone(),
+                    alt: alt.clone(),
+                });
+                let label = if alt.trim().is_empty() { "image" } else { alt };
+                if inlineable {
+                    // Reserve rows for terminal graphics; fallback text stays on row 0 if decode fails.
+                    self.lines.push(Line::from(Span::styled(
+                        format!("[image] {label}"),
+                        self.theme.dim,
+                    )));
+                    for _ in 1..height {
+                        self.lines.push(Line::default());
+                    }
+                } else {
+                    self.lines.push(Line::from(Span::styled(
+                        format!("[image] {label}"),
+                        self.theme.dim,
+                    )));
+                }
+            }
+            Block::Math { source } => {
+                let inner_w = width.map(|w| w.saturating_sub(2).max(1));
+                if let Some(rendered_lines) =
+                    latex::render_display_math(source, inner_w, self.streaming)
+                {
+                    for line in rendered_lines {
+                        self.lines.push(Line::from(vec![
+                            Span::raw("  "),
+                            Span::styled(line, self.theme.body),
+                        ]));
+                    }
+                } else {
+                    self.lines
+                        .push(Line::from(Span::styled("$$", self.theme.dim)));
+                    for raw_line in source.lines() {
+                        self.lines.push(Line::from(vec![
+                            Span::raw("  "),
+                            Span::styled(raw_line.to_string(), self.theme.code_block),
+                        ]));
+                    }
+                    self.lines
+                        .push(Line::from(Span::styled("$$", self.theme.dim)));
+                }
+            }
+            Block::Heading { level, runs } => {
+                let style = self.theme.heading_style(*level);
+                let mut all_runs = Vec::with_capacity(runs.len() + 1);
+                if *level >= 3 {
+                    all_runs.push(InlineRun {
+                        text: format!("{} ", "#".repeat(usize::from(*level))),
+                        style: InlineStyle::default(),
+                    });
+                }
+                all_runs.extend(runs.iter().cloned());
+                self.push_inline_lines(&all_runs, style, width);
+            }
+            Block::CodeBlock { language, code } => {
+                self.render_code(language.as_deref(), code, width);
+            }
+            Block::BlockQuote { kind, children } => {
+                self.render_quote(*kind, children, width);
+            }
             Block::List {
                 ordered_start,
                 items,
-            } => self.render_list(*ordered_start, items),
+            } => {
+                self.render_list(*ordered_start, items, 0, width);
+            }
             Block::Table {
                 header,
                 rows,
                 align,
-            } => self.render_table(header, rows, align),
-            Block::Rule => vec![Line::from(Span::styled(
-                "─".repeat(24),
-                self.theme.table_border(),
-            ))],
+            } => {
+                self.render_table(header, rows, align, width);
+            }
+            Block::Rule => {
+                let rule_width = width.map_or(80, |w| w.min(80)).max(1);
+                self.lines.push(Line::from(Span::styled(
+                    "─".repeat(rule_width),
+                    self.theme.hr,
+                )));
+            }
         }
     }
 
-    fn render_quote(&self, kind: Option<AlertKind>, children: &[Block]) -> Vec<Line<'static>> {
-        let mut nested = Renderer::new(self.theme);
-        nested.render_blocks(&children.iter().collect::<Vec<_>>());
-        let marker_style = if let Some(kind) = kind {
-            let color = self.theme.alert(kind);
-            let label = match kind {
-                AlertKind::Note => "Note",
-                AlertKind::Tip => "Tip",
-                AlertKind::Important => "Important",
-                AlertKind::Warning => "Warning",
-                AlertKind::Caution => "Caution",
-            };
-            nested.lines.insert(
-                0,
-                Line::from(vec![
-                    Span::styled(
-                        format!("{STATUS_DOT} "),
-                        Style::default().fg(color).add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        label,
-                        Style::default().fg(color).add_modifier(Modifier::BOLD),
-                    ),
-                ]),
-            );
-            Style::default().fg(color)
-        } else {
-            self.theme.table_border()
-        };
-
+    fn render_quote(&mut self, _kind: Option<AlertKind>, children: &[Block], width: Option<usize>) {
+        // Match legacy/pi markdown.ts:697 — drop border when width < 3 to prevent runaway wrapping.
+        if width.is_some_and(|w| w < 3) {
+            let child_refs = children.iter().collect::<Vec<_>>();
+            self.render_blocks(&child_refs, width);
+            return;
+        }
+        let quote_base = self.theme.quote.add_modifier(Modifier::ITALIC);
+        let inner_width = width.map(|w| w.saturating_sub(2).max(1));
+        let mut nested = self.child(quote_base);
+        let child_refs = children.iter().collect::<Vec<_>>();
+        nested.render_blocks(&child_refs, inner_width);
+        while nested
+            .lines
+            .last()
+            .is_some_and(|line| line.spans.is_empty())
+        {
+            nested.lines.pop();
+        }
         if nested.lines.is_empty() {
             nested.lines.push(Line::default());
         }
-        for line in &mut nested.lines {
-            line.style = self.theme.body().patch(line.style);
-            line.spans.insert(0, Span::styled("│ ", marker_style));
+        let base_line = self.lines.len();
+        for mut link in nested.links {
+            link.line += base_line;
+            link.col_start += 2;
+            link.col_end += 2;
+            self.links.push(link);
         }
-        nested.lines
+        for mut image in nested.images {
+            image.line += base_line;
+            self.images.push(image);
+        }
+        for mut line in nested.lines {
+            line.spans
+                .insert(0, Span::styled("│ ", self.theme.quote_border));
+            self.lines.push(line);
+        }
     }
 
-    fn render_list(&self, ordered_start: Option<u64>, items: &[ListItem]) -> Vec<Line<'static>> {
-        let marker_width = ordered_start.map_or(2, |start| {
-            let end = start.saturating_add(items.len().saturating_sub(1) as u64);
-            end.to_string().len().saturating_add(2)
-        });
-        let mut lines = Vec::new();
+    fn render_list(
+        &mut self,
+        ordered_start: Option<u64>,
+        items: &[ListItem],
+        depth: usize,
+        width: Option<usize>,
+    ) {
+        let indent = "    ".repeat(depth);
+        let indent_w = indent.len();
         for (index, item) in items.iter().enumerate() {
-            let marker = match (ordered_start, item.task) {
-                (_, Some(true)) => "[x] ".to_owned(),
-                (_, Some(false)) => "[ ] ".to_owned(),
-                (Some(start), None) => format!("{}. ", start.saturating_add(index as u64)),
-                (None, None) => format!("{STATUS_DOT} "),
+            let bullet = match ordered_start {
+                Some(start) => format!("{}. ", start.saturating_add(index as u64)),
+                None => "- ".to_string(),
             };
-            let prefix_width = marker_width.max(UnicodeWidthStr::width(marker.as_str()));
-            let marker_style = match item.task {
-                Some(true) => Style::default().fg(self.theme.accent()),
-                Some(false) => self.theme.table_border(),
-                None => self.theme.tertiary_style(),
+            let task = match item.task {
+                Some(true) => "[x] ",
+                Some(false) => "[ ] ",
+                None => "",
             };
-            let mut nested = Renderer::new(self.theme);
-            nested.render_blocks(&item.blocks.iter().collect::<Vec<_>>());
-            if nested.lines.is_empty() {
-                nested.lines.push(Line::default());
+            let marker = format!("{bullet}{task}");
+            let marker_w = UnicodeWidthStr::width(marker.as_str());
+            let first_prefix_w = indent_w + marker_w;
+            let cont_prefix = format!("{indent}{}", " ".repeat(marker_w));
+            let item_width = width.map(|w| w.saturating_sub(first_prefix_w).max(1));
+
+            let mut rendered_any = false;
+            for block in &item.blocks {
+                if let Block::List {
+                    ordered_start: nested_start,
+                    items: nested_items,
+                } = block
+                {
+                    self.render_list(*nested_start, nested_items, depth + 1, width);
+                    rendered_any = true;
+                    continue;
+                }
+                let mut nested = self.child(self.base_style);
+                nested.render_block(block, item_width);
+                let base_line = self.lines.len();
+                for mut link in nested.links {
+                    link.line += base_line;
+                    link.col_start += first_prefix_w;
+                    link.col_end += first_prefix_w;
+                    self.links.push(link);
+                }
+                for mut image in nested.images {
+                    image.line += base_line;
+                    self.images.push(image);
+                }
+                for mut line in nested.lines {
+                    if !rendered_any {
+                        line.spans
+                            .insert(0, Span::styled(marker.clone(), self.theme.list_bullet));
+                        if !indent.is_empty() {
+                            line.spans.insert(0, Span::raw(indent.clone()));
+                        }
+                        rendered_any = true;
+                    } else {
+                        line.spans.insert(0, Span::raw(cont_prefix.clone()));
+                    }
+                    self.lines.push(line);
+                }
             }
-            for (line_index, mut line) in nested.lines.into_iter().enumerate() {
-                let prefix = if line_index == 0 {
-                    format!("{marker:<prefix_width$}")
-                } else {
-                    " ".repeat(prefix_width)
-                };
-                line.spans.insert(0, Span::styled(prefix, marker_style));
-                lines.push(line);
+            if !rendered_any {
+                let mut spans = Vec::new();
+                if !indent.is_empty() {
+                    spans.push(Span::raw(indent.clone()));
+                }
+                spans.push(Span::styled(marker, self.theme.list_bullet));
+                self.lines.push(Line::from(spans));
             }
         }
-        lines
     }
 
-    fn render_code(&self, language: Option<&str>, code: &str) -> Vec<Line<'static>> {
-        let line_style = self
-            .theme
-            .code_background_opt()
-            .map_or_else(Style::default, |bg| Style::default().bg(bg));
-        let secondary = self.theme.secondary_style();
-        let mut lines = Vec::new();
-        if let Some(language) = language.filter(|language| !language.is_empty()) {
-            lines.push(
-                Line::from(Span::styled(
-                    format!(
-                        "{CODE_BLOCK_HORIZONTAL_PADDING}{}{CODE_BLOCK_HORIZONTAL_PADDING}",
-                        language.to_ascii_lowercase()
-                    ),
-                    self.theme.ghost_style().add_modifier(Modifier::BOLD),
-                ))
-                .style(line_style),
-            );
-        }
-        let language = language.and_then(highlight::lang_for_tag);
-        let highlighted = language.map(|language| highlight::tokenize(language, code));
-        for (line_index, text) in code.split('\n').enumerate() {
-            let tokens = highlighted
-                .as_ref()
-                .and_then(|lines| lines.get(line_index))
-                .map(Vec::as_slice)
-                .unwrap_or_default();
-            let mut spans = vec![Span::styled(CODE_BLOCK_HORIZONTAL_PADDING, secondary)];
-            let mut cursor = 0usize;
-            for token in tokens {
-                if cursor < token.range.start {
-                    spans.push(Span::styled(
-                        text[cursor..token.range.start].to_owned(),
-                        secondary,
-                    ));
+    fn render_code(&mut self, language: Option<&str>, code: &str, width: Option<usize>) {
+        let lang_tag = language.unwrap_or("").trim();
+        let should_render_mermaid = self.allow_mermaid
+            && self.mermaid_mode != MermaidRenderingMode::Off
+            && (!self.streaming || self.mermaid_mode == MermaidRenderingMode::Streaming)
+            && lang_tag
+                .split_whitespace()
+                .next()
+                .is_some_and(|tag| tag.eq_ignore_ascii_case("mermaid"));
+        if should_render_mermaid
+            && let Some(art) = mermaid::render_mermaid(
+                code,
+                mermaid::mermaid_style(self.theme.border_muted, self.theme.body, self.theme.accent),
+            )
+        {
+            if !self.streaming && !art.warnings.is_empty() {
+                let extra = if art.warnings.len() > 1 {
+                    format!(" (+{} more)", art.warnings.len() - 1)
+                } else {
+                    String::new()
+                };
+                self.render_raw_code(language, code);
+                self.lines.push(Line::from(Span::styled(
+                    format!("Mermaid diagram not rendered: {}{extra}", art.warnings[0]),
+                    self.theme.warning,
+                )));
+                return;
+            }
+            if let Some(avail) = width
+                && art.width > avail
+            {
+                self.render_raw_code(language, code);
+                if !self.streaming {
+                    self.lines.push(Line::from(Span::styled(
+                        format!(
+                            "Mermaid diagram not rendered: needs {} columns, {avail} available",
+                            art.width
+                        ),
+                        self.theme.warning,
+                    )));
                 }
-                spans.push(Span::styled(
-                    text[token.range.clone()].to_owned(),
-                    self.theme.token_style(token.class),
-                ));
-                cursor = token.range.end;
+                return;
             }
-            if cursor < text.len() || spans.is_empty() {
-                spans.push(Span::styled(text[cursor..].to_owned(), secondary));
-            }
-            spans.push(Span::styled(CODE_BLOCK_HORIZONTAL_PADDING, secondary));
-            lines.push(Line::from(spans).style(line_style));
+            self.lines.extend(art.lines);
+            return;
         }
-        lines
+        self.render_raw_code(language, code);
+    }
+
+    fn render_raw_code(&mut self, language: Option<&str>, code: &str) {
+        let lang_tag = language.unwrap_or("").trim();
+        self.lines.push(Line::from(Span::styled(
+            format!("```{lang_tag}"),
+            self.theme.code_block_border,
+        )));
+        let highlighted_lang = language.and_then(highlight::lang_for_tag);
+        let highlighted = highlighted_lang.map(|lang| highlight::tokenize(lang, code));
+        let indent = self.code_block_indent;
+        for (line_index, text) in code.split('\n').enumerate() {
+            if let Some(tokens_per_line) = highlighted.as_ref() {
+                let tokens = tokens_per_line
+                    .get(line_index)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                let mut spans = Vec::new();
+                if !indent.is_empty() {
+                    spans.push(Span::raw(indent.to_string()));
+                }
+                let mut cursor = 0usize;
+                for token in tokens {
+                    if cursor < token.range.start {
+                        spans.push(Span::styled(
+                            text[cursor..token.range.start].to_owned(),
+                            self.theme.body,
+                        ));
+                    }
+                    spans.push(Span::styled(
+                        text[token.range.clone()].to_owned(),
+                        self.theme.token_style(token.class),
+                    ));
+                    cursor = token.range.end;
+                }
+                if cursor < text.len() || spans.len() <= usize::from(!indent.is_empty()) {
+                    spans.push(Span::styled(text[cursor..].to_owned(), self.theme.body));
+                }
+                self.lines.push(Line::from(spans));
+            } else {
+                let mut spans = Vec::new();
+                if !indent.is_empty() {
+                    spans.push(Span::raw(indent.to_string()));
+                }
+                spans.push(Span::styled(text.to_owned(), self.theme.code_block));
+                self.lines.push(Line::from(spans));
+            }
+        }
+        self.lines.push(Line::from(Span::styled(
+            "```",
+            self.theme.code_block_border,
+        )));
     }
 
     fn render_table(
-        &self,
+        &mut self,
         header: &[Vec<InlineRun>],
         rows: &[Vec<Vec<InlineRun>>],
         align: &[TableAlign],
-    ) -> Vec<Line<'static>> {
-        let columns = header
+        width: Option<usize>,
+    ) {
+        let num_cols = header
             .len()
             .max(rows.iter().map(Vec::len).max().unwrap_or(0));
-        if columns == 0 {
-            return Vec::new();
+        if num_cols == 0 {
+            return;
         }
-        let mut widths = vec![1usize; columns];
-        for row in std::iter::once(header).chain(rows.iter().map(Vec::as_slice)) {
-            for (index, cell) in row.iter().enumerate() {
-                let text = cell.iter().map(|run| run.text.as_str()).collect::<String>();
-                widths[index] = widths[index].max(UnicodeWidthStr::width(text.as_str()));
+
+        // Border overhead: "│ " + (n-1) * " │ " + " │" = 3n + 1
+        let border_overhead = 3 * num_cols + 1;
+        if let Some(avail_w) = width {
+            let available_for_cells = avail_w.saturating_sub(border_overhead);
+            if available_for_cells < num_cols {
+                // Too narrow for box table; fall back to pipe rows wrapped to width.
+                for row in std::iter::once(header).chain(rows.iter().map(Vec::as_slice)) {
+                    let raw = format!(
+                        "| {} |",
+                        row.iter()
+                            .map(|cell| self.cell_plain_text(cell))
+                            .collect::<Vec<_>>()
+                            .join(" | ")
+                    );
+                    for wrapped in
+                        wrap_styled_spans(&[Span::styled(raw, self.base_style)], avail_w.max(1))
+                    {
+                        self.lines.push(Line::from(wrapped));
+                    }
+                }
+                return;
             }
         }
 
-        let mut lines = vec![table_border_line('┌', '┬', '┐', &widths, self.theme)];
-        if !header.is_empty() {
-            lines.push(table_row_line(
-                header,
-                &widths,
-                align,
-                self.theme.table_header(),
-                self.theme,
-            ));
-        }
-        if !header.is_empty() && !rows.is_empty() {
-            lines.push(table_border_line('├', '┼', '┤', &widths, self.theme));
-        }
-        for (index, row) in rows.iter().enumerate() {
-            lines.push(table_row_line(
-                row,
-                &widths,
-                align,
-                self.theme.table_cell(),
-                self.theme,
-            ));
-            if index + 1 < rows.len() {
-                lines.push(table_border_line('├', '┼', '┤', &widths, self.theme));
+        const MAX_UNBROKEN_WORD_WIDTH: usize = 30;
+        let mut natural_widths = vec![1usize; num_cols];
+        let mut min_word_widths = vec![1usize; num_cols];
+        for row in std::iter::once(header).chain(rows.iter().map(Vec::as_slice)) {
+            for (idx, cell) in row.iter().enumerate() {
+                let text = self.cell_plain_text(cell);
+                natural_widths[idx] =
+                    natural_widths[idx].max(UnicodeWidthStr::width(text.as_str()));
+                let longest_word = text
+                    .split_whitespace()
+                    .map(UnicodeWidthStr::width)
+                    .max()
+                    .unwrap_or(1)
+                    .clamp(1, MAX_UNBROKEN_WORD_WIDTH);
+                min_word_widths[idx] = min_word_widths[idx].max(longest_word);
             }
         }
-        lines.push(table_border_line('└', '┴', '┘', &widths, self.theme));
-        lines
+
+        let col_widths = if let Some(avail_w) = width {
+            let available_for_cells = avail_w.saturating_sub(border_overhead);
+            let mut min_col_widths = min_word_widths.clone();
+            let mut min_cells_w: usize = min_col_widths.iter().sum();
+            if min_cells_w > available_for_cells {
+                min_col_widths = vec![1usize; num_cols];
+                let remaining = available_for_cells.saturating_sub(num_cols);
+                if remaining > 0 {
+                    let total_weight: usize =
+                        min_word_widths.iter().map(|w| w.saturating_sub(1)).sum();
+                    let mut allocated = 0usize;
+                    for i in 0..num_cols {
+                        let weight = min_word_widths[i].saturating_sub(1);
+                        let growth = (weight * remaining).checked_div(total_weight).unwrap_or(0);
+                        min_col_widths[i] += growth;
+                        allocated += growth;
+                    }
+                    let mut leftover = remaining.saturating_sub(allocated);
+                    for col in min_col_widths.iter_mut() {
+                        if leftover == 0 {
+                            break;
+                        }
+                        *col += 1;
+                        leftover -= 1;
+                    }
+                }
+                min_cells_w = min_col_widths.iter().sum();
+            }
+
+            let total_natural: usize = natural_widths.iter().sum::<usize>() + border_overhead;
+            if total_natural <= avail_w {
+                natural_widths
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &w)| w.max(min_col_widths[i]))
+                    .collect::<Vec<_>>()
+            } else {
+                let total_grow: usize = natural_widths
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &w)| w.saturating_sub(min_col_widths[i]))
+                    .sum();
+                let extra = available_for_cells.saturating_sub(min_cells_w);
+                let mut cols: Vec<usize> = min_col_widths
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &min_w)| {
+                        let delta = natural_widths[i].saturating_sub(min_w);
+                        let grow = (delta * extra).checked_div(total_grow).unwrap_or(0);
+                        min_w + grow
+                    })
+                    .collect();
+                let allocated: usize = cols.iter().sum();
+                let mut remaining = available_for_cells.saturating_sub(allocated);
+                while remaining > 0 {
+                    let mut grew = false;
+                    for i in 0..num_cols {
+                        if remaining == 0 {
+                            break;
+                        }
+                        if cols[i] < natural_widths[i] {
+                            cols[i] += 1;
+                            remaining -= 1;
+                            grew = true;
+                        }
+                    }
+                    if !grew {
+                        break;
+                    }
+                }
+                cols
+            }
+        } else {
+            natural_widths
+        };
+
+        let border_style = self.base_style;
+        let top = table_border_line('┌', '┬', '┐', &col_widths, border_style);
+        let sep = table_border_line('├', '┼', '┤', &col_widths, border_style);
+        let bot = table_border_line('└', '┴', '┘', &col_widths, border_style);
+
+        self.lines.push(top);
+        if !header.is_empty() {
+            let header_style = self.base_style.add_modifier(Modifier::BOLD);
+            self.push_wrapped_table_row(header, &col_widths, align, header_style, border_style);
+        }
+        if !header.is_empty() && !rows.is_empty() {
+            self.lines.push(sep.clone());
+        }
+        for (idx, row) in rows.iter().enumerate() {
+            self.push_wrapped_table_row(row, &col_widths, align, self.base_style, border_style);
+            if idx + 1 < rows.len() {
+                self.lines.push(sep.clone());
+            }
+        }
+        self.lines.push(bot);
+    }
+
+    fn cell_plain_text(&self, cell: &[InlineRun]) -> String {
+        let mut out = String::new();
+        for run in cell {
+            out.push_str(&run.text);
+            if !self.hyperlinks
+                && let Some(href) = run.style.link.as_deref()
+                && should_append_link_url(&run.text, href)
+            {
+                out.push_str(&format!(" ({href})"));
+            }
+        }
+        out
+    }
+
+    fn push_wrapped_table_row(
+        &mut self,
+        cells: &[Vec<InlineRun>],
+        col_widths: &[usize],
+        align: &[TableAlign],
+        cell_base: Style,
+        border_style: Style,
+    ) {
+        let mut wrapped_cells: Vec<Vec<Vec<Span<'static>>>> = Vec::with_capacity(col_widths.len());
+        let mut max_lines = 1usize;
+        for (col_idx, &col_w) in col_widths.iter().enumerate() {
+            let cell = cells.get(col_idx).map(Vec::as_slice).unwrap_or_default();
+            let raw_spans = self.inline_spans(cell, cell_base);
+            let wrapped = wrap_styled_spans(&raw_spans, col_w.max(1));
+            max_lines = max_lines.max(wrapped.len());
+            wrapped_cells.push(wrapped);
+        }
+
+        for line_idx in 0..max_lines {
+            let mut row_spans = vec![Span::styled("│", border_style)];
+            for (col_idx, &col_w) in col_widths.iter().enumerate() {
+                let cell_line = wrapped_cells[col_idx]
+                    .get(line_idx)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let used: usize = cell_line
+                    .iter()
+                    .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
+                    .sum();
+                let padding = col_w.saturating_sub(used);
+                let (left_pad, right_pad) = match align.get(col_idx).copied().unwrap_or_default() {
+                    TableAlign::Left => (0, padding),
+                    TableAlign::Center => (padding / 2, padding.saturating_sub(padding / 2)),
+                    TableAlign::Right => (padding, 0),
+                };
+                row_spans.push(Span::styled(" ".repeat(left_pad + 1), cell_base));
+                row_spans.extend(cell_line.iter().cloned());
+                row_spans.push(Span::styled(" ".repeat(right_pad + 1), cell_base));
+                row_spans.push(Span::styled("│", border_style));
+            }
+            self.lines.push(Line::from(row_spans));
+        }
+    }
+
+    fn inline_spans(&self, runs: &[InlineRun], base: Style) -> Vec<Span<'static>> {
+        let mut spans = Vec::new();
+        for run in runs {
+            let style = inline_style(&run.style, base, self.theme);
+            let rendered_math = if run.style.math {
+                latex::render_inline_math(&run.text, self.streaming)
+            } else {
+                None
+            };
+            let text = rendered_math.as_deref().unwrap_or(&run.text);
+            if !text.is_empty() {
+                spans.push(Span::styled(text.to_owned(), style));
+            }
+            if !self.hyperlinks
+                && let Some(href) = run.style.link.as_deref()
+                && should_append_link_url(&run.text, href)
+            {
+                spans.push(Span::styled(format!(" ({href})"), self.theme.link_url));
+            }
+        }
+        spans
+    }
+
+    fn push_inline_lines(&mut self, runs: &[InlineRun], base: Style, width: Option<usize>) {
+        // Split on explicit '\n' first, tracking link URLs alongside each span.
+        let mut logical_lines: Vec<Vec<(Span<'static>, Option<String>)>> = Vec::new();
+        let mut current: Vec<(Span<'static>, Option<String>)> = Vec::new();
+        for run in runs {
+            let style = inline_style(&run.style, base, self.theme);
+            let link_url = run.style.link.clone();
+            let rendered_math = if run.style.math {
+                latex::render_inline_math(&run.text, self.streaming)
+            } else {
+                None
+            };
+            let text = rendered_math.as_deref().unwrap_or(&run.text);
+            let mut parts = text.split('\n').peekable();
+            while let Some(part) = parts.next() {
+                if !part.is_empty() {
+                    current.push((Span::styled(part.to_owned(), style), link_url.clone()));
+                }
+                if parts.peek().is_some() {
+                    logical_lines.push(std::mem::take(&mut current));
+                }
+            }
+            if !self.hyperlinks
+                && let Some(href) = run.style.link.as_deref()
+                && should_append_link_url(&run.text, href)
+            {
+                current.push((
+                    Span::styled(format!(" ({href})"), self.theme.link_url),
+                    None,
+                ));
+            }
+        }
+        logical_lines.push(current);
+
+        for logical in logical_lines {
+            let wrapped = if let Some(max_w) = width {
+                wrap_annotated_spans(&logical, max_w.max(1))
+            } else {
+                vec![logical]
+            };
+            for row in wrapped {
+                let line_idx = self.lines.len();
+                let mut col = 0usize;
+                let mut spans = Vec::with_capacity(row.len());
+                for (span, url) in row {
+                    let w = UnicodeWidthStr::width(span.content.as_ref());
+                    if let Some(url) = url
+                        && w > 0
+                    {
+                        self.links.push(RenderedLink {
+                            line: line_idx,
+                            col_start: col,
+                            col_end: col + w,
+                            url,
+                        });
+                    }
+                    col += w;
+                    spans.push(span);
+                }
+                self.lines.push(Line::from(spans));
+            }
+        }
     }
 }
 
-fn inline_lines(runs: &[InlineRun], base: Style, theme: MarkdownTheme) -> Vec<Line<'static>> {
-    let mut lines = Vec::new();
-    let mut spans = Vec::new();
-    for run in runs {
-        let style = inline_style(&run.style, base, theme);
-        let mut parts = run.text.split('\n').peekable();
-        while let Some(part) = parts.next() {
-            if !part.is_empty() {
-                spans.push(Span::styled(part.to_owned(), style));
-            }
-            if parts.peek().is_some() {
-                lines.push(Line::from(std::mem::take(&mut spans)));
-            }
-        }
+fn should_append_link_url(text: &str, href: &str) -> bool {
+    let trimmed_text = text.trim();
+    if trimmed_text.is_empty() || href.is_empty() {
+        return false;
     }
-    lines.push(Line::from(spans));
-    lines
+    let href_cmp = href.strip_prefix("mailto:").unwrap_or(href);
+    trimmed_text != href && trimmed_text != href_cmp
 }
 
 fn inline_style(style: &InlineStyle, base: Style, theme: MarkdownTheme) -> Style {
@@ -527,25 +982,12 @@ fn inline_style(style: &InlineStyle, base: Style, theme: MarkdownTheme) -> Style
         result = result.add_modifier(Modifier::CROSSED_OUT);
     }
     if style.link.is_some() {
-        result = match theme.appearance {
-            Appearance::Ansi => result.fg(theme.accent()).add_modifier(Modifier::UNDERLINED),
-            _ => result
-                .underline_color(theme.tertiary())
-                .add_modifier(Modifier::UNDERLINED),
-        };
+        result = result.patch(theme.link).add_modifier(Modifier::UNDERLINED);
     }
     if style.code {
-        result = result.fg(theme.inline_code_text());
+        result = result.patch(theme.code);
     }
     result
-}
-
-fn image_line(_url: &str, alt: &str, theme: MarkdownTheme) -> Line<'static> {
-    let label = if alt.trim().is_empty() { "image" } else { alt };
-    Line::from(Span::styled(
-        format!("[image] {label}"),
-        theme.ghost_style(),
-    ))
 }
 
 fn table_border_line(
@@ -553,7 +995,7 @@ fn table_border_line(
     junction: char,
     right: char,
     widths: &[usize],
-    theme: MarkdownTheme,
+    style: Style,
 ) -> Line<'static> {
     let mut text = String::from(left);
     for (index, width) in widths.iter().enumerate() {
@@ -564,35 +1006,175 @@ fn table_border_line(
             junction
         });
     }
-    Line::from(Span::styled(text, theme.table_border()))
+    Line::from(Span::styled(text, style))
 }
 
-fn table_row_line(
-    cells: &[Vec<InlineRun>],
-    widths: &[usize],
-    align: &[TableAlign],
-    base: Style,
-    theme: MarkdownTheme,
-) -> Line<'static> {
-    let mut spans = vec![Span::styled("│", theme.table_border())];
-    for (index, width) in widths.iter().enumerate() {
-        let cell = cells.get(index).map(Vec::as_slice).unwrap_or_default();
-        let text = cell.iter().map(|run| run.text.as_str()).collect::<String>();
-        let used = UnicodeWidthStr::width(text.as_str());
-        let padding = width.saturating_sub(used);
-        let (left, right) = match align.get(index).copied().unwrap_or_default() {
-            TableAlign::Left => (0, padding),
-            TableAlign::Center => (padding / 2, padding.saturating_sub(padding / 2)),
-            TableAlign::Right => (padding, 0),
-        };
-        spans.push(Span::styled(" ".repeat(left.saturating_add(1)), base));
-        for line in inline_lines(cell, base, theme) {
-            spans.extend(line.spans);
+/// Wrap styled spans into display-width-bounded visual rows, preferring whitespace boundaries.
+pub(crate) fn wrap_styled_spans(
+    spans: &[Span<'static>],
+    max_width: usize,
+) -> Vec<Vec<Span<'static>>> {
+    let annotated = spans
+        .iter()
+        .cloned()
+        .map(|span| (span, None))
+        .collect::<Vec<_>>();
+    wrap_annotated_spans(&annotated, max_width)
+        .into_iter()
+        .map(|row| row.into_iter().map(|(span, _)| span).collect())
+        .collect()
+}
+
+/// Wrap pre-built `Line`s to `width - 2*padding_x` and prepend `" ".repeat(padding_x)` on every
+/// visual line so card padding is preserved across wrapped continuations.
+pub(crate) fn wrap_lines_with_padding(
+    lines: Vec<Line<'static>>,
+    width: usize,
+    padding_x: usize,
+) -> Vec<Line<'static>> {
+    let inner_width = width.saturating_sub(padding_x.saturating_mul(2)).max(1);
+    let prefix = if padding_x > 0 {
+        Some(" ".repeat(padding_x))
+    } else {
+        None
+    };
+    let mut out = Vec::with_capacity(lines.len());
+    for line in lines {
+        let line_style = line.style;
+        let wrapped = wrap_styled_spans(&line.spans, inner_width);
+        for mut row in wrapped {
+            if let Some(ref pad) = prefix {
+                row.insert(0, Span::raw(pad.clone()));
+            }
+            out.push(Line::from(row).style(line_style));
         }
-        spans.push(Span::styled(" ".repeat(right.saturating_add(1)), base));
-        spans.push(Span::styled("│", theme.table_border()));
     }
-    Line::from(spans)
+    out
+}
+
+fn wrap_annotated_spans(
+    spans: &[(Span<'static>, Option<String>)],
+    max_width: usize,
+) -> Vec<Vec<(Span<'static>, Option<String>)>> {
+    let max_width = max_width.max(1);
+    let mut rows: Vec<Vec<(Span<'static>, Option<String>)>> = Vec::new();
+    let mut current_row: Vec<(Span<'static>, Option<String>)> = Vec::new();
+    let mut current_w = 0usize;
+
+    // Flatten into atomic word / whitespace runs so we can break cleanly at spaces.
+    let mut pieces: Vec<(String, Style, Option<String>, bool)> = Vec::new();
+    for (span, url) in spans {
+        let text = span.content.as_ref();
+        if text.is_empty() {
+            continue;
+        }
+        let mut iter = text.char_indices().peekable();
+        while let Some((start, ch)) = iter.next() {
+            let is_ws = ch.is_whitespace();
+            let mut end = start + ch.len_utf8();
+            while let Some(&(next_idx, next_ch)) = iter.peek() {
+                if next_ch.is_whitespace() == is_ws {
+                    end = next_idx + next_ch.len_utf8();
+                    iter.next();
+                } else {
+                    break;
+                }
+            }
+            pieces.push((text[start..end].to_owned(), span.style, url.clone(), is_ws));
+        }
+    }
+
+    let push_chunk = |row: &mut Vec<(Span<'static>, Option<String>)>,
+                      text: String,
+                      style: Style,
+                      url: Option<String>| {
+        if let Some((last_span, last_url)) = row.last_mut()
+            && last_span.style == style
+            && *last_url == url
+        {
+            last_span.content.to_mut().push_str(&text);
+            return;
+        }
+        row.push((Span::styled(text, style), url));
+    };
+
+    for (piece, style, url, is_ws) in pieces {
+        let piece_w = UnicodeWidthStr::width(piece.as_str());
+        if current_w + piece_w <= max_width {
+            push_chunk(&mut current_row, piece, style, url);
+            current_w += piece_w;
+            continue;
+        }
+        if is_ws {
+            // Drop trailing wrap whitespace and start a new row.
+            if !current_row.is_empty() {
+                rows.push(std::mem::take(&mut current_row));
+                current_w = 0;
+            }
+            continue;
+        }
+        if piece_w <= max_width {
+            if !current_row.is_empty() {
+                rows.push(std::mem::take(&mut current_row));
+            }
+            push_chunk(&mut current_row, piece, style, url);
+            current_w = piece_w;
+            continue;
+        }
+        // Overlong word: break character-by-character across rows.
+        if !current_row.is_empty() {
+            rows.push(std::mem::take(&mut current_row));
+            current_w = 0;
+        }
+        let mut chunk = String::new();
+        let mut chunk_w = 0usize;
+        for ch in piece.chars() {
+            let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
+            if chunk_w + cw > max_width && !chunk.is_empty() {
+                push_chunk(
+                    &mut current_row,
+                    std::mem::take(&mut chunk),
+                    style,
+                    url.clone(),
+                );
+                rows.push(std::mem::take(&mut current_row));
+                chunk_w = 0;
+            }
+            chunk.push(ch);
+            chunk_w += cw;
+        }
+        if !chunk.is_empty() {
+            push_chunk(&mut current_row, chunk, style, url);
+            current_w = chunk_w;
+        }
+    }
+
+    if !current_row.is_empty() || rows.is_empty() {
+        rows.push(current_row);
+    }
+    rows
+}
+
+fn is_inlineable_image_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with("data:image/") && trimmed.contains(";base64,") {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return false;
+    }
+    matches!(
+        std::path::Path::new(trimmed)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp")
+    )
 }
 
 #[cfg(test)]
@@ -608,215 +1190,140 @@ mod tests {
     }
 
     #[test]
-    fn renders_rich_blocks_without_source_markers() {
-        let markdown = concat!(
-            "# Heading\n\n",
-            "Use **bold**, *italic*, `code`, and [docs](https://example.com).\n\n",
-            "- first\n- second\n\n",
-            "| Left | Right |\n| --- | ---: |\n| one | two |",
-        );
-        let rendered = render(markdown, false, MarkdownTheme::new(Appearance::Dark));
-        let output = text(&rendered.lines);
+    fn headings_match_legacy_pi_h1_underline_h2_bold_h3_hashes_and_md_heading_color() {
+        let theme = Theme::builtin_dark();
+        let md_theme = MarkdownTheme::from_theme(&theme);
+        let rendered = render("# One\n\n## Two\n\n### Three", false, md_theme);
+        let h1 = &rendered.lines[0];
+        let h2 = &rendered.lines[2];
+        let h3 = &rendered.lines[4];
 
-        assert!(output.contains("Heading"));
-        assert!(!output.contains("# Heading"));
-        assert!(!output.contains("**bold**"));
-        assert!(!output.contains("](https://"));
-        assert!(output.contains("┌"));
-        assert!(output.contains("┘"));
-    }
-
-    #[test]
-    fn streaming_render_mends_hanging_inline_markers() {
-        let rendered = render(
-            "Writing **partial",
-            true,
-            MarkdownTheme::new(Appearance::Dark),
-        );
-        let partial = rendered
-            .lines
-            .iter()
-            .flat_map(|line| &line.spans)
-            .find(|span| span.content == "partial")
-            .expect("partial span");
-
-        assert!(partial.style.add_modifier.contains(Modifier::BOLD));
-    }
-
-    #[test]
-    fn fenced_code_has_full_line_background_and_syntax_paint() {
-        let theme = MarkdownTheme::new(Appearance::Light);
-        let rendered = render("```rust\nfn main() {}\n```", false, theme);
-        let code = rendered
-            .lines
-            .iter()
-            .find(|line| line.to_string().contains("fn main"))
-            .expect("code line");
-        let keyword = code
-            .spans
-            .iter()
-            .find(|span| span.content == "fn")
-            .expect("keyword span");
-
-        assert_eq!(code.style.bg, Some(theme.code_background()));
-        assert_eq!(keyword.style.fg, Some(Color::Rgb(154, 75, 146)));
-    }
-
-    #[test]
-    fn code_block_has_no_vertical_padding() {
-        let theme = MarkdownTheme::new(Appearance::Dark);
-        let rendered = render("```rust\nvalue\n```", false, theme);
-
-        assert_eq!(rendered.lines.len(), 2);
-        assert_eq!(rendered.lines[0].to_string().trim(), "rust");
-        assert_eq!(rendered.lines[1].to_string().trim(), "value");
+        assert_eq!(h1.to_string(), "One");
+        assert!(h1.spans[0].style.add_modifier.contains(Modifier::BOLD));
         assert!(
-            rendered
-                .lines
-                .iter()
-                .all(|line| !line.to_string().is_empty())
-        );
-    }
-
-    #[test]
-    fn code_language_label_and_code_have_two_column_horizontal_padding() {
-        let rendered = render(
-            "```rust\nvalue\n```",
-            false,
-            MarkdownTheme::new(Appearance::Dark),
-        );
-        let language = rendered
-            .lines
-            .iter()
-            .find(|line| line.to_string().trim() == "rust")
-            .expect("language label");
-        let code = rendered
-            .lines
-            .iter()
-            .find(|line| line.to_string().trim() == "value")
-            .expect("code line");
-        let horizontal_padding = |line: &Line<'_>| {
-            let text = line.to_string();
-            (
-                text.chars()
-                    .take_while(|character| character.is_whitespace())
-                    .count(),
-                text.chars()
-                    .rev()
-                    .take_while(|character| character.is_whitespace())
-                    .count(),
-            )
-        };
-
-        assert_eq!(horizontal_padding(language), (2, 2));
-        assert_eq!(horizontal_padding(code), (2, 2));
-        assert!(
-            language.spans[0]
+            h1.spans[0]
                 .style
                 .add_modifier
-                .contains(Modifier::BOLD)
+                .contains(Modifier::UNDERLINED)
         );
+        assert_eq!(h1.spans[0].style.fg, theme.fg_color(FgToken::MdHeading));
+
+        assert_eq!(h2.to_string(), "Two");
+        assert!(h2.spans[0].style.add_modifier.contains(Modifier::BOLD));
+        assert!(
+            !h2.spans[0]
+                .style
+                .add_modifier
+                .contains(Modifier::UNDERLINED)
+        );
+
+        assert_eq!(h3.to_string(), "### Three");
+        assert_eq!(h3.spans[0].style.fg, theme.fg_color(FgToken::MdHeading));
     }
 
     #[test]
-    fn gfm_alerts_use_a_colored_dot_instead_of_emoji() {
-        let rendered = render(
-            "> [!WARNING]\n> Check the migration.",
+    fn code_blocks_render_fences_transparent_bg_and_theme_syntax_tokens() {
+        let theme = Theme::builtin_dark();
+        let md_theme = MarkdownTheme::from_theme(&theme);
+        let rendered = render("```rust\nfn main() {}\n```", false, md_theme);
+        assert_eq!(rendered.lines[0].to_string(), "```rust");
+        assert_eq!(
+            rendered.lines[0].spans[0].style.fg,
+            theme.fg_color(FgToken::MdCodeBlockBorder)
+        );
+        assert_eq!(rendered.lines[1].to_string(), "  fn main() {}");
+        assert_eq!(rendered.lines[1].style.bg, None);
+        assert!(
+            rendered.lines[1]
+                .spans
+                .iter()
+                .any(|s| s.content == "fn" && s.style.fg == theme.fg_color(FgToken::SyntaxKeyword))
+        );
+        assert_eq!(rendered.lines[2].to_string(), "```");
+    }
+
+    #[test]
+    fn links_append_url_without_osc8_and_record_link_spans_with_osc8() {
+        let md_theme = MarkdownTheme::new(Appearance::Dark);
+        let fallback = render_with_options(
+            "See [docs](https://example.com) and https://same.dev",
+            false,
+            md_theme,
+            MarkdownRenderOptions {
+                hyperlinks: false,
+                ..Default::default()
+            },
+        );
+        let plain = text(&fallback.lines);
+        assert!(plain.contains("docs (https://example.com)"));
+        assert!(!plain.contains("https://same.dev (https://same.dev)"));
+
+        let osc8 = render_with_options(
+            "See [docs](https://example.com)",
+            false,
+            md_theme,
+            MarkdownRenderOptions {
+                hyperlinks: true,
+                ..Default::default()
+            },
+        );
+        let osc8_text = text(&osc8.lines);
+        assert!(osc8_text.contains("docs"));
+        assert!(!osc8_text.contains("(https://example.com)"));
+        assert_eq!(osc8.links.len(), 1);
+        assert_eq!(osc8.links[0].url, "https://example.com");
+    }
+
+    #[test]
+    fn wide_tables_shrink_columns_and_wrap_cells_within_width() {
+        let md = "| Column One | Column Two |\n| --- | --- |\n| alpha beta gamma delta | epsilon zeta eta theta |";
+        let rendered = render_with_options(
+            md,
             false,
             MarkdownTheme::new(Appearance::Dark),
+            MarkdownRenderOptions {
+                width: Some(32),
+                ..Default::default()
+            },
         );
-        let output = text(&rendered.lines);
-
-        assert!(output.contains("• Warning"));
-        assert!(!output.contains("[!WARNING]"));
-        assert!(!output.contains('⚠'));
+        assert!(rendered.lines.len() > 5, "expected wrapped multi-line rows");
+        for line in &rendered.lines {
+            assert!(
+                UnicodeWidthStr::width(line.to_string().as_str()) <= 32,
+                "table row exceeded width 32: {:?}",
+                line.to_string()
+            );
+        }
     }
 
     #[test]
-    fn ratatui_adapter_uses_codex_style_code_treatment() {
-        let rendered = render(
-            concat!(
-                "# Heading\n\n",
-                "Read [the docs](https://example.com) and use `code`.\n\n",
-                "> quoted\n\n",
-                "```rust\nfn main() {}\n```",
-            ),
+    fn blockquotes_and_lists_preserve_prefixes_across_wrapped_lines() {
+        let md = "> one two three four five six\n\n- bullet alpha beta gamma delta";
+        let rendered = render_with_options(
+            md,
             false,
             MarkdownTheme::new(Appearance::Dark),
+            MarkdownRenderOptions {
+                width: Some(16),
+                ..Default::default()
+            },
         );
-
-        let heading = rendered
+        let quote_lines: Vec<_> = rendered
             .lines
             .iter()
-            .flat_map(|line| &line.spans)
-            .find(|span| span.content == "Heading")
-            .expect("heading span");
-        assert_eq!(heading.style.fg, Some(Color::Rgb(245, 245, 247)));
-        assert!(heading.style.add_modifier.contains(Modifier::BOLD));
-        assert!(!heading.style.add_modifier.contains(Modifier::UNDERLINED));
-        assert!(!heading.style.add_modifier.contains(Modifier::ITALIC));
-
-        let link = rendered
+            .take_while(|l| !l.spans.is_empty())
+            .collect();
+        assert!(quote_lines.len() >= 2);
+        for line in quote_lines {
+            assert!(line.to_string().starts_with("│ "));
+        }
+        let list_lines: Vec<_> = rendered
             .lines
             .iter()
-            .flat_map(|line| &line.spans)
-            .find(|span| span.content == "the docs")
-            .expect("link span");
-        assert_eq!(link.style.fg, Some(Color::Rgb(245, 245, 247)));
-        assert_eq!(link.style.underline_color, Some(Color::Rgb(142, 142, 147)));
-        assert!(link.style.add_modifier.contains(Modifier::UNDERLINED));
-
-        let inline_code = rendered
-            .lines
-            .iter()
-            .flat_map(|line| &line.spans)
-            .find(|span| span.content == "code")
-            .expect("inline code span");
-        assert_eq!(inline_code.style.fg, Some(Color::Rgb(100, 210, 255)));
-        assert_eq!(inline_code.style.bg, None);
-
-        let quote = rendered
-            .lines
-            .iter()
-            .find(|line| line.to_string().contains("quoted"))
-            .expect("quote line");
-        assert_eq!(quote.spans[0].style.fg, Some(Color::Rgb(44, 44, 46)));
-        assert_eq!(quote.spans[1].style.fg, Some(Color::Rgb(245, 245, 247)));
-        assert!(!quote.spans[1].style.add_modifier.contains(Modifier::ITALIC));
-
-        let code = rendered
-            .lines
-            .iter()
-            .find(|line| line.to_string().contains("fn main"))
-            .expect("code line");
-        assert_eq!(code.style.bg, Some(Color::Rgb(31, 31, 33)));
-        let keyword = code
-            .spans
-            .iter()
-            .find(|span| span.content == "fn")
-            .expect("keyword span");
-        assert_eq!(keyword.style.fg, Some(Color::Rgb(201, 139, 192)));
-    }
-
-    #[test]
-    fn light_adapter_uses_the_polished_code_surface_and_tokens() {
-        let rendered = render(
-            "```rust\nfn main() {}\n```",
-            false,
-            MarkdownTheme::new(Appearance::Light),
-        );
-        let code = rendered
-            .lines
-            .iter()
-            .find(|line| line.to_string().contains("fn main"))
-            .expect("code line");
-
-        assert_eq!(code.style.bg, Some(Color::Rgb(242, 242, 244)));
-        let keyword = code
-            .spans
-            .iter()
-            .find(|span| span.content == "fn")
-            .expect("keyword span");
-        assert_eq!(keyword.style.fg, Some(Color::Rgb(154, 75, 146)));
+            .skip_while(|l| !l.to_string().starts_with("- "))
+            .collect();
+        assert!(list_lines.len() >= 2);
+        assert!(list_lines[0].to_string().starts_with("- "));
+        assert!(list_lines[1].to_string().starts_with("  "));
     }
 }

@@ -613,3 +613,76 @@ fn errors_can_be_drained_without_repeating_old_entries() {
     assert_eq!(manager.drain_errors().len(), 1);
     assert!(manager.drain_errors().is_empty());
 }
+
+#[test]
+fn tui_parity_settings_round_trip_with_pi_defaults() {
+    use pi_settings::{
+        DoubleEscapeActionSetting, FullscreenExitOutputSetting, FullscreenScrollbarSetting,
+        MermaidModeSetting, QuietStartupSetting, TreeFilterModeSetting, TuiModeSetting,
+        UiSettingUpdate,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let agent_dir = root.path().join("agent");
+    let cwd = root.path().join("project");
+    fs::create_dir_all(&cwd).unwrap();
+    let manager = SettingsManager::new(&agent_dir);
+    let context = SettingsContext::new(&cwd, false);
+
+    let initial = manager.load(&context);
+    let eff = initial.effective();
+    assert_eq!(eff.tui_mode, TuiModeSetting::Fullscreen);
+    assert_eq!(
+        eff.fullscreen_exit_output,
+        FullscreenExitOutputSetting::Transcript
+    );
+    assert_eq!(eff.fullscreen_scrollbar, FullscreenScrollbarSetting::Auto);
+    assert!(eff.fullscreen_copy_on_select);
+    assert_eq!(eff.editor_padding_x, 0);
+    assert_eq!(eff.autocomplete_max_visible, 5);
+    assert_eq!(eff.quiet_startup, QuietStartupSetting::Off);
+    assert_eq!(eff.show_hardware_cursor, None);
+    assert_eq!(eff.markdown.code_block_indent, "  ");
+    assert_eq!(eff.markdown.mermaid, MermaidModeSetting::Streaming);
+    assert_eq!(eff.tree_filter_mode, TreeFilterModeSetting::Default);
+    assert_eq!(eff.double_escape_action, DoubleEscapeActionSetting::Tree);
+
+    for update in [
+        UiSettingUpdate::TuiMode(TuiModeSetting::Regular),
+        UiSettingUpdate::FullscreenExitOutput(FullscreenExitOutputSetting::ResumeHint),
+        UiSettingUpdate::FullscreenScrollbar(FullscreenScrollbarSetting::Always),
+        UiSettingUpdate::FullscreenCopyOnSelect(false),
+        UiSettingUpdate::EditorPaddingX(2),
+        UiSettingUpdate::AutocompleteMaxVisible(12),
+        UiSettingUpdate::QuietStartup(QuietStartupSetting::Header),
+        UiSettingUpdate::ShowHardwareCursor(true),
+        UiSettingUpdate::MermaidMode(MermaidModeSetting::Final),
+        UiSettingUpdate::TreeFilterMode(TreeFilterModeSetting::NoTools),
+        UiSettingUpdate::DoubleEscapeAction(DoubleEscapeActionSetting::Fork),
+        UiSettingUpdate::DefaultModel {
+            provider: "anthropic".into(),
+            model: "claude-sonnet-4-5".into(),
+        },
+    ] {
+        manager.set_ui_setting(update).unwrap();
+    }
+
+    let updated = manager.load(&context);
+    let eff = updated.effective();
+    assert_eq!(eff.tui_mode, TuiModeSetting::Regular);
+    assert_eq!(
+        eff.fullscreen_exit_output,
+        FullscreenExitOutputSetting::ResumeHint
+    );
+    assert_eq!(eff.fullscreen_scrollbar, FullscreenScrollbarSetting::Always);
+    assert!(!eff.fullscreen_copy_on_select);
+    assert_eq!(eff.editor_padding_x, 2);
+    assert_eq!(eff.autocomplete_max_visible, 12);
+    assert_eq!(eff.quiet_startup, QuietStartupSetting::Header);
+    assert_eq!(eff.show_hardware_cursor, Some(true));
+    assert_eq!(eff.markdown.mermaid, MermaidModeSetting::Final);
+    assert_eq!(eff.tree_filter_mode, TreeFilterModeSetting::NoTools);
+    assert_eq!(eff.double_escape_action, DoubleEscapeActionSetting::Fork);
+    assert_eq!(eff.default_provider.as_deref(), Some("anthropic"));
+    assert_eq!(eff.default_model.as_deref(), Some("claude-sonnet-4-5"));
+}

@@ -2,15 +2,14 @@
 
 use std::path::Path;
 
+use pi::providers::catalog::{
+    DynamicProviderCandidate, DynamicProviderOverlay, DynamicProviderPreparation,
+};
+use pi::session::{SessionError, SessionGenerationActivation};
 use pi_plugin_manager::install::{
     InstallScope, PluginManager, PluginManagerOptions, PreparedPluginReconcile,
 };
-use pi_session::{SessionError, SessionGenerationActivation};
-
-use crate::mcp::{DynamicMcpCandidate, DynamicMcpPreparation};
-use crate::providers::{
-    DynamicProviderCandidate, DynamicProviderOverlay, DynamicProviderPreparation,
-};
+use pi_plugin_mcp_session::{DynamicMcpCandidate, DynamicMcpPreparation};
 
 /// Generation-external product state staged while a complete session
 /// generation is prepared. The contained package reconciliations roll back on

@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use async_trait::async_trait;
-use pi_session::SessionShellExecutor;
+use pi::session::SessionShellExecutor;
 use pi_shell::{ShellError, ShellRequest, ShellResult};
 
 /// Local Pi shell shorthand with generation-local settings.
@@ -40,10 +40,9 @@ impl SessionShellExecutor for CodingShellExecutor {
 #[cfg(all(test, unix))]
 mod tests {
     use crate::test_support::{json_value, raw_json};
-    use pi_agent::AgentOptions;
+    use pi::runtime::{AgentOptions, PiRuntime};
+    use pi::session::{AgentSession, InitialModelRequest, ShellExecutionOptions};
     use pi_core::{ModelId, ProviderId, WorkspaceSpec};
-    use pi_runtime::PiRuntime;
-    use pi_session::{AgentSession, InitialModelRequest, ShellExecutionOptions};
     use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 
     use super::*;

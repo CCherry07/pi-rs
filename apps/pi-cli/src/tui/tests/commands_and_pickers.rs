@@ -23,7 +23,7 @@ fn trust_prompt_replaces_chat_and_applies_the_selected_option() {
     let screen = render_app(&app, 100, 24);
 
     assert!(screen.contains("Trust project folder?"));
-    assert!(screen.contains("› Trust"));
+    assert!(screen.contains("→ Trust"));
     assert!(!screen.contains("把插件 reload"));
     assert!(handle_trust_prompt_key(
         KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
@@ -264,6 +264,7 @@ fn copy_command_copies_the_last_completed_assistant_message() {
     app.transcript.push(TranscriptItem::Assistant {
         thinking: String::new(),
         text: "latest answer".to_string(),
+        segments: Vec::new(),
         streaming: false,
         error: None,
     });
@@ -399,7 +400,7 @@ async fn slash_commands_do_not_show_working_before_agent_execution() {
             let screen = render_app(&app, 100, 24);
             let immediate_feedback = input == "hello";
             assert_eq!(
-                screen.contains("Working..."),
+                screen.contains("Working"),
                 immediate_feedback,
                 "{input}, from_editor={from_editor}:\n{screen}"
             );
@@ -420,7 +421,7 @@ async fn slash_commands_do_not_show_working_before_agent_execution() {
                 if is_start {
                     saw_agent_start = true;
                     assert!(
-                        render_app(&app, 100, 24).contains("Working..."),
+                        render_app(&app, 100, 24).contains("Working"),
                         "{input} should show actual agent work"
                     );
                     assert!(app.has_active_animation());
@@ -473,7 +474,7 @@ async fn slash_commands_do_not_show_working_before_agent_execution() {
         EffectMode::Submit,
         sender.clone(),
     );
-    assert!(render_app(&app, 100, 24).contains("Working..."));
+    assert!(render_app(&app, 100, 24).contains("Working"));
     assert!(receiver.recv().await.unwrap().status.is_ok());
     assert_eq!(
         provider.requests().len(),
@@ -494,8 +495,10 @@ fn bottom_pane_view_replaces_the_composer_without_losing_its_draft() {
     let screen = render_app(&app, 80, 20);
 
     assert!(areas.context.is_empty());
-    assert!(areas.footer.is_empty());
-    assert!(screen.contains("Select Model and Effort"));
+    // Footer remains visible underneath inline DynamicBorder selectors (matching legacy/pi).
+    assert!(!areas.footer.is_empty());
+    assert!(screen.contains("Select model"));
+    assert!(screen.contains("Search models..."));
     assert!(!screen.contains("draft that must survive"));
     app.pop_bottom_view();
     assert_eq!(app.input.text(), "draft that must survive");
@@ -523,9 +526,11 @@ fn login_and_logout_commands_open_provider_specific_pickers() {
     let login = render_app(&app, 90, 20);
     assert!(login.contains("Select provider to configure"));
     assert!(login.contains("anthropic"));
-    assert!(login.contains("OAuth or API key · oauth configured"));
+    assert!(login.contains("[subscription/API key]"));
+    assert!(login.contains("oauth configured"));
     assert!(login.contains("private-gateway"));
-    assert!(login.contains("API key · unconfigured"));
+    assert!(login.contains("[API key]"));
+    assert!(login.contains("not configured"));
 
     app.pop_bottom_view();
     assert!(activate_bottom_view_for_command(&mut app, "/logout"));
@@ -586,7 +591,7 @@ fn auth_commands_are_discoverable_from_completion_and_help() {
 }
 
 #[test]
-fn selected_completion_row_uses_the_codex_accent_hierarchy() {
+fn selected_completion_row_uses_pi_arrow_and_theme_accent() {
     let mut app = demo_app();
     app.input.set_text("/");
     let backend = TestBackend::new(80, 20);
@@ -594,26 +599,28 @@ fn selected_completion_row_uses_the_codex_accent_hierarchy() {
     let palette = UiPalette::from_background(Some(RgbColor::new(255, 255, 255)));
 
     terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
+    let active_theme = app.active_theme(palette.terminal_appearance);
+    let expected_accent = active_theme.fg_color(theme::FgToken::Accent).unwrap();
 
     let buffer = terminal.backend().buffer();
-    let (selected_x, selected_y) =
-        find_buffer_position(buffer, 80, 20, "/new").expect("selected command");
+    let (arrow_x, selected_y) =
+        find_buffer_position(buffer, 80, 20, "→ /new").expect("selected command with arrow");
+    let (selected_x, _) = find_buffer_position(buffer, 80, 20, "/new").expect("selected command");
     let (description_x, description_y) =
         find_buffer_position(buffer, 80, 20, "new session").expect("selected description");
     let (plain_x, plain_y) =
         find_buffer_position(buffer, 80, 20, "/resume").expect("plain command");
 
-    assert_eq!(buffer[(selected_x, selected_y)].fg, Color::Rgb(0, 95, 135));
-    assert_eq!(
-        buffer[(description_x, description_y)].fg,
-        Color::Rgb(0, 95, 135)
-    );
+    assert_eq!(buffer[(arrow_x, selected_y)].fg, expected_accent);
+    assert_eq!(buffer[(selected_x, selected_y)].fg, expected_accent);
+    assert_eq!(buffer[(description_x, description_y)].fg, expected_accent);
     assert!(
-        buffer[(selected_x, selected_y)]
+        !buffer[(selected_x, selected_y)]
             .modifier
-            .contains(Modifier::BOLD)
+            .contains(Modifier::BOLD),
+        "legacy/pi autocomplete selection uses theme Accent without bold"
     );
-    assert_ne!(buffer[(plain_x, plain_y)].fg, Color::DarkGray);
+    assert_ne!(buffer[(plain_x, plain_y)].fg, expected_accent);
 }
 
 #[test]
@@ -708,10 +715,34 @@ fn command_panel_scrolls_to_keep_the_selection_visible() {
 
     let screen = render_app(&app, 100, 24);
 
-    assert!(screen.contains("/custom:command-8"));
+    assert!(screen.contains("→ /custom:command-8"));
     assert!(!screen.contains("/custom:command-0"));
-    assert!(screen.contains("/custom:command-11"));
+    assert!(screen.contains("(9/12)"));
     assert!(!screen.contains("↑↓ select"));
+}
+
+#[test]
+fn at_file_autocomplete_and_tab_path_completion_resolve_workspace_files() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::write(dir.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(dir.path().join("README.md"), "# Demo\n").unwrap();
+
+    let mut app = demo_app();
+    app.cwd = dir.path().display().to_string();
+    app.input.set_text("check @mai");
+    let suggestions = suggestions_for_app(&app);
+    assert!(
+        suggestions
+            .iter()
+            .any(|s| s.label.as_deref() == Some("src/main.rs"))
+    );
+    assert!(complete_selected_command(&mut app));
+    assert_eq!(app.input.text(), "check @src/main.rs ");
+
+    app.input.set_text("read src/ma");
+    assert!(complete_selected_command(&mut app));
+    assert_eq!(app.input.text(), "read src/main.rs ");
 }
 
 #[tokio::test]
@@ -973,12 +1004,14 @@ async fn model_command_opens_models_from_the_active_runtime_registry() {
 
     let screen = render_app(&app, 100, 24);
 
-    assert!(screen.contains("Select Model and Effort"));
-    assert!(screen.contains("custom/alpha (current)"));
+    assert!(screen.contains("Select model"));
+    assert!(screen.contains("custom/alpha"));
     assert!(screen.contains("Alpha Registered"));
     assert!(screen.contains("custom/beta"));
     assert!(screen.contains("Beta Registered"));
-    assert!(screen.contains("Press enter to confirm or esc to go back"));
+    assert!(screen.contains("Model Name:"));
+    assert!(screen.contains("enter"));
+    assert!(screen.contains("esc"));
     session.shutdown().await;
 }
 
@@ -1048,6 +1081,7 @@ fn resume_command_lists_filters_and_applies_session_information() {
         SessionChoice {
             path: PathBuf::from("/tmp/sessions/resume polish.jsonl"),
             id: "resume-polish".to_string(),
+            parent_session_id: None,
             cwd: PathBuf::from("/workspace/project"),
             name: Some("Resume polish".to_string()),
             first_message: "Improve the session picker".to_string(),
@@ -1058,6 +1092,7 @@ fn resume_command_lists_filters_and_applies_session_information() {
         SessionChoice {
             path: PathBuf::from("/tmp/sessions/older.jsonl"),
             id: "older".to_string(),
+            parent_session_id: None,
             cwd: PathBuf::from("/workspace/project"),
             name: None,
             first_message: "Older conversation".to_string(),
@@ -1071,12 +1106,12 @@ fn resume_command_lists_filters_and_applies_session_information() {
 
     let screen = render_app(&app, 100, 24);
 
+    assert!(screen.contains("Resume Session"));
     assert!(screen.contains("Resume polish"));
-    assert!(screen.contains("resume-polish · now"));
     assert!(screen.contains("Older conversation (current)"));
-    assert!(screen.contains("older ·"));
-    assert!(!screen.contains("msgs"));
-    assert!(screen.contains("Press enter to confirm or esc to go back"));
+    assert!(screen.contains("12 msgs"));
+    assert!(screen.contains("enter"));
+    assert!(screen.contains("esc"));
 
     app.pop_bottom_view();
     app.input.set_text("/resume polish");
@@ -1235,6 +1270,7 @@ async fn pi_hotkeys_theme_preview_and_settings_picker_persist_and_revert_cleanly
     app.transcript = vec![TranscriptItem::Assistant {
         thinking: "Deep internal chain of thought".to_string(),
         text: "Visible final answer".to_string(),
+        segments: Vec::new(),
         streaming: false,
         error: None,
     }];
@@ -1384,6 +1420,7 @@ fn light_theme_applies_to_transcript_markdown_even_when_terminal_palette_is_unkn
             "保存后，在 VS Code 的集成终端里试一下。"
         )
         .to_string(),
+        segments: Vec::new(),
         streaming: false,
         error: None,
     }];
@@ -1420,9 +1457,10 @@ fn light_theme_applies_to_transcript_markdown_even_when_terminal_palette_is_unkn
         "system theme without reported terminal background must not paint an opaque black code card"
     );
 
-    // 2. Selecting `/theme light` must render dark readable prose and a light code card
-    //    even though `unknown_palette.terminal_appearance` is Dark.
+    // 2. Selecting `/theme light` must render dark readable prose and transparent code
+    //    using builtin light theme tokens even when `unknown_palette.terminal_appearance` is Dark.
     app.set_theme_by_name("light", app.appearance.get());
+    let builtin_light = theme::Theme::builtin_light();
     terminal
         .draw(|frame| draw(frame, &app, unknown_palette))
         .unwrap();
@@ -1432,32 +1470,292 @@ fn light_theme_applies_to_transcript_markdown_even_when_terminal_palette_is_unkn
     let (code_x, code_y) =
         find_buffer_position(light_buf, 90, 20, "\"shift+enter\"").expect("code block rendered");
     assert_eq!(
-        light_buf[(prose_x, prose_y)].fg,
-        Color::Rgb(29, 29, 31),
-        "light theme prose must be dark charcoal, not invisible near-white"
+        Some(light_buf[(prose_x, prose_y)].fg),
+        builtin_light.fg_color(theme::FgToken::Text),
+        "light theme prose must use builtin_light Text color"
     );
     assert_eq!(
         light_buf[(code_x, code_y)].bg,
-        Color::Rgb(242, 242, 244),
-        "light theme code block must use light gray inset, not pitch black"
+        Color::Reset,
+        "light theme code block matches legacy/pi transparent background"
+    );
+    assert_eq!(
+        Some(light_buf[(code_x, code_y)].fg),
+        builtin_light.fg_color(theme::FgToken::SyntaxString),
+        "light theme syntax string must follow Theme::builtin_light"
     );
 
     // 3. `host::theme("system")` must not overwrite an OSC-11 detected palette, and
     //    switching `/theme dark` -> `/theme system` must restore the detected Light appearance.
     assert_eq!(extensions::host::theme("system"), None);
     let light_detected = UiPalette::from_background(Some(RgbColor::new(255, 255, 255)));
+    let builtin_dark = theme::Theme::builtin_dark();
     app.set_theme_by_name("dark", light_detected.terminal_appearance);
     terminal
         .draw(|frame| draw(frame, &app, light_detected))
         .unwrap();
     let dark_buf = terminal.backend().buffer();
-    assert_eq!(dark_buf[(code_x, code_y)].bg, Color::Rgb(31, 31, 33));
+    assert_eq!(
+        Some(dark_buf[(code_x, code_y)].fg),
+        builtin_dark.fg_color(theme::FgToken::SyntaxString)
+    );
+    assert_eq!(dark_buf[(code_x, code_y)].bg, Color::Reset);
 
     app.set_theme_by_name("system", light_detected.terminal_appearance);
     terminal
         .draw(|frame| draw(frame, &app, light_detected))
         .unwrap();
     let restored_buf = terminal.backend().buffer();
-    assert_eq!(restored_buf[(prose_x, prose_y)].fg, Color::Rgb(29, 29, 31));
-    assert_eq!(restored_buf[(code_x, code_y)].bg, Color::Rgb(242, 242, 244));
+    let adaptive_light = app.active_theme(light_detected.terminal_appearance);
+    assert_eq!(
+        Some(restored_buf[(prose_x, prose_y)].fg),
+        adaptive_light.fg_color(theme::FgToken::Text)
+    );
+    assert_eq!(restored_buf[(code_x, code_y)].bg, Color::Reset);
+}
+
+#[tokio::test]
+async fn execute_app_action_dispatches_model_thinking_and_tools_actions() {
+    let directory = tempfile::tempdir().unwrap();
+    let plugin = Arc::new(pi_test_support::ScriptedProviderPlugin::scripted([
+        pi_test_support::ScriptedTurn::Text("ok".into()),
+    ]));
+    let sessions = MultiSessionManager::new(move |request: SessionGenerationRequest| {
+        let plugin = plugin.clone();
+        async move {
+            let runtime = pi_runtime::PiRuntime::builder()
+                .provider_plugin_arc(plugin)
+                .agent_options(pi_agent::AgentOptions {
+                    provider_id: ProviderId::new("scripted"),
+                    model_id: ModelId::new("test"),
+                    cwd: request.cwd,
+                    ..pi_agent::AgentOptions::default()
+                })
+                .system_prompt(pi_runtime::SystemPrompt::Final("test".into()))
+                .build()?;
+            Ok(PreparedSessionGeneration::new(
+                runtime,
+                AgentSessionOptions::default(),
+            ))
+        }
+    });
+    let handle = sessions
+        .create_session(pi_session::CreateSessionOptions::new(
+            directory.path(),
+            directory.path().join("session.jsonl"),
+        ))
+        .await
+        .unwrap();
+    let session = handle.current();
+    let (trust, _) = ProjectTrustService::new(
+        &directory.path().join("agent"),
+        Some(false),
+        false,
+        pi_settings::DefaultProjectTrust::Ask,
+    )
+    .unwrap();
+    let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+    let mut clipboard = RecordingClipboard::default();
+    let mut app = App::new(&session, &session.snapshot());
+
+    assert!(!app.tools_expanded);
+    assert!(controller::execute_app_action(
+        keybindings::AppAction::ToolsExpand,
+        &mut app,
+        &session,
+        &handle,
+        &trust,
+        &sender,
+        &mut clipboard,
+    ));
+    assert!(app.tools_expanded);
+    assert_eq!(app.status, "Tool output: expanded");
+
+    assert!(!app.hide_thinking_block);
+    assert!(controller::execute_app_action(
+        keybindings::AppAction::ThinkingToggle,
+        &mut app,
+        &session,
+        &handle,
+        &trust,
+        &sender,
+        &mut clipboard,
+    ));
+    assert!(app.hide_thinking_block);
+
+    assert!(controller::execute_app_action(
+        keybindings::AppAction::ModelSelect,
+        &mut app,
+        &session,
+        &handle,
+        &trust,
+        &sender,
+        &mut clipboard,
+    ));
+    assert_eq!(app.active_bottom_view(), Some(BottomPaneView::Model));
+    sessions.shutdown().await.unwrap();
+}
+
+#[test]
+fn phase5_selectors_support_dynamic_border_search_scope_and_inline_trust() {
+    let directory = tempfile::tempdir().unwrap();
+    let project = directory.path().join("project");
+    std::fs::create_dir_all(project.join(".pi/skills")).unwrap();
+    let (service, _) = ProjectTrustService::new(
+        &directory.path().join("agent"),
+        None,
+        true,
+        pi_settings::DefaultProjectTrust::Ask,
+    )
+    .unwrap();
+
+    // 1. Inline /trust keeps transcript + footer visible and uses DynamicBorder.
+    let mut app = demo_app();
+    app.trust_prompt = Some(TrustPromptState {
+        cwd: project.clone(),
+        options: service.manual_options(&project).unwrap(),
+        selected: 0,
+        response: None,
+    });
+    app.push_bottom_view(BottomPaneView::Trust);
+    let areas = ui_areas(Rect::new(0, 0, 100, 24), &app);
+    assert!(!areas.transcript.is_empty());
+    assert!(!areas.footer.is_empty());
+    let trust_screen = render_app(&app, 100, 24);
+    assert!(trust_screen.contains("Project trust"));
+    assert!(trust_screen.contains("───"));
+    assert!(trust_screen.contains("→ "));
+    app.pop_bottom_view();
+    app.trust_prompt = None;
+
+    // 2. /model scope toggle, fuzzy search, and Model Name detail.
+    app.model_specs = vec![
+        ModelSpec::new(
+            "anthropic",
+            "claude-sonnet-4",
+            "Claude Sonnet 4",
+            "anthropic",
+        ),
+        ModelSpec::new("openai", "gpt-5", "GPT-5", "openai"),
+    ];
+    app.ui_settings.enabled_models = Some(vec!["anthropic/claude-sonnet-4".to_string()]);
+    assert!(activate_bottom_view_for_command(&mut app, "/model"));
+    app.selector_state.model_scope_all = false;
+    let scoped = render_app(&app, 100, 24);
+    assert!(scoped.contains("Scope:"));
+    assert!(scoped.contains("anthropic/claude-sonnet-4"));
+    assert!(!scoped.contains("openai/gpt-5"));
+    app.selector_state.model_scope_all = true;
+    app.selector_state.query = "gpt".to_string();
+    let filtered = render_app(&app, 100, 24);
+    assert!(filtered.contains("openai/gpt-5"));
+    assert!(filtered.contains("Model Name: GPT-5"));
+    assert!(!filtered.contains("anthropic/claude-sonnet-4"));
+    app.pop_bottom_view();
+
+    // 3. /settings fuzzy search + 2-column alignment + description row.
+    app.selector_state.reset_transient();
+    assert!(activate_bottom_view_for_command(&mut app, "/settings"));
+    app.selector_state.query = "scrollbar".to_string();
+    let settings_screen = render_app(&app, 100, 24);
+    assert!(settings_screen.contains("Fullscreen scrollbar"));
+    assert!(settings_screen.contains("───"));
+    app.pop_bottom_view();
+
+    // 4. /tree connectors, folding glyph, filter modes, and label display.
+    app.selector_state.reset_transient();
+    app.tree_choices = vec![
+        SessionEntryChoice {
+            id: "u1".to_string(),
+            parent_id: None,
+            role: "user".to_string(),
+            label_tag: Some("checkpoint".to_string()),
+            seq: 1,
+            is_active_path: true,
+            current: false,
+            label: "First question".to_string(),
+            description: "user".to_string(),
+        },
+        SessionEntryChoice {
+            id: "a1".to_string(),
+            parent_id: Some("u1".to_string()),
+            role: "assistant".to_string(),
+            label_tag: None,
+            seq: 2,
+            is_active_path: true,
+            current: true,
+            label: "First answer".to_string(),
+            description: "assistant".to_string(),
+        },
+        SessionEntryChoice {
+            id: "a2".to_string(),
+            parent_id: Some("u1".to_string()),
+            role: "assistant".to_string(),
+            label_tag: None,
+            seq: 3,
+            is_active_path: false,
+            current: false,
+            label: "Branch answer".to_string(),
+            description: "assistant".to_string(),
+        },
+    ];
+    app.push_bottom_view(BottomPaneView::Tree);
+    let tree_screen = render_app(&app, 100, 24);
+    assert!(tree_screen.contains("[checkpoint]"));
+    assert!(tree_screen.contains("First question"));
+    assert!(tree_screen.contains("├─") || tree_screen.contains("└─"));
+    assert!(tree_screen.contains("Filter:"));
+    // Folding root hides its children and shows collapsed ⊞ indicator.
+    app.selector_state.tree_folded.insert("u1".to_string());
+    let folded_screen = render_app(&app, 100, 24);
+    assert!(folded_screen.contains("⊞"));
+    assert!(!folded_screen.contains("Branch answer"));
+    app.pop_bottom_view();
+}
+
+#[test]
+fn phase5_extension_standard_dialog_mounts_inline_in_editor_with_dynamic_border() {
+    let frame = pi_plugin::UiSurfaceFrame {
+        owner: "ext".into(),
+        revision: 1,
+        regions: vec![pi_plugin::UiRegion {
+            id: "dialog".into(),
+            placement: pi_plugin::UiRegionPlacement::Editor,
+            overlay: None,
+            root: pi_plugin::UiNode::new(
+                "dialog",
+                pi_plugin::UiNodeKind::Panel {
+                    title: "Pick target".into(),
+                    child: Box::new(pi_plugin::UiNode::new(
+                        "body",
+                        pi_plugin::UiNodeKind::Column {
+                            gap: 1,
+                            children: vec![
+                                pi_plugin::UiNode::text("description", "Choose an option below"),
+                                pi_plugin::UiNode::new(
+                                    "value",
+                                    pi_plugin::UiNodeKind::Select {
+                                        options: vec!["Alpha".into(), "Beta".into()],
+                                        initial_selected: 0,
+                                    },
+                                ),
+                            ],
+                        },
+                    )),
+                },
+            ),
+        }],
+        ..Default::default()
+    };
+
+    let mut app = demo_app();
+    let (tx, _rx) = tokio::sync::oneshot::channel();
+    app.extension_surface
+        .exchange(frame, tx, &pi_plugin::UiSurfaceSnapshot::default());
+    let screen = render_app(&app, 80, 24);
+    assert!(screen.contains("Pick target"));
+    assert!(screen.contains("→ Alpha"));
+    assert!(screen.contains("───"));
+    // Inline editor dialog must not draw a rounded box corner.
+    assert!(!screen.contains("╭"));
 }

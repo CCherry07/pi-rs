@@ -1,19 +1,20 @@
 //! Interactive TUI application state, event reduction, and session-rebind lifecycle transitions.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use pi_coding::{ProjectTrustOption, ProjectTrustPromptRequest};
 use pi_core::{AgentEvent, Message, ModelSpec, StopReason, StreamEvent, ThinkingLevel, ToolCallId};
 use pi_plugin::CommandSpec;
 use pi_session::{
     AgentSession, AgentSessionEvent, AgentSessionSnapshot, QueueSnapshot, SessionEntry,
-    SessionRuntimeInventory, aggregate_document_usage, current_session_context_tokens,
+    SessionRuntimeInventory, StartupResourceDiagnostic, StartupResourceEntry,
+    aggregate_document_usage, current_session_context_tokens,
 };
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 
 use super::ACTIVITY_FRAME_COUNT;
 use super::bottom_pane::BottomPaneView;
@@ -21,15 +22,17 @@ use super::components::{ComposerInput, SelectionList};
 use super::layout_cache::TranscriptLayoutCache;
 use super::message::AppMessage;
 use super::session_catalog::{
-    SessionChoice, SessionEntryChoice, discover_session_choices, session_entry_choices,
+    SessionChoice, SessionEntryChoice, discover_session_choices,
+    discover_session_choices_with_scope, session_entry_choices,
 };
 use super::terminal::{ScrollInputNormalizer, TerminalAppearance};
 use super::text_selection::ScreenSelection;
 use super::transcript::{
-    EditPreviewJob, ShellState, ToolEditPreviewEntry, ToolState, TranscriptItem,
-    assistant_context_usage, assistant_error, compute_tool_edit_preview, format_tool_input,
-    format_tool_result, latest_context_usage, parse_skill_block, push_history_record,
-    session_entry_token_usage, summarize_tool_args, thinking_text, tool_result_text, user_text,
+    AssistantSegment, EditPreviewJob, ShellState, ToolEditPreviewEntry, ToolState, TranscriptItem,
+    assistant_context_usage, assistant_error, assistant_segments, compute_tool_edit_preview,
+    format_tool_input, format_tool_result, latest_context_usage, parse_skill_block,
+    push_history_record, session_entry_token_usage, summarize_tool_args, thinking_text,
+    tool_result_text, user_text,
 };
 use super::{extensions, footer, keybindings, settings_view, theme};
 use crate::commands::auth::{self, AuthProviderInfo};
@@ -161,6 +164,10 @@ pub(in crate::tui) const THINKING_CHOICES: [ThinkingChoice; 7] = [
 pub(in crate::tui) struct RegisteredPluginInventory {
     pub(in crate::tui) js_extensions: Vec<String>,
     pub(in crate::tui) rust_plugins: Vec<String>,
+    pub(in crate::tui) context_files: Vec<StartupResourceEntry>,
+    pub(in crate::tui) skills: Vec<StartupResourceEntry>,
+    pub(in crate::tui) prompts: Vec<StartupResourceEntry>,
+    pub(in crate::tui) diagnostics: Vec<StartupResourceDiagnostic>,
 }
 
 impl RegisteredPluginInventory {
@@ -172,7 +179,84 @@ impl RegisteredPluginInventory {
                 .iter()
                 .map(ToString::to_string)
                 .collect(),
+            context_files: inventory.context_files().to_vec(),
+            skills: inventory.skills().to_vec(),
+            prompts: inventory.prompts().to_vec(),
+            diagnostics: inventory.diagnostics().to_vec(),
         }
+    }
+
+    pub(in crate::tui) fn has_resources(&self) -> bool {
+        !self.context_files.is_empty()
+            || !self.skills.is_empty()
+            || !self.prompts.is_empty()
+            || !self.js_extensions.is_empty()
+            || !self.rust_plugins.is_empty()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::tui) struct LastClickState {
+    pub(in crate::tui) timestamp: Instant,
+    pub(in crate::tui) count: u8,
+    pub(in crate::tui) row: u16,
+    pub(in crate::tui) word_start: u16,
+    pub(in crate::tui) word_end: u16,
+}
+
+pub(in crate::tui) const FLASH_TOAST_DURATION: Duration = Duration::from_millis(1000);
+pub(in crate::tui) const DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(500);
+pub(in crate::tui) const SELECTION_AUTO_SCROLL_INTERVAL: Duration = Duration::from_millis(50);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::tui) enum ResumeSortMode {
+    #[default]
+    Threaded,
+    Recent,
+    Fuzzy,
+}
+
+impl ResumeSortMode {
+    pub(in crate::tui) fn label(self) -> &'static str {
+        match self {
+            Self::Threaded => "Threaded",
+            Self::Recent => "Recent",
+            Self::Fuzzy => "Fuzzy",
+        }
+    }
+
+    pub(in crate::tui) fn next(self) -> Self {
+        match self {
+            Self::Threaded => Self::Recent,
+            Self::Recent => Self::Fuzzy,
+            Self::Fuzzy => Self::Threaded,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(in crate::tui) struct SelectorState {
+    pub(in crate::tui) query: String,
+    pub(in crate::tui) model_scope_all: bool,
+    pub(in crate::tui) resume_all_folders: bool,
+    pub(in crate::tui) resume_named_only: bool,
+    pub(in crate::tui) resume_sort: ResumeSortMode,
+    pub(in crate::tui) resume_show_path: bool,
+    pub(in crate::tui) resume_confirm_delete: Option<PathBuf>,
+    pub(in crate::tui) resume_renaming: Option<(PathBuf, String)>,
+    pub(in crate::tui) tree_filter: pi_settings::TreeFilterModeSetting,
+    pub(in crate::tui) tree_folded: HashSet<String>,
+    pub(in crate::tui) tree_h_scroll: usize,
+    pub(in crate::tui) tree_editing_label: Option<(String, String)>,
+}
+
+impl SelectorState {
+    pub(in crate::tui) fn reset_transient(&mut self) {
+        self.query.clear();
+        self.resume_confirm_delete = None;
+        self.resume_renaming = None;
+        self.tree_editing_label = None;
+        self.tree_h_scroll = 0;
     }
 }
 
@@ -230,6 +314,7 @@ pub(in crate::tui) struct App {
     pub(in crate::tui) dismissed_completion: Option<String>,
     pub(in crate::tui) view_stack: Vec<BottomPaneView>,
     pub(in crate::tui) view_selection: RefCell<SelectionList>,
+    pub(in crate::tui) selector_state: SelectorState,
     pub(in crate::tui) streaming_assistant: Option<usize>,
     pub(in crate::tui) awaiting_assistant: bool,
     pub(in crate::tui) working_started_at: Option<Instant>,
@@ -257,21 +342,33 @@ pub(in crate::tui) struct App {
     pub(in crate::tui) async_edit_previews: bool,
     pub(in crate::tui) agent_dir: Option<PathBuf>,
     pub(in crate::tui) theme_override: Option<Arc<theme::Theme>>,
+    pub(in crate::tui) theme_file_stamp: Option<theme::ThemeFileStamp>,
     pub(in crate::tui) theme_revision: u64,
     pub(in crate::tui) theme_preview_backup: Option<String>,
     pub(in crate::tui) available_themes: Vec<String>,
+    pub(in crate::tui) quantize_256: bool,
     pub(in crate::tui) keybindings: keybindings::KeybindingsManager,
     pub(in crate::tui) ui_settings: settings_view::UiSettingsState,
     pub(in crate::tui) scoped_models_picker: settings_view::ScopedModelsPicker,
     pub(in crate::tui) last_transcript_area: Cell<Rect>,
+    pub(in crate::tui) jump_to_latest_rect: Cell<Option<Rect>>,
+    pub(in crate::tui) fullscreen: bool,
+    pub(in crate::tui) scrollbar_interaction: super::components::scrollbar::ScrollbarInteraction,
+    pub(in crate::tui) flash_toast: Option<(String, Instant)>,
+    pub(in crate::tui) last_click: Option<LastClickState>,
+    pub(in crate::tui) selection_auto_scroll: Option<(i8, Position)>,
     pub(in crate::tui) appearance: Cell<TerminalAppearance>,
     pub(in crate::tui) has_terminal_background: Cell<bool>,
+    pub(in crate::tui) terminal_colors: Cell<super::system_theme::TerminalColors>,
     pub(in crate::tui) animation_frame: usize,
     pub(in crate::tui) scroll_from_bottom: usize,
     pub(in crate::tui) scroll_input: ScrollInputNormalizer,
     pub(in crate::tui) screen_selection: Option<ScreenSelection>,
+    pub(in crate::tui) search: super::search::TranscriptSearchState,
+    pub(in crate::tui) image_cache: RefCell<HashMap<String, Option<(String, String)>>>,
     pub(in crate::tui) trust_prompt: Option<TrustPromptState>,
     pub(in crate::tui) pending_auth: Option<AuthRequest>,
+    pub(in crate::tui) login_dialog: Option<super::login_dialog::LoginDialogState>,
     pub(in crate::tui) pending_host_op: Option<pi_plugin::UiHostOperation>,
     pub(in crate::tui) epoch: u64,
     pub(in crate::tui) quit: bool,
@@ -330,6 +427,7 @@ impl App {
             .and_then(|stream| stream.snapshot())
             .and_then(|message| {
                 let thinking = thinking_text(&message.content);
+                let segments = assistant_segments(&message.content);
                 let text = assistant_text(&Message::Assistant(Arc::new(message)))?;
                 if text.is_empty() && thinking.is_empty() {
                     return None;
@@ -337,6 +435,7 @@ impl App {
                 transcript.push(TranscriptItem::Assistant {
                     thinking,
                     text,
+                    segments,
                     streaming: true,
                     error: None,
                 });
@@ -399,6 +498,7 @@ impl App {
             dismissed_completion: None,
             view_stack: Vec::new(),
             view_selection: RefCell::new(SelectionList::default()),
+            selector_state: SelectorState::default(),
             streaming_assistant,
             awaiting_assistant,
             working_started_at: snapshot.agent.is_running.then(Instant::now),
@@ -426,6 +526,7 @@ impl App {
             async_edit_previews: false,
             agent_dir: None,
             theme_override: None,
+            theme_file_stamp: None,
             theme_revision: 0,
             theme_preview_backup: None,
             available_themes: vec![
@@ -433,18 +534,29 @@ impl App {
                 "dark".to_string(),
                 "light".to_string(),
             ],
+            quantize_256: false,
             keybindings: keybindings::KeybindingsManager::default(),
             ui_settings: settings_view::UiSettingsState::default(),
             scoped_models_picker: settings_view::ScopedModelsPicker::default(),
             last_transcript_area: Cell::new(Rect::default()),
+            jump_to_latest_rect: Cell::new(None),
+            fullscreen: true,
+            scrollbar_interaction: super::components::scrollbar::ScrollbarInteraction::default(),
+            flash_toast: None,
+            last_click: None,
+            selection_auto_scroll: None,
             appearance: Cell::new(TerminalAppearance::Dark),
             has_terminal_background: Cell::new(true),
+            terminal_colors: Cell::new(super::system_theme::TerminalColors::default()),
             animation_frame: 0,
             scroll_from_bottom: 0,
             scroll_input: ScrollInputNormalizer::for_terminal(),
             screen_selection: None,
+            search: super::search::TranscriptSearchState::default(),
+            image_cache: RefCell::new(HashMap::new()),
             trust_prompt: None,
             pending_auth: None,
+            login_dialog: None,
             pending_host_op: None,
             epoch: 1,
             quit: false,
@@ -462,7 +574,9 @@ impl App {
     ) {
         let extension_surface = std::mem::take(&mut self.extension_surface);
         let tools_expanded = self.tools_expanded;
+        let fullscreen = self.fullscreen;
         let has_terminal_background = self.has_terminal_background.get();
+        let terminal_colors = self.terminal_colors.get();
         let mut next = app_for_session(
             session,
             snapshot,
@@ -473,7 +587,9 @@ impl App {
         next.extension_surface = extension_surface;
         next.async_edit_previews = true;
         next.tools_expanded = tools_expanded;
+        next.fullscreen = fullscreen;
         next.has_terminal_background.set(has_terminal_background);
+        next.terminal_colors.set(terminal_colors);
 
         match scope {
             SessionRebindScope::Replacement {
@@ -508,14 +624,79 @@ impl App {
         }
     }
 
+    pub(in crate::tui) fn flash(&mut self, message: impl Into<String>) {
+        self.flash_toast = Some((message.into(), Instant::now() + FLASH_TOAST_DURATION));
+    }
+
+    /// Resolve a `data:image/...;base64,...` URI or local image path (relative to `self.cwd`)
+    /// into `(mime_type, base64_data)` for inline terminal graphics, caching the result per URL.
+    pub(in crate::tui) fn resolve_inline_image(&self, url: &str) -> Option<(String, String)> {
+        if let Some(cached) = self.image_cache.borrow().get(url) {
+            return cached.clone();
+        }
+        let resolved = load_inline_image(url, &self.cwd);
+        self.image_cache
+            .borrow_mut()
+            .insert(url.to_string(), resolved.clone());
+        resolved
+    }
+
+    pub(in crate::tui) fn active_flash(&self, now: Instant) -> Option<&str> {
+        self.flash_toast
+            .as_ref()
+            .and_then(|(message, until)| (now < *until).then_some(message.as_str()))
+    }
+
+    pub(in crate::tui) fn ui_timer_deadline(&self) -> Option<Instant> {
+        let mut earliest: Option<Instant> = None;
+        if let Some((_, until)) = &self.flash_toast {
+            earliest = Some(earliest.map_or(*until, |current| current.min(*until)));
+        }
+        if !self.scrollbar_interaction.is_active()
+            && let Some(until) = self.scrollbar_interaction.transient_visible_until
+        {
+            earliest = Some(earliest.map_or(until, |current| current.min(until)));
+        }
+        earliest
+    }
+
+    pub(in crate::tui) fn expire_ui_timers(&mut self, now: Instant) -> bool {
+        let mut changed = false;
+        if self
+            .flash_toast
+            .as_ref()
+            .is_some_and(|(_, until)| now >= *until)
+        {
+            self.flash_toast = None;
+            changed = true;
+        }
+        if self.scrollbar_interaction.expire(now) {
+            changed = true;
+        }
+        changed
+    }
+
     pub(crate) fn active_theme(&self, appearance: TerminalAppearance) -> Arc<theme::Theme> {
-        if let Some(theme) = &self.theme_override {
-            return Arc::clone(theme);
+        let base = if let Some(theme) = &self.theme_override {
+            Arc::clone(theme)
+        } else if !self.has_terminal_background.get() {
+            Arc::new(theme::Theme::system_ansi(appearance))
+        } else {
+            let colors = self.terminal_colors.get();
+            if colors.background.is_some() {
+                let input = super::system_theme::SystemThemeInput::from_terminal_colors(
+                    &colors, appearance,
+                );
+                Arc::new(super::system_theme::generate_system_theme(&input))
+            } else {
+                Arc::new(theme::Theme::system(appearance))
+            }
+        };
+        if self.quantize_256 {
+            Arc::new(base.quantized_256())
+        } else {
+            base
         }
-        if !self.has_terminal_background.get() {
-            return Arc::new(theme::Theme::system_ansi(appearance));
-        }
-        Arc::new(theme::Theme::system(appearance))
     }
 
     pub(crate) fn effective_appearance(&self) -> TerminalAppearance {
@@ -548,8 +729,10 @@ impl App {
         let cwd_path = PathBuf::from(&self.cwd);
         if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(theme::SYSTEM_THEME_NAME) {
             self.theme_override = None;
+            self.theme_file_stamp = None;
             self.ui_settings.theme_name = theme::SYSTEM_THEME_NAME.to_string();
         } else {
+            let is_auto_pair = theme::parse_auto_theme_setting(trimmed).is_some();
             let resolved = theme::Theme::resolve(
                 Some(trimmed),
                 appearance,
@@ -558,10 +741,57 @@ impl App {
                 self.ui_settings.project_trusted,
                 &self.ui_settings.extra_themes,
             );
-            self.ui_settings.theme_name = resolved.name.clone();
-            self.theme_override = Some(Arc::new(resolved));
+            self.theme_file_stamp = resolved
+                .source_path
+                .as_deref()
+                .and_then(theme::ThemeFileStamp::capture);
+            self.ui_settings.theme_name = if is_auto_pair {
+                trimmed.to_string()
+            } else {
+                resolved.name.clone()
+            };
+            self.theme_override =
+                if resolved.name.eq_ignore_ascii_case(theme::SYSTEM_THEME_NAME) && !is_auto_pair {
+                    None
+                } else {
+                    Some(Arc::new(resolved))
+                };
         }
         self.theme_revision = self.theme_revision.wrapping_add(1);
+    }
+
+    /// Re-apply live terminal color/appearance changes (e.g. DEC mode 2031 or late OSC replies).
+    pub(crate) fn on_terminal_colors_changed(
+        &mut self,
+        colors: super::system_theme::TerminalColors,
+        appearance: TerminalAppearance,
+    ) {
+        self.terminal_colors.set(colors);
+        self.has_terminal_background
+            .set(colors.background.is_some());
+        self.appearance.set(appearance);
+        if theme::parse_auto_theme_setting(&self.ui_settings.theme_name).is_some() {
+            let pair = self.ui_settings.theme_name.clone();
+            self.set_theme_by_name(&pair, appearance);
+        } else {
+            self.theme_revision = self.theme_revision.wrapping_add(1);
+        }
+    }
+
+    /// Hot-reload active custom theme JSON if its on-disk stamp changed.
+    pub(crate) fn poll_theme_file_reload(&mut self) -> bool {
+        let Some(stamp) = &self.theme_file_stamp else {
+            return false;
+        };
+        let Some(current) = theme::ThemeFileStamp::capture(&stamp.path) else {
+            return false;
+        };
+        if current == *stamp {
+            return false;
+        }
+        let name = self.ui_settings.theme_name.clone();
+        self.set_theme_by_name(&name, self.appearance.get());
+        true
     }
 
     pub(crate) fn refresh_available_themes(&mut self) {
@@ -755,10 +985,16 @@ impl App {
     }
 
     pub(in crate::tui) fn ensure_session_choices(&mut self) {
-        if let Some((path, cwd)) = self.session_choices_source.take()
+        if let Some((path, cwd)) = self.session_choices_source.clone()
             && self.session_choices.is_empty()
         {
             self.session_choices = discover_session_choices(&path, &cwd);
+        }
+    }
+
+    pub(in crate::tui) fn refresh_session_choices(&mut self, all_folders: bool) {
+        if let Some((path, cwd)) = self.session_choices_source.clone() {
+            self.session_choices = discover_session_choices_with_scope(&path, &cwd, all_folders);
         }
     }
 
@@ -840,6 +1076,10 @@ impl App {
         self.screen_selection.is_none()
             && (self.working_started_at.is_some()
                 || self.awaiting_assistant
+                || self
+                    .login_dialog
+                    .as_ref()
+                    .is_some_and(|d| matches!(d.step, super::login_dialog::LoginStep::Waiting(_)))
                 || self.streaming_assistant.is_some_and(|index| {
                     matches!(
                         self.transcript.get(index),
@@ -1043,6 +1283,7 @@ impl App {
                     self.transcript.push(TranscriptItem::Assistant {
                         thinking: String::new(),
                         text: String::new(),
+                        segments: Vec::new(),
                         streaming: true,
                         error: None,
                     });
@@ -1058,19 +1299,31 @@ impl App {
                     && let Some(index) = self.streaming_assistant
                     && let Some(TranscriptItem::Assistant {
                         text: current,
+                        segments,
                         streaming,
                         ..
                     }) = self.transcript.get_mut(index)
                 {
                     current.push_str(delta);
+                    if let Some(AssistantSegment::Text(seg)) = segments.last_mut() {
+                        seg.push_str(delta);
+                    } else {
+                        segments.push(AssistantSegment::Text(delta.clone()));
+                    }
                     *streaming = true;
                 }
                 if let StreamEvent::ThinkingDelta { delta, .. } = update.as_ref()
                     && let Some(index) = self.streaming_assistant
-                    && let Some(TranscriptItem::Assistant { thinking, .. }) =
-                        self.transcript.get_mut(index)
+                    && let Some(TranscriptItem::Assistant {
+                        thinking, segments, ..
+                    }) = self.transcript.get_mut(index)
                 {
                     thinking.push_str(delta);
+                    if let Some(AssistantSegment::Thinking(seg)) = segments.last_mut() {
+                        seg.push_str(delta);
+                    } else {
+                        segments.push(AssistantSegment::Thinking(delta.clone()));
+                    }
                 }
                 if matches!(
                     update.as_ref(),
@@ -1103,6 +1356,7 @@ impl App {
                 }
                 let text = assistant_text(&Message::Assistant(message.clone())).unwrap_or_default();
                 let thinking = thinking_text(&message.content);
+                let segments = assistant_segments(&message.content);
                 let error = assistant_error(&message);
                 if let Some(index) = self.streaming_assistant.take() {
                     if text.trim().is_empty()
@@ -1116,10 +1370,12 @@ impl App {
                         streaming,
                         error: current_error,
                         thinking: current_thinking,
+                        segments: current_segments,
                     }) = self.transcript.get_mut(index)
                     {
                         *current = text;
                         *current_thinking = thinking;
+                        *current_segments = segments;
                         *streaming = false;
                         *current_error = error;
                     }
@@ -1127,6 +1383,7 @@ impl App {
                     self.transcript.push(TranscriptItem::Assistant {
                         thinking,
                         text,
+                        segments,
                         streaming: false,
                         error,
                     });
@@ -1308,6 +1565,10 @@ pub(in crate::tui) fn app_for_session(
     app.ui_settings =
         settings_view::UiSettingsState::load(agent_dir, session.catalog().cwd(), project_trusted);
     app.hide_thinking_block = app.ui_settings.hide_thinking_block;
+    app.fullscreen = matches!(
+        app.ui_settings.tui_mode,
+        pi_settings::TuiModeSetting::Fullscreen
+    );
     app.refresh_available_themes();
     let initial_theme = app.ui_settings.theme_name.clone();
     app.set_theme_by_name(&initial_theme, terminal_appearance);
@@ -1315,4 +1576,53 @@ pub(in crate::tui) fn app_for_session(
         app.status = format!("Could not read provider credentials: {error}");
     }
     app
+}
+
+fn load_inline_image(url: &str, cwd: &str) -> Option<(String, String)> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let trimmed = url.trim();
+    if let Some(rest) = trimmed.strip_prefix("data:") {
+        let (meta, b64) = rest.split_once(',')?;
+        let mime = meta.strip_suffix(";base64")?;
+        if !mime.starts_with("image/") || b64.is_empty() {
+            return None;
+        }
+        return Some((mime.to_string(), b64.to_string()));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return None;
+    }
+    let expanded = if let Some(rest) = trimmed.strip_prefix("~/")
+        && let Ok(home) = std::env::var("HOME")
+    {
+        PathBuf::from(home).join(rest)
+    } else {
+        let path = PathBuf::from(trimmed);
+        if path.is_absolute() {
+            path
+        } else {
+            PathBuf::from(cwd).join(path)
+        }
+    };
+    let mime = match expanded
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()?
+    {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        _ => return None,
+    };
+    const MAX_INLINE_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
+    let meta = std::fs::metadata(&expanded).ok()?;
+    if !meta.is_file() || meta.len() > MAX_INLINE_IMAGE_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(&expanded).ok()?;
+    Some((mime.to_string(), STANDARD.encode(&bytes)))
 }

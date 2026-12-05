@@ -130,6 +130,64 @@ impl SettingsManager {
             UiSettingUpdate::OutputPad(pad) => {
                 store::replace_top_level(&path, "outputPad", Value::from(u64::from(pad.min(1))))
             }
+            UiSettingUpdate::EditorPaddingX(pad) => store::replace_top_level(
+                &path,
+                "editorPaddingX",
+                Value::from(u64::from(pad.min(3))),
+            ),
+            UiSettingUpdate::AutocompleteMaxVisible(max_visible) => store::replace_top_level(
+                &path,
+                "autocompleteMaxVisible",
+                Value::from(u64::from(max_visible.clamp(3, 20))),
+            ),
+            UiSettingUpdate::QuietStartup(quiet) => {
+                let value = match quiet {
+                    crate::QuietStartupSetting::Off => Value::Bool(false),
+                    crate::QuietStartupSetting::Header => Value::String("header".into()),
+                    crate::QuietStartupSetting::All => Value::Bool(true),
+                };
+                store::replace_top_level(&path, "quietStartup", value)
+            }
+            UiSettingUpdate::ShowHardwareCursor(enabled) => {
+                store::replace_top_level(&path, "showHardwareCursor", Value::Bool(enabled))
+            }
+            UiSettingUpdate::TuiMode(mode) => {
+                store::replace_top_level(&path, "tuiMode", Value::String(mode.as_str().into()))
+            }
+            UiSettingUpdate::FullscreenExitOutput(output) => store::replace_top_level(
+                &path,
+                "fullscreenExitOutput",
+                Value::String(output.as_str().into()),
+            ),
+            UiSettingUpdate::FullscreenScrollbar(scrollbar) => store::replace_top_level(
+                &path,
+                "fullscreenScrollbar",
+                Value::String(scrollbar.as_str().into()),
+            ),
+            UiSettingUpdate::FullscreenCopyOnSelect(enabled) => {
+                store::replace_top_level(&path, "fullscreenCopyOnSelect", Value::Bool(enabled))
+            }
+            UiSettingUpdate::TreeFilterMode(mode) => store::replace_top_level(
+                &path,
+                "treeFilterMode",
+                Value::String(mode.as_str().into()),
+            ),
+            UiSettingUpdate::DoubleEscapeAction(action) => store::replace_top_level(
+                &path,
+                "doubleEscapeAction",
+                Value::String(action.as_str().into()),
+            ),
+            UiSettingUpdate::MermaidMode(mode) => store::patch_object(
+                &path,
+                "markdown",
+                Map::from_iter([("mermaid".into(), Value::String(mode.as_str().into()))]),
+            ),
+            UiSettingUpdate::DefaultModel { provider, model } => {
+                store::replace_top_level(&path, "defaultProvider", Value::String(provider))
+                    .and_then(|_| {
+                        store::replace_top_level(&path, "defaultModel", Value::String(model))
+                    })
+            }
             UiSettingUpdate::EnabledModels(models) => store::set_or_remove_top_level(
                 &path,
                 "enabledModels",

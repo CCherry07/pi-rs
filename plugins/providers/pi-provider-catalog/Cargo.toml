@@ -1,0 +1,35 @@
+[package]
+name = "pi-provider-catalog"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+async-trait.workspace = true
+pi-agent.workspace = true
+pi-core.workspace = true
+pi-plugin.workspace = true
+pi-plugin-anthropic.workspace = true
+pi-plugin-azure-openai.workspace = true
+pi-plugin-bedrock.workspace = true
+pi-plugin-copilot.workspace = true
+pi-plugin-gateways.workspace = true
+pi-plugin-google.workspace = true
+pi-plugin-mistral.workspace = true
+pi-plugin-models.workspace = true
+pi-plugin-openai.workspace = true
+pi-plugin-openrouter.workspace = true
+pi-plugin-xai.workspace = true
+pi-provider.workspace = true
+pi-runtime.workspace = true
+pi-session.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+axum = "0.8"
+pi-plugin-tool-images.workspace = true
+tempfile = "3.21.0"

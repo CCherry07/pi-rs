@@ -1,0 +1,29 @@
+[package]
+name = "pi-plugin-workspace"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+async-trait.workspace = true
+pi-core.workspace = true
+pi-plugin.workspace = true
+pi-plugin-bash.workspace = true
+pi-plugin-edit.workspace = true
+pi-plugin-find.workspace = true
+pi-plugin-grep.workspace = true
+pi-plugin-ls.workspace = true
+pi-plugin-read.workspace = true
+pi-plugin-write.workspace = true
+pi-tool-support.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+pi = { path = "../../../../crates/pi", default-features = false }
+pi-test-support.workspace = true
+tempfile = "3.21.0"
+tokio.workspace = true

@@ -148,6 +148,29 @@ impl Default for ReqwestTransportConfig {
     }
 }
 
+impl ReqwestTransportConfig {
+    /// Applies explicit `PI_HTTP_*_TIMEOUT_SECS` environment overrides onto unset timeout fields.
+    /// Programmable callers omit this so ambient process variables do not leak into transports.
+    pub fn with_env_overrides(mut self, lookup: &crate::EnvLookup) -> Self {
+        if self.timeout.is_none() {
+            self.timeout = parse_env_duration(lookup, REQUEST_TIMEOUT_ENV);
+        }
+        if self.connect_timeout.is_none() {
+            self.connect_timeout = parse_env_duration(lookup, CONNECT_TIMEOUT_ENV);
+        }
+        if self.stream_idle_timeout.is_none() {
+            self.stream_idle_timeout = parse_env_duration(lookup, STREAM_IDLE_TIMEOUT_ENV);
+        }
+        self
+    }
+}
+
+fn parse_env_duration(lookup: &crate::EnvLookup, name: &str) -> Option<Duration> {
+    lookup(name)
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(Duration::from_secs)
+}
+
 #[derive(Clone)]
 pub struct ReqwestTransport {
     client: Shared<BoxFuture<'static, Result<reqwest::Client, String>>>,
@@ -203,11 +226,6 @@ impl ReqwestTransport {
         if let Some(timeout) = self.config.timeout {
             return (!timeout.is_zero()).then_some(timeout);
         }
-        if let Ok(value) = std::env::var(REQUEST_TIMEOUT_ENV)
-            && let Ok(seconds) = value.trim().parse::<u64>()
-        {
-            return (seconds != 0).then(|| Duration::from_secs(seconds));
-        }
         Some(if url_is_local(url) {
             DEFAULT_LOCAL_TIMEOUT
         } else {
@@ -219,18 +237,8 @@ impl ReqwestTransport {
         if let Some(timeout) = self.config.stream_idle_timeout {
             return (!timeout.is_zero()).then_some(timeout);
         }
-        if let Ok(value) = std::env::var(STREAM_IDLE_TIMEOUT_ENV)
-            && let Ok(seconds) = value.trim().parse::<u64>()
-        {
-            return (seconds != 0).then(|| Duration::from_secs(seconds));
-        }
         if let Some(timeout) = self.config.timeout {
             return (!timeout.is_zero()).then_some(timeout);
-        }
-        if let Ok(value) = std::env::var(REQUEST_TIMEOUT_ENV)
-            && let Ok(seconds) = value.trim().parse::<u64>()
-        {
-            return (seconds != 0).then(|| Duration::from_secs(seconds));
         }
         Some(if url_is_local(url) {
             DEFAULT_LOCAL_TIMEOUT
@@ -243,11 +251,6 @@ impl ReqwestTransport {
 fn resolve_connect_timeout(configured: Option<Duration>) -> Option<Duration> {
     if let Some(timeout) = configured {
         return (!timeout.is_zero()).then_some(timeout);
-    }
-    if let Ok(value) = std::env::var(CONNECT_TIMEOUT_ENV)
-        && let Ok(seconds) = value.trim().parse::<u64>()
-    {
-        return (seconds != 0).then(|| Duration::from_secs(seconds));
     }
     Some(DEFAULT_CONNECT_TIMEOUT)
 }
@@ -909,6 +912,22 @@ mod tests {
         assert_eq!(
             ReqwestTransport::new().timeout_for("https://api.example.test/v1/chat/completions"),
             Some(Duration::from_secs(300))
+        );
+        let env = crate::map_env_lookup(BTreeMap::from([
+            (super::REQUEST_TIMEOUT_ENV.to_owned(), "42".to_owned()),
+            (super::STREAM_IDLE_TIMEOUT_ENV.to_owned(), "0".to_owned()),
+        ]));
+        let overridden = ReqwestTransport::with_config(
+            ReqwestTransportConfig::default().with_env_overrides(&env),
+        )
+        .unwrap();
+        assert_eq!(
+            overridden.timeout_for("https://api.example.test/v1/chat/completions"),
+            Some(Duration::from_secs(42))
+        );
+        assert_eq!(
+            overridden.stream_idle_timeout_for("https://api.example.test/v1/chat/completions"),
+            None
         );
     }
 

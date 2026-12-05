@@ -34,8 +34,8 @@ test("standard dialogs publish semantic trees and receive Rust selection results
   const result = host.select("环境", ["测试", "生产"]);
   await tick();
   const region = app.frames.at(-1)!.regions[0]!;
-  assert.equal(region.placement, "overlay");
-  assert.equal(region.overlay?.width, 60);
+  assert.equal(region.placement, "editor");
+  assert.equal(region.overlay, undefined);
   assert.deepEqual(region.root, { id: "dialog", type: "panel", title: "环境", child: { id: "body", type: "column", gap: 1, children: [
     { id: "value", type: "select", options: ["测试", "生产"], initialSelected: 0 },
     { id: "hint", type: "text", text: "↑↓ move · enter select · esc cancel", tone: "muted" },

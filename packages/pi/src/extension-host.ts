@@ -642,6 +642,7 @@ interface GenerationState {
   mode: HostMode
   projectTrusted: boolean
   workspace?: unknown
+  settings: Record<string, unknown>
   runtime: ExtensionRuntime
   flagValues: Map<string, boolean | string | undefined>
   registeredFlags: Map<string, 'boolean' | 'string'>
@@ -709,6 +710,7 @@ interface ExtensionApi {
   unregisterMcpServer(name: string): void
   getMcpServers(): RegisteredMcpServer[]
   getFlag(name: string): boolean | string | undefined
+  getSettings(): Record<string, unknown>
   events: ExtensionEventBus
 }
 
@@ -1168,6 +1170,7 @@ export class ExtensionHost {
         unregisterMcpServer: () => undefined,
         getMcpServers: () => [],
         getFlag: name => flagValues.get(name),
+        getSettings: () => ({}),
         events: createExtensionEventBus(),
       }
 
@@ -1232,6 +1235,7 @@ export class ExtensionHost {
       mode: request.mode,
       projectTrusted: request.projectTrusted,
       workspace: request.workspace,
+      settings: structuredClone(request.settings),
       runtime,
       flagValues: new Map(Object.entries(request.flagValues)),
       registeredFlags: new Map(),
@@ -1276,9 +1280,15 @@ export class ExtensionHost {
           moduleCache: false,
           interopDefault: true,
         })
-        const imported = await state.ui.run(() => jiti.import<unknown>(path, { default: true }))
-        const factory = parseExternal(callableSchema, imported, `Extension default export (${path})`)
-        await state.ui.run(() => callDynamic(factory, undefined, [api]))
+        try {
+          const imported = await state.ui.run(() => jiti.import<unknown>(path, { default: true }))
+          const factory = parseExternal(callableSchema, imported, `Extension default export (${path})`)
+          await state.ui.run(() => callDynamic(factory, undefined, [api]))
+        } catch (error) {
+          const message = callbackErrorMessage(error)
+          if (message.includes(path)) throw error
+          throw new Error(`Failed to load extension "${path}": ${message}`, { cause: error })
+        }
         agentPlugins.push({
           id,
           tools: contribution.tools,
@@ -1937,6 +1947,10 @@ export class ExtensionHost {
       },
       getMcpServers: () => state.mcpServers.publicList(),
       getFlag: name => registeredFlags.has(name) ? state.flagValues.get(name) : undefined,
+      getSettings: () => {
+        this.#requireGeneration(generationId)
+        return structuredClone(state.settings)
+      },
       events: state.events,
     }
   }

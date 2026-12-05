@@ -1,7 +1,15 @@
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
-use ratatui::style::Color;
+use ratatui::style::Modifier;
 use unicode_width::UnicodeWidthStr;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum SelectionGranularity {
+    #[default]
+    Character,
+    Word,
+    Line,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ScreenSelection {
@@ -9,6 +17,8 @@ pub(crate) struct ScreenSelection {
     focus: Position,
     dragging: bool,
     dragged: bool,
+    granularity: SelectionGranularity,
+    initial_range: Option<(Position, Position)>,
 }
 
 impl ScreenSelection {
@@ -19,6 +29,8 @@ impl ScreenSelection {
             focus,
             dragging: false,
             dragged: true,
+            granularity: SelectionGranularity::Character,
+            initial_range: None,
         }
     }
 
@@ -29,27 +41,110 @@ impl ScreenSelection {
             focus: anchor,
             dragging: true,
             dragged: false,
+            granularity: SelectionGranularity::Character,
+            initial_range: None,
         })
+    }
+
+    pub(crate) fn begin_word(surface: &ScreenTextSurface, position: Position) -> Option<Self> {
+        let (start, end) = surface.word_range_at(position)?;
+        Some(Self {
+            anchor: start,
+            focus: end,
+            dragging: true,
+            dragged: true,
+            granularity: SelectionGranularity::Word,
+            initial_range: Some((start, end)),
+        })
+    }
+
+    pub(crate) fn begin_line(surface: &ScreenTextSurface, position: Position) -> Option<Self> {
+        let (start, end) = surface.line_range_at(position)?;
+        Some(Self {
+            anchor: start,
+            focus: end,
+            dragging: true,
+            dragged: true,
+            granularity: SelectionGranularity::Line,
+            initial_range: Some((start, end)),
+        })
+    }
+
+    pub(crate) fn is_dragging(self) -> bool {
+        self.dragging
     }
 
     pub(crate) fn drag_to(&mut self, surface: &ScreenTextSurface, position: Position) {
         if !self.dragging {
             return;
         }
-        if let Some(focus) = surface.clamped_point(position) {
-            self.focus = focus;
-            self.dragged = true;
+        let Some(point) = surface.clamped_point(position) else {
+            return;
+        };
+        match (self.granularity, self.initial_range) {
+            (SelectionGranularity::Word, Some((init_start, init_end))) => {
+                if let Some((start, end)) = surface.word_range_at(point) {
+                    if (start.y, start.x) < (init_start.y, init_start.x) {
+                        self.anchor = init_end;
+                        self.focus = start;
+                    } else {
+                        self.anchor = init_start;
+                        self.focus = end;
+                    }
+                    self.dragged = true;
+                }
+            }
+            (SelectionGranularity::Line, Some((init_start, init_end))) => {
+                if let Some((start, end)) = surface.line_range_at(point) {
+                    if start.y < init_start.y {
+                        self.anchor = init_end;
+                        self.focus = start;
+                    } else {
+                        self.anchor = init_start;
+                        self.focus = end;
+                    }
+                    self.dragged = true;
+                }
+            }
+            _ => {
+                self.focus = point;
+                self.dragged = true;
+            }
         }
     }
 
     pub(crate) fn finish(&mut self, surface: &ScreenTextSurface, position: Position) -> bool {
-        if self.dragging
-            && let Some(focus) = surface.clamped_point(position)
-        {
-            self.focus = focus;
+        if self.dragging {
+            if self.granularity == SelectionGranularity::Character {
+                if let Some(focus) = surface.clamped_point(position) {
+                    self.focus = focus;
+                }
+            } else {
+                self.drag_to(surface, position);
+            }
         }
         self.dragging = false;
         self.dragged
+    }
+
+    /// Adjusts selection row coordinates when the viewport scrolls by `delta_rows`
+    /// (`+delta` when content moves down on screen, `-delta` when content moves up).
+    pub(crate) fn shift_rows(&mut self, delta_rows: isize, area: Rect) {
+        if area.is_empty() || delta_rows == 0 {
+            return;
+        }
+        let clamp_y = |y: u16| -> u16 {
+            let shifted = i64::from(y).saturating_add(delta_rows as i64);
+            shifted.clamp(
+                i64::from(area.y),
+                i64::from(area.bottom().saturating_sub(1)),
+            ) as u16
+        };
+        self.anchor.y = clamp_y(self.anchor.y);
+        if let Some((start, end)) = &mut self.initial_range {
+            start.y = clamp_y(start.y);
+            end.y = clamp_y(end.y);
+        }
     }
 
     fn bounds(self) -> (Position, Position) {
@@ -80,6 +175,22 @@ impl Default for SurfaceCell {
 pub(crate) struct ScreenTextSurface {
     area: Rect,
     rows: Vec<Vec<SurfaceCell>>,
+}
+
+/// iTerm2 / `legacy/pi` word-selection joiner characters (`/ - + \ ~ _ .`).
+fn is_word_joiner(symbol: &str) -> bool {
+    matches!(symbol, "/" | "-" | "+" | "\\" | "~" | "_" | ".")
+}
+
+fn is_word_symbol(symbol: &str) -> bool {
+    symbol
+        .chars()
+        .next()
+        .is_some_and(|ch| ch.is_alphanumeric() || ch == '_')
+}
+
+fn is_selectable_word_cell(symbol: &str) -> bool {
+    is_word_symbol(symbol) || is_word_joiner(symbol)
 }
 
 impl ScreenTextSurface {
@@ -148,6 +259,89 @@ impl ScreenTextSurface {
         Position::new(self.area.x.saturating_add(offset), position.y)
     }
 
+    /// Computes word bounds at `position`, matching `legacy/pi`'s iTerm2 word joiners
+    /// (`/ - + \ ~ _ .`) so paths, identifiers, and hyphenated tokens select cleanly.
+    pub(crate) fn word_range_at(&self, position: Position) -> Option<(Position, Position)> {
+        let point = self.point(position)?;
+        let row = &self.rows[usize::from(point.y.saturating_sub(self.area.y))];
+        let col = usize::from(point.x.saturating_sub(self.area.x));
+        let target = row.get(col)?;
+        if !is_selectable_word_cell(&target.symbol) {
+            // Non-word character: select contiguous run of identical whitespace or single symbol.
+            if target.symbol.trim().is_empty() {
+                let mut start = col;
+                while start > 0 {
+                    let prev = self.lead_index(row, start - 1);
+                    if row[prev].symbol.trim().is_empty() {
+                        start = prev;
+                    } else {
+                        break;
+                    }
+                }
+                let mut end = col;
+                loop {
+                    let next = end + usize::from(row[end].width.max(1));
+                    if next < row.len() && row[next].symbol.trim().is_empty() {
+                        end = next;
+                    } else {
+                        break;
+                    }
+                }
+                return Some((
+                    Position::new(self.area.x.saturating_add(start as u16), point.y),
+                    Position::new(self.area.x.saturating_add(end as u16), point.y),
+                ));
+            }
+            return Some((point, point));
+        }
+        let mut start = col;
+        while start > 0 {
+            let prev = self.lead_index(row, start - 1);
+            if is_selectable_word_cell(&row[prev].symbol) {
+                start = prev;
+            } else {
+                break;
+            }
+        }
+        let mut end = col;
+        loop {
+            let next = end + usize::from(row[end].width.max(1));
+            if next < row.len() && is_selectable_word_cell(&row[next].symbol) {
+                end = next;
+            } else {
+                break;
+            }
+        }
+        Some((
+            Position::new(self.area.x.saturating_add(start as u16), point.y),
+            Position::new(self.area.x.saturating_add(end as u16), point.y),
+        ))
+    }
+
+    /// Computes full-line bounds for triple-click selection.
+    pub(crate) fn line_range_at(&self, position: Position) -> Option<(Position, Position)> {
+        let point = self.point(position)?;
+        let row = &self.rows[usize::from(point.y.saturating_sub(self.area.y))];
+        let last_non_space = row
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, cell)| cell.width > 0 && cell.symbol != " ")
+            .map(|(idx, _)| idx)
+            .unwrap_or_else(|| row.len().saturating_sub(1));
+        Some((
+            Position::new(self.area.x, point.y),
+            Position::new(self.area.x.saturating_add(last_non_space as u16), point.y),
+        ))
+    }
+
+    fn lead_index(&self, row: &[SurfaceCell], mut idx: usize) -> usize {
+        while idx > 0 && row[idx].width == 0 {
+            idx -= 1;
+        }
+        idx
+    }
+
     pub(crate) fn selected_text(&self, selection: ScreenSelection) -> Option<String> {
         if self.area.is_empty() {
             return None;
@@ -183,7 +377,10 @@ impl ScreenTextSurface {
         (!text.trim().is_empty()).then_some(text)
     }
 
-    pub(crate) fn paint(&self, buffer: &mut Buffer, selection: ScreenSelection, background: Color) {
+    /// Paints selection using reverse video (`Modifier::REVERSED`), toggling existing
+    /// reverse state while preserving inner foreground/background/bold/italic styling
+    /// (matching `legacy/pi/packages/tui/src/tui-alt-screen.ts`).
+    pub(crate) fn paint(&self, buffer: &mut Buffer, selection: ScreenSelection) {
         if self.area.is_empty() {
             return;
         }
@@ -206,7 +403,12 @@ impl ScreenTextSurface {
                 .min(self.area.right().saturating_sub(1));
             for x in from..=through {
                 if let Some(cell) = buffer.cell_mut((x, y)) {
-                    cell.set_bg(background);
+                    let style = cell.style();
+                    if style.add_modifier.contains(Modifier::REVERSED) {
+                        cell.set_style(style.remove_modifier(Modifier::REVERSED));
+                    } else {
+                        cell.set_style(style.add_modifier(Modifier::REVERSED));
+                    }
                 }
             }
         }
@@ -256,19 +458,40 @@ mod tests {
     }
 
     #[test]
-    fn selection_paint_marks_only_the_selected_terminal_cells() {
+    fn selection_paint_uses_reverse_video_preserving_cell_styles() {
         let area = Rect::new(0, 0, 5, 1);
         let mut buffer = Buffer::empty(area);
-        buffer.set_string(0, 0, "hello", Style::default());
+        buffer.set_string(0, 0, "hello", Style::default().fg(Color::Yellow));
         let surface = ScreenTextSurface::capture(&buffer);
         let selection = ScreenSelection::new(Position::new(1, 0), Position::new(3, 0));
 
-        surface.paint(&mut buffer, selection, Color::Blue);
+        surface.paint(&mut buffer, selection);
 
-        assert_eq!(buffer[(0, 0)].bg, Color::Reset);
+        assert!(!buffer[(0, 0)].modifier.contains(Modifier::REVERSED));
         for x in 1..=3 {
-            assert_eq!(buffer[(x, 0)].bg, Color::Blue);
+            assert!(buffer[(x, 0)].modifier.contains(Modifier::REVERSED));
+            assert_eq!(buffer[(x, 0)].fg, Color::Yellow);
         }
-        assert_eq!(buffer[(4, 0)].bg, Color::Reset);
+        assert!(!buffer[(4, 0)].modifier.contains(Modifier::REVERSED));
+    }
+
+    #[test]
+    fn word_and_line_selection_support_path_joiners_and_full_line() {
+        let area = Rect::new(0, 0, 32, 1);
+        let mut buffer = Buffer::empty(area);
+        buffer.set_string(0, 0, "edit src/tui/view.rs now", Style::default());
+        let surface = ScreenTextSurface::capture(&buffer);
+
+        let word = ScreenSelection::begin_word(&surface, Position::new(10, 0)).expect("word");
+        assert_eq!(
+            surface.selected_text(word).as_deref(),
+            Some("src/tui/view.rs")
+        );
+
+        let line = ScreenSelection::begin_line(&surface, Position::new(10, 0)).expect("line");
+        assert_eq!(
+            surface.selected_text(line).as_deref(),
+            Some("edit src/tui/view.rs now")
+        );
     }
 }

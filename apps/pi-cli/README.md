@@ -84,10 +84,11 @@ Then run these commands inside the TUI:
 /model
 ```
 
-`/login` opens a provider selector. API keys are read without echo; OAuth providers open their
-browser or device flow. Authentication temporarily switches out of the fullscreen UI and returns to
-the current session when complete. The session generation is rebuilt automatically so `/model`
-immediately reflects the new credentials.
+`/login` opens an inline provider selector and runs API-key or OAuth (browser callback, device code,
+or manual code entry) authentication directly inside the TUI editor region without suspending the
+fullscreen interface. API keys are masked as you type, OAuth URLs render as clickable links, and
+device codes can be copied and opened with `Enter`. The session generation is rebuilt automatically
+when login completes so `/model` immediately reflects the new credentials.
 
 Authentication can also be managed before entering the TUI:
 
@@ -405,11 +406,13 @@ Key bindings:
 | `Ctrl+P` / `Ctrl+Shift+P`     | Cycle forward or backward through scoped models                        |
 | `Ctrl+L`                      | Open the model selector                                                |
 | `Up` / `Down`                 | Select a command or browse input history                               |
-| `Tab`                         | Complete the selected command or skill                                 |
+| `Tab` / `@file`               | Complete slash commands, skills, or fuzzy workspace file paths         |
+| `Ctrl+Shift+F`                | Search inside the rendered transcript (`Enter` / `Shift+Enter` step)   |
 | `PageUp` / `PageDown`         | Scroll the transcript                                                  |
+| `Ctrl+Up` / `Ctrl+Down`       | Jump between user/assistant prompt boundaries in fullscreen mode       |
 | `Ctrl+End`                    | Jump back to the latest transcript content                             |
-| Mouse left-click              | Toggle an individual tool, summary, skill, or thinking card            |
-| Mouse drag                    | Select and copy any visible TUI text in fullscreen mode                |
+| Mouse left-click              | Toggle cards, open OSC 8 links, or click scrollbar / jump pill         |
+| Mouse drag / 2x / 3x click    | Select text (char, word, or line) with reverse-video highlight & copy  |
 | `Cmd+C` / `Ctrl+Shift+C`      | Re-copy the selection when the terminal forwards the shortcut          |
 | `Esc`                         | Close a focused view or interrupt active work                          |
 | `Ctrl+C`                      | Close a view, clear the editor, interrupt work, or quit while idle     |
@@ -419,16 +422,29 @@ Key bindings:
 Built-in tool cards render Pi-style status surfaces (`toolPendingBg`, `toolSuccessBg`, `toolErrorBg`):
 `edit` and `hashline_edit` show live previews and word-level inline diffs automatically, while `write`,
 `bash`, `read`, `grep`, `find`, `ls`, `[compaction]`, `[branch]`, and `[skill]` cards support global
-`Ctrl+O` toggling or per-card mouse click expansion. Custom themes in `<agent-dir>/themes/*.json`,
-trusted `<cwd>/.pi/themes/*.json`, and `settings.json` `themes` support Pi's `vars`, token fallbacks,
-and `okhsl(...)` / `oklch(...)` / `#hex` / 256-color values. Custom shortcut overrides can be placed
-in `<agent-dir>/keybindings.json`.
+`Ctrl+O` toggling or per-card mouse click expansion. Assistant and user Markdown supports full theme
+tokens, 2D LaTeX math (`$...$` / `$$...$$`), configurable Mermaid box-drawing (`mermaidMode`: `off` /
+`final` / `streaming`), OSC 8 hyperlinks, and Kitty/iTerm2 inline images (controlled by `showImages`).
+Standard selectors (`/model`, `/resume`, `/tree`, `/settings`, `/scoped-models`, `/trust`, `/login`)
+and standard extension dialogs (`select`/`confirm`/`input`/`editor`) mount inline in the editor region
+framed by `DynamicBorder` while keeping the transcript above and footer below visible.
 
-Fullscreen selection is application-owned because mouse capture is needed for transcript scrolling.
-It covers the complete final frame, including the transcript, startup card, composer, completion
+Themes default to `system`, which adapts to terminal appearance via DEC 2031 live dark/light reports
+and OSC 10/11/4 color probing (falling back cleanly to ANSI 16 when unprobed) and supports custom JSON
+themes with live 250ms file hot-reload in `<agent-dir>/themes/*.json`, trusted
+`<cwd>/.pi/themes/*.json`, and `settings.json` `themes` (`vars`, token fallbacks, `okhsl(...)`,
+`oklch(...)`, `#hex`, and 256-color values). Custom shortcut overrides can be placed in
+`<agent-dir>/keybindings.json`.
+
+Fullscreen mode (`tuiMode: "fullscreen"`) is the default, supports live switching to `regular` in
+`/settings`, replays the final styled transcript on exit (`fullscreenExitOutput: "transcript"`), and
+renders an interactive scrollbar (`fullscreenScrollbar: "auto" | "always" | "hidden"`). Fullscreen
+selection is application-owned because mouse capture is needed for transcript scrolling.
+It covers the complete final frame, including the transcript, startup header, composer, completion
 panel, focused bottom views, project-trust prompt, context panel, and footer. Selection highlighting
-is painted after every widget, and active selection pauses animation ticks so copyable text remains
-stable. Releasing a non-empty drag writes the selected text immediately because terminal emulators
+uses reverse video (`REVERSED`) to preserve underlying colors, and active selection pauses animation
+ticks so copyable text remains stable. Releasing a non-empty drag copies immediately when
+`fullscreenCopyOnSelect` is enabled (showing a top-right `Copied!` flash), because terminal emulators
 commonly consume their native copy shortcuts instead of forwarding them to a fullscreen TUI.
 `Cmd+C` / `Ctrl+Shift+C` remain best-effort re-copy shortcuts for terminals that do forward them.
 `--no-fullscreen` does not capture the mouse and leaves visible-text selection to the terminal.

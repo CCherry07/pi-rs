@@ -11,7 +11,7 @@ use pi_plugin::{
 };
 use ratatui::{
     layout::Rect,
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span},
     widgets::{Block, BorderType, Borders, Padding, Paragraph, Wrap},
 };
@@ -19,9 +19,8 @@ use serde::Serialize;
 use serde_json::value::RawValue;
 
 use super::super::super::{
-    UiPalette,
-    components::{ComposerInput, SelectionList},
-    markdown_theme,
+    components::{ComposerInput, SelectionList, selector_chrome::dynamic_border_line},
+    theme::{FgToken, Theme},
 };
 
 fn raw_json<T: Serialize>(value: &T) -> Arc<RawValue> {
@@ -500,6 +499,7 @@ pub(super) struct TreeRuntime {
     scroll_areas: Vec<(String, Rect)>,
     paint_nodes: Vec<(String, Rect)>,
     custom_mouse_areas: Vec<CustomMouseArea>,
+    cursor_position: Option<ratatui::layout::Position>,
 }
 
 impl TreeRuntime {
@@ -591,7 +591,7 @@ impl TreeRuntime {
                 order.push(node.id.clone());
                 let make = || {
                     let mut list = SelectionList::default();
-                    list.set_highlight_marker("› ");
+                    list.set_highlight_marker("→ ");
                     list.set_rows(options.iter().cloned().map(Line::from).collect());
                     list.select(*initial_selected);
                     Control::Select(Box::new(SelectState {
@@ -975,19 +975,25 @@ impl TreeRuntime {
         }
     }
 
+    pub(super) fn cursor_position(&self) -> Option<ratatui::layout::Position> {
+        self.cursor_position
+    }
+
     pub(super) fn render(
         &mut self,
         node: &UiNode,
         frame: &mut ratatui::Frame<'_>,
         area: Rect,
-        palette: UiPalette,
+        theme: &Theme,
         active: bool,
+        inline_editor: bool,
     ) {
         self.hit_areas.clear();
         self.scroll_areas.clear();
         self.paint_nodes.clear();
         self.custom_mouse_areas.clear();
-        self.draw(node, frame, area, palette, active);
+        self.cursor_position = None;
+        self.draw(node, frame, area, theme, active, inline_editor);
     }
 
     pub(super) fn record_graphics(
@@ -1013,8 +1019,9 @@ impl TreeRuntime {
         node: &UiNode,
         frame: &mut ratatui::Frame<'_>,
         area: Rect,
-        palette: UiPalette,
+        theme: &Theme,
         active: bool,
+        inline_editor: bool,
     ) {
         if area.is_empty() {
             return;
@@ -1050,21 +1057,24 @@ impl TreeRuntime {
                     && *row < area.height
                     && *column < area.width
                 {
-                    let cell = &mut frame.buffer_mut()[(area.x + column, area.y + row)];
+                    let pos = ratatui::layout::Position::new(area.x + column, area.y + row);
+                    let cell = &mut frame.buffer_mut()[(pos.x, pos.y)];
                     cell.set_style(cell.style().add_modifier(Modifier::REVERSED));
+                    self.cursor_position = Some(pos);
                 }
             }
             N::Column { children, gap } => {
                 let mut y = area.y;
                 for child in children {
-                    let height =
-                        measure(child, area.width, palette).min(area.bottom().saturating_sub(y));
+                    let height = measure(child, area.width, theme, inline_editor)
+                        .min(area.bottom().saturating_sub(y));
                     self.draw(
                         child,
                         frame,
                         Rect::new(area.x, y, area.width, height),
-                        palette,
+                        theme,
                         active,
+                        inline_editor,
                     );
                     y = y
                         .saturating_add(height)
@@ -1080,8 +1090,9 @@ impl TreeRuntime {
                         child,
                         frame,
                         Rect::new(x, area.y, width, area.height),
-                        palette,
+                        theme,
                         active,
+                        inline_editor,
                     );
                     x = x
                         .saturating_add(width)
@@ -1090,28 +1101,61 @@ impl TreeRuntime {
                 }
             }
             N::Panel { title, child } => {
-                let block = Block::default()
-                    .borders(Borders::ALL)
-                    .border_type(BorderType::Rounded)
-                    .padding(Padding::uniform(1))
-                    .title(if title.is_empty() {
-                        Line::default()
-                    } else {
-                        Line::from(Span::styled(
-                            format!(" {title} "),
-                            Style::default()
-                                .fg(palette.accent)
-                                .add_modifier(Modifier::BOLD),
-                        ))
-                    })
-                    .border_style(Style::default().fg(Color::DarkGray));
-                let inner = block.inner(area);
-                frame.render_widget(block, area);
-                self.draw(child, frame, inner, palette, active);
+                if !inline_editor {
+                    let block = Block::default()
+                        .borders(Borders::ALL)
+                        .border_type(BorderType::Rounded)
+                        .padding(Padding::uniform(1))
+                        .title(if title.is_empty() {
+                            Line::default()
+                        } else {
+                            Line::from(Span::styled(
+                                format!(" {title} "),
+                                theme.fg(FgToken::Accent).add_modifier(Modifier::BOLD),
+                            ))
+                        })
+                        .border_style(theme.fg(FgToken::Border));
+                    let inner = block.inner(area);
+                    frame.render_widget(block, area);
+                    self.draw(child, frame, inner, theme, active, inline_editor);
+                } else {
+                    // Inline Editor dialog Panel framed by DynamicBorder lines (matching legacy/pi).
+                    let border = dynamic_border_line(area.width, FgToken::Border, theme);
+                    frame.render_widget(
+                        Paragraph::new(border.clone()),
+                        Rect::new(area.x, area.y, area.width, 1),
+                    );
+                    if area.height >= 2 {
+                        frame.render_widget(
+                            Paragraph::new(border),
+                            Rect::new(area.x, area.bottom() - 1, area.width, 1),
+                        );
+                    }
+                    let mut inner_y = area.y.saturating_add(1);
+                    let inner_bottom = area.bottom().saturating_sub(1);
+                    if !title.is_empty() && inner_y < inner_bottom {
+                        frame.render_widget(
+                            Paragraph::new(Line::from(vec![
+                                Span::raw(" "),
+                                Span::styled(
+                                    title.clone(),
+                                    theme.fg(FgToken::Accent).add_modifier(Modifier::BOLD),
+                                ),
+                            ])),
+                            Rect::new(area.x, inner_y, area.width, 1),
+                        );
+                        inner_y = inner_y.saturating_add(2);
+                    }
+                    let inner_height = inner_bottom.saturating_sub(inner_y);
+                    let inner_x = area.x.saturating_add(1).min(area.right());
+                    let inner_width = area.width.saturating_sub(2).max(1).min(area.width);
+                    let inner = Rect::new(inner_x, inner_y, inner_width, inner_height);
+                    self.draw(child, frame, inner, theme, active, inline_editor);
+                }
             }
             N::Scroll { child, .. } => {
                 use ratatui::{Terminal, backend::TestBackend};
-                let content_height = measure(child, area.width, palette).max(1);
+                let content_height = measure(child, area.width, theme, inline_editor).max(1);
                 let Some(Control::Scroll(state)) = self.controls.get_mut(&node.id) else {
                     return;
                 };
@@ -1127,10 +1171,13 @@ impl TreeRuntime {
                     self.paint_nodes.len(),
                     self.custom_mouse_areas.len(),
                 );
+                let prev_cursor = self.cursor_position.take();
                 let mut terminal = Terminal::new(TestBackend::new(area.width, content_height))
                     .expect("memory scroll viewport");
                 terminal
-                    .draw(|inner| self.draw(child, inner, inner.area(), palette, active))
+                    .draw(|inner| {
+                        self.draw(child, inner, inner.area(), theme, active, inline_editor)
+                    })
                     .expect("memory scroll render");
                 for row in 0..area.height.min(content_height.saturating_sub(offset)) {
                     for column in 0..area.width {
@@ -1138,6 +1185,18 @@ impl TreeRuntime {
                             terminal.backend().buffer()[(column, offset + row)].clone();
                     }
                 }
+                self.cursor_position = match self.cursor_position.take() {
+                    Some(inner_pos) => (inner_pos.y >= offset
+                        && inner_pos.y < offset.saturating_add(area.height)
+                        && inner_pos.x < area.width)
+                        .then(|| {
+                            ratatui::layout::Position::new(
+                                area.x.saturating_add(inner_pos.x),
+                                area.y.saturating_add(inner_pos.y - offset),
+                            )
+                        }),
+                    None => prev_cursor,
+                };
                 transform_areas(&mut self.hit_areas, starts.0, area, offset);
                 transform_areas(&mut self.scroll_areas, starts.1, area, offset);
                 let mouse_areas = self
@@ -1177,16 +1236,17 @@ impl TreeRuntime {
                         _ => 1,
                     }
                     .min(area.height);
-                    frame.render_widget(
-                        state.input.widget(),
-                        Rect::new(area.x, area.y, area.width, input_height),
-                    );
+                    let input_rect = Rect::new(area.x, area.y, area.width, input_height);
+                    frame.render_widget(state.input.widget(), input_rect);
+                    if focused {
+                        self.cursor_position = state
+                            .input
+                            .rendered_cursor_position(input_rect, frame.buffer_mut());
+                    }
                     if focused && !state.matches.is_empty() {
-                        state.suggestions.set_highlight_style(
-                            Style::default()
-                                .fg(palette.accent)
-                                .add_modifier(Modifier::BOLD),
-                        );
+                        state
+                            .suggestions
+                            .set_highlight_style(theme.fg(FgToken::Accent));
                         state.suggestions.view(
                             frame,
                             Rect::new(
@@ -1202,30 +1262,25 @@ impl TreeRuntime {
             N::Select { .. } => {
                 self.hit_areas.push((node.id.clone(), area));
                 if let Some(Control::Select(state)) = self.controls.get_mut(&node.id) {
-                    state.list.set_highlight_style(
-                        Style::default()
-                            .fg(palette.accent)
-                            .bg(palette.composer_background.unwrap_or(Color::Reset))
-                            .add_modifier(Modifier::BOLD),
-                    );
+                    state.list.set_highlight_style(theme.fg(FgToken::Accent));
                     state.list.view(frame, area);
                 }
             }
             N::MultiSelect { .. } => {
                 self.hit_areas.push((node.id.clone(), area));
                 if let Some(Control::MultiSelect(state)) = self.controls.get(&node.id) {
-                    draw_multi_select(frame, area, state, palette);
+                    draw_multi_select(frame, area, state, theme);
                 }
             }
             N::Button { text } => {
                 self.hit_areas.push((node.id.clone(), area));
                 let focused = active && self.focused.as_ref() == Some(&node.id);
                 let style = if focused {
-                    Style::default()
-                        .fg(palette.accent)
+                    theme
+                        .fg(FgToken::Accent)
                         .add_modifier(Modifier::BOLD | Modifier::REVERSED)
                 } else {
-                    Style::default().fg(palette.accent)
+                    theme.fg(FgToken::Accent)
                 };
                 frame.render_widget(Paragraph::new(format!("[ {text} ]")).style(style), area);
             }
@@ -1244,7 +1299,7 @@ impl TreeRuntime {
                     self.paint_nodes.push((node.id.clone(), area));
                 }
                 frame.render_widget(
-                    Paragraph::new(lines(node, area.width, palette)).wrap(Wrap { trim: false }),
+                    Paragraph::new(lines(node, area.width, theme)).wrap(Wrap { trim: false }),
                     area,
                 );
             }
@@ -1338,7 +1393,7 @@ fn draw_multi_select(
     frame: &mut ratatui::Frame<'_>,
     area: Rect,
     state: &MultiSelectState,
-    palette: UiPalette,
+    theme: &Theme,
 ) {
     let visible = state.visible_indices();
     let sort_label = state
@@ -1353,9 +1408,7 @@ fn draw_multi_select(
     let mut lines = vec![
         Line::from(Span::styled(
             state.title.clone(),
-            Style::default()
-                .fg(palette.accent)
-                .add_modifier(Modifier::BOLD),
+            theme.fg(FgToken::Accent).add_modifier(Modifier::BOLD),
         )),
         Line::default(),
         Line::from(format!(
@@ -1374,7 +1427,7 @@ fn draw_multi_select(
                 state.options.len(),
                 state.selected.len()
             ),
-            Style::default().fg(Color::DarkGray),
+            theme.fg(FgToken::Muted),
         )),
     ];
     if !state.categories.is_empty() {
@@ -1387,7 +1440,7 @@ fn draw_multi_select(
             .join(" ");
         lines.push(Line::from(Span::styled(
             format!("filters: {categories}"),
-            Style::default().fg(Color::DarkGray),
+            theme.fg(FgToken::Muted),
         )));
     }
     lines.push(Line::default());
@@ -1413,7 +1466,7 @@ fn draw_multi_select(
         for (position, option_index) in visible[start..end].iter().enumerate() {
             let absolute_position = start + position;
             let cursor = if absolute_position == state.cursor {
-                "›"
+                "→"
             } else {
                 " "
             };
@@ -1423,9 +1476,9 @@ fn draw_multi_select(
                 "[ ]"
             };
             let style = if absolute_position == state.cursor {
-                Style::default().add_modifier(Modifier::BOLD)
+                theme.fg(FgToken::Accent)
             } else {
-                Style::default()
+                theme.fg(FgToken::Text)
             };
             lines.push(Line::from(Span::styled(
                 format!("{cursor} {check} {}", state.options[*option_index].label),
@@ -1435,7 +1488,7 @@ fn draw_multi_select(
         if start > 0 || end < visible.len() {
             lines.push(Line::from(Span::styled(
                 format!("Showing {}-{end} of {}", start + 1, visible.len()),
-                Style::default().fg(Color::DarkGray),
+                theme.fg(FgToken::Muted),
             )));
         }
         if let Some(option_index) = visible.get(state.cursor) {
@@ -1466,7 +1519,7 @@ fn draw_multi_select(
             Line::default(),
             Line::from(Span::styled(
                 format!("Confirm {label}: y yes · n no · esc cancel"),
-                Style::default().fg(Color::DarkGray),
+                theme.fg(FgToken::Muted),
             )),
         ]);
     } else if state.focus == MultiSelectFocus::Filters {
@@ -1482,7 +1535,7 @@ fn draw_multi_select(
                 .enumerate()
                 .map(|(index, (id, label))| {
                     let cursor = if index == state.filter_cursor {
-                        "›"
+                        "→"
                     } else {
                         " "
                     };
@@ -1492,7 +1545,7 @@ fn draw_multi_select(
         );
         lines.push(Line::from(Span::styled(
             "space toggle · enter apply · esc cancel",
-            Style::default().fg(Color::DarkGray),
+            theme.fg(FgToken::Muted),
         )));
     } else {
         let actions = state
@@ -1512,34 +1565,37 @@ fn draw_multi_select(
             Line::default(),
             Line::from(Span::styled(
                 "↑↓ move · space select · / search · s sort · f filters · a all · n none · esc close",
-                Style::default().fg(Color::DarkGray),
+                theme.fg(FgToken::Muted),
             )),
-            Line::from(Span::styled(
-                actions,
-                Style::default().fg(Color::DarkGray),
-            )),
+            Line::from(Span::styled(actions, theme.fg(FgToken::Muted))),
         ]);
     }
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
 }
 
-pub(super) fn measure(node: &UiNode, width: u16, palette: UiPalette) -> u16 {
+pub(super) fn measure(node: &UiNode, width: u16, theme: &Theme, inline_editor: bool) -> u16 {
     use UiNodeKind as N;
     let height = match &node.kind {
         N::Custom { lines, .. } => lines.len(),
         N::Column { children, gap } => children
             .iter()
-            .map(|child| usize::from(measure(child, width, palette)))
+            .map(|child| usize::from(measure(child, width, theme, inline_editor)))
             .sum::<usize>()
             .saturating_add(children.len().saturating_sub(1) * usize::from(*gap)),
         N::Row { children, gap } => children
             .iter()
             .zip(row_widths(width, children.len(), *gap))
-            .map(|(child, width)| usize::from(measure(child, width, palette)))
+            .map(|(child, width)| usize::from(measure(child, width, theme, inline_editor)))
             .max()
             .unwrap_or(0),
-        N::Panel { child, .. } => {
-            usize::from(measure(child, width.saturating_sub(4), palette)).saturating_add(4)
+        N::Panel { title, child } => {
+            if !inline_editor {
+                usize::from(measure(child, width.saturating_sub(4), theme, false)).saturating_add(4)
+            } else {
+                let overhead = if title.is_empty() { 2 } else { 4 };
+                usize::from(measure(child, width.saturating_sub(2), theme, true))
+                    .saturating_add(overhead)
+            }
         }
         N::Spacer { height } | N::Image { height, .. } | N::Scroll { height, .. } => {
             usize::from(*height)
@@ -1553,44 +1609,47 @@ pub(super) fn measure(node: &UiNode, width: u16, palette: UiPalette) -> u16 {
         N::Button { .. } | N::Progress { .. } => 1,
         N::Select { options, .. } => options.len().max(1),
         N::MultiSelect { request } => multi_select_height(request),
-        _ => Paragraph::new(lines(node, width, palette))
+        _ => Paragraph::new(lines(node, width, theme))
             .wrap(Wrap { trim: false })
             .line_count(width.max(1)),
     };
     height.min(usize::from(u16::MAX)) as u16
 }
 
-fn tone_style(tone: UiTone, palette: UiPalette) -> Style {
+fn tone_style(tone: UiTone, theme: &Theme) -> Style {
     match tone {
-        UiTone::Default => Style::default(),
-        UiTone::Accent => Style::default().fg(palette.accent),
-        UiTone::Muted => Style::default().fg(Color::DarkGray),
-        UiTone::Success => Style::default().fg(Color::Green),
-        UiTone::Warning => Style::default().fg(Color::Yellow),
-        UiTone::Error => Style::default().fg(Color::Red),
+        UiTone::Default => theme.fg(FgToken::Text),
+        UiTone::Accent => theme.fg(FgToken::Accent),
+        UiTone::Muted => theme.fg(FgToken::Muted),
+        UiTone::Success => theme.fg(FgToken::Success),
+        UiTone::Warning => theme.fg(FgToken::Warning),
+        UiTone::Error => theme.fg(FgToken::Error),
     }
 }
 
-fn lines(node: &UiNode, _width: u16, palette: UiPalette) -> Vec<Line<'static>> {
+fn lines(node: &UiNode, _width: u16, theme: &Theme) -> Vec<Line<'static>> {
     match &node.kind {
         UiNodeKind::Custom { lines, .. } => super::custom::lines(lines),
         UiNodeKind::Text { text, tone } => text
             .split('\n')
-            .map(|line| Line::from(Span::styled(line.to_owned(), tone_style(*tone, palette))))
+            .map(|line| Line::from(Span::styled(line.to_owned(), tone_style(*tone, theme))))
             .collect(),
         UiNodeKind::Link { text, .. } => vec![Line::from(Span::styled(
             text.clone(),
-            Style::default()
-                .fg(palette.accent)
-                .add_modifier(Modifier::UNDERLINED),
+            theme.fg(FgToken::MdLink).add_modifier(Modifier::UNDERLINED),
         ))],
         UiNodeKind::Markdown { text } => {
-            crate::markdown::render(text, false, markdown_theme(palette.terminal_appearance)).lines
+            crate::markdown::render(
+                text,
+                false,
+                crate::markdown::MarkdownTheme::from_theme(theme),
+            )
+            .lines
         }
         UiNodeKind::Spacer { height } => (0..*height).map(|_| Line::default()).collect(),
         UiNodeKind::Progress { text } => vec![Line::from(Span::styled(
             format!("◌ {text}"),
-            Style::default().fg(palette.accent),
+            theme.fg(FgToken::Accent),
         ))],
         UiNodeKind::Image { alt, .. } => vec![Line::from(alt.clone())],
         _ => Vec::new(),
@@ -1598,11 +1657,11 @@ fn lines(node: &UiNode, _width: u16, palette: UiPalette) -> Vec<Line<'static>> {
 }
 
 /// Transcript rendering uses exactly the same component layout and paint implementation as slots.
-pub(super) fn render_lines(root: &UiNode, width: u16, palette: UiPalette) -> Vec<Line<'static>> {
+pub(super) fn render_lines(root: &UiNode, width: u16, theme: &Theme) -> Vec<Line<'static>> {
     use unicode_width::UnicodeWidthStr;
-    let (_runtime, terminal) = rasterize(root, width, palette);
+    let (_runtime, terminal) = rasterize(root, width, theme);
     let width = width.max(1);
-    let height = measure(root, width, palette).max(1);
+    let height = measure(root, width, theme, false).max(1);
     let buffer = terminal.backend().buffer();
     (0..height)
         .map(|y| {
@@ -1624,19 +1683,19 @@ pub(super) fn render_lines(root: &UiNode, width: u16, palette: UiPalette) -> Vec
 fn rasterize(
     root: &UiNode,
     width: u16,
-    palette: UiPalette,
+    theme: &Theme,
 ) -> (
     TreeRuntime,
     ratatui::Terminal<ratatui::backend::TestBackend>,
 ) {
     use ratatui::{Terminal, backend::TestBackend};
     let width = width.max(1);
-    let height = measure(root, width, palette).max(1);
+    let height = measure(root, width, theme, false).max(1);
     let mut runtime = TreeRuntime::default();
     runtime.reconcile(root);
     let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("memory terminal");
     terminal
-        .draw(|frame| runtime.render(root, frame, frame.area(), palette, false))
+        .draw(|frame| runtime.render(root, frame, frame.area(), theme, false, false))
         .expect("memory terminal draw");
     (runtime, terminal)
 }
@@ -1646,10 +1705,10 @@ fn rasterize(
 pub(super) fn visit_paint_nodes(
     node: &UiNode,
     width: u16,
-    palette: UiPalette,
+    theme: &Theme,
     visit: &mut impl FnMut(&UiNode, Rect),
 ) {
-    let (runtime, _terminal) = rasterize(node, width, palette);
+    let (runtime, _terminal) = rasterize(node, width, theme);
     for (id, area) in &runtime.paint_nodes {
         if let Some(node) = find_node(node, id) {
             visit(node, *area);
@@ -1692,21 +1751,21 @@ mod tests {
             "cursor": [1, 2]
         }))
         .unwrap();
-        let palette = UiPalette::from_background(None);
+        let theme = Theme::builtin_dark();
         let mut tree = TreeRuntime::default();
         tree.reconcile(&root);
         let mut terminal = Terminal::new(TestBackend::new(12, 5)).unwrap();
         let area = Rect::new(2, 1, 6, 2);
         terminal
-            .draw(|frame| tree.render(&root, frame, area, palette, true))
+            .draw(|frame| tree.render(&root, frame, area, &theme, true, false))
             .unwrap();
         let buffer = terminal.backend().buffer();
-        assert_eq!(measure(&root, area.width, palette), 2);
+        assert_eq!(measure(&root, area.width, &theme, false), 2);
         assert_eq!(buffer[(2, 1)].symbol(), "a");
         assert_eq!(buffer[(7, 1)].symbol(), "f");
         assert_eq!(buffer[(8, 1)].symbol(), " ");
         assert_eq!(buffer[(2, 2)].symbol(), "你");
-        assert_eq!(buffer[(2, 1)].fg, Color::Indexed(1));
+        assert_eq!(buffer[(2, 1)].fg, ratatui::style::Color::Indexed(1));
         assert!(buffer[(4, 2)].modifier.contains(Modifier::REVERSED));
         let (consumed, event) = tree.input(
             &root,
@@ -1764,11 +1823,11 @@ mod tests {
         );
         let mut tree = TreeRuntime::default();
         tree.reconcile(&root);
-        let palette = UiPalette::from_background(None);
+        let theme = Theme::builtin_dark();
         let mut terminal = Terminal::new(TestBackend::new(12, 8)).unwrap();
         let area = Rect::new(2, 3, 8, 2);
         terminal
-            .draw(|frame| tree.render(&root, frame, area, palette, true))
+            .draw(|frame| tree.render(&root, frame, area, &theme, true, false))
             .unwrap();
         assert!(
             tree.paint_nodes.is_empty(),
@@ -1779,7 +1838,7 @@ mod tests {
             &Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
         );
         terminal
-            .draw(|frame| tree.render(&root, frame, area, palette, true))
+            .draw(|frame| tree.render(&root, frame, area, &theme, true, false))
             .unwrap();
         assert_eq!(
             tree.paint_nodes,
@@ -1790,7 +1849,7 @@ mod tests {
             &Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
         );
         terminal
-            .draw(|frame| tree.render(&root, frame, area, palette, true))
+            .draw(|frame| tree.render(&root, frame, area, &theme, true, false))
             .unwrap();
         assert_eq!(
             tree.paint_nodes,

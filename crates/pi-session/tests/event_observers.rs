@@ -25,9 +25,8 @@ async fn session(turns: Vec<ScriptedTurn>) -> (tempfile::TempDir, Arc<AgentSessi
         })
         .build()
         .unwrap();
-    let mut options = AgentSessionOptions::default();
-    options.in_memory = true;
-    let session = AgentSession::create(runtime, directory.path().join("memory.jsonl"), options)
+    let options = AgentSessionOptions::default();
+    let session = AgentSession::create_ephemeral(runtime, options)
         .await
         .unwrap();
     (directory, session)

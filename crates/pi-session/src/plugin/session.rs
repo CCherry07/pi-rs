@@ -175,10 +175,7 @@ impl SessionContextAccess for PiPluginContext {
 
     fn session_file(&self) -> Result<Option<PathBuf>, PluginContextError> {
         let session = self.session()?;
-        Ok(session
-            .store()
-            .is_materialized()
-            .then(|| session.store().path().to_path_buf()))
+        Ok(session.store().materialized_file_path())
     }
 
     fn session_path(&self) -> Result<PathBuf, PluginContextError> {

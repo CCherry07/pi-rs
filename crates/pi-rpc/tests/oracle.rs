@@ -21,9 +21,8 @@ async fn tool_event_results_preserve_legacy_structured_content() {
         })
         .build()
         .unwrap();
-    let mut options = AgentSessionOptions::default();
-    options.in_memory = true;
-    let session = AgentSession::create(runtime, directory.path().join("session.jsonl"), options)
+    let options = AgentSessionOptions::default();
+    let session = AgentSession::create_ephemeral(runtime, options)
         .await
         .unwrap();
     let corpus: Value =

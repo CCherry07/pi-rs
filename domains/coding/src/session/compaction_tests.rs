@@ -1,12 +1,13 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use pi::runtime as pi_runtime;
+use pi::session::{
+    self as pi_session, AgentMessage, CompactionEntry, CompactionPreparation, CompactionSettings,
+    FileOperations, SessionCompactionPolicy, SessionEntry, SharedSessionRecord,
+};
 use pi_core::{
     AssistantMessage, ContentBlock, Message, ModelId, ProviderId, StopReason, ToolCall, Usage,
-};
-use pi_session::{
-    AgentMessage, CompactionEntry, CompactionPreparation, CompactionSettings, FileOperations,
-    SessionCompactionPolicy, SessionEntry, SharedSessionRecord,
 };
 use serde_json::{Value, json};
 
@@ -359,7 +360,7 @@ fn coding_compaction_tracks_nested_calls_and_ignores_empty_paths() {
 
 #[tokio::test]
 async fn current_oracle_live_summary_requests_match_initial_split_and_incremental_prompts() {
-    use pi_agent::AgentOptions;
+    use pi::runtime::AgentOptions;
     use pi_session::{AgentSession, AgentSessionOptions, SessionHeader, SessionStore};
     use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 
@@ -446,7 +447,7 @@ async fn current_oracle_live_summary_requests_match_initial_split_and_incrementa
 
 #[tokio::test]
 async fn branch_metadata_includes_first_over_budget_tool_call_but_not_its_prompt() {
-    use pi_agent::AgentOptions;
+    use pi::runtime::AgentOptions;
     use pi_session::{AgentSession, AgentSessionOptions, SessionHeader, SessionStore};
     use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 
@@ -529,9 +530,9 @@ async fn branch_metadata_includes_first_over_budget_tool_call_but_not_its_prompt
 
 #[tokio::test]
 async fn coding_branch_summary_uses_file_tracking_and_the_legacy_wrapper() {
-    use pi_agent::AgentOptions;
+    use pi::runtime::AgentOptions;
+    use pi::runtime::PiRuntime;
     use pi_core::WorkspaceSpec;
-    use pi_runtime::PiRuntime;
     use pi_session::{AgentSession, AgentSessionOptions};
     use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 
@@ -604,9 +605,9 @@ async fn coding_branch_summary_uses_file_tracking_and_the_legacy_wrapper() {
 
 #[tokio::test]
 async fn coding_session_configuration_preserves_file_metadata_in_compaction() {
-    use pi_agent::AgentOptions;
+    use pi::runtime::AgentOptions;
+    use pi::runtime::PiRuntime;
     use pi_core::WorkspaceSpec;
-    use pi_runtime::PiRuntime;
     use pi_session::{AgentSession, InitialModelRequest};
     use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 

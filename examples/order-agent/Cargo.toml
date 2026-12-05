@@ -7,11 +7,10 @@ license.workspace = true
 publish = false
 
 [dependencies]
-async-trait.workspace = true
+pi.workspace = true
 pi-core.workspace = true
-pi-plugin.workspace = true
-pi-sdk.workspace = true
 pi-test-support.workspace = true
+schemars.workspace = true
+serde.workspace = true
 serde_json.workspace = true
-tempfile = "3.21.0"
 tokio.workspace = true

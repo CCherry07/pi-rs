@@ -136,6 +136,22 @@ impl AnthropicPlugin {
         }
     }
 
+    pub fn new_isolated_with_transport(
+        stored: Option<(&str, bool)>,
+        transport: Arc<dyn HttpTransport>,
+    ) -> Self {
+        let credential = stored.map(|(secret, oauth)| {
+            if oauth {
+                AnthropicCredential::ClaudeCodeOAuth(secret.to_string())
+            } else {
+                AnthropicCredential::ApiKey(secret.to_string())
+            }
+        });
+        Self {
+            provider: Arc::new(AnthropicProvider::with_transport(credential, transport)),
+        }
+    }
+
     pub fn with_api_key(api_key: impl Into<String>) -> Self {
         Self::with_api_key_and_transport(api_key, Arc::new(ReqwestTransport::new()))
     }

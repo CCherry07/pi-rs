@@ -15,9 +15,9 @@ The Coding composition only supplies the resolved trust decision and prepares/re
 callers managing MCP files use `pi_plugin_mcp::McpLibrary` directly.
 
 ```rust
+use pi::CreateSessionOptions;
+use pi_coding::{Config, Pi};
 use pi_plugin::PresentationMode;
-use pi_coding::{Pi, Config};
-use pi_session::CreateSessionOptions;
 
 let config = Config::new(cwd, agent_dir);
 let pi = Pi::builder(config)
@@ -30,20 +30,26 @@ let session = pi.sessions()
 
 ## Internal responsibilities
 
-- `host`: product entry points (`Pi`, `Config`), runtime feature ceilings and `/features`,
-  project trust policy/persistence (`host::trust`), and pure settings-to-domain option
+- `host`: product entry points (`Pi`, `Config`) backed by `pi::AgentHarness::from_factory`,
+  disk-to-SDK injection (`host::disk_bridge` loading `models.json`, `models-store.json`,
+  `workspace.json`, `~/.codex`, `.pi/mcp.json`, and process env), runtime feature ceilings and
+  `/features`, project trust policy/persistence (`host::trust`), and pure settings-to-domain option
   adapters (`GenerationSettings`).
-- `auth`: locked `auth.json` storage, canonical provider environment resolution, OAuth token
-  refresh, JavaScript extension OAuth hooks, and non-session auth inspection (`check_auth`).
-- `providers`: built-in provider registration, live OpenRouter/Radius catalog refresh, and
-  dynamic extension provider overlays.
-- `mcp`: MCP client credential snapshots, session-keyed transport supervision, dynamic MCP
-  server mutations, and generation-scoped MCP plugin preparation.
-- `prompt`: system-prompt section rendering, project context (`AGENTS.md`/`CLAUDE.md`) and
-  append-prompt discovery, and workspace prompt hooks.
-- `generation`: candidate generation orchestration (`ProductSessionFactory`), staged product
-  activation/rollback, declarative built-in tool/feature composition, runtime inventory
-  labels, and multimodal tool-result image conversion.
+- `auth`: locked `auth.json` implementation of `pi::CredentialRepository` (`file_store`),
+  JavaScript extension OAuth hooks (`js_oauth`), and Coding settings-aware `check_auth` adapter
+  over `pi::providers::catalog`.
+- `plugins/` (subcrates): Coding-specific plugins including `pi-plugin-workspace` (`WorkspacePlugin`
+  supporting `<agent_dir>/workspace.json` named presets, trusted `<cwd>/.pi/workspace.json`,
+  `--workspace` / `--add-dir`, `/workspace`, symlink-safe `confineToRoots`, and tiered SDK toolsets),
+  local filesystem/shell tools (`read`, `write`, `edit`, `hashline-edit`, `grep`, `find`, `ls`,
+  `bash`, `powershell`), `codemode`, `memory-hermes`, `schedule`, and `session-transfer`.
+- `prompt`: system-prompt section rendering, project context (`AGENTS.md`/`CLAUDE.md`), and
+  append-prompt discovery.
+- `generation`: candidate generation orchestration (`ProductSessionFactory`) assembling candidate
+  generations via `pi::GenerationBuilder`, staged product activation/rollback, declarative built-in
+  tool/feature composition, and runtime inventory labels; built-in LLM catalog registration, MCP
+  session supervision, and tool-image normalization live in domain-neutral `pi-provider-catalog`,
+  `pi-plugin-mcp-session`, and `pi-plugin-tool-images`.
 - `session`: Coding local shell execution (`CodingShellExecutor`) and summary compaction
   policy (`CodingCompactionPolicy`).
 
@@ -138,8 +144,9 @@ is the separate authoring interface for native plugins.
 
 ## Framework integration
 
-Use `pi-sdk::AgentHarness` for explicit domain-neutral embedding and this crate for the complete
-Coding product. Project values remain in `pi_sdk::projects` (also re-exported here).
+Use `pi` (`pi::Agent` / `pi::AgentHarness`) for pure programmable, domain-neutral agent embedding
+and this crate (which itself composes `Pi` and `ProductSessionFactory` directly on `pi::AgentHarness`
+and `pi::GenerationBuilder`) for the complete Coding product.
 Both entry points share `SessionGenerationFactory`, `MultiSessionManager`, the v4 journal and
 the unified plugin lifecycle.
 

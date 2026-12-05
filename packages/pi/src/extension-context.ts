@@ -107,6 +107,8 @@ function createInactiveExtensionUI(
     setWidget: noOp,
     setFooter: noOp,
     setHeader: noOp,
+    setEditorComponent: noOp,
+    getEditorComponent: () => undefined,
     setTitle: noOp,
     setTheme: noOp,
     setProgress: noOp,
@@ -223,6 +225,34 @@ export function createExtensionContext(
     getApiKeyForProvider: async provider => {
       if (!options.nativeContext) return undefined
       return request({ type: 'getApiKeyForProvider', provider }, optionalStringSchema)
+    },
+    getApiKeyAndHeaders: async model => {
+      const provider = typeof model?.provider === 'string' ? model.provider : ''
+      if (!provider) return { ok: false, error: 'Model is missing provider' }
+      const headers: Record<string, string> = {}
+      if (isRecord(model.headers)) {
+        for (const [key, value] of Object.entries(model.headers)) {
+          if (typeof value === 'string') headers[key] = value
+        }
+      }
+      try {
+        const apiKey = options.nativeContext
+          ? await request({ type: 'getApiKeyForProvider', provider }, optionalStringSchema)
+          : undefined
+        if (model.authHeader === true && !apiKey) {
+          return { ok: false, error: `No API key found for "${provider}"` }
+        }
+        return {
+          ok: true,
+          ...(apiKey ? { apiKey } : {}),
+          ...(Object.keys(headers).length > 0 ? { headers } : {}),
+        }
+      } catch (error) {
+        return {
+          ok: false,
+          error: error instanceof Error ? error.message : String(error),
+        }
+      }
     },
     refreshModels: async provider => {
       if (!options.nativeContext) return undefined

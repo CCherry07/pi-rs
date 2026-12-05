@@ -627,7 +627,11 @@ Type `/` and use the arrow keys to select a command; press `Tab` to complete it.
 | Directory                                  | Responsibility                                                                                 |
 | ------------------------------------------ | ---------------------------------------------------------------------------------------------- |
 | `apps/pi-cli`                              | CLI, TUI, and terminal lifecycle Adapter                                                       |
-| `crates/pi-sdk`                            | Explicit domain-neutral agent embedding and shared Project definitions                         |
+| `crates/pi`                                | Single-crate Rig-style programmable SDK (`providers::*`, `#[pi::tool]`, `Agent`, `AgentHarness`) |
+| `crates/pi-provider`                       | Vendor-neutral HTTP/SSE transport, `CredentialRepository`, and single-flight OAuth refresh     |
+| `plugins/providers/pi-provider-catalog`    | Domain-neutral built-in LLM catalog, routing, live refresh, and auth readiness                 |
+| `plugins/features/pi-plugin-mcp-session`   | Session-scoped MCP supervision, credential baselines, and dynamic server overlays              |
+| `plugins/features/pi-plugin-tool-images`   | Multimodal tool-result image conversion and model-profile resizing                             |
 | `domains/coding`                           | Coding defaults, resources, providers/tools and product generation assembly                    |
 | `crates/pi-eval`                           | Domain-neutral eval execution, grading, artifacts and comparisons                              |
 | `domains/coding/eval`                      | Coding eval configuration and isolated product preparation (`pi-coding-eval`)                  |
@@ -652,9 +656,8 @@ Type `/` and use the arrow keys to select a command; press `Tab` to complete it.
 | `crates/pi-js-package-manager`             | Pi-compatible JS/TS discovery and local/npm/git package management                             |
 | `crates/pi-js-plugin` / `bindings/pi-napi` | Typed JS lifecycle adapters and the Node/NAPI boundary                                         |
 | `packages/pi`                              | Node launcher, Pi extension discovery, Jiti loader, and callback generations                   |
-| `plugins/`                                 | Prompt/skill features, provider catalog, and independent production tool plugins               |
-| `plugins/features/pi-plugin-memory-hermes` | Persistent memory, background learning, and scoped skill curation                              |
-| `plugins/features/pi-plugin-schedule`      | Persistent scheduled prompts and isolated-session dispatch                                     |
+| `plugins/`                                 | Cross-domain LLM providers (`providers/*`) and generic agent features (`skills`, `prompts`, `subagents`, `mcp`) |
+| `domains/coding/plugins/`                  | Coding-specific plugins (`workspace`/Projects, filesystem/shell tools, `codemode`, `memory-hermes`, `schedule`, `session-transfer`) |
 | `legacy/pi`                                | Current TypeScript Pi behavioral oracle                                                        |
 | `e2e`                                      | In-process runtime acceptance and example projects                                             |
 

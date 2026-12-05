@@ -1,0 +1,59 @@
+[package]
+name = "pi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+default = [
+    "anthropic",
+    "openai",
+    "google",
+    "openrouter",
+    "catalog",
+    "skills",
+    "prompts",
+    "subagents",
+    "tool-images",
+]
+anthropic = ["dep:pi-plugin-anthropic"]
+openai = ["dep:pi-plugin-openai"]
+google = ["dep:pi-plugin-google"]
+openrouter = ["dep:pi-plugin-openrouter"]
+catalog = ["dep:pi-provider-catalog"]
+skills = ["dep:pi-plugin-skills"]
+prompts = ["dep:pi-plugin-prompts"]
+subagents = ["dep:pi-plugin-subagents"]
+tool-images = ["dep:pi-plugin-tool-images"]
+
+[dependencies]
+async-trait.workspace = true
+pi-agent.workspace = true
+pi-core.workspace = true
+pi-macros = { path = "../pi-macros" }
+pi-plugin.workspace = true
+pi-plugin-anthropic = { workspace = true, optional = true }
+pi-plugin-google = { workspace = true, optional = true }
+pi-plugin-openai = { workspace = true, optional = true }
+pi-plugin-openrouter = { workspace = true, optional = true }
+pi-plugin-prompts = { workspace = true, optional = true }
+pi-plugin-skills = { workspace = true, optional = true }
+pi-plugin-subagents = { workspace = true, optional = true }
+pi-plugin-tool-images = { workspace = true, optional = true }
+pi-provider.workspace = true
+pi-provider-catalog = { workspace = true, optional = true }
+pi-runtime.workspace = true
+pi-session.workspace = true
+pi-telemetry.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+axum = "0.8"
+pi-test-support.workspace = true
+tempfile = "3.21.0"
+tokio.workspace = true

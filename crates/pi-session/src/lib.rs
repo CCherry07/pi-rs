@@ -51,7 +51,7 @@ pub use runtime::events::{
 
 pub use management::{
     CreateSessionOptions, MultiSessionManager, MultiSessionManagerError, OpenSessionOptions,
-    PiSession, SessionSource, WeakPiSession,
+    PiSession, SessionBackendFactory, SessionPersistenceConfig, SessionSource, WeakPiSession,
 };
 pub use pi_plugin::{ForkPosition, NoticeLevel};
 pub use plugin::{
@@ -73,8 +73,8 @@ pub use runtime::{
     AutoRetrySettings, CompactionSettingsResolver, GenerationFreshness, InitialModelRequest,
     InitialModelResolveError, InitialModelSelection, ModelCycleResult, ModelSwitchPolicy,
     RestoredSessionConfiguration, RestoredToolSelection, SessionRuntimeInventory, SessionSetting,
-    SessionSettingsWriter, ToolSelectionAvailability, resolve_model_scope,
-    validate_initial_model_scope,
+    SessionSettingsWriter, StartupResourceDiagnostic, StartupResourceEntry,
+    ToolSelectionAvailability, resolve_model_scope, validate_initial_model_scope,
 };
 
 pub(crate) use pi_utils::time::unix_timestamp_ms as now_ms;

@@ -1,15 +1,11 @@
-//! Product credential storage, environment precedence, OAuth refresh, and readiness checks.
+//! Coding-product disk credential store (`auth.json`), JavaScript OAuth extensions,
+//! and settings-aware auth readiness wrapper.
 
 mod check;
+mod file_store;
 mod js_oauth;
-mod provider_env;
-mod source;
-mod store;
 
-pub use check::{
-    AuthCheckOptions, AuthCheckResult, AuthCheckStatus, check_auth, pkce_s256_challenge,
-};
+pub use check::check_auth;
+pub(crate) use file_store::FileCredentialRepository;
+pub use file_store::{modify_credentials, read_credentials, read_stored_credential};
 pub(crate) use js_oauth::{CodingProviderAuthAccess, JsOAuthCredentialSource};
-pub(crate) use source::{CredentialPrecedence, StoredCredentialSource};
-pub(crate) use store::raw_metadata;
-pub use store::{StoredCredential, modify_credentials, read_credentials, read_stored_credential};

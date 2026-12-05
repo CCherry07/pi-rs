@@ -86,6 +86,7 @@ pub struct ListItem {
 enum InlinePiece {
     Run(InlineRun),
     Image { url: String, alt: String },
+    DisplayMath { source: String },
 }
 
 /// A markdown block. Containers nest.
@@ -100,6 +101,10 @@ pub enum Block {
     Image {
         url: String,
         alt: String,
+    },
+    /// A display math block (`$$...$$`).
+    Math {
+        source: String,
     },
     Heading {
         level: u8,
@@ -482,6 +487,14 @@ fn pieces_into_blocks(pieces: Vec<InlinePiece>) -> Vec<Block> {
                 }
                 blocks.push(Block::Image { url, alt });
             }
+            InlinePiece::DisplayMath { source } => {
+                if !runs.is_empty() {
+                    blocks.push(Block::Paragraph {
+                        runs: std::mem::take(&mut runs),
+                    });
+                }
+                blocks.push(Block::Math { source });
+            }
         }
     }
     if !runs.is_empty() {
@@ -498,6 +511,13 @@ fn pieces_into_runs(pieces: Vec<InlinePiece>) -> Vec<InlineRun> {
             .map(|piece| match piece {
                 InlinePiece::Run(run) => run,
                 InlinePiece::Image { alt, .. } => InlineRun::plain(alt),
+                InlinePiece::DisplayMath { source } => InlineRun {
+                    text: source,
+                    style: InlineStyle {
+                        math: true,
+                        ..InlineStyle::default()
+                    },
+                },
             })
             .collect(),
     )
@@ -585,12 +605,17 @@ fn parse_inline_event(cursor: &mut Cursor, pieces: &mut Vec<InlinePiece>, style:
             text: if checked { "[x] " } else { "[ ] " }.to_owned(),
             style: style.clone(),
         }),
-        Event::InlineMath(text) | Event::DisplayMath(text) => {
+        Event::InlineMath(text) => {
             let mut style = style.clone();
             style.math = true;
             push_run(InlineRun {
                 text: text.to_string(),
                 style,
+            });
+        }
+        Event::DisplayMath(text) => {
+            pieces.push(InlinePiece::DisplayMath {
+                source: text.to_string(),
             });
         }
         Event::End(_) | Event::Rule => {}

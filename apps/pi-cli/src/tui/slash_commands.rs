@@ -287,18 +287,18 @@ pub(in crate::tui) fn selected_command(app: &App) -> Option<CommandSuggestion> {
 }
 
 pub(in crate::tui) fn complete_selected_command(app: &mut App) -> bool {
-    let Some(suggestion) = selected_command(app) else {
-        return false;
-    };
-    let mut input = suggestion.invocation;
-    if suggestion.argument_hint.is_some() {
-        input.push(' ');
+    if let Some(suggestion) = selected_command(app) {
+        let mut input = suggestion.invocation;
+        if suggestion.argument_hint.is_some() {
+            input.push(' ');
+        }
+        app.input.set_text(input);
+        app.dismissed_completion = None;
+        app.input_history.reset_navigation();
+        app.command_palette.get_mut().reset();
+        return true;
     }
-    app.input.set_text(input);
-    app.dismissed_completion = None;
-    app.input_history.reset_navigation();
-    app.command_palette.get_mut().reset();
-    true
+    complete_file_path_in_input(app)
 }
 
 pub(in crate::tui) fn complete_selected_command_for_enter(app: &mut App) -> bool {
@@ -348,10 +348,216 @@ pub(in crate::tui) fn resume_query(input: &str) -> Option<&str> {
     }
 }
 
+pub(in crate::tui) fn at_file_query(input: &str) -> Option<(&str, &str)> {
+    // Match trailing `@<token>` separated by start-of-string or whitespace.
+    if input.ends_with(char::is_whitespace) {
+        return None;
+    }
+    let token_start = input
+        .rfind(char::is_whitespace)
+        .map(|idx| idx + 1)
+        .unwrap_or(0);
+    let token = &input[token_start..];
+    let query = token.strip_prefix('@')?;
+    Some((&input[..token_start], query))
+}
+
+fn at_file_suggestions(cwd: &str, prefix: &str, query: &str) -> Vec<CommandSuggestion> {
+    let root = std::path::Path::new(cwd);
+    if !root.is_dir() {
+        return Vec::new();
+    }
+    let include_hidden = query.starts_with('.');
+    let query_lower = query.to_ascii_lowercase();
+    let mut candidates: Vec<(i32, String, bool)> = Vec::new();
+    collect_workspace_files(root, root, 0, include_hidden, &query_lower, &mut candidates);
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    candidates.truncate(30);
+    candidates
+        .into_iter()
+        .map(|(_, rel, is_dir)| {
+            let suffix = if is_dir { "/" } else { "" };
+            let display = format!("{rel}{suffix}");
+            let needs_quotes = display.contains(' ');
+            let completed = if needs_quotes {
+                format!("{prefix}@\"{display}\" ")
+            } else {
+                format!("{prefix}@{display} ")
+            };
+            CommandSuggestion {
+                invocation: completed,
+                label: Some(display),
+                description: if is_dir {
+                    "directory".to_string()
+                } else {
+                    String::new()
+                },
+                argument_hint: None,
+                apply_on_enter: false,
+            }
+        })
+        .collect()
+}
+
+fn collect_workspace_files(
+    root: &std::path::Path,
+    dir: &std::path::Path,
+    depth: usize,
+    include_hidden: bool,
+    query_lower: &str,
+    out: &mut Vec<(i32, String, bool)>,
+) {
+    const MAX_DEPTH: usize = 5;
+    const MAX_SCANNED: usize = 400;
+    if depth > MAX_DEPTH || out.len() >= MAX_SCANNED {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if out.len() >= MAX_SCANNED {
+            break;
+        }
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if matches!(
+            name_str.as_ref(),
+            ".git" | "node_modules" | "target" | ".next" | "dist"
+        ) {
+            continue;
+        }
+        if !include_hidden && name_str.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let is_dir = path.is_dir();
+        if let Ok(rel) = path.strip_prefix(root) {
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            if let Some(score) = fuzzy_path_score(&rel_str, query_lower) {
+                out.push((score, rel_str, is_dir));
+            }
+        }
+        if is_dir {
+            collect_workspace_files(root, &path, depth + 1, include_hidden, query_lower, out);
+        }
+    }
+}
+
+fn fuzzy_path_score(candidate: &str, query_lower: &str) -> Option<i32> {
+    if query_lower.is_empty() {
+        return Some(100 - candidate.matches('/').count() as i32 * 5);
+    }
+    let cand_lower = candidate.to_ascii_lowercase();
+    if let Some(pos) = cand_lower.find(query_lower) {
+        let filename_bonus = candidate
+            .rsplit('/')
+            .next()
+            .is_some_and(|name| name.to_ascii_lowercase().starts_with(query_lower));
+        return Some(200 - pos as i32 + if filename_bonus { 50 } else { 0 });
+    }
+    // Subsequence fuzzy match
+    let mut qi = query_lower.chars().peekable();
+    let mut score = 50i32;
+    for ch in cand_lower.chars() {
+        if qi.peek() == Some(&ch) {
+            qi.next();
+            score += 4;
+        }
+    }
+    qi.peek()
+        .is_none()
+        .then_some(score - candidate.len() as i32)
+}
+
+fn complete_file_path_in_input(app: &mut App) -> bool {
+    let input = app.input.text();
+    if input.is_empty() || input.ends_with(char::is_whitespace) {
+        return false;
+    }
+    let token_start = input
+        .rfind(char::is_whitespace)
+        .map(|idx| idx + 1)
+        .unwrap_or(0);
+    let token = &input[token_start..];
+    if !(token.contains('/') || token.starts_with('.') || token.starts_with('~')) {
+        return false;
+    }
+    let expanded = if let Some(rest) = token.strip_prefix("~/")
+        && let Ok(home) = std::env::var("HOME")
+    {
+        std::path::PathBuf::from(home).join(rest)
+    } else if std::path::Path::new(token).is_absolute() {
+        std::path::PathBuf::from(token)
+    } else {
+        std::path::Path::new(&app.cwd).join(token)
+    };
+    let (dir, partial) = if token.ends_with('/') {
+        (expanded.as_path(), "")
+    } else {
+        (
+            expanded
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new(".")),
+            expanded
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default(),
+        )
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    let mut matches: Vec<(String, bool)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !partial.starts_with('.') && name.starts_with('.') {
+                return None;
+            }
+            name.starts_with(partial)
+                .then(|| (name, entry.path().is_dir()))
+        })
+        .collect();
+    matches.sort_by(|a, b| a.0.cmp(&b.0));
+    let Some((first_name, is_dir)) = matches.first() else {
+        return false;
+    };
+    let dir_prefix = match token.rfind('/') {
+        Some(idx) => &token[..=idx],
+        None => "",
+    };
+    let completed = if matches.len() == 1 {
+        let suffix = if *is_dir { "/" } else { " " };
+        format!("{}{dir_prefix}{first_name}{suffix}", &input[..token_start])
+    } else {
+        // Common prefix among matches
+        let mut common = first_name.clone();
+        for (other, _) in &matches[1..] {
+            let shared_len = common
+                .chars()
+                .zip(other.chars())
+                .take_while(|(a, b)| a == b)
+                .map(|(ch, _)| ch.len_utf8())
+                .sum();
+            common.truncate(shared_len);
+        }
+        if common.len() <= partial.len() {
+            return false;
+        }
+        format!("{}{dir_prefix}{common}", &input[..token_start])
+    };
+    app.input.set_text(completed);
+    true
+}
+
 pub(in crate::tui) fn suggestions_for_app(app: &App) -> Vec<CommandSuggestion> {
     let input = app.input.text();
     if app.dismissed_completion.as_deref() == Some(input.as_str()) {
         return Vec::new();
+    }
+    if let Some((prefix, query)) = at_file_query(&input) {
+        return at_file_suggestions(&app.cwd, prefix, query);
     }
     if input.trim().starts_with("/model ")
         && let Some(query) = model_query(&input)
@@ -410,6 +616,7 @@ pub(in crate::tui) fn completion_panel_visible(app: &App) -> bool {
         && (command_query(&input).is_some()
             || model_query(&input).is_some()
             || resume_query(&input).is_some()
+            || at_file_query(&input).is_some()
             || !argument_suggestions(app, &input).is_empty())
 }
 

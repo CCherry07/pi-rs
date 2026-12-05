@@ -4,9 +4,9 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-use pi_agent::AgentOptions;
+use pi::runtime::{AgentOptions, PiRuntime};
+use pi::skills::{SkillInfo, SkillsPlugin};
 use pi_core::{Message, SystemMessage};
-use pi_runtime::PiRuntime;
 
 use super::render::build_system_prompt_sections;
 use super::{
@@ -80,15 +80,13 @@ fn options_runtime(
         .provider_plugin(provider)
         .plugin(pi_plugin_read::ReadPlugin)
         .plugin(pi_plugin_write::WritePlugin)
-        .plugin(pi_plugin_skills::SkillsPlugin::from_skills([
-            pi_plugin_skills::SkillInfo {
-                name: "inspect".into(),
-                description: "Inspect the project".into(),
-                file_path: cwd.join("inspect/SKILL.md"),
-                content: "body".into(),
-                disable_model_invocation: false,
-            },
-        ]))
+        .plugin(SkillsPlugin::from_skills([SkillInfo {
+            name: "inspect".into(),
+            description: "Inspect the project".into(),
+            file_path: cwd.join("inspect/SKILL.md"),
+            content: "body".into(),
+            disable_model_invocation: false,
+        }]))
         .agent_options(AgentOptions {
             cwd: cwd.into(),
             active_tools: vec!["read".into()],
@@ -103,7 +101,7 @@ fn options_runtime(
 
 #[tokio::test]
 async fn mutable_hook_options_persist_section_deltas_and_resume_without_repeating_them() {
-    use pi_session::{AgentSession, AgentSessionOptions, CompactionSettings};
+    use pi::session::{AgentSession, AgentSessionOptions, CompactionSettings};
     use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("session.jsonl");
@@ -251,15 +249,13 @@ async fn hidden_read_declaration_uses_indirect_skill_instructions() {
             mode: CodemodeMode::Only,
             ..Default::default()
         }))
-        .plugin(pi_plugin_skills::SkillsPlugin::from_skills([
-            pi_plugin_skills::SkillInfo {
-                name: "inspect".into(),
-                description: "Inspect the project".into(),
-                file_path: directory.path().join("inspect/SKILL.md"),
-                content: "body".into(),
-                disable_model_invocation: false,
-            },
-        ]))
+        .plugin(SkillsPlugin::from_skills([SkillInfo {
+            name: "inspect".into(),
+            description: "Inspect the project".into(),
+            file_path: directory.path().join("inspect/SKILL.md"),
+            content: "body".into(),
+            disable_model_invocation: false,
+        }]))
         .agent_options(AgentOptions {
             cwd: directory.path().into(),
             active_tools: vec!["read".into(), "codemode".into()],

@@ -5,11 +5,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use pi_agent::QueueMode;
+use pi::ReqwestTransportConfig;
+use pi::runtime::{DiagnosticKind, QueueMode, ResourceDiagnostic};
+use pi::session::{
+    AgentSessionOptions, AutoRetrySettings, CompactionSettings, CompactionSettingsResolver,
+    InitialModelRequest, ModelSwitchPolicy, SessionError, SessionSetting, SessionSettingsWriter,
+};
 use pi_core::{ProviderId, ThinkingBudgets, ThinkingLevel};
 use pi_plugin_openai::{CodexTransport, CodexTransportOptions};
-use pi_provider::ReqwestTransportConfig;
-use pi_session::{AgentSessionOptions, AutoRetrySettings, CompactionSettings, InitialModelRequest};
 use pi_settings::{
     QueueModeSetting, SettingsContext, SettingsManager, SettingsSnapshot, SettingsValues,
     ThinkingLevelSetting, TransportSetting,
@@ -22,9 +25,10 @@ use crate::{Config, expand_tilde_path};
 #[derive(Debug, Clone, Default)]
 pub(crate) struct GenerationSettings {
     pub values: SettingsValues,
+    pub raw_effective: serde_json::Map<String, serde_json::Value>,
     pub skill_paths: Vec<PathBuf>,
     pub prompt_paths: Vec<PathBuf>,
-    pub diagnostics: Vec<pi_runtime::ResourceDiagnostic>,
+    pub diagnostics: Vec<ResourceDiagnostic>,
 }
 
 impl GenerationSettings {
@@ -33,11 +37,12 @@ impl GenerationSettings {
         // Pi treats the proxy as process/bootstrap configuration. A trusted
         // project may tune request behavior, but cannot redirect HTTP traffic.
         values.http_proxy = settings.global().http_proxy.clone();
+        let raw_effective = settings.raw_effective().clone();
         let diagnostics = settings
             .diagnostics()
             .iter()
-            .map(|diagnostic| pi_runtime::ResourceDiagnostic {
-                kind: pi_runtime::DiagnosticKind::Warning,
+            .map(|diagnostic| ResourceDiagnostic {
+                kind: DiagnosticKind::Warning,
                 message: diagnostic.message.clone(),
                 path: diagnostic.path.clone(),
             })
@@ -56,6 +61,7 @@ impl GenerationSettings {
         );
         Self {
             values,
+            raw_effective,
             skill_paths,
             prompt_paths,
             diagnostics,
@@ -195,13 +201,13 @@ pub(crate) fn session_compaction_settings(
 
 struct CodingCompactionSettings(pi_settings::CompactionTokenSettings);
 
-impl pi_session::CompactionSettingsResolver for CodingCompactionSettings {
+impl CompactionSettingsResolver for CodingCompactionSettings {
     fn resolve(
         &self,
         base: CompactionSettings,
         provider: &ProviderId,
         model: &pi_core::ModelId,
-    ) -> Result<CompactionSettings, pi_session::SessionError> {
+    ) -> Result<CompactionSettings, SessionError> {
         self.0
             .resolve(
                 pi_settings::CompactionSettings {
@@ -212,7 +218,7 @@ impl pi_session::CompactionSettingsResolver for CodingCompactionSettings {
                 Some((provider.as_str(), model.as_str())),
             )
             .map(session_compaction_settings)
-            .map_err(|error| pi_session::SessionError::Runtime(error.to_string()))
+            .map_err(|error| SessionError::Runtime(error.to_string()))
     }
 }
 
@@ -232,7 +238,7 @@ pub(crate) fn session_options(
             base_delay_ms: settings.retry.base_delay_ms,
         })
         .initial_model(initial_model)
-        .model_switch(pi_session::ModelSwitchPolicy {
+        .model_switch(ModelSwitchPolicy {
             scope_patterns: settings.enabled_models.clone().unwrap_or_default(),
             default_thinking_level: settings
                 .default_thinking_level
@@ -252,23 +258,23 @@ pub(crate) fn session_options(
 
 pub(crate) struct CodingSessionSettings(pub SettingsManager);
 
-impl pi_session::SessionSettingsWriter for CodingSessionSettings {
-    fn write(&self, setting: pi_session::SessionSetting) -> Result<(), String> {
+impl SessionSettingsWriter for CodingSessionSettings {
+    fn write(&self, setting: SessionSetting) -> Result<(), String> {
         let queue_mode = |mode| match mode {
             QueueMode::All => QueueModeSetting::All,
             QueueMode::OneAtATime => QueueModeSetting::OneAtATime,
         };
         let preference = match setting {
-            pi_session::SessionSetting::SteeringMode(mode) => {
+            SessionSetting::SteeringMode(mode) => {
                 pi_settings::SessionPreference::SteeringMode(queue_mode(mode))
             }
-            pi_session::SessionSetting::FollowUpMode(mode) => {
+            SessionSetting::FollowUpMode(mode) => {
                 pi_settings::SessionPreference::FollowUpMode(queue_mode(mode))
             }
-            pi_session::SessionSetting::AutoCompaction(enabled) => {
+            SessionSetting::AutoCompaction(enabled) => {
                 pi_settings::SessionPreference::AutoCompaction(enabled)
             }
-            pi_session::SessionSetting::AutoRetry(enabled) => {
+            SessionSetting::AutoRetry(enabled) => {
                 pi_settings::SessionPreference::AutoRetry(enabled)
             }
         };

@@ -13,7 +13,7 @@ process.env.PI_PACKAGE_DIR = "/pi";
 const { executeCodemode } = await import("../legacy/pi/packages/coding-agent/src/extensions/codemode/execute.ts");
 
 const root = fileURLToPath(new URL("../", import.meta.url));
-const target = new URL("../plugins/features/pi-plugin-codemode/tests/fixtures/current-behavior.json", import.meta.url);
+const target = new URL("../domains/coding/plugins/pi-plugin-codemode/tests/fixtures/current-behavior.json", import.meta.url);
 // The revision in the fixture must describe the code that actually executed.
 execFileSync("git", ["-C", `${root}/legacy/pi`, "diff", "--quiet", "HEAD", "--"]);
 const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";

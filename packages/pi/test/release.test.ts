@@ -76,6 +76,7 @@ test("release builds discover every crate inheriting the workspace version", () 
   assert.deepEqual(
     new Set(workspaceVersionPackageNames()),
     new Set([
+      "pi",
       "pi-acp",
       "pi-bench",
       "pi-cli",
@@ -84,15 +85,19 @@ test("release builds discover every crate inheriting the workspace version", () 
       "pi-eval",
       "pi-eval-cli",
       "pi-js-package-manager",
+      "pi-macros",
       "pi-plugin-codemode",
       "pi-plugin-gateways",
       "pi-plugin-mcp",
+      "pi-plugin-mcp-session",
       "pi-media",
       "pi-napi",
       "pi-plugin-memory-hermes",
+      "pi-plugin-tool-images",
       "pi-plugin-tool-search",
+      "pi-plugin-workspace",
+      "pi-provider-catalog",
       "pi-rpc",
-      "pi-sdk",
       "pi-settings",
     ]),
   );

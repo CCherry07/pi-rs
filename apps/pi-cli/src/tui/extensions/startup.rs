@@ -152,6 +152,8 @@ fn render(
         surface.refresh(&current);
     }
 
+    let show_hardware_cursor = super::super::terminal::hardware_cursor_enabled();
+    let mut ime_cursor = None;
     surface.begin_frame();
     let completed = terminal
         .terminal_mut()
@@ -164,13 +166,32 @@ fn render(
                 );
             }
             surface.draw_overlays(frame);
+            ime_cursor = surface.ime_cursor_position();
+            if show_hardware_cursor
+                && let Some(pos) = ime_cursor
+                && pos.x < frame.area().right()
+                && pos.y < frame.area().bottom()
+            {
+                let cell = &mut frame.buffer_mut()[(pos.x, pos.y)];
+                cell.set_style(
+                    cell.style()
+                        .remove_modifier(ratatui::style::Modifier::REVERSED),
+                );
+                frame.set_cursor_position(pos);
+            }
         })
         .map_err(|error| error.to_string())?;
     let paint = surface.prepare_frame(completed.buffer);
     receiver.publish_regions(surface);
     paint
         .emit(terminal.terminal_mut())
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+    super::super::terminal::sync_ime_cursor(
+        terminal.terminal_mut(),
+        ime_cursor,
+        show_hardware_cursor,
+    )
+    .map_err(|error| error.to_string())
 }
 
 /// Session-start hooks can await UI before a PiSession exists. Keep the same

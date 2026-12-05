@@ -1,5 +1,7 @@
 //! Incremental measurement and multi-key layout cache for scrollable Ratatui transcripts.
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use ratatui::style::Color;
@@ -7,7 +9,7 @@ use ratatui::text::Line;
 use ratatui::widgets::{Paragraph, Wrap};
 
 use super::App;
-use super::terminal::{TerminalAppearance, code_block_background};
+use super::terminal::TerminalAppearance;
 use super::transcript::TranscriptItem;
 use super::view::{
     composer_embeds_working, format_elapsed_compact, render_rich_transcript_item,
@@ -18,12 +20,12 @@ use super::view::{
 pub(in crate::tui) struct CachedTranscriptBlock {
     pub(in crate::tui) transcript_index: Option<usize>,
     pub(in crate::tui) extension_index: Option<usize>,
-    pub(in crate::tui) user_text: Option<Arc<str>>,
     pub(in crate::tui) lines: Arc<Vec<Line<'static>>>,
-    pub(in crate::tui) streaming: bool,
+    pub(in crate::tui) links: Arc<Vec<crate::markdown::RenderedLink>>,
+    pub(in crate::tui) images: Arc<Vec<crate::markdown::RenderedImage>>,
+    pub(in crate::tui) is_prompt_boundary: bool,
     pub(in crate::tui) working: bool,
     pub(in crate::tui) start: usize,
-    pub(in crate::tui) content_height: usize,
     pub(in crate::tui) height: usize,
     pub(in crate::tui) background_spans: Arc<Vec<(usize, usize, Color)>>,
 }
@@ -55,6 +57,17 @@ struct TranscriptLayoutKey {
     overrides_revision: u64,
     hide_working: bool,
     extension_revision: u64,
+    display_settings_hash: u64,
+}
+
+fn hash_display_settings(app: &App) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    app.ui_settings.hidden_thinking_label.hash(&mut hasher);
+    app.ui_settings.code_block_indent.hash(&mut hasher);
+    app.ui_settings.mermaid_mode.as_str().hash(&mut hasher);
+    app.ui_settings.show_images.hash(&mut hasher);
+    std::mem::discriminant(&app.ui_settings.quiet_startup).hash(&mut hasher);
+    hasher.finish()
 }
 
 #[derive(Debug)]
@@ -96,51 +109,42 @@ fn render_transcript_block(
             TranscriptItem::Assistant {
                 text,
                 thinking,
+                segments,
                 streaming: true,
                 error: None,
-            } if text.is_empty() && thinking.is_empty()
+            } if text.is_empty() && thinking.is_empty() && segments.is_empty()
         )
     {
         return None;
     }
     let theme = app.active_theme(appearance);
-    let user_text_width = width.saturating_sub(3).max(1);
-    let is_user = rendered.is_none() && matches!(item, TranscriptItem::User(_));
-    let streaming = rendered.is_none()
-        && matches!(
-            item,
-            TranscriptItem::Assistant {
-                streaming: true,
-                ..
-            }
-        );
     let working = rendered.is_none()
         && matches!(
             item,
             TranscriptItem::Assistant {
                 text,
                 thinking,
+                segments,
                 streaming: true,
                 ..
-            } if text.is_empty() && thinking.is_empty()
+            } if text.is_empty() && thinking.is_empty() && segments.is_empty()
         );
+    let is_prompt_boundary = matches!(
+        item,
+        TranscriptItem::User(_) | TranscriptItem::Assistant { .. }
+    );
     let transcript_index = (index < app.transcript.len()).then_some(index);
-    let (user_text, lines, content_height, background_spans) = if let Some(lines) = rendered {
+    let (lines, links, images, content_height, background_spans) = if let Some(lines) = rendered {
         let height = lines.len();
-        (None, Arc::new(lines), height, Arc::new(Vec::new()))
-    } else if let TranscriptItem::User(text) = item {
-        let content_height = Paragraph::new(text.as_str())
-            .wrap(Wrap { trim: false })
-            .line_count(user_text_width)
-            .max(1);
         (
-            Some(Arc::<str>::from(text.as_str())),
+            Arc::new(lines),
             Arc::new(Vec::new()),
-            content_height,
+            Arc::new(Vec::new()),
+            height,
             Arc::new(Vec::new()),
         )
     } else {
-        let (lines, whole_card_bg) = render_rich_transcript_item(
+        let rendered_item = render_rich_transcript_item(
             app,
             index,
             item,
@@ -150,26 +154,32 @@ fn render_transcript_block(
             &theme,
             working_elapsed_seconds,
         );
-        let (content_height, mut spans) = measure_wrapped_lines_and_backgrounds(
-            &lines,
-            width.max(1),
-            code_block_background(appearance),
-        );
-        if let Some(card_bg) = whole_card_bg {
+        if rendered_item.lines.is_empty() {
+            return None;
+        }
+        let (content_height, mut spans) =
+            measure_wrapped_lines_and_backgrounds(&rendered_item.lines, width.max(1));
+        if let Some(card_bg) = rendered_item.background {
             spans = vec![(0, content_height, card_bg)];
         }
-        (None, Arc::new(lines), content_height, Arc::new(spans))
+        (
+            Arc::new(rendered_item.lines),
+            Arc::new(rendered_item.links),
+            Arc::new(rendered_item.images),
+            content_height,
+            Arc::new(spans),
+        )
     };
-    let height = content_height.saturating_add(usize::from(is_user) * 2);
+    let height = content_height;
     Some(CachedTranscriptBlock {
         transcript_index,
         extension_index,
-        user_text,
         lines,
-        streaming,
+        links,
+        images,
+        is_prompt_boundary,
         working,
         start: 0,
-        content_height,
         height,
         background_spans,
     })
@@ -241,6 +251,7 @@ pub(in crate::tui) fn cached_transcript_layout(
         overrides_revision: app.overrides_revision,
         hide_working: hide_transcript_working,
         extension_revision: app.extension_surface.transcript_revision(),
+        display_settings_hash: hash_display_settings(app),
     };
     let startup_height = if show_startup_header {
         usize::from(startup_header_height(app, width, gutter))
@@ -302,6 +313,7 @@ pub(in crate::tui) fn cached_transcript_layout(
                     let placeholder = TranscriptItem::Assistant {
                         thinking: String::new(),
                         text: String::new(),
+                        segments: Vec::new(),
                         streaming: true,
                         error: None,
                     };
@@ -348,6 +360,7 @@ pub(in crate::tui) fn cached_transcript_layout(
             let placeholder = TranscriptItem::Assistant {
                 thinking: String::new(),
                 text: String::new(),
+                segments: Vec::new(),
                 streaming: true,
                 error: None,
             };
@@ -387,7 +400,6 @@ pub(in crate::tui) fn desired_transcript_height(app: &App, width: u16, gutter: u
 pub(in crate::tui) fn measure_wrapped_lines_and_backgrounds(
     lines: &[Line<'_>],
     width: u16,
-    default_code_bg: Color,
 ) -> (usize, Vec<(usize, usize, Color)>) {
     let width = width.max(1);
     if !lines.iter().any(|line| line.style.bg.is_some()) {
@@ -397,7 +409,6 @@ pub(in crate::tui) fn measure_wrapped_lines_and_backgrounds(
             .max(1);
         return (height, Vec::new());
     }
-    let _ = default_code_bg;
     let mut ranges: Vec<(usize, usize, Color)> = Vec::new();
     let mut row = 0usize;
     for line in lines {

@@ -1,14 +1,62 @@
 import { randomUUID } from "node:crypto";
+import {
+  CombinedAutocompleteProvider,
+  setKeybindings,
+  truncateToWidth,
+  type EditorComponent,
+  type EditorTheme,
+  type KeybindingsManager,
+  type SlashCommand,
+} from "@earendil-works/pi-tui";
+import { createAppKeybindings, type WorkingStatusIndicator } from "./custom-editor.js";
 import { getAgentDir, withAgentDir } from "./extension-ui-paths.js";
 import { ExtensionTranscript } from "./extension-ui-transcript.js";
-import { PiComponentAdapter, customLayout, getKeybindings, piTheme, type CustomOptions, type CustomFactory, type CustomTui, type PiComponent, type PiTheme } from "./pi-component-adapter.js";
+import {
+  PiComponentAdapter,
+  customLayout,
+  getEditorTheme,
+  piTheme,
+  type CustomOptions,
+  type CustomFactory,
+  type CustomTui,
+  type PiComponent,
+  type PiTheme,
+} from "./pi-component-adapter.js";
 import { ExtensionFooter, type FooterDataProvider } from "./extension-footer.js";
 import {
   uiCommandSchema, uiEventSchema, uiMultiSelectResponseSchema, uiNodeSchema, uiSnapshotSchema,
-  type UiCommand, type UiHostOperation, type UiNode, type UiSnapshot, type UiComponentEvent, type UiMouseResult,
+  type UiAppAction, type UiCommand, type UiHostOperation, type UiNode, type UiSnapshot, type UiComponentEvent, type UiMouseResult,
   type UiMultiSelectRequest, type UiMultiSelectResponse, type Placement, type UiRegion,
 } from "./extension-ui-frame.js";
 import type { NativeExtensionContext } from "./native-binding.js";
+
+const EDITOR_REGION_ID = "editor";
+const WORKING_SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"] as const;
+const WORKING_SPINNER_INTERVAL_MS = 80;
+const BUILTIN_SLASH_COMMANDS: readonly SlashCommand[] = [
+  { name: "login", description: "configure provider authentication" },
+  { name: "logout", description: "remove provider authentication" },
+  { name: "model", argumentHint: "[provider/model|id]", description: "list or change model" },
+  { name: "thinking", argumentHint: "<level>", description: "change the thinking level" },
+  { name: "settings", description: "open settings menu" },
+  { name: "theme", argumentHint: "[name]", description: "select or preview color theme" },
+  { name: "hotkeys", description: "show keyboard shortcuts" },
+  { name: "scoped-models", description: "enable/disable models for Ctrl+P cycling" },
+  { name: "compact", argumentHint: "[instructions]", description: "compact context" },
+  { name: "fork", description: "fork from a previous user message" },
+  { name: "clone", description: "clone the session at its current position" },
+  { name: "tree", description: "navigate the current session tree" },
+  { name: "name", argumentHint: "[name]", description: "set or show session name" },
+  { name: "session", description: "show session info and stats" },
+  { name: "copy", description: "copy last assistant message" },
+  { name: "clear", description: "clear display" },
+  { name: "new", description: "start a new session" },
+  { name: "resume", description: "resume a previous session" },
+  { name: "reload", description: "reload extensions and resources" },
+  { name: "trust", description: "manage project trust" },
+  { name: "help", description: "show commands" },
+  { name: "quit", description: "exit" },
+];
 
 export interface DialogOptions { signal?: AbortSignal; timeout?: number }
 // These are RPC facade defaults, not terminal capabilities. In particular, an
@@ -51,6 +99,17 @@ function rpcDialogTimeout(timeout: number): number {
 export type UiTheme = "light" | "dark" | "system";
 export type SlotFactory = (tui: CustomTui, theme: PiTheme) => PiComponent;
 export type FooterFactory = (tui: CustomTui, theme: PiTheme, data: FooterDataProvider) => PiComponent;
+export type CustomEditorComponent = EditorComponent & {
+  dispose?(): void;
+  embedWorkingStatus?: boolean;
+  setWorkingStatusIndicator?(indicator: WorkingStatusIndicator | undefined): void;
+  actionHandlers?: Map<string, () => void>;
+  onEscape?: () => void;
+  onCtrlD?: () => void;
+  onPasteImage?: () => void;
+  onExtensionShortcut?: (data: string) => boolean;
+};
+export type EditorFactory = (tui: CustomTui, theme: EditorTheme, keybindings: KeybindingsManager) => CustomEditorComponent;
 export interface MountOptions extends DialogOptions {
   id?: string;
   placement?: Placement;
@@ -112,6 +171,20 @@ export class ExtensionUI {
   #workingVisible = true;
   #workingMessage = "Working...";
   #snapshot: UiSnapshot = uiSnapshotSchema.parse({ columns: 80, rows: 24, editorText: "", toolsExpanded: false });
+  #keybindings?: KeybindingsManager;
+  #editorFactory?: EditorFactory;
+  #editorSlot?: {
+    component: CustomEditorComponent;
+    adapter: PiComponentAdapter;
+    mounted: Mounted;
+    updateBorderColor: (text: string) => void;
+    workingTimer?: ReturnType<typeof setInterval>;
+    workingFrameIndex: number;
+    workingActive: boolean;
+  };
+  #lastSnapshotEditorText = "";
+  #pendingEditorClear = false;
+  #lastExternalAction?: "paste" | "restore";
 
   constructor(options: ExtensionUIOptions = {}) {
     this.#agentDir = options.agentDir ?? getAgentDir();
@@ -121,8 +194,29 @@ export class ExtensionUI {
   run<T>(callback: () => T): T { return withAgentDir(this.#agentDir, callback); }
   get nativeContext() { return this.#native; }
   get theme() { return piTheme; }
+  #getKeybindings(): KeybindingsManager {
+    if (!this.#keybindings) {
+      this.#keybindings = createAppKeybindings(this.#agentDir);
+      setKeybindings(this.#keybindings);
+    }
+    return this.#keybindings;
+  }
+  #hasEditorDialog(): boolean {
+    for (const mounted of this.#regions.values()) {
+      if (mounted.region.placement === "editor") return true;
+    }
+    return false;
+  }
+  #lookupMounted(regionId: string): Mounted | undefined {
+    const direct = this.#regions.get(regionId);
+    if (direct) return direct;
+    if (regionId === EDITOR_REGION_ID && this.#editorSlot && !this.#hasEditorDialog()) {
+      return this.#editorSlot.mounted;
+    }
+    return undefined;
+  }
   bind(native: NativeExtensionContext) { this.#assertActive(); this.#native = native; }
-  activate() { if (this.#shortcuts.size || this.transcript.active || this.#regions.size) this.#wake(); }
+  activate() { if (this.#shortcuts.size || this.transcript.active || this.#regions.size || this.#editorSlot) this.#wake(); }
   #assertActive() { if (this.#retired) throw new Error("Extension UI generation retired"); }
   forContext(signal: AbortSignal): object {
     return new Proxy(this, {
@@ -176,11 +270,43 @@ export class ExtensionUI {
     }
     const transcript = this.run(() => this.transcript.render(snapshot));
     const regions = [...this.#regions.values()].map(({ region }) => region);
-    if (this.#statuses.size && !this.#regions.has("footer")) regions.push({ id: "_statuses", placement: "footer", root: { id: "statuses", type: "text", text: [...this.#statuses.values()].join(" · "), tone: "muted" } });
-    if (this.#workingConfigured && this.#workingVisible && snapshot.isRunning) regions.push({ id: "_working", placement: "aboveEditor", root: { id: "working", type: "progress", text: this.#workingMessage } });
+    let hideWorking = this.#workingConfigured;
+    const editorSlot = this.#editorSlot;
+    if (editorSlot) {
+      if (this.#hasEditorDialog()) {
+        editorSlot.adapter.setVisible(false);
+        editorSlot.adapter.setFocused(false);
+        this.#components.delete(EDITOR_REGION_ID);
+      } else {
+        try {
+          const width = snapshot.areas.find(area => area.placement === "editor")?.width || snapshot.columns;
+          const state = snapshot.regions.find(region => region.owner === this.owner && region.regionId === EDITOR_REGION_ID);
+          const focused = state?.focused ?? !regions.some(region => region.placement === "overlay" && !region.overlay?.hidden && !region.overlay?.nonCapturing);
+          editorSlot.adapter.setVisible(true);
+          editorSlot.adapter.setFocused(focused);
+          const root = this.run(() => editorSlot.adapter.render(width, true, focused));
+          editorSlot.mounted.region = { id: EDITOR_REGION_ID, placement: "editor", root };
+          editorSlot.mounted.nodes = nodeIdentities(root, editorSlot.mounted.nodes);
+          this.#components.set(EDITOR_REGION_ID, editorSlot.adapter);
+          regions.push(editorSlot.mounted.region);
+          if (editorSlot.component.embedWorkingStatus === true) hideWorking = true;
+        } catch (error) {
+          this.#clearEditorSlot();
+          this.#editorFactory = undefined;
+          this.#report(error);
+        }
+      }
+    }
+    if (this.#statuses.size && !this.#regions.has("footer")) {
+      const sorted = [...this.#statuses.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([, v]) => v).join(" ");
+      regions.push({ id: "_statuses", placement: "footer", root: { id: "statuses", type: "text", text: sorted, tone: "muted" } });
+    }
+    if (this.#workingConfigured && this.#workingVisible && snapshot.isRunning && !editorSlot?.component.embedWorkingStatus) {
+      regions.push({ id: "_working", placement: "aboveEditor", root: { id: "working", type: "progress", text: this.#workingMessage } });
+    }
     const document = {
       regions,
-      hideWorking: this.#workingConfigured, renderTranscript: this.transcript.active,
+      hideWorking, renderTranscript: this.transcript.active,
       transcript,
       shortcuts: [...this.#shortcuts.keys()].map((key) => ({ key })),
     };
@@ -188,15 +314,159 @@ export class ExtensionUI {
     if (signature !== this.#lastDocument) { this.#lastDocument = signature; this.#revision++; }
     return this.#lastFrame = { owner: this.owner, revision: this.#revision, ...document };
   }
+  #syncExternalEditorText(snapshot: UiSnapshot) {
+    const slot = this.#editorSlot;
+    if (!slot) {
+      this.#lastSnapshotEditorText = snapshot.editorText;
+      this.#pendingEditorClear = false;
+      return;
+    }
+    if (snapshot.editorText === "") {
+      this.#pendingEditorClear = false;
+      this.#lastSnapshotEditorText = "";
+      return;
+    }
+    if (this.#pendingEditorClear || snapshot.editorText === this.#lastSnapshotEditorText) {
+      return;
+    }
+    const incoming = snapshot.editorText;
+    const action = this.#lastExternalAction;
+    this.#lastExternalAction = undefined;
+    this.#lastSnapshotEditorText = incoming;
+    try {
+      this.run(() => {
+        const current = slot.component.getText();
+        if (action === "paste" && typeof slot.component.insertTextAtCursor === "function") {
+          slot.component.insertTextAtCursor(incoming);
+        } else if (action === "restore" && current.length > 0) {
+          slot.component.setText(`${incoming}\n\n${current}`);
+        } else {
+          slot.component.setText(incoming);
+        }
+        slot.updateBorderColor(slot.component.getText());
+      });
+      this.#pendingEditorClear = true;
+      this.#command({ channel: "product", command: { type: "editorText", text: "", append: false } });
+      this.#dirty = true;
+    } catch (error) {
+      this.#report(error);
+    }
+  }
+  #syncEditorWorkingIndicator(isRunning: boolean) {
+    const slot = this.#editorSlot;
+    if (!slot || slot.component.embedWorkingStatus !== true || typeof slot.component.setWorkingStatusIndicator !== "function") {
+      return;
+    }
+    const shouldShow = isRunning && this.#workingVisible;
+    if (shouldShow && !slot.workingActive) {
+      slot.workingActive = true;
+      slot.workingFrameIndex = 0;
+      const indicator: WorkingStatusIndicator = {
+        kind: "working",
+        renderInBorder: (width: number) => {
+          const frame = WORKING_SPINNER_FRAMES[slot.workingFrameIndex % WORKING_SPINNER_FRAMES.length]!;
+          return truncateToWidth(`${frame} ${this.#workingMessage}`, Math.max(1, width), "");
+        },
+        renderSpinnerInBorder: () => WORKING_SPINNER_FRAMES[slot.workingFrameIndex % WORKING_SPINNER_FRAMES.length]!,
+      };
+      try {
+        this.run(() => slot.component.setWorkingStatusIndicator?.(indicator));
+      } catch (error) {
+        this.#report(error);
+      }
+      slot.workingTimer = setInterval(() => {
+        if (this.#retired || this.#editorSlot !== slot || !slot.workingActive) {
+          clearInterval(slot.workingTimer);
+          slot.workingTimer = undefined;
+          return;
+        }
+        slot.workingFrameIndex = (slot.workingFrameIndex + 1) % WORKING_SPINNER_FRAMES.length;
+        this.#changed();
+      }, WORKING_SPINNER_INTERVAL_MS);
+      slot.workingTimer.unref?.();
+      this.#dirty = true;
+    } else if (!shouldShow && slot.workingActive) {
+      slot.workingActive = false;
+      if (slot.workingTimer) {
+        clearInterval(slot.workingTimer);
+        slot.workingTimer = undefined;
+      }
+      try {
+        this.run(() => slot.component.setWorkingStatusIndicator?.(undefined));
+      } catch (error) {
+        this.#report(error);
+      }
+      this.#dirty = true;
+    }
+  }
+  #clearEditorSlot() {
+    const slot = this.#editorSlot;
+    if (!slot) return;
+    this.#editorSlot = undefined;
+    this.#components.delete(EDITOR_REGION_ID);
+    this.#pendingEditorClear = false;
+    this.#lastExternalAction = undefined;
+    if (slot.workingTimer) {
+      clearInterval(slot.workingTimer);
+      slot.workingTimer = undefined;
+    }
+    if (slot.workingActive) {
+      slot.workingActive = false;
+      try {
+        this.run(() => slot.component.setWorkingStatusIndicator?.(undefined));
+      } catch (error) {
+        this.#report(error);
+      }
+    }
+    try {
+      this.run(() => slot.adapter.dispose());
+    } catch (error) {
+      this.#report(error);
+    }
+  }
+  #slashCommands(): SlashCommand[] {
+    const commands = new Map<string, SlashCommand>();
+    for (const builtin of BUILTIN_SLASH_COMMANDS) {
+      commands.set(builtin.name, builtin);
+    }
+    if (this.#native) {
+      try {
+        const raw: unknown = JSON.parse(this.#native.query('{"type":"commands"}'));
+        if (Array.isArray(raw)) {
+          for (const entry of raw) {
+            if (!entry || typeof entry !== "object") continue;
+            const rawName = Reflect.get(entry, "name");
+            if (typeof rawName !== "string" || !rawName.trim()) continue;
+            const name = rawName.startsWith("/") ? rawName.slice(1) : rawName;
+            const description = Reflect.get(entry, "description");
+            const argumentHint = Reflect.get(entry, "argumentHint");
+            commands.set(name, {
+              name,
+              ...(typeof description === "string" ? { description } : {}),
+              ...(typeof argumentHint === "string" ? { argumentHint } : {}),
+            });
+          }
+        }
+      } catch {
+        // Built-in slash commands remain available even if command metadata query fails.
+      }
+    }
+    return [...commands.values()];
+  }
   async #pump() {
     try {
       while (!this.#retired && this.#native) {
         const frame = this.#frame();
         const sentRegions = new Map([...this.#regions].map(([id, mounted]) => [id, { mounted, nodes: mounted.nodes }]));
+        if (this.#editorSlot && !this.#hasEditorDialog()) {
+          sentRegions.set(EDITOR_REGION_ID, { mounted: this.#editorSlot.mounted, nodes: this.#editorSlot.mounted.nodes });
+        }
         const sentShortcuts = new Map(this.#shortcuts);
         const event = uiEventSchema.parse(JSON.parse(await this.#native.request(JSON.stringify({ type: "uiExchange", frame }))));
         if (event.type === "closed") { this.retire(); break; }
         this.#snapshot = event.snapshot;
+        this.#syncExternalEditorText(event.snapshot);
+        this.#syncEditorWorkingIndicator(event.snapshot.isRunning);
         if (event.type !== "interaction" || event.event.type !== "customMouse") this.#dirty = true;
         if (event.type === "hostResult") {
           const request = this.#hostRequests.get(event.id);
@@ -206,7 +476,7 @@ export class ExtensionUI {
           if (event.event.type === "customMouse") {
             const request = event.event;
             let result: UiMouseResult = { handled: false, capture: false, focus: false, cancelled: true };
-            const mounted = this.#regions.get(event.regionId);
+            const mounted = this.#lookupMounted(event.regionId);
             const sent = sentRegions.get(event.regionId);
             const adapter = this.#components.get(event.regionId);
             const identity = mounted?.nodes.get(event.nodeId);
@@ -231,7 +501,7 @@ export class ExtensionUI {
             const handler = this.#shortcuts.get(event.event.key);
             if (handler && handler === sentShortcuts.get(event.event.key)) void this.run(handler).catch((error) => this.notify(String(error), "error"));
           } else {
-            const mounted = this.#regions.get(event.regionId);
+            const mounted = this.#lookupMounted(event.regionId);
             const sent = sentRegions.get(event.regionId);
             const identity = mounted?.nodes.get(event.nodeId);
             if (mounted && mounted === sent?.mounted && identity && identity === sent.nodes.get(event.nodeId)) this.run(() => mounted.onEvent?.(event));
@@ -335,7 +605,7 @@ export class ExtensionUI {
       try {
         if (typeof node !== "function") { show(node, options as MountOptions); return; }
         const component = adapter!;
-        const created = this.run(() => node(component.tui(() => this.#query(), () => this.#changed()), this.theme, getKeybindings(), value => finish(value)));
+        const created = this.run(() => node(component.tui(() => this.#query(), () => this.#changed()), this.theme, this.#getKeybindings(), value => finish(value)));
         void Promise.resolve(created).then(value => {
           this.run(() => component.setComponent(value));
           if (settled) return;
@@ -399,7 +669,7 @@ export class ExtensionUI {
     const children: UiNode[] = [];
     if (description.length) children.push({ id: "description", type: "text", text: description.join("\n") });
     children.push(control, { id: "hint", type: "text", text: hint, tone: "muted" });
-    return this.custom({ id: "dialog", type: "panel", title: heading, child: { id: "body", type: "column", gap: 1, children } }, { ...opts, overlay: { width: 60 } });
+    return this.custom({ id: "dialog", type: "panel", title: heading, child: { id: "body", type: "column", gap: 1, children } }, { ...opts, placement: "editor" });
   }
   async select(title: string, options: string[], opts?: DialogOptions): Promise<string | undefined> {
     this.#assertActive();
@@ -550,6 +820,199 @@ export class ExtensionUI {
   }
   setHeader(content?: UiNode | SlotFactory) { this.#set("header", "header", content); }
   setFooter(content?: UiNode | FooterFactory) { this.#set("footer", "footer", content); }
+  getEditorComponent(): EditorFactory | undefined {
+    this.#assertActive();
+    if (this.#isRpc()) return undefined;
+    return this.#editorFactory;
+  }
+  setEditorComponent(factory?: EditorFactory) {
+    this.#assertActive();
+    if (this.#isRpc()) return;
+    const currentText = this.#editorSlot
+      ? this.run(() => this.#editorSlot!.component.getExpandedText?.() ?? this.#editorSlot!.component.getText())
+      : this.#query().editorText;
+    if (!factory) {
+      this.#editorFactory = undefined;
+      this.#clearEditorSlot();
+      if (currentText.length > 0) {
+        this.#command({ channel: "product", command: { type: "editorText", text: currentText, append: false } });
+      }
+      this.#changed();
+      return;
+    }
+
+    const adapter = new PiComponentAdapter("editor-content");
+    let disposed = false;
+    const disposeCandidate = () => {
+      if (disposed) return;
+      disposed = true;
+      try { this.run(() => adapter.dispose()); } catch (error) { this.#report(error); }
+    };
+
+    try {
+      const tui = adapter.tui(() => this.#query(), () => this.#changed());
+      const editor = this.run(() => factory(tui, getEditorTheme(), this.#getKeybindings()));
+      adapter.setComponent(editor);
+
+      const updateBorderColor = (text: string) => {
+        if (editor.borderColor !== undefined) {
+          editor.borderColor = text.trimStart().startsWith("!")
+            ? piTheme.getBashModeBorderColor()
+            : (str: string) => piTheme.fg("borderMuted", str);
+        }
+      };
+
+      if (typeof editor.setAutocompleteProvider === "function") {
+        const provider = new CombinedAutocompleteProvider(this.#slashCommands(), this.#cwd);
+        this.run(() => editor.setAutocompleteProvider?.(provider));
+      }
+
+      const previousOnSubmit = editor.onSubmit;
+      editor.onSubmit = (submitted: string) => {
+        previousOnSubmit?.(submitted);
+        const trimmed = submitted.trim();
+        if (trimmed.length > 0) editor.addToHistory?.(trimmed);
+        updateBorderColor(editor.getText());
+        this.#lastExternalAction = undefined;
+        this.#command({ channel: "product", command: { type: "submit", text: submitted } });
+        this.#changed();
+      };
+
+      const previousOnChange = editor.onChange;
+      editor.onChange = (text: string) => {
+        previousOnChange?.(text);
+        updateBorderColor(text);
+      };
+
+      const emitAction = (action: UiAppAction) => {
+        if (action === "paste") this.#lastExternalAction = "paste";
+        else if (action === "dequeue" || action === "interrupt") this.#lastExternalAction = "restore";
+        this.#command({ channel: "product", command: { type: "appAction", action } });
+      };
+
+      const customEditor = editor as unknown as Record<string, unknown>;
+      if ("actionHandlers" in customEditor && customEditor.actionHandlers instanceof Map) {
+        const handlers = customEditor.actionHandlers as Map<string, () => void>;
+        if (!customEditor.onEscape) customEditor.onEscape = () => emitAction("interrupt");
+        if (!customEditor.onCtrlD) customEditor.onCtrlD = () => emitAction("exit");
+        if (!customEditor.onPasteImage) customEditor.onPasteImage = () => emitAction("paste");
+        if (!customEditor.onExtensionShortcut) customEditor.onExtensionShortcut = () => false;
+
+        const defaultActions: Record<string, () => void> = {
+          "app.clear": () => {
+            if (editor.getText().length > 0) {
+              editor.setText("");
+              updateBorderColor("");
+              this.#changed();
+            } else {
+              emitAction("clear");
+            }
+          },
+          "app.interrupt": () => emitAction("interrupt"),
+          "app.exit": () => emitAction("exit"),
+          "app.suspend": () => {
+            void this.hostOperation({ type: "suspend" }).catch((error) => this.#report(error));
+          },
+          "app.editor.external": () => {
+            const draft = editor.getExpandedText?.() ?? editor.getText();
+            void this.hostOperation({ type: "externalEditor", text: draft })
+              .then((edited) => {
+                if (edited !== undefined && this.#editorSlot?.component === editor) {
+                  this.run(() => {
+                    editor.setText(edited);
+                    updateBorderColor(edited);
+                  });
+                  this.#changed();
+                }
+              })
+              .catch((error) => this.#report(error));
+          },
+          "app.message.copy": () => emitAction("copy"),
+          "app.message.followUp": () => {
+            const draft = editor.getExpandedText?.() ?? editor.getText();
+            if (draft.trim().length > 0) {
+              editor.setText("");
+              editor.addToHistory?.(draft.trim());
+              updateBorderColor("");
+              this.#command({ channel: "product", command: { type: "editorText", text: draft, append: false } });
+              emitAction("followUp");
+              this.#changed();
+            }
+          },
+          "app.message.dequeue": () => emitAction("dequeue"),
+          "app.session.new": () => emitAction("newSession"),
+          "app.session.tree": () => emitAction("tree"),
+          "app.session.fork": () => emitAction("fork"),
+          "app.session.resume": () => emitAction("resume"),
+          "app.model.select": () => emitAction("modelSelect"),
+          "app.model.cycleForward": () => emitAction("modelCycleForward"),
+          "app.model.cycleBackward": () => emitAction("modelCycleBackward"),
+          "app.thinking.cycle": () => emitAction("thinkingCycle"),
+          "app.thinking.toggle": () => emitAction("thinkingToggle"),
+          "app.thinking.save": () => emitAction("thinkingSave"),
+          "app.tools.expand": () => emitAction("toolsExpand"),
+        };
+        for (const [action, handler] of Object.entries(defaultActions)) {
+          if (!handlers.has(action)) handlers.set(action, handler);
+        }
+      }
+
+      this.run(() => {
+        editor.setText(currentText);
+        updateBorderColor(currentText);
+      });
+
+      const snapshot = this.#query();
+      const width = snapshot.areas.find(area => area.placement === "editor")?.width || snapshot.columns;
+      const initialRoot = this.run(() => adapter.render(width, true, !this.#hasEditorDialog()));
+
+      const mounted: Mounted = {
+        region: { id: EDITOR_REGION_ID, placement: "editor", root: initialRoot },
+        nodes: nodeIdentities(initialRoot),
+        onEvent: event => {
+          if (event.event.type === "customInput") {
+            try {
+              adapter.handleInput(event.event.data);
+              this.#changed();
+            } catch (error) {
+              this.#clearEditorSlot();
+              this.#editorFactory = undefined;
+              this.#report(error);
+              this.#changed();
+            }
+          }
+        },
+        onError: error => {
+          this.#clearEditorSlot();
+          this.#editorFactory = undefined;
+          this.#report(error);
+          this.#changed();
+        },
+        cleanup: () => { disposeCandidate(); },
+      };
+
+      const hadNativeText = !this.#editorSlot && currentText.length > 0;
+      this.#clearEditorSlot();
+      this.#editorFactory = factory;
+      this.#editorSlot = {
+        component: editor,
+        adapter,
+        mounted,
+        updateBorderColor,
+        workingFrameIndex: 0,
+        workingActive: false,
+      };
+      if (hadNativeText) {
+        this.#pendingEditorClear = true;
+        this.#command({ channel: "product", command: { type: "editorText", text: "", append: false } });
+      }
+      this.#syncEditorWorkingIndicator(snapshot.isRunning);
+      this.#changed();
+    } catch (error) {
+      disposeCandidate();
+      throw error;
+    }
+  }
   setStatus(key: string, text?: string) {
     this.#assertActive();
     if (this.#isRpc()) { this.#rpcNotification({ type: "status", key, text }); return; }
@@ -579,18 +1042,46 @@ export class ExtensionUI {
   setEditorText(text: string) {
     this.#assertActive();
     if (this.#isRpc()) { this.#rpcNotification({ type: "editorText", text }); return; }
+    if (this.#editorSlot) {
+      const slot = this.#editorSlot;
+      this.run(() => {
+        slot.component.setText(text);
+        slot.updateBorderColor(text);
+      });
+      this.#changed();
+      return;
+    }
     this.#command({ channel: "product", command: { type: "editorText", text, append: false } });
   }
   pasteToEditor(text: string) {
     this.#assertActive();
     if (this.#isRpc()) { this.setEditorText(text); return; }
+    if (this.#editorSlot) {
+      const slot = this.#editorSlot;
+      this.run(() => {
+        if (typeof slot.component.insertTextAtCursor === "function") {
+          slot.component.insertTextAtCursor(text);
+        } else {
+          slot.component.setText(slot.component.getText() + text);
+        }
+        slot.updateBorderColor(slot.component.getText());
+      });
+      this.#changed();
+      return;
+    }
     this.#command({ channel: "product", command: { type: "editorText", text, append: true } });
   }
-  getEditorText() { this.#assertActive(); return this.#query().editorText; }
+  getEditorText() {
+    this.#assertActive();
+    if (this.#editorSlot) {
+      return this.run(() => this.#editorSlot!.component.getText());
+    }
+    return this.#query().editorText;
+  }
   getToolsExpanded() { this.#assertActive(); return this.#query().toolsExpanded; }
   setToolsExpanded(expanded: boolean) { this.#assertActive(); this.#command({ channel: "product", command: { type: "toolsExpanded", expanded } }); }
-  setWorkingMessage(message = "Working...") { this.#workingConfigured = true; this.#workingMessage = message; this.#changed(); }
-  setWorkingVisible(visible: boolean) { this.#workingConfigured = true; this.#workingVisible = visible; this.#changed(); }
+  setWorkingMessage(message = "Working...") { this.#workingConfigured = true; this.#workingMessage = message; this.#syncEditorWorkingIndicator(this.#snapshot.isRunning); this.#changed(); }
+  setWorkingVisible(visible: boolean) { this.#workingConfigured = true; this.#workingVisible = visible; this.#syncEditorWorkingIndicator(this.#snapshot.isRunning); this.#changed(); }
   setHiddenThinkingLabel(label?: string) { this.transcript.setHiddenThinkingLabel(label); }
   hostOperation(operation: UiHostOperation): Promise<string | undefined> {
     this.#assertActive();
@@ -612,6 +1103,8 @@ export class ExtensionUI {
     for (const request of this.#hostRequests.values()) request.reject(new Error("Extension UI generation retired"));
     this.#hostRequests.clear();
     for (const id of [...this.#regions.keys()]) this.#remove(id);
+    this.#editorFactory = undefined;
+    this.#clearEditorSlot();
     this.#components.clear();
     this.#statuses.clear();
     this.#shortcuts.clear();

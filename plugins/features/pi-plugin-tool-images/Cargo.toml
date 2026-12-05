@@ -1,0 +1,13 @@
+[package]
+name = "pi-plugin-tool-images"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+pi-core.workspace = true
+pi-media.workspace = true
+pi-plugin.workspace = true
+tokio.workspace = true

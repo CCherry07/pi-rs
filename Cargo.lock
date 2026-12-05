@@ -3131,6 +3131,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "pi"
+version = "2.0.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "pi-agent",
+ "pi-core",
+ "pi-macros",
+ "pi-plugin",
+ "pi-plugin-anthropic",
+ "pi-plugin-google",
+ "pi-plugin-openai",
+ "pi-plugin-openrouter",
+ "pi-plugin-prompts",
+ "pi-plugin-skills",
+ "pi-plugin-subagents",
+ "pi-plugin-tool-images",
+ "pi-provider",
+ "pi-provider-catalog",
+ "pi-runtime",
+ "pi-session",
+ "pi-telemetry",
+ "pi-test-support",
+ "schemars 1.2.2",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+]
+
+[[package]]
 name = "pi-acp"
 version = "2.0.0"
 dependencies = [
@@ -3262,6 +3294,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "fs2",
+ "pi",
  "pi-agent",
  "pi-bench",
  "pi-core",
@@ -3269,39 +3302,29 @@ dependencies = [
  "pi-js-plugin",
  "pi-media",
  "pi-plugin",
- "pi-plugin-anthropic",
- "pi-plugin-azure-openai",
  "pi-plugin-bash",
- "pi-plugin-bedrock",
  "pi-plugin-codemode",
  "pi-plugin-copilot",
  "pi-plugin-edit",
  "pi-plugin-find",
  "pi-plugin-gateways",
- "pi-plugin-google",
  "pi-plugin-grep",
  "pi-plugin-hashline-edit",
  "pi-plugin-ls",
  "pi-plugin-manager",
  "pi-plugin-mcp",
+ "pi-plugin-mcp-session",
  "pi-plugin-memory-hermes",
- "pi-plugin-mistral",
  "pi-plugin-models",
  "pi-plugin-openai",
- "pi-plugin-openrouter",
  "pi-plugin-powershell",
- "pi-plugin-prompts",
  "pi-plugin-read",
  "pi-plugin-schedule",
  "pi-plugin-session-transfer",
- "pi-plugin-skills",
- "pi-plugin-subagents",
  "pi-plugin-tool-search",
+ "pi-plugin-workspace",
  "pi-plugin-write",
- "pi-plugin-xai",
- "pi-provider",
  "pi-runtime",
- "pi-sdk",
  "pi-session",
  "pi-settings",
  "pi-shell",
@@ -3310,7 +3333,6 @@ dependencies = [
  "pi-utils",
  "serde",
  "serde_json",
- "sha2",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
@@ -3349,9 +3371,9 @@ name = "pi-eval"
 version = "2.0.0"
 dependencies = [
  "async-trait",
+ "pi",
  "pi-core",
  "pi-plugin",
- "pi-sdk",
  "pi-session",
  "pi-test-support",
  "pi-utils",
@@ -3424,6 +3446,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "pi-macros"
+version = "2.0.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "pi-media"
 version = "2.0.0"
 dependencies = [
@@ -3456,13 +3487,12 @@ dependencies = [
 name = "pi-order-agent-example"
 version = "0.1.0"
 dependencies = [
- "async-trait",
+ "pi",
  "pi-core",
- "pi-plugin",
- "pi-sdk",
  "pi-test-support",
+ "schemars 1.2.2",
+ "serde",
  "serde_json",
- "tempfile",
  "tokio",
 ]
 
@@ -3770,6 +3800,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "pi-plugin-mcp-session"
+version = "2.0.0"
+dependencies = [
+ "async-trait",
+ "pi-core",
+ "pi-js-plugin",
+ "pi-plugin",
+ "pi-plugin-mcp",
+ "pi-provider",
+ "pi-provider-catalog",
+ "pi-session",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "pi-plugin-memory-hermes"
 version = "2.0.0"
 dependencies = [
@@ -4016,7 +4065,6 @@ dependencies = [
  "pi-plugin-read",
  "pi-plugin-skills",
  "pi-runtime",
- "pi-sdk",
  "pi-session",
  "pi-test-support",
  "pi-utils",
@@ -4026,6 +4074,16 @@ dependencies = [
  "thiserror 2.0.20",
  "tokio",
  "uuid",
+]
+
+[[package]]
+name = "pi-plugin-tool-images"
+version = "2.0.0"
+dependencies = [
+ "pi-core",
+ "pi-media",
+ "pi-plugin",
+ "tokio",
 ]
 
 [[package]]
@@ -4040,6 +4098,30 @@ dependencies = [
  "serde_json",
  "tokio",
  "unicode-normalization",
+]
+
+[[package]]
+name = "pi-plugin-workspace"
+version = "2.0.0"
+dependencies = [
+ "async-trait",
+ "pi",
+ "pi-core",
+ "pi-plugin",
+ "pi-plugin-bash",
+ "pi-plugin-edit",
+ "pi-plugin-find",
+ "pi-plugin-grep",
+ "pi-plugin-ls",
+ "pi-plugin-read",
+ "pi-plugin-write",
+ "pi-test-support",
+ "pi-tool-support",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
 ]
 
 [[package]]
@@ -4083,11 +4165,43 @@ dependencies = [
  "httpdate",
  "pi-core",
  "pi-plugin",
+ "pi-utils",
  "proptest",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 2.0.20",
+ "tokio",
+]
+
+[[package]]
+name = "pi-provider-catalog"
+version = "2.0.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "pi-agent",
+ "pi-core",
+ "pi-plugin",
+ "pi-plugin-anthropic",
+ "pi-plugin-azure-openai",
+ "pi-plugin-bedrock",
+ "pi-plugin-copilot",
+ "pi-plugin-gateways",
+ "pi-plugin-google",
+ "pi-plugin-mistral",
+ "pi-plugin-models",
+ "pi-plugin-openai",
+ "pi-plugin-openrouter",
+ "pi-plugin-tool-images",
+ "pi-plugin-xai",
+ "pi-provider",
+ "pi-runtime",
+ "pi-session",
+ "serde",
+ "serde_json",
+ "tempfile",
  "tokio",
 ]
 
@@ -4131,25 +4245,6 @@ dependencies = [
  "thiserror 2.0.20",
  "tokio",
  "uuid",
-]
-
-[[package]]
-name = "pi-sdk"
-version = "2.0.0"
-dependencies = [
- "async-trait",
- "fs2",
- "pi-agent",
- "pi-core",
- "pi-plugin",
- "pi-runtime",
- "pi-session",
- "pi-telemetry",
- "pi-test-support",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
 ]
 
 [[package]]

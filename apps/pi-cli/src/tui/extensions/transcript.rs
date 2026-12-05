@@ -9,7 +9,7 @@ pub(in crate::tui) fn snapshot(app: &App) -> Vec<UiTranscriptItem> {
     app.transcript.iter().enumerate().filter_map(|(index, item)| {
         let payload = match item {
             TranscriptItem::User(text) => json!({ "kind": "user", "text": text, "streaming": false }),
-            TranscriptItem::Assistant { text, thinking, streaming, error } => json!({
+            TranscriptItem::Assistant { text, thinking, streaming, error, .. } => json!({
                 "kind": "assistant", "text": text, "thinking": thinking, "streaming": streaming, "error": error,
             }),
             TranscriptItem::Custom { entry, message, .. } => json!({ "kind": if *message { "customMessage" } else { "customEntry" }, "entry": entry }),

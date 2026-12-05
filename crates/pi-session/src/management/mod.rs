@@ -6,7 +6,10 @@ mod replacement;
 mod runtime_scope;
 mod session;
 pub use observation::{SessionObservation, SessionResetReason, SessionUpdate, SessionVersion};
-pub use options::{CreateSessionOptions, OpenSessionOptions, SessionSource};
+pub use options::{
+    CreateSessionOptions, OpenSessionOptions, SessionBackendFactory, SessionPersistenceConfig,
+    SessionSource,
+};
 pub use runtime_scope::LiveRuntimeScopeId;
 mod isolated;
 pub use isolated::{IsolatedSessionObservation, IsolatedSessionUsageSnapshot};
@@ -288,7 +291,7 @@ impl MultiSessionManager {
         }
     }
 
-    /// Creates and activates a new session, rejecting already-active paths.
+    /// Creates and activates a new session, rejecting already-active file paths.
     pub async fn create_session(
         &self,
         options: CreateSessionOptions,
@@ -298,8 +301,7 @@ impl MultiSessionManager {
                 workspace: options.workspace.snapshot(),
                 metadata: SessionHeader::metadata_from_map(options.metadata)
                     .map_err(SessionError::from)?,
-                path: options.path,
-                in_memory: options.in_memory,
+                persistence: options.persistence,
                 parent_session_id: None,
                 session_id: options.session_id,
             },
@@ -463,14 +465,16 @@ impl MultiSessionManagerInner {
         initial_state: Option<AgentSessionInitialState>,
         initial_context: Option<crate::history::IsolatedContextSeed>,
     ) -> Result<PiSession, MultiSessionManagerError> {
-        let path = comparable_path(target.path());
-        if let Some(active) = self.session_at_path(&path) {
-            return match existing {
-                ExistingSessionPolicy::Reuse => Ok(active),
-                ExistingSessionPolicy::Reject => {
-                    Err(MultiSessionManagerError::SessionAlreadyActive(path))
-                }
-            };
+        if let Some(target_path) = target.route_path() {
+            let path = comparable_path(target_path);
+            if let Some(active) = self.session_at_path(&path) {
+                return match existing {
+                    ExistingSessionPolicy::Reuse => Ok(active),
+                    ExistingSessionPolicy::Reject => {
+                        Err(MultiSessionManagerError::SessionAlreadyActive(path))
+                    }
+                };
+            }
         }
         let runtime = SessionSlot::create_with_overlay_and_initial_state(
             Arc::clone(&self.factory),
@@ -614,7 +618,10 @@ impl MultiSessionManagerInner {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .values()
-            .find(|session| comparable_path(&session.path()) == path)
+            .find(|session| {
+                let candidate = session.path();
+                !candidate.as_os_str().is_empty() && comparable_path(&candidate) == path
+            })
             .cloned()
     }
 
@@ -649,8 +656,10 @@ impl MultiSessionManagerInner {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .values()
             .any(|session| {
+                let candidate = session.path();
                 session.registration_id != owner.registration_id
-                    && comparable_path(&session.path()) == path
+                    && !candidate.as_os_str().is_empty()
+                    && comparable_path(&candidate) == path
             });
         if occupied {
             Err(MultiSessionManagerError::SessionAlreadyActive(path))

@@ -75,11 +75,14 @@ claiming Pi compatibility; do not implement from memory or from an older Pi shap
 
 ### Domain composition
 
-- `crates/pi-sdk` owns explicit, domain-neutral embedding and shared Project definitions.
-  `domains/coding` owns Coding defaults and product assembly; apps enter through `pi-coding`.
+- `crates/pi` (with `crates/pi-macros`) owns the single-crate, domain-neutral programmable SDK
+  (`Client`, `Catalog`, `Agent`, `AgentHarness`, `#[pi::tool]`), free of Project or Workspace APIs.
+  `domains/coding` owns Coding defaults, local disk discovery, and Coding-specific plugins under
+  `domains/coding/plugins/` (including `pi-plugin-workspace` for Projects/worktrees and local
+  filesystem/shell tools); apps enter through `pi-coding`.
 - Keep generic runtime/session Modules independent of Coding discovery and defaults. Inject
   prompt, shell and compaction strategies through their existing Interfaces.
-- Providers, tools and optional features remain independently reusable under `plugins/`.
+- Cross-domain providers and generic orchestration features remain independently reusable under `plugins/`.
 
 ### Models and prompts
 

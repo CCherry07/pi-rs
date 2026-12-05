@@ -136,6 +136,12 @@ impl WorkspaceSpec {
         })
     }
 
+    /// Pure virtual workspace description requiring no existing directory on disk.
+    /// Used by stateless and custom-persisted sessions when no local checkout applies.
+    pub fn virtual_root() -> Self {
+        Self::from_cwd(".")
+    }
+
     /// Compatibility adapter. Relative cwd values retain their existing meaning.
     pub fn from_cwd(cwd: impl Into<PathBuf>) -> Self {
         let cwd = cwd.into();

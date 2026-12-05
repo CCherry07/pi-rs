@@ -62,6 +62,34 @@ pub struct SkillInfo {
     pub disable_model_invocation: bool,
 }
 
+impl SkillInfo {
+    /// Constructs a pure in-memory skill with no filesystem path.
+    /// Inline skills are injected directly into `<skills>` in the system prompt
+    /// without requiring local `read` or `bash` filesystem tools.
+    pub fn inline(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        content: impl Into<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            description: description.into(),
+            file_path: PathBuf::new(),
+            content: content.into(),
+            disable_model_invocation: false,
+        }
+    }
+
+    pub fn with_disable_model_invocation(mut self, disable: bool) -> Self {
+        self.disable_model_invocation = disable;
+        self
+    }
+
+    pub fn is_inline(&self) -> bool {
+        self.file_path.as_os_str().is_empty()
+    }
+}
+
 /// Model-facing metadata shared with the Coding prompt's mutable options.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -421,6 +449,19 @@ impl SkillsPlugin {
         }
     }
 
+    pub fn with_commands(mut self, enable_commands: bool) -> Self {
+        self.enable_commands = enable_commands;
+        self
+    }
+
+    pub fn with_prompt_projector(
+        mut self,
+        prompt_projector: Arc<dyn SkillPromptProjector>,
+    ) -> Self {
+        self.prompt_projector = Some(prompt_projector);
+        self
+    }
+
     pub fn skills(&self) -> &[SkillInfo] {
         self.catalog.skills()
     }
@@ -488,6 +529,16 @@ struct SkillCommand {
 }
 
 fn skill_source_info(skill: &SkillInfo) -> pi_plugin::CommandSourceInfo {
+    if skill.is_inline() {
+        return pi_plugin::CommandSourceInfo {
+            path: String::new(),
+            source: "inline".to_string(),
+            scope: pi_plugin::CommandSourceScope::Temporary,
+            origin: pi_plugin::CommandSourceOrigin::TopLevel,
+            base_dir: None,
+            changelog_path: None,
+        };
+    }
     pi_plugin::CommandSourceInfo {
         path: skill.file_path.to_string_lossy().into_owned(),
         source: "local".to_string(),
@@ -536,17 +587,25 @@ impl Command for SkillCommand {
 }
 
 fn render_skill_invocation(skill: &SkillInfo, arguments: &str) -> String {
-    let base_dir = skill
-        .file_path
-        .parent()
-        .unwrap_or_else(|| std::path::Path::new("."));
-    let block = format!(
-        "<skill name=\"{}\" location=\"{}\">\nReferences are relative to {}.\n\n{}\n</skill>",
-        skill.name,
-        slash_path(&skill.file_path),
-        slash_path(base_dir),
-        skill.content
-    );
+    let block = if skill.is_inline() {
+        format!(
+            "<skill name=\"{}\">\n{}\n</skill>",
+            escape_xml(&skill.name),
+            skill.content
+        )
+    } else {
+        let base_dir = skill
+            .file_path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."));
+        format!(
+            "<skill name=\"{}\" location=\"{}\">\nReferences are relative to {}.\n\n{}\n</skill>",
+            skill.name,
+            slash_path(&skill.file_path),
+            slash_path(base_dir),
+            skill.content
+        )
+    };
     if arguments.is_empty() {
         block
     } else {
@@ -626,16 +685,51 @@ impl Plugin for SkillsPlugin {
             .prompt_state
             .as_ref()
             .map_or(&[][..], |state| state.hidden_tools());
-        let Some(reader) = SkillFileReadTool::from_selection(&event.active_tools, hidden) else {
-            return Ok(BeforeAgentStartPatch::default());
-        };
-        let catalog = format_skills_for_prompt(projection.skills(), reader);
-        if catalog.prompt.is_empty() {
+        let file_skills = projection
+            .skills()
+            .iter()
+            .filter(|skill| !skill.is_inline())
+            .cloned()
+            .collect::<Vec<_>>();
+        let inline_skills = projection
+            .skills()
+            .iter()
+            .filter(|skill| skill.is_inline() && !skill.disable_model_invocation)
+            .collect::<Vec<_>>();
+
+        let mut prompt_suffix = String::new();
+        let mut contributions = Vec::new();
+        if !file_skills.is_empty()
+            && let Some(reader) = SkillFileReadTool::from_selection(&event.active_tools, hidden)
+        {
+            let catalog = format_skills_for_prompt(&file_skills, reader);
+            prompt_suffix.push_str(&catalog.prompt);
+            contributions.extend(catalog.contributions);
+        }
+        if !inline_skills.is_empty() {
+            prompt_suffix.push_str("\n\n<skills>\n");
+            for skill in inline_skills {
+                let entry = format!(
+                    "  <skill name=\"{}\" description=\"{}\">\n{}\n  </skill>\n",
+                    escape_xml(&skill.name),
+                    escape_xml(&skill.description),
+                    skill.content
+                );
+                prompt_suffix.push_str(&entry);
+                contributions.push(pi_core::PromptContribution {
+                    category: pi_core::ContextCategory::Skills,
+                    name: skill.name.clone(),
+                    text: entry,
+                });
+            }
+            prompt_suffix.push_str("</skills>");
+        }
+        if prompt_suffix.is_empty() {
             return Ok(BeforeAgentStartPatch::default());
         }
         Ok(BeforeAgentStartPatch {
-            prompt_contributions: catalog.contributions,
-            system_prompt: Some(format!("{}{}", event.system_prompt, catalog.prompt)),
+            prompt_contributions: contributions,
+            system_prompt: Some(format!("{}{prompt_suffix}", event.system_prompt)),
             messages: Vec::new(),
             prompt_state: None,
         })

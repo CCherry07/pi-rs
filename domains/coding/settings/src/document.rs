@@ -5,10 +5,12 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
 use crate::{
-    BranchSummarySettings, CompactionSettings, DefaultProjectTrust, FeatureSettings, ImageSettings,
-    PackageSource, ProviderRetrySettings, QueueModeSetting, RetrySettings, SettingsDiagnostic,
-    SettingsDiagnosticKind, SettingsError, SettingsScope, SettingsValues, TerminalSettings,
-    ThinkingBudgetsSettings, ThinkingLevelSetting, TransportSetting,
+    BranchSummarySettings, CompactionSettings, DefaultProjectTrust, DoubleEscapeActionSetting,
+    FeatureSettings, FullscreenExitOutputSetting, FullscreenScrollbarSetting, ImageSettings,
+    MarkdownSettings, MermaidModeSetting, PackageSource, ProviderRetrySettings, QueueModeSetting,
+    QuietStartupSetting, RetrySettings, SettingsDiagnostic, SettingsDiagnosticKind, SettingsError,
+    SettingsScope, SettingsValues, TerminalSettings, ThinkingBudgetsSettings, ThinkingLevelSetting,
+    TransportSetting, TreeFilterModeSetting, TuiModeSetting,
 };
 
 pub(crate) fn read(path: &Path) -> Result<Map<String, Value>, SettingsError> {
@@ -131,6 +133,65 @@ pub(crate) fn decode_values(
         output_pad: optional_u64(document, "outputPad", origin, diagnostics)
             .filter(|value| *value == 0)
             .map_or(1, |value| value as u8),
+        editor_padding_x: optional_u64(document, "editorPaddingX", origin, diagnostics)
+            .map_or(0, |value| value.min(3) as u8),
+        autocomplete_max_visible: optional_u64(
+            document,
+            "autocompleteMaxVisible",
+            origin,
+            diagnostics,
+        )
+        .map_or(5, |value| value.clamp(3, 20) as u8),
+        quiet_startup: decode_quiet_startup(document, origin, diagnostics),
+        show_hardware_cursor: optional_bool(document, "showHardwareCursor", origin, diagnostics),
+        tui_mode: optional_enum(
+            document,
+            "tuiMode",
+            origin,
+            diagnostics,
+            TuiModeSetting::parse_setting,
+        )
+        .unwrap_or_default(),
+        fullscreen_exit_output: optional_enum(
+            document,
+            "fullscreenExitOutput",
+            origin,
+            diagnostics,
+            FullscreenExitOutputSetting::parse_setting,
+        )
+        .unwrap_or_default(),
+        fullscreen_scrollbar: optional_enum(
+            document,
+            "fullscreenScrollbar",
+            origin,
+            diagnostics,
+            FullscreenScrollbarSetting::parse_setting,
+        )
+        .unwrap_or_default(),
+        fullscreen_copy_on_select: optional_bool(
+            document,
+            "fullscreenCopyOnSelect",
+            origin,
+            diagnostics,
+        )
+        .unwrap_or(true),
+        tree_filter_mode: optional_enum(
+            document,
+            "treeFilterMode",
+            origin,
+            diagnostics,
+            TreeFilterModeSetting::parse_setting,
+        )
+        .unwrap_or_default(),
+        double_escape_action: optional_enum(
+            document,
+            "doubleEscapeAction",
+            origin,
+            diagnostics,
+            DoubleEscapeActionSetting::parse_setting,
+        )
+        .unwrap_or_default(),
+        markdown: decode_markdown(document, origin, diagnostics),
         terminal: decode_terminal(document, origin, diagnostics),
         enable_skill_commands: optional_bool(document, "enableSkillCommands", origin, diagnostics)
             .unwrap_or(true),
@@ -153,6 +214,55 @@ pub(crate) fn decode_values(
             diagnostics,
         ),
         images: decode_images(document, origin, diagnostics),
+    }
+}
+
+fn decode_quiet_startup(
+    document: &Map<String, Value>,
+    origin: Option<(SettingsScope, &Path)>,
+    diagnostics: &mut Vec<SettingsDiagnostic>,
+) -> QuietStartupSetting {
+    let Some(value) = document.get("quietStartup") else {
+        return QuietStartupSetting::Off;
+    };
+    if let Some(enabled) = value.as_bool() {
+        return if enabled {
+            QuietStartupSetting::All
+        } else {
+            QuietStartupSetting::Off
+        };
+    }
+    if value.as_str() == Some("header") {
+        return QuietStartupSetting::Header;
+    }
+    invalid(
+        origin,
+        format!("unsupported quietStartup value {value}"),
+        diagnostics,
+    );
+    QuietStartupSetting::Off
+}
+
+fn decode_markdown(
+    document: &Map<String, Value>,
+    origin: Option<(SettingsScope, &Path)>,
+    diagnostics: &mut Vec<SettingsDiagnostic>,
+) -> MarkdownSettings {
+    let defaults = MarkdownSettings::default();
+    let Some(object) = optional_object(document, "markdown", origin, diagnostics) else {
+        return defaults;
+    };
+    MarkdownSettings {
+        code_block_indent: optional_string(object, "codeBlockIndent", origin, diagnostics)
+            .unwrap_or(defaults.code_block_indent),
+        mermaid: optional_enum(
+            object,
+            "mermaid",
+            origin,
+            diagnostics,
+            MermaidModeSetting::parse_setting,
+        )
+        .unwrap_or(defaults.mermaid),
     }
 }
 

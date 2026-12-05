@@ -160,6 +160,7 @@ async fn run(
         return commands::package::run(&cli, &config, command, &settings).await;
     }
 
+    let startup_cwd = config.cwd.clone();
     let launch = prepare_session_launch(&cli, &mut config)?;
     let stdin_is_terminal = std::io::stdin().is_terminal();
     let interactive =
@@ -184,9 +185,15 @@ async fn run(
             .images
             .auto_resize;
         let arguments = cli.prompt.clone();
-        // Startup @files are relative to the invocation's --cwd, even when a
-        // resumed session restores a different working directory.
-        let cwd = cli.cwd.clone();
+        // Startup @files are relative to the invocation's --cwd (or --workspace preset cwd),
+        // even when a resumed session restores a different working directory.
+        let cwd = cli.cwd.clone().unwrap_or_else(|| {
+            if cli.workspace.is_some() {
+                startup_cwd
+            } else {
+                std::path::PathBuf::from(".")
+            }
+        });
         tokio::task::spawn_blocking(move || {
             resolve_input(&arguments, &cwd, stdin_is_terminal, auto_resize)
         })
@@ -267,11 +274,11 @@ async fn run(
                 .await
         } else {
             sessions
-                .create_session(pi_session::CreateSessionOptions {
-                    session_id: launch.create_session_id,
-                    in_memory: cli.no_session,
-                    ..pi_session::CreateSessionOptions::new(&cwd, &session_path)
-                })
+                .create_session(
+                    pi_session::CreateSessionOptions::new(&cwd, &session_path)
+                        .with_optional_session_id(launch.create_session_id)
+                        .with_persistence(!cli.no_session),
+                )
                 .await
         }
         .map_err(|error| error.to_string())

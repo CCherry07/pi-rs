@@ -1,13 +1,14 @@
-# pi-sdk
+# pi
 
-Domain-neutral agent composition using the existing `MultiSessionManager`, `PiSession`,
-and transactional session generation lifecycle. The Coding product's defaults live in
-[`pi-coding`](coding.md).
+Single-crate, domain-neutral programmable Rust SDK using the shared `MultiSessionManager`,
+`PiSession`, and transactional session generation lifecycle. The Coding product's defaults and
+workspace/project plugins live in [`pi-coding`](coding.md).
 
-Supply the model, complete base prompt, and plugin factories explicitly:
+Use `pi::providers::<vendor>::Client` / `pi::providers::Catalog` with `#[pi::tool]` for fluent
+diskless agents, or `AgentHarness` to supply the model, base prompt, and plugin factories explicitly:
 
 ```rust,ignore
-use pi_sdk::{AgentHarness, CreateSessionOptions, ModelSelection};
+use pi::{AgentHarness, CreateSessionOptions, ModelSelection};
 
 let harness = AgentHarness::builder(
     ModelSelection::new("my-provider", "my-model"),
@@ -18,7 +19,7 @@ let harness = AgentHarness::builder(
 .build();
 
 let session = harness.sessions()
-    .create_session(CreateSessionOptions::new(workspace_directory, session_file))
+    .create_session(CreateSessionOptions::ephemeral())
     .await?;
 session.current().prompt("Where is order ORD-42?").await?;
 session.reload().await?;
@@ -42,7 +43,8 @@ runtime's existing dynamic factory. The string passed to `AgentHarness::builder`
 compatible exact-prompt API; this optional method replaces it:
 
 ```rust,ignore
-use pi_sdk::{PreparedSystemPrompt, PromptContext, PromptOutput, SystemPrompt, WorkspaceSnapshot};
+use pi::{PreparedSystemPrompt, PromptContext, PromptOutput, SystemPrompt};
+use pi_core::WorkspaceSnapshot;
 
 let builder = builder.system_prompt(SystemPrompt::dynamic(|workspace: &WorkspaceSnapshot| {
     let policy = std::fs::read_to_string(workspace.cwd().join("policy.txt"))
@@ -75,7 +77,6 @@ Use `open_session(path, OpenSessionOptions::default())` to resume a saved sessio
 `SessionSource::Store(store)` when the history store has already been opened.
 Session capabilities available to plugins and tools refer to that exact managed session;
 they support the same history, model, and event operations used by the Coding product.
-The `projects` module remains available for applications that want durable project definitions.
 
 The configured model starts fresh sessions. An options-level `initial_model` request (including
 domain-supplied settings defaults) is resolved before the first model record and provider request.

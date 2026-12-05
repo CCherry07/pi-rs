@@ -70,6 +70,9 @@ pub(in crate::tui) struct Paint {
 }
 
 impl Graphics {
+    pub(super) fn protocol_supported() -> bool {
+        ImageProtocol::detect().is_some()
+    }
     pub(super) fn set_enabled(&mut self, enabled: bool) {
         self.disabled = !enabled;
     }

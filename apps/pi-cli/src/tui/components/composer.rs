@@ -1,5 +1,5 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui::style::{Color, Style};
+use ratatui::style::Style;
 use ratatui_textarea::{
     CursorMove, Input as TextAreaInput, Key as TextAreaKey, TextArea, WrapMode,
 };
@@ -20,8 +20,6 @@ impl ComposerInput {
         let lines = text.split('\n').map(str::to_owned).collect::<Vec<_>>();
         let mut editor = TextArea::new(lines);
         editor.set_cursor_line_style(Style::default());
-        editor.set_placeholder_text("Ask pi to do anything");
-        editor.set_placeholder_style(Style::default().fg(Color::DarkGray));
         editor.set_wrap_mode(WrapMode::WordOrGlyph);
         editor.move_cursor(CursorMove::Bottom);
         editor.move_cursor(CursorMove::End);
@@ -98,6 +96,38 @@ impl ComposerInput {
 
     pub(in crate::tui) fn widget(&self) -> &TextArea<'static> {
         &self.editor
+    }
+
+    pub(in crate::tui) fn rendered_cursor_position(
+        &self,
+        area: ratatui::layout::Rect,
+        buffer: &ratatui::buffer::Buffer,
+    ) -> Option<ratatui::layout::Position> {
+        if area.is_empty() {
+            return None;
+        }
+        for y in area.y..area.bottom() {
+            for x in area.x..area.right() {
+                if buffer[(x, y)]
+                    .modifier
+                    .contains(ratatui::style::Modifier::REVERSED)
+                {
+                    return Some(ratatui::layout::Position::new(x, y));
+                }
+            }
+        }
+        let screen = self.editor.screen_cursor();
+        let x = area.x.saturating_add(
+            u16::try_from(screen.col)
+                .unwrap_or(u16::MAX)
+                .min(area.width.saturating_sub(1)),
+        );
+        let y = area.y.saturating_add(
+            u16::try_from(screen.row)
+                .unwrap_or(u16::MAX)
+                .min(area.height.saturating_sub(1)),
+        );
+        Some(ratatui::layout::Position::new(x, y))
     }
 }
 

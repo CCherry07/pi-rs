@@ -1,91 +1,62 @@
-//! Deterministic domain composition: a real order tool driven by a scripted local provider.
+//! Pure programmable order-support agent built on the single-crate `pi` SDK:
+//! zero `.pi` directory scanning, zero `tempdir()`, zero `.jsonl` paths, and zero ambient env reads.
 
-use std::sync::Arc;
-
-use async_trait::async_trait;
-use pi_core::{
-    ContentBlock, Message, ModelSelection, PluginId, ToolCall, ToolCallId, ToolExecutionMode,
-    ToolResult, ToolSpec,
-};
-use pi_plugin::{Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
-use pi_sdk::{AgentHarness, CreateSessionOptions};
+use pi::prelude::*;
+use pi::providers::CustomClient;
+use pi_core::ToolCall;
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn, raw_json_value};
-use serde_json::{Value, json};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
 
-struct OrdersPlugin;
-
-#[pi_plugin::plugin]
-impl Plugin for OrdersPlugin {
-    fn id(&self) -> PluginId {
-        PluginId::new("orders")
-    }
-
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
-        context.register_tool(Arc::new(LookupOrder))
-    }
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct LookupOrderArgs {
+    order_id: String,
 }
 
-struct LookupOrder;
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OrderRecord {
+    found: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    order_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tracking_number: Option<&'static str>,
+    session_id: String,
+}
 
-#[async_trait]
-impl Tool for LookupOrder {
-    fn spec(&self) -> ToolSpec {
-        ToolSpec {
-            output_schema: None,
-            constrained_sampling: None,
-            name: "lookup_order".into(),
-            label: "Look up order".into(),
-            description: "Finds the fulfillment status of an order by its identifier.".into(),
-            parameters: raw_json_value(&json!({
-                "type": "object",
-                "properties": {"orderId": {"type": "string"}},
-                "required": ["orderId"],
-                "additionalProperties": false
-            })),
-            execution_mode: ToolExecutionMode::Parallel,
-            prompt_snippet: None,
-            prompt_guidelines: Vec::new(),
-        }
+/// Finds the fulfillment status of an order by its identifier.
+#[pi::tool]
+async fn lookup_order(
+    context: ToolContext,
+    args: LookupOrderArgs,
+) -> Result<Json<OrderRecord>, String> {
+    let session_id = context.session.id().map_err(|error| error.to_string())?;
+    if args.order_id != "ORD-42" {
+        return Ok(Json(OrderRecord {
+            found: false,
+            order_id: None,
+            status: None,
+            tracking_number: None,
+            session_id,
+        }));
     }
-
-    async fn execute(
-        &self,
-        context: ToolContext,
-        _call: ToolCallId,
-        input: Arc<serde_json::value::RawValue>,
-        _updates: ToolUpdateSink,
-    ) -> Result<ToolResult, ToolError> {
-        context.signal().check().map_err(|_| ToolError::Aborted)?;
-        let input: Value = serde_json::from_str(input.get())
-            .map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
-        let order_id = input["orderId"]
-            .as_str()
-            .ok_or_else(|| ToolError::InvalidArguments("orderId is required".into()))?;
-        // This in-memory record stands in for the domain's order service.
-        // The service owns authorization and business rules when connected to real data.
-        if order_id != "ORD-42" {
-            return Ok(ToolResult::text(json!({"found": false}).to_string()));
-        }
-        Ok(ToolResult::text(
-            json!({
-                "orderId": order_id,
-                "status": "shipped",
-                "trackingNumber": "DEMO-0042",
-                "sessionId": context.session.id()?
-            })
-            .to_string(),
-        ))
-    }
+    Ok(Json(OrderRecord {
+        found: true,
+        order_id: Some(args.order_id),
+        status: Some("shipped"),
+        tracking_number: Some("DEMO-0042"),
+        session_id,
+    }))
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let harness = AgentHarness::builder(
-        ModelSelection::new("scripted", "test"),
-        "You help customers track orders. Look up order facts before answering.",
-    )
-    .plugin_factory(|| OrdersPlugin)
-    .provider_plugin_factory(|| {
+    // In production, replace `CustomClient` with e.g. `pi::providers::anthropic::Client::new(api_key)`.
+    let client = CustomClient::new("scripted", || {
         ScriptedProviderPlugin::scripted([
             ScriptedTurn::ToolCalls(vec![ToolCall::new(
                 "lookup-42",
@@ -94,26 +65,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             )]),
             ScriptedTurn::Text("Order ORD-42 has shipped. Tracking number: DEMO-0042.".into()),
         ])
-    })
-    .build();
-    let storage = tempfile::tempdir()?;
-    let session = harness
-        .sessions()
-        .create_session(CreateSessionOptions::new(
-            storage.path(),
-            storage.path().join("order.jsonl"),
+    });
+
+    let agent = client
+        .agent("test")
+        .preamble("You help customers track orders. Look up order facts before answering.")
+        .skill(Skill::inline(
+            "shipping-policy",
+            "Order status reporting rules",
+            "Always include the exact tracking number when an order has shipped.",
         ))
-        .await?;
-    session.current().prompt("Where is order ORD-42?").await?;
-    for message in session.current().snapshot().agent.messages.iter() {
-        if let Message::Assistant(assistant) = message {
-            for block in &assistant.content {
-                if let ContentBlock::Text(text) = block {
-                    println!("{}", text.text);
-                }
-            }
-        }
-    }
-    harness.sessions().shutdown().await?;
+        .tool(lookup_order)
+        .build();
+
+    let response = agent.prompt("Where is order ORD-42?").await?;
+    println!("{response}");
+
+    agent.shutdown().await?;
     Ok(())
 }

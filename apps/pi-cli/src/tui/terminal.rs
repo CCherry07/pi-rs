@@ -27,7 +27,7 @@ use super::view::draw_project_trust_prompt;
 
 pub(in crate::tui) type TuiTerminal = Terminal<CrosstermBackend<Stdout>>;
 
-const TERMINAL_COLOR_QUERY_TIMEOUT: Duration = Duration::from_millis(80);
+const TERMINAL_COLOR_QUERY_TIMEOUT: Duration = Duration::from_millis(100);
 pub(in crate::tui) const MOUSE_SCROLL_LINES_PER_TICK: usize = 3;
 
 const TERMINAL_MODE_INACTIVE: u8 = 0;
@@ -62,6 +62,35 @@ impl TerminalSession {
 
     pub(in crate::tui) fn finish(mut self) -> io::Result<()> {
         self.restore()
+    }
+
+    /// Leave the active terminal session, optionally printing a post-exit payload (e.g.
+    /// `fullscreenExitOutput: "transcript"`) after restoring the main screen.
+    pub(in crate::tui) fn finish_with_output(
+        mut self,
+        post_exit_output: Option<&str>,
+    ) -> io::Result<()> {
+        self.restore()?;
+        if let Some(output) = post_exit_output
+            && !output.is_empty()
+        {
+            let mut stdout = io::stdout();
+            write!(stdout, "{output}")?;
+            stdout.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Switch live between fullscreen alternate-screen and main-screen (`tuiMode`).
+    pub(in crate::tui) fn set_fullscreen(&mut self, fullscreen: bool) -> io::Result<()> {
+        if self.fullscreen == fullscreen {
+            return Ok(());
+        }
+        if self.active {
+            self.restore()?;
+        }
+        self.fullscreen = fullscreen;
+        self.resume()
     }
 
     pub(in crate::tui) fn set_progress(&mut self, owner: &str, active: bool) -> Result<(), String> {
@@ -225,30 +254,11 @@ async fn select_project_trust_loop(
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum TerminalAppearance {
     Light,
+    #[default]
     Dark,
-}
-
-pub(in crate::tui) fn code_block_background(appearance: TerminalAppearance) -> Color {
-    markdown_theme(appearance).code_background()
-}
-
-pub(in crate::tui) fn markdown_theme(
-    appearance: TerminalAppearance,
-) -> crate::markdown::MarkdownTheme {
-    let appearance = match appearance {
-        TerminalAppearance::Light => crate::markdown::Appearance::Light,
-        TerminalAppearance::Dark => crate::markdown::Appearance::Dark,
-    };
-    crate::markdown::MarkdownTheme::new(appearance)
-}
-
-pub(in crate::tui) fn markdown_theme_for(
-    appearance: crate::markdown::Appearance,
-) -> crate::markdown::MarkdownTheme {
-    crate::markdown::MarkdownTheme::new(appearance)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -257,23 +267,41 @@ pub(in crate::tui) struct UiPalette {
     pub(in crate::tui) accent: Color,
     pub(in crate::tui) terminal_appearance: TerminalAppearance,
     has_background: bool,
+    pub(in crate::tui) terminal_colors: super::system_theme::TerminalColors,
 }
 
 impl UiPalette {
     pub(in crate::tui) fn detect() -> Self {
-        let background = query_terminal_background().or_else(background_from_colorfgbg);
-        Self::from_background(background)
+        let mut colors = query_terminal_colors();
+        if colors.background.is_none() {
+            colors.background = background_from_colorfgbg();
+        }
+        Self::from_terminal_colors(colors)
     }
 
     pub(in crate::tui) fn from_background(background: Option<RgbColor>) -> Self {
-        let appearance = background
-            .map(terminal_appearance)
+        Self::from_terminal_colors(super::system_theme::TerminalColors {
+            foreground: None,
+            background,
+            palette: None,
+        })
+    }
+
+    pub(in crate::tui) fn from_terminal_colors(
+        terminal_colors: super::system_theme::TerminalColors,
+    ) -> Self {
+        let appearance = terminal_colors
+            .background
+            .map(|bg| {
+                super::system_theme::detect_terminal_appearance(bg, terminal_colors.foreground)
+            })
             .unwrap_or(TerminalAppearance::Dark);
         Self {
-            composer_background: background.map(composer_surface_color),
+            composer_background: terminal_colors.background.map(composer_surface_color),
             accent: Self::accent_for(appearance),
             terminal_appearance: appearance,
-            has_background: background.is_some(),
+            has_background: terminal_colors.background.is_some(),
+            terminal_colors,
         }
     }
 
@@ -303,63 +331,201 @@ impl UiPalette {
             accent: Self::accent_for(appearance),
             terminal_appearance: appearance,
             has_background: true,
+            terminal_colors: self.terminal_colors,
         }
     }
 }
 
-pub(in crate::tui) fn selection_background(appearance: TerminalAppearance) -> Color {
-    match appearance {
-        TerminalAppearance::Light => Color::Rgb(161, 204, 251),
-        TerminalAppearance::Dark => Color::Rgb(10, 78, 152),
-    }
+/// Target reported by an OSC 10, OSC 11, or OSC 4 color response.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::tui) enum OscColorTarget {
+    Foreground,
+    Background,
+    Palette(u8),
 }
 
-fn query_terminal_background() -> Option<RgbColor> {
-    let mut terminal = PlatformTerminal::new().ok()?;
-    terminal.enter_raw_mode().ok()?;
-    let result = (|| -> io::Result<Option<RgbColor>> {
-        let query = Osc::ChangeDynamicColors(
-            DynamicColorNumber::TextBackgroundColor,
-            vec![ColorOrQuery::Query],
-        );
-        write!(terminal, "{query}")?;
+/// Parse an OSC 10 (fg), OSC 11 (bg), or OSC 4 (ANSI palette) color reply.
+/// Ported from `legacy/pi/packages/tui/src/terminal-colors.ts`.
+pub(in crate::tui) fn parse_osc_color_response(
+    data: &str,
+) -> Option<(OscColorTarget, Option<RgbColor>)> {
+    let body = data.strip_prefix("\x1b]")?;
+    let body = body
+        .strip_suffix('\x07')
+        .or_else(|| body.strip_suffix("\x1b\\"))?;
+    let (target, raw_val) = if let Some(rest) = body.strip_prefix("10;") {
+        (OscColorTarget::Foreground, rest)
+    } else if let Some(rest) = body.strip_prefix("11;") {
+        (OscColorTarget::Background, rest)
+    } else {
+        let rest = body.strip_prefix("4;")?;
+        let (idx_str, val) = rest.split_once(';')?;
+        let idx = idx_str.parse::<u8>().ok()?;
+        (OscColorTarget::Palette(idx), val)
+    };
+    Some((target, parse_osc_color_value(raw_val)))
+}
+
+fn parse_osc_hex_channel(channel: &str) -> Option<u8> {
+    if channel.is_empty() || channel.len() > 4 || !channel.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let max = (16_u32.pow(channel.len() as u32)).saturating_sub(1);
+    if max == 0 {
+        return None;
+    }
+    let val = u32::from_str_radix(channel, 16).ok()?;
+    Some(((f64::from(val) / f64::from(max)) * 255.0).round() as u8)
+}
+
+fn parse_osc_color_value(raw: &str) -> Option<RgbColor> {
+    let value = raw.trim();
+    if let Some(hex) = value.strip_prefix('#') {
+        if hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            return Some(RgbColor::new(r, g, b));
+        }
+        if hex.len() == 12 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Some(RgbColor::new(
+                parse_osc_hex_channel(&hex[0..4])?,
+                parse_osc_hex_channel(&hex[4..8])?,
+                parse_osc_hex_channel(&hex[8..12])?,
+            ));
+        }
+        return None;
+    }
+    let rgb_str = value
+        .strip_prefix("rgb:")
+        .or_else(|| value.strip_prefix("RGB:"))
+        .or_else(|| value.strip_prefix("rgba:"))
+        .or_else(|| value.strip_prefix("RGBA:"))
+        .unwrap_or(value);
+    let mut parts = rgb_str.split('/');
+    let r = parse_osc_hex_channel(parts.next()?)?;
+    let g = parse_osc_hex_channel(parts.next()?)?;
+    let b = parse_osc_hex_channel(parts.next()?)?;
+    Some(RgbColor::new(r, g, b))
+}
+
+/// Parse DEC mode 2031 live OS color-scheme report (`\x1b[?997;1n` = dark, `\x1b[?997;2n` = light).
+pub(in crate::tui) fn parse_color_scheme_report(data: &str) -> Option<TerminalAppearance> {
+    let mut rest = data;
+    let mut result = None;
+    while !rest.is_empty() {
+        let after = rest.strip_prefix("\x1b[?997;")?;
+        if let Some(tail) = after.strip_prefix("1n") {
+            result = Some(TerminalAppearance::Dark);
+            rest = tail;
+        } else {
+            let tail = after.strip_prefix("2n")?;
+            result = Some(TerminalAppearance::Light);
+            rest = tail;
+        }
+    }
+    result
+}
+
+/// Detect whether the active terminal supports OSC 8 clickable hyperlinks.
+pub(in crate::tui) fn supports_osc8_hyperlinks() -> bool {
+    if std::env::var("NO_HYPERLINKS").ok().as_deref() == Some("1") {
+        return false;
+    }
+    if matches!(
+        std::env::var("TERM_PROGRAM").as_deref(),
+        Ok("iTerm.app"
+            | "WezTerm"
+            | "ghostty"
+            | "kitty"
+            | "vscode"
+            | "WarpTerminal"
+            | "Hyper"
+            | "Tabby")
+    ) {
+        return true;
+    }
+    if std::env::var("KITTY_WINDOW_ID").is_ok()
+        || std::env::var("GHOSTTY_RESOURCES_DIR").is_ok()
+        || std::env::var("WT_SESSION").is_ok()
+        || std::env::var("VTE_VERSION").is_ok()
+    {
+        return true;
+    }
+    false
+}
+
+/// Query OSC 10 (fg) and OSC 11 (bg) fenced by DA1 (`\x1b[c`), bounded by
+/// `TERMINAL_COLOR_QUERY_TIMEOUT`. ANSI palette slots (OSC 4;0..15) are queried
+/// non-blockingly once the interactive input stream is active.
+fn query_terminal_colors() -> super::system_theme::TerminalColors {
+    let mut result = super::system_theme::TerminalColors::default();
+    let Ok(mut terminal) = PlatformTerminal::new() else {
+        return result;
+    };
+    if terminal.enter_raw_mode().is_err() {
+        return result;
+    }
+    let _ = (|| -> io::Result<()> {
+        write!(terminal, "\x1b]10;?\x07\x1b]11;?\x07\x1b[c")?;
         terminal.flush()?;
-        if !terminal.poll(
-            is_background_color_response,
-            Some(TERMINAL_COLOR_QUERY_TIMEOUT),
-        )? {
-            return Ok(None);
+
+        let deadline = std::time::Instant::now() + TERMINAL_COLOR_QUERY_TIMEOUT;
+        while let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) {
+            if remaining.is_zero() {
+                break;
+            }
+            if !terminal.poll(|_| true, Some(remaining))? {
+                break;
+            }
+            let event = terminal.read(|_| true)?;
+            match event {
+                TerminaEvent::Osc(Osc::ChangeDynamicColors(
+                    DynamicColorNumber::TextForegroundColor,
+                    colors,
+                )) => {
+                    if let Some(rgb) = colors.into_iter().find_map(|c| match c {
+                        ColorOrQuery::Color(rgb) => Some(rgb),
+                        ColorOrQuery::Query => None,
+                    }) {
+                        result.foreground = Some(rgb);
+                    }
+                }
+                TerminaEvent::Osc(Osc::ChangeDynamicColors(
+                    DynamicColorNumber::TextBackgroundColor,
+                    colors,
+                )) => {
+                    if let Some(rgb) = colors.into_iter().find_map(|c| match c {
+                        ColorOrQuery::Color(rgb) => Some(rgb),
+                        ColorOrQuery::Query => None,
+                    }) {
+                        result.background = Some(rgb);
+                    }
+                }
+                TerminaEvent::Csi(termina::escape::csi::Csi::Device(
+                    termina::escape::csi::Device::DeviceAttributes(_),
+                )) => {
+                    break;
+                }
+                _ => {}
+            }
         }
-        Ok(background_from_terminal_event(
-            terminal.read(is_background_color_response)?,
-        ))
+        Ok(())
     })();
     let _ = terminal.enter_cooked_mode();
-    result.ok().flatten()
+    result
 }
 
-fn is_background_color_response(event: &TerminaEvent) -> bool {
-    matches!(
-        event,
-        TerminaEvent::Osc(Osc::ChangeDynamicColors(
-            DynamicColorNumber::TextBackgroundColor,
-            colors,
-        )) if colors.iter().any(|color| matches!(color, ColorOrQuery::Color(_)))
-    )
-}
-
-fn background_from_terminal_event(event: TerminaEvent) -> Option<RgbColor> {
-    let TerminaEvent::Osc(Osc::ChangeDynamicColors(
-        DynamicColorNumber::TextBackgroundColor,
-        colors,
-    )) = event
-    else {
-        return None;
-    };
-    colors.into_iter().find_map(|color| match color {
-        ColorOrQuery::Color(color) => Some(color),
-        ColorOrQuery::Query => None,
-    })
+/// Emit non-blocking OSC 4;0..15 palette queries so live `InputStream` receives the
+/// terminal's 16-color palette for Tier-1 adaptive `system` theme synthesis.
+pub(in crate::tui) fn emit_palette_query(writer: &mut impl io::Write) -> io::Result<()> {
+    let mut query = String::with_capacity(16 * 10);
+    for idx in 0..16 {
+        use std::fmt::Write as _;
+        let _ = write!(query, "\x1b]4;{idx};?\x07");
+    }
+    writer.write_all(query.as_bytes())?;
+    writer.flush()
 }
 
 pub(in crate::tui) fn background_from_colorfgbg() -> Option<RgbColor> {
@@ -404,14 +570,7 @@ pub(in crate::tui) fn composer_surface_color(background: RgbColor) -> Color {
 }
 
 pub(in crate::tui) fn terminal_appearance(background: RgbColor) -> TerminalAppearance {
-    let luminance = u32::from(background.red) * 299
-        + u32::from(background.green) * 587
-        + u32::from(background.blue) * 114;
-    if luminance >= 128_000 {
-        TerminalAppearance::Light
-    } else {
-        TerminalAppearance::Dark
-    }
+    super::system_theme::detect_terminal_appearance(background, None)
 }
 
 fn blend_channel(value: u8, target: u8, percent: u16) -> u8 {
@@ -485,7 +644,7 @@ pub(in crate::tui) fn setup_terminal(fullscreen: bool) -> io::Result<TuiTerminal
     if fullscreen {
         enter_fullscreen(&mut stdout)?;
     } else {
-        write!(stdout, "\x1b[>4;2m")?;
+        write!(stdout, "\x1b[>4;2m\x1b[?2031h")?;
     }
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout))?;
     terminal.clear()?;
@@ -513,7 +672,7 @@ pub(in crate::tui) fn restore_terminal_writer(
         &mut first_error,
         write!(
             writer,
-            "\x1b]9;4;0;0\x07\x1b]7501;state=clear\x1b\\\x1b[>4;0m"
+            "\x1b]9;4;0;0\x07\x1b]7501;state=clear\x1b\\\x1b[>4;0m\x1b[?2031l"
         ),
     );
     if fullscreen {
@@ -533,6 +692,31 @@ fn record_terminal_cleanup_error(first_error: &mut Option<io::Error>, result: io
     }
 }
 
+pub(in crate::tui) fn hardware_cursor_enabled() -> bool {
+    std::env::var("PI_HARDWARE_CURSOR").ok().as_deref() == Some("1")
+}
+
+pub(in crate::tui) fn sync_ime_cursor<B: ratatui::backend::Backend>(
+    terminal: &mut Terminal<B>,
+    cursor: Option<ratatui::layout::Position>,
+    show_hardware_cursor: bool,
+) -> Result<(), B::Error> {
+    match cursor {
+        Some(position) => {
+            terminal.set_cursor_position(position)?;
+            if show_hardware_cursor {
+                terminal.show_cursor()?;
+            } else {
+                terminal.hide_cursor()?;
+            }
+        }
+        None => {
+            terminal.hide_cursor()?;
+        }
+    }
+    terminal.backend_mut().flush()
+}
+
 pub(in crate::tui) fn enter_fullscreen(writer: &mut impl io::Write) -> io::Result<()> {
     execute!(
         writer,
@@ -541,11 +725,11 @@ pub(in crate::tui) fn enter_fullscreen(writer: &mut impl io::Write) -> io::Resul
         EnableBracketedPaste,
         PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
     )?;
-    write!(writer, "\x1b[>4;2m")
+    write!(writer, "\x1b[>4;2m\x1b[?2031h")
 }
 
 pub(in crate::tui) fn leave_fullscreen(writer: &mut impl io::Write) -> io::Result<()> {
-    let _ = write!(writer, "\x1b[>4;0m");
+    let _ = write!(writer, "\x1b[>4;0m\x1b[?2031l");
     execute!(
         writer,
         PopKeyboardEnhancementFlags,

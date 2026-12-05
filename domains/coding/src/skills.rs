@@ -3,8 +3,8 @@
 
 use std::path::Path;
 
+use pi::skills::{SkillLoaderOptions, management::SkillLibrary};
 use pi_plugin_memory_hermes::{HermesMemoryPlugin, managed_skill_roots};
-use pi_plugin_skills::{SkillLoaderOptions, management::SkillLibrary};
 use pi_settings::{SettingsContext, SettingsManager};
 
 use crate::host::settings::GenerationSettings;

@@ -944,7 +944,8 @@ fn state_json(session: &AgentSession) -> Result<Value, String> {
         "isCompacting": snapshot.compaction.is_some(),
         "steeringMode": queue_mode_name(session.steering_mode()),
         "followUpMode": queue_mode_name(session.follow_up_mode()),
-        "sessionFile": session.history().is_persistent().then(|| session.history().path()),
+        "sessionFile": (session.history().is_persistent() && !session.history().path().as_os_str().is_empty())
+            .then(|| session.history().path()),
         "sessionId": session.history().header().id,
         "sessionName": snapshot.name,
         "autoCompactionEnabled": session.auto_compaction_enabled(),
@@ -1054,7 +1055,8 @@ fn session_stats_json(session: &AgentSession) -> Result<Value, String> {
     }
     let usage = aggregate_document_usage(&document);
     let mut value = json!({
-        "sessionFile":session.history().is_persistent().then(|| session.history().path()),
+        "sessionFile":(session.history().is_persistent() && !session.history().path().as_os_str().is_empty())
+            .then(|| session.history().path()),
         "sessionId":session.history().header().id,
         "userMessages":user_messages,
         "assistantMessages":assistant_messages,

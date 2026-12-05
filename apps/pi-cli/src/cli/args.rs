@@ -51,8 +51,17 @@ pub(crate) struct Cli {
     #[arg(long)]
     pub(crate) no_fullscreen: bool,
 
-    #[arg(long, default_value = ".", global = true)]
-    pub(crate) cwd: PathBuf,
+    /// Working directory override (defaults to current directory, or preset cwd when --workspace is set).
+    #[arg(long, global = true)]
+    pub(crate) cwd: Option<PathBuf>,
+
+    /// Load a named multi-root workspace preset from <agent-dir>/workspace.json.
+    #[arg(long, value_name = "NAME")]
+    pub(crate) workspace: Option<String>,
+
+    /// Add an extra directory root to the active workspace. May be repeated.
+    #[arg(long = "add-dir", value_name = "DIR")]
+    pub(crate) additional_dirs: Vec<PathBuf>,
 
     /// Open an exact JSONL session path; creates it when absent.
     #[arg(long)]

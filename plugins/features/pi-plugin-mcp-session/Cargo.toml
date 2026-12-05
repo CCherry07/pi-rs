@@ -1,0 +1,24 @@
+[package]
+name = "pi-plugin-mcp-session"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+async-trait.workspace = true
+pi-core.workspace = true
+pi-js-plugin.workspace = true
+pi-plugin.workspace = true
+pi-plugin-mcp.workspace = true
+pi-provider.workspace = true
+pi-provider-catalog.workspace = true
+pi-session.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+
+[dev-dependencies]
+tempfile = "3.21.0"
+tokio.workspace = true

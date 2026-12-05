@@ -1,6 +1,7 @@
 //! Terminal input routing, keybinding actions, mouse selection, and composer submission.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use pi_coding::ProjectTrustService;
@@ -9,16 +10,20 @@ use pi_session::{AgentSession, PiSession};
 use ratatui::layout::Position;
 
 use super::PAGE_SCROLL_OVERLAP;
-use super::bottom_pane::activate_bottom_view_for_command;
 pub(in crate::tui) use super::bottom_pane::handle_bottom_pane_view_key;
+use super::bottom_pane::{BottomPaneView, activate_bottom_view_for_command};
 use super::clipboard::ClipboardWriter;
+use super::components::scrollbar;
 use super::layout_cache::cached_transcript_layout;
 use super::slash_commands::{
     EffectDone, EffectMode, command_argument, complete_selected_command,
     complete_selected_command_for_enter, completion_panel_visible, incomplete_command_status,
     move_command_selection, spawn_effect, suggestions_for_app,
 };
-use super::state::{App, AuthOperation, AuthRequest, CtrlCAction, TrustPromptState};
+use super::state::{
+    App, AuthOperation, AuthRequest, CtrlCAction, DOUBLE_CLICK_INTERVAL, LastClickState,
+    TrustPromptState,
+};
 use super::terminal::ScrollDirection;
 use super::text_selection::{ScreenSelection, ScreenTextSurface};
 use super::transcript::TranscriptItem;
@@ -57,9 +62,6 @@ pub(super) fn handle_key<C: ClipboardWriter>(
     sender: &tokio::sync::mpsc::UnboundedSender<EffectDone>,
     ui: &mut KeyUi<'_, C>,
 ) {
-    if handle_trust_prompt_key(key, app, project_trust) {
-        return;
-    }
     if handle_bottom_pane_view_key(
         key,
         app,
@@ -69,6 +71,12 @@ pub(super) fn handle_key<C: ClipboardWriter>(
         sender,
         ui.clipboard,
     ) {
+        return;
+    }
+    if handle_trust_prompt_key(key, app, project_trust) {
+        return;
+    }
+    if handle_search_key(key, app) {
         return;
     }
     if handle_tool_output_key(key, app) {
@@ -212,18 +220,178 @@ pub(super) fn handle_transcript_navigation(
     match key.code {
         KeyCode::PageUp => {
             app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(page_rows);
+            app.scrollbar_interaction.mark_activity(Instant::now());
             true
         }
         KeyCode::PageDown => {
             app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(page_rows);
+            app.scrollbar_interaction.mark_activity(Instant::now());
             true
         }
         KeyCode::End if key.modifiers.contains(KeyModifiers::CONTROL) => {
             app.scroll_from_bottom = 0;
+            app.scrollbar_interaction.mark_activity(Instant::now());
+            true
+        }
+        KeyCode::Up if key.modifiers.contains(KeyModifiers::CONTROL) && app.fullscreen => {
+            jump_prompt_boundary(app, -1);
+            true
+        }
+        KeyCode::Down if key.modifiers.contains(KeyModifiers::CONTROL) && app.fullscreen => {
+            jump_prompt_boundary(app, 1);
             true
         }
         _ => false,
     }
+}
+
+fn jump_prompt_boundary(app: &mut App, direction: i8) {
+    let area = app.last_transcript_area.get();
+    if area.is_empty() {
+        return;
+    }
+    let content_width =
+        scrollbar::transcript_content_width(area.width, app.ui_settings.fullscreen_scrollbar);
+    let gutter = horizontal_gutter(area.width);
+    let layout = cached_transcript_layout(app, content_width, gutter, app.effective_appearance());
+    let viewport = usize::from(area.height);
+    let max_scroll = layout.line_count.saturating_sub(viewport);
+    if max_scroll == 0 {
+        return;
+    }
+    let current_scroll = max_scroll.saturating_sub(app.scroll_from_bottom.min(max_scroll));
+    let boundaries: Vec<usize> = layout
+        .blocks
+        .iter()
+        .filter(|block| block.is_prompt_boundary)
+        .map(|block| block.start)
+        .collect();
+    if boundaries.is_empty() {
+        return;
+    }
+    let target_scroll = if direction < 0 {
+        boundaries
+            .iter()
+            .rev()
+            .copied()
+            .find(|&start| start < current_scroll)
+            .unwrap_or(0)
+    } else {
+        boundaries
+            .iter()
+            .copied()
+            .find(|&start| start > current_scroll)
+            .unwrap_or(max_scroll)
+    };
+    let clamped = target_scroll.min(max_scroll);
+    app.scroll_from_bottom = max_scroll.saturating_sub(clamped);
+    app.scrollbar_interaction.mark_activity(Instant::now());
+}
+
+fn is_search_shortcut(key: KeyEvent) -> bool {
+    matches!(key.code, KeyCode::Char('f' | 'F'))
+        && key.modifiers.contains(KeyModifiers::CONTROL)
+        && (key.modifiers.contains(KeyModifiers::SHIFT) || matches!(key.code, KeyCode::Char('F')))
+}
+
+pub(in crate::tui) fn reindex_transcript_search(app: &mut App) {
+    let area = app.last_transcript_area.get();
+    let width = if area.width > 0 { area.width } else { 80 };
+    let content_width =
+        scrollbar::transcript_content_width(width, app.ui_settings.fullscreen_scrollbar);
+    let gutter = horizontal_gutter(width);
+    let layout = cached_transcript_layout(app, content_width, gutter, app.effective_appearance());
+    let mut flat_lines = vec![ratatui::text::Line::default(); layout.line_count];
+    for block in &layout.blocks {
+        for (offset, line) in block.lines.iter().enumerate() {
+            let row = block.start + offset;
+            if row < flat_lines.len() {
+                flat_lines[row] = line.clone();
+            }
+        }
+    }
+    app.search.reindex(&flat_lines);
+}
+
+fn scroll_transcript_to_row(app: &mut App, row: usize) {
+    let area = app.last_transcript_area.get();
+    if area.is_empty() {
+        return;
+    }
+    let content_width =
+        scrollbar::transcript_content_width(area.width, app.ui_settings.fullscreen_scrollbar);
+    let gutter = horizontal_gutter(area.width);
+    let layout = cached_transcript_layout(app, content_width, gutter, app.effective_appearance());
+    let viewport = usize::from(area.height);
+    let max_scroll = layout.line_count.saturating_sub(viewport);
+    let target_scroll = row.saturating_sub(viewport / 2).min(max_scroll);
+    app.scroll_from_bottom = max_scroll.saturating_sub(target_scroll);
+    app.scrollbar_interaction.mark_activity(Instant::now());
+}
+
+pub(super) fn handle_search_key(key: KeyEvent, app: &mut App) -> bool {
+    if is_search_shortcut(key) {
+        app.search.open();
+        reindex_transcript_search(app);
+        if let Some(row) = app.search.active_row() {
+            scroll_transcript_to_row(app, row);
+        }
+        return true;
+    }
+    if !app.search.active {
+        return false;
+    }
+    match (key.code, key.modifiers) {
+        (KeyCode::Esc, _) => {
+            app.search.close();
+        }
+        (KeyCode::Char('c'), m) if m.contains(KeyModifiers::CONTROL) => {
+            app.search.close();
+        }
+        (KeyCode::Enter, m) if m.contains(KeyModifiers::SHIFT) => {
+            reindex_transcript_search(app);
+            if let Some(row) = app.search.step(-1) {
+                scroll_transcript_to_row(app, row);
+            }
+        }
+        (KeyCode::Up, _) => {
+            reindex_transcript_search(app);
+            if let Some(row) = app.search.step(-1) {
+                scroll_transcript_to_row(app, row);
+            }
+        }
+        (KeyCode::Enter, _) | (KeyCode::Down, _) => {
+            reindex_transcript_search(app);
+            if let Some(row) = app.search.step(1) {
+                scroll_transcript_to_row(app, row);
+            }
+        }
+        (KeyCode::Backspace, _) => {
+            app.search.query.pop();
+            app.search.active_index = 0;
+            reindex_transcript_search(app);
+            if let Some(row) = app.search.active_row() {
+                scroll_transcript_to_row(app, row);
+            }
+        }
+        (KeyCode::Char('u'), m) if m.contains(KeyModifiers::CONTROL) => {
+            app.search.query.clear();
+            app.search.active_index = 0;
+            reindex_transcript_search(app);
+        }
+        (KeyCode::Char(c), m)
+            if !m.contains(KeyModifiers::CONTROL) && !m.contains(KeyModifiers::ALT) =>
+        {
+            app.search.query.push(c);
+            app.search.active_index = 0;
+            reindex_transcript_search(app);
+            if let Some(row) = app.search.active_row() {
+                scroll_transcript_to_row(app, row);
+            }
+        }
+        _ => {}
+    }
+    true
 }
 
 pub(super) fn handle_trust_prompt_key(
@@ -235,13 +403,13 @@ pub(super) fn handle_trust_prompt_key(
         return false;
     };
     match key.code {
-        KeyCode::Up => {
+        KeyCode::Up | KeyCode::Char('k') => {
             prompt.selected = prompt
                 .selected
                 .checked_sub(1)
                 .unwrap_or_else(|| prompt.options.len().saturating_sub(1));
         }
-        KeyCode::Down => {
+        KeyCode::Down | KeyCode::Char('j') => {
             prompt.selected = if prompt.selected + 1 >= prompt.options.len() {
                 0
             } else {
@@ -278,16 +446,14 @@ pub(super) fn handle_trust_prompt_key(
     true
 }
 
-pub(super) fn handle_tool_output_key(key: KeyEvent, app: &mut App) -> bool {
-    if !app
-        .keybindings
-        .matches(key, keybindings::AppAction::ToolsExpand)
-    {
-        return false;
-    }
-    app.tools_expanded = !app.tools_expanded;
+pub(super) fn set_tools_expanded(app: &mut App, expanded: bool) {
+    app.tools_expanded = expanded;
     app.item_expanded_overrides.clear();
     app.overrides_revision = app.overrides_revision.wrapping_add(1);
+}
+
+pub(super) fn toggle_tools_expanded(app: &mut App) {
+    set_tools_expanded(app, !app.tools_expanded);
     app.status = format!(
         "Tool output: {}",
         if app.tools_expanded {
@@ -296,7 +462,170 @@ pub(super) fn handle_tool_output_key(key: KeyEvent, app: &mut App) -> bool {
             "collapsed"
         }
     );
+}
+
+pub(super) fn handle_tool_output_key(key: KeyEvent, app: &mut App) -> bool {
+    if !app
+        .keybindings
+        .matches(key, keybindings::AppAction::ToolsExpand)
+    {
+        return false;
+    }
+    toggle_tools_expanded(app);
     true
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn execute_app_action(
+    action: keybindings::AppAction,
+    app: &mut App,
+    session: &Arc<AgentSession>,
+    session_handle: &PiSession,
+    project_trust: &ProjectTrustService,
+    sender: &tokio::sync::mpsc::UnboundedSender<EffectDone>,
+    clipboard: &mut impl ClipboardWriter,
+) -> bool {
+    use keybindings::AppAction as A;
+    match action {
+        A::ToolsExpand => {
+            toggle_tools_expanded(app);
+            true
+        }
+        A::ThinkingToggle => {
+            app.hide_thinking_block = !app.hide_thinking_block;
+            app.ui_settings.hide_thinking_block = app.hide_thinking_block;
+            app.overrides_revision = app.overrides_revision.wrapping_add(1);
+            app.persist_ui_setting(pi_settings::UiSettingUpdate::HideThinkingBlock(
+                app.hide_thinking_block,
+            ));
+            app.status = format!(
+                "Thinking blocks: {}",
+                if app.hide_thinking_block {
+                    "hidden"
+                } else {
+                    "visible"
+                }
+            );
+            true
+        }
+        A::ThinkingCycle => {
+            let choices = app.thinking_choices();
+            if choices.len() <= 1 {
+                app.status = "Model does not support thinking levels".to_string();
+                return true;
+            }
+            let current = choices
+                .iter()
+                .position(|c| c.level.as_str() == app.thinking)
+                .unwrap_or(0);
+            let next = choices[(current + 1) % choices.len()].level;
+            if let Err(err) = session.set_thinking_level(next) {
+                app.status = format!("Error: {err}");
+            } else {
+                app.thinking = next.as_str().to_string();
+                app.status = format!("Thinking: {}", next.as_str());
+            }
+            true
+        }
+        A::ThinkingSave => {
+            if let Ok(level) = serde_json::from_value::<pi_settings::ThinkingLevelSetting>(
+                serde_json::Value::String(app.thinking.clone()),
+            ) {
+                let model_key = format!("{}/{}", app.provider, app.model);
+                app.persist_ui_setting(pi_settings::UiSettingUpdate::ModelThinkingLevel {
+                    model_key: model_key.clone(),
+                    level: Some(level),
+                });
+                app.status = format!("Saved thinking level '{}' for {model_key}", app.thinking);
+            }
+            true
+        }
+        A::ModelCycleForward => {
+            cycle_scoped_model(app, session, 1);
+            true
+        }
+        A::ModelCycleBackward => {
+            cycle_scoped_model(app, session, -1);
+            true
+        }
+        A::ModelSelect => {
+            let draft = app.input.text();
+            activate_bottom_view_for_command(app, "/model");
+            app.input.set_text(draft);
+            true
+        }
+        A::ExternalEditor => {
+            app.pending_host_op = Some(pi_plugin::UiHostOperation::ExternalEditor {
+                text: app.input.text(),
+                command: None,
+            });
+            true
+        }
+        A::Suspend => {
+            app.pending_host_op = Some(pi_plugin::UiHostOperation::Suspend);
+            true
+        }
+        A::CopyMessage => {
+            handle_copy_command(app, clipboard);
+            true
+        }
+        A::Dequeue => {
+            if let Ok(queue) = session.clear_queue() {
+                let restored = queue
+                    .steering
+                    .into_iter()
+                    .chain(queue.follow_up)
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                if !restored.is_empty() {
+                    let combined = [restored, app.input.take_text()]
+                        .into_iter()
+                        .filter(|t| !t.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n\n");
+                    app.input.set_text(combined);
+                    app.status = "Restored queued messages".to_string();
+                } else {
+                    app.status = "No queued messages".to_string();
+                }
+            }
+            true
+        }
+        A::SessionTree => {
+            let draft = app.input.text();
+            activate_bottom_view_for_command(app, "/tree");
+            app.input.set_text(draft);
+            true
+        }
+        A::SessionFork => {
+            let draft = app.input.text();
+            activate_bottom_view_for_command(app, "/fork");
+            app.input.set_text(draft);
+            true
+        }
+        A::SessionResume => {
+            let draft = app.input.text();
+            activate_bottom_view_for_command(app, "/resume");
+            app.input.set_text(draft);
+            true
+        }
+        A::SessionNew => {
+            let draft = app.input.text();
+            app.input.set_text("/new");
+            submit_editor(
+                app,
+                session,
+                session_handle,
+                project_trust,
+                sender,
+                clipboard,
+                EffectMode::Submit,
+            );
+            app.input.set_text(draft);
+            true
+        }
+        A::Interrupt | A::Clear | A::Exit | A::FollowUp | A::PasteImage => false,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -310,138 +639,37 @@ fn handle_app_action_key(
     clipboard: &mut impl ClipboardWriter,
 ) -> bool {
     use keybindings::AppAction as A;
-    if app.keybindings.matches(key, A::ThinkingToggle) {
-        app.hide_thinking_block = !app.hide_thinking_block;
-        app.ui_settings.hide_thinking_block = app.hide_thinking_block;
-        app.overrides_revision = app.overrides_revision.wrapping_add(1);
-        app.persist_ui_setting(pi_settings::UiSettingUpdate::HideThinkingBlock(
-            app.hide_thinking_block,
-        ));
-        app.status = format!(
-            "Thinking blocks: {}",
-            if app.hide_thinking_block {
-                "hidden"
-            } else {
-                "visible"
-            }
-        );
-        return true;
-    }
-    if app.keybindings.matches(key, A::ThinkingCycle) && !completion_panel_visible(app) {
-        let choices = app.thinking_choices();
-        if choices.len() <= 1 {
-            app.status = "Model does not support thinking levels".to_string();
-            return true;
+    let candidates = [
+        A::ThinkingToggle,
+        A::ThinkingCycle,
+        A::ThinkingSave,
+        A::ModelCycleForward,
+        A::ModelCycleBackward,
+        A::ModelSelect,
+        A::ExternalEditor,
+        A::Suspend,
+        A::CopyMessage,
+        A::Dequeue,
+        A::SessionTree,
+        A::SessionFork,
+        A::SessionResume,
+        A::SessionNew,
+    ];
+    for action in candidates {
+        if action == A::ThinkingCycle && completion_panel_visible(app) {
+            continue;
         }
-        let current = choices
-            .iter()
-            .position(|c| c.level.as_str() == app.thinking)
-            .unwrap_or(0);
-        let next = choices[(current + 1) % choices.len()].level;
-        if let Err(err) = session.set_thinking_level(next) {
-            app.status = format!("Error: {err}");
-        } else {
-            app.thinking = next.as_str().to_string();
-            app.status = format!("Thinking: {}", next.as_str());
+        if app.keybindings.matches(key, action) {
+            return execute_app_action(
+                action,
+                app,
+                session,
+                session_handle,
+                project_trust,
+                sender,
+                clipboard,
+            );
         }
-        return true;
-    }
-    if app.keybindings.matches(key, A::ThinkingSave) {
-        if let Ok(level) = serde_json::from_value::<pi_settings::ThinkingLevelSetting>(
-            serde_json::Value::String(app.thinking.clone()),
-        ) {
-            let model_key = format!("{}/{}", app.provider, app.model);
-            app.persist_ui_setting(pi_settings::UiSettingUpdate::ModelThinkingLevel {
-                model_key: model_key.clone(),
-                level: Some(level),
-            });
-            app.status = format!("Saved thinking level '{}' for {model_key}", app.thinking);
-        }
-        return true;
-    }
-    if app.keybindings.matches(key, A::ModelCycleForward) {
-        cycle_scoped_model(app, session, 1);
-        return true;
-    }
-    if app.keybindings.matches(key, A::ModelCycleBackward) {
-        cycle_scoped_model(app, session, -1);
-        return true;
-    }
-    if app.keybindings.matches(key, A::ModelSelect) {
-        let draft = app.input.text();
-        activate_bottom_view_for_command(app, "/model");
-        app.input.set_text(draft);
-        return true;
-    }
-    if app.keybindings.matches(key, A::ExternalEditor) {
-        app.pending_host_op = Some(pi_plugin::UiHostOperation::ExternalEditor {
-            text: app.input.text(),
-            command: None,
-        });
-        return true;
-    }
-    if app.keybindings.matches(key, A::Suspend) {
-        app.pending_host_op = Some(pi_plugin::UiHostOperation::Suspend);
-        return true;
-    }
-    if app.keybindings.matches(key, A::CopyMessage) {
-        handle_copy_command(app, clipboard);
-        return true;
-    }
-    if app.keybindings.matches(key, A::Dequeue) {
-        if let Ok(queue) = session.clear_queue() {
-            let restored = queue
-                .steering
-                .into_iter()
-                .chain(queue.follow_up)
-                .collect::<Vec<_>>()
-                .join("\n\n");
-            if !restored.is_empty() {
-                let combined = [restored, app.input.take_text()]
-                    .into_iter()
-                    .filter(|t| !t.is_empty())
-                    .collect::<Vec<_>>()
-                    .join("\n\n");
-                app.input.set_text(combined);
-                app.status = "Restored queued messages".to_string();
-            } else {
-                app.status = "No queued messages".to_string();
-            }
-        }
-        return true;
-    }
-    if app.keybindings.matches(key, A::SessionTree) {
-        let draft = app.input.text();
-        activate_bottom_view_for_command(app, "/tree");
-        app.input.set_text(draft);
-        return true;
-    }
-    if app.keybindings.matches(key, A::SessionFork) {
-        let draft = app.input.text();
-        activate_bottom_view_for_command(app, "/fork");
-        app.input.set_text(draft);
-        return true;
-    }
-    if app.keybindings.matches(key, A::SessionResume) {
-        let draft = app.input.text();
-        activate_bottom_view_for_command(app, "/resume");
-        app.input.set_text(draft);
-        return true;
-    }
-    if app.keybindings.matches(key, A::SessionNew) {
-        let draft = app.input.text();
-        app.input.set_text("/new");
-        submit_editor(
-            app,
-            session,
-            session_handle,
-            project_trust,
-            sender,
-            clipboard,
-            EffectMode::Submit,
-        );
-        app.input.set_text(draft);
-        return true;
     }
     false
 }
@@ -513,7 +741,10 @@ pub(super) fn handle_copy_shortcut(
 
 fn copy_screen_text(app: &mut App, clipboard: &mut impl ClipboardWriter, text: &str) {
     match clipboard.set_text(text) {
-        Ok(()) => app.status = format!("Copied {} characters", text.chars().count()),
+        Ok(()) => {
+            app.flash("Copied!");
+            app.status = format!("Copied {} characters", text.chars().count());
+        }
         Err(error) => app.status = format!("Copy failed: {error}"),
     }
 }
@@ -531,7 +762,10 @@ pub(super) fn handle_copy_command(app: &mut App, clipboard: &mut impl ClipboardW
         return true;
     };
     match clipboard.set_text(text) {
-        Ok(()) => app.status = "Copied last assistant message to clipboard".to_string(),
+        Ok(()) => {
+            app.flash("Copied!");
+            app.status = "Copied last assistant message to clipboard".to_string();
+        }
         Err(error) => app.status = format!("Copy failed: {error}"),
     }
     true
@@ -576,40 +810,86 @@ pub(super) fn handle_mouse(
     app: &mut App,
     surface: &ScreenTextSurface,
 ) -> Option<String> {
+    let now = Instant::now();
+    if handle_scrollbar_mouse(mouse, app, now) {
+        return None;
+    }
     match mouse.kind {
+        MouseEventKind::Moved => {
+            if app.search.active {
+                app.search
+                    .hovered_dir
+                    .set(app.search.nav_direction_at(mouse.column, mouse.row));
+            }
+            update_scrollbar_hover(app, mouse.column, mouse.row, now);
+        }
         MouseEventKind::ScrollUp => {
             app.screen_selection = None;
+            app.selection_auto_scroll = None;
             if app.trust_prompt.is_none() {
                 let lines = app.scroll_input.lines(ScrollDirection::Up);
                 app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(lines);
+                app.scrollbar_interaction.mark_activity(now);
             }
         }
         MouseEventKind::ScrollDown => {
             app.screen_selection = None;
+            app.selection_auto_scroll = None;
             if app.trust_prompt.is_none() {
                 let lines = app.scroll_input.lines(ScrollDirection::Down);
                 app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(lines);
+                app.scrollbar_interaction.mark_activity(now);
             }
         }
         MouseEventKind::Down(MouseButton::Left) => {
-            app.screen_selection =
-                ScreenSelection::begin(surface, Position::new(mouse.column, mouse.row));
+            app.selection_auto_scroll = None;
+            if app.search.active
+                && let Some(dir) = app.search.nav_direction_at(mouse.column, mouse.row)
+            {
+                if let Some(row) = app.search.step(dir) {
+                    scroll_transcript_to_row(app, row);
+                }
+                return None;
+            }
+            if let Some(pill) = app.jump_to_latest_rect.get()
+                && mouse.column >= pill.x
+                && mouse.column < pill.right()
+                && mouse.row >= pill.y
+                && mouse.row < pill.bottom()
+            {
+                app.scroll_from_bottom = 0;
+                app.screen_selection = None;
+                app.last_click = None;
+                app.scrollbar_interaction.mark_activity(now);
+                return None;
+            }
+            let pos = Position::new(mouse.column, mouse.row);
+            let click_count = register_click_count(app, surface, pos, now);
+            app.screen_selection = match click_count {
+                2 => ScreenSelection::begin_word(surface, pos),
+                3 => ScreenSelection::begin_line(surface, pos),
+                _ => ScreenSelection::begin(surface, pos),
+            };
         }
         MouseEventKind::Drag(MouseButton::Left) => {
+            let pos = Position::new(mouse.column, mouse.row);
             if let Some(selection) = &mut app.screen_selection {
-                selection.drag_to(surface, Position::new(mouse.column, mouse.row));
+                selection.drag_to(surface, pos);
+                update_selection_auto_scroll(app, pos);
             }
         }
         MouseEventKind::Up(MouseButton::Left) => {
+            app.selection_auto_scroll = None;
             let keep = app.screen_selection.as_mut().is_some_and(|selection| {
                 selection.finish(surface, Position::new(mouse.column, mouse.row))
             });
             if !keep {
                 app.screen_selection = None;
                 handle_transcript_click(app, mouse.column, mouse.row);
-            } else if let Some(text) = app
-                .screen_selection
-                .and_then(|selection| surface.selected_text(selection))
+            } else if app.ui_settings.fullscreen_copy_on_select
+                && let Some(text) = app
+                    .screen_selection
+                    .and_then(|selection| surface.selected_text(selection))
             {
                 return Some(text);
             }
@@ -617,6 +897,176 @@ pub(super) fn handle_mouse(
         _ => {}
     }
     None
+}
+
+fn current_scrollbar_geometry(
+    app: &App,
+    include_hidden_auto: bool,
+    now: Instant,
+) -> Option<scrollbar::ScrollbarGeometry> {
+    if app.trust_prompt.is_some() || app.active_bottom_view().is_some() {
+        return None;
+    }
+    let area = app.last_transcript_area.get();
+    if area.is_empty() {
+        return None;
+    }
+    let mode = app.ui_settings.fullscreen_scrollbar;
+    let content_width = scrollbar::transcript_content_width(area.width, mode);
+    let gutter = horizontal_gutter(area.width);
+    let layout = cached_transcript_layout(app, content_width, gutter, app.effective_appearance());
+    let viewport = usize::from(area.height);
+    let max_scroll = layout.line_count.saturating_sub(viewport);
+    let from_bottom = app.scroll_from_bottom.min(max_scroll);
+    let scroll_top = max_scroll.saturating_sub(from_bottom);
+    scrollbar::scrollbar_geometry(
+        area,
+        layout.line_count,
+        scroll_top,
+        mode,
+        &app.scrollbar_interaction,
+        include_hidden_auto,
+        now,
+    )
+}
+
+fn update_scrollbar_hover(app: &mut App, column: u16, row: u16, now: Instant) {
+    let over = current_scrollbar_geometry(app, true, now).is_some_and(|geom| {
+        column == geom.column
+            && row >= geom.track_top
+            && row < geom.track_top.saturating_add(geom.track_height)
+    });
+    if over != app.scrollbar_interaction.hovered {
+        app.scrollbar_interaction.hovered = over;
+        app.scrollbar_interaction.mark_activity(now);
+    }
+}
+
+fn handle_scrollbar_mouse(mouse: MouseEvent, app: &mut App, now: Instant) -> bool {
+    if let Some(grab_offset) = app.scrollbar_interaction.drag_grab_offset {
+        match mouse.kind {
+            MouseEventKind::Up(MouseButton::Left) => {
+                app.scrollbar_interaction.drag_grab_offset = None;
+                update_scrollbar_hover(app, mouse.column, mouse.row, now);
+                return true;
+            }
+            MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Moved => {
+                if let Some(geom) = current_scrollbar_geometry(app, true, now) {
+                    let target_top =
+                        scrollbar::scroll_top_for_pointer(geom, mouse.row, grab_offset);
+                    app.scroll_from_bottom = geom.max_scroll_top.saturating_sub(target_top);
+                    app.scrollbar_interaction.mark_activity(now);
+                }
+                return true;
+            }
+            _ => return false,
+        }
+    }
+    if !matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+        return false;
+    }
+    let Some(geom) = current_scrollbar_geometry(app, true, now) else {
+        return false;
+    };
+    if mouse.column != geom.column
+        || mouse.row < geom.track_top
+        || mouse.row >= geom.track_top.saturating_add(geom.track_height)
+    {
+        return false;
+    }
+    app.screen_selection = None;
+    app.selection_auto_scroll = None;
+    app.last_click = None;
+    app.scrollbar_interaction.hovered = true;
+    app.scrollbar_interaction.mark_activity(now);
+    let on_thumb =
+        mouse.row >= geom.thumb_top && mouse.row < geom.thumb_top.saturating_add(geom.thumb_height);
+    let grab_offset = if on_thumb {
+        mouse.row.saturating_sub(geom.thumb_top)
+    } else {
+        geom.thumb_height / 2
+    };
+    if !on_thumb {
+        let target_top = scrollbar::scroll_top_for_pointer(geom, mouse.row, grab_offset);
+        app.scroll_from_bottom = geom.max_scroll_top.saturating_sub(target_top);
+    }
+    app.scrollbar_interaction.drag_grab_offset = Some(grab_offset);
+    true
+}
+
+fn register_click_count(
+    app: &mut App,
+    surface: &ScreenTextSurface,
+    pos: Position,
+    now: Instant,
+) -> u8 {
+    let word = surface.word_range_at(pos);
+    let count = match (word, app.last_click) {
+        (Some((start, end)), Some(prev))
+            if now.saturating_duration_since(prev.timestamp) <= DOUBLE_CLICK_INTERVAL
+                && prev.row == pos.y
+                && prev.word_start == start.x
+                && prev.word_end == end.x =>
+        {
+            (prev.count % 3) + 1
+        }
+        _ => 1,
+    };
+    app.last_click = word.map(|(start, end)| LastClickState {
+        timestamp: now,
+        count,
+        row: pos.y,
+        word_start: start.x,
+        word_end: end.x,
+    });
+    count
+}
+
+fn update_selection_auto_scroll(app: &mut App, pos: Position) {
+    let area = app.last_transcript_area.get();
+    if area.is_empty()
+        || !app
+            .screen_selection
+            .is_some_and(ScreenSelection::is_dragging)
+    {
+        app.selection_auto_scroll = None;
+        return;
+    }
+    let dir = if pos.y <= area.y {
+        -1
+    } else if pos.y >= area.bottom().saturating_sub(1) {
+        1
+    } else {
+        0
+    };
+    app.selection_auto_scroll = (dir != 0).then_some((dir, pos));
+}
+
+pub(super) fn step_selection_auto_scroll(app: &mut App, surface: &ScreenTextSurface) -> bool {
+    let Some((dir, pointer)) = app.selection_auto_scroll else {
+        return false;
+    };
+    let area = app.last_transcript_area.get();
+    if area.is_empty() {
+        app.selection_auto_scroll = None;
+        return false;
+    }
+    let before = app.scroll_from_bottom;
+    if dir < 0 {
+        app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(1);
+    } else {
+        app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(1);
+    }
+    if app.scroll_from_bottom == before {
+        return false;
+    }
+    let shift: isize = if dir < 0 { 1 } else { -1 };
+    if let Some(selection) = &mut app.screen_selection {
+        selection.shift_rows(shift, area);
+        selection.drag_to(surface, pointer);
+    }
+    app.scrollbar_interaction.mark_activity(Instant::now());
+    true
 }
 
 fn handle_transcript_click(app: &mut App, column: u16, row: u16) {
@@ -632,21 +1082,50 @@ fn handle_transcript_click(app: &mut App, column: u16, row: u16) {
     {
         return;
     }
+    let content_width =
+        scrollbar::transcript_content_width(area.width, app.ui_settings.fullscreen_scrollbar);
     let gutter = horizontal_gutter(area.width);
-    let layout = cached_transcript_layout(app, area.width, gutter, app.effective_appearance());
+    let layout = cached_transcript_layout(app, content_width, gutter, app.effective_appearance());
     let viewport = usize::from(area.height);
     let max_scroll = layout.line_count.saturating_sub(viewport);
     let from_bottom = app.scroll_from_bottom.min(max_scroll);
     let scroll = max_scroll.saturating_sub(from_bottom);
     let target_line = scroll.saturating_add(usize::from(row.saturating_sub(area.y)));
-    if let Some(index) = layout.blocks.iter().find_map(|block| {
+    let target_col = usize::from(column.saturating_sub(area.x));
+
+    if let Some(block) = layout.blocks.iter().find(|block| {
         let end = block.start.saturating_add(block.height);
-        (target_line >= block.start && target_line < end)
-            .then_some(block.transcript_index)
-            .flatten()
+        target_line >= block.start && target_line < end
     }) {
-        app.toggle_item_expansion(index);
+        let rel_line = target_line.saturating_sub(block.start);
+        if let Some(link) = block.links.iter().find(|link| {
+            link.line == rel_line && target_col >= link.col_start && target_col < link.col_end
+        }) {
+            open_url_in_browser(&link.url);
+            return;
+        }
+        if let Some(index) = block.transcript_index {
+            app.toggle_item_expansion(index);
+        }
     }
+}
+
+fn open_url_in_browser(url: &str) {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("file://"))
+    {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(trimmed).spawn();
+    #[cfg(target_os = "linux")]
+    let _ = std::process::Command::new("xdg-open").arg(trimmed).spawn();
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new("cmd")
+        .args(["/C", "start", "", trimmed])
+        .spawn();
 }
 
 pub(super) fn handle_mouse_event(
@@ -750,6 +1229,7 @@ pub(super) fn submit_editor(
                     selected: 0,
                     response: None,
                 });
+                app.push_bottom_view(BottomPaneView::Trust);
                 app.status = "Choose project trust".to_string();
             }
             Err(error) => app.status = format!("Project trust error: {error}"),

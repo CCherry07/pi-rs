@@ -1,5 +1,5 @@
 use std::fs::OpenOptions;
-use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -7,6 +7,7 @@ use pi_core::Message;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
 
+use super::backend::{JsonlJournalBackend, SessionJournalBackend};
 use super::state::SessionState;
 use super::validation::{
     validate_mutation_payload, validate_new_lane_record, validate_provisioned_entry,
@@ -66,20 +67,66 @@ struct SessionStoreInner {
     header: SessionHeader,
     metadata: JsonlSessionMetadata,
     state: Mutex<SessionState>,
-    persistence: Mutex<SessionPersistence>,
-}
-
-enum SessionPersistence {
-    Materialized(JournalWriter),
-    Deferred { encoded_mutations: Vec<u8> },
-    Memory,
+    backend: Mutex<Option<Box<dyn SessionJournalBackend>>>,
 }
 
 impl SessionStore {
+    /// Creates a pure ephemeral session log with no persistence backend or filesystem path.
+    pub fn ephemeral(header: SessionHeader) -> Result<Self, HistoryError> {
+        validate_header(&header)?;
+        let modified_at = header.created_at as f64;
+        Ok(Self::from_parts(
+            PathBuf::new(),
+            header,
+            SessionState::default(),
+            modified_at,
+            None,
+        ))
+    }
+
+    /// Creates a session log backed by a caller-supplied [`SessionJournalBackend`].
+    pub fn with_backend(
+        header: SessionHeader,
+        backend: Box<dyn SessionJournalBackend>,
+    ) -> Result<Self, HistoryError> {
+        validate_header(&header)?;
+        let path = backend
+            .filesystem_path()
+            .map_or_else(PathBuf::new, Path::to_path_buf);
+        let modified_at = backend
+            .modified_at_ms()?
+            .unwrap_or(header.created_at as f64);
+        Ok(Self::from_parts(
+            path,
+            header,
+            SessionState::default(),
+            modified_at,
+            Some(backend),
+        ))
+    }
+
+    /// Non-persistent store that retains a logical route path (e.g. CLI `--no-session`).
+    pub(crate) fn ephemeral_at(
+        path: impl Into<PathBuf>,
+        header: SessionHeader,
+    ) -> Result<Self, HistoryError> {
+        validate_header(&header)?;
+        let modified_at = header.created_at as f64;
+        Ok(Self::from_parts(
+            path.into(),
+            header,
+            SessionState::default(),
+            modified_at,
+            None,
+        ))
+    }
+
     pub fn create(path: impl Into<PathBuf>, header: SessionHeader) -> Result<Self, HistoryError> {
         validate_header(&header)?;
         let path = path.into();
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
             std::fs::create_dir_all(parent)?;
         }
         let mut file = OpenOptions::new()
@@ -89,12 +136,13 @@ impl SessionStore {
         write_json_line(&mut file, &header, 1)?;
         file.sync_all()?;
         let modified_at = file_modified_at(&path)?;
+        let writer = JournalWriter::created(file)?;
         Ok(Self::from_parts(
-            path,
+            path.clone(),
             header,
             SessionState::default(),
             modified_at,
-            SessionPersistence::Materialized(JournalWriter::created(file)?),
+            Some(Box::new(JsonlJournalBackend::materialized(path, writer))),
         ))
     }
 
@@ -106,35 +154,14 @@ impl SessionStore {
     ) -> Result<Self, HistoryError> {
         validate_header(&header)?;
         let path = path.into();
-        if path.exists() {
-            return Err(HistoryError::AlreadyExists(path.display().to_string()));
-        }
+        let backend = JsonlJournalBackend::deferred(path.clone())?;
         let modified_at = header.created_at as f64;
         Ok(Self::from_parts(
             path,
             header,
             SessionState::default(),
             modified_at,
-            SessionPersistence::Deferred {
-                encoded_mutations: Vec::new(),
-            },
-        ))
-    }
-
-    /// Creates a validated session log that never writes a JSONL file. The path
-    /// remains an internal identity for managed-session routing only.
-    pub fn create_in_memory(
-        path: impl Into<PathBuf>,
-        header: SessionHeader,
-    ) -> Result<Self, HistoryError> {
-        validate_header(&header)?;
-        let modified_at = header.created_at as f64;
-        Ok(Self::from_parts(
-            path.into(),
-            header,
-            SessionState::default(),
-            modified_at,
-            SessionPersistence::Memory,
+            Some(Box::new(backend)),
         ))
     }
 
@@ -190,11 +217,11 @@ impl SessionStore {
             JournalWriter::created_with_identity_and_tail_repair(file, expected_identity, pending)?;
         writer.validate_staged_identity(&path, expected_identity)?;
         Ok(Self::from_parts(
-            path,
+            path.clone(),
             header,
             state,
             modified_at,
-            SessionPersistence::Materialized(writer),
+            Some(Box::new(JsonlJournalBackend::materialized(path, writer))),
         ))
     }
 
@@ -229,13 +256,12 @@ impl SessionStore {
             }
             JournalWriter::unopened(&path)?
         };
-        let persistence = SessionPersistence::Materialized(writer);
         Ok(Self::from_parts(
-            path,
+            path.clone(),
             header,
             state,
             modified_at,
-            persistence,
+            Some(Box::new(JsonlJournalBackend::materialized(path, writer))),
         ))
     }
 
@@ -264,7 +290,7 @@ impl SessionStore {
         header: SessionHeader,
         state: SessionState,
         modified_at: f64,
-        persistence: SessionPersistence,
+        backend: Option<Box<dyn SessionJournalBackend>>,
     ) -> Self {
         let metadata = JsonlSessionMetadata {
             id: header.id.clone(),
@@ -282,7 +308,7 @@ impl SessionStore {
                 header,
                 metadata,
                 state: Mutex::new(state),
-                persistence: Mutex::new(persistence),
+                backend: Mutex::new(backend),
             }),
         }
     }
@@ -291,18 +317,32 @@ impl SessionStore {
         &self.inner.path
     }
 
+    /// Returns the materialized local file path when backed by a filesystem journal.
+    pub fn materialized_file_path(&self) -> Option<PathBuf> {
+        let backend = self
+            .inner
+            .backend
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let backend = backend.as_ref()?;
+        backend
+            .is_materialized()
+            .then(|| backend.filesystem_path().map(Path::to_path_buf))
+            .flatten()
+    }
+
     /// Permanently retires the shared writer before an unpublished staged
     /// file is removed. Every clone shares this terminal state, so rollback
     /// both releases open descriptors and prevents a retained clone from
     /// reopening the discarded pathname.
     pub(crate) fn close_writer_for_staged_rollback(&self) {
-        let mut persistence = self
+        let mut backend = self
             .inner
-            .persistence
+            .backend
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let SessionPersistence::Materialized(writer) = &mut *persistence {
-            writer.retire();
+        if let Some(backend) = backend.as_mut() {
+            backend.retire_for_rollback();
         }
     }
 
@@ -310,18 +350,17 @@ impl SessionStore {
         &self,
         expected_identity: &same_file::Handle,
     ) -> Result<(), HistoryError> {
-        let persistence = self
+        let backend = self
             .inner
-            .persistence
+            .backend
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let SessionPersistence::Materialized(writer) = &*persistence else {
+        let Some(backend) = backend.as_ref() else {
             return Err(HistoryError::Storage(
                 "staged session writer is not materialized".to_string(),
             ));
         };
-        writer.validate_staged_identity(&self.inner.path, expected_identity)?;
-        Ok(())
+        backend.validate_staged_identity(expected_identity)
     }
 
     pub fn id(&self) -> &str {
@@ -334,73 +373,49 @@ impl SessionStore {
 
     pub fn metadata(&self) -> Result<JsonlSessionMetadata, HistoryError> {
         let mut metadata = self.inner.metadata.clone();
-        if self.is_materialized() {
-            metadata.modified_at = file_modified_at(&self.inner.path)?;
+        let backend = self
+            .inner
+            .backend
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(backend) = backend.as_ref()
+            && let Some(modified_at) = backend.modified_at_ms()?
+        {
+            metadata.modified_at = modified_at;
         }
         Ok(metadata)
     }
 
     pub fn is_materialized(&self) -> bool {
-        matches!(
-            *self
-                .inner
-                .persistence
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-            SessionPersistence::Materialized(_)
-        )
+        self.inner
+            .backend
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|backend| backend.is_materialized())
     }
 
-    /// Whether this log has a filesystem destination, including a deferred one.
+    /// Whether this log has an attached persistence backend (such as [`JsonlJournalBackend`]
+    /// or a custom database backend). Pure ephemeral sessions return `false`.
     pub fn is_persistent(&self) -> bool {
-        !matches!(
-            *self
-                .inner
-                .persistence
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-            SessionPersistence::Memory
-        )
+        self.inner
+            .backend
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
     }
 
-    /// Writes the header and all mutations accumulated by a deferred log.
-    /// Returns `true` when this call created the JSONL file.
+    /// Materializes deferred state into the attached [`SessionJournalBackend`], if any.
+    /// Returns `true` when this call newly materialized external storage.
     pub fn materialize(&self) -> Result<bool, HistoryError> {
-        let mut persistence = self
+        let mut backend = self
             .inner
-            .persistence
+            .backend
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let SessionPersistence::Deferred { encoded_mutations } = &*persistence else {
-            return Ok(false);
-        };
-
-        if let Some(parent) = self.inner.path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let mut created = false;
-        let result = (|| {
-            let mut file = OpenOptions::new()
-                .create_new(true)
-                .append(true)
-                .open(&self.inner.path)?;
-            created = true;
-            write_json_line(&mut file, &self.inner.header, 1)?;
-            file.write_all(encoded_mutations)?;
-            file.sync_all()?;
-            Ok::<_, HistoryError>(JournalWriter::created(file)?)
-        })();
-        match result {
-            Ok(writer) => {
-                *persistence = SessionPersistence::Materialized(writer);
-                Ok(true)
-            }
-            Err(error) => {
-                if created {
-                    let _ = std::fs::remove_file(&self.inner.path);
-                }
-                Err(error)
-            }
+        match backend.as_mut() {
+            Some(backend) => backend.materialize(&self.inner.header),
+            None => Ok(false),
         }
     }
 
@@ -954,19 +969,11 @@ impl SessionStore {
         mut header: SessionHeader,
         options: &ForkOptions,
     ) -> Result<Self, HistoryError> {
-        if self.is_persistent() && !self.is_materialized() {
-            return Err(HistoryError::Storage(
-                "session has not been saved yet; wait for the first assistant response".to_string(),
-            ));
-        }
         if let Some(tools) = self.inner.header.initial_active_tools()? {
             header.set_initial_active_tools(tools)?;
         }
         validate_header(&header)?;
         let path = path.into();
-        if self.is_persistent() && path.exists() {
-            return Err(HistoryError::AlreadyExists(path.display().to_string()));
-        }
         let mut mutations = self.state().create_fork_mutations(options)?;
         for mutation in &mut mutations {
             let SessionMutation::Entry { record, .. } = mutation else {
@@ -999,49 +1006,40 @@ impl SessionStore {
         for mutation in &mutations {
             validation_state.apply_mutation(mutation.clone())?;
         }
-        if !self.is_persistent() {
-            let modified_at = header.created_at as f64;
-            return Ok(Self::from_parts(
-                path,
-                header,
-                validation_state,
-                modified_at,
-                SessionPersistence::Memory,
-            ));
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let temporary = sibling_temporary_path(&path);
-        let result = (|| {
-            let file = OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .open(&temporary)?;
-            let mut file = BufWriter::with_capacity(64 * 1024, file);
-            write_json_line(&mut file, &header, 1)?;
-            for (index, mutation) in mutations.iter().enumerate() {
-                write_json_line(&mut file, mutation, index + 2)?;
+        let forked_backend = {
+            let backend = self
+                .inner
+                .backend
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match backend.as_ref() {
+                None => None,
+                Some(backend) => {
+                    let mut encoded = Vec::new();
+                    for (index, mutation) in mutations.iter().enumerate() {
+                        encoded.extend_from_slice(&encode_json_line(mutation, index + 2)?);
+                    }
+                    backend.fork_backend(&path, &header, &encoded)?
+                }
             }
-            file.flush()?;
-            file.get_ref().sync_all()?;
-            drop(file);
-            std::fs::rename(&temporary, &path)?;
-            Ok::<(), HistoryError>(())
-        })();
-        if result.is_err() {
-            let _ = std::fs::remove_file(&temporary);
-        }
-        result?;
-        let modified_at = file_modified_at(&path)?;
-        let persistence = SessionPersistence::Materialized(JournalWriter::unopened(&path)?);
+        };
+        let modified_at = match forked_backend.as_ref() {
+            Some(backend) => backend
+                .modified_at_ms()?
+                .unwrap_or(header.created_at as f64),
+            None => header.created_at as f64,
+        };
+        let fork_path = match forked_backend.as_ref() {
+            Some(backend) => backend.filesystem_path().map_or(path, Path::to_path_buf),
+            None if self.inner.path.as_os_str().is_empty() => PathBuf::new(),
+            None => path,
+        };
         Ok(Self::from_parts(
-            path,
+            fork_path,
             header,
             validation_state,
             modified_at,
-            persistence,
+            forked_backend,
         ))
     }
 
@@ -1084,26 +1082,20 @@ impl SessionStore {
         if mutations.is_empty() {
             return Ok(());
         }
+        let mut backend = self
+            .inner
+            .backend
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(backend) = backend.as_mut() else {
+            return Ok(());
+        };
         let mut encoded = Vec::new();
         for (index, mutation) in mutations.iter().enumerate() {
             let line = encode_json_line(mutation, index + 2)?;
             encoded.extend_from_slice(&line);
         }
-        let mut persistence = self
-            .inner
-            .persistence
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match &mut *persistence {
-            SessionPersistence::Materialized(writer) => {
-                writer.append(&self.inner.path, &encoded)?;
-            }
-            SessionPersistence::Deferred { encoded_mutations } => {
-                encoded_mutations.extend_from_slice(&encoded);
-            }
-            SessionPersistence::Memory => {}
-        }
-        Ok(())
+        backend.append_encoded(&encoded)
     }
 }
 
@@ -1998,7 +1990,7 @@ fn encode_json_line<T: Serialize>(value: &T, line: usize) -> Result<Vec<u8>, His
     Ok(encoded)
 }
 
-fn write_json_line<T: Serialize>(
+pub(super) fn write_json_line<T: Serialize>(
     writer: &mut impl Write,
     value: &T,
     line: usize,
@@ -2034,7 +2026,7 @@ fn repair_torn_tail(path: &Path, valid_len: usize) -> Result<(), HistoryError> {
     result
 }
 
-fn sibling_temporary_path(path: &Path) -> PathBuf {
+pub(super) fn sibling_temporary_path(path: &Path) -> PathBuf {
     let mut name = path
         .file_name()
         .map_or_else(|| "session".into(), |name| name.to_os_string());
@@ -2042,7 +2034,7 @@ fn sibling_temporary_path(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
-fn file_modified_at(path: &Path) -> Result<f64, HistoryError> {
+pub(super) fn file_modified_at(path: &Path) -> Result<f64, HistoryError> {
     Ok(metadata_modified_at(&std::fs::metadata(path)?))
 }
 
@@ -2108,11 +2100,10 @@ mod tests {
     }
 
     fn writer_state(store: &SessionStore) -> (bool, usize) {
-        let persistence = store.inner.persistence.lock().unwrap();
-        match &*persistence {
-            SessionPersistence::Materialized(writer) => (writer.has_handle(), writer.append_opens),
-            SessionPersistence::Deferred { .. } | SessionPersistence::Memory => (false, 0),
-        }
+        let backend = store.inner.backend.lock().unwrap();
+        backend
+            .as_ref()
+            .map_or((false, 0), |backend| backend.test_writer_state())
     }
 
     #[test]
@@ -2426,11 +2417,8 @@ mod tests {
             .append_message(Message::User(UserMessage::text("one", 1)))
             .unwrap();
         {
-            let mut persistence = store.inner.persistence.lock().unwrap();
-            let SessionPersistence::Materialized(writer) = &mut *persistence else {
-                panic!()
-            };
-            writer.fail_sync = true;
+            let mut backend = store.inner.backend.lock().unwrap();
+            backend.as_mut().unwrap().test_set_fail_sync();
         }
         assert!(
             store

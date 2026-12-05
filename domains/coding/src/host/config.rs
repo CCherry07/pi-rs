@@ -40,6 +40,12 @@ pub struct Config {
     pub offline: bool,
     /// Explicit skill files/directories, retained independently of discovered settings on reload.
     pub explicit_skill_paths: Vec<PathBuf>,
+    /// Selected named preset in `<agent_dir>/workspace.json` (`--workspace <name>`).
+    pub workspace_preset: Option<String>,
+    /// Additional workspace root directories supplied explicitly (`--add-dir <dir>`).
+    pub additional_dirs: Vec<PathBuf>,
+    /// Whether to load `<agent_dir>/workspace.json` and trusted `<cwd>/.pi/workspace.json`.
+    pub load_workspace_config: bool,
     /// ACP clients supply their own transient MCP servers instead of local files.
     pub load_mcp_config: bool,
     pub extension_flag_values: BTreeMap<String, serde_json::Value>,
@@ -83,6 +89,9 @@ impl Config {
             selected_tools: None,
             offline: false,
             explicit_skill_paths: Vec::new(),
+            workspace_preset: None,
+            additional_dirs: Vec::new(),
+            load_workspace_config: true,
             load_mcp_config: true,
             extension_flag_values: BTreeMap::new(),
         }

@@ -2,7 +2,9 @@
 members = [
     "apps/pi-cli",
     "apps/pi-eval",
+    "crates/pi",
     "crates/pi-core",
+    "crates/pi-macros",
     "crates/pi-plugin",
     "crates/pi-media",
     "crates/pi-agent",
@@ -12,7 +14,6 @@ members = [
     "crates/pi-session",
     "crates/pi-shell",
     "domains/coding/settings",
-    "crates/pi-sdk",
     "domains/coding",
     "domains/coding/eval",
     "examples/order-agent",
@@ -27,16 +28,15 @@ members = [
     "crates/pi-rpc",
     "crates/pi-acp",
     "plugins/features/pi-plugin-mcp",
+    "plugins/features/pi-plugin-mcp-session",
+    "plugins/features/pi-plugin-tool-images",
     "plugins/features/pi-plugin-tool-search",
-    "plugins/features/pi-plugin-codemode",
     "bindings/pi-napi",
     "plugins/features/pi-plugin-prompts",
     "plugins/features/pi-plugin-skills",
-    "plugins/features/pi-plugin-session-transfer",
-    "plugins/features/pi-plugin-memory-hermes",
     "plugins/features/pi-plugin-subagents",
-    "plugins/features/pi-plugin-schedule",
     "plugins/providers/pi-plugin-models",
+    "plugins/providers/pi-provider-catalog",
     "plugins/providers/pi-plugin-gateways",
     "plugins/providers/pi-plugin-anthropic",
     "plugins/providers/pi-plugin-openai",
@@ -48,15 +48,20 @@ members = [
     "plugins/providers/pi-plugin-copilot",
     "plugins/providers/pi-plugin-bedrock",
     "crates/pi-tool-support",
-    "plugins/tools/pi-plugin-read",
-    "plugins/tools/pi-plugin-write",
-    "plugins/tools/pi-plugin-edit",
-    "plugins/tools/pi-plugin-hashline-edit",
-    "plugins/tools/pi-plugin-bash",
-    "plugins/tools/pi-plugin-powershell",
-    "plugins/tools/pi-plugin-grep",
-    "plugins/tools/pi-plugin-find",
-    "plugins/tools/pi-plugin-ls",
+    "domains/coding/plugins/pi-plugin-workspace",
+    "domains/coding/plugins/pi-plugin-codemode",
+    "domains/coding/plugins/pi-plugin-session-transfer",
+    "domains/coding/plugins/pi-plugin-memory-hermes",
+    "domains/coding/plugins/pi-plugin-schedule",
+    "domains/coding/plugins/pi-plugin-read",
+    "domains/coding/plugins/pi-plugin-write",
+    "domains/coding/plugins/pi-plugin-edit",
+    "domains/coding/plugins/pi-plugin-hashline-edit",
+    "domains/coding/plugins/pi-plugin-bash",
+    "domains/coding/plugins/pi-plugin-powershell",
+    "domains/coding/plugins/pi-plugin-grep",
+    "domains/coding/plugins/pi-plugin-find",
+    "domains/coding/plugins/pi-plugin-ls",
 ]
 resolver = "2"
 
@@ -92,7 +97,9 @@ similar = "2.7.0"
 toml = "0.8.23"
 url = "2.5"
 
+pi = { path = "crates/pi" }
 pi-core = { path = "crates/pi-core" }
+pi-macros = { path = "crates/pi-macros" }
 pi-plugin = { path = "crates/pi-plugin" }
 pi-media = { path = "crates/pi-media" }
 pi-agent = { path = "crates/pi-agent" }
@@ -102,7 +109,6 @@ pi-utils = { path = "crates/pi-utils" }
 pi-session = { path = "crates/pi-session" }
 pi-shell = { path = "crates/pi-shell" }
 pi-settings = { path = "domains/coding/settings" }
-pi-sdk = { path = "crates/pi-sdk" }
 pi-coding = { path = "domains/coding" }
 pi-coding-eval = { path = "domains/coding/eval" }
 pi-plugin-macros = { path = "crates/pi-plugin-macros" }
@@ -115,16 +121,15 @@ pi-telemetry = { path = "crates/pi-telemetry" }
 pi-rpc = { path = "crates/pi-rpc" }
 pi-acp = { path = "crates/pi-acp" }
 pi-plugin-mcp = { path = "plugins/features/pi-plugin-mcp" }
+pi-plugin-mcp-session = { path = "plugins/features/pi-plugin-mcp-session" }
+pi-plugin-tool-images = { path = "plugins/features/pi-plugin-tool-images" }
 pi-plugin-tool-search = { path = "plugins/features/pi-plugin-tool-search" }
-pi-plugin-codemode = { path = "plugins/features/pi-plugin-codemode" }
 pi-plugin-prompts = { path = "plugins/features/pi-plugin-prompts" }
 pi-plugin-skills = { path = "plugins/features/pi-plugin-skills" }
-pi-plugin-session-transfer = { path = "plugins/features/pi-plugin-session-transfer" }
-pi-plugin-memory-hermes = { path = "plugins/features/pi-plugin-memory-hermes" }
 pi-plugin-subagents = { path = "plugins/features/pi-plugin-subagents" }
-pi-plugin-schedule = { path = "plugins/features/pi-plugin-schedule" }
 pi-plugin-gateways = { path = "plugins/providers/pi-plugin-gateways" }
 pi-plugin-models = { path = "plugins/providers/pi-plugin-models" }
+pi-provider-catalog = { path = "plugins/providers/pi-provider-catalog" }
 pi-plugin-anthropic = { path = "plugins/providers/pi-plugin-anthropic" }
 pi-plugin-openai = { path = "plugins/providers/pi-plugin-openai" }
 pi-plugin-xai = { path = "plugins/providers/pi-plugin-xai" }
@@ -135,12 +140,17 @@ pi-plugin-openrouter = { path = "plugins/providers/pi-plugin-openrouter" }
 pi-plugin-copilot = { path = "plugins/providers/pi-plugin-copilot" }
 pi-plugin-bedrock = { path = "plugins/providers/pi-plugin-bedrock" }
 pi-tool-support = { path = "crates/pi-tool-support" }
-pi-plugin-read = { path = "plugins/tools/pi-plugin-read" }
-pi-plugin-write = { path = "plugins/tools/pi-plugin-write" }
-pi-plugin-edit = { path = "plugins/tools/pi-plugin-edit" }
-pi-plugin-hashline-edit = { path = "plugins/tools/pi-plugin-hashline-edit" }
-pi-plugin-bash = { path = "plugins/tools/pi-plugin-bash" }
-pi-plugin-powershell = { path = "plugins/tools/pi-plugin-powershell" }
-pi-plugin-grep = { path = "plugins/tools/pi-plugin-grep" }
-pi-plugin-find = { path = "plugins/tools/pi-plugin-find" }
-pi-plugin-ls = { path = "plugins/tools/pi-plugin-ls" }
+pi-plugin-workspace = { path = "domains/coding/plugins/pi-plugin-workspace" }
+pi-plugin-codemode = { path = "domains/coding/plugins/pi-plugin-codemode" }
+pi-plugin-session-transfer = { path = "domains/coding/plugins/pi-plugin-session-transfer" }
+pi-plugin-memory-hermes = { path = "domains/coding/plugins/pi-plugin-memory-hermes" }
+pi-plugin-schedule = { path = "domains/coding/plugins/pi-plugin-schedule" }
+pi-plugin-read = { path = "domains/coding/plugins/pi-plugin-read" }
+pi-plugin-write = { path = "domains/coding/plugins/pi-plugin-write" }
+pi-plugin-edit = { path = "domains/coding/plugins/pi-plugin-edit" }
+pi-plugin-hashline-edit = { path = "domains/coding/plugins/pi-plugin-hashline-edit" }
+pi-plugin-bash = { path = "domains/coding/plugins/pi-plugin-bash" }
+pi-plugin-powershell = { path = "domains/coding/plugins/pi-plugin-powershell" }
+pi-plugin-grep = { path = "domains/coding/plugins/pi-plugin-grep" }
+pi-plugin-find = { path = "domains/coding/plugins/pi-plugin-find" }
+pi-plugin-ls = { path = "domains/coding/plugins/pi-plugin-ls" }

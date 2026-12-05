@@ -849,4 +849,11 @@ pub enum UiAppAction {
     Tree,
     Fork,
     Resume,
+    ModelSelect,
+    ModelCycleForward,
+    ModelCycleBackward,
+    ThinkingCycle,
+    ThinkingToggle,
+    ThinkingSave,
+    ToolsExpand,
 }

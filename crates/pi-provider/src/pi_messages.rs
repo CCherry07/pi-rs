@@ -38,6 +38,7 @@ pub struct PiMessagesConfig {
     pub provider_id: ProviderId,
     pub provider_name: String,
     pub headers: BTreeMap<String, String>,
+    pub default_cache_retention: Option<CacheRetention>,
 }
 
 impl PiMessagesConfig {
@@ -48,6 +49,7 @@ impl PiMessagesConfig {
             provider_id: ProviderId::new("radius"),
             provider_name: "Radius".to_string(),
             headers: BTreeMap::new(),
+            default_cache_retention: None,
         }
     }
 
@@ -58,6 +60,7 @@ impl PiMessagesConfig {
             provider_id: ProviderId::new("radius"),
             provider_name: "Radius".to_string(),
             headers: BTreeMap::new(),
+            default_cache_retention: None,
         }
     }
 
@@ -68,6 +71,11 @@ impl PiMessagesConfig {
 
     pub fn provider_name(mut self, provider_name: impl Into<String>) -> Self {
         self.provider_name = provider_name.into();
+        self
+    }
+
+    pub fn default_cache_retention(mut self, retention: Option<CacheRetention>) -> Self {
+        self.default_cache_retention = retention;
         self
     }
 }
@@ -135,7 +143,10 @@ fn build_transcript_context(request: &ProviderRequest) -> Value {
     json!({ "messages": messages })
 }
 
-fn build_options(request: &ProviderRequest) -> Map<String, Value> {
+fn build_options(
+    request: &ProviderRequest,
+    default_cache_retention: Option<CacheRetention>,
+) -> Map<String, Value> {
     let mut options = Map::new();
     if let Some(temperature) = request.sampling_params.get("temperature")
         && let Ok(parsed) = serde_json::from_str::<Value>(temperature.get())
@@ -161,11 +172,10 @@ fn build_options(request: &ProviderRequest) -> Map<String, Value> {
             options.insert("reasoning".to_string(), json!(clamped));
         }
     }
-    let cache_retention = match request.cache_retention {
+    let cache_retention = match request.cache_retention.or(default_cache_retention) {
         Some(CacheRetention::None) => Some("none"),
         Some(CacheRetention::Short) => Some("short"),
         Some(CacheRetention::Long) => Some("long"),
-        None if std::env::var("PI_CACHE_RETENTION").ok().as_deref() == Some("long") => Some("long"),
         None => None,
     };
     if let Some(retention) = cache_retention {
@@ -344,7 +354,7 @@ impl Provider for PiMessagesProvider {
         let payload = json!({
             "model": request.model,
             "context": build_transcript_context(&request),
-            "options": build_options(&request),
+            "options": build_options(&request, self.config.default_cache_retention),
         });
         let raw_payload: Arc<RawValue> = Arc::from(
             serde_json::value::to_raw_value(&payload)

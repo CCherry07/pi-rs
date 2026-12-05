@@ -42,6 +42,10 @@ export interface PiModelRegistry {
   getProviderDisplayName(provider: string): string;
   isUsingOAuth(modelOrProvider: string | Record<string, unknown>): boolean;
   getApiKeyForProvider(provider: string): Promise<string | undefined>;
+  getApiKeyAndHeaders(model: Record<string, unknown>): Promise<
+    | { ok: true; apiKey?: string; headers?: Record<string, string>; baseUrl?: string }
+    | { ok: false; error: string }
+  >;
   refreshModels(provider?: string): Promise<void>;
 }
 
@@ -50,6 +54,7 @@ export type PiExtensionUI = Pick<ExtensionUI,
   | "select" | "confirm" | "input" | "editor" | "multiSelect" | "custom" | "mount" | "notify"
   | "hostOperation"
   | "setWidget" | "setHeader" | "setFooter" | "setStatus" | "setTitle"
+  | "setEditorComponent" | "getEditorComponent"
   | "setTheme" | "setProgress" | "setProgramStatus"
   | "setEditorText" | "getEditorText" | "pasteToEditor"
   | "getToolsExpanded" | "setToolsExpanded"
@@ -169,6 +174,7 @@ export interface PiExtensionApi {
   registerShortcut(shortcut: string, options: unknown): void;
   registerFlag(name: string, options: unknown): void;
   getFlag(name: string): boolean | string | undefined;
+  getSettings(): Record<string, unknown>;
   registerMessageRenderer(customType: string, renderer: import("./extension-ui-transcript.js").MessageRenderer): void;
   registerMarkdownTransformer(transformer: import("./extension-ui-transcript.js").MarkdownTransformer): void;
   registerEntryRenderer(customType: string, renderer: import("./extension-ui-transcript.js").EntryRenderer): void;

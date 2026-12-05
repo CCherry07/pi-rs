@@ -9,13 +9,14 @@ fn polished_layout_renders_semantic_regions() {
     if std::env::var_os("PI_PRINT_TUI_TEST").is_some() {
         println!("{screen}");
     }
-    assert!(screen.contains('›'));
+    assert!(!screen.contains("› "));
     assert!(screen.contains('•'));
     assert!(screen.contains('─'));
     assert!(screen.contains("gpt-5.6-sol • high"));
     assert!(screen.contains(&format!("{expected_cwd} (main)")));
-    assert!(screen.contains("! cargo test -p pi-runtime"));
-    assert!(screen.contains("1 queued"));
+    assert!(screen.contains("$ cargo test -p pi-runtime"));
+    assert!(screen.contains("Follow-up:"));
+    assert!(screen.contains("↳ alt+up to edit all queued messages"));
     assert!(screen.contains("↑8.5k"));
     assert!(screen.contains("↓4.0k"));
     assert!(!screen.contains("You"));
@@ -23,8 +24,8 @@ fn polished_layout_renders_semantic_regions() {
 }
 
 #[test]
-fn completed_tool_output_is_collapsed_by_default() {
-    let items = vec![TranscriptItem::Tool {
+fn completed_read_tool_collapses_to_header_only_and_expands_full_output() {
+    let item = TranscriptItem::Tool {
         render_result: None,
         id: ToolCallId::new("call-collapsed"),
         name: "read".to_string(),
@@ -37,19 +38,25 @@ fn completed_tool_output_is_collapsed_by_default() {
                 .join("\n"),
         ),
         state: ToolState::Succeeded,
-    }];
+    };
 
-    let rendered = transcript_lines(&items)
+    let collapsed = transcript_lines(std::slice::from_ref(&item))
         .iter()
         .map(Line::to_string)
         .collect::<Vec<_>>()
         .join("\n");
 
-    assert!(rendered.contains("read"));
-    assert!(rendered.contains("notes.txt"));
-    assert!(rendered.contains("line 10"));
-    assert!(!rendered.contains("line 14"));
-    assert!(rendered.contains("4 more lines, 14 total"));
+    assert!(collapsed.contains("read"));
+    assert!(collapsed.contains("notes.txt"));
+    assert!(!collapsed.contains("line 1"));
+
+    let expanded = transcript_item_lines(&item, TerminalAppearance::Dark, 0, true, 0)
+        .iter()
+        .map(Line::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(expanded.contains("line 1"));
+    assert!(expanded.contains("line 14"));
 }
 
 #[test]
@@ -142,6 +149,7 @@ fn transcript_items_share_one_line_of_vertical_spacing() {
         TranscriptItem::Assistant {
             thinking: String::new(),
             text: "assistant".to_string(),
+            segments: Vec::new(),
             streaming: false,
             error: None,
         },
@@ -164,21 +172,24 @@ fn transcript_items_share_one_line_of_vertical_spacing() {
 
     let lines = transcript_lines(&items);
 
-    // User(1) + spacer(1) + Assistant(1) + spacer(1) + ToolBox(3) + spacer(1) + ShellBox(3) = 11
-    assert_eq!(lines.len(), 11);
-    for spacer in [1, 3, 7] {
+    // User(3) + spacer(1) + Assistant(1) + spacer(1) + ToolBox(3) + spacer(1) + ShellDynamicBorder(5) = 15
+    assert_eq!(lines.len(), 15);
+    for spacer in [3, 5, 9] {
         assert!(lines[spacer].spans.is_empty());
     }
-    assert!(lines[0].spans[0].content.contains('›'));
-    assert_eq!(lines[2].spans[0].content, "• ");
-    assert!(lines[5].to_string().contains("read"));
-    assert!(lines[9].to_string().contains("! pwd"));
+    assert!(lines[1].to_string().contains("user"));
+    assert!(!lines[1].to_string().contains('›'));
+    assert_eq!(lines[4].to_string().trim(), "assistant");
+    assert!(!lines[4].to_string().contains("• "));
+    assert!(lines[7].to_string().contains("read"));
+    assert!(lines[10].to_string().contains("─"));
+    assert!(lines[11].to_string().contains("$ pwd"));
 }
 
 #[test]
-fn assistant_markdown_theme_omits_hashes_and_emoji_alerts() {
+fn assistant_markdown_renders_pi_headings_and_blockquotes() {
     let lines = render_assistant_markdown(
-        "# Release notes\n\n> [!WARNING]\n> Check the migration.",
+        "# Release notes\n\n### Subsection\n\n> Check the migration.",
         false,
         TerminalAppearance::Dark,
         0,
@@ -191,10 +202,8 @@ fn assistant_markdown_theme_omits_hashes_and_emoji_alerts() {
 
     assert!(rendered.contains("Release notes"));
     assert!(!rendered.contains("# Release notes"));
-    assert!(rendered.contains("• Warning"));
-    assert!(!rendered.contains('⚠'));
-    assert!(!rendered.contains('❗'));
-    assert!(!rendered.contains('🔴'));
+    assert!(rendered.contains("### Subsection"));
+    assert!(rendered.contains("│ Check the migration."));
 }
 
 #[test]
@@ -214,7 +223,7 @@ fn assistant_markdown_renders_inline_styles_links_and_tables() {
         .collect::<Vec<_>>()
         .join("\n");
 
-    assert_eq!(lines[0].spans[0].content, format!("{STATUS_DOT} "));
+    assert!(!lines[0].to_string().contains("• "));
     assert!(lines.iter().any(|line| {
         line.spans
             .iter()
@@ -234,7 +243,7 @@ fn assistant_markdown_renders_inline_styles_links_and_tables() {
 }
 
 #[test]
-fn assistant_markdown_does_not_add_a_global_body_indent() {
+fn assistant_markdown_applies_uniform_output_padding() {
     let lines = render_assistant_markdown(
         "first line\ncontinued\n\nnext paragraph",
         false,
@@ -242,22 +251,24 @@ fn assistant_markdown_does_not_add_a_global_body_indent() {
         0,
     );
 
-    assert_eq!(lines[0].spans[0].content, format!("{STATUS_DOT} "));
-    for expected in ["continued", "next paragraph"] {
+    for expected in ["first line", "continued", "next paragraph"] {
         let line = lines
             .iter()
             .find(|line| line.to_string().contains(expected))
             .expect("rendered body line");
-        assert_eq!(
-            line.spans.first().map(|span| span.content.as_ref()),
-            Some(expected),
-            "body text must begin at the transcript edge"
+        assert!(
+            line.to_string().starts_with(' '),
+            "assistant markdown must align with padding_x = 1"
+        );
+        assert!(
+            !line.to_string().contains("• "),
+            "assistant markdown must not prepend a Codex bullet dot"
         );
     }
 }
 
 #[test]
-fn assistant_markdown_hides_fences_and_preserves_code_backgrounds() {
+fn assistant_markdown_shows_fences_and_uses_transparent_code_backgrounds() {
     let markdown = concat!(
         "Use the `.vue` extension.\n\n",
         "```rust\n",
@@ -272,8 +283,8 @@ fn assistant_markdown_hides_fences_and_preserves_code_backgrounds() {
         .collect::<Vec<_>>()
         .join("\n");
 
-    assert!(!rendered.contains("```"));
-    let background = code_block_background(TerminalAppearance::Dark);
+    assert!(rendered.contains("```rust"));
+    assert!(rendered.contains("```"));
     let inline_code = lines
         .iter()
         .flat_map(|line| &line.spans)
@@ -285,7 +296,7 @@ fn assistant_markdown_hides_fences_and_preserves_code_backgrounds() {
         .iter()
         .find(|line| line.to_string().contains("fn main"))
         .expect("fenced code line");
-    assert_eq!(code_line.style.bg, Some(background));
+    assert_eq!(code_line.style.bg, None);
     let prose_line = lines
         .iter()
         .find(|line| line.to_string().contains("Use the"))
@@ -308,12 +319,12 @@ fn assistant_markdown_code_is_readable_on_a_light_background() {
         .expect("highlighted Rust keyword");
     let contrast = contrast_ratio(
         keyword.style.fg.expect("keyword foreground"),
-        (242, 242, 244),
+        (255, 255, 255),
     );
 
     assert!(
         contrast >= 4.5,
-        "Rust keyword contrast against the light code background was only {contrast:.2}:1"
+        "Rust keyword contrast against white terminal background was only {contrast:.2}:1"
     );
 }
 
@@ -330,11 +341,11 @@ fn assistant_markdown_code_remains_readable_on_a_dark_background() {
         .flat_map(|line| &line.spans)
         .find(|span| span.content.trim() == "fn")
         .expect("highlighted Rust keyword");
-    let contrast = contrast_ratio(keyword.style.fg.expect("keyword foreground"), (31, 31, 33));
+    let contrast = contrast_ratio(keyword.style.fg.expect("keyword foreground"), (24, 24, 30));
 
     assert!(
         contrast >= 4.5,
-        "Rust keyword contrast against the dark code background was only {contrast:.2}:1"
+        "Rust keyword contrast against the dark terminal background was only {contrast:.2}:1"
     );
 }
 
@@ -345,85 +356,42 @@ fn streaming_markdown_tolerates_an_unclosed_inline_marker() {
 
     assert!(rendered.contains("Writing"));
     assert!(rendered.contains("partial"));
-    assert_eq!(lines[0].spans[0].style.fg, Some(Color::Rgb(110, 93, 22)));
+    assert!(!rendered.contains("• "));
     assert!(!rendered.contains('▌'));
 }
 
 #[test]
-fn working_indicator_breathes_color_without_changing_shape() {
-    let dark_frames = (0..4)
+fn streaming_empty_assistant_uses_pi_braille_working_indicator() {
+    let frames = (0..4)
         .map(|frame| {
-            let span = render_assistant_markdown("", true, TerminalAppearance::Dark, frame)[0]
-                .spans[0]
-                .clone();
-            (span.content.to_string(), span.style.fg)
-        })
-        .collect::<Vec<_>>();
-    let light_colors = (0..4)
-        .map(|frame| {
-            render_assistant_markdown("", true, TerminalAppearance::Light, frame)[0].spans[0]
-                .style
-                .fg
+            render_assistant_markdown("", true, TerminalAppearance::Dark, frame)[0].to_string()
         })
         .collect::<Vec<_>>();
 
-    assert!(dark_frames.iter().all(|(indicator, _)| indicator == "• "));
     assert_eq!(
-        dark_frames
-            .iter()
-            .map(|(_, color)| *color)
-            .collect::<Vec<_>>(),
-        [
-            Some(Color::Rgb(110, 93, 22)),
-            Some(Color::Rgb(198, 144, 38)),
-            Some(Color::Rgb(242, 204, 96)),
-            Some(Color::Rgb(198, 144, 38)),
-        ]
-    );
-    assert_eq!(
-        light_colors,
-        [
-            Some(Color::Rgb(138, 109, 0)),
-            Some(Color::Rgb(181, 137, 0)),
-            Some(Color::Rgb(210, 153, 34)),
-            Some(Color::Rgb(181, 137, 0)),
-        ]
-    );
-    assert!(
-        !dark_frames
-            .iter()
-            .any(|(indicator, _)| indicator.contains('▌'))
+        frames,
+        [" ⠋ Working", " ⠙ Working", " ⠹ Working", " ⠸ Working"]
     );
 }
 
 #[test]
-fn working_status_shimmers_and_formats_elapsed_time_like_codex() {
-    let first = working_status_line(TerminalAppearance::Light, 0, 65);
-    let next = working_status_line(TerminalAppearance::Light, 1, 65);
+fn working_status_renders_pi_braille_spinner_and_working_label() {
+    let theme = theme::Theme::builtin_light();
+    let first = working_status_line(&theme, 0, 1);
+    let next = working_status_line(&theme, 1, 1);
 
-    assert_eq!(
-        first.to_string(),
-        "• Working... (1m 05s • esc to interrupt)"
-    );
+    assert_eq!(first.to_string(), " ⠋ Working");
+    assert_eq!(next.to_string(), " ⠙ Working");
     assert_eq!(format_elapsed_compact(0), "0s");
     assert_eq!(format_elapsed_compact(59), "59s");
     assert_eq!(format_elapsed_compact(3601), "1h 00m 01s");
-    assert_eq!(first.spans[0].style.fg, first.spans[1].style.fg);
-    assert_eq!(next.spans[0].style.fg, next.spans[1].style.fg);
-    assert!(first.spans[0].style.add_modifier.contains(Modifier::BOLD));
-    let first_colors = first.spans[1..=10]
-        .iter()
-        .map(|span| span.style.fg)
-        .collect::<Vec<_>>();
-    let next_colors = next.spans[1..=10]
-        .iter()
-        .map(|span| span.style.fg)
-        .collect::<Vec<_>>();
-    assert_ne!(first_colors, next_colors);
-    assert!(
-        first.spans[1..=10]
-            .iter()
-            .all(|span| { span.style.add_modifier.contains(Modifier::BOLD) })
+    assert_eq!(
+        first.spans[1].style.fg,
+        theme.fg_color(theme::FgToken::Accent)
+    );
+    assert_eq!(
+        first.spans[2].style.fg,
+        theme.fg_color(theme::FgToken::Muted)
     );
 }
 
@@ -464,10 +432,7 @@ fn local_working_status_renders_in_composer_border_without_transcript_duplicatio
         "working indicator must not duplicate inside transcript when embedded in composer border"
     );
     let screen = render_app(&app, 80, 12);
-    assert!(
-        screen.contains("Working... (5s • esc to interrupt)"),
-        "{screen}"
-    );
+    assert!(screen.contains("── ⠋ Working ─"), "{screen}");
 }
 
 #[test]
@@ -502,6 +467,7 @@ fn provider_stream_replaces_the_local_working_placeholder_without_duplication() 
     app.transcript = vec![TranscriptItem::Assistant {
         thinking: String::new(),
         text: String::new(),
+        segments: Vec::new(),
         streaming: true,
         error: None,
     }];
@@ -669,6 +635,7 @@ fn resumed_transcript_cannot_emit_terminal_control_sequences() {
         TranscriptItem::Assistant {
             thinking: String::new(),
             text: "before\x1b[?1049lafter".to_string(),
+            segments: Vec::new(),
             streaming: false,
             error: None,
         },
@@ -711,6 +678,7 @@ fn transcript_uses_a_blank_bottom_row_instead_of_a_separator_line() {
     app.transcript = vec![TranscriptItem::Assistant {
         thinking: String::new(),
         text: "answer".to_string(),
+        segments: Vec::new(),
         streaming: false,
         error: None,
     }];
@@ -737,6 +705,7 @@ fn user_and_assistant_leave_one_blank_row_before_the_composer() {
         TranscriptItem::Assistant {
             thinking: String::new(),
             text: "answer".to_string(),
+            segments: Vec::new(),
             streaming: false,
             error: None,
         },
@@ -768,6 +737,7 @@ fn transcript_surfaces_keep_one_external_blank_row_between_items_and_composer() 
         TranscriptItem::Assistant {
             thinking: String::new(),
             text: "first answer".to_string(),
+            segments: Vec::new(),
             streaming: false,
             error: None,
         },
@@ -800,14 +770,17 @@ fn dark_mode_styles_submitted_and_active_composers_without_a_separator() {
     let backend = TestBackend::new(80, 12);
     let mut terminal = Terminal::new(backend).unwrap();
     let palette = UiPalette::from_background(Some(RgbColor::new(0, 0, 0)));
-    let dark = theme::Theme::builtin_dark();
-    let expected_user_bg = dark.bg_color(theme::BgToken::UserMessageBg).unwrap();
 
     terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
+    let active_theme = app.active_theme(palette.terminal_appearance);
+    let expected_user_bg = active_theme
+        .bg_color(theme::BgToken::UserMessageBg)
+        .unwrap();
 
     let buffer = terminal.backend().buffer();
+    let areas = ui_areas(Rect::new(0, 0, 80, 12), &app);
     let user_y = find_buffer_row(buffer, 80, 12, "dark request").unwrap();
-    let composer_y = find_buffer_row(buffer, 80, 12, "Ask pi to do anything").unwrap();
+    let composer_y = areas.composer.y.saturating_add(1);
     for y in user_y.saturating_sub(1)..=user_y.saturating_add(1) {
         assert_eq!(buffer[(0, y)].bg, expected_user_bg);
         assert_eq!(buffer[(79, y)].bg, expected_user_bg);
@@ -820,13 +793,14 @@ fn dark_mode_styles_submitted_and_active_composers_without_a_separator() {
 }
 
 #[test]
-fn assistant_code_block_keeps_a_full_width_background() {
+fn assistant_code_block_uses_transparent_background_with_fences() {
     let backend = TestBackend::new(40, 6);
     let mut terminal = Terminal::new(backend).unwrap();
     let mut app = demo_app();
     app.transcript = vec![TranscriptItem::Assistant {
         thinking: String::new(),
         text: "```rust\nfn main() {}\n```".to_string(),
+        segments: Vec::new(),
         streaming: false,
         error: None,
     }];
@@ -837,9 +811,10 @@ fn assistant_code_block_keeps_a_full_width_background() {
         .unwrap();
 
     let buffer = terminal.backend().buffer();
+    assert!(find_buffer_row(buffer, 40, 6, "```rust").is_some());
     let code_y = find_buffer_row(buffer, 40, 6, "fn main").expect("rendered Rust code");
     for x in 0..40 {
-        assert_eq!(buffer[(x, code_y)].bg, Color::Rgb(242, 242, 244));
+        assert_eq!(buffer[(x, code_y)].bg, Color::Reset);
     }
 }
 
@@ -852,15 +827,19 @@ fn submitted_prompt_keeps_a_full_width_composer_surface_in_place() {
     let backend = TestBackend::new(80, 12);
     let mut terminal = Terminal::new(backend).unwrap();
     let palette = UiPalette::from_background(Some(RgbColor::new(255, 255, 255)));
-    let light = theme::Theme::builtin_light();
-    let expected_user_bg = light.bg_color(theme::BgToken::UserMessageBg).unwrap();
 
     terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
+    let active_theme = app.active_theme(palette.terminal_appearance);
+    let expected_user_bg = active_theme
+        .bg_color(theme::BgToken::UserMessageBg)
+        .unwrap();
 
     let buffer = terminal.backend().buffer();
+    let areas = ui_areas(Rect::new(0, 0, 80, 12), &app);
     let user_y = find_buffer_row(buffer, 80, 12, "submitted prompt").unwrap();
-    let composer_y = find_buffer_row(buffer, 80, 12, "Ask pi to do anything").unwrap();
-    assert_eq!(composer_y.saturating_sub(user_y), 4);
+    let composer_y = areas.composer.y.saturating_add(1);
+    // In fullscreen mode, the composer dock is pinned to the bottom of the viewport.
+    assert!(composer_y > user_y);
     for y in user_y.saturating_sub(1)..=user_y.saturating_add(1) {
         assert_eq!(buffer[(0, y)].bg, expected_user_bg);
         assert_eq!(buffer[(79, y)].bg, expected_user_bg);
@@ -868,13 +847,14 @@ fn submitted_prompt_keeps_a_full_width_composer_surface_in_place() {
 }
 
 #[test]
-fn transcript_status_dot_aligns_with_the_composer_icon() {
+fn user_and_assistant_transcript_messages_align_at_output_padding() {
     let mut app = demo_app();
     app.transcript = vec![
-        TranscriptItem::User("aligned request".to_string()),
+        TranscriptItem::User("aligned **request**".to_string()),
         TranscriptItem::Assistant {
             thinking: String::new(),
             text: "response".to_string(),
+            segments: Vec::new(),
             streaming: false,
             error: None,
         },
@@ -888,12 +868,94 @@ fn transcript_status_dot_aligns_with_the_composer_icon() {
     terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
 
     let buffer = terminal.backend().buffer();
-    let (dot_x, _) = find_buffer_position(buffer, 80, 12, STATUS_DOT).unwrap();
-    let (_, composer_y) = find_buffer_position(buffer, 80, 12, "Ask pi to do anything").unwrap();
-    let composer_icon_x = (0..80)
-        .find(|&x| buffer[(x, composer_y)].symbol() == "›")
-        .unwrap();
-    assert_eq!(dot_x, composer_icon_x);
+    let (user_x, _) = find_buffer_position(buffer, 80, 12, "aligned request").unwrap();
+    let (assistant_x, _) = find_buffer_position(buffer, 80, 12, "response").unwrap();
+    assert_eq!(user_x, 1);
+    assert_eq!(assistant_x, 1);
+}
+
+#[test]
+fn assistant_interleaved_thinking_and_stop_reasons_match_legacy_pi() {
+    let mut app = demo_app();
+    app.transcript = vec![TranscriptItem::Assistant {
+        thinking: "step 1\nstep 2".to_string(),
+        text: "final answer".to_string(),
+        segments: vec![
+            AssistantSegment::Thinking("inspect **alpha**".to_string()),
+            AssistantSegment::Text("intermediate note".to_string()),
+            AssistantSegment::Thinking("check `beta`".to_string()),
+            AssistantSegment::Text("final answer".to_string()),
+        ],
+        streaming: false,
+        error: Some("Response was truncated before completion.".to_string()),
+    }];
+    app.input.clear();
+    app.queue = QueueSnapshot::default();
+
+    let expanded = render_app(&app, 80, 16);
+    let p1 = expanded.find("inspect alpha").expect("first thinking");
+    let p2 = expanded.find("intermediate note").expect("first text");
+    let p3 = expanded.find("check beta").expect("second thinking");
+    let p4 = expanded.find("final answer").expect("second text");
+    let p5 = expanded
+        .find("Response was truncated before completion.")
+        .expect("stop reason error");
+    assert!(p1 < p2 && p2 < p3 && p3 < p4 && p4 < p5);
+
+    app.hide_thinking_block = true;
+    app.ui_settings.hidden_thinking_label = "Custom thinking...".to_string();
+    let custom_hidden = render_app(&app, 80, 16);
+    assert!(custom_hidden.contains("Custom thinking..."));
+    assert!(!custom_hidden.contains("inspect alpha"));
+
+    app.ui_settings.hidden_thinking_label = String::new();
+    let omitted_hidden = render_app(&app, 80, 16);
+    assert!(!omitted_hidden.contains("Thinking..."));
+    assert!(!omitted_hidden.contains("Custom thinking..."));
+    assert!(omitted_hidden.contains("final answer"));
+
+    let aborted = pi_core::AssistantMessage {
+        duration_ms: None,
+        thinking_level: None,
+        content: Vec::new(),
+        api: "scripted".into(),
+        provider: ProviderId::new("scripted"),
+        model: ModelId::new("test"),
+        provider_thinking_level: None,
+        response_model: None,
+        response_id: None,
+        diagnostics: None,
+        usage: pi_core::Usage::default(),
+        stop_reason: StopReason::Aborted,
+        error_message: None,
+        deferred: None,
+        raw_stop_reason: None,
+        end_turn: None,
+        timestamp_ms: 1,
+    };
+    assert_eq!(
+        assistant_error(&aborted).as_deref(),
+        Some("Operation aborted")
+    );
+
+    let mut aborted_with_tool = aborted.clone();
+    aborted_with_tool
+        .content
+        .push(ContentBlock::ToolCall(pi_core::ToolCall {
+            id: ToolCallId::new("call-1"),
+            namespace: None,
+            name: "read".to_string(),
+            arguments: raw_json(serde_json::json!({})),
+            thought_signature: None,
+        }));
+    assert_eq!(assistant_error(&aborted_with_tool), None);
+
+    let mut truncated = aborted;
+    truncated.stop_reason = StopReason::Length;
+    assert_eq!(
+        assistant_error(&truncated).as_deref(),
+        Some("Response was truncated before completion.")
+    );
 }
 
 #[test]
@@ -908,32 +970,68 @@ fn colorfgbg_uses_the_last_ansi_slot_as_background() {
 }
 
 #[test]
-fn empty_state_uses_a_compact_startup_card() {
+fn empty_state_uses_borderless_pi_logo_and_resource_sections() {
     let mut app = demo_app();
     app.transcript.clear();
     app.show_startup_header = true;
     app.registered_plugins = RegisteredPluginInventory {
+        context_files: vec![pi_session::StartupResourceEntry {
+            scope: "project".to_string(),
+            source: None,
+            name: "AGENTS.md".to_string(),
+            path: "/repo/AGENTS.md".to_string(),
+        }],
+        skills: vec![pi_session::StartupResourceEntry {
+            scope: "project".to_string(),
+            source: None,
+            name: "review-skill".to_string(),
+            path: "/repo/.pi/skills/review/SKILL.md".to_string(),
+        }],
+        prompts: vec![pi_session::StartupResourceEntry {
+            scope: "user".to_string(),
+            source: None,
+            name: "/release".to_string(),
+            path: "/home/user/.pi/prompts/release.md".to_string(),
+        }],
         js_extensions: vec!["clipboard.ts".to_string(), "session-tools.ts".to_string()],
         rust_plugins: vec!["frontend-check".to_string(), "release-audit".to_string()],
+        diagnostics: Vec::new(),
     };
     app.input.clear();
     app.queue = QueueSnapshot::default();
 
-    let screen = render_app(&app, 80, 20);
+    let screen = render_app(&app, 80, 32);
     if std::env::var_os("PI_PRINT_TUI_TEST").is_some() {
         println!("{screen}");
     }
 
-    assert!(screen.contains(&format!(">_ pi (v{})", env!("CARGO_PKG_VERSION"))));
-    assert!(screen.contains("model:"));
-    assert!(screen.contains("directory:"));
-    assert!(screen.contains("gpt-5.6-sol high  /model to change"));
-    assert!(screen.contains("js extensions:  clipboard.ts, session-tools.ts"));
-    assert!(screen.contains("rust plugins:   frontend-check, release-audit"));
-    assert!(screen.contains("Ask pi to do anything"));
-    assert!(screen.contains("Tip: type / for commands or ! for shell"));
-    let card_top = screen.lines().find(|line| line.contains('╭')).unwrap();
-    assert_eq!(UnicodeWidthStr::width(card_top.trim_start()), 54);
+    assert!(screen.contains(&format!("v{}", env!("CARGO_PKG_VERSION"))));
+    assert!(!screen.contains('╭'), "startup header must be borderless");
+    assert!(screen.contains("escape interrupt"));
+    assert!(screen.contains("Press ctrl+o to show full startup help and loaded resources."));
+    assert!(screen.contains("[Context]"));
+    assert!(screen.contains("AGENTS.md"));
+    assert!(screen.contains("[Skills]"));
+    assert!(screen.contains("review-skill"));
+    assert!(screen.contains("[Prompts]"));
+    assert!(screen.contains("/release"));
+    assert!(screen.contains("[Extensions]"));
+    assert!(screen.contains("clipboard.ts, session-tools.ts"));
+    assert!(screen.contains("[Rust plugins]"));
+    assert!(screen.contains("frontend-check, release-audit"));
+
+    // Ctrl+O expands the keybinding cheat sheet and scope-grouped resource paths.
+    app.tools_expanded = true;
+    let expanded = render_app(&app, 80, 50);
+    assert!(expanded.contains("to cycle thinking level"));
+    assert!(expanded.contains("project"));
+    assert!(expanded.contains("/repo/.pi/skills/review/SKILL.md"));
+
+    // quietStartup: true hides header and resource sections.
+    app.ui_settings.quiet_startup = pi_settings::QuietStartupSetting::All;
+    let quiet = render_app(&app, 80, 32);
+    assert!(!quiet.contains("[Skills]"));
+    assert!(!quiet.contains("escape interrupt"));
 }
 
 #[test]
@@ -978,6 +1076,7 @@ fn startup_card_wraps_registration_lists_without_clipping_entries() {
             "release-audit".to_string(),
             "last-native-plugin".to_string(),
         ],
+        ..RegisteredPluginInventory::default()
     };
 
     let screen = render_app(&app, 60, 28);
@@ -993,8 +1092,8 @@ fn startup_card_wraps_registration_lists_without_clipping_entries() {
             "missing {registration}\n{screen}"
         );
     }
-    assert!(screen.contains("Tip: type / for commands or ! for shell"));
-    assert!(screen.contains("Ask pi to do anything"));
+    assert!(screen.contains("[Extensions]"));
+    assert!(screen.contains("[Rust plugins]"));
 }
 
 #[test]
@@ -1006,6 +1105,7 @@ fn startup_header_remains_visible_after_the_first_exchange() {
         TranscriptItem::Assistant {
             thinking: String::new(),
             text: "Hi! How can I help?".to_string(),
+            segments: Vec::new(),
             streaming: false,
             error: None,
         },
@@ -1015,18 +1115,19 @@ fn startup_header_remains_visible_after_the_first_exchange() {
 
     let screen = render_app(&app, 80, 30);
 
-    assert!(screen.contains(&format!(">_ pi (v{})", env!("CARGO_PKG_VERSION"))));
-    assert!(screen.contains("Tip: type / for commands or ! for shell"));
+    assert!(screen.contains(&format!("v{}", env!("CARGO_PKG_VERSION"))));
+    assert!(screen.contains("escape interrupt"));
     assert!(screen.contains("hi"));
     assert!(screen.contains("Hi! How can I help?"));
 }
 
 #[test]
-fn composer_follows_short_transcript_instead_of_sticking_to_the_bottom() {
+fn fullscreen_pins_dock_to_bottom_while_regular_mode_follows_short_transcript() {
     let mut app = demo_app();
     app.transcript = vec![TranscriptItem::Assistant {
         thinking: String::new(),
         text: "Short answer".to_string(),
+        segments: Vec::new(),
         streaming: false,
         error: None,
     }];
@@ -1034,10 +1135,23 @@ fn composer_follows_short_transcript_instead_of_sticking_to_the_bottom() {
     app.queue = QueueSnapshot::default();
     let root = Rect::new(0, 0, 80, 30);
 
-    let areas = ui_areas(root, &app);
+    // Fullscreen mode pins the footer/composer dock to the bottom edge.
+    app.fullscreen = true;
+    let fs_areas = ui_areas(root, &app);
+    assert_eq!(fs_areas.composer.y, fs_areas.transcript.bottom());
+    assert_eq!(fs_areas.footer.bottom(), root.bottom());
 
-    assert_eq!(areas.composer.y, areas.transcript.bottom());
-    assert!(areas.footer.bottom() < root.bottom());
+    // Regular mode flows top-down directly below the short transcript.
+    app.fullscreen = false;
+    let regular_areas = ui_areas(root, &app);
+    assert_eq!(regular_areas.composer.y, regular_areas.transcript.bottom());
+    assert!(regular_areas.footer.bottom() < root.bottom());
+
+    // Transcript exit serialization emits ANSI SGR content for scrollback reprint.
+    let palette = UiPalette::from_background(Some(RgbColor::new(0, 0, 0)));
+    let serialized = serialize_transcript_for_exit(&app, 80, palette);
+    assert!(serialized.contains("Short answer"));
+    assert!(serialized.contains("\x1b["));
 }
 
 #[test]
@@ -1052,6 +1166,7 @@ fn scroll_redraw_stays_within_the_30_fps_frame_budget() {
             text: format!(
                 "## Response {index}\n\n- first item with `inline code`\n- second item\n\n```rust\nfn response_{index}() {{}}\n```"
             ),
+            segments: Vec::new(),
             streaming: false,
             error: None,
         })
@@ -1115,11 +1230,13 @@ fn completion_labels_align_with_the_composer_text_column() {
         .expect("composer slash");
     let (completion_slash_x, _) =
         find_buffer_position(buffer, 80, 20, "/new").expect("completion slash");
-    assert_eq!(completion_slash_x, composer_slash_x);
+    // Composer starts at `editor_padding_x` (0); autocomplete prefixes `→ ` (2 cols) before `/new`.
+    assert_eq!(composer_slash_x, 0);
+    assert_eq!(completion_slash_x, 2);
 }
 
 #[test]
-fn dismissed_completion_restores_the_passive_footer_until_input_changes() {
+fn dismissed_completion_hides_dropdown_while_keeping_footer_visible() {
     let mut app = demo_app();
     app.input.set_text("/");
     app.queue = QueueSnapshot::default();
@@ -1133,7 +1250,86 @@ fn dismissed_completion_restores_the_passive_footer_until_input_changes() {
     app.input.set_text("/m");
     let reopened = ui_areas(Rect::new(0, 0, 80, 20), &app);
     assert!(!reopened.context.is_empty());
-    assert!(reopened.footer.is_empty());
+    // Match legacy/pi: footer stays visible beneath the autocomplete dropdown.
+    assert!(!reopened.footer.is_empty());
+}
+
+#[test]
+fn extension_statuses_render_in_footer_row_three_without_replacing_rows_one_and_two() {
+    use pi_plugin::{UiNode, UiRegion, UiRegionPlacement};
+    let mut app = demo_app();
+    app.queue = QueueSnapshot::default();
+    app.extension_surface.push_region(UiRegion {
+        id: "_statuses".to_string(),
+        placement: UiRegionPlacement::Footer,
+        root: UiNode::text("statuses", "ext-alpha ext-beta"),
+        overlay: None,
+    });
+    assert!(!app.extension_surface.has_custom_footer());
+    assert_eq!(
+        app.extension_surface.extension_statuses(),
+        vec![("_statuses".to_string(), "ext-alpha ext-beta".to_string())]
+    );
+    let screen = render_app(&app, 100, 16);
+    assert!(screen.contains("gpt-5.6-sol • high"), "{screen}");
+    assert!(screen.contains("ext-alpha ext-beta"), "{screen}");
+}
+
+#[test]
+fn interactive_shell_card_uses_dynamic_borders_without_background_and_read_docs_classifies() {
+    let theme = theme::Theme::builtin_dark();
+    let card = tool_renderers::render_interactive_shell_card(
+        "echo hi",
+        "hello world",
+        true,
+        &ShellState::Finished {
+            exit_code: Some(0),
+            cancelled: false,
+            timed_out: false,
+            truncated: false,
+        },
+        false,
+        "ctrl+o",
+        1,
+        Some(40),
+        0,
+        &theme,
+    );
+    assert_eq!(card.background, None);
+    let rendered = card
+        .lines
+        .iter()
+        .map(Line::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(rendered.starts_with("────"));
+    assert!(rendered.contains("$ echo hi"));
+    assert!(!rendered.contains("excluded from context"));
+    assert!(rendered.ends_with("────"));
+
+    let docs_card = tool_renderers::render_tool_card(tool_renderers::ToolRenderInput {
+        name: "read",
+        args: &serde_json::json!({ "path": "docs/architecture.md" }),
+        fallback_detail: None,
+        fallback_output: Some("content"),
+        render_result: None,
+        edit_preview: None,
+        state: &ToolState::Succeeded,
+        expanded: false,
+        expand_key_hint: "ctrl+o",
+        cwd: "/repo",
+        output_pad: 1,
+        max_width: Some(80),
+        elapsed_ms: None,
+        theme: &theme,
+    });
+    let docs_text = docs_card
+        .lines
+        .iter()
+        .map(Line::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(docs_text.contains("read docs docs/architecture.md"));
 }
 
 #[test]
@@ -1253,6 +1449,7 @@ fn incremental_layout_cache_reuses_light_appearance_and_preserves_render_output(
     app.transcript.push(TranscriptItem::Assistant {
         thinking: String::new(),
         text: "```rust\nlet x = 1;\n```".to_string(),
+        segments: Vec::new(),
         streaming: true,
         error: None,
     });
@@ -1492,7 +1689,7 @@ async fn async_edit_previews_compute_off_thread_and_reject_stale_epochs_or_args(
     let done = rx.recv().await.expect("background preview result");
     app.update(AppMessage::EditPreviewCompleted(done));
 
-    let screen = render_app(&app, 90, 16);
+    let screen = render_app(&app, 90, 20);
     assert!(screen.contains("edit service.rs"), "{screen}");
     assert!(screen.contains("-2     8080"), "{screen}");
     assert!(screen.contains("+2     9090"), "{screen}");
@@ -1564,4 +1761,119 @@ fn skill_invocation_with_display_metadata_renders_collapsible_skill_card_live_an
         expanded_screen.contains("Check edge cases carefully."),
         "{expanded_screen}"
     );
+}
+
+#[test]
+fn phase6_in_transcript_search_overlay_highlights_and_steps_matches() {
+    let mut app = demo_app();
+    app.transcript = vec![
+        TranscriptItem::User("Check alpha one".to_string()),
+        TranscriptItem::Assistant {
+            text: "Found Alpha two and ALPHA three".to_string(),
+            thinking: String::new(),
+            segments: Vec::new(),
+            streaming: false,
+            error: None,
+        },
+    ];
+    // Render once to populate `last_transcript_area`.
+    let _ = render_app(&app, 100, 24);
+    assert!(controller::handle_search_key(
+        KeyEvent::new(
+            KeyCode::Char('F'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT
+        ),
+        &mut app,
+    ));
+    assert!(app.search.active);
+    let empty_overlay = render_app(&app, 100, 24);
+    assert!(
+        empty_overlay.contains("Find in transcript"),
+        "{empty_overlay}"
+    );
+    assert!(
+        empty_overlay.contains("↑ Shift+Enter · ↓ Enter"),
+        "{empty_overlay}"
+    );
+
+    for ch in "alpha".chars() {
+        assert!(controller::handle_search_key(
+            KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+            &mut app,
+        ));
+    }
+    assert_eq!(app.search.matches.len(), 3);
+    let matched_screen = render_app(&app, 100, 24);
+    assert!(matched_screen.contains("1/3"), "{matched_screen}");
+
+    assert!(controller::handle_search_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &mut app,
+    ));
+    assert_eq!(app.search.active_index, 1);
+    assert!(controller::handle_search_key(
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        &mut app,
+    ));
+    assert!(!app.search.active);
+}
+
+#[test]
+fn phase6_markdown_renders_latex_math_mermaid_modes_and_tool_images() {
+    let mut app = demo_app();
+    app.transcript = vec![
+        TranscriptItem::Assistant {
+            text: "Inline $\\alpha^2 + \\beta_0$ and block:\n\n$$\\frac{a+b}{c}$$\n\n```mermaid\nflowchart LR\nA[Build] --> B[Test]\n```".to_string(),
+            thinking: "```mermaid\nflowchart LR\nX[Hidden] --> Y[Nope]\n```".to_string(),
+            segments: Vec::new(),
+            streaming: false,
+            error: None,
+        },
+        TranscriptItem::Tool {
+            id: ToolCallId::new("img-1"),
+            name: "read".to_string(),
+            detail: Some("shot.png".to_string()),
+            input: Some(r#"{"path":"shot.png"}"#.to_string()),
+            output: Some("Read image".to_string()),
+            render_result: Some(serde_json::json!({
+                "content": [
+                    {"type": "text", "text": "Read image"},
+                    {"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo="}
+                ]
+            })),
+            state: ToolState::Succeeded,
+        },
+    ];
+
+    // With mermaid_mode == Off, Mermaid stays as raw fenced code; LaTeX still renders!
+    app.ui_settings.mermaid_mode = pi_settings::MermaidModeSetting::Off;
+    let off_screen = render_app(&app, 100, 32);
+    assert!(off_screen.contains("α² + β₀"), "{off_screen}");
+    assert!(off_screen.contains("───"), "{off_screen}");
+    assert!(off_screen.contains("```mermaid"), "{off_screen}");
+    assert!(off_screen.contains("[image: image/png]"), "{off_screen}");
+
+    // With mermaid_mode == Final, assistant Mermaid renders box-drawing while thinking stays raw.
+    app.ui_settings.mermaid_mode = pi_settings::MermaidModeSetting::Final;
+    app.overrides_revision = app.overrides_revision.wrapping_add(1);
+    let on_screen = render_app(&app, 100, 32);
+    assert!(on_screen.contains("Build"), "{on_screen}");
+    assert!(on_screen.contains("▶"), "{on_screen}");
+    assert!(on_screen.contains("Test"), "{on_screen}");
+
+    // Inline LoginDialog mounts in editor region while keeping transcript and footer visible.
+    app.login_dialog = Some(super::login_dialog::LoginDialogState::new(
+        "anthropic".to_string(),
+        None,
+    ));
+    app.push_bottom_view(BottomPaneView::LoginDialog);
+    let areas = ui_areas(Rect::new(0, 0, 100, 24), &app);
+    assert!(!areas.transcript.is_empty());
+    assert!(!areas.footer.is_empty());
+    let login_screen = render_app(&app, 100, 24);
+    assert!(
+        login_screen.contains("Login to anthropic"),
+        "{login_screen}"
+    );
+    assert!(login_screen.contains("───"), "{login_screen}");
 }

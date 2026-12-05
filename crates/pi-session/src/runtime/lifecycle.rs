@@ -16,11 +16,12 @@ use super::context::{ContextUpdates, restore_runtime_context_with_request};
 use super::recovery::{SessionRecoveryPlan, recover_interrupted_state};
 use super::selection_intent::ToolSelection;
 use super::{AgentSession, SESSION_OPEN, bridge};
+use crate::management::SessionPersistenceConfig;
 use crate::runtime::events::AgentSessionEventHub;
 use crate::{
     ActiveToolsEntry, AgentSessionOptions, GenericCompactionPolicy, ModelChangeEntry, SessionEntry,
-    SessionError, SessionHeader, SessionIdentity, SessionModel, SessionStartEvent,
-    SessionStartReason, SessionStore, ThinkingLevelEntry, next_unique_id,
+    SessionError, SessionHeader, SessionIdentity, SessionJournalBackend, SessionModel,
+    SessionStartEvent, SessionStartReason, SessionStore, ThinkingLevelEntry, next_unique_id,
 };
 
 /// A fully constructed session whose `session_start` lifecycle event has not
@@ -76,7 +77,52 @@ impl PreparedAgentSession {
 }
 
 impl AgentSession {
-    /// Creates and activates a session using an independently assembled runtime.
+    /// Creates and activates a pure ephemeral session with no filesystem path or disk I/O.
+    pub async fn create_ephemeral(
+        runtime: PiRuntime,
+        options: AgentSessionOptions,
+    ) -> Result<Arc<Self>, SessionError> {
+        let session = Self::prepare_create_with_persistence(
+            runtime,
+            SessionPersistenceConfig::Ephemeral,
+            options,
+        )?
+        .activate(SessionStartEvent {
+            reason: SessionStartReason::Startup,
+            previous_session_file: None,
+        })
+        .await;
+        Ok(session)
+    }
+
+    /// Creates and activates a session backed by a caller-supplied [`SessionJournalBackend`].
+    pub async fn create_with_backend(
+        runtime: PiRuntime,
+        backend: Box<dyn SessionJournalBackend>,
+        options: AgentSessionOptions,
+    ) -> Result<Arc<Self>, SessionError> {
+        let backend_slot = std::sync::Mutex::new(Some(backend));
+        let persistence = SessionPersistenceConfig::Custom(Arc::new(move || {
+            backend_slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+                .ok_or_else(|| {
+                    crate::HistoryError::Storage(
+                        "single-shot session backend already consumed".into(),
+                    )
+                })
+        }));
+        let session = Self::prepare_create_with_persistence(runtime, persistence, options)?
+            .activate(SessionStartEvent {
+                reason: SessionStartReason::Startup,
+                previous_session_file: None,
+            })
+            .await;
+        Ok(session)
+    }
+
+    /// Creates and activates a deferred JSONL-backed session using an independently assembled runtime.
     /// Product hosts use `MultiSessionManager` to own generation replacement.
     ///
     /// Preparation and activation are private to the session implementation:
@@ -102,10 +148,21 @@ impl AgentSession {
     pub(crate) fn prepare_create(
         runtime: PiRuntime,
         path: impl Into<PathBuf>,
+        options: AgentSessionOptions,
+    ) -> Result<PreparedAgentSession, SessionError> {
+        Self::prepare_create_with_persistence(
+            runtime,
+            SessionPersistenceConfig::Jsonl(path.into()),
+            options,
+        )
+    }
+
+    pub(crate) fn prepare_create_with_persistence(
+        runtime: PiRuntime,
+        persistence: SessionPersistenceConfig,
         mut options: AgentSessionOptions,
     ) -> Result<PreparedAgentSession, SessionError> {
         default_configure_session_message_conversion(&runtime)?;
-        let path = path.into();
         let tool_selection = Arc::new(ToolSelection::new(&runtime, &options));
         let desired_tools = tool_selection.reconcile(runtime.active_tools());
         let effective_tools = tool_selection.effective(desired_tools.clone());
@@ -140,10 +197,15 @@ impl AgentSession {
         header.set_initial_active_tools(desired_tools)?;
         header.parent_session_id = options.parent_session_id.clone();
         runtime.agent().set_session_id(Some(header.id.clone()));
-        let store = if options.in_memory {
-            SessionStore::create_in_memory(path, header)?
-        } else {
-            SessionStore::create_deferred(path, header)?
+        let store = match persistence {
+            SessionPersistenceConfig::Ephemeral => SessionStore::ephemeral(header)?,
+            SessionPersistenceConfig::EphemeralAt(path) => {
+                SessionStore::ephemeral_at(path, header)?
+            }
+            SessionPersistenceConfig::Jsonl(path) => SessionStore::create_deferred(path, header)?,
+            SessionPersistenceConfig::Custom(factory) => {
+                SessionStore::with_backend(header, factory()?)?
+            }
         };
 
         let initial_entries = vec![

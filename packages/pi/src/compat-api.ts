@@ -88,3 +88,15 @@ export type {
   UiMultiSelectRequest, UiMultiSelectResponse,
 } from "./extension-ui-frame.js";
 export { PiTheme as Theme, piTheme as theme, getEditorTheme, getSelectListTheme, getSettingsListTheme, getMarkdownTheme } from "./pi-component-adapter.js";
+export {
+  CustomEditor,
+  ModelSelectorComponent,
+  SettingsSelectorComponent,
+  formatKeyText,
+  keyDisplayText,
+  keyHint,
+  keyText,
+  rawKeyHint,
+  type CustomEditorOptions,
+  type WorkingStatusIndicator,
+} from "./custom-editor.js";

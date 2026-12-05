@@ -1,15 +1,14 @@
 use std::sync::Arc;
 
-use pi_agent::QueueMode;
+use pi::SubagentRuntime;
+use pi::runtime::{PiRuntime, QueueMode, RuntimeError};
+use pi::session::{
+    self as pi_session, AgentSession, AgentSessionOptions,
+    CompactionSettings as SessionCompactionSettings, SessionGenerationOverlay,
+};
 use pi_core::{ModelId, ProviderId, ThinkingBudgets, ThinkingLevel};
 use pi_js_plugin::JsPluginGeneration;
 use pi_plugin_manager::loader::NativePlugins;
-use pi_plugin_subagents::SubagentRuntime;
-use pi_runtime::{PiRuntime, RuntimeError};
-use pi_session::{
-    AgentSession, AgentSessionOptions, CompactionSettings as SessionCompactionSettings,
-    SessionGenerationOverlay,
-};
 use pi_settings::{QueueModeSetting, ThinkingLevelSetting};
 
 use super::super::composition::{
@@ -17,11 +16,15 @@ use super::super::composition::{
 };
 use crate::Config;
 use crate::host::FeaturesPlugin;
+use crate::host::disk_bridge::load_provider_catalog_config;
 use crate::host::settings::{
     GenerationSettings, initial_model_request, session_compaction_settings, settings_queue_mode,
 };
-use crate::providers::{BuiltinProviderSet, DynamicProviderCandidate, DynamicProviderOverlay};
 use crate::test_support::{app_config, json_value};
+use pi::providers::catalog::{
+    self as pi_provider_catalog, BuiltinProviderSet, DynamicProviderCandidate,
+    DynamicProviderOverlay,
+};
 
 fn build_test_runtime(
     config: &Config,
@@ -51,12 +54,16 @@ fn build_runtime_with_codex_credentials(
     dynamic_providers: Option<&DynamicProviderCandidate>,
     codex_credentials: Option<pi_plugin_openai::CodexCredentials>,
 ) -> Result<PiRuntime, RuntimeError> {
+    let catalog_config = load_provider_catalog_config(config, &settings.values);
     GenerationComponents {
         features: FeaturesPlugin::new(
             pi_settings::SettingsManager::new(&config.agent_dir),
             pi_settings::SettingsContext::new(&config.cwd, project_trusted),
             config.features,
         ),
+        workspace_plugin: crate::host::load_coding_workspace(config, project_trusted)
+            .map_err(RuntimeError::Build)?
+            .into_plugin(),
         native: native_plugins,
         javascript: js_generation,
         mcp: None,
@@ -66,13 +73,13 @@ fn build_runtime_with_codex_credentials(
     .build_runtime(RuntimeBuildInput {
         config,
         settings,
+        catalog_config: &catalog_config,
         project_trusted,
         context: Arc::new(pi_plugin::UnavailablePluginContext),
         overlay: &SessionGenerationOverlay::default(),
         dynamic_providers,
-        builtin_providers: BuiltinProviderSet::prepare_for_test(
-            config,
-            &settings.values,
+        builtin_providers: BuiltinProviderSet::prepare_with_overrides(
+            &catalog_config,
             codex_credentials,
             None,
         )?,
@@ -86,12 +93,16 @@ async fn build_runtime_with_first_party_memory(
     settings: &GenerationSettings,
 ) -> Result<PiRuntime, RuntimeError> {
     let memory = prepare_memory(config, settings, false).map_err(RuntimeError::Build)?;
+    let catalog_config = load_provider_catalog_config(config, &settings.values);
     GenerationComponents {
         features: FeaturesPlugin::new(
             pi_settings::SettingsManager::new(&config.agent_dir),
             pi_settings::SettingsContext::new(&config.cwd, false),
             config.features,
         ),
+        workspace_plugin: crate::host::load_coding_workspace(config, false)
+            .map_err(RuntimeError::Build)?
+            .into_plugin(),
         native: &NativePlugins::default(),
         javascript: None,
         mcp: None,
@@ -101,13 +112,13 @@ async fn build_runtime_with_first_party_memory(
     .build_runtime(RuntimeBuildInput {
         config,
         settings,
+        catalog_config: &catalog_config,
         project_trusted: false,
         context: Arc::new(pi_plugin::UnavailablePluginContext),
         overlay: &SessionGenerationOverlay::default(),
         dynamic_providers: None,
-        builtin_providers: BuiltinProviderSet::prepare_for_test(
-            config,
-            &settings.values,
+        builtin_providers: BuiltinProviderSet::prepare_with_overrides(
+            &catalog_config,
             Some(pi_plugin_openai::CodexCredentials::default()),
             None,
         )?,
@@ -136,23 +147,27 @@ async fn prepared_memory_is_retained_by_both_runtime_and_session_registrations()
                     pi_settings::SettingsContext::new(&config.cwd, false),
                     config.features,
                 ),
+                workspace_plugin: crate::host::load_coding_workspace(&config, false)
+                    .unwrap()
+                    .into_plugin(),
                 native: &NativePlugins::default(),
                 javascript: None,
                 mcp: None,
                 memory: Some(&memory),
                 subagents: &SubagentRuntime::default(),
             };
+            let catalog_config = load_provider_catalog_config(&config, &settings.values);
             let runtime = components
                 .build_runtime(RuntimeBuildInput {
                     config: &config,
                     settings: &settings,
+                    catalog_config: &catalog_config,
                     project_trusted: false,
                     context: Arc::new(pi_plugin::UnavailablePluginContext),
                     overlay: &SessionGenerationOverlay::default(),
                     dynamic_providers: None,
-                    builtin_providers: BuiltinProviderSet::prepare_for_test(
-                        &config,
-                        &settings.values,
+                    builtin_providers: BuiltinProviderSet::prepare_with_overrides(
+                        &catalog_config,
                         Some(pi_plugin_openai::CodexCredentials::default()),
                         None,
                     )
@@ -193,11 +208,9 @@ fn javascript_provider_candidate_is_compiled_into_the_runtime_generation() {
     let directory = tempfile::tempdir().unwrap();
     let overlay = DynamicProviderOverlay::default();
     let candidate = overlay
-        .candidate(&[pi_js_plugin::JsProviderRegistration {
-            plugin_id: "js:0:provider.ts".to_string(),
-            path: "/provider.ts".to_string(),
-            name: "extension-provider".to_string(),
-            config: serde_json::json!({
+        .candidate(&[pi_provider_catalog::DynamicProviderSeed::registered(
+            "extension-provider",
+            serde_json::json!({
                 "baseUrl": "https://extension.example/v1",
                 "apiKey": "test-key",
                 "api": "openai-responses",
@@ -211,10 +224,7 @@ fn javascript_provider_candidate_is_compiled_into_the_runtime_generation() {
                     "maxTokens": 4096
                 }]
             }),
-            stream_simple_callback_id: None,
-            refresh_models_callback_id: None,
-            oauth: None,
-        }])
+        )])
         .unwrap();
 
     let runtime = build_runtime_with_codex_credentials(

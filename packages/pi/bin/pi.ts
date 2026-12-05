@@ -2,6 +2,10 @@
 
 import { PiNodeHost } from "../src/index.js";
 
+// Give the process a product name so `ps` and macOS Activity Monitor show "pi"
+// instead of "node".
+process.title = "pi";
+
 try {
   process.exitCode = await new PiNodeHost().runWithExitCode();
 } catch (error) {

@@ -37,6 +37,9 @@ pub(crate) fn app_config(agent_dir: &std::path::Path, model: Option<&str>) -> Co
         selected_tools: None,
         offline: false,
         explicit_skill_paths: Vec::new(),
+        workspace_preset: None,
+        additional_dirs: Vec::new(),
+        load_workspace_config: true,
         load_mcp_config: true,
         extension_flag_values: std::collections::BTreeMap::new(),
     }

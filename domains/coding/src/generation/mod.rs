@@ -3,7 +3,6 @@
 mod activation;
 mod composition;
 mod inventory;
-mod tool_images;
 
 #[cfg(test)]
 mod tests;
@@ -13,32 +12,36 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use pi::SubagentRuntime;
+use pi::providers::catalog::{
+    BuiltinProviderSet, DynamicProviderCandidate, DynamicProviderOverlay, DynamicProviderSeed,
+};
+use pi::runtime::{DiagnosticKind, ResourceDiagnostic};
+use pi::session::{
+    AgentSession, LiveRuntimeScopeId, PiPluginContext, PiSession, PluginContextBinding,
+    PluginMcpMutationAccess, PluginProviderMutationAccess, PluginUiBridge,
+    PreparedSessionGeneration, SessionError, SessionGenerationFactory, SessionGenerationRequest,
+    SessionRuntimeInventory, SessionStartReason, validate_initial_model_scope,
+};
 use pi_js_package_manager::PackageManager as JsPackageManager;
 use pi_js_plugin::{
     JsGenerationRequest, JsPluginGeneration, JsPluginHost, JsResourceDiscoverReason,
 };
 use pi_plugin::{PluginContext, PresentationMode};
 use pi_plugin_manager::loader::{NativePluginLoader, NativePluginLoaderOptions};
-use pi_plugin_subagents::SubagentRuntime;
-use pi_session::{
-    LiveRuntimeScopeId, PiPluginContext, PluginContextBinding, PluginMcpMutationAccess,
-    PluginProviderMutationAccess, PluginUiBridge, PreparedSessionGeneration, SessionError,
-    SessionGenerationFactory, SessionGenerationRequest, SessionRuntimeInventory,
-    validate_initial_model_scope,
-};
+use pi_plugin_mcp_session::{DynamicMcpCandidate, DynamicMcpRegistry, McpSessionCache};
 use pi_settings::{SettingsContext, SettingsManager};
 
-use crate::Config;
-use crate::auth::{CodingProviderAuthAccess, JsOAuthCredentialSource, read_stored_credential};
+use crate::auth::{CodingProviderAuthAccess, JsOAuthCredentialSource};
+use crate::host::disk_bridge::{
+    CodingMcpInput, load_coding_workspace, load_provider_catalog_config,
+    persist_refreshed_catalog_caches, prepare_coding_mcp,
+};
 use crate::host::settings::{
     CodingSessionSettings, GenerationSettings, initial_model_request, session_options,
 };
 use crate::host::{FeaturesPlugin, ProjectTrustService};
-use crate::mcp::{
-    DynamicMcpCandidate, DynamicMcpRegistry, McpPreparationInput, McpSessionCache,
-    prepare_generation_mcp,
-};
-use crate::providers::{BuiltinProviderSet, DynamicProviderCandidate, DynamicProviderOverlay};
+use crate::{Config, read_stored_credential};
 
 use activation::{PreparedProductActivation, prepare_native_packages};
 use composition::{
@@ -47,7 +50,7 @@ use composition::{
 };
 use inventory::{configured_native_plugin_ids, javascript_inventory_labels};
 
-type SessionBinding = Arc<dyn Fn(&Arc<pi_session::AgentSession>) + Send + Sync>;
+type SessionBinding = Arc<dyn Fn(&Arc<AgentSession>) + Send + Sync>;
 
 #[derive(Clone)]
 pub struct ProductSessionFactory {
@@ -117,7 +120,7 @@ impl ProductSessionFactory {
     /// by the existing session-generation transaction.
     pub fn with_session_binding(
         mut self,
-        binding: impl Fn(&Arc<pi_session::AgentSession>) + Send + Sync + 'static,
+        binding: impl Fn(&Arc<AgentSession>) + Send + Sync + 'static,
     ) -> Self {
         self.session_bindings.push(Arc::new(binding));
         self
@@ -141,7 +144,7 @@ struct PreparedJavaScriptPhase {
 
 #[async_trait]
 impl SessionGenerationFactory for ProductSessionFactory {
-    fn session_registered(&self, session: &pi_session::PiSession) {
+    fn session_registered(&self, session: &PiSession) {
         self.plugin_context_binding.bind(session.clone());
     }
 
@@ -167,7 +170,7 @@ impl SessionGenerationFactory for ProductSessionFactory {
             ));
         }
 
-        let reloading = reason == pi_session::SessionStartReason::Reload;
+        let reloading = reason == SessionStartReason::Reload;
         let dynamic_provider_preparation = self.dynamic_providers.begin_preparation();
         let dynamic_mcp_preparation = self.dynamic_mcp.begin_preparation(runtime_scope);
 
@@ -190,6 +193,12 @@ impl SessionGenerationFactory for ProductSessionFactory {
             .await
             .map_err(|error| SessionError::Runtime(error.to_string()))?;
         let mut settings = GenerationSettings::load(&self.settings, &config, project_trusted);
+        let resolved_workspace =
+            load_coding_workspace(&config, project_trusted).map_err(SessionError::Runtime)?;
+        settings
+            .diagnostics
+            .extend(resolved_workspace.diagnostics.clone());
+        let workspace_plugin = resolved_workspace.into_plugin();
 
         let js_phase = self
             .prepare_javascript_generation(
@@ -201,7 +210,7 @@ impl SessionGenerationFactory for ProductSessionFactory {
             )
             .await?;
 
-        let mcp_phase = prepare_generation_mcp(McpPreparationInput {
+        let mcp_phase = prepare_coding_mcp(CodingMcpInput {
             config: &config,
             project_trusted,
             has_js_host: self.js_plugin_host.is_some(),
@@ -247,6 +256,7 @@ impl SessionGenerationFactory for ProductSessionFactory {
                 SettingsContext::new(&config.cwd, project_trusted),
                 config.features,
             ),
+            workspace_plugin,
             native: &native_plugins,
             javascript: js_phase.generation.as_ref(),
             mcp: mcp_phase.plugin.as_ref(),
@@ -256,16 +266,19 @@ impl SessionGenerationFactory for ProductSessionFactory {
         let (telemetry_override, telemetry_gate, telemetry_context) = prepare_telemetry(&config);
 
         let dynamic_provider_candidate = js_phase.dynamic_provider_candidate;
+        let catalog_config = load_provider_catalog_config(&config, &settings.values);
         let built_runtime = match BuiltinProviderSet::prepare_with_catalog(
-            &config,
-            &mut settings,
+            &catalog_config,
             dynamic_provider_candidate.as_ref(),
         )
         .await
-        .and_then(|builtin_providers| {
+        .and_then(|(builtin_providers, catalog_diagnostics)| {
+            persist_refreshed_catalog_caches(&config.agent_dir, &builtin_providers);
+            settings.diagnostics.extend(catalog_diagnostics);
             components.build_runtime(RuntimeBuildInput {
                 config: &config,
                 settings: &settings,
+                catalog_config: &catalog_config,
                 project_trusted,
                 context: context_access,
                 overlay: &generation_overlay,
@@ -298,6 +311,10 @@ impl SessionGenerationFactory for ProductSessionFactory {
         let RuntimeBuildOutcome {
             runtime,
             initial_model_fallback_message,
+            context_files,
+            skills,
+            prompts,
+            diagnostics,
         } = built_runtime;
         let mut session_options = session_options(
             &settings.values,
@@ -314,10 +331,13 @@ impl SessionGenerationFactory for ProductSessionFactory {
             reload_registered_tools.as_deref(),
         ))
         .tool_selection_availability(mcp_phase.tool_selection)
-        .runtime_inventory(SessionRuntimeInventory::new(
-            js_phase.extension_labels,
-            configured_native_plugins,
-        ));
+        .runtime_inventory(
+            SessionRuntimeInventory::new(js_phase.extension_labels, configured_native_plugins)
+                .with_context_files(context_files)
+                .with_skills(skills)
+                .with_prompts(prompts)
+                .with_diagnostics(diagnostics),
+        );
         session_options.generation_freshness = mcp_phase.freshness;
 
         let activation = PreparedProductActivation {
@@ -442,6 +462,7 @@ impl ProductSessionFactory {
                     JsResourceDiscoverReason::Startup
                 },
                 offline: config.offline,
+                settings: serde_json::Value::Object(settings.raw_effective.clone()),
             })
             .await
             .map_err(|error| SessionError::Runtime(error.to_string()))?;
@@ -461,8 +482,8 @@ impl ProductSessionFactory {
                 .map(PathBuf::from),
         );
         for diagnostic in &manifest.diagnostics {
-            settings.diagnostics.push(pi_runtime::ResourceDiagnostic {
-                kind: pi_runtime::DiagnosticKind::Warning,
+            settings.diagnostics.push(ResourceDiagnostic {
+                kind: DiagnosticKind::Warning,
                 message: diagnostic.message.clone(),
                 path: PathBuf::from(&diagnostic.path),
             });
@@ -484,9 +505,20 @@ impl ProductSessionFactory {
         // lease and retires the host generation instead of leaking callbacks.
         let generation = JsPluginGeneration::prepare_with_host(manifest, Arc::clone(host))
             .map_err(|error| SessionError::Runtime(error.to_string()))?;
+        let seeds = generation
+            .provider_registrations()
+            .iter()
+            .map(|registration| {
+                if registration.stream_simple_callback_id.is_some() {
+                    DynamicProviderSeed::suppressed(&registration.name)
+                } else {
+                    DynamicProviderSeed::registered(&registration.name, registration.config.clone())
+                }
+            })
+            .collect::<Vec<_>>();
         let mut candidate = self
             .dynamic_providers
-            .candidate(generation.provider_registrations())
+            .candidate(&seeds)
             .map_err(SessionError::Runtime)?;
         let mut oauth_sources = BTreeMap::new();
         let callback_client = generation.provider_callback_client();

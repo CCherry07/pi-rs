@@ -15,14 +15,48 @@ pub(crate) struct PreparedSessionLaunch {
 }
 
 pub(crate) fn resolve_app_config(cli: &Cli) -> Result<AppConfig, String> {
-    let cwd = std::fs::canonicalize(&cli.cwd)
-        .map_err(|error| format!("cannot access cwd {}: {error}", cli.cwd.display()))?;
     let agent_dir = cli
         .agent_dir
         .clone()
         .or_else(pi_coding::default_agent_dir)
         .ok_or_else(|| "cannot determine agent directory; pass --agent-dir".to_string())?;
+    let workspace_preset = cli
+        .workspace
+        .as_deref()
+        .map(str::trim)
+        .map(|name| {
+            (!name.is_empty())
+                .then(|| name.to_string())
+                .ok_or_else(|| "--workspace requires a non-empty preset name".to_string())
+        })
+        .transpose()?;
+    let cwd = match (&cli.cwd, &workspace_preset) {
+        (Some(explicit_cwd), _) => std::fs::canonicalize(explicit_cwd)
+            .map_err(|error| format!("cannot access cwd {}: {error}", explicit_cwd.display()))?,
+        (None, Some(preset_name)) => {
+            pi_coding::resolve_workspace_preset_cwd(&agent_dir, preset_name)?
+        }
+        (None, None) => {
+            std::fs::canonicalize(".").map_err(|error| format!("cannot access cwd .: {error}"))?
+        }
+    };
+    let mut additional_dirs = Vec::with_capacity(cli.additional_dirs.len());
+    for dir in &cli.additional_dirs {
+        let candidate = if dir.is_absolute() {
+            dir.clone()
+        } else {
+            cwd.join(dir)
+        };
+        let resolved = std::fs::canonicalize(&candidate)
+            .map_err(|error| format!("cannot access --add-dir {}: {error}", dir.display()))?;
+        if !resolved.is_dir() {
+            return Err(format!("--add-dir is not a directory: {}", dir.display()));
+        }
+        additional_dirs.push(resolved);
+    }
     let mut config = AppConfig::new(cwd, agent_dir);
+    config.workspace_preset = workspace_preset;
+    config.additional_dirs = additional_dirs;
     if let Some(session_path) = &cli.session {
         config.session_path.clone_from(session_path);
     }
@@ -358,5 +392,43 @@ mod tests {
         ]))
         .unwrap();
         assert!(ensure_javascript_host_available(&disabled, true, false, &settings).is_ok());
+    }
+
+    #[test]
+    fn workspace_and_add_dir_flags_resolve_preset_cwd_and_extra_roots() {
+        let root = tempfile::tempdir().unwrap();
+        let root_canonical = fs::canonicalize(root.path()).unwrap();
+        let agent_dir = root_canonical.join("agent");
+        let service_dir = root_canonical.join("service");
+        let extra_dir = root_canonical.join("extra");
+        fs::create_dir_all(&agent_dir).unwrap();
+        fs::create_dir_all(&service_dir).unwrap();
+        fs::create_dir_all(&extra_dir).unwrap();
+        fs::write(
+            agent_dir.join("workspace.json"),
+            serde_json::to_vec(&json!({
+                "workspaces": {
+                    "svc": {
+                        "cwd": service_dir,
+                        "roots": []
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let parsed = cli(&[
+            "--agent-dir",
+            agent_dir.to_str().unwrap(),
+            "--workspace",
+            "svc",
+            "--add-dir",
+            "../extra",
+        ]);
+        let config = resolve_app_config(&parsed).unwrap();
+        assert_eq!(config.cwd, service_dir);
+        assert_eq!(config.workspace_preset.as_deref(), Some("svc"));
+        assert_eq!(config.additional_dirs, vec![extra_dir]);
     }
 }

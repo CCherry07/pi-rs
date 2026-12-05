@@ -28,7 +28,6 @@ pi-plugin-ls.workspace = true
 pi-plugin-read.workspace = true
 pi-plugin-skills.workspace = true
 pi-runtime.workspace = true
-pi-sdk.workspace = true
 pi-session.workspace = true
 pi-test-support.workspace = true
 tempfile = "3.21.0"

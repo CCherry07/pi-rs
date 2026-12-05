@@ -31,7 +31,7 @@ pub(crate) struct BuildSystemPromptOptions {
     pub sections: Vec<(String, String)>,
     pub cwd: PathBuf,
     pub context_files: Vec<ContextFile>,
-    pub skills: Vec<pi_plugin_skills::SkillPromptEntry>,
+    pub skills: Vec<pi::skills::SkillPromptEntry>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub readme_path: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -140,7 +140,7 @@ pub(crate) fn build_system_prompt_sections(
             render_project_context(&options.context_files),
         ));
     }
-    let skills = pi_plugin_skills::render_skill_prompt_options(
+    let skills = pi::skills::render_skill_prompt_options(
         &options.skills,
         &options.selected_tools,
         &options.hidden_tools,

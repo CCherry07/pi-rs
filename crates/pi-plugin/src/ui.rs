@@ -301,7 +301,7 @@ impl UiComponent for MultiSelection {
 }
 
 fn dialog(title: &str, control: crate::UiNode, hint: &str) -> UiSurfaceFrame {
-    use crate::{UiNode, UiNodeKind, UiOverlayOptions, UiRegion, UiRegionPlacement, UiTone};
+    use crate::{UiNode, UiNodeKind, UiRegion, UiRegionPlacement, UiTone};
     let (heading, description) = title.split_once('\n').unwrap_or((title, ""));
     let mut children = Vec::new();
     if !description.is_empty() {
@@ -320,11 +320,8 @@ fn dialog(title: &str, control: crate::UiNode, hint: &str) -> UiSurfaceFrame {
     UiSurfaceFrame {
         regions: vec![UiRegion {
             id: "dialog".into(),
-            placement: UiRegionPlacement::Overlay,
-            overlay: Some(UiOverlayOptions {
-                width: Some(60),
-                ..Default::default()
-            }),
+            placement: UiRegionPlacement::Editor,
+            overlay: None,
             root: UiNode::new(
                 "dialog",
                 UiNodeKind::Panel {

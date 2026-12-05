@@ -9,7 +9,6 @@ use pi_coding::ProjectTrustService;
 use pi_session::{PiSession, SessionInput, SessionResetReason, SessionUpdate};
 use ratatui::layout::Rect;
 
-use crate::cli::AuthCommand;
 use crate::commands::auth;
 use crate::modes::InteractiveRequestReceivers;
 
@@ -24,11 +23,15 @@ pub(crate) mod footer;
 mod input;
 pub(crate) mod keybindings;
 mod layout_cache;
+mod login_dialog;
 mod message;
+mod pi_logo;
+mod search;
 mod session_catalog;
 pub(crate) mod settings_view;
 mod slash_commands;
 mod state;
+mod system_theme;
 mod terminal;
 pub(crate) mod text_selection;
 pub(crate) mod theme;
@@ -40,23 +43,21 @@ mod view;
 mod tests;
 
 pub(crate) use bench_harness::bench_support;
-use bottom_pane::activate_bottom_view_for_command;
 use clipboard::{ClipboardWriter, SystemClipboard};
 use components::ComposerInput;
 use controller::{
-    KeyUi, can_paste_to_composer, handle_copy_command, handle_copy_shortcut, handle_key,
-    handle_mouse_event, paste_into_composer, submit_editor,
+    KeyUi, can_paste_to_composer, execute_app_action, handle_copy_command, handle_copy_shortcut,
+    handle_key, handle_mouse_event, paste_into_composer, set_tools_expanded,
+    step_selection_auto_scroll, submit_editor,
 };
 use input::InputStream as EventStream;
 use message::AppMessage;
 use slash_commands::{EffectMode, spawn_effect};
 use state::{
-    App, AuthOperation, AuthRequest, InputHistory, RegisteredPluginInventory, SessionRebindScope,
+    App, AuthOperation, InputHistory, RegisteredPluginInventory, SessionRebindScope,
     app_for_session,
 };
-use terminal::{
-    RgbColor, TerminalSession, TuiTerminal, UiPalette, background_from_colorfgbg, markdown_theme,
-};
+use terminal::{RgbColor, TerminalSession, TuiTerminal, UiPalette, background_from_colorfgbg};
 pub(crate) use terminal::{
     TerminalAppearance, install_terminal_panic_hook_once, mark_raw_terminal_active,
     select_project_trust, take_active_terminal_fullscreen,
@@ -64,14 +65,14 @@ pub(crate) use terminal::{
 use text_selection::ScreenTextSurface;
 use transcript::{EditPreviewDone, TranscriptItem, compute_tool_edit_preview};
 pub(crate) use transcript::{ShellState, ToolState};
-use view::{UiAreas, draw_with_areas};
+use view::{UiAreas, draw_with_areas_and_cursor_mode};
 
 const ACTIVITY_ANIMATION_INTERVAL: Duration = Duration::from_millis(80);
 const MIN_FRAME_INTERVAL: Duration = Duration::from_nanos(8_333_334);
-const ACTIVITY_FRAME_COUNT: usize = 11;
-const STATUS_DOT: &str = "•";
+const ACTIVITY_FRAME_COUNT: usize = 10;
 const PAGE_SCROLL_OVERLAP: usize = 4;
-const COMPOSER_TEXT_OFFSET: u16 = 2;
+#[cfg(test)]
+const COMPOSER_TEXT_OFFSET: u16 = 0;
 
 pub(crate) async fn run(
     session_handle: PiSession,
@@ -93,8 +94,18 @@ pub(crate) async fn run(
         agent_dir,
     )
     .await;
-    terminal.finish().map_err(|error| error.to_string())?;
-    result
+    match result {
+        Ok(exit_output) => {
+            terminal
+                .finish_with_output(exit_output.as_deref())
+                .map_err(|error| error.to_string())?;
+            Ok(())
+        }
+        Err(error) => {
+            let _ = terminal.finish();
+            Err(error)
+        }
+    }
 }
 
 fn render_tui_frame(
@@ -102,20 +113,43 @@ fn render_tui_frame(
     app: &App,
     palette: UiPalette,
 ) -> Result<(ScreenTextSurface, u16), String> {
+    let show_hardware_cursor = app
+        .ui_settings
+        .show_hardware_cursor
+        .unwrap_or_else(terminal::hardware_cursor_enabled);
+    let _ = crossterm::execute!(
+        terminal.backend_mut(),
+        crossterm::terminal::BeginSynchronizedUpdate
+    );
     app.extension_surface.begin_frame();
     let mut areas = UiAreas::default();
-    let completed = terminal
+    let draw_result = terminal
         .draw(|frame| {
-            areas = draw_with_areas(frame, app, palette);
+            areas = draw_with_areas_and_cursor_mode(frame, app, palette, show_hardware_cursor);
         })
-        .map_err(|error| error.to_string())?;
-    let result = (
-        ScreenTextSurface::capture(completed.buffer),
-        areas.transcript.height,
+        .map_err(|error| error.to_string());
+    let finish_result = match draw_result {
+        Ok(completed) => {
+            let result = (
+                ScreenTextSurface::capture(completed.buffer),
+                areas.transcript.height,
+            );
+            let paint = app.extension_surface.prepare_frame(completed.buffer);
+            paint
+                .emit(terminal)
+                .and_then(|()| {
+                    terminal::sync_ime_cursor(terminal, areas.ime_cursor, show_hardware_cursor)
+                })
+                .map(|()| result)
+                .map_err(|error| error.to_string())
+        }
+        Err(error) => Err(error),
+    };
+    let _ = crossterm::execute!(
+        terminal.backend_mut(),
+        crossterm::terminal::EndSynchronizedUpdate
     );
-    let paint = app.extension_surface.prepare_frame(completed.buffer);
-    paint.emit(terminal).map_err(|error| error.to_string())?;
-    Ok(result)
+    finish_result
 }
 
 fn is_cwd_trusted(project_trust: &ProjectTrustService, cwd: &Path) -> bool {
@@ -133,8 +167,12 @@ async fn run_loop(
     project_trust: ProjectTrustService,
     interactive_requests: InteractiveRequestReceivers,
     agent_dir: PathBuf,
-) -> Result<(), String> {
-    let detected_palette = palette;
+) -> Result<Option<String>, String> {
+    let mut detected_palette = palette;
+    let mut live_palette_slots: [Option<RgbColor>; 16] = detected_palette
+        .terminal_colors
+        .palette
+        .map_or([None; 16], |p| p.map(Some));
     let InteractiveRequestReceivers {
         project_trust: mut trust_requests,
         plugin_surface: mut surface_requests,
@@ -157,8 +195,18 @@ async fn run_loop(
         project_trusted,
         detected_palette.terminal_appearance,
     );
+    // CLI `--no-fullscreen` explicitly forces regular mode; otherwise honor persisted `tuiMode`.
+    if !terminal.fullscreen {
+        app.fullscreen = false;
+    } else if !app.fullscreen {
+        terminal
+            .set_fullscreen(false)
+            .map_err(|error| error.to_string())?;
+    }
     app.has_terminal_background
         .set(detected_palette.has_background());
+    app.terminal_colors.set(detected_palette.terminal_colors);
+    app.quantize_256 = !theme::supports_truecolor();
     app.epoch = observation.version().epoch;
     app.async_edit_previews = true;
     let (effect_sender, mut effect_receiver) = tokio::sync::mpsc::unbounded_channel();
@@ -192,9 +240,16 @@ async fn run_loop(
         .set_images_enabled(surface_requests.show_images);
 
     let mut clipboard = SystemClipboard::default();
+    let (login_sender, mut login_receiver) =
+        tokio::sync::mpsc::unbounded_channel::<login_dialog::LoginUiEvent>();
     let mut animation_tick = tokio::time::interval(ACTIVITY_ANIMATION_INTERVAL);
     animation_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut theme_watch_tick = tokio::time::interval(Duration::from_millis(250));
+    theme_watch_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut auto_scroll_tick = tokio::time::interval(state::SELECTION_AUTO_SCROLL_INTERVAL);
+    auto_scroll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut generation_status_override = None;
+    let _ = terminal::emit_palette_query(terminal.terminal_mut().backend_mut());
     let (mut surface, mut transcript_viewport_height) =
         render_tui_frame(terminal.terminal_mut(), &app, palette)?;
     surface_requests.publish_regions(&mut app.extension_surface);
@@ -205,6 +260,7 @@ async fn run_loop(
             .checked_add(MIN_FRAME_INTERVAL)
             .unwrap_or(last_frame_at);
         let mouse_deadline = app.extension_surface.mouse_deadline();
+        let ui_timer_deadline = app.ui_timer_deadline();
         tokio::select! {
             _ = tokio::time::sleep_until(next_frame_at.into()), if redraw_pending => {
                 (surface, transcript_viewport_height) =
@@ -224,6 +280,58 @@ async fn run_loop(
                 let snapshot = surface_requests.snapshot.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
                 let terminal_event = match terminal_packet {
                     Some(Ok(packet)) => {
+                        if let Some(raw) = packet.data.as_deref() {
+                            if let Some(next_appearance) = terminal::parse_color_scheme_report(raw) {
+                                detected_palette.terminal_appearance = next_appearance;
+                                if app.theme_override.is_none() {
+                                    palette = detected_palette;
+                                }
+                                app.on_terminal_colors_changed(
+                                    detected_palette.terminal_colors,
+                                    next_appearance,
+                                );
+                                redraw_pending = true;
+                                continue;
+                            }
+                            if let Some((target, rgb)) = terminal::parse_osc_color_response(raw) {
+                                if let Some(rgb) = rgb {
+                                    let mut colors = detected_palette.terminal_colors;
+                                    match target {
+                                        terminal::OscColorTarget::Foreground => {
+                                            colors.foreground = Some(rgb);
+                                        }
+                                        terminal::OscColorTarget::Background => {
+                                            colors.background = Some(rgb);
+                                        }
+                                        terminal::OscColorTarget::Palette(idx)
+                                            if usize::from(idx) < 16 =>
+                                        {
+                                            live_palette_slots[usize::from(idx)] = Some(rgb);
+                                            if live_palette_slots.iter().all(Option::is_some) {
+                                                let mut full = [RgbColor::new(0, 0, 0); 16];
+                                                for (i, slot) in
+                                                    live_palette_slots.iter().enumerate()
+                                                {
+                                                    full[i] = slot.unwrap();
+                                                }
+                                                colors.palette = Some(full);
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                    detected_palette = UiPalette::from_terminal_colors(colors);
+                                    if app.theme_override.is_none() {
+                                        palette = detected_palette;
+                                    }
+                                    app.on_terminal_colors_changed(
+                                        colors,
+                                        detected_palette.terminal_appearance,
+                                    );
+                                    redraw_pending = true;
+                                }
+                                continue;
+                            }
+                        }
                         if !forwarded
                             && app.trust_prompt.is_none()
                             && app.active_bottom_view().is_none()
@@ -279,7 +387,13 @@ async fn run_loop(
                         handle_mouse_event(mouse, &mut app, &surface, &mut clipboard);
                     }
                     Some(Ok(Event::Paste(text))) if app.trust_prompt.is_none() => {
-                        paste_into_composer(&mut app, &text);
+                        if app.active_bottom_view() == Some(bottom_pane::BottomPaneView::LoginDialog)
+                            && let Some(dialog) = app.login_dialog.as_mut()
+                        {
+                            dialog.paste(&text);
+                        } else {
+                            paste_into_composer(&mut app, &text);
+                        }
                     }
                     Some(Ok(Event::Resize(_, _))) => app.screen_selection = None,
                     Some(Ok(_)) => {}
@@ -378,20 +492,52 @@ async fn run_loop(
                         Effect::Product { owner, command } => match command {
                             pi_plugin::UiProductCommand::AppAction { action } => {
                                 use pi_plugin::UiAppAction as A;
-                                let key = match action {
-                                    A::Clear => Some((KeyCode::Char('c'), KeyModifiers::CONTROL)),
-                                    A::Interrupt => Some((KeyCode::Esc, KeyModifiers::NONE)),
-                                    A::Exit => Some((KeyCode::Char('d'), KeyModifiers::CONTROL)),
-                                    A::Paste => Some((KeyCode::Char('v'), KeyModifiers::CONTROL)),
-                                    A::FollowUp => Some((KeyCode::Enter, KeyModifiers::ALT)),
-                                    _ => None,
-                                };
-                                if let Some((code, modifiers)) = key {
-                                    app.extension_surface
-                                        .forward(Event::Key(KeyEvent::new(code, modifiers)));
-                                    continue;
-                                }
                                 match action {
+                                    A::Clear => {
+                                        app.extension_surface.forward(Event::Key(KeyEvent::new(
+                                            KeyCode::Char('c'),
+                                            KeyModifiers::CONTROL,
+                                        )));
+                                        continue;
+                                    }
+                                    A::Interrupt => {
+                                        app.extension_surface.forward(Event::Key(KeyEvent::new(
+                                            KeyCode::Esc,
+                                            KeyModifiers::NONE,
+                                        )));
+                                        continue;
+                                    }
+                                    A::Exit => {
+                                        app.extension_surface.forward(Event::Key(KeyEvent::new(
+                                            KeyCode::Char('d'),
+                                            KeyModifiers::CONTROL,
+                                        )));
+                                        continue;
+                                    }
+                                    A::Paste => {
+                                        if can_paste_to_composer(&app) && !paste_pending {
+                                            paste_pending = true;
+                                            let sender = paste_sender.clone();
+                                            let epoch = app.epoch;
+                                            let draft = app.input.text();
+                                            tokio::spawn(async move {
+                                                let result =
+                                                    clipboard::read_clipboard_paste().await;
+                                                let _ = sender.send((epoch, draft, result));
+                                            });
+                                        }
+                                    }
+                                    A::FollowUp => {
+                                        submit_editor(
+                                            &mut app,
+                                            &session,
+                                            &session_handle,
+                                            &project_trust,
+                                            &effect_sender,
+                                            &mut clipboard,
+                                            EffectMode::FollowUp,
+                                        );
+                                    }
                                     A::Copy => {
                                         if let Some(text) = app
                                             .screen_selection
@@ -403,41 +549,76 @@ async fn run_loop(
                                         }
                                     }
                                     A::Dequeue => {
-                                        if let Ok(queue) = session.clear_queue() {
-                                            let text = queue
-                                                .steering
-                                                .into_iter()
-                                                .chain(queue.follow_up)
-                                                .chain([app.input.text()])
-                                                .filter(|text| !text.is_empty())
-                                                .collect::<Vec<_>>()
-                                                .join("\n\n");
-                                            app.input.set_text(text);
-                                        }
-                                    }
-                                    A::Tree | A::Fork | A::Resume => {
-                                        let draft = app.input.text();
-                                        let command = match action {
-                                            A::Tree => "/tree",
-                                            A::Fork => "/fork",
-                                            _ => "/resume",
-                                        };
-                                        activate_bottom_view_for_command(&mut app, command);
-                                        app.input.set_text(draft);
-                                    }
-                                    A::NewSession => {
-                                        app.input.set_text("/new");
-                                        submit_editor(
+                                        execute_app_action(
+                                            keybindings::AppAction::Dequeue,
                                             &mut app,
                                             &session,
                                             &session_handle,
                                             &project_trust,
                                             &effect_sender,
                                             &mut clipboard,
-                                            EffectMode::Submit,
                                         );
                                     }
-                                    _ => {}
+                                    A::Tree | A::Fork | A::Resume | A::ModelSelect => {
+                                        let mapped = match action {
+                                            A::Tree => keybindings::AppAction::SessionTree,
+                                            A::Fork => keybindings::AppAction::SessionFork,
+                                            A::Resume => keybindings::AppAction::SessionResume,
+                                            _ => keybindings::AppAction::ModelSelect,
+                                        };
+                                        execute_app_action(
+                                            mapped,
+                                            &mut app,
+                                            &session,
+                                            &session_handle,
+                                            &project_trust,
+                                            &effect_sender,
+                                            &mut clipboard,
+                                        );
+                                    }
+                                    A::NewSession => {
+                                        execute_app_action(
+                                            keybindings::AppAction::SessionNew,
+                                            &mut app,
+                                            &session,
+                                            &session_handle,
+                                            &project_trust,
+                                            &effect_sender,
+                                            &mut clipboard,
+                                        );
+                                    }
+                                    A::ModelCycleForward
+                                    | A::ModelCycleBackward
+                                    | A::ThinkingCycle
+                                    | A::ThinkingToggle
+                                    | A::ThinkingSave
+                                    | A::ToolsExpand => {
+                                        let mapped = match action {
+                                            A::ModelCycleForward => {
+                                                keybindings::AppAction::ModelCycleForward
+                                            }
+                                            A::ModelCycleBackward => {
+                                                keybindings::AppAction::ModelCycleBackward
+                                            }
+                                            A::ThinkingCycle => {
+                                                keybindings::AppAction::ThinkingCycle
+                                            }
+                                            A::ThinkingToggle => {
+                                                keybindings::AppAction::ThinkingToggle
+                                            }
+                                            A::ThinkingSave => keybindings::AppAction::ThinkingSave,
+                                            _ => keybindings::AppAction::ToolsExpand,
+                                        };
+                                        execute_app_action(
+                                            mapped,
+                                            &mut app,
+                                            &session,
+                                            &session_handle,
+                                            &project_trust,
+                                            &effect_sender,
+                                            &mut clipboard,
+                                        );
+                                    }
                                 }
                             }
                             pi_plugin::UiProductCommand::EditorText { text, append } => {
@@ -447,7 +628,7 @@ async fn run_loop(
                                 app.input.insert_str(text);
                             }
                             pi_plugin::UiProductCommand::ToolsExpanded { expanded } => {
-                                app.tools_expanded = expanded;
+                                set_tools_expanded(&mut app, expanded);
                             }
                             pi_plugin::UiProductCommand::Title { title } => {
                                 extensions::host::set_title(&title)?;
@@ -471,10 +652,15 @@ async fn run_loop(
                             pi_plugin::UiProductCommand::Submit { text } => {
                                 app.input = ComposerInput::default();
                                 app.input.insert_str(text);
-                                app.extension_surface.forward(Event::Key(KeyEvent::new(
-                                    KeyCode::Enter,
-                                    KeyModifiers::NONE,
-                                )));
+                                submit_editor(
+                                    &mut app,
+                                    &session,
+                                    &session_handle,
+                                    &project_trust,
+                                    &effect_sender,
+                                    &mut clipboard,
+                                    EffectMode::Submit,
+                                );
                             }
                         },
                     }
@@ -483,12 +669,65 @@ async fn run_loop(
             Some(request) = trust_requests.recv() => {
                 app.update(AppMessage::TrustRequested(request));
             }
+            Some(login_event) = login_receiver.recv() => {
+                let finished = app
+                    .login_dialog
+                    .as_mut()
+                    .and_then(|dialog| dialog.apply_event(login_event));
+                if let Some(result) = finished {
+                    app.login_dialog = None;
+                    if app.active_bottom_view() == Some(bottom_pane::BottomPaneView::LoginDialog) {
+                        app.pop_bottom_view();
+                    }
+                    match result {
+                        Ok(status) => match session_handle.reload().await {
+                            Ok(()) => {
+                                let status = match app.refresh_auth_choices(&agent_dir) {
+                                    Ok(()) => status,
+                                    Err(error) => format!(
+                                        "Credential changed, but catalog refresh failed: {error}"
+                                    ),
+                                };
+                                generation_status_override = Some(status.clone());
+                                app.status = status;
+                            }
+                            Err(error) => {
+                                app.status = format!(
+                                    "Credential changed, but session reload failed: {error}"
+                                );
+                            }
+                        },
+                        Err(error) => app.status = format!("Authentication error: {error}"),
+                    }
+                }
+            }
             _ = tokio::time::sleep_until(mouse_deadline.unwrap_or_else(Instant::now).into()), if mouse_deadline.is_some() => {
                 app.extension_surface.expire_mouse();
+            }
+            _ = tokio::time::sleep_until(ui_timer_deadline.unwrap_or_else(Instant::now).into()), if ui_timer_deadline.is_some() => {
+                if !app.expire_ui_timers(Instant::now()) {
+                    continue;
+                }
+            }
+            _ = auto_scroll_tick.tick(), if app.selection_auto_scroll.is_some() => {
+                if !step_selection_auto_scroll(&mut app, &surface) {
+                    continue;
+                }
             }
             _ = animation_tick.tick(), if app.has_active_animation() => {
                 app.update(AppMessage::AnimationTick);
             }
+            _ = theme_watch_tick.tick(), if app.theme_file_stamp.is_some() => {
+                if !app.poll_theme_file_reload() {
+                    continue;
+                }
+            }
+        }
+        if app.fullscreen != terminal.fullscreen {
+            terminal
+                .set_fullscreen(app.fullscreen)
+                .map_err(|error| error.to_string())?;
+            app.screen_selection = None;
         }
         if app.extension_surface.take_mouse_selection_reset() {
             app.screen_selection = None;
@@ -521,27 +760,46 @@ async fn run_loop(
             }
         }
         if let Some(request) = app.pending_auth.take() {
-            drop(events);
-            let result = run_auth_request(terminal, &agent_dir, &request).await;
-            events = EventStream::new();
-            match result {
-                Ok(status) => match session_handle.reload().await {
-                    Ok(()) => {
-                        let status = match app.refresh_auth_choices(&agent_dir) {
-                            Ok(()) => status,
-                            Err(error) => {
-                                format!("Credential changed, but catalog refresh failed: {error}")
-                            }
-                        };
-                        generation_status_override = Some(status.clone());
-                        app.status = status;
-                    }
-                    Err(error) => {
-                        app.status =
-                            format!("Credential changed, but session reload failed: {error}");
-                    }
+            match request.operation {
+                AuthOperation::Logout => match auth::run_logout(&agent_dir, &request.provider) {
+                    Ok(status) => match session_handle.reload().await {
+                        Ok(()) => {
+                            let status = match app.refresh_auth_choices(&agent_dir) {
+                                Ok(()) => status,
+                                Err(error) => format!(
+                                    "Credential changed, but catalog refresh failed: {error}"
+                                ),
+                            };
+                            generation_status_override = Some(status.clone());
+                            app.status = status;
+                        }
+                        Err(error) => {
+                            app.status =
+                                format!("Credential changed, but session reload failed: {error}");
+                        }
+                    },
+                    Err(error) => app.status = format!("Authentication error: {error}"),
                 },
-                Err(error) => app.status = format!("Authentication error: {error}"),
+                AuthOperation::Login => {
+                    if let Some(mut existing) = app.login_dialog.take() {
+                        existing.cancel();
+                    }
+                    let provider = request.provider.clone();
+                    let dir = agent_dir.clone();
+                    let tx = login_sender.clone();
+                    let handle = tokio::spawn(async move {
+                        let prompter = login_dialog::TuiAuthPrompter::new(tx.clone());
+                        let result =
+                            auth::run_login_with_prompter(&dir, &provider, &prompter).await;
+                        let _ = tx.send(login_dialog::LoginUiEvent::Finished(result));
+                    });
+                    app.login_dialog = Some(login_dialog::LoginDialogState::new(
+                        request.provider,
+                        Some(handle),
+                    ));
+                    app.push_bottom_view(bottom_pane::BottomPaneView::LoginDialog);
+                    app.status = "Authenticating…".to_string();
+                }
             }
         }
         let size = terminal.terminal_mut().size().map_err(|e| e.to_string())?;
@@ -573,7 +831,21 @@ async fn run_loop(
     }
     session.abort();
     session.abort_shell();
-    Ok(())
+    let exit_output = if terminal.fullscreen
+        && app.ui_settings.fullscreen_exit_output
+            == pi_settings::FullscreenExitOutputSetting::Transcript
+    {
+        let width = terminal
+            .terminal_mut()
+            .size()
+            .map(|size| size.width)
+            .unwrap_or(80);
+        let serialized = view::serialize_transcript_for_exit(&app, width, palette);
+        (!serialized.trim().is_empty()).then_some(serialized)
+    } else {
+        None
+    };
+    Ok(exit_output)
 }
 
 fn spawn_pending_edit_previews(
@@ -591,46 +863,5 @@ fn spawn_pending_edit_previews(
                 preview,
             });
         });
-    }
-}
-
-async fn run_auth_request(
-    terminal: &mut TerminalSession,
-    agent_dir: &Path,
-    request: &AuthRequest,
-) -> Result<String, String> {
-    if let Err(error) = terminal.restore() {
-        let _ = terminal.resume();
-        return Err(format!("failed to suspend the TUI: {error}"));
-    }
-    let command = match request.operation {
-        AuthOperation::Login => AuthCommand::Login {
-            provider: Some(request.provider.clone()),
-            api_key: false,
-            oauth: false,
-            oauth_token: false,
-            token: None,
-            refresh_token: None,
-            expires: None,
-        },
-        AuthOperation::Logout => AuthCommand::Logout {
-            provider: request.provider.clone(),
-        },
-    };
-    let auth_result = auth::run(agent_dir, &command).await;
-    let resume_result = terminal.resume().map_err(|error| error.to_string());
-    match (auth_result, resume_result) {
-        (Err(auth_error), Err(resume_error)) => Err(format!(
-            "{auth_error}; additionally failed to restore the TUI: {resume_error}"
-        )),
-        (Err(error), Ok(())) => Err(error),
-        (Ok(()), Err(error)) => Err(format!("failed to restore the TUI: {error}")),
-        (Ok(()), Ok(())) => Ok(match request.operation {
-            AuthOperation::Login => format!("Configured authentication for {}", request.provider),
-            AuthOperation::Logout => format!(
-                "Removed stored credential for {} · environment and models.json credentials are unchanged",
-                request.provider
-            ),
-        }),
     }
 }

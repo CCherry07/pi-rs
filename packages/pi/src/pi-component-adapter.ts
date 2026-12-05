@@ -196,7 +196,9 @@ export function customLayout(snapshot: UiSnapshot, options: CustomOptions, fallb
 }
 
 const foregrounds: Record<string, number> = {
-  accent: 36, border: 36, borderAccent: 36, borderMuted: 90, success: 32, error: 31, warning: 33,
+  accent: 36, border: 36, borderAccent: 36, borderMuted: 90, bashMode: 33,
+  thinkingOff: 90, thinkingMinimal: 90, thinkingLow: 34, thinkingMedium: 36, thinkingHigh: 35, thinkingXhigh: 31,
+  success: 32, error: 31, warning: 33,
   muted: 90, dim: 90, text: 39, toolTitle: 36, toolOutput: 39, userMessageText: 39,
   customMessageText: 39, customMessageLabel: 36, mdHeading: 36, mdLink: 34, mdLinkUrl: 90,
   mdCode: 33, mdCodeBlock: 39, mdCodeBlockBorder: 90, mdQuote: 90, mdQuoteBorder: 90, mdHr: 90,
@@ -231,6 +233,16 @@ export class PiTheme {
   underline(text: string): string { return `\x1b[4m${text}\x1b[24m`; }
   inverse(text: string): string { return `\x1b[7m${text}\x1b[27m`; }
   strikethrough(text: string): string { return `\x1b[9m${text}\x1b[29m`; }
+  getBashModeBorderColor(): (text: string) => string { return (text: string) => this.fg("bashMode", text); }
+  getThinkingBorderColor(level: string): (text: string) => string {
+    const token = level === "minimal" ? "thinkingMinimal"
+      : level === "low" ? "thinkingLow"
+        : level === "medium" ? "thinkingMedium"
+          : level === "high" ? "thinkingHigh"
+            : level === "xhigh" || level === "max" ? "thinkingXhigh"
+              : "borderMuted";
+    return (text: string) => this.fg(token, text);
+  }
 }
 
 export const piTheme = new PiTheme();

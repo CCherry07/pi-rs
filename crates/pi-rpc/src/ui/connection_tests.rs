@@ -112,8 +112,7 @@ async fn managed_with_turns(
             )
         }
     });
-    let mut options = CreateSessionOptions::new(cwd, cwd.join("memory.jsonl"));
-    options.in_memory = true;
+    let options = CreateSessionOptions::new(cwd, cwd.join("memory.jsonl")).without_persistence();
     let session = manager.create_session(options).await.unwrap();
     (manager, session)
 }
@@ -818,9 +817,9 @@ async fn pending_ui_and_agent_writer_ack_retire_together_without_losing_the_old_
             )
         }
     });
-    let mut options =
-        CreateSessionOptions::new(directory.path(), directory.path().join("memory.jsonl"));
-    options.in_memory = true;
+    let options =
+        CreateSessionOptions::new(directory.path(), directory.path().join("memory.jsonl"))
+            .without_persistence();
     let session = manager.create_session(options).await.unwrap();
     let old = session.current();
     let mut native = old.subscribe();
@@ -936,9 +935,8 @@ async fn actual_writer_backpressure_stops_the_agent_and_output_disconnect_releas
         })
         .build()
         .unwrap();
-    let mut options = AgentSessionOptions::default();
-    options.in_memory = true;
-    let session = AgentSession::create(runtime, directory.path().join("memory.jsonl"), options)
+    let options = AgentSessionOptions::default();
+    let session = AgentSession::create_ephemeral(runtime, options)
         .await
         .unwrap();
     connection.ui_bridge().bind_session(&session);

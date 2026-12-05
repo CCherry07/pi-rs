@@ -1259,10 +1259,7 @@ mod tests {
     #[test]
     fn documentation_manifest_covers_framework_and_coding_with_existing_files() {
         let cases = documentation_cases().unwrap();
-        for id in [
-            "docs/crates/pi-sdk/README.md",
-            "docs/domains/coding/README.md",
-        ] {
+        for id in ["docs/crates/pi/README.md", "docs/domains/coding/README.md"] {
             assert!(cases.iter().any(|case| case.id == id), "missing {id}");
         }
     }
