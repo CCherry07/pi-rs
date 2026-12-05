@@ -26,8 +26,8 @@ use super::slash_commands::{
 use super::state::App;
 use super::terminal::{TerminalAppearance, UiPalette};
 use super::text_selection::ScreenTextSurface;
-use super::transcript::{TranscriptItem, truncate_end};
-use super::{footer, theme, tool_renderers};
+use super::transcript::{ToolState, TranscriptItem, truncate_end};
+use super::{footer, presentation, theme, tool_renderers};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(in crate::tui) struct UiAreas {
@@ -327,7 +327,76 @@ pub(in crate::tui) fn draw_with_areas_and_cursor_mode(
     if let Some(message) = app.active_flash(Instant::now()) {
         draw_flash_toast(frame, root, message);
     }
+    guard_styled_wide_glyph_trailing_cells(frame.buffer_mut());
     rendered_areas
+}
+
+/// Force-emit non-trailing cells across an active editor region so terminals such as
+/// xterm.js / VS Code clear orphaned trailing halves of deleted wide CJK/emoji glyphs
+/// even when the replacement cell is narrower or unstyled.
+fn force_update_non_trailing_cells(buf: &mut ratatui::buffer::Buffer, area: Rect) {
+    let clamped = area.intersection(buf.area);
+    for y in clamped.y..clamped.bottom() {
+        let mut x = clamped.x;
+        while x < clamped.right() {
+            let cell = &mut buf[(x, y)];
+            let sym = cell.symbol();
+            let width = if sym.is_ascii() {
+                1u16
+            } else {
+                u16::try_from(UnicodeWidthStr::width(sym).max(1)).unwrap_or(1)
+            };
+            if cell.diff_option == ratatui::buffer::CellDiffOption::None {
+                cell.set_diff_option(ratatui::buffer::CellDiffOption::AlwaysUpdate);
+            }
+            x = x.saturating_add(width);
+        }
+    }
+}
+
+/// Work around `ratatui-core`'s `BufferDiff` skipping an unchanged trailing blank cell when a
+/// wide character is overwritten by a narrower cell whose *new* style is visible on blanks
+/// (`REVERSED`, `UNDERLINED`, `CROSSED_OUT`, blink, or non-reset `bg`).
+///
+/// In xterm.js (VS Code integrated terminal), overwriting the left half of a 2-column CJK
+/// character with a 1-column `REVERSED` block cursor erases the orphaned right half using the
+/// active `SGR 7` attribute, leaving permanent white blocks unless the right half is explicitly
+/// redrawn with its un-reversed style.
+pub(in crate::tui) fn guard_styled_wide_glyph_trailing_cells(buf: &mut ratatui::buffer::Buffer) {
+    const VISIBLE_ON_BLANK: Modifier = Modifier::REVERSED
+        .union(Modifier::UNDERLINED)
+        .union(Modifier::SLOW_BLINK)
+        .union(Modifier::RAPID_BLINK)
+        .union(Modifier::CROSSED_OUT);
+
+    let area = buf.area;
+    for y in area.y..area.bottom() {
+        let mut x = area.x;
+        while x < area.right() {
+            let (width, bleeds, cell_bg, cell_vis) = {
+                let cell = &buf[(x, y)];
+                let sym = cell.symbol();
+                let width = if sym.is_ascii() {
+                    1u16
+                } else {
+                    u16::try_from(UnicodeWidthStr::width(sym).max(1)).unwrap_or(1)
+                };
+                let bleeds = cell.diff_option != ratatui::buffer::CellDiffOption::Skip
+                    && (cell.bg != Color::Reset || cell.modifier.intersects(VISIBLE_ON_BLANK));
+                (width, bleeds, cell.bg, cell.modifier & VISIBLE_ON_BLANK)
+            };
+            let next_x = x.saturating_add(width);
+            if bleeds && next_x < area.right() {
+                let next = &mut buf[(next_x, y)];
+                if next.diff_option == ratatui::buffer::CellDiffOption::None
+                    && (next.bg != cell_bg || (next.modifier & VISIBLE_ON_BLANK) != cell_vis)
+                {
+                    next.set_diff_option(ratatui::buffer::CellDiffOption::AlwaysUpdate);
+                }
+            }
+            x = next_x;
+        }
+    }
 }
 
 fn draw_flash_toast(frame: &mut ratatui::Frame<'_>, root: Rect, message: &str) {
@@ -528,9 +597,9 @@ pub(in crate::tui) fn draw_transcript(
             );
         }
         let lines = if block.working {
-            vec![working_status_line(
+            vec![working_status_line_for_app(
+                app,
                 &active_theme,
-                app.animation_frame,
                 usize::from(app.ui_settings.output_pad),
             )]
         } else {
@@ -1469,20 +1538,7 @@ fn draw_composer_with_cursor(
 
     // Force-emit non-trailing composer cells so xterm.js / VS Code clears wide CJK trailing
     // halves cleanly when replaced by the 1-column REVERSED block cursor on Color::Reset bg.
-    let buf = frame.buffer_mut();
-    for y in inner.y..inner.bottom() {
-        let mut skip_cols = 0usize;
-        for x in inner.x..inner.right() {
-            if skip_cols > 0 {
-                skip_cols -= 1;
-                continue;
-            }
-            let cell = &mut buf[(x, y)];
-            let width = UnicodeWidthStr::width(cell.symbol()).max(1);
-            cell.set_diff_option(ratatui::buffer::CellDiffOption::AlwaysUpdate);
-            skip_cols = width.saturating_sub(1);
-        }
-    }
+    force_update_non_trailing_cells(frame.buffer_mut(), inner);
     cursor
 }
 
@@ -1498,15 +1554,15 @@ fn build_editor_top_border(
     if w == 0 {
         return Line::default();
     }
-    let active_status: Option<(&str, Style, Style)> = if app.compacting {
+    let active_status: Option<(Vec<String>, Style, Style)> = if app.compacting {
         Some((
-            "Compacting context... (esc to cancel)",
+            vec!["Compacting context... (esc to cancel)".to_string()],
             border_style,
             border_style,
         ))
     } else if app.bash_line.is_some() {
         Some((
-            "Shell running... (esc to cancel)",
+            vec!["Shell running... (esc to cancel)".to_string()],
             theme.fg(theme::FgToken::BashMode),
             theme.fg(theme::FgToken::Muted),
         ))
@@ -1518,25 +1574,60 @@ fn build_editor_top_border(
     {
         // Match legacy/pi WorkingStatusIndicator embedded in editor border:
         // spinner & "Working" both use the editor border color.
-        Some(("Working", border_style, border_style))
+        let candidates = if let Some(summary) = app.activities.active_border_summary(2) {
+            let word = summary.kind_word();
+            vec![
+                format!("Working · {} {word} ({})", summary.count, summary.detail),
+                format!("Working · {} {word}", summary.count),
+                "Working".to_string(),
+            ]
+        } else {
+            vec!["Working".to_string()]
+        };
+        Some((candidates, border_style, border_style))
+    } else if !app.extension_surface.hide_working()
+        && let Some(summary) = app.activities.active_border_summary(2)
+    {
+        let candidates = if summary.count == 1 {
+            vec![
+                format!("{} · {}", summary.capitalized_singular(), summary.detail),
+                format!("1 {}", summary.singular_kind),
+            ]
+        } else {
+            vec![
+                format!(
+                    "{} {} · {}",
+                    summary.count, summary.plural_kind, summary.detail
+                ),
+                format!("{} {}", summary.count, summary.plural_kind),
+            ]
+        };
+        Some((
+            candidates,
+            theme.fg(theme::FgToken::Accent),
+            theme.fg(theme::FgToken::Muted),
+        ))
     } else {
         None
     };
 
-    if let Some((label, spinner_style, text_style)) = active_status {
+    if let Some((candidates, spinner_style, text_style)) = active_status {
         let spinner = SPINNER[app.animation_frame % SPINNER.len()];
-        let badge_w = UnicodeWidthStr::width(spinner) + 1 + UnicodeWidthStr::width(label);
-        if w >= badge_w + 5 {
+        let spinner_w = UnicodeWidthStr::width(spinner);
+        if let Some(label) = candidates
+            .iter()
+            .find(|candidate| w >= spinner_w + 1 + UnicodeWidthStr::width(candidate.as_str()) + 5)
+        {
+            let badge_w = spinner_w + 1 + UnicodeWidthStr::width(label.as_str());
             let trailing = w - badge_w - 4;
             return Line::from(vec![
                 Span::styled("── ", border_style),
                 Span::styled(format!("{spinner} "), spinner_style),
-                Span::styled(label.to_string(), text_style),
+                Span::styled(label.clone(), text_style),
                 Span::styled(format!(" {}", "─".repeat(trailing)), border_style),
             ]);
         }
         // Narrow fallback: centered spinner-only (`───⠋───`, matching `renderSpinnerInBorder`).
-        let spinner_w = UnicodeWidthStr::width(spinner);
         if w >= spinner_w + 2 {
             let left = (w - spinner_w) / 2;
             let right = w - spinner_w - left;
@@ -1793,24 +1884,77 @@ pub(in crate::tui) fn render_rich_transcript_item(
                 .tool_started_at
                 .get(id)
                 .map(|started| started.elapsed().as_secs_f64() * 1_000.0);
-            let card = tool_renderers::render_tool_card_with_images(
-                tool_renderers::ToolRenderInput {
-                    name,
+            if app.presenters.has_tool_presenter(name) {
+                let is_pending = matches!(state, ToolState::Pending);
+                let is_running = matches!(state, ToolState::Running);
+                let is_error = matches!(state, ToolState::Failed(_));
+                let error_message = match state {
+                    ToolState::Failed(msg) => Some(msg.as_str()),
+                    _ => None,
+                };
+                let duration_ms = render_result
+                    .as_ref()
+                    .and_then(|r| r.get("durationMs"))
+                    .and_then(serde_json::Value::as_f64)
+                    .or(elapsed_ms);
+                let preview_value = app
+                    .tool_edit_previews
+                    .get(id)
+                    .and_then(|entry| entry.preview.as_ref())
+                    .map(|res| match res {
+                        Ok(diff) => serde_json::json!({ "diff": diff }),
+                        Err(err) => serde_json::json!({ "error": err }),
+                    });
+                let preferences = app.ui_settings.presentation_preferences();
+                let pres_ctx = pi_plugin::ToolPresentationContext {
+                    tool_call_id: id,
+                    tool_name: name,
                     args: &parsed_args,
                     fallback_detail: detail.as_deref(),
                     fallback_output: output.as_deref(),
                     render_result: render_result.as_ref(),
-                    edit_preview: app
-                        .tool_edit_previews
-                        .get(id)
-                        .and_then(|entry| entry.preview.as_ref()),
+                    preview: preview_value.as_ref(),
+                    is_pending,
+                    is_running,
+                    is_error,
+                    error_message,
+                    duration_ms,
+                    cwd: &app.cwd,
+                    expanded: app.item_expanded(index),
+                    expand_hint: &expand_hint,
+                    width: width_usize,
+                    activities: &app.activities,
+                    preferences,
+                };
+                if let Some(doc) = app.presenters.present_tool(&pres_ctx) {
+                    return presentation::render_presentation(
+                        &doc,
+                        &presentation::PresentationRenderCtx {
+                            pad,
+                            width: width_usize,
+                            expand_hint: &expand_hint,
+                            code_indent,
+                            hyperlinks,
+                            mermaid_mode,
+                            show_images,
+                            animation_frame: app.animation_frame,
+                            preferences,
+                            theme,
+                        },
+                    );
+                }
+            }
+            let card = tool_renderers::render_tool_card_with_images(
+                tool_renderers::ToolRenderInput {
+                    name,
+                    args: &parsed_args,
+                    fallback_output: output.as_deref(),
+                    render_result: render_result.as_ref(),
                     state,
                     expanded: app.item_expanded(index),
                     expand_key_hint: &expand_hint,
-                    cwd: &app.cwd,
                     output_pad: pad,
                     max_width: Some(width),
-                    elapsed_ms,
                     theme,
                 },
                 show_images,
@@ -1845,52 +1989,130 @@ pub(in crate::tui) fn render_rich_transcript_item(
         TranscriptItem::CompactionSummary {
             tokens_before,
             summary,
-        } => render_custom_box_card(
-            "[compaction]",
-            &format!(
-                "Compacted from {} tokens",
-                format_with_commas(*tokens_before)
-            ),
-            Some(&format!(
-                "**Compacted from {} tokens**\n\n{summary}",
-                format_with_commas(*tokens_before)
-            )),
-            app.item_expanded(index),
-            &expand_hint,
-            pad,
-            width_usize,
-            code_indent,
-            hyperlinks,
-            mermaid_mode,
-            show_images,
-            theme,
-        ),
-        TranscriptItem::BranchSummary { summary } => render_custom_box_card(
-            "[branch]",
-            "Branch summary",
-            Some(&format!("**Branch Summary**\n\n{summary}")),
-            app.item_expanded(index),
-            &expand_hint,
-            pad,
-            width_usize,
-            code_indent,
-            hyperlinks,
-            mermaid_mode,
-            show_images,
-            theme,
-        ),
-        TranscriptItem::SkillInvocation { name, content } => render_skill_box_card(
-            name,
-            content,
-            app.item_expanded(index),
-            &expand_hint,
-            pad,
-            width_usize,
-            code_indent,
-            hyperlinks,
-            show_images,
-            theme,
-        ),
+        } => {
+            if app.ui_settings.tidy_enabled && app.ui_settings.tidy.frame_messages {
+                render_tidy_summary_card(
+                    "compaction",
+                    &format!(
+                        "Compacted from {} tokens",
+                        format_with_commas(*tokens_before)
+                    ),
+                    &format!(
+                        "**Compacted from {} tokens**\n\n{summary}",
+                        format_with_commas(*tokens_before)
+                    ),
+                    app.item_expanded(index),
+                    app,
+                    &presentation::PresentationRenderCtx {
+                        pad,
+                        width: width_usize,
+                        expand_hint: &expand_hint,
+                        code_indent,
+                        hyperlinks,
+                        mermaid_mode,
+                        show_images,
+                        animation_frame: app.animation_frame,
+                        preferences: app.ui_settings.presentation_preferences(),
+                        theme,
+                    },
+                )
+            } else {
+                render_custom_box_card(
+                    "[compaction]",
+                    &format!(
+                        "Compacted from {} tokens",
+                        format_with_commas(*tokens_before)
+                    ),
+                    Some(&format!(
+                        "**Compacted from {} tokens**\n\n{summary}",
+                        format_with_commas(*tokens_before)
+                    )),
+                    app.item_expanded(index),
+                    &expand_hint,
+                    pad,
+                    width_usize,
+                    code_indent,
+                    hyperlinks,
+                    mermaid_mode,
+                    show_images,
+                    theme,
+                )
+            }
+        }
+        TranscriptItem::BranchSummary { summary } => {
+            if app.ui_settings.tidy_enabled && app.ui_settings.tidy.frame_messages {
+                render_tidy_summary_card(
+                    "branch",
+                    "Branch summary",
+                    &format!("**Branch Summary**\n\n{summary}"),
+                    app.item_expanded(index),
+                    app,
+                    &presentation::PresentationRenderCtx {
+                        pad,
+                        width: width_usize,
+                        expand_hint: &expand_hint,
+                        code_indent,
+                        hyperlinks,
+                        mermaid_mode,
+                        show_images,
+                        animation_frame: app.animation_frame,
+                        preferences: app.ui_settings.presentation_preferences(),
+                        theme,
+                    },
+                )
+            } else {
+                render_custom_box_card(
+                    "[branch]",
+                    "Branch summary",
+                    Some(&format!("**Branch Summary**\n\n{summary}")),
+                    app.item_expanded(index),
+                    &expand_hint,
+                    pad,
+                    width_usize,
+                    code_indent,
+                    hyperlinks,
+                    mermaid_mode,
+                    show_images,
+                    theme,
+                )
+            }
+        }
+        TranscriptItem::SkillInvocation { name, content } => {
+            if app.ui_settings.tidy_enabled && app.ui_settings.tidy.frame_messages {
+                render_tidy_summary_card(
+                    "skill",
+                    name,
+                    content,
+                    app.item_expanded(index),
+                    app,
+                    &presentation::PresentationRenderCtx {
+                        pad,
+                        width: width_usize,
+                        expand_hint: &expand_hint,
+                        code_indent,
+                        hyperlinks,
+                        mermaid_mode,
+                        show_images,
+                        animation_frame: app.animation_frame,
+                        preferences: app.ui_settings.presentation_preferences(),
+                        theme,
+                    },
+                )
+            } else {
+                render_skill_box_card(
+                    name,
+                    content,
+                    app.item_expanded(index),
+                    &expand_hint,
+                    pad,
+                    width_usize,
+                    code_indent,
+                    hyperlinks,
+                    show_images,
+                    theme,
+                )
+            }
+        }
         TranscriptItem::Custom {
             entry,
             fallback,
@@ -1900,6 +2122,36 @@ pub(in crate::tui) fn render_rich_transcript_item(
                 .get("customType")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("custom");
+            if app.presenters.has_message_presenter(custom_type) {
+                let preferences = app.ui_settings.presentation_preferences();
+                let pres_ctx = pi_plugin::MessagePresentationContext {
+                    custom_type,
+                    entry,
+                    fallback,
+                    expanded: app.item_expanded(index),
+                    expand_hint: &expand_hint,
+                    width: width_usize,
+                    activities: &app.activities,
+                    preferences,
+                };
+                if let Some(doc) = app.presenters.present_custom_message(&pres_ctx) {
+                    return presentation::render_presentation(
+                        &doc,
+                        &presentation::PresentationRenderCtx {
+                            pad,
+                            width: width_usize,
+                            expand_hint: &expand_hint,
+                            code_indent,
+                            hyperlinks,
+                            mermaid_mode,
+                            show_images,
+                            animation_frame: app.animation_frame,
+                            preferences,
+                            theme,
+                        },
+                    );
+                }
+            }
             let body = fallback
                 .strip_prefix(&format!("[{custom_type}]\n"))
                 .unwrap_or(fallback);
@@ -2105,6 +2357,54 @@ fn render_assistant_with_thinking(
         links,
         images,
     }
+}
+
+fn render_tidy_summary_card(
+    title: &str,
+    collapsed_summary: &str,
+    expanded_markdown: &str,
+    expanded: bool,
+    app: &App,
+    ctx: &presentation::PresentationRenderCtx<'_>,
+) -> RenderedTranscriptItem {
+    let border_color =
+        pi_plugin::StyleColor::slot("tidy.border.message", pi_plugin::SemanticColor::BorderMuted);
+    let frame = match app.ui_settings.tidy.style {
+        pi_settings::TidyStyleSetting::Rounded => pi_plugin::FrameStyle::Bordered {
+            title: Some(title.to_string()),
+            color: border_color,
+        },
+        pi_settings::TidyStyleSetting::Rail => pi_plugin::FrameStyle::Rail {
+            color: border_color,
+        },
+    };
+    let mut header_spans = vec![pi_plugin::ViewSpan::styled(
+        collapsed_summary.to_string(),
+        pi_plugin::ViewStyle::semantic(pi_plugin::SemanticColor::CustomMessageText),
+    )];
+    if !expanded {
+        header_spans.push(pi_plugin::ViewSpan::styled(
+            format!(" ({} to expand)", ctx.expand_hint),
+            pi_plugin::ViewStyle::semantic(pi_plugin::SemanticColor::Dim),
+        ));
+    }
+    let body = if expanded {
+        vec![pi_plugin::ViewBlock::Markdown {
+            text: expanded_markdown.to_string(),
+            max_lines: None,
+        }]
+    } else {
+        Vec::new()
+    };
+    let doc = pi_plugin::Presentation {
+        frame,
+        icon: None,
+        header: pi_plugin::ViewLine::new(header_spans),
+        body,
+        footer: None,
+        collapsible: true,
+    };
+    presentation::render_presentation(&doc, ctx)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2374,8 +2674,25 @@ pub(in crate::tui) fn transcript_item_lines(
             );
             lines.extend(rendered.lines);
         }
-        TranscriptItem::Notice(text) | TranscriptItem::Custom { fallback: text, .. } => {
+        TranscriptItem::Notice(text)
+        | TranscriptItem::Custom {
+            fallback: text,
+            message: false,
+            ..
+        } => {
             push_plain_text(&mut lines, text, " ");
+            for line in &mut lines {
+                for span in &mut line.spans {
+                    span.style = theme.fg(theme::FgToken::Dim);
+                }
+            }
+        }
+        TranscriptItem::Custom {
+            fallback,
+            message: true,
+            ..
+        } => {
+            push_plain_text(&mut lines, fallback, " ");
             for line in &mut lines {
                 for span in &mut line.spans {
                     span.style = theme.fg(theme::FgToken::Dim);
@@ -2409,32 +2726,78 @@ pub(in crate::tui) fn transcript_item_lines(
             lines.extend(rendered.lines);
         }
         TranscriptItem::Tool {
+            id,
             name,
             detail,
             input,
             output,
             render_result,
             state,
-            ..
         } => {
             let parsed_args = input
                 .as_deref()
                 .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
                 .unwrap_or_else(|| serde_json::json!({}));
+            let presenters = pi_coding::builtin_tool_presenters();
+            if presenters.has_tool_presenter(name) {
+                let empty_activities = pi_plugin::EmptyActivityLookup;
+                let preferences = pi_plugin::PresentationPreferences::default();
+                let pres_ctx = pi_plugin::ToolPresentationContext {
+                    tool_call_id: id,
+                    tool_name: name,
+                    args: &parsed_args,
+                    fallback_detail: detail.as_deref(),
+                    fallback_output: output.as_deref(),
+                    render_result: render_result.as_ref(),
+                    preview: None,
+                    is_pending: matches!(state, ToolState::Pending),
+                    is_running: matches!(state, ToolState::Running),
+                    is_error: matches!(state, ToolState::Failed(_)),
+                    error_message: match state {
+                        ToolState::Failed(msg) => Some(msg.as_str()),
+                        _ => None,
+                    },
+                    duration_ms: render_result
+                        .as_ref()
+                        .and_then(|r| r.get("durationMs"))
+                        .and_then(serde_json::Value::as_f64),
+                    cwd: ".",
+                    expanded: tools_expanded,
+                    expand_hint: "ctrl+o",
+                    width: 80,
+                    activities: &empty_activities,
+                    preferences,
+                };
+                if let Some(doc) = presenters.present_tool(&pres_ctx) {
+                    let rendered = presentation::render_presentation(
+                        &doc,
+                        &presentation::PresentationRenderCtx {
+                            pad: 1,
+                            width: 80,
+                            expand_hint: "ctrl+o",
+                            code_indent: "  ",
+                            hyperlinks: false,
+                            mermaid_mode: pi_settings::MermaidModeSetting::Off,
+                            show_images: false,
+                            animation_frame,
+                            preferences,
+                            theme: &theme,
+                        },
+                    );
+                    lines.extend(rendered.lines);
+                    return lines;
+                }
+            }
             let card = tool_renderers::render_tool_card(tool_renderers::ToolRenderInput {
                 name,
                 args: &parsed_args,
-                fallback_detail: detail.as_deref(),
                 fallback_output: output.as_deref(),
                 render_result: render_result.as_ref(),
-                edit_preview: None,
                 state,
                 expanded: tools_expanded,
                 expand_key_hint: "ctrl+o",
-                cwd: ".",
                 output_pad: 1,
                 max_width: None,
-                elapsed_ms: None,
                 theme: &theme,
             });
             lines.extend(card.lines);
@@ -2580,6 +2943,18 @@ pub(in crate::tui) fn working_status_line(
     Line::from(spans)
 }
 
+fn working_status_line_for_app(app: &App, theme: &theme::Theme, pad: usize) -> Line<'static> {
+    let mut line = working_status_line(theme, app.animation_frame, pad);
+    if let Some(summary) = app.activities.active_border_summary(2) {
+        let word = summary.kind_word();
+        line.spans.push(Span::styled(
+            format!(" · {} {word} ({})", summary.count, summary.detail),
+            theme.fg(theme::FgToken::Dim),
+        ));
+    }
+    line
+}
+
 pub(in crate::tui) fn format_elapsed_compact(elapsed_seconds: u64) -> String {
     if elapsed_seconds < 60 {
         return format!("{elapsed_seconds}s");
@@ -2716,6 +3091,9 @@ fn draw_extension_layout(frame: &mut ratatui::Frame<'_>, app: &App, palette: UiP
     );
     let composer_cursor = if ui.height(P::Editor, frame.area().height) > 0 {
         ui.draw_regions(frame, P::Editor, areas.composer);
+        // Extension-provided editors (e.g. Starline CustomEditor) render through P::Editor rather
+        // than draw_composer_with_cursor; apply the same wide-CJK trailing-cell rewrite guard.
+        force_update_non_trailing_cells(frame.buffer_mut(), areas.composer);
         None
     } else {
         draw_composer_with_cursor(frame, areas.composer, app, palette)

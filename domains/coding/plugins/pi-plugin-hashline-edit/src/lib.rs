@@ -5,10 +5,13 @@ use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use pi_core::{PluginId, ToolCallId, ToolResult, ToolSpec};
-use pi_plugin::{Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
+use pi_plugin::{
+    Plugin, Presentation, RegisterContext, Tool, ToolContext, ToolError, ToolPresentationContext,
+    ToolPresenter, ToolUpdateSink,
+};
 use pi_tool_support::{
     ContextDiff, LineEditSpan, MAX_WRITE_BYTES, execution, generate_windowed_line_diff,
-    hashline_tag, invalid, json_value, raw_json, require_str, resolve_to_cwd,
+    hashline_tag, invalid, json_value, raw_json, require_str, require_tool_cwd, resolve_to_cwd,
     snapshot_and_atomic_replace, spec,
 };
 use regex::Regex;
@@ -17,6 +20,21 @@ use serde_json::{Value, json, value::RawValue};
 
 pub struct HashlineEditPlugin;
 pub struct HashlineEditTool;
+pub struct HashlineEditPresenter;
+
+impl ToolPresenter for HashlineEditPresenter {
+    fn matches_tool(&self, tool_name: &str) -> bool {
+        tool_name == "hashline_edit"
+    }
+
+    fn present_tool(
+        &self,
+        ctx: &ToolPresentationContext<'_>,
+        _next: &dyn Fn() -> Option<Presentation>,
+    ) -> Option<Presentation> {
+        Some(pi_tool_support::presentation::present_edit_tool(ctx))
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -57,7 +75,9 @@ impl Plugin for HashlineEditPlugin {
         PluginId::new("hashline-edit-tool")
     }
     fn register(&self, c: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
-        c.register_tool(Arc::new(HashlineEditTool))
+        c.register_tool(Arc::new(HashlineEditTool))?;
+        c.register_tool_presenter(Arc::new(HashlineEditPresenter));
+        Ok(())
     }
 }
 
@@ -95,7 +115,8 @@ impl Tool for HashlineEditTool {
         if edits.is_empty() {
             return Err(invalid("no edits provided"));
         }
-        let path = resolve_to_cwd(context.cwd(), requested)?;
+        let cwd = require_tool_cwd(&context)?;
+        let path = resolve_to_cwd(&cwd, requested)?;
         let metadata = tokio::fs::symlink_metadata(&path)
             .await
             .map_err(|e| execution(e.to_string()))?;
@@ -398,7 +419,7 @@ mod tests {
         let (updates, _) = ToolUpdateSink::channel();
         let result = HashlineEditTool
             .execute(
-                ToolContext::standalone(d.path().into(), signal),
+                pi_tool_support::standalone_tool_context(d.path(), signal),
                 ToolCallId::new("1"),
                 raw_json(json!({"path":"a","edits":[{"op":"replace","pos":a,"lines":"ONE"},{"op":"append","pos":c,"lines":["four"]}]})),
                 updates,
@@ -433,7 +454,7 @@ mod tests {
         let (updates, _) = ToolUpdateSink::channel();
         let error = HashlineEditTool
             .execute(
-                ToolContext::standalone(directory.path().into(), signal),
+                pi_tool_support::standalone_tool_context(directory.path(), signal),
                 ToolCallId::new("stale"),
                 raw_json(json!({"path":"stale.txt","edits":[{"op":"replace","pos":stale,"lines":"ONE"}]})),
                 updates,

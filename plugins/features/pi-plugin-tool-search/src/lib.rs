@@ -15,7 +15,11 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use pi_core::{PluginId, ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
-use pi_plugin::{Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
+use pi_plugin::{
+    FrameStyle, Plugin, Presentation, PresentationDensity, PresentationIconSet, RegisterContext,
+    SemanticColor, StyleColor, Tool, ToolContext, ToolError, ToolPresentationContext,
+    ToolPresenter, ToolUpdateSink, ViewBlock, ViewLine, ViewSpan, ViewStyle,
+};
 use serde_json::{Value, json, value::RawValue};
 
 pub const TOOL_SEARCH_TOOL_NAME: &str = "tool_search";
@@ -26,6 +30,149 @@ pub const TOOL_SEARCH_DESCRIPTION: &str = "# Tool discovery\n\nSearches over def
 #[derive(Debug, Default)]
 pub struct ToolSearchPlugin;
 
+/// First-party [`ToolPresenter`] for `tool_search` discovery calls.
+pub struct ToolSearchPresenter;
+
+impl ToolPresenter for ToolSearchPresenter {
+    fn matches_tool(&self, tool_name: &str) -> bool {
+        tool_name == TOOL_SEARCH_TOOL_NAME
+    }
+
+    fn present_tool(
+        &self,
+        ctx: &ToolPresentationContext<'_>,
+        _next: &dyn Fn() -> Option<Presentation>,
+    ) -> Option<Presentation> {
+        let ascii = ctx.preferences.icon_set == PresentationIconSet::Ascii;
+        let compact = ctx.preferences.density == PresentationDensity::Compact;
+        let sep = if ascii { " | " } else { " · " };
+        let query = ctx
+            .args
+            .get("query")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+
+        let mut header_spans = vec![
+            ViewSpan::styled(
+                TOOL_SEARCH_TOOL_NAME,
+                ViewStyle::slot("tool.title", SemanticColor::ToolTitle).bold(),
+            ),
+            ViewSpan::raw(" "),
+            ViewSpan::styled(
+                format!("\"{query}\""),
+                ViewStyle::slot("tool.pattern", SemanticColor::Accent),
+            ),
+        ];
+        if let Some(limit) = ctx.args.get("limit").and_then(Value::as_u64) {
+            header_spans.push(ViewSpan::styled(
+                format!(" (limit {limit})"),
+                ViewStyle::semantic(SemanticColor::Dim),
+            ));
+        }
+
+        let loaded: Vec<&str> = ctx
+            .details()
+            .and_then(|d| d.get("loaded"))
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        if !ctx.is_partial() && !ctx.is_error {
+            let word = if loaded.len() == 1 { "tool" } else { "tools" };
+            header_spans.push(ViewSpan::styled(
+                format!("{sep}{} {word}", loaded.len()),
+                ViewStyle::semantic(SemanticColor::Muted),
+            ));
+        }
+
+        let mut body = Vec::new();
+        if ctx.is_error {
+            let err = extract_result_text(ctx);
+            let msg = if err.trim().is_empty() {
+                ctx.error_message.unwrap_or("Search failed")
+            } else {
+                err.trim()
+            };
+            body.push(ViewBlock::Line(ViewLine::default()));
+            body.push(ViewBlock::Paragraph {
+                text: msg.to_string(),
+                style: ViewStyle::semantic(SemanticColor::Error),
+                max_lines: None,
+                tail: false,
+            });
+        } else if ctx.expanded {
+            let output = extract_result_text(ctx);
+            if !output.trim().is_empty() {
+                body.push(ViewBlock::Line(ViewLine::default()));
+                body.push(ViewBlock::Paragraph {
+                    text: output.trim().to_string(),
+                    style: ViewStyle::semantic(SemanticColor::ToolOutput),
+                    max_lines: None,
+                    tail: false,
+                });
+            }
+        } else if !loaded.is_empty() {
+            let max_show = if compact { 4 } else { 8 };
+            let mut summary = loaded
+                .iter()
+                .take(max_show)
+                .copied()
+                .collect::<Vec<_>>()
+                .join(", ");
+            if loaded.len() > max_show {
+                summary.push_str(&format!(" (+{} more)", loaded.len() - max_show));
+            }
+            body.push(ViewBlock::Line(ViewLine::default()));
+            body.push(ViewBlock::Line(ViewLine::new(vec![
+                ViewSpan::styled("loaded ", ViewStyle::semantic(SemanticColor::Dim)),
+                ViewSpan::styled(summary, ViewStyle::semantic(SemanticColor::ToolOutput)),
+            ])));
+        } else if !ctx.is_partial() {
+            body.push(ViewBlock::Line(ViewLine::default()));
+            body.push(ViewBlock::Line(ViewLine::new(vec![ViewSpan::styled(
+                "No matching tools found.",
+                ViewStyle::semantic(SemanticColor::Dim),
+            )])));
+        }
+
+        let bg = if ctx.is_partial() {
+            SemanticColor::ToolPendingBg
+        } else if ctx.is_error {
+            SemanticColor::ToolErrorBg
+        } else {
+            SemanticColor::ToolSuccessBg
+        };
+        Some(Presentation {
+            frame: FrameStyle::Boxed {
+                bg: Some(StyleColor::semantic(bg)),
+            },
+            icon: None,
+            header: ViewLine::new(header_spans),
+            body,
+            footer: None,
+            collapsible: true,
+        })
+    }
+}
+
+fn extract_result_text(ctx: &ToolPresentationContext<'_>) -> String {
+    if let Some(res) = ctx.render_result
+        && let Some(blocks) = res.get("content").and_then(Value::as_array)
+    {
+        let texts: Vec<&str> = blocks
+            .iter()
+            .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .collect();
+        if !texts.is_empty() {
+            return texts.join("\n").replace('\r', "");
+        }
+    }
+    ctx.fallback_output
+        .map(|s| s.replace('\r', ""))
+        .unwrap_or_default()
+}
+
 #[pi_plugin::plugin]
 impl Plugin for ToolSearchPlugin {
     fn id(&self) -> PluginId {
@@ -33,7 +180,9 @@ impl Plugin for ToolSearchPlugin {
     }
 
     fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
-        context.register_tool(tool_search_tool())
+        context.register_tool(tool_search_tool())?;
+        context.register_tool_presenter(Arc::new(ToolSearchPresenter));
+        Ok(())
     }
 }
 

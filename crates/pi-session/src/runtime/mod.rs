@@ -19,11 +19,10 @@ mod recovery;
 mod run;
 mod selection_intent;
 mod shell;
-mod shell_executor;
 mod views;
 pub use observers::{SessionEventObserver, SessionEventObserverGuard};
 pub use options::*;
-pub use shell_executor::SessionShellExecutor;
+pub use shell::SessionShellExecutor;
 pub use views::{SessionCatalog, SessionHistory};
 
 use activity::SessionActivity;
@@ -53,6 +52,7 @@ pub struct ShellExecutionOptions {
     /// Optional caller correlation ID (used by Pi RPC bash events).
     pub id: Option<String>,
     pub exclude_from_context: bool,
+    pub cwd: Option<PathBuf>,
     pub timeout: Option<std::time::Duration>,
     pub shell_path: Option<PathBuf>,
 }
@@ -62,6 +62,7 @@ impl Default for ShellExecutionOptions {
         Self {
             id: None,
             exclude_from_context: false,
+            cwd: None,
             timeout: Some(DEFAULT_TIMEOUT),
             shell_path: None,
         }
@@ -293,6 +294,14 @@ impl AgentSession {
     /// Returns the authoritative frontend state at its current revision.
     pub fn snapshot(&self) -> crate::AgentSessionSnapshot {
         self.events.snapshot()
+    }
+
+    pub(crate) fn publish_activity(&self, activity: pi_plugin::ActivitySnapshot) {
+        self.events.publish_activity(activity);
+    }
+
+    pub(crate) fn clear_activity(&self, id: pi_plugin::ActivityId) {
+        self.events.clear_activity(id);
     }
 
     /// Returns product-level idleness without cloning the frontend snapshot.

@@ -137,12 +137,11 @@ impl Fixture {
                     headers: BTreeMap::new(),
                     sampling_params: BTreeMap::new(),
                     session_id: Some(session_id.into()),
+                    service_tier: None,
+                    thinking_display: None,
+                    metadata_user_id: None,
                 },
-                ProviderCallContext::without_plugins(
-                    self.directory.path(),
-                    "helper-gateway".into(),
-                    "test-model".into(),
-                ),
+                ProviderCallContext::without_plugins("helper-gateway".into(), "test-model".into()),
                 signal,
             )
             .await

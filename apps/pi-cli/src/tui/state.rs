@@ -22,8 +22,8 @@ use super::components::{ComposerInput, SelectionList};
 use super::layout_cache::TranscriptLayoutCache;
 use super::message::AppMessage;
 use super::session_catalog::{
-    SessionChoice, SessionEntryChoice, discover_session_choices,
-    discover_session_choices_with_scope, session_entry_choices,
+    SessionChoice, SessionEntryChoice, discover_session_choices_for_workspace,
+    session_entry_choices,
 };
 use super::terminal::{ScrollInputNormalizer, TerminalAppearance};
 use super::text_selection::ScreenSelection;
@@ -306,6 +306,7 @@ pub(in crate::tui) struct App {
     pub(in crate::tui) registered_plugins: RegisteredPluginInventory,
     pub(in crate::tui) session_choices: Vec<SessionChoice>,
     pub(in crate::tui) session_choices_source: Option<(PathBuf, PathBuf)>,
+    pub(in crate::tui) active_workspace_preset: Option<String>,
     pub(in crate::tui) tree_choices: Vec<SessionEntryChoice>,
     pub(in crate::tui) fork_choices: Vec<SessionEntryChoice>,
     pub(in crate::tui) login_providers: Vec<AuthProviderInfo>,
@@ -336,10 +337,13 @@ pub(in crate::tui) struct App {
     pub(in crate::tui) tools_expanded: bool,
     pub(in crate::tui) hide_thinking_block: bool,
     pub(in crate::tui) item_expanded_overrides: HashMap<usize, bool>,
+    pub(in crate::tui) expanded_tool_groups: std::collections::HashSet<String>,
     pub(in crate::tui) overrides_revision: u64,
     pub(in crate::tui) tool_edit_previews: HashMap<ToolCallId, ToolEditPreviewEntry>,
     pub(in crate::tui) pending_edit_preview_jobs: Vec<EditPreviewJob>,
     pub(in crate::tui) async_edit_previews: bool,
+    pub(in crate::tui) presenters: Arc<pi_plugin::PresentationRegistry>,
+    pub(in crate::tui) activities: super::presentation::ActivityState,
     pub(in crate::tui) agent_dir: Option<PathBuf>,
     pub(in crate::tui) theme_override: Option<Arc<theme::Theme>>,
     pub(in crate::tui) theme_file_stamp: Option<theme::ThemeFileStamp>,
@@ -377,6 +381,8 @@ pub(in crate::tui) struct App {
 impl App {
     pub(in crate::tui) fn new(session: &AgentSession, snapshot: &AgentSessionSnapshot) -> Self {
         let mut transcript = Vec::new();
+        let presenters = session.catalog().presenters();
+        let activities = super::presentation::ActivityState::from_snapshots(&snapshot.activities);
         let mut session_tokens = 0;
         let mut session_usage = pi_core::Usage::default();
         let mut latest_cache_hit_rate = None;
@@ -465,16 +471,17 @@ impl App {
             && snapshot.agent.pending_tool_calls.is_empty()
             && bash_line.is_none()
             && !compacting;
-        let session_choices_source = Some((
-            session.history().path().to_path_buf(),
-            session.catalog().cwd().to_path_buf(),
-        ));
+        let cwd_path = super::session_cwd(session);
+        let (active_workspace_preset, _) = pi_coding::parse_workspace_preset_metadata(
+            session.history().header().metadata.as_deref(),
+        );
+        let session_choices_source =
+            Some((session.history().path().to_path_buf(), cwd_path.clone()));
         let (tree_choices, fork_choices) = session_entry_choices(session);
         let input_history = InputHistory::from_transcript(&transcript);
         let registered_plugins =
             RegisteredPluginInventory::from_runtime(session.runtime_inventory());
-        let cwd_path = session.catalog().cwd();
-        let git_branch = footer::detect_git_branch(cwd_path);
+        let git_branch = footer::detect_git_branch(&cwd_path);
         Self {
             extension_surface: extensions::ExtensionSurface::default(),
             transcript,
@@ -490,6 +497,7 @@ impl App {
             registered_plugins,
             session_choices: Vec::new(),
             session_choices_source,
+            active_workspace_preset,
             tree_choices,
             fork_choices,
             login_providers: Vec::new(),
@@ -520,10 +528,13 @@ impl App {
             tools_expanded: false,
             hide_thinking_block: false,
             item_expanded_overrides: HashMap::new(),
+            expanded_tool_groups: std::collections::HashSet::new(),
             overrides_revision: 0,
             tool_edit_previews: HashMap::new(),
             pending_edit_preview_jobs: Vec::new(),
             async_edit_previews: false,
+            presenters,
+            activities,
             agent_dir: None,
             theme_override: None,
             theme_file_stamp: None,
@@ -816,6 +827,13 @@ impl App {
             .unwrap_or(self.tools_expanded)
     }
 
+    pub(crate) fn toggle_tool_group(&mut self, group_key: &str) {
+        if !self.expanded_tool_groups.remove(group_key) {
+            self.expanded_tool_groups.insert(group_key.to_string());
+        }
+        self.overrides_revision = self.overrides_revision.wrapping_add(1);
+    }
+
     pub(crate) fn thinking_hidden(&self, index: usize) -> bool {
         self.item_expanded_overrides
             .get(&index)
@@ -840,6 +858,20 @@ impl App {
             | TranscriptItem::CompactionSummary { .. }
             | TranscriptItem::BranchSummary { .. }
             | TranscriptItem::SkillInvocation { .. } => !self.item_expanded(index),
+            TranscriptItem::Custom {
+                entry,
+                message: true,
+                ..
+            } if self.presenters.is_custom_message_collapsible(
+                entry
+                    .get("customType")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(""),
+                entry,
+            ) =>
+            {
+                !self.item_expanded(index)
+            }
             _ => return false,
         };
         self.item_expanded_overrides.insert(index, next);
@@ -988,13 +1020,23 @@ impl App {
         if let Some((path, cwd)) = self.session_choices_source.clone()
             && self.session_choices.is_empty()
         {
-            self.session_choices = discover_session_choices(&path, &cwd);
+            self.session_choices = discover_session_choices_for_workspace(
+                &path,
+                &cwd,
+                self.active_workspace_preset.as_deref(),
+                false,
+            );
         }
     }
 
     pub(in crate::tui) fn refresh_session_choices(&mut self, all_folders: bool) {
         if let Some((path, cwd)) = self.session_choices_source.clone() {
-            self.session_choices = discover_session_choices_with_scope(&path, &cwd, all_folders);
+            self.session_choices = discover_session_choices_for_workspace(
+                &path,
+                &cwd,
+                self.active_workspace_preset.as_deref(),
+                all_folders,
+            );
         }
     }
 
@@ -1016,6 +1058,7 @@ impl App {
         }
         self.is_running = snapshot.agent.is_running;
         self.compacting = snapshot.compaction.is_some();
+        self.activities.sync_from_snapshot(&snapshot.activities);
         if !self.is_running {
             self.awaiting_assistant = false;
             self.working_started_at = None;
@@ -1025,6 +1068,7 @@ impl App {
     pub(in crate::tui) fn clear_transcript(&mut self) {
         self.transcript.clear();
         self.item_expanded_overrides.clear();
+        self.expanded_tool_groups.clear();
         self.tool_edit_previews.clear();
         self.pending_edit_preview_jobs.clear();
         self.overrides_revision = self.overrides_revision.wrapping_add(1);
@@ -1076,6 +1120,8 @@ impl App {
         self.screen_selection.is_none()
             && (self.working_started_at.is_some()
                 || self.awaiting_assistant
+                || self.activities.has_spinning()
+                || self.extension_surface.has_spinning_presentation()
                 || self
                     .login_dialog
                     .as_ref()
@@ -1148,13 +1194,19 @@ impl App {
                 self.status = error_message.unwrap_or_else(|| "Compaction complete".to_string());
             }
             AgentSessionEvent::EntryAppended { entry, .. } => {
-                if matches!(
+                let is_custom_role_message = matches!(
                     entry.entry.as_ref(),
-                    SessionEntry::Custom(_)
-                        | SessionEntry::CustomMessage(_)
-                        | SessionEntry::Compaction(_)
-                        | SessionEntry::BranchSummary(_)
-                ) {
+                    SessionEntry::Message(msg) if msg.message.role() == "custom"
+                );
+                if is_custom_role_message
+                    || matches!(
+                        entry.entry.as_ref(),
+                        SessionEntry::Custom(_)
+                            | SessionEntry::CustomMessage(_)
+                            | SessionEntry::Compaction(_)
+                            | SessionEntry::BranchSummary(_)
+                    )
+                {
                     push_history_record(&mut self.transcript, &entry);
                 }
                 if let SessionEntry::Message(msg_entry) = entry.entry.as_ref() {
@@ -1259,6 +1311,12 @@ impl App {
             AgentSessionEvent::PluginNotice { message, .. } => {
                 self.status.clone_from(&message);
                 self.transcript.push(TranscriptItem::Notice(message));
+            }
+            AgentSessionEvent::ActivityUpdated { activity } => {
+                self.activities.upsert(activity);
+            }
+            AgentSessionEvent::ActivityRemoved { id } => {
+                self.activities.remove(&id);
             }
             _ => {}
         }
@@ -1562,8 +1620,23 @@ pub(in crate::tui) fn app_for_session(
     app.agent_dir = Some(agent_dir.to_path_buf());
     app.appearance.set(terminal_appearance);
     app.keybindings = keybindings::KeybindingsManager::load(Some(agent_dir));
-    app.ui_settings =
-        settings_view::UiSettingsState::load(agent_dir, session.catalog().cwd(), project_trusted);
+    let cwd = super::session_cwd(session);
+    let (workspace_preset, _) =
+        pi_coding::parse_workspace_preset_metadata(session.history().header().metadata.as_deref());
+    app.ui_settings = settings_view::UiSettingsState::load_with_preset(
+        agent_dir,
+        &cwd,
+        project_trusted,
+        workspace_preset.as_deref(),
+    );
+    if !session
+        .catalog()
+        .plugin_order()
+        .iter()
+        .any(|id| id.as_str() == "tidy")
+    {
+        app.ui_settings.tidy_enabled = false;
+    }
     app.hide_thinking_block = app.ui_settings.hide_thinking_block;
     app.fullscreen = matches!(
         app.ui_settings.tui_mode,

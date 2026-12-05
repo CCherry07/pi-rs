@@ -449,6 +449,7 @@ pub(super) fn handle_trust_prompt_key(
 pub(super) fn set_tools_expanded(app: &mut App, expanded: bool) {
     app.tools_expanded = expanded;
     app.item_expanded_overrides.clear();
+    app.expanded_tool_groups.clear();
     app.overrides_revision = app.overrides_revision.wrapping_add(1);
 }
 
@@ -740,10 +741,16 @@ pub(super) fn handle_copy_shortcut(
 }
 
 fn copy_screen_text(app: &mut App, clipboard: &mut impl ClipboardWriter, text: &str) {
-    match clipboard.set_text(text) {
+    let cleaned = if app.ui_settings.tidy_enabled && app.ui_settings.tidy.clean_copy {
+        Some(pi_plugin_tidy::clean_copy_text(text))
+    } else {
+        None
+    };
+    let payload = cleaned.as_deref().unwrap_or(text);
+    match clipboard.set_text(payload) {
         Ok(()) => {
             app.flash("Copied!");
-            app.status = format!("Copied {} characters", text.chars().count());
+            app.status = format!("Copied {} characters", payload.chars().count());
         }
         Err(error) => app.status = format!("Copy failed: {error}"),
     }
@@ -1104,6 +1111,10 @@ fn handle_transcript_click(app: &mut App, column: u16, row: u16) {
             open_url_in_browser(&link.url);
             return;
         }
+        if let Some(group_key) = block.tool_group_key.clone() {
+            app.toggle_tool_group(&group_key);
+            return;
+        }
         if let Some(index) = block.transcript_index {
             app.toggle_item_expansion(index);
         }
@@ -1221,10 +1232,11 @@ pub(super) fn submit_editor(
         return;
     }
     if input == "/trust" {
-        match project_trust.manual_options(session.catalog().cwd()) {
+        let cwd = super::session_cwd(session);
+        match project_trust.manual_options(&cwd) {
             Ok(options) => {
                 app.trust_prompt = Some(TrustPromptState {
-                    cwd: session.catalog().cwd().to_path_buf(),
+                    cwd,
                     options,
                     selected: 0,
                     response: None,

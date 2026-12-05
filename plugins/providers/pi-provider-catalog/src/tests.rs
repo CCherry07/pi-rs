@@ -481,7 +481,7 @@ async fn custom_radius_oauth_provider_refreshes_catalog_over_http_without_disk()
             }),
             &config,
         )
-        .provider_plugin(models)
+        .provider(models)
         .build()
         .unwrap();
 

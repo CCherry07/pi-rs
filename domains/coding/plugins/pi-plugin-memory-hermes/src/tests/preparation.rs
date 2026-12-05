@@ -2,8 +2,8 @@ use super::*;
 use pi_plugin::{Plugin, PrepareContext};
 
 fn context(root: &Path) -> PrepareContext {
-    PrepareContext::new(
-        pi_core::WorkspaceSpec::from_cwd(root).snapshot(),
+    pi_workspace::coding_prepare_context(
+        pi_workspace::WorkspaceSpec::from_cwd(root).snapshot(),
         root.join("agent"),
         false,
     )
@@ -194,8 +194,8 @@ fn factory_uses_workspace_cwd_and_explicit_project_trust() {
     let project = root.path().join("project");
     std::fs::create_dir_all(project.join(".git")).unwrap();
     let context = |trusted| {
-        PrepareContext::new(
-            pi_core::WorkspaceSpec::from_cwd(&project).snapshot(),
+        pi_workspace::coding_prepare_context(
+            pi_workspace::WorkspaceSpec::from_cwd(&project).snapshot(),
             root.path().join("agent"),
             trusted,
         )
@@ -232,9 +232,15 @@ async fn ordinary_runtime_factory_reloads_policy_and_retains_the_previous_genera
         r#"{"providers":{"hermes":{"memoryCharLimit":80}}}"#,
     );
     let runtime = pi_runtime::PiRuntime::builder()
-        .workspace(pi_core::WorkspaceSpec::from_cwd(root.path()).snapshot())
-        .provider_plugin(ScriptedProviderPlugin::scripted([]))
-        .prepare_plugin::<HermesMemoryPlugin>(root.path().join("agent"), false, Default::default())
+        .env(pi_workspace::coding_environment(
+            pi_workspace::WorkspaceSpec::from_cwd(root.path()).snapshot(),
+            Some(pi_workspace::CodingHostContext::new(
+                root.path().join("agent"),
+                false,
+            )),
+        ))
+        .provider(ScriptedProviderPlugin::scripted([]))
+        .prepare_plugin::<HermesMemoryPlugin>(Default::default())
         .build()
         .unwrap();
     let execute = || {
@@ -247,7 +253,7 @@ async fn ordinary_runtime_factory_reloads_policy_and_retains_the_previous_genera
         let cwd = root.path().to_path_buf();
         async move {
             tool.execute(
-                ToolContext::standalone(cwd, AbortHandle::new().1),
+                pi_workspace::standalone_tool_context(cwd, AbortHandle::new().1),
                 ToolCallId::new("prepare-memory"),
                 raw_json(&json!({"action":"add","content":"x".repeat(100)})),
                 ToolUpdateSink::channel().0,

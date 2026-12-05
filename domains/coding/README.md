@@ -16,15 +16,15 @@ callers managing MCP files use `pi_plugin_mcp::McpLibrary` directly.
 
 ```rust
 use pi::CreateSessionOptions;
-use pi_coding::{Config, Pi};
+use pi_coding::{Config, CreateSessionOptionsWorkspaceExt, Pi};
 use pi_plugin::PresentationMode;
 
-let config = Config::new(cwd, agent_dir);
+let config = Config::new(cwd.clone(), agent_dir);
 let pi = Pi::builder(config)
     .presentation_mode(PresentationMode::Rpc)
     .build()?;
 let session = pi.sessions()
-    .create_session(CreateSessionOptions::new(cwd, session_path))
+    .create_session(CreateSessionOptions::jsonl(session_path).with_cwd(cwd)?)
     .await?;
 ```
 
@@ -32,15 +32,19 @@ let session = pi.sessions()
 
 - `host`: product entry points (`Pi`, `Config`) backed by `pi::AgentHarness::from_factory`,
   disk-to-SDK injection (`host::disk_bridge` loading `models.json`, `models-store.json`,
-  `workspace.json`, `~/.codex`, `.pi/mcp.json`, and process env), runtime feature ceilings and
+  `workspaces.json`, `~/.codex`, `.pi/mcp.json`, and process env), runtime feature ceilings and
   `/features`, project trust policy/persistence (`host::trust`), and pure settings-to-domain option
   adapters (`GenerationSettings`).
 - `auth`: locked `auth.json` implementation of `pi::CredentialRepository` (`file_store`),
   JavaScript extension OAuth hooks (`js_oauth`), and Coding settings-aware `check_auth` adapter
   over `pi::providers::catalog`.
+- `workspace/` (`pi-workspace`) & `tool-support/` (`pi-tool-support`): Coding domain value types
+  (`WorkspaceSpec`, `WorkspaceSnapshot`, `CodingHostContext`), Pi v4 `"cwd"` / `"pi-rs.workspace"`
+  codecs, `CodingContextExt`, `SessionHeaderWorkspaceExt`, `CreateSessionOptionsWorkspaceExt`, and
+  filesystem path/diff/mutation helpers shared by Coding tools and hosts.
 - `plugins/` (subcrates): Coding-specific plugins including `pi-plugin-workspace` (`WorkspacePlugin`
-  supporting `<agent_dir>/workspace.json` named presets, trusted `<cwd>/.pi/workspace.json`,
-  `--workspace` / `--add-dir`, `/workspace`, symlink-safe `confineToRoots`, and tiered SDK toolsets),
+  supporting `<agent_dir>/workspaces.json` workspace presets,
+  `--workspace` / `--add-dir`, interactive `/workspace` switching, symlink-safe `confineToRoots`, and tiered SDK toolsets),
   local filesystem/shell tools (`read`, `write`, `edit`, `hashline-edit`, `grep`, `find`, `ls`,
   `bash`, `powershell`), `codemode`, `memory-hermes`, `schedule`, and `session-transfer`.
 - `prompt`: system-prompt section rendering, project context (`AGENTS.md`/`CLAUDE.md`), and
@@ -74,7 +78,10 @@ keeps the current settings. Only edited flags are written, preserving other sett
 project inheritance. The command remains registered when every optional feature is disabled.
 
 Global settings live in `<agent-dir>/settings.json` (normally `~/.pi/agent/settings.json`);
-trusted `<cwd>/.pi/settings.json` overrides individual fields:
+trusted `<cwd>/.pi/settings.json` overrides individual fields for ordinary project sessions.
+When a workspace preset from `<agent-dir>/workspaces.json` is active (whether or not it defines
+an inline `settings` object), `<cwd>/.pi/settings.json` is skipped and only `Global < Workspace`
+is merged as a declarative read-only overlay:
 
 ```json
 {
@@ -128,7 +135,10 @@ new/resumed/forked session and reload. The feature selection is not stored in se
 By default, settings enable `skills`, `promptTemplates`, and `sessionTransfer`.
 `hashline`, `memory`, `subagents`, and `schedule` require explicit enablement through settings.json
 or `/features`. The host ceiling permits them without automatically selecting them.
-New sessions use `read`, `bash`, `edit`, and `write`; use `defaultTools` for optional tools.
+New sessions use `read`, `bash`, `edit`, and `write` as the ordinary base selection; `defaultTools`
+replaces that base selection (`[]` means no base tools), while enabled features independently append
+their default tools unless bounded by `Config::selected_tools` (`--tools`) or `Config::disable_tools`
+(`--no-tools`).
 
 These are **runtime flags, not Cargo features**: dependencies are still compiled.
 They select first-party composition, not a security boundary for explicitly loaded

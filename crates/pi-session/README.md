@@ -29,8 +29,13 @@ through its plugin/session re-exports. Neither change alters serialized v4 or pl
 ## Session entry points
 
 Product hosts create sessions with `MultiSessionManager::create_session(CreateSessionOptions)`
-and open them with `open_session(source, OpenSessionOptions)`. Creation options combine the
-workspace, journal path, optional ID/header metadata, and transient generation overlay. Opening
+and open them with `open_session(source, OpenSessionOptions)`. Creation options choose the
+persistence target (`ephemeral`, `jsonl`, `backend`), optional ID, durable header `metadata`,
+top-level header `wire_fields` (e.g., Pi v4 `"cwd"` supplied by Coding via `pi-workspace`), and
+transient generation overlay. Live session transitions via `PiSession::new_session(NewSessionOptions)`
+delegate storage and header allocation through `SessionGenerationFactory::allocate_new_session`
+(mirroring `SessionJournalBackend`'s externalized port design), while explicit-target replacement
+uses `PiSession::replace_session(CreateSessionOptions)`. Opening
 accepts a path or `SessionSource::Store` for an already-replayed journal. An already-active path
 returns its existing handle; opening options apply only when constructing a new one.
 The Manager owns generation preparation, capability binding, activation, and replacement.
@@ -64,8 +69,8 @@ generation. For this low-level subscription, refresh on lag and ignore events at
 snapshot revision. Historical messages are shared through `Arc<Vec<Message>>`; retaining a snapshot
 preserves completed history while new chunks update the separate stream handle.
 
-`session.catalog()` exposes models, tools, diagnostics, prompt/resource metadata, and workspace
-queries. `session.history()` exposes immutable journal records, context, and branch queries.
+`session.catalog()` exposes models, tools, diagnostics, prompt/resource metadata, and the
+generation-local `Environment` (`env()`). `session.history()` exposes immutable journal records, context, and branch queries.
 Read the current tool selection from `session.snapshot().agent.active_tools` and registered tool
 definitions from `session.catalog().tool_specs()`.
 These concrete views cannot configure, execute, reload, or mutate the journal. Route changes
@@ -168,5 +173,5 @@ Automatic compaction ignores usage checkpoints from before a context edit and pr
 appended or replaced input that has not reached a provider, including when metadata follows it.
 
 Native plugins return `BoundaryResult` from `Plugin::turn_end` or
-`Plugin::agent_before_settle`. `TurnEndEvent::boundary` is populated for sessions. The contract is
-native ABI 26; rebuild native plugins with the current SDK and constructor symbols.
+`Plugin::agent_before_settle`. `TurnEndEvent::boundary` is populated for sessions. The current
+contract is native ABI 40; rebuild native plugins with the current SDK and constructor symbols.

@@ -16,6 +16,7 @@ use pi_session::{
     PreparedSessionGeneration, SessionError, SessionGenerationFactory, SessionGenerationRequest,
 };
 use pi_test_support::{ScriptedProvider, ScriptedProviderPlugin, ScriptedTurn, raw_json_value};
+use pi_workspace::{CreateSessionOptionsWorkspaceExt, WorkspaceSpec, workspace_environment};
 use serde_json::{Value, json};
 
 type RecordedRuntimes = Arc<Mutex<std::collections::HashMap<String, PiRuntime>>>;
@@ -91,7 +92,13 @@ impl SessionGenerationFactory for TestFactory {
         request: SessionGenerationRequest,
     ) -> Result<PreparedSessionGeneration, SessionError> {
         let initial_state = request.initial_state;
-        let cwd = request.cwd;
+        let workspace = pi_workspace::decode_workspace_from_header_parts(
+            request.header_metadata.as_deref(),
+            &request.header_wire_fields,
+        )
+        .map_err(|error| SessionError::Runtime(error.to_string()))?
+        .unwrap_or_else(|| WorkspaceSpec::from_cwd("/"));
+        let cwd = workspace.cwd().to_path_buf();
         let depth = request
             .session_path
             .components()
@@ -109,7 +116,6 @@ impl SessionGenerationFactory for TestFactory {
             .push((depth, provider_plugin.provider()));
         let plugin_context = Arc::new(PiPluginContext::new(
             PresentationMode::Print,
-            false,
             self.binding.clone(),
         ));
         let context_access: Arc<dyn PluginContext> = plugin_context.clone();
@@ -152,9 +158,10 @@ impl SessionGenerationFactory for TestFactory {
         let runtime = request
             .generation_overlay
             .apply_to(PiRuntime::builder())
+            .env(workspace_environment(workspace))
             .plugin_context(context_access)
-            .provider_plugin(provider_plugin)
-            .provider_plugin(TestModelCatalogPlugin)
+            .provider(provider_plugin)
+            .provider(TestModelCatalogPlugin)
             .plugin(subagents)
             .plugin(ReadPlugin)
             .plugin(GrepPlugin)
@@ -165,7 +172,6 @@ impl SessionGenerationFactory for TestFactory {
                 model_id,
                 thinking_level,
                 active_tools,
-                cwd,
                 ..AgentOptions::default()
             })
             .build()?;
@@ -202,7 +208,6 @@ async fn invoke(root: &TestSession, name: &str, input: Value) -> pi_core::ToolRe
         .unwrap_or_else(|| panic!("missing tool {name}"));
     let (_, signal) = pi_core::AbortHandle::new();
     let context = pi_plugin::ToolContext::with_plugin_context(
-        root.cwd(),
         signal,
         pi_plugin::ContextParts::new(session.plugin_context(pi_plugin::PluginContextScope::Base)),
     );
@@ -243,10 +248,11 @@ async fn root(
     let runtimes = Arc::clone(&factory.runtimes);
     let manager = MultiSessionManager::new(factory);
     let root = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
-            directory.path().join("parent.jsonl"),
-        ))
+        .create_session(
+            pi_session::CreateSessionOptions::jsonl(directory.path().join("parent.jsonl"))
+                .with_cwd(directory.path())
+                .unwrap(),
+        )
         .await
         .unwrap();
     (
@@ -394,10 +400,11 @@ async fn native_commands_reject_foreign_agents_and_reload_restores_ownership() {
         .unwrap()
         .to_string();
     let other = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
-            directory.path().join("other.jsonl"),
-        ))
+        .create_session(
+            pi_session::CreateSessionOptions::jsonl(directory.path().join("other.jsonl"))
+                .with_cwd(directory.path())
+                .unwrap(),
+        )
         .await
         .unwrap();
     let error = other
@@ -1359,7 +1366,13 @@ async fn followup_task_preserves_narrowed_child_skills_across_turns_and_restart(
             request: SessionGenerationRequest,
         ) -> Result<PreparedSessionGeneration, SessionError> {
             let initial_state = request.initial_state;
-            let cwd = request.cwd;
+            let workspace = pi_workspace::decode_workspace_from_header_parts(
+                request.header_metadata.as_deref(),
+                &request.header_wire_fields,
+            )
+            .map_err(|error| SessionError::Runtime(error.to_string()))?
+            .unwrap_or_else(|| WorkspaceSpec::from_cwd(&self.agent_dir));
+            let cwd = workspace.cwd().to_path_buf();
             let depth = request
                 .session_path
                 .components()
@@ -1377,7 +1390,6 @@ async fn followup_task_preserves_narrowed_child_skills_across_turns_and_restart(
                 .push((depth, provider_plugin.provider()));
             let plugin_context = Arc::new(PiPluginContext::new(
                 PresentationMode::Print,
-                true,
                 self.binding.clone(),
             ));
             let context_access: Arc<dyn PluginContext> = plugin_context.clone();
@@ -1419,9 +1431,10 @@ async fn followup_task_preserves_narrowed_child_skills_across_turns_and_restart(
             let runtime = request
                 .generation_overlay
                 .apply_to(PiRuntime::builder())
+                .env(workspace_environment(workspace))
                 .plugin_context(context_access)
-                .provider_plugin(provider_plugin)
-                .provider_plugin(TestModelCatalogPlugin)
+                .provider(provider_plugin)
+                .provider(TestModelCatalogPlugin)
                 .plugin(skills)
                 .plugin(subagents)
                 .plugin(ReadPlugin)
@@ -1434,7 +1447,6 @@ async fn followup_task_preserves_narrowed_child_skills_across_turns_and_restart(
                     model_id,
                     thinking_level,
                     active_tools,
-                    cwd,
                     ..AgentOptions::default()
                 })
                 .build()?;
@@ -1497,10 +1509,11 @@ async fn followup_task_preserves_narrowed_child_skills_across_turns_and_restart(
     let manager = MultiSessionManager::new(factory);
     let root = TestSession {
         session: manager
-            .create_session(pi_session::CreateSessionOptions::new(
-                directory.path(),
-                &parent_path,
-            ))
+            .create_session(
+                pi_session::CreateSessionOptions::jsonl(&parent_path)
+                    .with_cwd(directory.path())
+                    .unwrap(),
+            )
             .await
             .unwrap(),
         runtimes,
@@ -1680,10 +1693,11 @@ async fn v2_checkpoints_omit_repeated_profile_bodies_and_read_legacy_v1_checkpoi
     )
     .await;
     let legacy_session = legacy_manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            legacy_dir.path(),
-            &legacy_path,
-        ))
+        .create_session(
+            pi_session::CreateSessionOptions::jsonl(&legacy_path)
+                .with_cwd(legacy_dir.path())
+                .unwrap(),
+        )
         .await
         .unwrap();
     legacy_session

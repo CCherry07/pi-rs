@@ -338,7 +338,7 @@ async fn real_notification_refresh_publishes_once_at_first_observed_next_idle() 
         let owner = owner.clone();
         let generations = generations.clone();
         let provider = provider.clone();
-        move |request: SessionGenerationRequest| {
+        move |_request: SessionGenerationRequest| {
             let (owner, generations, provider, library) = (
                 owner.clone(),
                 generations.clone(),
@@ -371,9 +371,8 @@ async fn real_notification_refresh_publishes_once_at_first_observed_next_idle() 
                 let runtime = PiRuntime::builder()
                     .all_tools_active()
                     .plugin_arc(prepared.plugin)
-                    .provider_plugin(ProviderPluginFixture(provider))
+                    .provider(ProviderPluginFixture(provider))
                     .agent_options(AgentOptions {
-                        cwd: request.cwd,
                         provider_id: ProviderId::new("scripted"),
                         model_id: ModelId::new("test"),
                         ..AgentOptions::default()
@@ -390,10 +389,13 @@ async fn real_notification_refresh_publishes_once_at_first_observed_next_idle() 
         }
     });
     let session = manager
-        .create_session(CreateSessionOptions::new(
-            &project,
-            agent.join("notification.jsonl"),
-        ))
+        .create_session(
+            pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
+                CreateSessionOptions::jsonl(agent.join("notification.jsonl")),
+                &project,
+            )
+            .unwrap(),
+        )
         .await
         .unwrap();
     http.until(|trace| trace.subscriptions == 1).await;

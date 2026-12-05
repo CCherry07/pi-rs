@@ -3,7 +3,7 @@ use crate::store::{FailureOptions, MemoryTarget};
 use pi_core::{
     Message, ResponseMetadata, StopReason, StreamEvent, ToolCall, ToolCallId, Usage, UsageCost,
 };
-use pi_plugin::{EphemeralSessionStatus, ToolContext, ToolUpdateSink};
+use pi_plugin::{EphemeralSessionStatus, ToolUpdateSink};
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 use serde_json::{Value, json, value::RawValue};
 
@@ -217,18 +217,19 @@ async fn session_with_setup(
     let provider = scripted.provider();
     let access = Arc::new(PiPluginContext::new(
         pi_plugin::PresentationMode::Print,
-        true,
         PluginContextBinding::new(),
     ));
     let builder = pi_runtime::PiRuntime::builder()
+        .env(pi_workspace::workspace_environment(
+            pi_workspace::WorkspaceSpec::from_cwd(root),
+        ))
         .execution_origin(origin)
         .plugin_arc(plugin.clone())
         .plugin(pi_plugin_read::ReadPlugin)
         .plugin(pi_plugin_write::WritePlugin)
-        .provider_plugin(scripted)
+        .provider(scripted)
         .plugin_context(access.clone())
         .agent_options(pi_agent::AgentOptions {
-            cwd: root.to_path_buf(),
             active_tools: [
                 "memory",
                 "skill_manage",
@@ -242,7 +243,7 @@ async fn session_with_setup(
             ..pi_agent::AgentOptions::default()
         });
     let builder = if let Some(model) = model {
-        builder.provider_plugin(TestCatalog(model))
+        builder.provider(TestCatalog(model))
     } else {
         builder
     };
@@ -258,10 +259,13 @@ async fn session_with_setup(
         }
     });
     let session = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            root,
-            root.join("session.jsonl"),
-        ))
+        .create_session(
+            pi_workspace::CreateSessionOptionsWorkspaceExt::with_cwd(
+                pi_session::CreateSessionOptions::jsonl(root.join("session.jsonl")),
+                root,
+            )
+            .unwrap(),
+        )
         .await
         .unwrap()
         .current();
@@ -1148,11 +1152,13 @@ fn fork_runtime(
     let scripted = ScriptedProviderPlugin::scripted(turns);
     let provider = scripted.provider();
     let runtime = pi_runtime::PiRuntime::builder()
+        .env(pi_workspace::workspace_environment(
+            pi_workspace::WorkspaceSpec::from_cwd(root),
+        ))
         .plugin_arc(plugin)
         .plugin(pi_plugin_read::ReadPlugin)
-        .provider_plugin(scripted)
+        .provider(scripted)
         .agent_options(pi_agent::AgentOptions {
-            cwd: root.to_path_buf(),
             active_tools: [
                 "memory",
                 "skill_manage",
@@ -1547,7 +1553,7 @@ async fn unified_memory_batches_are_atomic_and_overflow_stays_in_current_agent()
     );
     let runtime = pi_runtime::PiRuntime::builder()
         .plugin_arc(plugin.clone())
-        .provider_plugin(ScriptedProviderPlugin::scripted([]))
+        .provider(ScriptedProviderPlugin::scripted([]))
         .build()
         .unwrap();
     let tool = runtime
@@ -1561,7 +1567,7 @@ async fn unified_memory_batches_are_atomic_and_overflow_stays_in_current_agent()
         let cwd = root.path().to_path_buf();
         async move {
             tool.execute(
-                ToolContext::standalone(cwd, AbortHandle::new().1),
+                pi_workspace::standalone_tool_context(cwd, AbortHandle::new().1),
                 ToolCallId::new("memory"),
                 raw_json(&input),
                 ToolUpdateSink::channel().0,

@@ -134,7 +134,7 @@ async fn cloudflare_queries_and_requests_use_current_account_without_mutating_th
             .classify(
                 model,
                 input,
-                ProviderCallContext::without_plugins("/", provider_id.clone(), model_id.clone()),
+                ProviderCallContext::without_plugins(provider_id.clone(), model_id.clone()),
                 AbortHandle::new().1,
             )
             .await

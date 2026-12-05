@@ -16,6 +16,7 @@ use pi_session::{
     PreparedSessionGeneration, SessionError, SessionGenerationFactory, SessionGenerationRequest,
 };
 use pi_test_support::{ScriptedProvider, ScriptedProviderPlugin, ScriptedTurn, raw_json_value};
+use pi_workspace::{CreateSessionOptionsWorkspaceExt, WorkspaceSpec, workspace_environment};
 use serde_json::{Value, json};
 
 #[derive(Clone)]
@@ -57,7 +58,13 @@ impl SessionGenerationFactory for Factory {
             return Err(SessionError::Runtime("candidate rejected".into()));
         }
         let child = request.initial_state.is_some();
-        let cwd = request.cwd;
+        let workspace = pi_workspace::decode_workspace_from_header_parts(
+            request.header_metadata.as_deref(),
+            &request.header_wire_fields,
+        )
+        .map_err(|error| SessionError::Runtime(error.to_string()))?
+        .unwrap_or_else(|| WorkspaceSpec::from_cwd(&self.agent_dir));
+        let cwd = workspace.cwd().to_path_buf();
         let provider = ScriptedProviderPlugin::scripted(if child {
             vec![self.child_turn.clone()]
         } else {
@@ -69,14 +76,14 @@ impl SessionGenerationFactory for Factory {
         self.providers.lock().unwrap().push(provider.provider());
         let context = Arc::new(PiPluginContext::new(
             PresentationMode::Print,
-            self.trusted,
             self.binding.clone(),
         ));
         let access: Arc<dyn PluginContext> = context.clone();
         let options = ScheduleOptions::new(&cwd, &self.agent_dir, self.trusted);
         let builder = PiRuntime::builder()
+            .env(workspace_environment(workspace))
             .plugin_context(access)
-            .provider_plugin(provider)
+            .provider(provider)
             .system_prompt(pi_runtime::SystemPrompt::Final(
                 "Test assistant".to_string(),
             ))
@@ -85,7 +92,6 @@ impl SessionGenerationFactory for Factory {
                 move || SchedulePlugin::new(options.clone())
             })
             .agent_options(AgentOptions {
-                cwd,
                 provider_id: ProviderId::new("scripted"),
                 model_id: ModelId::new("test"),
                 active_tools: vec!["schedule".into()],
@@ -141,10 +147,11 @@ async fn tool_creation_and_provider_failure_are_recorded() {
     )]);
     let manager = MultiSessionManager::new(factory);
     let root = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
-            directory.path().join("parent.jsonl"),
-        ))
+        .create_session(
+            pi_session::CreateSessionOptions::jsonl(directory.path().join("parent.jsonl"))
+                .with_cwd(directory.path())
+                .unwrap(),
+        )
         .await
         .unwrap();
     root.current().prompt("Schedule a check").await.unwrap();
@@ -170,10 +177,11 @@ async fn due_jobs_wait_for_foreground_work_to_settle() {
     let providers = factory.providers.clone();
     let manager = MultiSessionManager::new(factory);
     let root = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
-            directory.path().join("parent.jsonl"),
-        ))
+        .create_session(
+            pi_session::CreateSessionOptions::jsonl(directory.path().join("parent.jsonl"))
+                .with_cwd(directory.path())
+                .unwrap(),
+        )
         .await
         .unwrap();
     create(&root, json!({})).await;
@@ -198,17 +206,19 @@ async fn scheduled_work_uses_fresh_session_and_never_reaches_parent_or_recurses(
     let providers = factory.providers.clone();
     let manager = MultiSessionManager::new(factory);
     let root = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
-            directory.path().join("parent.jsonl"),
-        ))
+        .create_session(
+            pi_session::CreateSessionOptions::jsonl(directory.path().join("parent.jsonl"))
+                .with_cwd(directory.path())
+                .unwrap(),
+        )
         .await
         .unwrap();
     let other = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
-            directory.path().join("other.jsonl"),
-        ))
+        .create_session(
+            pi_session::CreateSessionOptions::jsonl(directory.path().join("other.jsonl"))
+                .with_cwd(directory.path())
+                .unwrap(),
+        )
         .await
         .unwrap();
     create(&root, json!({})).await;
@@ -248,10 +258,11 @@ async fn successful_reload_cancels_active_work_and_does_not_replay_once() {
     let providers = factory.providers.clone();
     let manager = MultiSessionManager::new(factory);
     let root = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
-            directory.path().join("parent.jsonl"),
-        ))
+        .create_session(
+            pi_session::CreateSessionOptions::jsonl(directory.path().join("parent.jsonl"))
+                .with_cwd(directory.path())
+                .unwrap(),
+        )
         .await
         .unwrap();
     create(&root, json!({})).await;
@@ -282,10 +293,11 @@ async fn failed_reload_keeps_old_scheduler_and_timeout_is_recorded() {
     let providers = factory.providers.clone();
     let manager = MultiSessionManager::new(factory);
     let root = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
-            directory.path().join("parent.jsonl"),
-        ))
+        .create_session(
+            pi_session::CreateSessionOptions::jsonl(directory.path().join("parent.jsonl"))
+                .with_cwd(directory.path())
+                .unwrap(),
+        )
         .await
         .unwrap();
     create(&root, json!({"timeout_seconds":2})).await;
@@ -311,10 +323,11 @@ async fn schedules_survive_quit_and_untrusted_project_store_is_ignored() {
     let factory = Factory::new(agent_dir.clone(), ScriptedTurn::Text("restarted".into()));
     let manager = MultiSessionManager::new(factory.clone());
     let root = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
-            directory.path().join("first.jsonl"),
-        ))
+        .create_session(
+            pi_session::CreateSessionOptions::jsonl(directory.path().join("first.jsonl"))
+                .with_cwd(directory.path())
+                .unwrap(),
+        )
         .await
         .unwrap();
     create(&root, json!({"paused":true})).await;
@@ -333,10 +346,11 @@ async fn schedules_survive_quit_and_untrusted_project_store_is_ignored() {
     .unwrap();
     let manager = MultiSessionManager::new(factory);
     let root = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
-            directory.path().join("second.jsonl"),
-        ))
+        .create_session(
+            pi_session::CreateSessionOptions::jsonl(directory.path().join("second.jsonl"))
+                .with_cwd(directory.path())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert!(
@@ -361,10 +375,11 @@ async fn shutdown_while_child_is_running_finishes_without_manager_gate_deadlock(
     let providers = factory.providers.clone();
     let manager = MultiSessionManager::new(factory);
     let root = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
-            directory.path().join("parent.jsonl"),
-        ))
+        .create_session(
+            pi_session::CreateSessionOptions::jsonl(directory.path().join("parent.jsonl"))
+                .with_cwd(directory.path())
+                .unwrap(),
+        )
         .await
         .unwrap();
     create(&root, json!({})).await;

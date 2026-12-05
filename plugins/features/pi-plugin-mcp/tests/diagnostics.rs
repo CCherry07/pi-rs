@@ -1,7 +1,6 @@
 #![cfg(unix)]
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
 use std::time::Duration;
 
 use pi_core::AbortHandle;
@@ -118,7 +117,7 @@ async fn disconnect_has_redacted_tail_and_explicit_client_creates_no_log() {
     let error = tokio::time::timeout(
         Duration::from_secs(5),
         registry.tool("mcp__fixture__close").unwrap().execute(
-            ToolContext::standalone(PathBuf::from(dir.path()), signal),
+            ToolContext::standalone(signal),
             "close".into(),
             raw(json!({})),
             updates,

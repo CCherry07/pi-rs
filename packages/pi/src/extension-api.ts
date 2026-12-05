@@ -141,6 +141,8 @@ export interface PiToolNamespace {
 export interface PiToolDefinition<TInput = Record<string, unknown>> {
   renderCall?: import("./extension-ui-transcript.js").ToolRenderers["renderCall"];
   renderResult?: import("./extension-ui-transcript.js").ToolRenderers["renderResult"];
+  /** Optional declarative Presentation IR presenter for this tool. */
+  present?: import("./presentation.js").ToolPresentFn;
   name: string;
   label?: string;
   description?: string;
@@ -179,6 +181,10 @@ export interface PiExtensionApi {
   registerMarkdownTransformer(transformer: import("./extension-ui-transcript.js").MarkdownTransformer): void;
   registerEntryRenderer(customType: string, renderer: import("./extension-ui-transcript.js").EntryRenderer): void;
   registerToolRenderer(resolver: import("./extension-ui-transcript.js").ToolRendererResolver): void;
+  /** Registers a declarative Presentation IR tool presenter (middleware supporting `next()`). */
+  registerToolPresenter(presenter: import("./presentation.js").ToolPresenter): void;
+  /** Registers a declarative Presentation IR custom-message presenter (middleware supporting `next()`). */
+  registerMessagePresenter(presenter: import("./presentation.js").MessagePresenter): void;
   sendMessage(message: unknown, options?: unknown): void;
   sendUserMessage(content: unknown, options?: unknown): void;
   appendEntry(customType: string, data?: unknown): void;

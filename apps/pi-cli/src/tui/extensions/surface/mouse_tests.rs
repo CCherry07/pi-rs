@@ -402,3 +402,214 @@ fn cancelling_a_press_does_not_disable_independent_wheel_input() {
     let (_, _, event) = app.request();
     assert_eq!(event.kind, UiMouseEventKind::Wheel);
 }
+
+#[test]
+fn non_modal_capturing_overlay_captures_keys_and_inside_clicks_while_footer_clicks_pass_through() {
+    let mut frame = UiSurfaceFrame {
+        owner: "starline".into(),
+        revision: 1,
+        regions: vec![
+            UiRegion {
+                id: "footer".into(),
+                placement: UiRegionPlacement::Footer,
+                root: serde_json::from_value(json!({
+                    "id": "slot-content",
+                    "type": "custom",
+                    "lines": ["model | git"],
+                    "mouse": true,
+                    "instanceId": "footer-1"
+                }))
+                .unwrap(),
+                overlay: None,
+            },
+            UiRegion {
+                id: "bubble".into(),
+                placement: UiRegionPlacement::Overlay,
+                root: serde_json::from_value(json!({
+                    "id": "custom-content",
+                    "type": "custom",
+                    "lines": ["Model", "o a", "o b"],
+                    "interactive": true,
+                    "mouse": true,
+                    "instanceId": "bubble-1"
+                }))
+                .unwrap(),
+                overlay: Some(pi_plugin::UiOverlayOptions {
+                    width: Some(20),
+                    modal: false,
+                    non_capturing: false,
+                    anchor: pi_plugin::UiOverlayAnchor::BottomLeft,
+                    offset_x: 0,
+                    offset_y: -1,
+                    ..Default::default()
+                }),
+            },
+        ],
+        ..Default::default()
+    };
+    let snapshot = UiSurfaceSnapshot {
+        columns: 80,
+        rows: 24,
+        ..Default::default()
+    };
+    let mut surface = ExtensionSurface::default();
+    let (sender, mut receiver) = oneshot::channel();
+    surface.exchange(frame.clone(), sender, &snapshot);
+
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    surface.begin_frame();
+    terminal
+        .draw(|f| {
+            surface.draw_regions(f, UiRegionPlacement::Footer, Rect::new(0, 23, 80, 1));
+            surface.draw_overlays(f);
+        })
+        .unwrap();
+
+    // Non-modal overlay must not dim the footer row beneath it.
+    assert!(
+        !terminal.backend().buffer()[(0, 23)]
+            .modifier
+            .contains(ratatui::style::Modifier::DIM)
+    );
+
+    // Capturing overlay still owns keyboard focus (e.g. Escape/Enter/arrows).
+    assert!(surface.input(
+        Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+        &snapshot,
+    ));
+    let UiSurfaceEvent::Interaction {
+        region_id,
+        event: UiInteraction::CustomInput { .. },
+        ..
+    } = receiver.try_recv().unwrap()
+    else {
+        panic!("expected CustomInput routed to focused overlay");
+    };
+    assert_eq!(region_id, "bubble");
+
+    // Refresh exchange channel before testing mouse routing.
+    frame.revision += 1;
+    let (sender, mut receiver) = oneshot::channel();
+    surface.exchange(frame.clone(), sender, &snapshot);
+    surface.begin_frame();
+    terminal
+        .draw(|f| {
+            surface.draw_regions(f, UiRegionPlacement::Footer, Rect::new(0, 23, 80, 1));
+            surface.draw_overlays(f);
+        })
+        .unwrap();
+
+    // Click inside the bubble (bottom-left with offset_y = -1 and height 3 => rows 20..23).
+    assert!(surface.input(
+        Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 2,
+            row: 21,
+            modifiers: KeyModifiers::NONE,
+        }),
+        &snapshot,
+    ));
+    let UiSurfaceEvent::Interaction {
+        region_id,
+        event: UiInteraction::CustomMouse { id, event, .. },
+        ..
+    } = receiver.try_recv().unwrap()
+    else {
+        panic!("expected CustomMouse routed to bubble");
+    };
+    assert_eq!(region_id, "bubble");
+    assert_eq!((event.x, event.y), (2, 1));
+    surface.handle_request(
+        SurfaceRequest::Command(
+            "starline".into(),
+            pi_plugin::UiCommand::Surface(pi_plugin::UiSurfaceCommand::MouseResult {
+                id,
+                result: UiMouseResult {
+                    handled: true,
+                    ..Default::default()
+                },
+            }),
+        ),
+        &snapshot,
+    );
+    // Complete release so gesture clears before clicking the footer.
+    let (sender, mut receiver) = oneshot::channel();
+    frame.revision += 1;
+    surface.exchange(frame.clone(), sender, &snapshot);
+    surface.input(
+        Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: 2,
+            row: 21,
+            modifiers: KeyModifiers::NONE,
+        }),
+        &snapshot,
+    );
+    let UiSurfaceEvent::Interaction {
+        event: UiInteraction::CustomMouse { id, .. },
+        ..
+    } = receiver.try_recv().unwrap()
+    else {
+        panic!("expected Release");
+    };
+    surface.handle_request(
+        SurfaceRequest::Command(
+            "starline".into(),
+            pi_plugin::UiCommand::Surface(pi_plugin::UiSurfaceCommand::MouseResult {
+                id,
+                result: UiMouseResult {
+                    handled: true,
+                    ..Default::default()
+                },
+            }),
+        ),
+        &snapshot,
+    );
+    let (sender, mut receiver) = oneshot::channel();
+    frame.revision += 1;
+    surface.exchange(frame.clone(), sender, &snapshot);
+    let UiSurfaceEvent::Interaction {
+        event: UiInteraction::CustomMouse { id, .. },
+        ..
+    } = receiver.try_recv().unwrap()
+    else {
+        panic!("expected synthetic Click");
+    };
+    surface.handle_request(
+        SurfaceRequest::Command(
+            "starline".into(),
+            pi_plugin::UiCommand::Surface(pi_plugin::UiSurfaceCommand::MouseResult {
+                id,
+                result: UiMouseResult {
+                    handled: true,
+                    ..Default::default()
+                },
+            }),
+        ),
+        &snapshot,
+    );
+
+    // Click on the footer row (y = 23) passes through the non-modal overlay to the footer!
+    let (sender, mut receiver) = oneshot::channel();
+    frame.revision += 1;
+    surface.exchange(frame, sender, &snapshot);
+    assert!(surface.input(
+        Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 3,
+            row: 23,
+            modifiers: KeyModifiers::NONE,
+        }),
+        &snapshot,
+    ));
+    let UiSurfaceEvent::Interaction {
+        region_id,
+        event: UiInteraction::CustomMouse { event, .. },
+        ..
+    } = receiver.try_recv().unwrap()
+    else {
+        panic!("expected footer CustomMouse press");
+    };
+    assert_eq!(region_id, "footer");
+    assert_eq!((event.x, event.y, event.width), (3, 0, 80));
+}

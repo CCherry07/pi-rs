@@ -1461,7 +1461,7 @@ mod tests {
         let (updates, _) = ToolUpdateSink::channel();
         let result = tool
             .execute(
-                ToolContext::standalone(PathBuf::from("/tmp"), signal.clone()),
+                ToolContext::standalone(signal.clone()),
                 "call-1".into(),
                 raw(json!({"text":"hello"})),
                 updates,
@@ -1493,7 +1493,6 @@ mod tests {
         let patch = driver
             .before_agent_start(
                 &pi_core::RunId::next(),
-                std::path::Path::new("/tmp"),
                 &signal,
                 BeforeAgentStartEvent {
                     prompt_state: None,
@@ -1570,7 +1569,7 @@ mod tests {
         let (updates, _) = ToolUpdateSink::channel();
         let result = pool.inner.tools[0]
             .execute(
-                ToolContext::standalone(PathBuf::from("/tmp"), signal),
+                ToolContext::standalone(signal),
                 "call".into(),
                 raw(json!({})),
                 updates,
@@ -1633,7 +1632,7 @@ mod tests {
         );
         let result = tool
             .execute(
-                ToolContext::standalone(PathBuf::from("/tmp"), signal),
+                ToolContext::standalone(signal),
                 "call".into(),
                 raw(json!({"text":"still connected"})),
                 updates,
@@ -1683,7 +1682,7 @@ mod tests {
             },
         );
         let (_, signal) = pi_core::AbortHandle::new();
-        let context = ToolContext::standalone(PathBuf::from("/tmp"), signal);
+        let context = ToolContext::standalone(signal);
         let (updates, _) = ToolUpdateSink::channel();
         let short_tool = McpTool::new(short, remote.clone(), "short".into());
         let long_tool = McpTool::new(long, remote, "long".into());
@@ -1727,7 +1726,7 @@ mod tests {
         let (updates, _) = ToolUpdateSink::channel();
         let call = tokio::spawn(async move {
             tool.execute(
-                ToolContext::standalone(PathBuf::from("/tmp"), signal),
+                ToolContext::standalone(signal),
                 "call".into(),
                 raw(json!({})),
                 updates,

@@ -12,7 +12,7 @@ fn history_projection_preserves_compaction_metadata_and_retain_none_identity() {
     let directory = tempfile::tempdir().unwrap();
     let store = SessionStore::create(
         directory.path().join("session.jsonl"),
-        SessionHeader::new("fixture", directory.path()),
+        SessionHeader::new("fixture"),
     )
     .unwrap();
     let payload: CompactionEntry = serde_json::from_value(raw.clone()).unwrap();

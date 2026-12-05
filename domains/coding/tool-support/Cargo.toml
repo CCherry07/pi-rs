@@ -9,6 +9,7 @@ publish = false
 [dependencies]
 pi-plugin.workspace = true
 pi-core.workspace = true
+pi-workspace = { workspace = true, features = ["plugin"] }
 serde_json.workspace = true
 similar.workspace = true
 tokio.workspace = true

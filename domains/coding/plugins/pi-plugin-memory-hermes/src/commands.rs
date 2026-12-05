@@ -150,7 +150,9 @@ impl Command for HermesCommand {
             .signal()
             .check()
             .map_err(|_| CommandError::Aborted)?;
-        self.store.bind_project(context.cwd()).map_err(execution)?;
+        let cwd = pi_workspace::CodingContextExt::require_cwd(&context)
+            .map_err(|error| CommandError::Execution(error.to_string()))?;
+        self.store.bind_project(&cwd).map_err(execution)?;
         let arguments = arguments.trim();
         match self.kind {
             Kind::Interview => {

@@ -247,11 +247,14 @@ mod tests {
                 headers: BTreeMap::new(),
                 sampling_params: BTreeMap::new(),
                 session_id: Some("session".into()),
+                service_tier: None,
+                thinking_display: None,
+                metadata_user_id: None,
             };
             let _ = provider
                 .stream(
                     request,
-                    ProviderCallContext::without_plugins("/", "test".into(), "model".into()),
+                    ProviderCallContext::without_plugins("test".into(), "model".into()),
                     signal,
                 )
                 .await

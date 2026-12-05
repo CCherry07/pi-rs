@@ -21,7 +21,12 @@ fn pending_entry(fixture: &ProductFixture) -> Value {
 
 fn saved(fixture: &ProductFixture, file: &str) -> PathBuf {
     let path = fixture.agent.join(file);
-    let store = SessionStore::create(&path, SessionHeader::new(file, &fixture.project)).unwrap();
+    let store = SessionStore::create(
+        &path,
+        pi_coding::SessionHeaderWorkspaceExt::with_cwd(SessionHeader::new(file), &fixture.project)
+            .unwrap(),
+    )
+    .unwrap();
     store
         .append(SessionEntry::ActiveToolsChange(ActiveToolsEntry {
             active_tool_names: vec![SLOW_TOOL.into()],

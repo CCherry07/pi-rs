@@ -42,7 +42,7 @@ fn initial_tools_preserve_absence_empty_and_selection_across_projection_and_fork
         ("restricted", Some(vec!["read".to_string()])),
     ] {
         let path = dir.path().join(format!("{name}.jsonl"));
-        let mut header = SessionHeader::new(name, dir.path());
+        let mut header = SessionHeader::new(name);
         if let Some(tools) = &initial {
             header.metadata = Some(raw_json(json!({
                 "pi-rs.initialToolSelection": {"schemaVersion": 1, "activeToolNames": tools}
@@ -114,7 +114,7 @@ fn initial_tools_preserve_absence_empty_and_selection_across_projection_and_fork
             let fork = store
                 .fork(
                     &fork_path,
-                    SessionHeader::new(format!("{name}-{kind}"), dir.path()),
+                    SessionHeader::new(format!("{name}-{kind}")),
                     &options,
                 )
                 .unwrap();
@@ -144,7 +144,7 @@ fn malformed_initial_tool_metadata_is_rejected_without_rewriting_the_journal() {
     .enumerate()
     {
         let path = dir.path().join(format!("invalid-{index}.jsonl"));
-        let mut header = SessionHeader::new(format!("invalid-{index}"), dir.path());
+        let mut header = SessionHeader::new(format!("invalid-{index}"));
         header.metadata = Some(raw_json(json!({"pi-rs.initialToolSelection": value})));
         let bytes = format!("{}\n", serde_json::to_string(&header).unwrap());
         std::fs::write(&path, &bytes).unwrap();
@@ -158,7 +158,7 @@ fn malformed_initial_tool_metadata_is_rejected_without_rewriting_the_journal() {
 fn transcript_omits_opaque_state_but_preserves_displayed_messages_and_wire_extensions() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("session.jsonl");
-    let store = SessionStore::create(&path, SessionHeader::new("test", dir.path())).unwrap();
+    let store = SessionStore::create(&path, SessionHeader::new("test")).unwrap();
     let opaque = json!({"instructions": "large state ".repeat(100_000)});
     store
         .append_custom_entry("extension.state", Some(raw_json(opaque.clone())))
@@ -203,7 +203,7 @@ fn transcript_omits_opaque_state_but_preserves_displayed_messages_and_wire_exten
 fn transcript_preserves_branch_compaction_and_native_inherited_context() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("session.jsonl");
-    let store = SessionStore::create(&path, SessionHeader::new("test", dir.path())).unwrap();
+    let store = SessionStore::create(&path, SessionHeader::new("test")).unwrap();
     let seed = store.append_custom_entry(ISOLATED_CONTEXT_TYPE, Some(raw_json(json!({
         "parentSessionId": "parent", "messages": [{"role": "user", "content": "inherited", "timestamp": 1}]
     })))).unwrap();
@@ -284,7 +284,7 @@ fn transcript_preserves_branch_compaction_and_native_inherited_context() {
 fn transcript_validates_custom_entry_structure_and_ignores_only_a_torn_final_append() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("session.jsonl");
-    let header = serde_json::to_string(&SessionHeader::new("test", dir.path())).unwrap();
+    let header = serde_json::to_string(&SessionHeader::new("test")).unwrap();
     // Sorted keys also exercise alternate field ordering in the fast reader.
     let valid = json!({"kind": "entry", "type": "custom", "customType": "extension.state",
         "seq": 1, "id": "one", "parentId": null, "lane": "main", "timestamp": 1,
@@ -326,8 +326,7 @@ fn transcript_validates_custom_entry_structure_and_ignores_only_a_torn_final_app
 fn transcript_preserves_context_edits_and_configuration_across_parallel_replay() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("session.jsonl");
-    let store =
-        SessionStore::create_deferred(&path, SessionHeader::new("test", dir.path())).unwrap();
+    let store = SessionStore::create_deferred(&path, SessionHeader::new("test")).unwrap();
     let target = store
         .append_message(Message::User(UserMessage::text("original", 1)))
         .unwrap();

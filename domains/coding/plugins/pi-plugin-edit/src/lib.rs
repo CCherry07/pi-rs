@@ -4,10 +4,13 @@ use std::{future::Future, path::PathBuf, sync::Arc};
 
 use async_trait::async_trait;
 use pi_core::{PluginId, ToolCallId, ToolResult, ToolSpec};
-use pi_plugin::{Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
+use pi_plugin::{
+    Plugin, Presentation, RegisterContext, Tool, ToolContext, ToolError, ToolPresentationContext,
+    ToolPresenter, ToolUpdateSink,
+};
 use pi_tool_support::with_prompt;
 use pi_tool_support::{
-    execution, invalid, json_value, raw_json, require_str, resolve_to_cwd, spec,
+    execution, invalid, json_value, raw_json, require_str, require_tool_cwd, resolve_to_cwd, spec,
     with_file_mutation_queue,
 };
 use serde_json::{Value, json, value::RawValue};
@@ -19,6 +22,21 @@ use replacement::{
 
 pub struct EditPlugin;
 pub struct EditTool;
+pub struct EditPresenter;
+
+impl ToolPresenter for EditPresenter {
+    fn matches_tool(&self, tool_name: &str) -> bool {
+        tool_name == "edit"
+    }
+
+    fn present_tool(
+        &self,
+        ctx: &ToolPresentationContext<'_>,
+        _next: &dyn Fn() -> Option<Presentation>,
+    ) -> Option<Presentation> {
+        Some(pi_tool_support::presentation::present_edit_tool(ctx))
+    }
+}
 
 #[pi_plugin::plugin]
 impl Plugin for EditPlugin {
@@ -26,7 +44,9 @@ impl Plugin for EditPlugin {
         PluginId::new("edit-tool")
     }
     fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
-        context.register_tool(Arc::new(EditTool))
+        context.register_tool(Arc::new(EditTool))?;
+        context.register_tool_presenter(Arc::new(EditPresenter));
+        Ok(())
     }
 }
 
@@ -120,7 +140,8 @@ impl Tool for EditTool {
             .and_then(|edits| {
                 serde_json::from_value(edits.clone()).map_err(|error| invalid(error.to_string()))
             })?;
-        let path = resolve_to_cwd(context.cwd(), &requested)?;
+        let cwd = require_tool_cwd(&context)?;
+        let path = resolve_to_cwd(&cwd, &requested)?;
         with_file_mutation_queue(path.clone(), async move {
             context.signal().check().map_err(|_| ToolError::Aborted)?;
             // Match Pi's preflight access check: the edit target must be both readable and
@@ -662,7 +683,7 @@ mod tests {
         let (updates, _) = ToolUpdateSink::channel();
         EditTool
             .execute(
-                ToolContext::standalone(path.parent().unwrap().into(), signal),
+                pi_tool_support::standalone_tool_context(path.parent().unwrap(), signal),
                 ToolCallId::new("1"),
                 raw_json(input),
                 updates,
@@ -675,7 +696,7 @@ mod tests {
         let (_, signal) = AbortHandle::new();
         let prepared = EditTool
             .prepare_arguments(
-                &ToolContext::standalone(std::path::PathBuf::from("."), signal),
+                &pi_tool_support::standalone_tool_context(".", signal),
                 raw_json(json!({
                     "path": "a",
                     "edits": [{"oldText": "one", "newText": "ONE"}],
@@ -700,7 +721,7 @@ mod tests {
         let (_, signal) = AbortHandle::new();
         let prepared = EditTool
             .prepare_arguments(
-                &ToolContext::standalone(std::path::PathBuf::from("."), signal),
+                &pi_tool_support::standalone_tool_context(".", signal),
                 raw_json(json!({"path": "a", "oldText": "one", "newText": "ONE"})),
             )
             .await

@@ -1,10 +1,16 @@
 //! Managed session ownership, replacement and child lifetime.
+mod generation;
 mod observation;
 mod options;
 mod paths;
 mod replacement;
 mod runtime_scope;
 mod session;
+pub use generation::{
+    AllocatedSessionTarget, NewSessionAllocationRequest, PreparedSessionGeneration,
+    SessionGenerationActivation, SessionGenerationFactory, SessionGenerationOverlay,
+    SessionGenerationRequest, SessionPersistenceSnapshot, default_allocate_new_session,
+};
 pub use observation::{SessionObservation, SessionResetReason, SessionUpdate, SessionVersion};
 pub use options::{
     CreateSessionOptions, OpenSessionOptions, SessionBackendFactory, SessionPersistenceConfig,
@@ -13,10 +19,7 @@ pub use options::{
 pub use runtime_scope::LiveRuntimeScopeId;
 mod isolated;
 pub use isolated::{IsolatedSessionObservation, IsolatedSessionUsageSnapshot};
-pub use replacement::{
-    AgentSessionReplacement, PreparedSessionGeneration, SessionGenerationActivation,
-    SessionGenerationFactory, SessionGenerationOverlay, SessionGenerationRequest,
-};
+pub use replacement::AgentSessionReplacement;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -89,10 +92,10 @@ pub enum MultiSessionManagerError {
 
 enum SessionReplacementRequest {
     New {
-        cwd: PathBuf,
-        path: PathBuf,
-        parent_session: Option<PathBuf>,
-        parent_reference: Option<String>,
+        options: pi_plugin::NewSessionOptions,
+    },
+    Replace {
+        options: CreateSessionOptions,
     },
     Resume {
         path: PathBuf,
@@ -108,28 +111,45 @@ enum SessionReplacementRequest {
 }
 
 impl SessionReplacementRequest {
-    fn resolve(
+    async fn resolve(
         self,
         owner: &PiSession,
         manager: &MultiSessionManagerInner,
     ) -> Result<ResolvedSessionTransition, MultiSessionManagerError> {
         match self {
-            Self::New {
-                cwd,
-                path,
-                parent_session,
-                parent_reference,
-            } => {
-                manager.ensure_path_available(owner, &path)?;
+            Self::New { options } => {
+                let current = owner.current();
+                let header = current.store().header();
+                let allocated = manager
+                    .factory
+                    .allocate_new_session(NewSessionAllocationRequest {
+                        current_header: &header,
+                        current_env: current.runtime().env(),
+                        current_persistence: owner.slot.persistence_snapshot(),
+                        requested_metadata: options.metadata.as_ref(),
+                    })
+                    .await?;
+                if let Some(path) = allocated.route_path() {
+                    manager.ensure_path_available(owner, path)?;
+                }
+                let parent_session_id = options
+                    .parent_session
+                    .as_deref()
+                    .map(|path| manager.resolve_parent_session_id(Path::new(path)))
+                    .transpose()?;
                 Ok(ResolvedSessionTransition::New {
-                    cwd,
-                    path,
-                    parent_session_id: parent_session
-                        .as_deref()
-                        .map(|path| manager.resolve_parent_session_id(path))
-                        .transpose()?,
-                    parent_reference,
+                    target: SessionTarget::Create {
+                        persistence: allocated.persistence,
+                        metadata: allocated.metadata,
+                        wire_fields: allocated.wire_fields,
+                        parent_session_id,
+                        session_id: allocated.session_id,
+                    },
                 })
+            }
+            Self::Replace { options } => {
+                let target = manager.create_target_from_options(Some(owner), options)?;
+                Ok(ResolvedSessionTransition::New { target })
             }
             Self::Resume {
                 path,
@@ -296,19 +316,10 @@ impl MultiSessionManager {
         &self,
         options: CreateSessionOptions,
     ) -> Result<PiSession, MultiSessionManagerError> {
-        self.acquire(
-            SessionTarget::Create {
-                workspace: options.workspace.snapshot(),
-                metadata: SessionHeader::metadata_from_map(options.metadata)
-                    .map_err(SessionError::from)?,
-                persistence: options.persistence,
-                parent_session_id: None,
-                session_id: options.session_id,
-            },
-            ExistingSessionPolicy::Reject,
-            options.generation_overlay,
-        )
-        .await
+        let overlay = options.generation_overlay.clone();
+        let target = self.inner.create_target_from_options(None, options)?;
+        self.acquire(target, ExistingSessionPolicy::Reject, overlay)
+            .await
     }
 
     /// Opens a path or preloaded log, reusing its handle if it is already active.
@@ -418,7 +429,7 @@ impl MultiSessionManagerInner {
     /// Once the lifecycle guard has been acquired, construction, activation,
     /// and registration finish together even if the requesting future is
     /// dropped. The returned guard lets isolated-session callers retain their
-    /// shared exclusion through launch readiness.
+    /// shared exclusion through isolated-registry registration.
     async fn acquire_with_guard<G>(
         self: Arc<Self>,
         operation: G,
@@ -584,7 +595,7 @@ impl ManagedSessionReplacement {
         self,
         request: SessionReplacementRequest,
     ) -> Result<AgentSessionReplacement, MultiSessionManagerError> {
-        let transition = request.resolve(&self.owner, &self.manager)?;
+        let transition = request.resolve(&self.owner, &self.manager).await?;
         let replacement = tokio::select! {
             result = self.owner.slot.transition(transition) => result?,
             () = self.manager.shutdown_signal.wait() => {
@@ -623,6 +634,41 @@ impl MultiSessionManagerInner {
                 !candidate.as_os_str().is_empty() && comparable_path(&candidate) == path
             })
             .cloned()
+    }
+
+    fn create_target_from_options(
+        &self,
+        owner: Option<&PiSession>,
+        options: CreateSessionOptions,
+    ) -> Result<SessionTarget, MultiSessionManagerError> {
+        let mut metadata =
+            SessionHeader::metadata_from_map(options.metadata).map_err(SessionError::from)?;
+        if let Some(parent_reference) = options.parent_reference.as_ref() {
+            SessionHeader::update_metadata_value(
+                &mut metadata,
+                "pi.coding-agent.parentSession",
+                Some(parent_reference),
+            )
+            .map_err(SessionError::from)?;
+        }
+        let parent_session_id = match (options.parent_session_id, options.parent_session) {
+            (Some(id), _) => Some(id),
+            (None, Some(path)) => Some(self.resolve_parent_session_id(&path)?),
+            (None, None) => None,
+        };
+        let target = SessionTarget::Create {
+            persistence: options.persistence,
+            metadata,
+            wire_fields: options.wire_fields,
+            parent_session_id,
+            session_id: options.session_id,
+        };
+        if let Some(owner) = owner
+            && let Some(path) = target.route_path()
+        {
+            self.ensure_path_available(owner, path)?;
+        }
+        Ok(target)
     }
 
     fn resolve_parent_session_id(&self, path: &Path) -> Result<String, MultiSessionManagerError> {

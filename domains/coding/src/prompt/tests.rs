@@ -77,7 +77,10 @@ fn options_runtime(
         pi_js_plugin::JsPluginGeneration::prepare(manifest, Arc::new(OptionsDispatcher(stage)))
             .unwrap();
     let mut builder = PiRuntime::builder()
-        .provider_plugin(provider)
+        .env(crate::workspace_environment(
+            crate::WorkspaceSpec::from_cwd(cwd),
+        ))
+        .provider(provider)
         .plugin(pi_plugin_read::ReadPlugin)
         .plugin(pi_plugin_write::WritePlugin)
         .plugin(SkillsPlugin::from_skills([SkillInfo {
@@ -88,7 +91,6 @@ fn options_runtime(
             disable_model_invocation: false,
         }]))
         .agent_options(AgentOptions {
-            cwd: cwd.into(),
             active_tools: vec!["read".into()],
             ..Default::default()
         })
@@ -243,7 +245,10 @@ async fn hidden_read_declaration_uses_indirect_skill_instructions() {
     let plugin = ScriptedProviderPlugin::scripted([ScriptedTurn::Text("done".into())]);
     let provider = plugin.provider();
     let runtime = PiRuntime::builder()
-        .provider_plugin(plugin)
+        .env(crate::workspace_environment(
+            crate::WorkspaceSpec::from_cwd(directory.path()),
+        ))
+        .provider(plugin)
         .plugin(pi_plugin_read::ReadPlugin)
         .plugin(ConfiguredCodemodePlugin::new(CodemodeOptions {
             mode: CodemodeMode::Only,
@@ -257,7 +262,6 @@ async fn hidden_read_declaration_uses_indirect_skill_instructions() {
             disable_model_invocation: false,
         }]))
         .agent_options(AgentOptions {
-            cwd: directory.path().into(),
             active_tools: vec!["read".into(), "codemode".into()],
             ..Default::default()
         })
@@ -305,14 +309,16 @@ async fn resources_are_frozen_until_reload_and_prompt_options_follow_active_tool
     std::fs::write(cwd.join(".pi/SYSTEM.md"), "untrusted project prompt").unwrap();
     std::fs::write(agent_dir.join("APPEND_SYSTEM.md"), "global addendum").unwrap();
     let runtime = PiRuntime::builder()
-        .provider_plugin(pi_test_support::ScriptedProviderPlugin::scripted([
+        .env(crate::workspace_environment(
+            crate::WorkspaceSpec::from_cwd(&cwd),
+        ))
+        .provider(pi_test_support::ScriptedProviderPlugin::scripted([
             pi_test_support::ScriptedTurn::Text("done".into()),
         ]))
         .plugin(pi_plugin_read::ReadPlugin)
         .plugin(pi_plugin_write::WritePlugin)
         .agent_options(AgentOptions {
             active_tools: vec!["read".to_string()],
-            cwd: cwd.clone(),
             ..AgentOptions::default()
         })
         .system_prompt(

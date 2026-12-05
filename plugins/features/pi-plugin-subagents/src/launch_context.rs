@@ -128,7 +128,7 @@ mod tests {
             });
             let epoch = pi_plugin::PluginContextEpoch::new(access.clone());
             let (_, signal) = pi_core::AbortHandle::new();
-            let context = ToolContext::with_plugin_context(".".into(), signal, epoch.context());
+            let context = ToolContext::with_plugin_context(signal, epoch.context());
             let mut batch = LaunchContext::new(&context);
             let mut fresh = IsolatedSessionOptions::default();
             batch.apply(&mut fresh, None).unwrap();

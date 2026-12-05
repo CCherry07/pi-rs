@@ -16,7 +16,7 @@ async fn invoke(inventory: &ConnectionInventory) {
     let tool = registry.tool("mcp__server__echo").unwrap();
     let result = tool
         .execute(
-            pi_plugin::ToolContext::standalone("/tmp".into(), pi_core::AbortHandle::new().1),
+            pi_plugin::ToolContext::standalone(pi_core::AbortHandle::new().1),
             "call".into(),
             Arc::from(
                 serde_json::value::to_raw_value(&json!({}))

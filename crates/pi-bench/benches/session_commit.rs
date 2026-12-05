@@ -89,7 +89,7 @@ impl DeferredCommitFixture {
         let directory = tempfile::tempdir()?;
         let log = SessionStore::create_deferred(
             directory.path().join("session.jsonl"),
-            SessionHeader::new("bench-commit", directory.path()),
+            SessionHeader::new("bench-commit"),
         )?;
         let payload = "x".repeat(payload_bytes);
         log.append_batch((0..initial_entries).map(|index| {

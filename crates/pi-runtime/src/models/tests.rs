@@ -203,7 +203,7 @@ fn runtime(behavior: Behavior) -> (PiRuntime, Arc<Observed>) {
             model_id: ModelId::new("same"),
             ..Default::default()
         })
-        .provider_plugin_factory(move || FixturePlugin {
+        .provider_factory(move || FixturePlugin {
             build: builds.fetch_add(1, Ordering::SeqCst) + 1,
             provider: Arc::new(FixtureProvider {
                 observed: fixture.clone(),

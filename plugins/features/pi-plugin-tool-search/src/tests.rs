@@ -42,7 +42,7 @@ fn deferred(name: &str, description: &str) -> ToolInfo {
 
 fn context(candidates: Vec<ToolInfo>) -> ToolContext {
     let (_, signal) = AbortHandle::new();
-    ToolContext::standalone(std::env::temp_dir(), signal).with_discoverable_tools(candidates)
+    ToolContext::standalone(signal).with_discoverable_tools(candidates)
 }
 
 async fn execute(context: ToolContext, input: Value) -> Result<ToolResult, ToolError> {
@@ -394,7 +394,7 @@ async fn search_rejects_bad_input_and_accepts_large_integral_limits() {
 #[tokio::test]
 async fn aborted_search_does_not_request_activation() {
     let (abort, signal) = AbortHandle::new();
-    let context = ToolContext::standalone(std::env::temp_dir(), signal)
+    let context = ToolContext::standalone(signal)
         .with_discoverable_tools(vec![deferred("lookup", "Search records")]);
     abort.abort();
     assert!(matches!(

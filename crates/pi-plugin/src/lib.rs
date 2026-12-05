@@ -10,20 +10,21 @@ pub use pi_core::{
     ClassifierBoolCriteria, ClassifierContext, ClassifierModelSpec, ClassifierQuestion,
     ClassifierResult, ConstrainedSampling, ContentBlock, ContentMetadata, ContextBudget,
     ContextCategory, ContextCategoryUsage, ContextRequestUsage, ContextUsageItem, CustomMessage,
-    CustomMessageContent, CustomMessageInput, DeferredHandle, GrammarFormat, ImageContent,
-    ImageModelSpec, ImagesContext, ImagesResult, Message, ModelCallStopReason, ModelCost,
-    ModelCostTier, ModelId, ModelInput, ModelSelection, ModelSpec, ModelType, PluginId,
-    PromptContribution, ProviderId, ResponseMetadata, ResponseMetadataPatch, RunId, StopReason,
-    StreamEvent, SystemMessage, TextContent, ThinkingBudgets, ThinkingContent, ThinkingLevel,
-    ToolCall, ToolCallId, ToolExecutionMode, ToolResult, ToolResultMessage, ToolSchemaStrict,
-    ToolSpec, ToolUpdate, Usage, UsageCost, UserMessage, WorkspaceError, WorkspaceRoot,
-    WorkspaceRootId, WorkspaceRootOwnership, WorkspaceSnapshot, WorkspaceSpec, session,
+    CustomMessageContent, CustomMessageInput, DeferredHandle, Environment, EnvironmentBuilder,
+    GrammarFormat, ImageContent, ImageModelSpec, ImagesContext, ImagesResult, Message,
+    ModelCallStopReason, ModelCost, ModelCostTier, ModelId, ModelInput, ModelSelection, ModelSpec,
+    ModelType, PluginId, PromptContribution, ProviderId, ResponseMetadata, ResponseMetadataPatch,
+    RunId, StopReason, StreamEvent, SystemMessage, TextContent, ThinkingBudgets, ThinkingContent,
+    ThinkingLevel, ToolCall, ToolCallId, ToolExecutionMode, ToolResult, ToolResultMessage,
+    ToolSchemaStrict, ToolSpec, ToolUpdate, Usage, UsageCost, UserMessage, session,
 };
+mod activity;
 mod command;
 mod error;
 mod model_runtime;
 mod plugin;
 mod prepare;
+mod presentation;
 mod prompt;
 mod provider;
 #[allow(dead_code)] // Prepared privately for the Task 11 raw-path cutover.
@@ -31,6 +32,11 @@ mod raw_codec;
 mod registry;
 mod tool;
 mod unwind;
+pub use activity::{
+    ActivityId, ActivityLookup, ActivitySnapshot, ActivityStatus, EmptyActivityLookup,
+    IsolatedSessionProgressEvent, IsolatedSessionProgressSnapshot,
+    IsolatedSessionProgressSubscription, IsolatedToolProgressStatus, IsolatedToolProgressStep,
+};
 pub use command::{
     Command, CommandCatalogEntry, CommandCompletions, CommandContext, CommandError,
     CommandMetadata, CommandOutcome, CommandSource, CommandSourceInfo, CommandSourceOrigin,
@@ -82,6 +88,12 @@ pub use plugin::{
     UiSurfaceSnapshot, UiTone, UiTranscriptItem, UiTranscriptRender, UiWidgetPlacement,
     UnavailablePluginContext, UserBashEvent, UserBashOperations, UserBashOverride, UserBashRequest,
     UserBashResult,
+};
+pub use presentation::{
+    FrameStyle, MessagePresentationContext, MessagePresenter, Presentation, PresentationDensity,
+    PresentationIconSet, PresentationPreferences, PresentationRegistry, SemanticColor, StatusIcon,
+    StyleColor, StyleModifiers, ToolPresentationContext, ToolPresenter, TreeNode, ViewBlock,
+    ViewLine, ViewSpan, ViewStyle,
 };
 pub use prompt::{RenderedSystemPrompt, RunSystemPrompt, SystemPromptResolver};
 

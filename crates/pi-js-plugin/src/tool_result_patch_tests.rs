@@ -1,4 +1,8 @@
-use super::*;
+use pi_core::ToolResult;
+use serde_json::{Value, json, value::RawValue};
+
+use crate::adapters::JsToolResultPatch;
+use crate::raw_from_value;
 
 #[test]
 fn chained_js_content_patch_clears_earlier_structured_replacement() {

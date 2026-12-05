@@ -82,8 +82,9 @@ provides `getAll`, `getAvailable`, `find`, `hasConfiguredAuth`, `getProviderDisp
 pending provider generation first; calls from active hooks become visible after that run settles so
 one run never mixes immutable generations.
 
-The generation-local `pi` API also exposes the active/all tool and command catalogs, merged
-generation settings (`pi.getSettings()`), model and
+The generation-local `pi` API also exposes the active/all tool (`pi.getAllTools()`, including
+`exposure` and optional `namespace`) and command catalogs, merged generation settings
+(`pi.getSettings()`, combining resolved product defaults with raw `settings.json` keys), model and
 thinking selection, session name/labels, custom context messages, user messages, durable custom
 entries, and active-tool mutation through the same native session capability. These mutations use
 `AgentSession` rather than editing JSONL in Node, so queued custom messages are durable before the
@@ -140,10 +141,12 @@ channel and are emitted once. RPC leaves arbitrary custom terminal components, c
 headers and footers inactive, matching legacy Pi's RPC behavior.
 
 This adapter is a compatibility subset. Complete theme configuration, JSON theme discovery/watchers,
-upstream TypeScript internal class monkey-patches (`InteractiveMode`, `AgentSession`, `TuiAltScreen`),
+upstream TypeScript internal class monkey-patches (`InteractiveMode`, `TuiAltScreen`),
 and arbitrary terminal operations are not supported (inert `ModelSelectorComponent` /
-`SettingsSelectorComponent` compatibility stubs are exported so unguarded selector prototype patches
-do not fail at startup while Rust continues to render native selectors). Use the existing
+`SettingsSelectorComponent` compatibility stubs and a native-backed `AgentSession` shim exposing
+`getContextUsage`, `getAvailableThinkingLevels`, `thinkingLevel`, `setThinkingLevel`,
+`getSteeringMessages`, and `getFollowUpMessages` are exported for extensions that observe or adjust
+live session state through `AgentSession.prototype.getContextUsage`). Use the existing
 semantic surfaces and host operations where available. Dynamic overlay option functions are
 reevaluated on refresh/resize; local upstream currently evaluates them only when opening.
 An overlay's `hide()` removes its region without settling `custom`; completion/cancellation or

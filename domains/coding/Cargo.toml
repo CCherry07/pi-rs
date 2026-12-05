@@ -32,6 +32,7 @@ pi-plugin-powershell.workspace = true
 pi-plugin-read.workspace = true
 pi-plugin-schedule.workspace = true
 pi-plugin-session-transfer.workspace = true
+pi-plugin-tidy.workspace = true
 pi-plugin-tool-search.workspace = true
 pi-plugin-workspace.workspace = true
 pi-plugin-write.workspace = true
@@ -39,6 +40,7 @@ pi-settings.workspace = true
 pi-shell.workspace = true
 pi-telemetry.workspace = true
 pi-utils.workspace = true
+pi-workspace = { workspace = true, features = ["plugin", "session"] }
 serde.workspace = true
 serde_json.workspace = true
 tempfile = "3.21.0"

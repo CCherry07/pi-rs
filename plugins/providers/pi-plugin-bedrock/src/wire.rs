@@ -4,11 +4,15 @@ use async_stream::stream;
 use base64::Engine;
 use futures::StreamExt;
 use pi_core::{
-    AbortSignal, ContentBlock, ContentMetadata, Message, ModelCost, ModelSpec, ProviderId,
-    ResponseMetadata, ResponseMetadataPatch, StopReason, StreamEvent, ThinkingLevel, ToolCallId,
-    Usage,
+    AbortSignal, ContentBlock, ContentMetadata, Environment, Message, ModelCost, ModelSpec,
+    ProviderId, ResponseMetadata, ResponseMetadataPatch, StopReason, StreamEvent, ThinkingLevel,
+    ToolCallId, Usage,
 };
-use pi_plugin::{ProviderError, ProviderRequest, ProviderStream};
+use pi_plugin::{CacheRetention, ProviderError, ProviderRequest, ProviderStream};
+use pi_provider::{
+    TransformTarget, clamp_thinking_budget_to_answer_room, resolve_cache_retention,
+    split_error_tool_result_images, thinking_budget_for_level, transform_messages,
+};
 use pi_utils::time::unix_timestamp_ms as now_ms;
 use serde_json::{Map, Value, json};
 
@@ -29,21 +33,35 @@ use crate::eventstream::{EventFrame, EventStreamDecoder};
 
 const EMPTY_TEXT_PLACEHOLDER: &str = "<empty>";
 const REDACTED_THINKING_PLACEHOLDER: &str = "[Reasoning redacted]";
+const THINKING_BINDING_CONTROLS_BETA: &str = "thinking-binding-controls-2026-08-01";
+const BEDROCK_DATA_RETENTION_DOCS_URL: &str =
+    "https://docs.aws.amazon.com/bedrock/latest/userguide/data-retention.html";
 
+#[cfg(test)]
 pub fn request_body(request: &ProviderRequest) -> Result<Value, ProviderError> {
+    request_body_with_context(request, None, None, false)
+}
+
+pub(crate) fn request_body_with_context(
+    request: &ProviderRequest,
+    region: Option<&str>,
+    env: Option<&Environment>,
+    force_cache: bool,
+) -> Result<Value, ProviderError> {
     let model = request.model_spec.as_ref();
+    let retention = resolve_cache_retention(request.cache_retention, env);
+    let caching = retention != CacheRetention::None
+        && model.is_some_and(|model| supports_prompt_caching(model, env, force_cache));
     let mut body = Map::new();
     body.insert(
         "messages".to_string(),
-        Value::Array(project_messages(request)),
+        Value::Array(project_messages(request, retention, caching)),
     );
     let system_prompt = pi_core::SystemMessage::fold(&request.system_prompt, &request.messages);
     if !system_prompt.is_empty() {
         let mut system = vec![json!({"text": system_prompt})];
-        if request.cache_retention != Some(pi_plugin::CacheRetention::None)
-            && model.is_some_and(supports_prompt_caching)
-        {
-            system.push(cache_point(request));
+        if caching {
+            system.push(cache_point(retention));
         }
         body.insert("system".to_string(), Value::Array(system));
     }
@@ -96,7 +114,7 @@ pub fn request_body(request: &ProviderRequest) -> Result<Value, ProviderError> {
         body.insert("toolConfig".to_string(), json!({"tools": tools}));
     }
 
-    if let Some(fields) = additional_model_fields(request) {
+    if let Some(fields) = additional_model_fields(request, region) {
         body.insert("additionalModelRequestFields".to_string(), fields);
     }
     if let Some(metadata) = request
@@ -109,30 +127,55 @@ pub fn request_body(request: &ProviderRequest) -> Result<Value, ProviderError> {
     Ok(Value::Object(body))
 }
 
-fn cache_point(request: &ProviderRequest) -> Value {
+fn cache_point(retention: CacheRetention) -> Value {
     let mut point = json!({"cachePoint": {"type": "default"}});
-    if request.cache_retention == Some(pi_plugin::CacheRetention::Long) {
+    if retention == CacheRetention::Long {
         point["cachePoint"]["ttl"] = json!("1h");
     }
     point
 }
 
-fn project_messages(request: &ProviderRequest) -> Vec<Value> {
+fn supports_reasoning_replay(model: Option<&ModelSpec>) -> bool {
+    model
+        .and_then(|model| model.compat.as_ref())
+        .and_then(|compat| serde_json::from_str::<Value>(compat.get()).ok())
+        .and_then(|compat| compat["supportsReasoningReplay"].as_bool())
+        .unwrap_or(true)
+}
+
+fn project_messages(
+    request: &ProviderRequest,
+    retention: CacheRetention,
+    caching: bool,
+) -> Vec<Value> {
     let model = request.model_spec.as_ref();
+    let is_claude = model.is_some_and(is_anthropic_claude);
+    let replay_reasoning = supports_reasoning_replay(model);
+    let target_provider = model.map_or(crate::AMAZON_BEDROCK_PROVIDER_ID, |m| m.provider.as_str());
+    let target = TransformTarget::from_request(
+        target_provider,
+        BEDROCK_CONVERSE_STREAM_API,
+        &request.model,
+        model,
+    );
+    let transformed = transform_messages(
+        &request.messages,
+        target,
+        Some(|id: &str, _: &pi_core::AssistantMessage| normalize_tool_call_id(id)),
+    );
     let mut messages = Vec::new();
     let mut pending_tool_results = Vec::new();
-    for original in &request.messages {
+    let mut pending_error_images = Vec::new();
+    for original in &transformed {
         // Folded instructions are transparent to result grouping.
         if matches!(original, Message::System(_)) {
             continue;
         }
         let message = original.clone().into_provider_message();
         if !matches!(message, Message::ToolResult(_)) && !pending_tool_results.is_empty() {
-            push_message(
-                &mut messages,
-                "user",
-                std::mem::take(&mut pending_tool_results),
-            );
+            let mut combined = std::mem::take(&mut pending_tool_results);
+            combined.append(&mut pending_error_images);
+            push_message(&mut messages, "user", combined);
         }
         match message {
             Message::System(_) => continue,
@@ -151,6 +194,9 @@ fn project_messages(request: &ProviderRequest) -> Vec<Value> {
                             content.push(json!({"text": text.text}));
                         }
                         ContentBlock::Thinking(thinking) => {
+                            if !replay_reasoning {
+                                continue;
+                            }
                             if thinking.redacted == Some(true) {
                                 if let Some(signature) = thinking
                                     .thinking_signature
@@ -162,7 +208,7 @@ fn project_messages(request: &ProviderRequest) -> Vec<Value> {
                                     }));
                                 }
                             } else if !thinking.thinking.trim().is_empty() {
-                                if model.is_some_and(is_anthropic_claude) {
+                                if is_claude {
                                     if let Some(signature) = thinking
                                         .thinking_signature
                                         .as_deref()
@@ -204,7 +250,16 @@ fn project_messages(request: &ProviderRequest) -> Vec<Value> {
                 }
             }
             Message::ToolResult(message) => {
-                let mut content = project_user_content(&message.content);
+                let split = if is_claude {
+                    split_error_tool_result_images(&message)
+                } else {
+                    None
+                };
+                let mut content = if let Some(ref split) = split {
+                    project_user_content(&split.content)
+                } else {
+                    project_user_content(&message.content)
+                };
                 if content.is_empty() {
                     content.push(json!({"text": EMPTY_TEXT_PLACEHOLDER}));
                 }
@@ -213,22 +268,34 @@ fn project_messages(request: &ProviderRequest) -> Vec<Value> {
                     "content": content,
                     "status": if message.is_error { "error" } else { "success" }
                 }}));
+                if let Some(split) = split {
+                    pending_error_images.push(json!({"text": split.caption}));
+                    for image in split.images {
+                        if let Some(format) = image_format(&image.mime_type) {
+                            pending_error_images.push(json!({"image": {
+                                "format": format,
+                                "source": {"bytes": image.data}
+                            }}));
+                        }
+                    }
+                }
             }
             Message::Custom(_) => unreachable!("custom messages project to user messages"),
         }
     }
     if !pending_tool_results.is_empty() {
-        push_message(&mut messages, "user", pending_tool_results);
+        let mut combined = std::mem::take(&mut pending_tool_results);
+        combined.append(&mut pending_error_images);
+        push_message(&mut messages, "user", combined);
     }
-    if request.cache_retention != Some(pi_plugin::CacheRetention::None)
-        && model.is_some_and(supports_prompt_caching)
+    if caching
         && let Some(last_user) = messages
             .iter_mut()
             .rev()
             .find(|message| message["role"] == "user")
         && let Some(content) = last_user["content"].as_array_mut()
     {
-        content.push(cache_point(request));
+        content.push(cache_point(retention));
     }
     messages
 }
@@ -303,84 +370,170 @@ fn raw_value(value: &serde_json::value::RawValue) -> Result<Value, ProviderError
     serde_json::from_str(value.get()).map_err(|error| ProviderError::Protocol(error.to_string()))
 }
 
-fn additional_model_fields(request: &ProviderRequest) -> Option<Value> {
+fn model_match_candidates(model: &ModelSpec) -> [String; 2] {
+    let combined = format!("{} {}", model.id, model.name).to_ascii_lowercase();
+    let normalized = combined.replace([' ', '_', '.', ':'], "-");
+    [combined, normalized]
+}
+
+fn is_govcloud_target(model: &ModelSpec, region: Option<&str>) -> bool {
+    if region.is_some_and(|r| r.to_ascii_lowercase().starts_with("us-gov-")) {
+        return true;
+    }
+    let id = model.id.as_str().to_ascii_lowercase();
+    id.starts_with("us-gov.") || id.starts_with("arn:aws-us-gov:")
+}
+
+fn additional_model_fields(request: &ProviderRequest, region: Option<&str>) -> Option<Value> {
     let model = request.model_spec.as_ref()?;
-    if !model.reasoning
-        || request.thinking_level == ThinkingLevel::Off
-        || !is_anthropic_claude(model)
-    {
+    if !model.reasoning {
         return None;
     }
-    if supports_adaptive_thinking(model) {
+    let candidates = model_match_candidates(model);
+    let is_claude = is_anthropic_claude(model);
+    let is_openai_gpt = candidates.iter().any(|s| s.contains("gpt-"));
+
+    if !is_claude && !is_openai_gpt {
+        // Other families (Kimi K3, GLM 5.3) use thinkingLevelMap -> flat reasoning_effort (including "off").
         let effort = model
             .thinking_level_map
             .get(request.thinking_level.as_str())
-            .and_then(Clone::clone)
-            .unwrap_or_else(|| match request.thinking_level {
-                ThinkingLevel::Minimal | ThinkingLevel::Low => "low".to_string(),
-                ThinkingLevel::Medium => "medium".to_string(),
-                ThinkingLevel::High => "high".to_string(),
-                ThinkingLevel::XHigh => "xhigh".to_string(),
-                ThinkingLevel::Max => "max".to_string(),
-                ThinkingLevel::Off => "low".to_string(),
+            .and_then(|value| value.as_deref())?;
+        return Some(json!({"reasoning_effort": effort}));
+    }
+
+    if request.thinking_level == ThinkingLevel::Off {
+        return None;
+    }
+
+    if is_claude {
+        let is_govcloud = is_govcloud_target(model, region);
+        let display = (!is_govcloud).then(|| {
+            request
+                .thinking_display
+                .as_deref()
+                .unwrap_or("summarized")
+                .to_string()
+        });
+        let use_block_binding = !is_govcloud && supports_thinking_block_binding(model);
+
+        if supports_adaptive_thinking(model) {
+            let effort = if request.thinking_level == ThinkingLevel::XHigh
+                && supports_native_xhigh_effort(model)
+            {
+                "xhigh".to_string()
+            } else {
+                model
+                    .thinking_level_map
+                    .get(request.thinking_level.as_str())
+                    .and_then(Clone::clone)
+                    .unwrap_or_else(|| match request.thinking_level {
+                        ThinkingLevel::Minimal | ThinkingLevel::Low => "low".to_string(),
+                        ThinkingLevel::Medium => "medium".to_string(),
+                        ThinkingLevel::High | ThinkingLevel::XHigh | ThinkingLevel::Max => {
+                            "high".to_string()
+                        }
+                        ThinkingLevel::Off => "low".to_string(),
+                    })
+            };
+            let mut thinking = json!({"type": "adaptive"});
+            if let Some(display) = display {
+                thinking["display"] = json!(display);
+            }
+            if use_block_binding {
+                thinking["block_binding"] = json!({"prefix_mismatch_behavior": "drop_block"});
+            }
+            let mut fields = json!({
+                "thinking": thinking,
+                "output_config": {"effort": effort}
             });
+            if use_block_binding {
+                fields["anthropic_beta"] = json!([THINKING_BINDING_CONTROLS_BETA]);
+            }
+            return Some(fields);
+        }
+
+        let raw_budget =
+            thinking_budget_for_level(request.thinking_level, request.thinking_budgets.as_ref());
+        let ceiling = request.max_output_tokens.unwrap_or(model.max_tokens);
+        // Unlike Anthropic Messages, Bedrock preserves an explicitly clamped zero.
+        let budget = clamp_thinking_budget_to_answer_room(raw_budget, ceiling);
+        let mut thinking = json!({
+            "type": "enabled",
+            "budget_tokens": budget
+        });
+        if let Some(display) = display {
+            thinking["display"] = json!(display);
+        }
         return Some(json!({
-            "thinking": {"type": "adaptive", "display": "summarized"},
-            "output_config": {"effort": effort}
+            "thinking": thinking,
+            "anthropic_beta": ["interleaved-thinking-2025-05-14"]
         }));
     }
-    let budget = request
-        .thinking_budgets
-        .and_then(|budgets| budgets.for_level(request.thinking_level))
+
+    if candidates.iter().any(|s| s.contains("gpt-oss")) {
+        let effort = match request.thinking_level {
+            ThinkingLevel::Minimal | ThinkingLevel::Low => "low",
+            ThinkingLevel::Medium => "medium",
+            ThinkingLevel::High | ThinkingLevel::XHigh | ThinkingLevel::Max => "high",
+            ThinkingLevel::Off => return None,
+        };
+        return Some(json!({"reasoning_effort": effort}));
+    }
+
+    let effort = model
+        .thinking_level_map
+        .get(request.thinking_level.as_str())
+        .and_then(|value| value.as_deref())
         .unwrap_or(match request.thinking_level {
-            ThinkingLevel::Minimal => 1_024,
-            ThinkingLevel::Low => 2_048,
-            ThinkingLevel::Medium => 8_192,
-            ThinkingLevel::High | ThinkingLevel::XHigh | ThinkingLevel::Max => 16_384,
-            ThinkingLevel::Off => 0,
-        })
-        .min(
-            request
-                .max_output_tokens
-                .unwrap_or(model.max_tokens)
-                .saturating_sub(1_024),
-        );
-    // Unlike Anthropic Messages, Bedrock preserves an explicitly clamped zero.
-    Some(json!({
-        "thinking": {
-            "type": "enabled",
-            "budget_tokens": budget,
-            "display": "summarized"
-        },
-        "anthropic_beta": ["interleaved-thinking-2025-05-14"]
-    }))
+            ThinkingLevel::Minimal | ThinkingLevel::Low => "low",
+            ThinkingLevel::Medium => "medium",
+            ThinkingLevel::High => "high",
+            ThinkingLevel::XHigh => "xhigh",
+            ThinkingLevel::Max => "max",
+            ThinkingLevel::Off => return None,
+        });
+    Some(json!({"reasoning": {"effort": effort}}))
 }
 
 fn is_anthropic_claude(model: &ModelSpec) -> bool {
     let id = model.id.as_str().to_ascii_lowercase();
     let name = model.name.to_ascii_lowercase();
-    id.contains("anthropic.claude") || id.contains("anthropic/claude") || name.contains("claude")
+    id.contains("anthropic.claude")
+        || id.contains("anthropic/claude")
+        || name.contains("anthropic.claude")
+        || name.contains("anthropic/claude")
+        || name.contains("claude")
 }
 
-fn supports_prompt_caching(model: &ModelSpec) -> bool {
-    let candidate = format!("{} {}", model.id, model.name)
-        .to_ascii_lowercase()
-        .replace([' ', '_', '.', ':'], "-");
-    candidate.contains("claude-3-5-haiku")
-        || candidate.contains("claude-3-7-sonnet")
-        || candidate.contains("claude-4-")
-        || candidate.contains("claude-haiku-4")
-        || candidate.contains("claude-opus-4")
-        || candidate.contains("claude-sonnet-4")
-        || candidate.contains("claude-fable-5")
-        || candidate.contains("claude-opus-5")
-        || candidate.contains("claude-sonnet-5")
+fn supports_prompt_caching(
+    model: &ModelSpec,
+    env: Option<&Environment>,
+    force_cache: bool,
+) -> bool {
+    let candidates = model_match_candidates(model);
+    let has_claude_ref = candidates.iter().any(|s| s.contains("claude"));
+    if !has_claude_ref {
+        return force_cache
+            || pi_provider::lookup_provider_env(env, "AWS_BEDROCK_FORCE_CACHE").as_deref()
+                == Some("1");
+    }
+    candidates.iter().any(|candidate| {
+        candidate.contains("fable-5")
+            || candidate.contains("opus-5")
+            || candidate.contains("sonnet-5")
+            || candidate.contains("haiku-5")
+            || candidate.contains("-4-")
+            || candidate.contains("claude-haiku-4")
+            || candidate.contains("claude-opus-4")
+            || candidate.contains("claude-sonnet-4")
+            || candidate.contains("claude-3-7-sonnet")
+            || candidate.contains("claude-3-5-haiku")
+    })
 }
 
 fn supports_adaptive_thinking(model: &ModelSpec) -> bool {
-    let candidate = format!("{} {}", model.id, model.name)
-        .to_ascii_lowercase()
-        .replace([' ', '_', '.', ':'], "-");
+    let candidates = model_match_candidates(model);
     [
         "opus-4-6",
         "opus-4-7",
@@ -388,10 +541,24 @@ fn supports_adaptive_thinking(model: &ModelSpec) -> bool {
         "opus-5",
         "sonnet-4-6",
         "sonnet-5",
+        "haiku-5",
         "fable-5",
     ]
     .iter()
-    .any(|value| candidate.contains(value))
+    .any(|value| candidates.iter().any(|candidate| candidate.contains(value)))
+}
+
+fn supports_native_xhigh_effort(model: &ModelSpec) -> bool {
+    let candidates = model_match_candidates(model);
+    [
+        "opus-4-7", "opus-4-8", "opus-5", "sonnet-5", "haiku-5", "fable-5",
+    ]
+    .iter()
+    .any(|value| candidates.iter().any(|candidate| candidate.contains(value)))
+}
+
+fn supports_thinking_block_binding(model: &ModelSpec) -> bool {
+    supports_native_xhigh_effort(model)
 }
 
 pub fn stream_response(
@@ -779,11 +946,22 @@ fn parse_usage(value: &Value) -> Usage {
     let usage = value.get("usage").unwrap_or(&Value::Null);
     let input = number(usage, "inputTokens");
     let output = number(usage, "outputTokens");
+    let cache_write_1h = usage
+        .get("cacheDetails")
+        .and_then(Value::as_array)
+        .map(|details| {
+            details
+                .iter()
+                .filter(|detail| detail.get("ttl").and_then(Value::as_str) == Some("1h"))
+                .map(|detail| number(detail, "inputTokens"))
+                .sum()
+        });
     Usage {
         input,
         output,
         cache_read: number(usage, "cacheReadInputTokens"),
         cache_write: number(usage, "cacheWriteInputTokens"),
+        cache_write_1h,
         total_tokens: number(usage, "totalTokens").max(input.saturating_add(output)),
         ..Usage::default()
     }
@@ -799,7 +977,7 @@ fn map_stop_reason(reason: &str) -> Result<StopReason, ProviderError> {
         "max_tokens" | "model_context_window_exceeded" => Ok(StopReason::Length),
         "tool_use" => Ok(StopReason::ToolUse),
         other => Err(ProviderError::Failure(format!(
-            "Bedrock stopped with unsupported reason {other:?}"
+            "Provider stopped with: {other}"
         ))),
     }
 }
@@ -816,12 +994,25 @@ fn exception_message(frame: &EventFrame) -> String {
 }
 
 fn payload_error(kind: &str, value: &Value) -> String {
+    let prefix = match kind {
+        "InternalServerException" => "Internal server error",
+        "ModelStreamErrorException" => "Model stream error",
+        "ValidationException" => "Validation error",
+        "ThrottlingException" => "Throttling error",
+        "ServiceUnavailableException" => "Service unavailable",
+        other => other,
+    };
     let message = value
         .get("message")
         .or_else(|| value.get("Message"))
         .and_then(Value::as_str)
         .unwrap_or("unknown Bedrock error");
-    format!("{kind}: {message}")
+    let hint = if message.to_ascii_lowercase().contains("data retention mode") {
+        format!(" See {BEDROCK_DATA_RETENTION_DOCS_URL} for supported data retention modes.")
+    } else {
+        String::new()
+    };
+    format!("{prefix}: {message}{hint}")
 }
 
 fn map_transport_error(error: pi_provider::TransportError) -> ProviderError {
@@ -876,6 +1067,9 @@ mod tests {
             headers: BTreeMap::new(),
             sampling_params: BTreeMap::from([("temperature".to_string(), raw(&json!(0.2)))]),
             session_id: None,
+            service_tier: None,
+            thinking_display: None,
+            metadata_user_id: None,
         }
     }
 
@@ -937,6 +1131,101 @@ mod tests {
         assert_eq!(
             body["additionalModelRequestFields"]["output_config"]["effort"],
             "high"
+        );
+    }
+
+    #[test]
+    fn bedrock_conformance_govcloud_block_binding_non_claude_reasoning_cache_details_and_error_images()
+     {
+        // Opus 4.7+ / Haiku 5 get block_binding + thinking-binding-controls beta outside GovCloud
+        let mut req = request();
+        req.model_spec.as_mut().unwrap().id = "us.anthropic.claude-haiku-5".into();
+        req.model_spec.as_mut().unwrap().name = "Claude Haiku 5".into();
+        req.model = "us.anthropic.claude-haiku-5".into();
+        req.thinking_level = ThinkingLevel::XHigh;
+        let body = request_body_with_context(&req, Some("us-east-1"), None, false).unwrap();
+        assert_eq!(
+            body["additionalModelRequestFields"]["thinking"]["block_binding"]["prefix_mismatch_behavior"],
+            "drop_block"
+        );
+        assert_eq!(
+            body["additionalModelRequestFields"]["anthropic_beta"][0],
+            THINKING_BINDING_CONTROLS_BETA
+        );
+        assert_eq!(
+            body["additionalModelRequestFields"]["output_config"]["effort"],
+            "xhigh"
+        );
+        assert_eq!(body["system"][1]["cachePoint"]["type"], "default");
+
+        // GovCloud omits display and block_binding
+        let gov = request_body_with_context(&req, Some("us-gov-west-1"), None, false).unwrap();
+        assert!(
+            gov["additionalModelRequestFields"]["thinking"]
+                .get("display")
+                .is_none()
+        );
+        assert!(
+            gov["additionalModelRequestFields"]["thinking"]
+                .get("block_binding")
+                .is_none()
+        );
+        assert!(
+            gov["additionalModelRequestFields"]
+                .get("anthropic_beta")
+                .is_none()
+        );
+
+        // Non-Claude GPT-5 uses reasoning.effort; gpt-oss uses flat reasoning_effort; Kimi uses thinkingLevelMap including "off"
+        let mut gpt = request();
+        gpt.model_spec.as_mut().unwrap().id = "openai.gpt-5.6".into();
+        gpt.model_spec.as_mut().unwrap().name = "GPT-5.6".into();
+        gpt.model = "openai.gpt-5.6".into();
+        gpt.thinking_level = ThinkingLevel::XHigh;
+        let gpt_body = request_body_with_context(&gpt, None, None, false).unwrap();
+        assert_eq!(
+            gpt_body["additionalModelRequestFields"]["reasoning"]["effort"],
+            "xhigh"
+        );
+
+        let mut kimi = request();
+        kimi.model_spec.as_mut().unwrap().id = "moonshot.kimi-k3".into();
+        kimi.model_spec.as_mut().unwrap().name = "Kimi K3".into();
+        kimi.model = "moonshot.kimi-k3".into();
+        kimi.model_spec
+            .as_mut()
+            .unwrap()
+            .thinking_level_map
+            .insert("off".into(), Some("none".into()));
+        kimi.model_spec.as_mut().unwrap().compat =
+            Some(raw(&json!({"supportsReasoningReplay": false})));
+        kimi.thinking_level = ThinkingLevel::Off;
+        let kimi_body = request_body_with_context(&kimi, None, None, true).unwrap();
+        assert_eq!(
+            kimi_body["additionalModelRequestFields"]["reasoning_effort"],
+            "none"
+        );
+        // force_cache adds cachePoint even for non-Claude ARN
+        assert_eq!(kimi_body["system"][1]["cachePoint"]["type"], "default");
+
+        // cacheDetails parses 1h cache writes
+        let parsed = parse_usage(&json!({
+            "usage": {
+                "inputTokens": 10,
+                "outputTokens": 5,
+                "cacheWriteInputTokens": 40,
+                "cacheDetails": [
+                    {"ttl": "5m", "inputTokens": 15},
+                    {"ttl": "1h", "inputTokens": 25}
+                ]
+            }
+        }));
+        assert_eq!(parsed.cache_write_1h, Some(25));
+
+        // Retryable exception prefixes
+        assert_eq!(
+            payload_error("ServiceUnavailableException", &json!({"message": "busy"})),
+            "Service unavailable: busy"
         );
     }
 }

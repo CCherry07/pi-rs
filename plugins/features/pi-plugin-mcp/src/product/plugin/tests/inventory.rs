@@ -52,7 +52,6 @@ async fn hidden_remote_tool_selection_and_cancel_are_read_only() {
             None,
         ));
         let context = CommandContext::with_plugin_context(
-            directory.path().into(),
             pi_core::AbortHandle::new().1,
             PluginContextEpoch::new(access.clone()).command_context(),
         );

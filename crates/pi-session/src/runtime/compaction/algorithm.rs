@@ -813,6 +813,7 @@ pub(super) fn combine_usage(first: &Usage, second: &Usage) -> Usage {
         cache_write: first.cache_write.saturating_add(second.cache_write),
         cache_write_1h: combine_optional(first.cache_write_1h, second.cache_write_1h),
         reasoning: combine_optional(first.reasoning, second.reasoning),
+        image_output: combine_optional(first.image_output, second.image_output),
         total_tokens: first.total_tokens.saturating_add(second.total_tokens),
         cost: UsageCost {
             total_from_provider: None,

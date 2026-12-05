@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use pi_agent::AgentOptions;
-use pi_core::{ModelId, ModelSpec, PluginId, ProviderId, ThinkingLevel, WorkspaceSpec};
+use pi_core::{ModelId, ModelSpec, PluginId, ProviderId, ThinkingLevel};
 use pi_plugin::{
     ModelSelectEvent, ModelSelectSource, Plugin, PluginError, ProviderPlugin,
     ProviderRegisterContext, SessionPluginContext, ThinkingLevelSelectEvent, UserBashEvent,
@@ -15,10 +15,9 @@ use pi_runtime::{PiRuntime, PiRuntimeBuilder};
 use pi_session::{AgentSession, AgentSessionEvent, AgentSessionOptions, ShellExecutionOptions};
 use pi_test_support::ScriptedProviderPlugin;
 
-fn runtime_builder(cwd: &Path) -> PiRuntimeBuilder {
+fn runtime_builder(_cwd: &Path) -> PiRuntimeBuilder {
     PiRuntime::builder()
-        .workspace(WorkspaceSpec::from_cwd(cwd))
-        .provider_plugin(ScriptedProviderPlugin::scripted([]))
+        .provider(ScriptedProviderPlugin::scripted([]))
         .agent_options(AgentOptions {
             provider_id: ProviderId::new("scripted"),
             model_id: ModelId::new("test"),
@@ -126,7 +125,7 @@ async fn user_bash_first_result_is_recorded_once_without_local_executor_or_mater
         calls.iter().map(|call| call.0.as_str()).collect::<Vec<_>>(),
         ["pass", "complete"]
     );
-    assert_eq!(calls[1].1.cwd, directory.path());
+    assert_eq!(calls[1].1.cwd, None);
     assert!(calls[1].1.exclude_from_context);
 }
 
@@ -316,7 +315,7 @@ async fn model_select_observes_committed_state_and_distinguishes_set_from_cycle(
     let retained = Arc::new(Mutex::new(Weak::new()));
     let events = Arc::new(Mutex::new(Vec::new()));
     let runtime = runtime_builder(directory.path())
-        .provider_plugin(ModelCatalog)
+        .provider(ModelCatalog)
         .agent_options(AgentOptions {
             provider_id: ProviderId::new("scripted"),
             model_id: ModelId::new("reasoning"),
@@ -397,7 +396,7 @@ async fn thinking_level_observers_do_not_block_sync_setters_and_include_model_cl
     let (started, mut observed) = tokio::sync::mpsc::unbounded_channel();
     let release = Arc::new(tokio::sync::Notify::new());
     let runtime = runtime_builder(directory.path())
-        .provider_plugin(ModelCatalog)
+        .provider(ModelCatalog)
         .agent_options(AgentOptions {
             provider_id: "scripted".into(),
             model_id: "reasoning".into(),

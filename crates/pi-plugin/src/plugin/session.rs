@@ -23,7 +23,6 @@ pub use pi_plugin::ForkPosition as SessionForkPosition;
 pub struct SessionIdentity {
     pub id: String,
     pub path: PathBuf,
-    pub cwd: PathBuf,
     pub parent_session_id: Option<String>,
 }
 
@@ -39,7 +38,7 @@ pub struct SessionPluginContext {
     plugin_id: PluginId,
     generation: u64,
     identity: SessionIdentity,
-    workspace: crate::WorkspaceSnapshot,
+    env: crate::Environment,
     pub session: PluginSessionContext,
     pub models: ModelsContext,
     pub ui: UiContext,
@@ -83,7 +82,7 @@ impl SessionPluginContext {
         Self {
             plugin_id,
             generation,
-            workspace: context.workspace_or_cwd(&session.cwd),
+            env: context.env().clone(),
             identity: session,
             session: context.session,
             models: context.models,
@@ -100,12 +99,13 @@ impl SessionPluginContext {
         self.generation
     }
 
-    pub fn workspace(&self) -> &crate::WorkspaceSnapshot {
-        &self.workspace
+    pub fn env(&self) -> &crate::Environment {
+        &self.env
     }
 
-    pub fn cwd(&self) -> &std::path::Path {
-        self.workspace.cwd()
+    pub fn with_env(mut self, env: crate::Environment) -> Self {
+        self.env = env;
+        self
     }
 
     pub fn identity(&self) -> &SessionIdentity {
@@ -141,7 +141,7 @@ impl SessionPluginContext {
         Self {
             plugin_id,
             generation,
-            workspace: context.workspace_or_cwd(&identity.cwd),
+            env: context.env().clone(),
             identity,
             session: context.session,
             models: context.models,
@@ -202,7 +202,7 @@ pub struct ThinkingLevelSelectEvent {
 pub struct UserBashEvent {
     pub command: String,
     pub exclude_from_context: bool,
-    pub cwd: PathBuf,
+    pub cwd: Option<PathBuf>,
     pub signal: AbortSignal,
 }
 

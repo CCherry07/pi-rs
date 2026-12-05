@@ -381,7 +381,7 @@ mod tests {
         let (writer, reader) = tokio::io::duplex(8192);
         let bridge = Arc::new(RpcUiBridge::new(RpcOutput::with_writer(writer)));
         let epoch = PluginContextEpoch::new(Arc::new(
-            PiPluginContext::new(PresentationMode::Rpc, true, PluginContextBinding::new())
+            PiPluginContext::new(PresentationMode::Rpc, PluginContextBinding::new())
                 .with_ui_bridge(bridge.clone()),
         ));
         let ui = epoch.context().ui;

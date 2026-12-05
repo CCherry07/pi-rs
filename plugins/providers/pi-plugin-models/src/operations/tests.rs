@@ -93,7 +93,7 @@ async fn specialized_auth_header_resolves_source_per_request_and_preserves_bille
             .classify(
                 model.clone(),
                 request.clone(),
-                ProviderCallContext::without_plugins("/", model.provider.clone(), model.id.clone()),
+                ProviderCallContext::without_plugins(model.provider.clone(), model.id.clone()),
                 AbortHandle::new().1,
             )
             .await
@@ -153,7 +153,7 @@ async fn openai_decisions_does_not_send_oauth_tokens() {
         .classify(
             model,
             request,
-            ProviderCallContext::without_plugins("/", "openai".into(), "judge".into()),
+            ProviderCallContext::without_plugins("openai".into(), "judge".into()),
             AbortHandle::new().1,
         )
         .await;
@@ -225,7 +225,6 @@ async fn llama_catalog_and_requests_allow_optional_authentication() {
                 model,
                 request,
                 ProviderCallContext::without_plugins(
-                    "/",
                     "local".into(),
                     "unauthenticated-local".into(),
                 ),

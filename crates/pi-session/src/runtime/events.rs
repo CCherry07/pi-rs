@@ -123,6 +123,12 @@ pub enum AgentSessionEvent {
     PluginError {
         diagnostic: pi_plugin::PluginDiagnostic,
     },
+    ActivityUpdated {
+        activity: pi_plugin::ActivitySnapshot,
+    },
+    ActivityRemoved {
+        id: pi_plugin::ActivityId,
+    },
     ThinkingLevelChanged {
         level: ThinkingLevel,
     },
@@ -197,6 +203,7 @@ pub struct AgentSessionSnapshot {
     pub auto_retry: Option<AutoRetrySnapshot>,
     pub bash: Option<BashExecutionSnapshot>,
     pub name: Option<String>,
+    pub activities: Vec<pi_plugin::ActivitySnapshot>,
 }
 
 #[derive(Debug, Clone)]
@@ -236,6 +243,7 @@ impl AgentSessionEventHub {
                 auto_retry: None,
                 bash: None,
                 name,
+                activities: Vec::new(),
             }),
             sender,
             observers: Arc::default(),
@@ -300,6 +308,34 @@ impl AgentSessionEventHub {
 
     pub(crate) fn publish_plugin_error(&self, diagnostic: pi_plugin::PluginDiagnostic) {
         self.publish(AgentSessionEvent::PluginError { diagnostic }, |_| {});
+    }
+
+    pub(crate) fn publish_activity(&self, activity: pi_plugin::ActivitySnapshot) {
+        self.publish(
+            AgentSessionEvent::ActivityUpdated {
+                activity: activity.clone(),
+            },
+            |snapshot| {
+                if let Some(existing) = snapshot
+                    .activities
+                    .iter_mut()
+                    .find(|entry| entry.id == activity.id)
+                {
+                    *existing = activity;
+                } else {
+                    snapshot.activities.push(activity);
+                }
+            },
+        );
+    }
+
+    pub(crate) fn clear_activity(&self, id: pi_plugin::ActivityId) {
+        self.publish(
+            AgentSessionEvent::ActivityRemoved { id: id.clone() },
+            |snapshot| {
+                snapshot.activities.retain(|entry| entry.id != id);
+            },
+        );
     }
 
     pub(crate) fn publish_agent(&self, event: AgentEvent, agent: AgentStateSnapshot) {

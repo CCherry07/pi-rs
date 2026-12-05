@@ -1,9 +1,18 @@
 use async_trait::async_trait;
 use pi_core::{PluginId, ToolCallId, ToolResult, ToolSpec};
-use pi_plugin::{Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
+use pi_plugin::{
+    Plugin, Presentation, RegisterContext, SemanticColor, Tool, ToolContext, ToolError,
+    ToolPresentationContext, ToolPresenter, ToolUpdateSink, ViewBlock, ViewLine, ViewSpan,
+    ViewStyle,
+};
+use pi_tool_support::presentation::{
+    DEFAULT_MAX_BYTES, LS_COMPACT_PREVIEW_LINES, LS_PREVIEW_LINES, arg_str, format_size,
+    preview_limit, push_preview_or_error, push_result_images, tool_frame_for_ctx, tool_path_spans,
+    tool_title_span,
+};
 use pi_tool_support::with_prompt;
 use pi_tool_support::{
-    execution, json_value, optional_result_limit, raw_json, resolve_to_cwd, spec,
+    execution, json_value, optional_result_limit, raw_json, require_tool_cwd, resolve_to_cwd, spec,
     truncate_lines_by_bytes,
 };
 use serde_json::{Map, Value, json, value::RawValue};
@@ -14,13 +23,82 @@ const MAX_OUTPUT_BYTES: usize = 50 * 1024;
 
 pub struct LsPlugin;
 pub struct LsTool;
+pub struct LsPresenter;
+
+impl ToolPresenter for LsPresenter {
+    fn matches_tool(&self, tool_name: &str) -> bool {
+        tool_name == "ls"
+    }
+
+    fn present_tool(
+        &self,
+        ctx: &ToolPresentationContext<'_>,
+        _next: &dyn Fn() -> Option<Presentation>,
+    ) -> Option<Presentation> {
+        let raw_path = arg_str(ctx.args, "path").or(ctx.fallback_detail.map(Ok));
+        let mut header_spans = vec![tool_title_span("ls"), ViewSpan::raw(" ")];
+        header_spans.extend(tool_path_spans(raw_path, ctx.cwd, Some(".")));
+        if let Some(limit) = ctx.args.get("limit").and_then(Value::as_u64) {
+            header_spans.push(ViewSpan::styled(
+                format!(" (limit {limit})"),
+                ViewStyle::semantic(SemanticColor::ToolOutput),
+            ));
+        }
+
+        let mut body = Vec::new();
+        let limit = preview_limit(
+            LS_PREVIEW_LINES,
+            LS_COMPACT_PREVIEW_LINES,
+            ctx.preferences.density,
+        );
+        push_preview_or_error(&mut body, ctx, limit);
+
+        if let Some(details) = ctx.details() {
+            let mut warnings = Vec::new();
+            if let Some(limit) = details.get("entryLimitReached").and_then(Value::as_u64) {
+                warnings.push(format!("{limit} entries limit"));
+            }
+            if let Some(trunc) = details.get("truncation")
+                && trunc
+                    .get("truncated")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            {
+                let max_b = trunc
+                    .get("maxBytes")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(DEFAULT_MAX_BYTES);
+                warnings.push(format!("{} limit", format_size(max_b)));
+            }
+            if !warnings.is_empty() {
+                body.push(ViewBlock::Line(ViewLine::new(vec![ViewSpan::styled(
+                    format!("[Truncated: {}]", warnings.join(", ")),
+                    ViewStyle::semantic(SemanticColor::Warning),
+                )])));
+            }
+        }
+
+        push_result_images(&mut body, ctx.render_result);
+        Some(Presentation {
+            frame: tool_frame_for_ctx(ctx),
+            icon: None,
+            header: ViewLine::new(header_spans),
+            body,
+            footer: None,
+            collapsible: true,
+        })
+    }
+}
+
 #[pi_plugin::plugin]
 impl Plugin for LsPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("ls-tool")
     }
     fn register(&self, c: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
-        c.register_tool(Arc::new(LsTool))
+        c.register_tool(Arc::new(LsTool))?;
+        c.register_tool_presenter(Arc::new(LsPresenter));
+        Ok(())
     }
 }
 #[async_trait]
@@ -48,8 +126,9 @@ impl Tool for LsTool {
     ) -> Result<ToolResult, ToolError> {
         let input = json_value(&input)?;
         context.signal().check().map_err(|_| ToolError::Aborted)?;
+        let cwd = require_tool_cwd(&context)?;
         let path = resolve_to_cwd(
-            context.cwd(),
+            &cwd,
             input.get("path").and_then(Value::as_str).unwrap_or("."),
         )?;
         let limit = optional_result_limit(&input, "limit", DEFAULT_LIMIT)?;
@@ -143,7 +222,7 @@ mod tests {
         let (updates, _) = ToolUpdateSink::channel();
         LsTool
             .execute(
-                ToolContext::standalone(cwd.to_path_buf(), signal),
+                pi_tool_support::standalone_tool_context(cwd, signal),
                 ToolCallId::new("test"),
                 raw_json(input),
                 updates,
@@ -177,7 +256,7 @@ mod tests {
         let (updates, _) = ToolUpdateSink::channel();
         let result = LsTool
             .execute(
-                ToolContext::standalone(dir.path().to_path_buf(), signal),
+                pi_tool_support::standalone_tool_context(dir.path(), signal),
                 ToolCallId::new("1"),
                 raw_json(json!({})),
                 updates,
@@ -344,7 +423,7 @@ mod tests {
 
         let result = LsTool
             .execute(
-                ToolContext::standalone(dir.path().to_path_buf(), signal),
+                pi_tool_support::standalone_tool_context(dir.path(), signal),
                 ToolCallId::new("test"),
                 raw_json(json!({"path":"missing"})),
                 updates,

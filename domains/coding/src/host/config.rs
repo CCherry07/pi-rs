@@ -19,7 +19,7 @@ pub struct Config {
     pub features: Features,
     pub cwd: PathBuf,
     /// Complete environment for direct runtime composition; managed sessions supply their own saved spec.
-    pub workspace: Option<pi_core::WorkspaceSnapshot>,
+    pub workspace: Option<pi_workspace::WorkspaceSnapshot>,
     pub agent_dir: PathBuf,
     pub session_path: PathBuf,
     pub model: Option<String>,
@@ -40,11 +40,11 @@ pub struct Config {
     pub offline: bool,
     /// Explicit skill files/directories, retained independently of discovered settings on reload.
     pub explicit_skill_paths: Vec<PathBuf>,
-    /// Selected named preset in `<agent_dir>/workspace.json` (`--workspace <name>`).
+    /// Selected named preset in `<agent_dir>/workspaces.json` (`--workspace <name>`).
     pub workspace_preset: Option<String>,
     /// Additional workspace root directories supplied explicitly (`--add-dir <dir>`).
     pub additional_dirs: Vec<PathBuf>,
-    /// Whether to load `<agent_dir>/workspace.json` and trusted `<cwd>/.pi/workspace.json`.
+    /// Whether to load `<agent_dir>/workspaces.json`.
     pub load_workspace_config: bool,
     /// ACP clients supply their own transient MCP servers instead of local files.
     pub load_mcp_config: bool,
@@ -108,6 +108,7 @@ impl Config {
             skills: self.features.skills && requested.skills,
             prompt_templates: self.features.prompt_templates && requested.prompt_templates,
             session_transfer: self.features.session_transfer && requested.session_transfer,
+            tidy: self.features.tidy && requested.tidy,
         }
     }
 
@@ -120,6 +121,20 @@ impl Config {
             discover_extensions: self.discover_extensions,
             offline: self.offline,
         }
+    }
+
+    /// Builds a [`pi_settings::SettingsContext`] reflecting `cwd`, `project_trusted`, and any
+    /// active `workspace_preset` when `load_workspace_config` is enabled.
+    pub fn settings_context(&self, project_trusted: bool) -> pi_settings::SettingsContext {
+        if !self.load_workspace_config {
+            return pi_settings::SettingsContext::new(&self.cwd, project_trusted);
+        }
+        crate::host::workspace_settings_context(
+            &self.agent_dir,
+            &self.cwd,
+            self.workspace_preset.as_deref(),
+            project_trusted,
+        )
     }
 
     /// Resolve startup skill paths once so later sessions keep the same explicit resources.

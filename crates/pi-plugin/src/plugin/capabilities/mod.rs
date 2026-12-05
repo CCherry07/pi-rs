@@ -68,7 +68,7 @@ impl<T> PluginContext for T where
 #[doc(hidden)]
 #[derive(Clone)]
 pub struct ContextParts {
-    workspace: Option<crate::WorkspaceSnapshot>,
+    env: crate::Environment,
     pub session: SessionContext,
     pub models: ModelsContext,
     pub ui: UiContext,
@@ -77,17 +77,15 @@ pub struct ContextParts {
 impl ContextParts {
     pub fn new(handle: PluginContextHandle) -> Self {
         Self {
-            workspace: handle.workspace().cloned(),
+            env: handle.env().clone(),
             session: SessionContext::from_handle(handle.clone()),
             models: ModelsContext::from_handle(handle.clone()),
             ui: UiContext::new(handle),
         }
     }
 
-    pub fn workspace_or_cwd(&self, cwd: &std::path::Path) -> crate::WorkspaceSnapshot {
-        self.workspace
-            .clone()
-            .unwrap_or_else(|| crate::WorkspaceSpec::from_cwd(cwd).snapshot())
+    pub fn env(&self) -> &crate::Environment {
+        &self.env
     }
 
     pub fn unavailable() -> Self {
@@ -99,7 +97,7 @@ impl ContextParts {
 #[doc(hidden)]
 #[derive(Clone)]
 pub struct CommandContextParts {
-    workspace: Option<crate::WorkspaceSnapshot>,
+    env: crate::Environment,
     pub session: CommandSessionContext,
     pub models: CommandModelsContext,
     pub ui: UiContext,
@@ -108,17 +106,15 @@ pub struct CommandContextParts {
 impl CommandContextParts {
     pub fn new(handle: PluginContextHandle) -> Self {
         Self {
-            workspace: handle.workspace().cloned(),
+            env: handle.env().clone(),
             session: CommandSessionContext::from_handle(handle.clone()),
             models: CommandModelsContext::from_handle(handle.clone()),
             ui: UiContext::new(handle),
         }
     }
 
-    pub fn workspace_or_cwd(&self, cwd: &std::path::Path) -> crate::WorkspaceSnapshot {
-        self.workspace
-            .clone()
-            .unwrap_or_else(|| crate::WorkspaceSpec::from_cwd(cwd).snapshot())
+    pub fn env(&self) -> &crate::Environment {
+        &self.env
     }
 
     pub fn unavailable() -> Self {

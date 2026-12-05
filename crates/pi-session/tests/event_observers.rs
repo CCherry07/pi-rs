@@ -16,9 +16,8 @@ use tokio::sync::Notify;
 async fn session(turns: Vec<ScriptedTurn>) -> (tempfile::TempDir, Arc<AgentSession>) {
     let directory = tempfile::tempdir().unwrap();
     let runtime = PiRuntime::builder()
-        .provider_plugin(ScriptedProviderPlugin::scripted(turns))
+        .provider(ScriptedProviderPlugin::scripted(turns))
         .agent_options(AgentOptions {
-            cwd: directory.path().to_path_buf(),
             provider_id: "scripted".into(),
             model_id: "test".into(),
             ..AgentOptions::default()

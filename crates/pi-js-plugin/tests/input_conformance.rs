@@ -161,7 +161,6 @@ async fn undefined_and_explicit_continue_leave_input_unchanged() {
 
     let patch = driver
         .input(
-            std::path::Path::new("/workspace"),
             &signal,
             input(
                 "original",
@@ -201,7 +200,6 @@ async fn transforms_chain_preserve_omitted_images_and_isolate_errors() {
 
     let patch = driver
         .input(
-            std::path::Path::new("/workspace"),
             &signal,
             input(
                 "X",
@@ -266,11 +264,7 @@ async fn dynamic_snapshot_handlers_still_chain_through_rust_validation() {
     let (_, signal) = AbortHandle::new();
 
     let patch = driver
-        .input(
-            std::path::Path::new("/workspace"),
-            &signal,
-            input("X", None, InputSource::Interactive, None),
-        )
+        .input(&signal, input("X", None, InputSource::Interactive, None))
         .await
         .unwrap();
 
@@ -309,11 +303,7 @@ async fn dynamic_hook_diagnostics_keep_source_path_and_raw_message() {
     let driver = dynamic_driver(dispatcher);
     let (_, signal) = AbortHandle::new();
     let patch = driver
-        .input(
-            std::path::Path::new("/workspace"),
-            &signal,
-            input("X", None, InputSource::Rpc, None),
-        )
+        .input(&signal, input("X", None, InputSource::Rpc, None))
         .await
         .unwrap();
     assert!(
@@ -348,11 +338,7 @@ async fn handled_short_circuits_later_handlers_and_extensions() {
     let (_, signal) = AbortHandle::new();
 
     let patch = driver
-        .input(
-            std::path::Path::new("/workspace"),
-            &signal,
-            input("X", None, InputSource::Extension, None),
-        )
+        .input(&signal, input("X", None, InputSource::Extension, None))
         .await
         .unwrap();
 

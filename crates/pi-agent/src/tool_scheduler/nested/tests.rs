@@ -227,7 +227,7 @@ async fn nested_scope_filters_and_enforces_names_and_retires_with_parent() {
         &["invoke", "active", "deferred", "inactive", "model-only"].map(String::from),
         "test scope",
     );
-    let scheduler = ToolScheduler::new(Arc::new(registries), Arc::new(plugins), ".".into(), 2);
+    let scheduler = ToolScheduler::new(Arc::new(registries), Arc::new(plugins), 2);
     let batch = run(
         scheduler,
         Arc::clone(&observed),
@@ -326,7 +326,7 @@ async fn nested_parallelism_is_bounded_and_sequential_calls_are_exclusive() {
                 .unwrap();
         }
         let (plugins, registries) = builder.register_plugins(Vec::new()).unwrap();
-        let scheduler = ToolScheduler::new(Arc::new(registries), Arc::new(plugins), ".".into(), 2);
+        let scheduler = ToolScheduler::new(Arc::new(registries), Arc::new(plugins), 2);
         let batch = run(
             scheduler,
             Arc::clone(&observed),
@@ -477,7 +477,7 @@ async fn nested_cancellation_releases_gate_and_parent_settlement_cancels_unawait
             )
             .unwrap();
         let (plugins, registries) = builder.register_plugins(Vec::new()).unwrap();
-        let scheduler = ToolScheduler::new(Arc::new(registries), Arc::new(plugins), ".".into(), 1);
+        let scheduler = ToolScheduler::new(Arc::new(registries), Arc::new(plugins), 1);
         let batch = tokio::time::timeout(
             Duration::from_secs(1),
             run(
@@ -625,7 +625,7 @@ async fn external_parent_abort_finalizes_nested_hook_once_and_bounds_stalled_cle
                 stall,
             })])
             .unwrap();
-        let scheduler = ToolScheduler::new(Arc::new(registries), Arc::new(plugins), ".".into(), 1);
+        let scheduler = ToolScheduler::new(Arc::new(registries), Arc::new(plugins), 1);
         let (abort, signal) = AbortHandle::new();
         let run_id = RunId::new("external-cancel");
         let assistant = assistant();

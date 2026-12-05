@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -46,6 +45,12 @@ pub struct ProviderRequest {
     /// Routing identity, normally the persisted session affinity key. Standalone
     /// callers may supply a fresh identity without enabling prompt caching.
     pub session_id: Option<String>,
+    /// Optional provider service tier (e.g. OpenAI `flex` / `priority` / `fast`).
+    pub service_tier: Option<String>,
+    /// Optional thinking display mode (e.g. Anthropic `summarized` / `omitted`).
+    pub thinking_display: Option<String>,
+    /// Optional end-user / routing metadata identifier (e.g. Anthropic `metadata.user_id`).
+    pub metadata_user_id: Option<String>,
 }
 
 pub type ProviderStream =
@@ -57,7 +62,6 @@ pub type ProviderStream =
 #[derive(Clone)]
 pub struct ProviderCallContext {
     generation: u64,
-    cwd: PathBuf,
     provider_id: ProviderId,
     model_id: ModelId,
     provider_plugins: Arc<ProviderPluginDriver>,
@@ -68,7 +72,6 @@ impl std::fmt::Debug for ProviderCallContext {
         formatter
             .debug_struct("ProviderCallContext")
             .field("generation", &self.generation)
-            .field("cwd", &self.cwd)
             .field("provider_id", &self.provider_id)
             .field("model_id", &self.model_id)
             .finish_non_exhaustive()
@@ -78,28 +81,21 @@ impl std::fmt::Debug for ProviderCallContext {
 impl ProviderCallContext {
     pub fn new(
         generation: u64,
-        cwd: impl Into<PathBuf>,
         provider_id: ProviderId,
         model_id: ModelId,
         provider_plugins: Arc<ProviderPluginDriver>,
     ) -> Self {
         Self {
             generation,
-            cwd: cwd.into(),
             provider_id,
             model_id,
             provider_plugins,
         }
     }
 
-    pub fn without_plugins(
-        cwd: impl Into<PathBuf>,
-        provider_id: ProviderId,
-        model_id: ModelId,
-    ) -> Self {
+    pub fn without_plugins(provider_id: ProviderId, model_id: ModelId) -> Self {
         Self::new(
             0,
-            cwd,
             provider_id,
             model_id,
             Arc::new(
@@ -111,6 +107,10 @@ impl ProviderCallContext {
 
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    pub fn env(&self) -> &crate::Environment {
+        self.provider_plugins.env()
     }
 
     pub fn provider_id(&self) -> &ProviderId {
@@ -131,7 +131,6 @@ impl ProviderCallContext {
                 self.generation,
                 &self.provider_id,
                 &self.model_id,
-                &self.cwd,
                 signal,
                 payload,
             )
@@ -149,7 +148,6 @@ impl ProviderCallContext {
                 self.generation,
                 &self.provider_id,
                 &self.model_id,
-                &self.cwd,
                 signal,
                 headers,
             )
@@ -167,7 +165,6 @@ impl ProviderCallContext {
                 self.generation,
                 &self.provider_id,
                 &self.model_id,
-                &self.cwd,
                 signal,
                 status,
                 headers,

@@ -1,6 +1,7 @@
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use async_trait::async_trait;
 use pi_agent::AgentOptions;
 use pi_core::{Message, ModelId, PluginId, ProviderId, UserMessage};
 use pi_plugin::{Plugin, RegisterContext};
@@ -10,7 +11,7 @@ use pi_test_support::ScriptedProviderPlugin;
 use super::*;
 use crate::{
     AgentSessionOptions, MultiSessionManager, MultiSessionManagerError, PluginError,
-    SessionPluginContext,
+    SessionGenerationActivation, SessionPluginContext,
 };
 use pi_plugin::PluginContextError;
 
@@ -26,7 +27,6 @@ struct TestFactory {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct GenerationRequestSnapshot {
-    cwd: PathBuf,
     session_path: PathBuf,
     reason: SessionStartReason,
     reload_model: Option<ModelSelection>,
@@ -340,7 +340,6 @@ impl SessionGenerationFactory for TestFactory {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(GenerationRequestSnapshot {
-                cwd: request.cwd.clone(),
                 session_path: request.session_path.clone(),
                 reason: request.reason,
                 reload_model: request.reload_model.clone(),
@@ -354,11 +353,10 @@ impl SessionGenerationFactory for TestFactory {
 
         let generation_overlay = request.generation_overlay;
         let mut builder = PiRuntime::builder()
-            .provider_plugin(ScriptedProviderPlugin::scripted([]))
+            .provider(ScriptedProviderPlugin::scripted([]))
             .agent_options(AgentOptions {
                 provider_id: ProviderId::new("scripted"),
                 model_id: ModelId::new("test"),
-                cwd: request.cwd,
                 ..AgentOptions::default()
             });
         builder = generation_overlay.apply_to(builder);
@@ -366,7 +364,7 @@ impl SessionGenerationFactory for TestFactory {
         let cancel_switch = Arc::clone(&self.cancel_switch);
         let fail_session_plugin_load = Arc::clone(&self.fail_session_plugin_load);
         let runtime = builder
-            .try_plugin_arc_factory(move || {
+            .try_plugin_arc(move || {
                 if fail_session_plugin_load.load(Ordering::Acquire) {
                     return Err("fixture session plugin load failed");
                 }
@@ -392,7 +390,7 @@ async fn factory_receives_resolved_generation_context_without_owning_session_sto
     let factory = TestFactory::new();
     let manager = MultiSessionManager::new(factory.clone());
     let session = manager
-        .create_session(pi_session::CreateSessionOptions::new(&cwd, &path))
+        .create_session(pi_session::CreateSessionOptions::jsonl(&path))
         .await
         .unwrap();
 
@@ -400,7 +398,6 @@ async fn factory_receives_resolved_generation_context_without_owning_session_sto
     assert_eq!(
         factory.requests(),
         [GenerationRequestSnapshot {
-            cwd: cwd.clone(),
             session_path: path.clone(),
             reason: SessionStartReason::Startup,
             reload_model: None,
@@ -414,7 +411,6 @@ async fn factory_receives_resolved_generation_context_without_owning_session_sto
     assert_eq!(
         factory.requests()[1],
         GenerationRequestSnapshot {
-            cwd,
             session_path: path,
             reason: SessionStartReason::Reload,
             reload_model: Some(ModelSelection::new("scripted", "test")),
@@ -441,12 +437,19 @@ async fn prepared_session_defers_external_state_until_activation() {
     };
     let prepared = SessionSlot::prepare_session(
         &factory,
-        SessionTarget::create(directory.path(), directory.path().join("session.jsonl")),
+        SessionTarget::Create {
+            persistence: SessionPersistenceConfig::Jsonl(directory.path().join("session.jsonl")),
+            metadata: None,
+            wire_fields: BTreeMap::new(),
+            parent_session_id: None,
+            session_id: None,
+        },
         start_event.reason,
         SessionGenerationOverlay::default(),
         None,
         None,
         LiveRuntimeScopeId::new(),
+        None,
     )
     .await
     .unwrap();
@@ -484,12 +487,19 @@ async fn dropping_a_prepared_session_rolls_back_staged_external_state() {
     };
     let prepared = SessionSlot::prepare_session(
         &factory,
-        SessionTarget::create(directory.path(), directory.path().join("session.jsonl")),
+        SessionTarget::Create {
+            persistence: SessionPersistenceConfig::Jsonl(directory.path().join("session.jsonl")),
+            metadata: None,
+            wire_fields: BTreeMap::new(),
+            parent_session_id: None,
+            session_id: None,
+        },
         SessionStartReason::Startup,
         SessionGenerationOverlay::default(),
         None,
         None,
         LiveRuntimeScopeId::new(),
+        None,
     )
     .await
     .unwrap();
@@ -515,7 +525,7 @@ async fn transient_generation_overlay_is_rebuilt_across_reload_and_replacement()
     let session = manager
         .create_session(pi_session::CreateSessionOptions {
             generation_overlay: overlay,
-            ..pi_session::CreateSessionOptions::new(directory.path(), &path)
+            ..pi_session::CreateSessionOptions::jsonl(&path)
         })
         .await
         .unwrap();
@@ -540,7 +550,9 @@ async fn transient_generation_overlay_is_rebuilt_across_reload_and_replacement()
     assert_eq!(loads.load(Ordering::Acquire), 2);
 
     session
-        .new_session(directory.path(), directory.path().join("second.jsonl"))
+        .replace_session(pi_session::CreateSessionOptions::jsonl(
+            directory.path().join("second.jsonl"),
+        ))
         .await
         .unwrap();
     assert!(
@@ -562,10 +574,7 @@ async fn new_and_resume_publish_only_after_ordered_lifecycle_transition() {
     let factory = TestFactory::new();
     let manager = MultiSessionManager::new(factory.clone());
     let session = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
-            &first_path,
-        ))
+        .create_session(pi_session::CreateSessionOptions::jsonl(&first_path))
         .await
         .unwrap();
     let mut changes = session.subscribe();
@@ -573,7 +582,7 @@ async fn new_and_resume_publish_only_after_ordered_lifecycle_transition() {
     first.store().materialize().unwrap();
 
     let outcome = session
-        .new_session(directory.path(), &second_path)
+        .replace_session(pi_session::CreateSessionOptions::jsonl(&second_path))
         .await
         .unwrap();
 
@@ -623,8 +632,7 @@ async fn current_resume_uses_the_selected_source_directly() {
     std::fs::create_dir_all(&managed).unwrap();
     std::fs::create_dir_all(&selected).unwrap();
     let source = selected.join("native.jsonl");
-    let source_store =
-        SessionStore::create(&source, SessionHeader::new("native-resume", root.path())).unwrap();
+    let source_store = SessionStore::create(&source, SessionHeader::new("native-resume")).unwrap();
     source_store
         .append_message(Message::User(UserMessage::text("native", 1)))
         .unwrap();
@@ -632,8 +640,7 @@ async fn current_resume_uses_the_selected_source_directly() {
     let factory = TestFactory::new();
     let manager = MultiSessionManager::new(factory.clone());
     let session = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            root.path(),
+        .create_session(pi_session::CreateSessionOptions::jsonl(
             managed.join("current.jsonl"),
         ))
         .await
@@ -654,16 +661,15 @@ async fn new_session_resolves_an_unsaved_parent_path_to_its_id() {
     let child_path = directory.path().join("child.jsonl");
     let manager = MultiSessionManager::new(TestFactory::new());
     let session = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
-            &parent_path,
-        ))
+        .create_session(pi_session::CreateSessionOptions::jsonl(&parent_path))
         .await
         .unwrap();
     let parent_id = session.id();
 
     session
-        .new_session_with_parent(directory.path(), &child_path, &parent_path)
+        .replace_session(
+            pi_session::CreateSessionOptions::jsonl(&child_path).parent_session(&parent_path),
+        )
         .await
         .unwrap();
     session.reload().await.unwrap();
@@ -689,23 +695,21 @@ async fn new_session_resolves_an_unsaved_parent_path_to_its_id() {
 async fn new_session_reads_a_saved_parent_id_without_rewriting_its_file() {
     let directory = tempfile::tempdir().unwrap();
     let parent_path = directory.path().join("parent.jsonl");
-    let header = SessionHeader::new("saved-parent-id", directory.path());
+    let header = SessionHeader::new("saved-parent-id");
     let original = serde_json::to_string(&header).unwrap();
     std::fs::write(&parent_path, &original).unwrap();
     let manager = MultiSessionManager::new(TestFactory::new());
     let session = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
+        .create_session(pi_session::CreateSessionOptions::jsonl(
             directory.path().join("initial.jsonl"),
         ))
         .await
         .unwrap();
 
     session
-        .new_session_with_parent(
-            directory.path(),
-            directory.path().join("child.jsonl"),
-            &parent_path,
+        .replace_session(
+            pi_session::CreateSessionOptions::jsonl(directory.path().join("child.jsonl"))
+                .parent_session(&parent_path),
         )
         .await
         .unwrap();
@@ -730,8 +734,7 @@ async fn new_session_rejects_an_unknown_parent_without_replacing_the_current_ses
     let factory = TestFactory::new();
     let manager = MultiSessionManager::new(factory.clone());
     let session = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
+        .create_session(pi_session::CreateSessionOptions::jsonl(
             directory.path().join("initial.jsonl"),
         ))
         .await
@@ -740,10 +743,9 @@ async fn new_session_rejects_an_unknown_parent_without_replacing_the_current_ses
 
     assert!(
         session
-            .new_session_with_parent(
-                directory.path(),
-                &child_path,
-                directory.path().join("missing.jsonl"),
+            .replace_session(
+                pi_session::CreateSessionOptions::jsonl(&child_path)
+                    .parent_session(directory.path().join("missing.jsonl")),
             )
             .await
             .is_err()
@@ -763,10 +765,7 @@ async fn fork_copies_the_selected_branch_and_replaces_with_fork_lifecycle() {
     let factory = TestFactory::new();
     let manager = MultiSessionManager::new(factory.clone());
     let session = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
-            &first_path,
-        ))
+        .create_session(pi_session::CreateSessionOptions::jsonl(&first_path))
         .await
         .unwrap();
     let first = session.current();
@@ -804,17 +803,16 @@ async fn cancelled_switch_does_not_prepare_or_replace() {
     let factory = TestFactory::new();
     let manager = MultiSessionManager::new(factory.clone());
     let session = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
-            &first_path,
-        ))
+        .create_session(pi_session::CreateSessionOptions::jsonl(&first_path))
         .await
         .unwrap();
     let first = session.current();
     factory.cancel_switch.store(true, Ordering::Release);
 
     let outcome = session
-        .new_session(directory.path(), directory.path().join("second.jsonl"))
+        .replace_session(pi_session::CreateSessionOptions::jsonl(
+            directory.path().join("second.jsonl"),
+        ))
         .await
         .unwrap();
 
@@ -835,17 +833,16 @@ async fn preparation_failure_keeps_current_session_active() {
     let factory = TestFactory::new();
     let manager = MultiSessionManager::new(factory.clone());
     let session = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
-            &first_path,
-        ))
+        .create_session(pi_session::CreateSessionOptions::jsonl(&first_path))
         .await
         .unwrap();
     let first = session.current();
     factory.fail_prepare.store(true, Ordering::Release);
 
     let error = session
-        .new_session(directory.path(), directory.path().join("second.jsonl"))
+        .replace_session(pi_session::CreateSessionOptions::jsonl(
+            directory.path().join("second.jsonl"),
+        ))
         .await
         .unwrap_err();
 
@@ -874,18 +871,11 @@ async fn prepared_resume_rolls_back_publication_on_preparation_failure() {
     let directory = tempfile::tempdir().unwrap();
     let first_path = directory.path().join("first.jsonl");
     let prepared_path = directory.path().join("prepared.jsonl");
-    SessionStore::create(
-        &prepared_path,
-        SessionHeader::new("prepared", directory.path()),
-    )
-    .unwrap();
+    SessionStore::create(&prepared_path, SessionHeader::new("prepared")).unwrap();
     let factory = TestFactory::new();
     let manager = MultiSessionManager::new(factory.clone());
     let session = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
-            &first_path,
-        ))
+        .create_session(pi_session::CreateSessionOptions::jsonl(&first_path))
         .await
         .unwrap();
     let current = session.current();
@@ -916,11 +906,7 @@ async fn prepared_resume_validation_failure_aborts_before_publication() {
     let directory = tempfile::tempdir().unwrap();
     let first_path = directory.path().join("first.jsonl");
     let prepared_path = directory.path().join("prepared.jsonl");
-    SessionStore::create(
-        &prepared_path,
-        SessionHeader::new("prepared", directory.path()),
-    )
-    .unwrap();
+    SessionStore::create(&prepared_path, SessionHeader::new("prepared")).unwrap();
     let inner = TestFactory::new();
     let generation_committed = Arc::new(AtomicBool::new(false));
     let generation_rolled_back = Arc::new(AtomicBool::new(false));
@@ -930,10 +916,7 @@ async fn prepared_resume_validation_failure_aborts_before_publication() {
         rolled_back: Arc::clone(&generation_rolled_back),
     });
     let session = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
-            &first_path,
-        ))
+        .create_session(pi_session::CreateSessionOptions::jsonl(&first_path))
         .await
         .unwrap();
     let current = session.current();
@@ -978,19 +961,14 @@ async fn prepared_resume_validation_failure_aborts_before_publication() {
 async fn close_cancels_prepared_resume_and_rolls_back_publication() {
     let directory = tempfile::tempdir().unwrap();
     let prepared_path = directory.path().join("prepared.jsonl");
-    SessionStore::create(
-        &prepared_path,
-        SessionHeader::new("prepared", directory.path()),
-    )
-    .unwrap();
+    SessionStore::create(&prepared_path, SessionHeader::new("prepared")).unwrap();
     let started = Arc::new(tokio::sync::Notify::new());
     let manager = MultiSessionManager::new(BlockingResumeFactory {
         inner: TestFactory::new(),
         started: Arc::clone(&started),
     });
     let session = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
+        .create_session(pi_session::CreateSessionOptions::jsonl(
             directory.path().join("first.jsonl"),
         ))
         .await
@@ -1040,10 +1018,7 @@ async fn session_plugin_load_failure_keeps_whole_generation_active() {
     let factory = TestFactory::new();
     let manager = MultiSessionManager::new(factory.clone());
     let session = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
-            &path,
-        ))
+        .create_session(pi_session::CreateSessionOptions::jsonl(&path))
         .await
         .unwrap();
     let current = session.current();
@@ -1079,8 +1054,7 @@ async fn close_session_cancels_an_unpublished_reload_without_closing_the_manager
     };
     let manager = MultiSessionManager::new(factory);
     let session = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
+        .create_session(pi_session::CreateSessionOptions::jsonl(
             directory.path().join("first.jsonl"),
         ))
         .await
@@ -1120,8 +1094,7 @@ async fn close_session_cancels_an_unpublished_reload_without_closing_the_manager
     assert!(manager.sessions().is_empty());
 
     let second = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
+        .create_session(pi_session::CreateSessionOptions::jsonl(
             directory.path().join("second.jsonl"),
         ))
         .await
@@ -1141,22 +1114,19 @@ async fn owner_close_cancels_unpublished_descendant_reload_before_lifecycle_gate
     };
     let manager = MultiSessionManager::new(factory);
     let owner = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
+        .create_session(pi_session::CreateSessionOptions::jsonl(
             directory.path().join("owner.jsonl"),
         ))
         .await
         .unwrap();
     let child = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
+        .create_session(pi_session::CreateSessionOptions::jsonl(
             directory.path().join("child.jsonl"),
         ))
         .await
         .unwrap();
     let grandchild = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
+        .create_session(pi_session::CreateSessionOptions::jsonl(
             directory.path().join("grandchild.jsonl"),
         ))
         .await
@@ -1195,8 +1165,7 @@ async fn owner_close_cancels_unpublished_descendant_reload_before_lifecycle_gate
     assert!(manager.sessions().is_empty());
 
     let sibling = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
+        .create_session(pi_session::CreateSessionOptions::jsonl(
             directory.path().join("sibling.jsonl"),
         ))
         .await
@@ -1216,8 +1185,7 @@ async fn manager_shutdown_cancels_an_unpublished_reload_before_waiting_for_the_l
     };
     let manager = MultiSessionManager::new(factory);
     let session = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
+        .create_session(pi_session::CreateSessionOptions::jsonl(
             directory.path().join("session.jsonl"),
         ))
         .await
@@ -1249,10 +1217,7 @@ async fn reload_rebuilds_the_whole_session_and_manager_shutdown_is_idempotent() 
     let factory = TestFactory::new();
     let manager = MultiSessionManager::new(factory.clone());
     let session = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
-            &path,
-        ))
+        .create_session(pi_session::CreateSessionOptions::jsonl(&path))
         .await
         .unwrap();
     let first = session.current();

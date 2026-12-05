@@ -120,12 +120,7 @@ mod tests {
             AgentHookInterests::from_hooks(&[AgentHook::ToolCall, AgentHook::ToolResult,])
         );
         let context = |run_id| {
-            AgentPluginContext::unavailable_for_testing(
-                plugin.id(),
-                run_id,
-                ".".into(),
-                AbortHandle::new().1,
-            )
+            AgentPluginContext::unavailable_for_testing(plugin.id(), run_id, AbortHandle::new().1)
         };
         let first = context(RunId::next());
         plugin.bind(&first).unwrap();

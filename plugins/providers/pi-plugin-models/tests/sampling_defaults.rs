@@ -72,12 +72,11 @@ async fn body(reasoning: bool, level: ThinkingLevel, explicit: Value) -> Value {
                 headers: BTreeMap::new(),
                 sampling_params: serde_json::from_value(explicit).unwrap(),
                 session_id: None,
+                service_tier: None,
+                thinking_display: None,
+                metadata_user_id: None,
             },
-            ProviderCallContext::without_plugins(
-                directory.path(),
-                "sampling-fixture".into(),
-                "model".into(),
-            ),
+            ProviderCallContext::without_plugins("sampling-fixture".into(), "model".into()),
             signal,
         )
         .await

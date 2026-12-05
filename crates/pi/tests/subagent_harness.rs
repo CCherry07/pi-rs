@@ -43,7 +43,7 @@ async fn generic_sdk_harness_supports_subagents_without_custom_session_registere
         ModelSelection::new("scripted", "test"),
         "SDK orchestrator prompt",
     )
-    .provider_plugin_factory({
+    .provider_factory({
         let generation_index = Arc::clone(&generation_index);
         move || {
             if generation_index.fetch_add(1, Ordering::SeqCst) == 0 {
@@ -63,8 +63,8 @@ async fn generic_sdk_harness_supports_subagents_without_custom_session_registere
             }
         }
     })
-    .provider_plugin_factory(|| TestModelCatalogPlugin)
-    .try_plugin_factory({
+    .provider_factory(|| TestModelCatalogPlugin)
+    .try_plugin({
         let subagents = subagents.clone();
         let profile = profile.clone();
         move || SubagentsPlugin::from_profiles(subagents.clone(), [profile.clone()])
@@ -73,7 +73,7 @@ async fn generic_sdk_harness_supports_subagents_without_custom_session_registere
 
     let root = harness
         .sessions()
-        .create_session(CreateSessionOptions::new(directory.path(), &parent_path))
+        .create_session(CreateSessionOptions::jsonl(&parent_path))
         .await
         .unwrap();
     root.current().prompt("seed sdk parent").await.unwrap();
@@ -87,7 +87,6 @@ async fn generic_sdk_harness_supports_subagents_without_custom_session_registere
     let spawn_tool = probe_reg.tool("spawn_agent").unwrap().clone();
     let wait_tool = probe_reg.tool("wait_agent").unwrap().clone();
     let context = pi_plugin::ToolContext::with_plugin_context(
-        directory.path().to_path_buf(),
         pi_core::AbortHandle::new().1,
         pi_plugin::ContextParts::new(
             root.current()
@@ -138,11 +137,11 @@ async fn generic_sdk_harness_supports_subagents_without_custom_session_registere
         ModelSelection::new("scripted", "test"),
         "SDK orchestrator prompt",
     )
-    .provider_plugin_factory(|| {
+    .provider_factory(|| {
         ScriptedProviderPlugin::scripted([ScriptedTurn::Text("sdk turn two done".into())])
     })
-    .provider_plugin_factory(|| TestModelCatalogPlugin)
-    .try_plugin_factory({
+    .provider_factory(|| TestModelCatalogPlugin)
+    .try_plugin({
         let subagents = subagents.clone();
         let profile = profile.clone();
         move || SubagentsPlugin::from_profiles(subagents.clone(), [profile.clone()])
@@ -162,7 +161,6 @@ async fn generic_sdk_harness_supports_subagents_without_custom_session_registere
     let followup_tool = probe_reg.tool("followup_task").unwrap().clone();
     let wait_tool = probe_reg.tool("wait_agent").unwrap().clone();
     let context = pi_plugin::ToolContext::with_plugin_context(
-        directory.path().to_path_buf(),
         pi_core::AbortHandle::new().1,
         pi_plugin::ContextParts::new(
             reopened

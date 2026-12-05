@@ -43,9 +43,14 @@ fn fixture() -> Vec<u8> {
 fn context(directory: &std::path::Path, model: Arc<SelectedModel>) -> ToolContext {
     let (_, signal) = AbortHandle::new();
     ToolContext::with_plugin_context(
-        directory.into(),
         signal,
-        PluginContextEpoch::new(model).context(),
+        PluginContextEpoch::with_env(
+            model,
+            pi_tool_support::workspace_environment(pi_tool_support::WorkspaceSpec::from_cwd(
+                directory,
+            )),
+        )
+        .context(),
     )
 }
 
@@ -104,7 +109,7 @@ async fn registered_tool_reads_current_model_profile_and_falls_back_only_when_ab
         );
     }
     let (_, signal) = AbortHandle::new();
-    let standalone = ToolContext::standalone(directory.path().into(), signal);
+    let standalone = pi_tool_support::standalone_tool_context(directory.path(), signal);
     assert_eq!(
         dimensions(&execute(tool.as_ref(), standalone, "image.png").await),
         (40, 20)
@@ -176,7 +181,7 @@ async fn conversion_and_resize_failures_are_successful_structured_text_omissions
         let (_, signal) = AbortHandle::new();
         let result = execute(
             &ReadTool,
-            ToolContext::standalone(directory.path().into(), signal),
+            pi_tool_support::standalone_tool_context(directory.path(), signal),
             name,
         )
         .await;

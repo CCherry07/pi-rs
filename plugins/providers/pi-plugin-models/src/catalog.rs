@@ -200,7 +200,6 @@ mod tests {
                 classifier.clone(),
                 classifier_context,
                 ProviderCallContext::without_plugins(
-                    "/",
                     classifier.provider.clone(),
                     classifier.id.clone(),
                 ),
@@ -231,7 +230,7 @@ mod tests {
                 ImagesContext {
                     input: vec![ContentBlock::Text(TextContent::new("draw a tree"))],
                 },
-                ProviderCallContext::without_plugins("/", image.provider.clone(), image.id.clone()),
+                ProviderCallContext::without_plugins(image.provider.clone(), image.id.clone()),
                 AbortHandle::new().1,
             )
             .await

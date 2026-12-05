@@ -409,6 +409,7 @@ mod tests {
             cache_write: 8_000,
             cache_write_1h: None,
             reasoning: None,
+            image_output: None,
             total_tokens: 68_550,
             cost: UsageCost {
                 total_from_provider: None,

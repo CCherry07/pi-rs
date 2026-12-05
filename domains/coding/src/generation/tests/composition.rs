@@ -12,7 +12,8 @@ use pi_plugin_manager::loader::NativePlugins;
 use pi_settings::{QueueModeSetting, ThinkingLevelSetting};
 
 use super::super::composition::{
-    GenerationComponents, RuntimeBuildInput, additional_active_tools, prepare_memory,
+    CodingTidyStore, GenerationComponents, RuntimeBuildInput, additional_active_tools,
+    prepare_memory,
 };
 use crate::Config;
 use crate::host::FeaturesPlugin;
@@ -61,7 +62,11 @@ fn build_runtime_with_codex_credentials(
             pi_settings::SettingsContext::new(&config.cwd, project_trusted),
             config.features,
         ),
-        workspace_plugin: crate::host::load_coding_workspace(config, project_trusted)
+        tidy_store: Arc::new(CodingTidyStore::new(
+            pi_settings::SettingsManager::new(&config.agent_dir),
+            pi_settings::SettingsContext::new(&config.cwd, project_trusted),
+        )),
+        workspace_plugin: crate::host::load_coding_workspace(config)
             .map_err(RuntimeError::Build)?
             .into_plugin(),
         native: native_plugins,
@@ -84,6 +89,7 @@ fn build_runtime_with_codex_credentials(
             None,
         )?,
         telemetry: pi_telemetry::TelemetryContext::noop(),
+        base_tool_lease: None,
     })
     .map(|built| built.runtime)
 }
@@ -100,7 +106,11 @@ async fn build_runtime_with_first_party_memory(
             pi_settings::SettingsContext::new(&config.cwd, false),
             config.features,
         ),
-        workspace_plugin: crate::host::load_coding_workspace(config, false)
+        tidy_store: Arc::new(CodingTidyStore::new(
+            pi_settings::SettingsManager::new(&config.agent_dir),
+            pi_settings::SettingsContext::new(&config.cwd, false),
+        )),
+        workspace_plugin: crate::host::load_coding_workspace(config)
             .map_err(RuntimeError::Build)?
             .into_plugin(),
         native: &NativePlugins::default(),
@@ -123,6 +133,7 @@ async fn build_runtime_with_first_party_memory(
             None,
         )?,
         telemetry: pi_telemetry::TelemetryContext::noop(),
+        base_tool_lease: None,
     })
     .map(|built| built.runtime)
 }
@@ -147,7 +158,11 @@ async fn prepared_memory_is_retained_by_both_runtime_and_session_registrations()
                     pi_settings::SettingsContext::new(&config.cwd, false),
                     config.features,
                 ),
-                workspace_plugin: crate::host::load_coding_workspace(&config, false)
+                tidy_store: Arc::new(CodingTidyStore::new(
+                    pi_settings::SettingsManager::new(&config.agent_dir),
+                    pi_settings::SettingsContext::new(&config.cwd, false),
+                )),
+                workspace_plugin: crate::host::load_coding_workspace(&config)
                     .unwrap()
                     .into_plugin(),
                 native: &NativePlugins::default(),
@@ -173,6 +188,7 @@ async fn prepared_memory_is_retained_by_both_runtime_and_session_registrations()
                     )
                     .unwrap(),
                     telemetry: pi_telemetry::TelemetryContext::noop(),
+                    base_tool_lease: None,
                 })
                 .unwrap()
                 .runtime;
@@ -300,7 +316,7 @@ fn tool_search_is_registered_inactive_without_mcp_and_can_be_selected_explicitly
                 .map(str::to_string)
                 .to_vec())
         );
-        assert!(!additional_active_tools(&runtime, None).contains(&"tool_search".to_string()));
+        assert!(!additional_active_tools(&runtime, None, &[]).contains(&"tool_search".to_string()));
     }
 }
 
@@ -1008,7 +1024,11 @@ async fn explicit_model_wins_over_the_model_saved_in_a_resumed_session() {
 
     pi_session::SessionStore::create(
         &path,
-        pi_session::SessionHeader::new("resume", directory.path()),
+        crate::SessionHeaderWorkspaceExt::with_cwd(
+            pi_session::SessionHeader::new("resume"),
+            directory.path(),
+        )
+        .unwrap(),
     )
     .unwrap();
     let original = AgentSession::open(
@@ -1056,4 +1076,256 @@ async fn explicit_model_wins_over_the_model_saved_in_a_resumed_session() {
     assert_eq!(state.provider_id.as_str(), "catalog-provider");
     assert_eq!(state.model_id.as_str(), "alpha");
     resumed.shutdown().await;
+}
+
+#[tokio::test]
+async fn default_tools_replaces_base_tools_while_appending_enabled_feature_tools_without_duplicates()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let config = app_config(directory.path(), None);
+
+    let mut subagents_and_hashline = GenerationSettings::default();
+    subagents_and_hashline.values.default_tools = Some(vec!["grep".to_string()]);
+    subagents_and_hashline.values.features.subagents = true;
+    subagents_and_hashline.values.features.hashline = true;
+    let runtime = build_runtime_with_codex_credentials(
+        &config,
+        &subagents_and_hashline,
+        false,
+        &NativePlugins::default(),
+        None,
+        None,
+        Some(pi_plugin_openai::CodexCredentials::default()),
+    )
+    .unwrap();
+    assert_eq!(
+        runtime.active_tools(),
+        [
+            "grep",
+            "hashline_edit",
+            "spawn_agent",
+            "send_message",
+            "followup_task",
+            "wait_agent",
+            "interrupt_agent",
+            "list_agents",
+        ]
+    );
+
+    // Feature tool names in `defaultTools` neither enable disabled features nor reorder enabled ones.
+    let mut disabled_feature_named = GenerationSettings::default();
+    disabled_feature_named.values.default_tools =
+        Some(vec!["spawn_agent".to_string(), "grep".to_string()]);
+    let disabled_runtime = build_runtime_with_codex_credentials(
+        &config,
+        &disabled_feature_named,
+        false,
+        &NativePlugins::default(),
+        None,
+        None,
+        Some(pi_plugin_openai::CodexCredentials::default()),
+    )
+    .unwrap();
+    assert_eq!(disabled_runtime.active_tools(), ["grep"]);
+
+    let mut enabled_feature_named = disabled_feature_named;
+    enabled_feature_named.values.features.subagents = true;
+    let enabled_runtime = build_runtime_with_codex_credentials(
+        &config,
+        &enabled_feature_named,
+        false,
+        &NativePlugins::default(),
+        None,
+        None,
+        Some(pi_plugin_openai::CodexCredentials::default()),
+    )
+    .unwrap();
+    assert_eq!(
+        enabled_runtime.active_tools(),
+        [
+            "grep",
+            "spawn_agent",
+            "send_message",
+            "followup_task",
+            "wait_agent",
+            "interrupt_agent",
+            "list_agents",
+        ]
+    );
+
+    // `defaultTools: []` selects zero ordinary base tools while keeping all enabled feature tools.
+    let mut empty_base_all_features = GenerationSettings::default();
+    empty_base_all_features.values.default_tools = Some(Vec::new());
+    empty_base_all_features.values.features.hashline = true;
+    empty_base_all_features.values.features.subagents = true;
+    empty_base_all_features.values.features.memory = true;
+    empty_base_all_features.values.features.schedule = true;
+    let memory_runtime = build_runtime_with_first_party_memory(&config, &empty_base_all_features)
+        .await
+        .unwrap();
+    assert_eq!(
+        memory_runtime.active_tools(),
+        [
+            "hashline_edit",
+            "spawn_agent",
+            "send_message",
+            "followup_task",
+            "wait_agent",
+            "interrupt_agent",
+            "list_agents",
+            "memory",
+            "memory_search",
+            "session_search",
+            "skill_view",
+            "skills_list",
+            "skill_manage",
+            "schedule",
+        ]
+    );
+    assert!(
+        additional_active_tools(&memory_runtime, None, &[]).is_empty(),
+        "first-party feature tools must not be treated as third-party additions on session resume"
+    );
+}
+
+#[test]
+fn cli_tool_flags_bound_active_tools_even_when_features_and_plugin_tools_are_enabled() {
+    use async_trait::async_trait;
+    use pi_core::{PluginId, ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
+    use pi_plugin::{Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
+
+    struct OverlayToolPlugin;
+    #[pi_plugin::plugin]
+    impl Plugin for OverlayToolPlugin {
+        fn id(&self) -> PluginId {
+            PluginId::new("overlay-tool-plugin")
+        }
+
+        fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+            context.register_tool(Arc::new(OverlayTool))
+        }
+    }
+
+    struct OverlayTool;
+    #[async_trait]
+    impl Tool for OverlayTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                output_schema: None,
+                constrained_sampling: None,
+                name: "custom_overlay_tool".to_string(),
+                label: "custom_overlay_tool".to_string(),
+                description: "Overlay direct tool".to_string(),
+                parameters: crate::test_support::raw_json(
+                    &serde_json::json!({"type":"object","properties":{}}),
+                ),
+                execution_mode: ToolExecutionMode::Parallel,
+                prompt_snippet: None,
+                prompt_guidelines: Vec::new(),
+            }
+        }
+
+        async fn execute(
+            &self,
+            _context: ToolContext,
+            _tool_call_id: ToolCallId,
+            _input: Arc<serde_json::value::RawValue>,
+            _updates: ToolUpdateSink,
+        ) -> Result<ToolResult, ToolError> {
+            Ok(ToolResult::text("ok"))
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let overlay = SessionGenerationOverlay::new().with_plugin(|| Arc::new(OverlayToolPlugin));
+    let build_with_overlay = |config: &Config, settings: &GenerationSettings| {
+        let catalog_config = load_provider_catalog_config(config, &settings.values);
+        GenerationComponents {
+            features: FeaturesPlugin::new(
+                pi_settings::SettingsManager::new(&config.agent_dir),
+                pi_settings::SettingsContext::new(&config.cwd, false),
+                config.features,
+            ),
+            tidy_store: Arc::new(CodingTidyStore::new(
+                pi_settings::SettingsManager::new(&config.agent_dir),
+                pi_settings::SettingsContext::new(&config.cwd, false),
+            )),
+            workspace_plugin: crate::host::load_coding_workspace(config)
+                .unwrap()
+                .into_plugin(),
+            native: &NativePlugins::default(),
+            javascript: None,
+            mcp: None,
+            memory: None,
+            subagents: &SubagentRuntime::default(),
+        }
+        .build_runtime(RuntimeBuildInput {
+            config,
+            settings,
+            catalog_config: &catalog_config,
+            project_trusted: false,
+            context: Arc::new(pi_plugin::UnavailablePluginContext),
+            overlay: &overlay,
+            dynamic_providers: None,
+            builtin_providers: BuiltinProviderSet::prepare_with_overrides(
+                &catalog_config,
+                Some(pi_plugin_openai::CodexCredentials::default()),
+                None,
+            )
+            .unwrap(),
+            telemetry: pi_telemetry::TelemetryContext::noop(),
+            base_tool_lease: None,
+        })
+        .unwrap()
+    };
+
+    let mut settings = GenerationSettings::default();
+    settings.values.default_tools = Some(vec!["grep".to_string()]);
+    settings.values.features.subagents = true;
+    settings.values.features.hashline = true;
+
+    // Without CLI overrides, base + enabled features + third-party direct tools are active.
+    let base_config = app_config(directory.path(), None);
+    let default_built = build_with_overlay(&base_config, &settings);
+    assert_eq!(
+        default_built.resolved_base_tools.as_deref(),
+        Some(&["grep".to_string()][..])
+    );
+    assert_eq!(
+        default_built.runtime.active_tools(),
+        [
+            "grep",
+            "hashline_edit",
+            "spawn_agent",
+            "send_message",
+            "followup_task",
+            "wait_agent",
+            "interrupt_agent",
+            "list_agents",
+            "custom_overlay_tool",
+        ]
+    );
+
+    // `--tools grep` selects only `grep` even when features and third-party plugins are enabled.
+    let mut selected_config = app_config(directory.path(), None);
+    selected_config.selected_tools = Some(vec!["grep".to_string()]);
+    let selected_built = build_with_overlay(&selected_config, &settings);
+    assert!(selected_built.resolved_base_tools.is_none());
+    assert_eq!(selected_built.runtime.active_tools(), ["grep"]);
+
+    // `--tools spawn_agent` cannot register or activate tools for a disabled feature.
+    let mut disabled_feature_settings = GenerationSettings::default();
+    disabled_feature_settings.values.features.subagents = false;
+    let mut disabled_selected_config = app_config(directory.path(), None);
+    disabled_selected_config.selected_tools = Some(vec!["spawn_agent".to_string()]);
+    let disabled_selected =
+        build_with_overlay(&disabled_selected_config, &disabled_feature_settings);
+    assert!(disabled_selected.runtime.active_tools().is_empty());
+
+    // `--no-tools` disables all tools regardless of settings, features, or plugins.
+    let mut no_tools_config = app_config(directory.path(), None);
+    no_tools_config.disable_tools = true;
+    let no_tools_built = build_with_overlay(&no_tools_config, &settings);
+    assert!(no_tools_built.resolved_base_tools.is_none());
+    assert!(no_tools_built.runtime.active_tools().is_empty());
 }

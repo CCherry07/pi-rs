@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use pi::{
     AgentHarness, ModelSelection, PreparedSystemPrompt, PromptContext, PromptOutput, SystemPrompt,
 };
-use pi_core::WorkspaceSnapshot;
+use pi_core::Environment;
 use pi_core::{PluginId, ToolCall, ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
 use pi_eval::{
     ArtifactStore, EvalCase, EvalError, EvalExecutionOutcome, EvalFixture, EvalLimits, EvalRunner,
@@ -78,7 +78,12 @@ impl Tool for ReserveOrder {
         let input: Value = serde_json::from_str(input.get())
             .map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
         let receipt = json!({"orderId": input["orderId"], "status": "reserved"});
-        std::fs::write(context.cwd().join("receipt.json"), receipt.to_string())
+        let workspace = context
+            .env()
+            .metadata::<std::path::PathBuf>("eval.workspace")
+            .map_err(|error| ToolError::Execution(error.to_string()))?
+            .ok_or_else(|| ToolError::Execution("missing eval.workspace".into()))?;
+        std::fs::write(workspace.join("receipt.json"), receipt.to_string())
             .map_err(|error| ToolError::Execution(error.to_string()))?;
         Ok(ToolResult {
             structured_content: None,
@@ -147,7 +152,7 @@ async fn domain_target_continues_after_tools_reloads_factories_and_persists_arti
                 let harness =
                     AgentHarness::builder(ModelSelection::new("scripted", "test"), "unused")
                         .active_tools(context.active_tools.unwrap())
-                        .system_prompt(SystemPrompt::dynamic(move |_: &WorkspaceSnapshot| {
+                        .system_prompt(SystemPrompt::dynamic(move |_: &Environment| {
                             let rendered_tools = Arc::clone(&rendered_tools);
                             Ok(PreparedSystemPrompt::new(
                                 move |context: PromptContext<'_>| {
@@ -163,7 +168,7 @@ async fn domain_target_continues_after_tools_reloads_factories_and_persists_arti
                                 },
                             ))
                         }))
-                        .provider_plugin_factory(move || {
+                        .provider_factory(move || {
                             let mut providers = providers.lock().unwrap();
                             let turns = if providers.is_empty() {
                                 vec![
@@ -183,7 +188,7 @@ async fn domain_target_continues_after_tools_reloads_factories_and_persists_arti
                         })
                         .build();
                 let mut target =
-                    PreparedEvalTarget::new(harness.session_manager(), "scripted", "test");
+                    PreparedEvalTarget::new(harness.sessions().clone(), "scripted", "test");
                 target.template_bindings = BTreeMap::from([("order".into(), "ORD-42".into())]);
                 target.prompt_transform = Some(Arc::new(|prompt| {
                     Ok(format!("{prompt}\nRecord a receipt."))
@@ -248,8 +253,7 @@ async fn assert_manager_closed(manager: &MultiSessionManager) {
     assert!(manager.sessions().is_empty());
     let directory = tempfile::tempdir().unwrap();
     let result = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
+        .create_session(pi_session::CreateSessionOptions::jsonl(
             directory.path().join("closed.jsonl"),
         ))
         .await;
@@ -265,11 +269,11 @@ async fn missing_template_bindings_are_errors_and_still_shutdown() {
         let root = tempfile::tempdir().unwrap();
         let runner = EvalRunner::new(ArtifactStore::new(root.path()).unwrap());
         let harness = AgentHarness::builder(ModelSelection::new("scripted", "test"), "Respond")
-            .provider_plugin_factory(|| {
+            .provider_factory(|| {
                 ScriptedProviderPlugin::scripted([ScriptedTurn::Text("unused".into())])
             })
             .build();
-        let manager = harness.session_manager();
+        let manager = harness.sessions().clone();
         let case = EvalCase::new("templates/missing", "No implicit domain path bindings")
             .step(EvalStep::PromptTemplate(format!("{{{{{name}}}}}")));
         let run = runner
@@ -292,13 +296,13 @@ async fn session_creation_and_artifact_errors_close_prepared_manager() {
         let artifacts = root.path().join("artifacts");
         let runner = EvalRunner::new(ArtifactStore::new(&artifacts).unwrap());
         let mut builder = AgentHarness::builder(ModelSelection::new("scripted", "test"), "Respond")
-            .provider_plugin_factory(|| {
+            .provider_factory(|| {
                 ScriptedProviderPlugin::scripted([ScriptedTurn::Text("ready".into())])
             });
         if fail_creation {
             builder = builder.active_tools(vec!["missing-tool".into()]);
         }
-        let manager = builder.build().session_manager();
+        let manager = builder.build().sessions().clone();
         let case = EvalCase::new("cleanup/failure", "Always close prepared manager")
             .step(EvalStep::Prompt("Proceed".into()));
         let error = runner
@@ -332,9 +336,9 @@ async fn timed_out_provider_is_drained_before_manager_shutdown() {
                 shutdowns: Arc::clone(&shutdowns),
             }
         })
-        .provider_plugin_factory(|| ScriptedProviderPlugin::scripted([ScriptedTurn::WaitForAbort]))
+        .provider_factory(|| ScriptedProviderPlugin::scripted([ScriptedTurn::WaitForAbort]))
         .build();
-    let manager = harness.session_manager();
+    let manager = harness.sessions().clone();
     let case = EvalCase::new("cleanup/timeout", "Drain the provider before cleanup")
         .limits(EvalLimits {
             step_timeout: Duration::from_millis(20),
@@ -365,7 +369,12 @@ impl Plugin for RemoveWorkspace {
         context: pi_plugin::AgentPluginContext,
         _event: pi_plugin::BeforeAgentStartEvent,
     ) -> Result<pi_plugin::BeforeAgentStartPatch, pi_plugin::PluginError> {
-        std::fs::remove_dir_all(context.cwd()).unwrap();
+        let workspace = context
+            .env()
+            .metadata::<std::path::PathBuf>("eval.workspace")
+            .unwrap()
+            .unwrap();
+        std::fs::remove_dir_all(workspace).unwrap();
         Ok(pi_plugin::BeforeAgentStartPatch::default())
     }
 }
@@ -382,11 +391,9 @@ async fn observation_failure_shuts_down_the_running_session() {
                 shutdowns: Arc::clone(&shutdowns),
             }
         })
-        .provider_plugin_factory(|| {
-            ScriptedProviderPlugin::scripted([ScriptedTurn::Text("ready".into())])
-        })
+        .provider_factory(|| ScriptedProviderPlugin::scripted([ScriptedTurn::Text("ready".into())]))
         .build();
-    let manager = harness.session_manager();
+    let manager = harness.sessions().clone();
     let case = EvalCase::new(
         "cleanup/observation",
         "Snapshot failure still closes the session",
@@ -433,7 +440,12 @@ impl Plugin for CancellationPlugin {
     ) -> Result<(), pi_plugin::PluginError> {
         self.0.shutdowns.fetch_add(1, Ordering::SeqCst);
         self.0.shutdown_started.notify_one();
-        self.0.before_cleanup(context.cwd()).await;
+        let workspace = context
+            .env()
+            .metadata::<std::path::PathBuf>("eval.workspace")
+            .unwrap()
+            .unwrap();
+        self.0.before_cleanup(&workspace).await;
         Ok(())
     }
 }
@@ -477,7 +489,11 @@ impl Tool for BlockingOrder {
         }
         let _cleanup = Cleanup {
             probe: Arc::clone(&self.0),
-            workspace: context.cwd().to_path_buf(),
+            workspace: context
+                .env()
+                .metadata::<std::path::PathBuf>("eval.workspace")
+                .unwrap()
+                .unwrap(),
         };
         self.0.notify_tool_started();
         // Ignores the abort signal, so cancellation must own and join the task.
@@ -510,7 +526,7 @@ async fn caller_cancellation_drains_blocked_tools_and_preserves_inflight_shutdow
                     let probe = Arc::clone(&probe);
                     move || CancellationPlugin(Arc::clone(&probe))
                 })
-                .provider_plugin_factory(move || {
+                .provider_factory(move || {
                     ScriptedProviderPlugin::scripted([if cancel_during_tool {
                         ScriptedTurn::ToolCalls(vec![ToolCall::new(
                             "blocked-order",
@@ -522,7 +538,7 @@ async fn caller_cancellation_drains_blocked_tools_and_preserves_inflight_shutdow
                     }])
                 })
                 .build();
-        let manager = harness.session_manager();
+        let manager = harness.sessions().clone();
         let running = tokio::spawn({
             let manager = manager.clone();
             let context_root = Arc::clone(&context_root);

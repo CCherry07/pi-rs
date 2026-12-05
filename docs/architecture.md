@@ -55,8 +55,14 @@ domain model/settings selection out of catalog loading and avoids recording a bo
 `domains/coding` is the `pi-coding` crate, built directly on `crates/pi` (`AgentHarness::from_factory`
 and `GenerationBuilder`). It owns `Pi`, `Config`, `Features`, `ProductSessionFactory`, configured
 providers/tools, project trust, local discovery, memory and subagent wiring, and prepared package
-activation, while Coding-specific plugins (including `pi-plugin-workspace` for multi-root
-workspaces, `workspace.json` presets/project overrides, `/workspace`, symlink-safe root confinement,
+activation. Coding domain value types and session/plugin extensions (`WorkspaceSpec`,
+`WorkspaceSnapshot`, `CodingHostContext`, Pi v4 `"cwd"` / `"pi-rs.workspace"` codecs,
+`CodingContextExt`, `SessionHeaderWorkspaceExt`, `CreateSessionOptionsWorkspaceExt`) live in
+`domains/coding/workspace` (`pi-workspace`), shared local filesystem path/diff/mutation helpers live
+in `domains/coding/tool-support` (`pi-tool-support`), and Coding-specific plugins (including
+`pi-plugin-workspace` for multi-root
+workspaces, `<agent_dir>/workspaces.json` workspace arrays or `{"$schema", "workspaces"}` documents
+with inline per-preset `settings`, interactive `/workspace` switching, symlink-safe root confinement,
 and tiered SDK toolsets; local filesystem/shell tools
 `pi-plugin-{read,write,edit,hashline-edit,grep,find,ls,bash,powershell}`; `pi-plugin-codemode`;
 `pi-plugin-memory-hermes`; `pi-plugin-schedule`; and `pi-plugin-session-transfer`) live colocated
@@ -71,8 +77,9 @@ tool-result image normalization (`plugins/features/pi-plugin-tool-images`), and 
 Rig-style programmable SDK (`crates/pi` + `crates/pi-macros`) accept values and traits
 without filesystem paths, `memory`/`disk` mode flags, or implicit ambient environment reads.
 `domains/coding` acts as the workspace disk shell (`auth::file_store`, `host::disk_bridge`),
-loading `auth.json`, `models.json`, `models-store.json`, `workspace.json` (`<agent_dir>/workspace.json`
-and trusted `<cwd>/.pi/workspace.json`), `~/.codex`, `.pi/mcp.json`, and process environment values
+loading `auth.json`, `models.json`, `models-store.json`, `<agent_dir>/workspaces.json`,
+`~/.codex`, `.pi/mcp.json`, and process environment values,
+idempotently syncing `<agent_dir>/schemas/{settings,workspaces}.schema.json` for local `$schema` references,
 and feeding them into `crates/pi` without introducing dependencies into `GENERIC_PACKAGES`. Coding prompt assembly and project resource discovery live in the private
 `domains/coding/src/prompt/` subsystem; the former `pi-prompt` and `pi-resources` crates have been
 removed. Resolved per-generation settings and diagnostics live in private
@@ -81,8 +88,9 @@ CLI and JS package manager can share the current settings format without dependi
 Coding product. Its package name and public API are unchanged.
 
 `pi-runtime::SystemPrompt` accepts final text or an injected `SystemPromptFactory`. Preparation
-runs once per candidate generation and returns a renderer plus diagnostics/inspection metadata.
-Rendering receives the immutable workspace and currently active ToolSpecs; tool-selection changes,
+runs once per candidate generation with the immutable domain-neutral `Environment` and returns a
+renderer plus diagnostics/inspection metadata. Rendering receives that immutable `Environment` and
+currently active ToolSpecs; tool-selection changes,
 including state restoration, rerender those frozen inputs before publication. Restoring the same
 selection reuses the prepared prompt and inspection data. Failed preparation/rendering preserves
 the previous generation/selection. Final text stays exact while tools can change independently.
@@ -258,36 +266,54 @@ New-session replacements, reloads and forks preserve non-persistent mode. Explic
 history selects its persistent store. A deferred persistent draft still cannot be forked until it
 materializes on its first user or assistant message.
 
-## Workspace
+## Environment and Workspace
 
-The product execution model is `Project → WorkspaceSpec → Session → Generation`.
-`pi-core` owns validated `WorkspaceRootId`, `WorkspaceRoot`, `WorkspaceSpec`, and immutable,
-shared `WorkspaceSnapshot` values. A spec contains multiple named roots, a primary-root reference,
-and an execution directory within that primary root. Root provenance describes externally managed
-directories or managed worktrees; it never grants permission to delete them. Workspace is a value,
-with no independent ID, registry, handoff lifecycle, or automatic worktree cleanup. Desktop records
-ownership of created worktrees separately from these execution values.
+Core crates (`pi-core`, `pi-plugin`, `pi-agent`, `pi-runtime`, `pi-session`, `pi`) are strictly
+domain-neutral and carry no filesystem `cwd`, `WorkspaceSpec`, `agent_dir`, or `project_trusted`
+concepts. Instead:
 
-`pi-plugin-workspace` (`domains/coding/plugins/pi-plugin-workspace`, re-exported as `pi-coding::projects`)
-owns `WorkspacePlugin` (`pi.workspace`), stable Project identities, root configuration, worktree path
-mapping, and the file-locked versioned `projects.json` `ProjectStore`. An optional `executionDir` retains a working directory below the
-primary root; older records still execute at that root. Store transactions reread under a cross-process OS lock and use
-atomic replacement; corruption and unsupported versions are errors. Project edits affect newly
-created sessions. Standalone cwd entry points remain single-root adapters and need no Project.
-Native v4 headers retain `cwd` as a compatibility projection and store the complete versioned spec
-in `metadata["pi-rs.workspace"]`; optional `metadata["pi-rs.project"]` records the Project ID.
-Only missing workspace metadata falls back to cwd. Invalid metadata or a mismatched execution
-directory is rejected. Resume, fork, and native export/import retain the saved environment even
-after the Project has been edited or removed. Lazy first-conversation-message persistence is unchanged.
+- `pi-core::Environment` is an immutable, extensible generation environment carrying both open JSON
+  `metadata` (`BTreeMap<String, Arc<RawValue>>`, readable across native `cdylib` and JavaScript
+  boundaries) and zero-cost in-process typed `extensions` (`TypeMap`).
+- `PrepareContext`, execution contexts (`ToolContext`, `CommandContext`, `AgentPluginContext`,
+  `InputContext`, `SessionPluginContext`, `ProviderPluginContext`, `ProviderCallContext`),
+  `SessionCatalog`, `PromptContext`, and `SystemPromptFactory::prepare` propagate `&Environment`
+  (`env()`). Native plugins use **ABI 40** (`PluginCreateV40` / `ProviderPluginCreateV40`).
+- `SessionHeader` keeps durable Pi v4 compatibility through an open `extra: BTreeMap<String, Arc<RawValue>>`
+  top-level wire-field map (preserving unknown wire fields losslessly while emitting no `"cwd"` for
+  pure non-Coding SDK sessions). `SessionGenerationFactory::allocate_new_session` externalizes
+  new-session storage path and header allocation (mirroring `SessionJournalBackend`).
 
-Generation requests carry a WorkspaceSnapshot and factories must preserve it. Runtime preparation,
-plugin capabilities, tool argument preparation/execution, provider callbacks, and session callbacks
-share that snapshot through the existing generation context. Their `workspace()` views are read-only
-and their `cwd()` accessors derive from the same description. AgentLoop and ToolScheduler propagate
-the existing context parts, including this snapshot. Native factories receive the complete workspace
-through the existing fallible preparation seam; exact-build fingerprint checks require rebuilding
-native plugins after this contract change. Library pinning and manifest/ABI verification policy are
-unchanged. JavaScript callbacks and context queries expose the same serialized environment.
+In the Coding domain, the execution model is `WorkspaceSpec → Session → Generation`:
+`pi-workspace` (`domains/coding/workspace`, re-exported by `pi-plugin-workspace` and `pi-coding`)
+owns validated `WorkspaceRootId`, `WorkspaceRoot`, `WorkspaceSpec`, immutable `WorkspaceSnapshot`,
+`CodingHostContext` (`agent_dir`, `project_trusted`), `CodingContextExt`, `SessionHeaderWorkspaceExt`,
+`CreateSessionOptionsWorkspaceExt`, and the `"pi-rs.workspace"` / `"cwd"` codecs. A spec contains
+multiple named roots, a primary-root reference, and an execution directory within that primary root.
+Root provenance describes externally managed directories or managed worktrees; it never grants
+permission to delete them. Workspace is a value, with no independent ID, registry, handoff lifecycle,
+or automatic worktree cleanup.
+
+`pi-plugin-workspace` (`domains/coding/plugins/pi-plugin-workspace`) owns `WorkspacePlugin`
+(`pi.workspace`), `<agent_dir>/workspaces.json` workspace arrays (including optional per-preset inline
+`settings` objects; when a workspace preset is active, `<cwd>/.pi/settings.json` is skipped and only `Global < Workspace` is merged), symlink-safe root confinement, repository context discovery, tiered SDK toolsets, and the
+`/workspace` command. Native v4 headers retain `"cwd"` as a top-level wire field (via
+`SessionHeader.extra`) and store the complete versioned spec in `metadata["pi-rs.workspace"]`;
+runtime-only host facts (`"pi-rs.agent-dir"`, `"pi-rs.project-trusted"`) live strictly on
+`Environment` and are never persisted into durable `.jsonl` headers. Only missing workspace metadata
+falls back to `"cwd"`; invalid metadata or a mismatched execution directory is rejected.
+`ProductSessionFactory::allocate_new_session` handles `/workspace` transitions by decoding
+`"pi-rs.workspace"` and `"pi-rs.workspace-preset"` from `NewSessionOptions.metadata`, setting fresh
+header metadata and `"cwd"`, and allocating the new `.jsonl` inside the target preset's configured
+`settings.sessionDir` (when set) or `<agent_dir>/sessions/--workspace-<encoded-name>--/` via
+`JsonlSessionRepo`. CLI startup (`--workspace`, `--session-id`) and TUI `/resume` use that same
+preset bucket and isolate sessions per workspace preset while keeping `All` cross-workspace.
+
+`AgentHarnessBuilder` projects durable `header_metadata` into `Environment` metadata one-way on
+every generation. `PiRuntime` propagates `Environment` through `PluginContextEpoch`, `AgentLoop`,
+`ToolScheduler`, `SystemPromptFactory`, and native `PrepareContext`. JavaScript callbacks and
+context queries project `workspace`, `cwd`, and `projectTrusted` from `Environment` metadata without
+requiring a dependency on `pi-workspace`.
 
 Ordinary reload rebuilds resources from the session's saved spec. Managed isolated sessions and
 ephemeral Agents inherit it; same-directory new-session replacements retain it, while an explicit
@@ -757,9 +783,16 @@ context for its notice. If reload fails, the saved selection remains available f
 the old generation stays active. This command is a deliberate pi-rs addition; legacy Pi has no
 corresponding feature-selection command.
 Reload requests include the previous generation's registered tool names, including inactive tools.
-Coding uses this neutral snapshot to activate newly available default tools when a feature is enabled,
-through the existing `additional_active_tools` policy. Previously registered built-in tools retain
-the user's selection, and managed children do not gain new tool permissions through reload.
+Coding separates ordinary built-in base tool selection (`defaultTools`, defaulting to `read`, `bash`,
+`edit`, and `write`; `[]` selects no base tools and ignores feature-owned tool names) from first-party
+feature activation (`features`, which independently appends enabled feature default tools in canonical
+order) and non-first-party direct plugin tools. `Config::selected_tools` (`--tools`) and
+`Config::disable_tools` (`--no-tools`) take precedence for the run without registering disabled
+features. On reload, Coding combines the registration snapshot with a `LiveRuntimeScopeId`-scoped,
+activation-committed `defaultTools` baseline so newly enabled feature tools and base tools newly added
+to `defaultTools` activate through `additional_active_tools` (rolling back cleanly if reload fails),
+previously deselected in-session tools stay disabled unless newly added to `defaultTools`, and managed
+children never gain new tool permissions.
 Plugin activation may select an already permitted entry point such as codemode. Other restore
 paths retain the saved tool selection and existing plugin-tool activation policy.
 Beneath that interface, two public session
@@ -1187,12 +1220,13 @@ the header, selection records across branches/lanes, and accepted recovery write
 wire fields or files and never selects a historical name on the current lane. It lets products
 prepare allowances for in-generation tree checkout. Only the selected lane is desired intent.
 `AgentSession::desired_active_tools` exposes this live distinction to Rust hosts; plugin
-`active_tools` remains effective-only. `pi-coding` supplies non-built-in tools to
-activate for user sessions through `AgentSessionOptions::additional_active_tools`; `pi-session`
-only merges and deduplicates these names. Managed subagents receive no such additions, preserving
-their tool capability ceiling. MCP can reactivate an already permitted entry point on startup.
-This follows current Pi's reload extension-tool activation while keeping
-native and MCP registration behind the same generic seam. Disabled built-in choices remain intact.
+`active_tools` remains effective-only. `pi-coding` supplies non-first-party plugin tools (plus reload
+feature and incremental `defaultTools` additions) to activate for user sessions through
+`AgentSessionOptions::additional_active_tools`; `pi-session` only merges and deduplicates these names.
+Managed subagents receive no such additions, preserving their tool capability ceiling. MCP can
+reactivate an already permitted entry point on startup.
+This follows current Pi's reload extension-tool and incremental `defaultTools` activation while keeping
+native, feature, and MCP registration behind the same generic seam. Disabled built-in choices remain intact.
 After all loaded-session initialization checks pass, resolved model/thinking overrides and tool
 changes are appended together using existing v4 configuration entries. This Rust persistence
 adaptation keeps subsequent reload and context replay consistent without materializing an unsaved
@@ -1788,13 +1822,14 @@ lower-level reusable `Agent` remains `off`. Model changes clamp before the next 
 persist a thinking entry only when the effective level changes.
 
 Custom routes dispatch by their declared wire API. `openai-completions`, `openai-responses`,
-`azure-openai-responses`, `mistral-conversations`, `anthropic-messages`,
+`openai-codex-responses`, `azure-openai-responses`, `mistral-conversations`, `anthropic-messages`,
 `google-generative-ai`, `google-vertex`, and `bedrock-converse-stream` reuse the same protocol
 modules as their built-in providers. The effective `ModelSpec` and session id travel with each
 semantic `ProviderRequest`, so protocol modules apply merged compat, model limits, thinking
 controls, prompt caching, routing, deferred tools, and session affinity at serialization time. The
 provider overlay resolves credentials and headers only when sending the request and decorates
-terminal usage with Pi-compatible per-million and tiered cost calculation.
+terminal usage with Pi-compatible per-million and tiered cost calculation unless the provider
+already reported an authoritative billed total (`total_from_provider = Some(true)`, e.g. OpenRouter).
 Command-backed API keys and headers are resolved afresh for each catalog/inference request,
 including within one generation. Neither successful output nor failures are cached. Loading the
 configuration and querying configured availability do not execute helpers. This follows current
@@ -1838,7 +1873,7 @@ order. The extended file format and shared transport policy remain intentional R
 
 `pi-provider::pi_messages` implements the native `pi-messages` chat wire protocol (`POST <baseUrl>/messages`, normalized `TranscriptContext` serialization, rewrite-diagnostic propagation, `debug=1` query routing, and bounded `contentIndex` SSE event adaptation). `pi-plugin-gateways::radius` owns `RadiusPlugin`, its checked-in default-gateway baseline (`data/radius.json`), atomic `<agent-dir>/models-store.json` persistence, authenticated `/v1/config` catalog replacement/refresh, and Radius OAuth (discovered browser PKCE on `127.0.0.1:1456/oauth/callback`, RFC 8628 device code, and token refresh). Custom `models.json` providers setting `oauth: "radius"` require `baseUrl`, default their chat API to `pi-messages`, preserve per-model gateway `baseUrl` entries returned by `/v1/config`, and share the same `RadiusPlugin` catalog/OAuth lifecycle. `pi-plugin-gateways::meta_oauth` owns Meta Model API RFC 8628 device authorization (`auth.meta.com`) plus short-lived (~24h) Muse Code API key minting and refresh (`api.meta.ai/muse-code/key`).
 
-The independent `pi-plugin-anthropic` provider owns Anthropic Messages projection/SSE parsing, credential precedence, standard configurable routing, Claude Code request mode, browser PKCE authorization-code exchange/refresh, and its Claude catalog as one deep vendor Module. `ModelsPlugin` reuses its standard route for Anthropic-compatible custom providers without importing built-in Anthropic credential or OAuth policy. Claude Code mode preserves thinking signatures and applies OAuth identity headers, the required system identity, and bidirectional canonical tool-name mapping. `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`, and Pi-compatible `<agent-dir>/auth.json` credentials are supported; explicit CLI credentials win, followed by environment credentials and stored credentials. Coding owns the shared credential store used by `pi auth login/logout/status` and provider requests: writes use a sibling lock, atomic replacement, and Unix mode `0600`, while status never emits secrets.
+The independent `pi-plugin-anthropic` provider owns Anthropic Messages projection/SSE parsing, mid-conversation effort/tool deltas and Message Threads (`message-threads-2026-08-12` with automatic stateless fallback), credential precedence, standard configurable routing, Claude Code request mode, browser PKCE authorization-code exchange/refresh, and its Claude catalog as one deep vendor Module. `ModelsPlugin` reuses its standard route for Anthropic-compatible custom providers without importing built-in Anthropic credential or OAuth policy. Claude Code mode preserves thinking signatures and applies OAuth identity headers, the required system identity, and bidirectional canonical tool-name mapping. Explicit `ProviderRequest.metadata_user_id` forwards as `metadata.user_id`; deriving `metadata.user_id` from `session_id` is disabled by default (matching current Pi) and requires opt-in `compat.sendSessionMetadataUserId: true`, while `compat.sessionAffinityFormat: "openrouter"` emits `x-session-id`. `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`, and Pi-compatible `<agent-dir>/auth.json` credentials are supported; explicit CLI credentials win, followed by environment credentials and stored credentials. Coding owns the shared credential store used by `pi auth login/logout/status` and provider requests: writes use a sibling lock, atomic replacement, and Unix mode `0600`, while status never emits secrets.
 
 The built-in `openai-codex` plugin is installed in every product generation rather than only when Codex is initially selected. It owns the explicit Pi-compatible model catalog, Codex Device OAuth/refresh, and a Codex Responses Adapter. Reusable OpenAI Responses message/tool projection and SSE adaptation live directly in `pi-plugin-openai::responses`; the separate `pi-plugin-xai` provider depends on that plugin crate while retaining its own lifecycle, credentials, headers, payload policy, OAuth device flow, refresh, and Grok catalog. xAI exposes the current Grok 4.5/4.6 Responses models, resolves `XAI_API_KEY` or Pi-compatible stored credentials when rebuilding a generation, supports explicit xAI Device OAuth through `pi auth login xai --oauth`, and resolves stored xAI OAuth credentials immediately before requests. The built-in `pi-plugin-google` provider owns the Google Generative AI projection and current Gemini catalog, resolves `GEMINI_API_KEY` before Pi-compatible stored credentials, and exposes API-key login as `pi auth login google`; Google OAuth identities are not part of this provider. Anthropic, OpenAI, OpenAI Codex, GitHub Copilot, Kimi Coding, Meta, Radius (including custom `oauth: "radius"` gateways), and xAI stored OAuth credentials use the shared request-time refresh transaction. `pi auth login` without a provider builds its selector from built-ins, validated JSONC `models.json` provider IDs, and existing stored credentials; unknown third-party providers receive API-key auth unless `oauth: "radius"` or a provider-owned OAuth capability declares otherwise. Device authorization validates HTTPS verification URLs before invoking the platform browser Adapter; token polling and refresh remain provider-owned while locked atomic `auth.json` persistence remains Coding-owned. At generation construction the Codex plugin credential-blindly probes Codex CLI credentials from `~/.codex/auth.json` and `~/.config/codex/auth.json`; a valid access-token JWT with `chatgpt_account_id` makes the provider selectable. Requests use the ChatGPT Codex Responses endpoint and its required bearer, account, beta, originator, and user-agent headers. Its generation-local transport policy supports SSE, WebSocket, cached WebSocket continuation, and Pi's automatic preference: a WebSocket is reused by session/account, `previous_response_id` sends only a verified context suffix, and a transport failure before the first provider event activates SSE fallback for that session. Connect and per-frame idle waits remain abortable. An explicit HTTP proxy forces the proxied SSE path because the Rust WebSocket client has no proxy-tunnelling Adapter and must not bypass product proxy policy. This reuse does not write or refresh Codex CLI credentials and is not Pi's `/login` flow. The catalog supplies context windows, output limits, input modalities, reasoning support, and costs; it is not remote discovery. `ModelRuntime` keeps the complete registered catalog distinct from its credential-blind available view and exposes provider availability diagnostics. Providers report whether the current immutable generation has enough configuration to be selectable without resolving secret values. Initial selection and `/model` consume the available view, while restore and diagnostics can still inspect registered models. `AgentSession` derives compaction limits from the active generation's current `ModelSpec`, so model switches immediately change threshold and overflow decisions. An explicit session context-window option remains an embedding override.
 
@@ -2827,8 +2862,8 @@ Asynchronous catalog registration remains future work. The script executor is de
 ## Codemode execution
 
 `plugins/features/pi-plugin-codemode` provides the independent `CodemodePlugin`. The coding product
-registers it through a generation factory as a default builtin, and explicit `defaultTools` selections
-can omit it; MCP's configured auto-activation may append it at session startup as described above.
+registers it through a generation factory as an optional ordinary built-in selectable via `defaultTools`
+or `--tools`; MCP's configured auto-activation may append it at session startup as described above.
 The tool accepts `{ "code": "..." }` (additional fields are ignored), or raw JavaScript through
 its provider grammar. Scripts run in a globally evaluated async arrow with `tools` and `console`
 parameters, top-level `await`/`return`, and ordinary non-strict JavaScript unless the script opts
@@ -3429,8 +3464,14 @@ Newest-first branch queries traverse ancestors lazily and stop at the requested 
 Cycle/missing-node checks still cover every visited ancestor. Filters may require a longer scan;
 oldest-first queries and complete context projection still traverse the full selected path.
 
-`JsonlSessionRepo::resolve_exact_id` owns the CLI's project-scoped session identity lookup and Pi
-directory/filename layout. Resolution is read-only: an existing ID yields its metadata, while a
+For ordinary new CLI sessions without a path or directory override, startup uses
+`JsonlSessionRepo::allocate_new(cwd)` to select the Pi-compatible project directory and a
+`<timestamp>_<id>.jsonl` filename. The CLI passes the allocated ID and path together. Allocation
+is read-only; the directory and file are created only when the session first persists. Existing
+flat files remain discoverable by `/resume`, which filters by the session header's `cwd`.
+
+`JsonlSessionRepo::resolve_exact_id` owns the CLI's project-scoped session identity lookup and uses
+the same directory/filename layout. Resolution is read-only: an existing ID yields its metadata, while a
 missing ID yields a timestamped `..._<id>.jsonl` target without creating a directory. The chosen ID
 then enters `MultiSessionManager::create_session` through `CreateSessionOptions::session_id`;
 its internal runtime target injects the ID into the new session header after generation preparation.
@@ -4049,7 +4090,10 @@ agent-tree ownership and message routing are feature-owned layers over this inte
 direct-child reattachment is the same manager-owned operation described below. Parallel isolated
 launches prepare their complete runtime generations concurrently;
 the manager's lifecycle gate prevents an owner replacement, close, or shutdown from racing those
-preparations, and the UUID-derived paths avoid active-path collisions.
+preparations, and the UUID-derived paths avoid active-path collisions. Once the child and its initial
+turn are registered in the isolated-session table, launch releases that shared gate before awaiting
+live-turn admission so an idle freshness refresh on the child can acquire the exclusive gate without
+deadlocking, and live-turn readiness follows `PiSession` generation replacements.
 
 Isolated turn tasks have manager-owned, abort-on-drop supervisor handles. A prompt panic becomes
 an explicit retained terminal failure rather than an unobserved task exit. Launch cancellation and
@@ -4649,3 +4693,79 @@ Print and JSON use inactive UI defaults. RPC supports semantic confirmation, sel
 multiline editing and notifications.
 The CLI TUI is currently the renderer for declarative surfaces and Pi terminal components;
 other frontends need their own surface adapter before enabling those operations.
+
+### Semantic transcript Presentation IR and background Activity channel (ABI 40)
+
+Complementing the interactive `UiSurfaceFrame` protocol above (which serves mounted widgets,
+dialogs, overlays, and legacy Pi JS components), **ABI 40** introduces a stateless,
+frontend-agnostic transcript presentation layer and a generic background activity channel:
+
+- **Stateless `Presentation` IR (`pi-plugin::presentation`):** Plugins describe tool cards and
+  custom-message cards as pure semantic trees (`Presentation { frame, icon, header, body, footer,
+  collapsible }`) supporting `FrameStyle` (`Plain`, `Boxed`, `Rail`, `Bordered`), `StatusIcon`
+  (`Spinner`, `Symbol`), and `ViewBlock` (`Line`, `Paragraph` with optional head/tail truncation,
+  `Markdown`, `Code`, `Diff`, recursive `Tree`, `Image`, `KeyValues`) with zero Ratatui or ANSI
+  coupling. `ToolPresentationContext` carries read-only call arguments, results, optional
+  `fallback_detail` / pre-execution `preview` payloads, `ActivityLookup`, and user
+  `PresentationPreferences` (`density`, `icon_set`). Colors use `StyleColor::Semantic`,
+  theme-customizable `StyleColor::Slot { key, fallback }` (resolved against optional `"slots"` in
+  custom `theme.json`, with automatic semantic fallback and 256-color quantization), or `StyleColor::Rgb`.
+- **Composable Presenter middleware chain:** During generation construction, `RegisterContext`
+  registers `ToolPresenter` and `MessagePresenter` instances into the frozen `PresentationRegistry`
+  (exposed via `PiRuntime::presenters()` and `SessionCatalog::presenters()`). Later-registered
+  presenters run first and receive a `next: &dyn Fn() -> Option<Presentation>` continuation,
+  allowing third-party plugins to replace, wrap, or transform another plugin's IR (for example
+  swapping `FrameStyle` or attaching badges) without forking the owning plugin. Presenters declare
+  `subscribes_to_activities()` (`false` by default) so frontends keep settled static tool cards
+  cached across spinner ticks while live activity-backed cards update smoothly.
+- **Generic `Activity` push channel (`pi-plugin::activity`):** Feature plugins publish and clear
+  domain-neutral `ActivitySnapshot` records through `SessionContext::publish_activity` /
+  `clear_activity`. `AgentSession` stores the current activity table in `AgentSessionSnapshot::activities`
+  and broadcasts `AgentSessionEvent::ActivityUpdated` / `ActivityRemoved` to every attached frontend.
+  For managed child sessions, `IsolatedSessionHandle::subscribe_progress()` exposes a read-only
+  `IsolatedSessionProgressSubscription` backed by weak session handles (`WeakPiSession`) so background
+  progress bridges never create shutdown/drop reference cycles.
+- **User display preferences (`pi-settings` & `/settings`):** `presentationDensity`
+  (`comfortable` / `compact`) and `presentationIconSet` (`unicode` / `ascii`) persist in
+  `settings.json`, are editable interactively in `/settings`, invalidate transcript layout caches,
+  and flow through `PresentationPreferences` to both presenters and frontend renderers.
+- **Plugin-first ownership:** `pi-plugin-subagents` owns its `SubagentPresenter` (covering
+  `spawn_agent`, `wait_agent`, `followup_task`, `send_message`, `interrupt_agent`, `list_agents`,
+  `agent_settled`, and `agent_message`) and child progress observation. All nine built-in coding
+  tool plugins (`pi-plugin-read`, `write`, `edit`, `hashline-edit`, `bash`, `powershell`, `grep`,
+  `find`, `ls`, plus `WorkspacePlugin`) and feature tool plugins (`pi-plugin-codemode`,
+  `pi-plugin-schedule`, `pi-plugin-memory-hermes` covering `memory`/`memory_search`/`session_search`/
+  `skill_view`/`skills_list`/`skill_manage`, and `pi-plugin-tool-search`) own their own
+  `ToolPresenter` implementations (aggregated in `pi_coding::builtin_tool_presenters()`) using
+  shared pure helpers in `pi-tool-support::presentation` and customizable theme slots
+  (`tool.*`, `codemode.*`, `schedule.*`, `memory.*`, `subagent.*`). `apps/pi-cli::tui::presentation`
+  renders arbitrary `Presentation` IR and tracks generic `ActivityState` with zero subagent-specific
+  or built-in coding/feature tool hardcoding; `apps/pi-cli::tui::tool_renderers` remains strictly
+  for generic fallback tools (no registered presenter) and `!`/`!!` interactive shell cards.
+- **Built-in Tidy presentation plugin (`plugins/features/pi-plugin-tidy`):** Opt-in first-party
+  feature (`features.tidy`, default `false`, toggleable via `/features` or `/tidy`) registered
+  after built-in coding/feature and MCP plugins and before user JS extensions. It stays strictly
+  frontend-agnostic (zero Ratatui dependencies) and registers outer `TidyToolPresenter` /
+  `TidyMessagePresenter` middleware plus the `/tidy` command: wrapping built-in and MCP tool cards
+  into transparent rounded (`FrameStyle::Bordered`) or left-rail (`FrameStyle::Rail`) frames with
+  status-aware theme slots (`tidy.border.*`, `tidy.icon.*`), syntax-highlighted shell commands,
+  tighter collapsed preview budgets, and expanded Markdown `read` previews. In `apps/pi-cli`,
+  native transcript layout assembly pairs with `settings.json -> "tidy"` to fold runs of 2+
+  consecutive completed tools into a clickable summary line (leaving running, failed, and
+  `alwaysShowTools` cards visible), frame summary/skill cards consistently, and strip outer box
+  borders during screen-selection copy (`tidy.cleanCopy`).
+- **JavaScript Presentation IR middleware bridge (`UiSurfaceSnapshot` / `UiSurfaceFrame`):**
+  JS extensions can register declarative presenters via `pi.registerToolPresenter({ matches, present })`,
+  `pi.registerMessagePresenter({ matches, present })`, or an inline `present` callback on
+  `pi.registerTool(...)`. During async transcript snapshots, Rust projects each item's
+  `PresentationPreferences`, live `activity`, and Rust-computed `basePresentation` into
+  `UiTranscriptItem.payload` (`UiSurfaceSnapshot::presentation_preferences` also carries active user
+  preferences). Inside Node.js, matching JS presenters execute in reverse registration order with a
+  synchronous `next()` continuation whose innermost step returns a deep clone of Rust's
+  `basePresentation`, then return validated `Presentation` JSON on `UiTranscriptRender.presentation`
+  (coexisting with legacy `UiTranscriptRender.root` / `renderCall` / `renderResult` /
+  `registerMessageRenderer`). Rust renders JS-returned `Presentation` IR through the exact same
+  `tui::presentation` pipeline—including `"slots"` theme overrides, 256-color quantization, OSC-8
+  hyperlinks, and local 10fps `StatusIcon::Spinner` animation—with zero blocking IPC in TUI draw
+  frames. This is a deliberate Rust architecture improvement over legacy Pi's direct
+  string-returning tool renderers.

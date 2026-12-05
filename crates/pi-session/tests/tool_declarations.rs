@@ -11,7 +11,7 @@ async fn normalized_tool_intent_commits_the_provisioned_system_identity_and_repl
     let path = directory.path().join("declarations.jsonl");
     let runtime = PiRuntime::builder()
         .plugin(TestToolsPlugin::new())
-        .provider_plugin(ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
+        .provider(ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
             "answer".into(),
         )]))
         .agent_options(AgentOptions {
@@ -59,7 +59,7 @@ async fn normalized_tool_intent_commits_the_provisioned_system_identity_and_repl
     let reopened = AgentSession::open(
         PiRuntime::builder()
             .plugin(TestToolsPlugin::new())
-            .provider_plugin(ScriptedProviderPlugin::scripted([]))
+            .provider(ScriptedProviderPlugin::scripted([]))
             .build()
             .unwrap(),
         &path,

@@ -562,8 +562,16 @@ impl AgentSession {
         &self,
         messages: Vec<Message>,
     ) -> Result<AgentLoopOutcome, SessionError> {
+        self.run_messages_with_receipt(messages, || {}).await
+    }
+
+    pub(crate) async fn run_messages_with_receipt(
+        &self,
+        messages: Vec<Message>,
+        admitted: impl FnOnce() + Send,
+    ) -> Result<AgentLoopOutcome, SessionError> {
         Ok(self
-            .run_submission(SessionSubmission::Messages(messages))
+            .run_submission_with_receipt(SessionSubmission::Messages(messages), admitted)
             .await?
             .expect("structured input cannot be handled by text preprocessing"))
     }

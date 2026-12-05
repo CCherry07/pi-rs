@@ -20,6 +20,28 @@ export type {
   PiToolResult,
 } from "./extension-api.js";
 export type {
+  FrameStyle,
+  MessagePresentationContext,
+  MessagePresentFn,
+  MessagePresenter,
+  Presentation,
+  PresentationDensity,
+  PresentationIconSet,
+  PresentationPreferences,
+  SemanticColor,
+  StatusIcon,
+  StyleColor,
+  StyleModifiers,
+  ToolPresentationContext,
+  ToolPresentFn,
+  ToolPresenter,
+  TreeNode,
+  ViewBlock,
+  ViewLine,
+  ViewSpan,
+  ViewStyle,
+} from "./presentation.js";
+export type {
   McpExposure,
   McpHttpServerConfig,
   McpOAuthConfig,

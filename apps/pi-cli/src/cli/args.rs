@@ -55,7 +55,7 @@ pub(crate) struct Cli {
     #[arg(long, global = true)]
     pub(crate) cwd: Option<PathBuf>,
 
-    /// Load a named multi-root workspace preset from <agent-dir>/workspace.json.
+    /// Load a named multi-root workspace from <agent-dir>/workspaces.json.
     #[arg(long, value_name = "NAME")]
     pub(crate) workspace: Option<String>,
 

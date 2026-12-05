@@ -1,9 +1,12 @@
 #![forbid(unsafe_code)]
 
 mod interface;
+mod presentation;
 mod runtime;
 mod schedule;
 mod store;
+
+pub use presentation::SchedulePresenter;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -80,6 +83,7 @@ impl Plugin for SchedulePlugin {
 
     fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
         context.register_tool(Arc::new(interface::ScheduleTool::new(self.options.clone())))?;
+        context.register_tool_presenter(Arc::new(SchedulePresenter));
         context.register_command(Arc::new(interface::ScheduleCommand::new(
             self.options.clone(),
         )))

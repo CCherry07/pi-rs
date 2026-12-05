@@ -26,7 +26,6 @@ fn json_value(raw: &RawValue) -> Value {
 struct Observation {
     mode: PresentationMode,
     has_ui: bool,
-    trusted: bool,
     session_id: String,
 }
 
@@ -78,25 +77,24 @@ impl PluginUiBridge for RecordingUiBridge {
 async fn ui_availability_requires_a_frontend_capability_for_its_mode() {
     let without_bridge = pi_plugin::PluginContextEpoch::new(Arc::new(PiPluginContext::new(
         PresentationMode::Tui,
-        true,
         PluginContextBinding::new(),
     )));
     assert!(!without_bridge.context().ui.is_available().unwrap());
 
     let with_bridge = pi_plugin::PluginContextEpoch::new(Arc::new(
-        PiPluginContext::new(PresentationMode::Tui, true, PluginContextBinding::new())
+        PiPluginContext::new(PresentationMode::Tui, PluginContextBinding::new())
             .with_ui_bridge(Arc::new(RecordingUiBridge::default())),
     ));
     assert!(with_bridge.context().ui.is_available().unwrap());
 
     let noninteractive = pi_plugin::PluginContextEpoch::new(Arc::new(
-        PiPluginContext::new(PresentationMode::Print, true, PluginContextBinding::new())
+        PiPluginContext::new(PresentationMode::Print, PluginContextBinding::new())
             .with_ui_bridge(Arc::new(RecordingUiBridge::default())),
     ));
     assert!(!noninteractive.context().ui.is_available().unwrap());
 
     let rpc_without_confirmation = pi_plugin::PluginContextEpoch::new(Arc::new(
-        PiPluginContext::new(PresentationMode::Rpc, true, PluginContextBinding::new())
+        PiPluginContext::new(PresentationMode::Rpc, PluginContextBinding::new())
             .with_ui_bridge(Arc::new(RecordingUiBridge::default())),
     ));
     assert!(
@@ -135,7 +133,7 @@ async fn rpc_frontends_answer_semantic_confirmations_without_plugin_surfaces() {
             asked: Mutex::new(Vec::new()),
         });
         let epoch = pi_plugin::PluginContextEpoch::new(Arc::new(
-            PiPluginContext::new(PresentationMode::Rpc, true, PluginContextBinding::new())
+            PiPluginContext::new(PresentationMode::Rpc, PluginContextBinding::new())
                 .with_ui_bridge(bridge.clone()),
         ));
         let ui = epoch.context().ui;
@@ -157,7 +155,6 @@ async fn rpc_frontends_answer_semantic_confirmations_without_plugin_surfaces() {
     // Without a bridge, an RPC confirmation can never be answered yes.
     let unbridged = pi_plugin::PluginContextEpoch::new(Arc::new(PiPluginContext::new(
         PresentationMode::Rpc,
-        true,
         PluginContextBinding::new(),
     )));
     let ui = unbridged.context().ui;
@@ -201,7 +198,7 @@ async fn rpc_native_dialogs_preserve_results_and_notify_before_session_binding()
         notices: Mutex::default(),
     });
     let epoch = pi_plugin::PluginContextEpoch::new(Arc::new(
-        PiPluginContext::new(PresentationMode::Rpc, true, PluginContextBinding::new())
+        PiPluginContext::new(PresentationMode::Rpc, PluginContextBinding::new())
             .with_ui_bridge(bridge.clone()),
     ));
     let ui = epoch.context().ui;
@@ -312,7 +309,7 @@ async fn retiring_semantic_dialogs_keeps_the_next_generations_requests_alive() {
     });
     let make_epoch = || {
         pi_plugin::PluginContextEpoch::new(Arc::new(
-            PiPluginContext::new(PresentationMode::Rpc, true, PluginContextBinding::new())
+            PiPluginContext::new(PresentationMode::Rpc, PluginContextBinding::new())
                 .with_ui_bridge(bridge.clone()),
         ))
     };
@@ -367,7 +364,7 @@ async fn semantic_dialog_reply_rechecks_retirement_after_polling_the_bridge() {
 
     let bridge = Arc::new(RetiringBridge(Mutex::default()));
     let epoch = pi_plugin::PluginContextEpoch::new(Arc::new(
-        PiPluginContext::new(PresentationMode::Rpc, true, PluginContextBinding::new())
+        PiPluginContext::new(PresentationMode::Rpc, PluginContextBinding::new())
             .with_ui_bridge(bridge.clone()),
     ));
     *bridge.0.lock().unwrap() = Some(epoch.clone());
@@ -392,7 +389,6 @@ impl Plugin for NativeContextProbe {
         *self.observed.lock().unwrap() = Some(Observation {
             mode: context.ui.mode()?,
             has_ui: context.ui.is_available()?,
-            trusted: context.session.is_project_trusted()?,
             session_id: context.session.id()?,
         });
         Ok(InputPatch::Continue)
@@ -436,11 +432,10 @@ async fn history_query_session(
     let directory = tempfile::tempdir().unwrap();
     let access = Arc::new(PiPluginContext::new(
         PresentationMode::Print,
-        true,
         PluginContextBinding::new(),
     ));
     let runtime = PiRuntime::builder()
-        .provider_plugin(ScriptedProviderPlugin::scripted(turns))
+        .provider(ScriptedProviderPlugin::scripted(turns))
         .agent_options(pi_agent::AgentOptions {
             provider_id: "scripted".into(),
             model_id: "test".into(),
@@ -652,7 +647,6 @@ async fn native_history_queries_keep_default_projection_with_custom_runtime_proj
 async fn native_history_queries_preserve_unbound_errors() {
     let epoch = pi_plugin::PluginContextEpoch::new(Arc::new(PiPluginContext::new(
         PresentationMode::Print,
-        true,
         PluginContextBinding::new(),
     )));
     let context = epoch.context();
@@ -672,8 +666,7 @@ async fn pi_plugin_context_binds_the_direct_native_plugin_view() {
     let binding = PluginContextBinding::new();
     let ui_bridge = Arc::new(RecordingUiBridge::default());
     let access = Arc::new(
-        PiPluginContext::new(PresentationMode::Tui, true, binding)
-            .with_ui_bridge(ui_bridge.clone()),
+        PiPluginContext::new(PresentationMode::Tui, binding).with_ui_bridge(ui_bridge.clone()),
     );
     let context_access: Arc<dyn PluginContext> = access.clone();
     let observed = Arc::new(Mutex::new(None));
@@ -683,7 +676,7 @@ async fn pi_plugin_context_binds_the_direct_native_plugin_view() {
             observed: Arc::clone(&observed),
             retained: Arc::clone(&retained),
         })
-        .provider_plugin(ScriptedProviderPlugin::scripted([]))
+        .provider(ScriptedProviderPlugin::scripted([]))
         .plugin_context(context_access)
         .build()
         .unwrap();
@@ -702,8 +695,7 @@ async fn pi_plugin_context_binds_the_direct_native_plugin_view() {
         }
     });
     let session = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            runtime.cwd(),
+        .create_session(pi_session::CreateSessionOptions::jsonl(
             directory.path().join("native-context.jsonl"),
         ))
         .await
@@ -717,7 +709,6 @@ async fn pi_plugin_context_binds_the_direct_native_plugin_view() {
         Some(Observation {
             mode: PresentationMode::Tui,
             has_ui: true,
-            trusted: true,
             session_id: session.history().header().id.clone(),
         })
     );
@@ -813,7 +804,6 @@ async fn pi_plugin_context_binds_the_direct_native_plugin_view() {
 
     let snapshot = replacement_context.session.snapshot().unwrap();
     assert_eq!(snapshot.id(), session.history().header().id);
-    assert_eq!(snapshot.cwd(), session.history().header().cwd);
     assert_eq!(snapshot.name(), Some("Snapshot DX"));
     assert_eq!(snapshot.leaf_id(), Some(leaf_id.as_str()));
     assert_eq!(snapshot.label(&entry_id), Some("checkpoint"));
@@ -915,7 +905,7 @@ async fn standard_native_dialogs_close_on_completion_or_generation_retirement() 
             closed: Mutex::new(Vec::new()),
         });
         let context = Arc::new(
-            PiPluginContext::new(PresentationMode::Tui, true, PluginContextBinding::new())
+            PiPluginContext::new(PresentationMode::Tui, PluginContextBinding::new())
                 .with_ui_bridge(bridge.clone()),
         );
         let epoch = PluginContextEpoch::new(context);

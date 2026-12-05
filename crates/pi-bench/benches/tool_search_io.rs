@@ -145,7 +145,7 @@ fn main() -> BenchResult {
 fn execute_tool(
     executor: &tokio::runtime::Runtime,
     tool: &impl Tool,
-    root: &Path,
+    _root: &Path,
     signal: &pi_core::AbortSignal,
     input: Value,
 ) -> Result<ToolResult, String> {
@@ -153,7 +153,7 @@ fn execute_tool(
     let (updates, _) = ToolUpdateSink::channel();
     executor
         .block_on(tool.execute(
-            ToolContext::standalone(root.to_path_buf(), signal.clone()),
+            ToolContext::standalone(signal.clone()),
             ToolCallId::new("bench-call"),
             raw,
             updates,

@@ -8,11 +8,19 @@ use std::sync::Arc;
 
 use pi_core::{ModelId, ModelSelection, ProviderId};
 use pi_plugin::ProviderPlugin;
+#[cfg(any(feature = "anthropic", feature = "openai"))]
 use pi_provider::{HttpTransport, ReqwestTransport, ReqwestTransportConfig};
 
 use crate::agent::AgentBuilder;
+#[cfg(any(
+    feature = "anthropic",
+    feature = "openai",
+    feature = "google",
+    feature = "openrouter"
+))]
 use crate::error::PiError;
 
+#[cfg(any(feature = "anthropic", feature = "openai"))]
 fn build_transport(
     transport: Option<Arc<dyn HttpTransport>>,
     config: Option<ReqwestTransportConfig>,
@@ -28,6 +36,12 @@ fn build_transport(
     }
 }
 
+#[cfg(any(
+    feature = "anthropic",
+    feature = "openai",
+    feature = "google",
+    feature = "openrouter"
+))]
 fn read_nonempty_env(var: &'static str) -> Result<String, PiError> {
     std::env::var(var)
         .ok()
@@ -58,9 +72,7 @@ impl CustomClient {
     pub fn agent(&self, model: impl Into<ModelId>) -> AgentBuilder {
         let factory = Arc::clone(&self.factory);
         AgentBuilder::new(ModelSelection::new(self.provider_id.clone(), model))
-            .with_harness_transform(move |builder| {
-                builder.try_provider_plugin_arc_factory(move || factory())
-            })
+            .with_harness_transform(move |builder| builder.try_provider_arc(move || factory()))
     }
 }
 
@@ -147,9 +159,8 @@ pub mod anthropic {
 
         pub fn agent(&self, model: impl Into<ModelId>) -> AgentBuilder {
             let factory = Arc::clone(&self.factory);
-            AgentBuilder::new(ModelSelection::new("anthropic", model)).with_harness_transform(
-                move |builder| builder.try_provider_plugin_arc_factory(move || factory()),
-            )
+            AgentBuilder::new(ModelSelection::new("anthropic", model))
+                .with_harness_transform(move |builder| builder.try_provider_arc(move || factory()))
         }
     }
 
@@ -289,9 +300,8 @@ pub mod openai {
 
         pub fn agent(&self, model: impl Into<ModelId>) -> AgentBuilder {
             let factory = Arc::clone(&self.factory);
-            AgentBuilder::new(ModelSelection::new("openai", model)).with_harness_transform(
-                move |builder| builder.try_provider_plugin_arc_factory(move || factory()),
-            )
+            AgentBuilder::new(ModelSelection::new("openai", model))
+                .with_harness_transform(move |builder| builder.try_provider_arc(move || factory()))
         }
     }
 
@@ -404,9 +414,7 @@ pub mod openai_compatible {
         pub fn agent(&self, model: impl Into<ModelId>) -> AgentBuilder {
             let factory = Arc::clone(&self.factory);
             AgentBuilder::new(ModelSelection::new(self.provider_id.clone(), model))
-                .with_harness_transform(move |builder| {
-                    builder.try_provider_plugin_arc_factory(move || factory())
-                })
+                .with_harness_transform(move |builder| builder.try_provider_arc(move || factory()))
         }
     }
 
@@ -511,9 +519,8 @@ pub mod google {
 
         pub fn agent(&self, model: impl Into<ModelId>) -> AgentBuilder {
             let factory = Arc::clone(&self.factory);
-            AgentBuilder::new(ModelSelection::new("google", model)).with_harness_transform(
-                move |builder| builder.try_provider_plugin_arc_factory(move || factory()),
-            )
+            AgentBuilder::new(ModelSelection::new("google", model))
+                .with_harness_transform(move |builder| builder.try_provider_arc(move || factory()))
         }
     }
 }
@@ -558,9 +565,8 @@ pub mod openrouter {
 
         pub fn agent(&self, model: impl Into<ModelId>) -> AgentBuilder {
             let factory = Arc::clone(&self.factory);
-            AgentBuilder::new(ModelSelection::new("openrouter", model)).with_harness_transform(
-                move |builder| builder.try_provider_plugin_arc_factory(move || factory()),
-            )
+            AgentBuilder::new(ModelSelection::new("openrouter", model))
+                .with_harness_transform(move |builder| builder.try_provider_arc(move || factory()))
         }
     }
 }

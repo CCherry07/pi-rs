@@ -28,12 +28,10 @@ async fn cua_driver_mcp_discovers_guidance_and_executes_read_only_tools() {
     assert_eq!(observe.spec().execution_mode, ToolExecutionMode::Parallel);
     assert_eq!(act.spec().execution_mode, ToolExecutionMode::Sequential);
 
-    let cwd = std::env::current_dir().unwrap();
     let (_abort, signal) = AbortHandle::new();
     let patch = driver
         .before_agent_start(
             &RunId::next(),
-            &cwd,
             &signal,
             BeforeAgentStartEvent {
                 prompt_state: None,
@@ -58,7 +56,7 @@ async fn cua_driver_mcp_discovers_guidance_and_executes_read_only_tools() {
         let (updates, _receiver) = ToolUpdateSink::channel();
         let result = tool
             .execute(
-                ToolContext::standalone(cwd.clone(), signal.clone()),
+                ToolContext::standalone(signal.clone()),
                 name.into(),
                 raw(arguments),
                 updates,

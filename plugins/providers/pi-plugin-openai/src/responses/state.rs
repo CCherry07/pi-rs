@@ -1,7 +1,8 @@
 use pi_core::{
-    ContentMetadata, ModelId, ResponseMetadataPatch, StopReason, StreamEvent, ToolCallId,
+    ContentMetadata, ModelId, ModelSpec, ResponseMetadataPatch, StopReason, StreamEvent, ToolCallId,
 };
 use pi_plugin::ProviderError;
+use pi_utils::time::unix_timestamp_ms as now_ms;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 
@@ -25,6 +26,9 @@ pub(super) struct StreamState {
     outputs: HashMap<u64, usize>,
     ids: HashMap<String, usize>,
     requested_model: String,
+    model_spec: Option<ModelSpec>,
+    request_service_tier: Option<String>,
+    is_codex: bool,
     terminal: bool,
     pending_error: Option<ProviderError>,
     grammar_properties: BTreeMap<String, String>,
@@ -36,6 +40,9 @@ impl StreamState {
             outputs: HashMap::new(),
             ids: HashMap::new(),
             requested_model: model.to_string(),
+            model_spec: None,
+            request_service_tier: None,
+            is_codex: false,
             terminal: false,
             pending_error: None,
             grammar_properties: BTreeMap::new(),
@@ -43,6 +50,17 @@ impl StreamState {
     }
     pub(super) fn with_grammar(mut self, properties: BTreeMap<String, String>) -> Self {
         self.grammar_properties = properties;
+        self
+    }
+    pub(super) fn with_service_tier_pricing(
+        mut self,
+        model_spec: Option<ModelSpec>,
+        request_service_tier: Option<String>,
+        is_codex: bool,
+    ) -> Self {
+        self.model_spec = model_spec;
+        self.request_service_tier = request_service_tier;
+        self.is_codex = is_codex;
         self
     }
     pub(super) fn take_pending_error(&mut self) -> Option<ProviderError> {
@@ -408,7 +426,8 @@ impl StreamState {
             }
             "response.completed" | "response.done" | "response.incomplete" => {
                 self.terminal = true;
-                for item in value["response"]["output"].as_array().into_iter().flatten() {
+                let response = &value["response"];
+                for item in response["output"].as_array().into_iter().flatten() {
                     if item["type"] == "reasoning"
                         && item["encrypted_content"].is_string()
                         && let Some(index) =
@@ -419,38 +438,73 @@ impl StreamState {
                         signature["encrypted_content"] = item["encrypted_content"].clone();
                     }
                 }
-                if self
-                    .slots
-                    .iter()
-                    .any(|slot| slot.kind == Kind::Tool && !slot.done)
+                if let Some(diagnostic) = reasoning_removal_diagnostic(response) {
+                    events.push(StreamEvent::Metadata {
+                        patch: ResponseMetadataPatch {
+                            diagnostics: Some(vec![diagnostic]),
+                            ..Default::default()
+                        },
+                    });
+                }
+                let status = response["status"].as_str();
+                let incomplete_reason = response["incomplete_details"]["reason"].as_str();
+                let reason = if status == Some("failed") || status == Some("cancelled") {
+                    let message = response
+                        .pointer("/error/message")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| {
+                            format!("OpenAI Responses request {}", status.unwrap_or("failed"))
+                        });
+                    self.pending_error = Some(ProviderError::Failure(message));
+                    return Ok(events);
+                } else if status == Some("incomplete") || kind == "response.incomplete" {
+                    if incomplete_reason == Some("max_output_tokens") {
+                        StopReason::Length
+                    } else {
+                        let message = incomplete_reason
+                            .map(|r| format!("Response incomplete: {r}"))
+                            .unwrap_or_else(|| {
+                                "Response incomplete without a provider reason".to_string()
+                            });
+                        self.pending_error = Some(ProviderError::Failure(message));
+                        return Ok(events);
+                    }
+                } else if self.slots.iter().any(|s| s.kind == Kind::Tool) {
+                    StopReason::ToolUse
+                } else {
+                    StopReason::Stop
+                };
+                if reason == StopReason::ToolUse
+                    && self
+                        .slots
+                        .iter()
+                        .any(|slot| slot.kind == Kind::Tool && !slot.done)
                 {
                     self.pending_error = Some(ProviderError::Protocol(
                         "Responses stream completed with an unfinished tool call".into(),
                     ));
                     return Ok(events);
                 }
-                let mut reason = if self.slots.iter().any(|s| s.kind == Kind::Tool) {
-                    StopReason::ToolUse
-                } else {
-                    StopReason::Stop
-                };
-                if kind == "response.incomplete" {
-                    if value["response"]["incomplete_details"]["reason"] == "max_output_tokens" {
-                        reason = StopReason::Length;
-                    } else {
-                        self.pending_error = Some(ProviderError::Failure(
-                            "Responses incomplete without max_output_tokens reason".into(),
-                        ));
-                        return Ok(events);
-                    }
-                }
                 for index in 0..self.slots.len() {
                     self.end(index, &mut events);
                 }
-                events.push(StreamEvent::Done {
-                    reason,
-                    usage: super::response_usage(&value["response"]),
-                });
+                let mut usage = super::response_usage(response);
+                if let Some(model_spec) = &self.model_spec {
+                    let response_tier = response["service_tier"].as_str();
+                    let effective_tier = super::resolve_effective_service_tier(
+                        response_tier,
+                        self.request_service_tier.as_deref(),
+                        self.is_codex,
+                    );
+                    super::apply_service_tier_pricing(
+                        &mut usage,
+                        model_spec,
+                        effective_tier,
+                        self.is_codex,
+                    );
+                }
+                events.push(StreamEvent::Done { reason, usage });
             }
             "response.failed" | "error" => {
                 self.terminal = true;
@@ -482,4 +536,39 @@ fn joined(item: &Value, key: &str, field: &str, separator: &str) -> String {
         .filter_map(|v| v[field].as_str())
         .collect::<Vec<_>>()
         .join(separator)
+}
+
+fn reasoning_removal_diagnostic(
+    response: &Value,
+) -> Option<std::sync::Arc<serde_json::value::RawValue>> {
+    let transformations = response.get("input_transformations")?.as_array()?;
+    let removals: Vec<Value> = transformations
+        .iter()
+        .filter(|entry| {
+            entry["type"] == "reasoning"
+                && entry["action"] == "removed"
+                && entry["reason"].as_str() != Some("turn_boundary")
+        })
+        .map(|entry| {
+            json!({
+                "type": entry["type"],
+                "id": entry["id"],
+                "action": entry["action"],
+                "reason": entry["reason"],
+            })
+        })
+        .collect();
+    if removals.is_empty() {
+        return None;
+    }
+    let diagnostic = json!({
+        "type": "openai_input_transformations",
+        "timestamp": now_ms(),
+        "details": {
+            "transformations": removals
+        }
+    });
+    serde_json::to_vec(&diagnostic)
+        .ok()
+        .and_then(|bytes| pi_core::json::parse_raw_value(&bytes).ok())
 }

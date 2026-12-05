@@ -123,14 +123,10 @@ async fn explicit_cancelled_waiter_does_not_cancel_shared_fresh_setup() {
     fixture.replies(&[Reply::Status(404)]);
     let (abort, signal) = pi_core::AbortHandle::new();
     let first_pool = pool.clone();
-    let first = tokio::spawn(async move {
-        invoke(
-            &first_pool,
-            "echo",
-            ToolContext::standalone(PathBuf::from("/tmp"), signal),
-        )
-        .await
-    });
+    let first =
+        tokio::spawn(
+            async move { invoke(&first_pool, "echo", ToolContext::standalone(signal)).await },
+        );
     entered(&fixture.state.init_entered, 1).await;
     let second_pool = pool.clone();
     let second = tokio::spawn(async move { invoke(&second_pool, "echo", context()).await });

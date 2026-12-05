@@ -25,17 +25,16 @@ async fn session(
 ) -> (MultiSessionManager, Arc<AgentSession>) {
     let access = Arc::new(PiPluginContext::new(
         PresentationMode::Print,
-        true,
         PluginContextBinding::new(),
     ));
     let context: Arc<dyn PluginContext> = access.clone();
     let runtime = PiRuntime::builder()
-        .provider_plugin(provider)
+        .provider(provider)
         .plugin(plugin)
         .plugin_context(context)
         .build()
         .unwrap();
-    let options = pi_session::CreateSessionOptions::new(runtime.cwd(), path);
+    let options = pi_session::CreateSessionOptions::jsonl(path);
     let manager = MultiSessionManager::new(move |_: SessionGenerationRequest| {
         let runtime = runtime.clone();
         let access = access.clone();
@@ -545,14 +544,13 @@ async fn reload_cancels_the_product_activity_after_the_agent_has_finished() {
     )]));
     let requests = provider.provider();
     let factory_entered = entered.clone();
-    let manager = MultiSessionManager::new(move |request: SessionGenerationRequest| {
+    let manager = MultiSessionManager::new(move |_request: SessionGenerationRequest| {
         let entered = factory_entered.clone();
         let provider = provider.clone();
         async move {
             Ok(PreparedSessionGeneration::new(
                 PiRuntime::builder()
-                    .workspace(request.workspace)
-                    .provider_plugin_arc(provider)
+                    .provider_arc(provider)
                     .plugin(CancelBoundary(entered))
                     .build()
                     .unwrap(),
@@ -561,8 +559,7 @@ async fn reload_cancels_the_product_activity_after_the_agent_has_finished() {
         }
     });
     let managed = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
+        .create_session(pi_session::CreateSessionOptions::jsonl(
             directory.path().join("session.jsonl"),
         ))
         .await

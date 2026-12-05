@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use pi_agent::{AgentOptions, QueueMode};
-use pi_core::{ModelSelection, ThinkingBudgets, ThinkingLevel, WorkspaceSnapshot};
+use pi_core::{Environment, ModelSelection, ThinkingBudgets, ThinkingLevel};
 use pi_plugin::{Plugin, PluginContext, PresentationMode, ProviderPlugin};
 use pi_runtime::{
     CompletionRetryPolicy, PiRuntime, PiRuntimeBuilder, ResourceDiagnostic, RuntimeError,
@@ -30,6 +30,7 @@ pub struct AgentHarness {
 pub struct AgentHarnessBuilder {
     model: ModelSelection,
     system_prompt: SystemPrompt,
+    env: Environment,
     thinking_level: ThinkingLevel,
     max_tool_iterations: Option<usize>,
     active_tools: Option<Vec<String>>,
@@ -47,6 +48,7 @@ impl AgentHarness {
         AgentHarnessBuilder {
             model,
             system_prompt: SystemPrompt::Final(system_prompt.into()),
+            env: Environment::default(),
             thinking_level: ThinkingLevel::Off,
             max_tool_iterations: AgentOptions::default().max_tool_iterations,
             active_tools: None,
@@ -70,17 +72,18 @@ impl AgentHarness {
     }
 
     /// Creates, resumes, forks, closes, and coordinates sessions through the shared manager.
-    /// Callers choose the workspace and JSONL path explicitly for each new session.
     pub fn sessions(&self) -> &MultiSessionManager {
         &self.sessions
-    }
-
-    pub fn session_manager(&self) -> MultiSessionManager {
-        self.sessions.clone()
     }
 }
 
 impl AgentHarnessBuilder {
+    /// Attaches generation-scoped domain environment metadata and typed extensions.
+    pub fn env(mut self, env: Environment) -> Self {
+        self.env = env;
+        self
+    }
+
     /// Supplies an exact prompt or a domain-owned factory using the runtime's existing
     /// generation preparation. Dynamic factories prepare once per generation; tool changes
     /// re-render those frozen inputs without reading resources again.
@@ -89,29 +92,35 @@ impl AgentHarnessBuilder {
         self
     }
 
+    /// Registers a cloneable unified Agent/Session plugin rebuilt for every generation.
+    pub fn plugin<P>(self, plugin: P) -> Self
+    where
+        P: Plugin + Clone + 'static,
+    {
+        self.plugin_factory(move || plugin.clone())
+    }
+
     /// Each generation receives a fresh unified Agent/Session plugin instance.
     pub fn plugin_factory<F, P>(self, factory: F) -> Self
     where
         F: Fn() -> P + Send + Sync + 'static,
         P: Plugin + 'static,
     {
-        self.try_plugin_factory(move || Ok::<P, std::convert::Infallible>(factory()))
+        self.try_plugin(move || Ok::<P, std::convert::Infallible>(factory()))
     }
 
     /// A failed factory leaves the live session generation intact.
-    pub fn try_plugin_factory<F, P, E>(self, factory: F) -> Self
+    pub fn try_plugin<F, P, E>(self, factory: F) -> Self
     where
         F: Fn() -> Result<P, E> + Send + Sync + 'static,
         P: Plugin + 'static,
         E: std::fmt::Display,
     {
-        self.try_plugin_arc_factory(move || {
-            factory().map(|plugin| Arc::new(plugin) as Arc<dyn Plugin>)
-        })
+        self.try_plugin_arc(move || factory().map(|plugin| Arc::new(plugin) as Arc<dyn Plugin>))
     }
 
     /// Accepts type-erased plugins from an explicitly configured loader or adapter.
-    pub fn try_plugin_arc_factory<F, E>(mut self, factory: F) -> Self
+    pub fn try_plugin_arc<F, E>(mut self, factory: F) -> Self
     where
         F: Fn() -> Result<Arc<dyn Plugin>, E> + Send + Sync + 'static,
         E: std::fmt::Display,
@@ -123,26 +132,26 @@ impl AgentHarnessBuilder {
     }
 
     /// Provider implementations and catalogs keep their independent plugin contract.
-    pub fn provider_plugin_factory<F, P>(self, factory: F) -> Self
+    pub fn provider_factory<F, P>(self, factory: F) -> Self
     where
         F: Fn() -> P + Send + Sync + 'static,
         P: ProviderPlugin + 'static,
     {
-        self.try_provider_plugin_factory(move || Ok::<P, std::convert::Infallible>(factory()))
+        self.try_provider(move || Ok::<P, std::convert::Infallible>(factory()))
     }
 
-    pub fn try_provider_plugin_factory<F, P, E>(self, factory: F) -> Self
+    pub fn try_provider<F, P, E>(self, factory: F) -> Self
     where
         F: Fn() -> Result<P, E> + Send + Sync + 'static,
         P: ProviderPlugin + 'static,
         E: std::fmt::Display,
     {
-        self.try_provider_plugin_arc_factory(move || {
+        self.try_provider_arc(move || {
             factory().map(|plugin| Arc::new(plugin) as Arc<dyn ProviderPlugin>)
         })
     }
 
-    pub fn try_provider_plugin_arc_factory<F, E>(mut self, factory: F) -> Self
+    pub fn try_provider_arc<F, E>(mut self, factory: F) -> Self
     where
         F: Fn() -> Result<Arc<dyn ProviderPlugin>, E> + Send + Sync + 'static,
         E: std::fmt::Display,
@@ -206,8 +215,17 @@ impl AgentHarnessBuilder {
             .as_ref()
             .map(|state| &state.active_tools)
             .or(self.active_tools.as_ref());
+        let env = if let Some(header_metadata) = &request.header_metadata {
+            self.env
+                .to_builder()
+                .metadata_object(header_metadata)
+                .map_err(|error| SessionError::Runtime(error.to_string()))?
+                .build()
+        } else {
+            self.env.clone()
+        };
         let mut builder = PiRuntime::builder()
-            .workspace(request.workspace.clone())
+            .env(env)
             .plugin_context(context)
             .system_prompt(self.system_prompt.clone())
             .agent_options(AgentOptions {
@@ -215,7 +233,6 @@ impl AgentHarnessBuilder {
                 model_id: model.model_id.clone(),
                 thinking_level: self.thinking_level,
                 max_tool_iterations: self.max_tool_iterations,
-                cwd: request.workspace.cwd().to_path_buf(),
                 active_tools: initial_tools.cloned().unwrap_or_default(),
                 telemetry: self.telemetry.clone(),
                 ..AgentOptions::default()
@@ -243,11 +260,11 @@ impl AgentHarnessBuilder {
         }
         for factory in &self.plugins {
             let factory = Arc::clone(factory);
-            builder = builder.try_plugin_arc_factory(move || factory());
+            builder = builder.try_plugin_arc(move || factory());
         }
         for factory in &self.providers {
             let factory = Arc::clone(factory);
-            builder = builder.try_provider_plugin_arc_factory(move || factory());
+            builder = builder.try_provider_arc(move || factory());
         }
         let runtime = request.generation_overlay.apply_to(builder).build()?;
         if !runtime.has_provider(&model.provider) {
@@ -270,14 +287,8 @@ impl SessionGenerationFactory for AgentHarnessBuilder {
         &self,
         request: SessionGenerationRequest,
     ) -> Result<PreparedSessionGeneration, SessionError> {
-        if request.workspace.cwd() != request.cwd {
-            return Err(SessionError::Runtime(
-                "generation cwd disagrees with workspace".into(),
-            ));
-        }
         let context = Arc::new(PiPluginContext::new(
             PresentationMode::Print,
-            false,
             self.binding.clone(),
         ));
         let runtime = self.runtime(&request, context.clone())?;
@@ -312,7 +323,7 @@ impl pi_provider_catalog::ProviderPluginSink for AgentHarnessBuilder {
         F: Fn() -> P + Send + Sync + 'static,
         P: ProviderPlugin + 'static,
     {
-        self.provider_plugin_factory(factory)
+        self.provider_factory(factory)
     }
 
     fn try_register_provider<F, P, E>(self, factory: F) -> Self
@@ -321,7 +332,7 @@ impl pi_provider_catalog::ProviderPluginSink for AgentHarnessBuilder {
         P: ProviderPlugin + 'static,
         E: std::fmt::Display,
     {
-        self.try_provider_plugin_factory(factory)
+        self.try_provider(factory)
     }
 }
 
@@ -345,6 +356,11 @@ impl GenerationBuilder {
         }
     }
 
+    pub fn env(mut self, env: Environment) -> Self {
+        self.inner = self.inner.env(env);
+        self
+    }
+
     pub fn plugin<P>(mut self, plugin: P) -> Self
     where
         P: Plugin + Clone + 'static,
@@ -362,62 +378,55 @@ impl GenerationBuilder {
         self
     }
 
-    pub fn try_plugin_factory<F, P, E>(mut self, factory: F) -> Self
+    pub fn try_plugin<F, P, E>(mut self, factory: F) -> Self
     where
         F: Fn() -> Result<P, E> + Send + Sync + 'static,
         P: Plugin + 'static,
         E: std::fmt::Display,
     {
-        self.inner = self.inner.try_plugin_factory(factory);
+        self.inner = self.inner.try_plugin(factory);
         self
     }
 
-    pub fn try_plugin_arc_factory<F, E>(mut self, factory: F) -> Self
+    pub fn try_plugin_arc<F, E>(mut self, factory: F) -> Self
     where
         F: Fn() -> Result<Arc<dyn Plugin>, E> + Send + Sync + 'static,
         E: std::fmt::Display,
     {
-        self.inner = self.inner.try_plugin_arc_factory(factory);
+        self.inner = self.inner.try_plugin_arc(factory);
         self
     }
 
-    pub fn provider_plugin_factory<F, P>(mut self, factory: F) -> Self
+    pub fn provider_factory<F, P>(mut self, factory: F) -> Self
     where
         F: Fn() -> P + Send + Sync + 'static,
         P: ProviderPlugin + 'static,
     {
-        self.inner = self.inner.provider_plugin_factory(factory);
+        self.inner = self.inner.provider_factory(factory);
         self
     }
 
-    pub fn try_provider_plugin_factory<F, P, E>(mut self, factory: F) -> Self
+    pub fn try_provider<F, P, E>(mut self, factory: F) -> Self
     where
         F: Fn() -> Result<P, E> + Send + Sync + 'static,
         P: ProviderPlugin + 'static,
         E: std::fmt::Display,
     {
-        self.inner = self.inner.try_provider_plugin_factory(factory);
+        self.inner = self.inner.try_provider(factory);
         self
     }
 
-    pub fn try_provider_plugin_arc_factory<F, E>(mut self, factory: F) -> Self
+    pub fn try_provider_arc<F, E>(mut self, factory: F) -> Self
     where
         F: Fn() -> Result<Arc<dyn ProviderPlugin>, E> + Send + Sync + 'static,
         E: std::fmt::Display,
     {
-        self.inner = self.inner.try_provider_plugin_arc_factory(factory);
+        self.inner = self.inner.try_provider_arc(factory);
         self
     }
 
     pub fn plugin_context(mut self, context: Arc<dyn PluginContext>) -> Self {
         self.inner = self.inner.plugin_context(context);
-        self
-    }
-
-    pub fn environment(mut self, workspace: impl Into<WorkspaceSnapshot>) -> Self {
-        let snapshot = workspace.into();
-        self.agent_options.cwd = snapshot.cwd().to_path_buf();
-        self.inner = self.inner.workspace(snapshot);
         self
     }
 
@@ -497,7 +506,7 @@ impl pi_provider_catalog::ProviderPluginSink for GenerationBuilder {
         F: Fn() -> P + Send + Sync + 'static,
         P: ProviderPlugin + 'static,
     {
-        self.provider_plugin_factory(factory)
+        self.provider_factory(factory)
     }
 
     fn try_register_provider<F, P, E>(self, factory: F) -> Self
@@ -506,6 +515,6 @@ impl pi_provider_catalog::ProviderPluginSink for GenerationBuilder {
         P: ProviderPlugin + 'static,
         E: std::fmt::Display,
     {
-        self.try_provider_plugin_factory(factory)
+        self.try_provider(factory)
     }
 }

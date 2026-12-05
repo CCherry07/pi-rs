@@ -1,11 +1,15 @@
 //! Durable Pi v4 session values, errors, and wire-compatible extension types.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use pi_core::{Usage, UsageCost};
-use serde::{Deserialize, Serialize, de::DeserializeOwned, ser::SerializeMap};
+use serde::{
+    Deserialize, Deserializer, Serialize, Serializer,
+    de::{self, DeserializeOwned, MapAccess, Visitor},
+    ser::SerializeMap,
+};
 use serde_json::{Map, Value, value::RawValue};
 
 use super::projection::SessionContext;
@@ -57,26 +61,154 @@ pub enum HeaderKind {
     Header,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct SessionHeader {
     pub kind: HeaderKind,
     pub version: u32,
     pub id: String,
     pub created_at: i64,
-    pub cwd: PathBuf,
-    #[serde(
-        default,
-        deserialize_with = "strict_optional::deserialize",
-        skip_serializing_if = "Option::is_none"
-    )]
     pub parent_session_id: Option<String>,
-    #[serde(
-        default,
-        deserialize_with = "deserialize_present_raw_object",
-        skip_serializing_if = "Option::is_none"
-    )]
     pub metadata: Option<Arc<RawValue>>,
+    /// Preserved top-level wire extension fields (for example Pi v4 `"cwd"`).
+    /// Keeps core `pi-session` domain-neutral while round-tripping existing v4
+    /// headers byte-compatibly.
+    pub extra: BTreeMap<String, Arc<RawValue>>,
+}
+
+const RESERVED_HEADER_KEYS: &[&str] = &[
+    "kind",
+    "version",
+    "id",
+    "createdAt",
+    "parentSessionId",
+    "metadata",
+];
+
+impl Serialize for SessionHeader {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut count = 4 + self.extra.len();
+        if self.parent_session_id.is_some() {
+            count += 1;
+        }
+        if self.metadata.is_some() {
+            count += 1;
+        }
+        let mut map = serializer.serialize_map(Some(count))?;
+        map.serialize_entry("kind", &self.kind)?;
+        map.serialize_entry("version", &self.version)?;
+        map.serialize_entry("id", &self.id)?;
+        map.serialize_entry("createdAt", &self.created_at)?;
+        for (key, value) in &self.extra {
+            if !RESERVED_HEADER_KEYS.contains(&key.as_str()) {
+                map.serialize_entry(key, value.as_ref())?;
+            }
+        }
+        if let Some(parent_session_id) = &self.parent_session_id {
+            map.serialize_entry("parentSessionId", parent_session_id)?;
+        }
+        if let Some(metadata) = &self.metadata {
+            map.serialize_entry("metadata", metadata.as_ref())?;
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for SessionHeader {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct HeaderVisitor;
+
+        impl<'de> Visitor<'de> for HeaderVisitor {
+            type Value = SessionHeader;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a session header object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut kind: Option<HeaderKind> = None;
+                let mut version: Option<u32> = None;
+                let mut id: Option<String> = None;
+                let mut created_at: Option<i64> = None;
+                let mut parent_session_id: Option<String> = None;
+                let mut metadata: Option<Arc<RawValue>> = None;
+                let mut extra: BTreeMap<String, Arc<RawValue>> = BTreeMap::new();
+
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "kind" => {
+                            if kind.is_some() {
+                                return Err(de::Error::duplicate_field("kind"));
+                            }
+                            kind = Some(map.next_value()?);
+                        }
+                        "version" => {
+                            if version.is_some() {
+                                return Err(de::Error::duplicate_field("version"));
+                            }
+                            version = Some(map.next_value()?);
+                        }
+                        "id" => {
+                            if id.is_some() {
+                                return Err(de::Error::duplicate_field("id"));
+                            }
+                            id = Some(map.next_value()?);
+                        }
+                        "createdAt" => {
+                            if created_at.is_some() {
+                                return Err(de::Error::duplicate_field("createdAt"));
+                            }
+                            created_at = Some(map.next_value()?);
+                        }
+                        "parentSessionId" => {
+                            if parent_session_id.is_some() {
+                                return Err(de::Error::duplicate_field("parentSessionId"));
+                            }
+                            parent_session_id = Some(map.next_value()?);
+                        }
+                        "metadata" => {
+                            if metadata.is_some() {
+                                return Err(de::Error::duplicate_field("metadata"));
+                            }
+                            let raw: Box<RawValue> = map.next_value()?;
+                            if pi_core::json::raw_value_kind(&raw)
+                                != pi_core::json::JsonKind::Object
+                            {
+                                return Err(de::Error::custom(
+                                    "session header metadata must be a JSON object",
+                                ));
+                            }
+                            metadata = Some(Arc::from(raw));
+                        }
+                        _ => {
+                            let raw: Box<RawValue> = map.next_value()?;
+                            extra.insert(key, Arc::from(raw));
+                        }
+                    }
+                }
+
+                Ok(SessionHeader {
+                    kind: kind.ok_or_else(|| de::Error::missing_field("kind"))?,
+                    version: version.ok_or_else(|| de::Error::missing_field("version"))?,
+                    id: id.ok_or_else(|| de::Error::missing_field("id"))?,
+                    created_at: created_at.ok_or_else(|| de::Error::missing_field("createdAt"))?,
+                    parent_session_id,
+                    metadata,
+                    extra,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(HeaderVisitor)
+    }
 }
 
 impl PartialEq for SessionHeader {
@@ -85,9 +217,14 @@ impl PartialEq for SessionHeader {
             && self.version == other.version
             && self.id == other.id
             && self.created_at == other.created_at
-            && self.cwd == other.cwd
             && self.parent_session_id == other.parent_session_id
             && optional_raw_eq(&self.metadata, &other.metadata)
+            && self.extra.len() == other.extra.len()
+            && self
+                .extra
+                .iter()
+                .zip(other.extra.iter())
+                .all(|((lk, lv), (rk, rv))| lk == rk && lv.get() == rv.get())
     }
 }
 
@@ -141,64 +278,80 @@ impl SessionHeader {
         Ok(context)
     }
 
-    /// Reads a full saved workspace, falling back only when metadata is absent.
-    pub fn workspace(&self) -> Result<pi_core::WorkspaceSpec, crate::history::HistoryError> {
-        let Some(value) = self.metadata_field("pi-rs.workspace")? else {
-            return Ok(pi_core::WorkspaceSpec::from_cwd(&self.cwd));
-        };
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct WorkspaceMetadataHead {
-            schema_version: u32,
-        }
-        if deserialize_raw_value::<WorkspaceMetadataHead>(&value, "workspace metadata")?
-            .schema_version
-            != 1
-        {
-            return Err(crate::history::HistoryError::InvalidPayload(
-                "unsupported workspace schemaVersion".into(),
-            ));
-        }
-        let spec: pi_core::WorkspaceSpec = deserialize_raw_value(&value, "workspace metadata")?;
-        if spec.cwd() != self.cwd {
-            return Err(crate::history::HistoryError::InvalidPayload(
-                "workspace executionDir disagrees with session cwd".into(),
-            ));
-        }
-        Ok(spec)
-    }
-
-    pub fn set_workspace(
-        &mut self,
-        workspace: &pi_core::WorkspaceSpec,
-    ) -> Result<(), crate::history::HistoryError> {
-        if workspace.cwd() != self.cwd {
-            return Err(crate::history::HistoryError::InvalidPayload(
-                "workspace executionDir disagrees with session cwd".into(),
-            ));
-        }
-        let mut value = serde_json::to_value(workspace)
-            .map_err(|error| crate::history::HistoryError::InvalidPayload(error.to_string()))?;
-        value["schemaVersion"] = Value::from(1);
-        self.set_metadata_field(
-            "pi-rs.workspace",
-            Some(serialize_raw_value(&value, "workspace metadata")?),
-        )
-    }
-
-    pub fn new(id: impl Into<String>, cwd: impl Into<PathBuf>) -> Self {
+    pub fn new(id: impl Into<String>) -> Self {
         Self {
             kind: HeaderKind::Header,
             version: SESSION_SCHEMA_VERSION,
             id: id.into(),
             created_at: crate::history::now_ms(),
-            cwd: cwd.into(),
             parent_session_id: None,
             metadata: None,
+            extra: BTreeMap::new(),
         }
     }
 
-    pub(crate) fn metadata_from_map(
+    /// Reads a preserved top-level wire extension field by name (e.g. Pi v4 `"cwd"`).
+    pub fn wire_field(&self, key: &str) -> Option<&Arc<RawValue>> {
+        self.extra.get(key)
+    }
+
+    /// Decodes a preserved top-level wire extension field by name.
+    pub fn wire_field_as<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>, HistoryError> {
+        let Some(value) = self.extra.get(key) else {
+            return Ok(None);
+        };
+        deserialize_raw_value(value, key).map(Some)
+    }
+
+    /// Inserts or removes a top-level wire extension field. Reserved header keys are rejected.
+    pub fn set_wire_field(
+        &mut self,
+        key: impl Into<String>,
+        value: Option<Arc<RawValue>>,
+    ) -> Result<(), HistoryError> {
+        let key = key.into();
+        if RESERVED_HEADER_KEYS.contains(&key.as_str()) {
+            return Err(HistoryError::InvalidPayload(format!(
+                "cannot set reserved session header key `{key}` as a wire extension"
+            )));
+        }
+        match value {
+            Some(value) => {
+                self.extra.insert(key, value);
+            }
+            None => {
+                self.extra.remove(&key);
+            }
+        }
+        Ok(())
+    }
+
+    /// Serializes and sets (or clears) a top-level wire extension field.
+    pub fn set_wire_field_value<T: Serialize>(
+        &mut self,
+        key: impl Into<String>,
+        value: Option<&T>,
+    ) -> Result<(), HistoryError> {
+        let raw = value
+            .map(|value| serialize_raw_value(value, "session header wire field"))
+            .transpose()?;
+        self.set_wire_field(key, raw)
+    }
+
+    /// Validates `key` is not a reserved header field and serializes `value` as raw JSON.
+    pub fn encode_wire_field<T: Serialize>(
+        key: &str,
+        value: &T,
+    ) -> Result<Arc<RawValue>, HistoryError> {
+        if RESERVED_HEADER_KEYS.contains(&key) {
+            return Err(HistoryError::InvalidPayload(format!(
+                "cannot set reserved session header key `{key}` as a wire extension"
+            )));
+        }
+        serialize_raw_value(value, "session header wire field")
+    }
+
+    pub fn metadata_from_map(
         metadata: Option<Map<String, Value>>,
     ) -> Result<Option<Arc<RawValue>>, HistoryError> {
         metadata
@@ -206,7 +359,7 @@ impl SessionHeader {
             .transpose()
     }
 
-    pub(crate) fn set_metadata_value<T: Serialize>(
+    pub fn set_metadata_value<T: Serialize>(
         &mut self,
         key: &str,
         value: Option<&T>,
@@ -214,7 +367,7 @@ impl SessionHeader {
         Self::update_metadata_value(&mut self.metadata, key, value)
     }
 
-    pub(crate) fn update_metadata_value<T: Serialize>(
+    pub fn update_metadata_value<T: Serialize>(
         metadata: &mut Option<Arc<RawValue>>,
         key: &str,
         value: Option<&T>,
@@ -225,7 +378,7 @@ impl SessionHeader {
         Self::update_metadata_field(metadata, key, value)
     }
 
-    fn metadata_field(&self, key: &str) -> Result<Option<Arc<RawValue>>, HistoryError> {
+    pub fn metadata_field(&self, key: &str) -> Result<Option<Arc<RawValue>>, HistoryError> {
         let Some(metadata) = &self.metadata else {
             return Ok(None);
         };
@@ -236,7 +389,7 @@ impl SessionHeader {
             .find_map(|(name, value)| (name == key).then_some(value)))
     }
 
-    fn set_metadata_field(
+    pub fn set_metadata_field(
         &mut self,
         key: &str,
         value: Option<Arc<RawValue>>,
@@ -244,7 +397,7 @@ impl SessionHeader {
         Self::update_metadata_field(&mut self.metadata, key, value)
     }
 
-    fn update_metadata_field(
+    pub fn update_metadata_field(
         metadata: &mut Option<Arc<RawValue>>,
         key: &str,
         value: Option<Arc<RawValue>>,
@@ -337,19 +490,6 @@ impl Serialize for RawObject {
         }
         map.end()
     }
-}
-
-fn deserialize_present_raw_object<'de, D>(
-    deserializer: D,
-) -> Result<Option<Arc<RawValue>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = Arc::<RawValue>::deserialize(deserializer)?;
-    if pi_core::json::raw_value_kind(&value) != pi_core::json::JsonKind::Object {
-        return Err(serde::de::Error::custom("expected a JSON object"));
-    }
-    Ok(Some(value))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -523,6 +663,8 @@ pub struct SessionUsage {
     pub cache_write_1h: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_output: Option<i64>,
     pub total_tokens: i64,
     #[serde(default)]
     pub cost: UsageCost,
@@ -537,6 +679,7 @@ impl From<&Usage> for SessionUsage {
             cache_write: saturating_i64(usage.cache_write),
             cache_write_1h: usage.cache_write_1h.map(saturating_i64),
             reasoning: usage.reasoning.map(saturating_i64),
+            image_output: usage.image_output.map(saturating_i64),
             total_tokens: saturating_i64(usage.total_tokens),
             cost: usage.cost.clone(),
         }
@@ -1189,7 +1332,8 @@ pub struct SessionTranscript {
 pub struct JsonlSessionMetadata {
     pub id: String,
     pub created_at: i64,
-    pub cwd: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<PathBuf>,
     pub path: PathBuf,
     pub modified_at: f64,
     pub source_format: u32,
@@ -1241,17 +1385,21 @@ mod tests {
 
     #[test]
     fn serde_shapes_match_the_typescript_v4_codec() {
-        let header = SessionHeader {
+        let mut header = SessionHeader {
             kind: HeaderKind::Header,
             version: 4,
             id: "session".to_string(),
             created_at: 1_700_000_000_000,
-            cwd: "/workspace/project".into(),
             parent_session_id: Some("parent".to_string()),
             metadata: Some(crate::test_raw_json(json!({"owner": "agent"}))),
+            extra: BTreeMap::new(),
         };
+        header
+            .set_wire_field_value("cwd", Some(&"/workspace/project"))
+            .unwrap();
+        let encoded = serde_json::to_value(&header).unwrap();
         assert_eq!(
-            serde_json::to_value(header).unwrap(),
+            encoded,
             json!({
                 "kind": "header",
                 "version": 4,
@@ -1262,6 +1410,13 @@ mod tests {
                 "metadata": {"owner": "agent"}
             })
         );
+        let round_tripped: SessionHeader = serde_json::from_value(encoded).unwrap();
+        assert_eq!(round_tripped, header);
+
+        // Pure domain-neutral headers omit `"cwd"` entirely.
+        let minimal = SessionHeader::new("ephemeral");
+        let minimal_json = serde_json::to_value(&minimal).unwrap();
+        assert!(minimal_json.get("cwd").is_none());
 
         let entry = SessionMutation::Entry {
             lane: Some("main".to_string()),

@@ -107,7 +107,11 @@ impl PluginUiBridge for SelectionUi {
 }
 
 async fn interactive(config: Config, ui: Arc<SelectionUi>) -> (Pi, PiSession) {
-    let options = CreateSessionOptions::new(&config.cwd, &config.session_path);
+    let options = pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
+        CreateSessionOptions::jsonl(&config.session_path),
+        &config.cwd,
+    )
+    .unwrap();
     let pi = Pi::builder(config)
         .presentation_mode(PresentationMode::Tui)
         .plugin_ui_bridge(ui)
@@ -126,6 +130,7 @@ fn toggle_all(ui: &SelectionUi) {
         Toggle("Skills"),
         Toggle("Prompt templates"),
         Toggle("Session transfer"),
+        Toggle("Tidy"),
         Confirm,
     ]);
 }
@@ -139,10 +144,13 @@ async fn selector_disables_all_features_and_reenables_them_without_changing_othe
     let (pi, session) = interactive(config, ui.clone()).await;
     let other = pi
         .sessions()
-        .create_session(CreateSessionOptions::new(
-            cwd,
-            pi.agent_dir().join("sessions/other.jsonl"),
-        ))
+        .create_session(
+            pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
+                CreateSessionOptions::jsonl(pi.agent_dir().join("sessions/other.jsonl")),
+                cwd,
+            )
+            .unwrap(),
+        )
         .await
         .unwrap();
 
@@ -215,6 +223,7 @@ async fn selector_chooses_project_scope_and_patches_only_edited_flags() {
             subagents: false,
             schedule: false,
             skills: false,
+            tidy: false,
             ..Features::all()
         },
     );
@@ -269,7 +278,7 @@ async fn selector_cannot_enable_host_disabled_features_or_persist_them_as_overri
         serde_json::from_slice(&fs::read(pi.agent_dir().join("settings.json")).unwrap()).unwrap();
     assert_eq!(
         saved,
-        json!({"features": {"hashline":true, "memory":true, "subagents":false, "schedule":true, "skills":true, "promptTemplates":true, "sessionTransfer":true}})
+        json!({"features": {"hashline":true, "memory":true, "subagents":false, "schedule":true, "skills":true, "promptTemplates":true, "sessionTransfer":true, "tidy":true}})
     );
     assert!(ui.screens.lock().unwrap()[0][0].starts_with("[ ] Memory"));
     assert!(ui.screens.lock().unwrap()[0][0].contains("disabled by host"));
@@ -363,5 +372,73 @@ async fn unsupported_scope_and_noninteractive_use_do_not_write_settings() {
     assert!(error.contains("interactive TUI"), "{error}");
     assert_eq!(fs::read(&path).unwrap(), original_settings);
     assert!(!session.current().history().is_materialized());
+    pi.sessions().shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn tidy_command_persists_settings_reloads_and_off_disables_plugin() {
+    let root = tempfile::tempdir().unwrap();
+    let config = fixture_config(root.path());
+    let settings_path = config.agent_dir.join("settings.json");
+    let ui = Arc::new(SelectionUi::default());
+    let (pi, session) = interactive(config, ui).await;
+
+    let first = session.current();
+    assert!(
+        first
+            .catalog()
+            .plugin_order()
+            .iter()
+            .any(|id| id.as_str() == "tidy")
+    );
+    assert!(
+        first
+            .catalog()
+            .command_specs()
+            .iter()
+            .any(|spec| spec.name == "tidy")
+    );
+
+    assert!(matches!(
+        first.prompt("/tidy style rail").await.unwrap(),
+        PromptOutcome::Handled
+    ));
+    let second = session.current();
+    assert!(!Arc::ptr_eq(&first, &second));
+    let saved: Value = serde_json::from_slice(&fs::read(&settings_path).unwrap()).unwrap();
+    assert_eq!(saved["tidy"]["style"], "rail");
+
+    assert!(matches!(
+        second.prompt("/tidy group off").await.unwrap(),
+        PromptOutcome::Handled
+    ));
+    let third = session.current();
+    assert!(!Arc::ptr_eq(&second, &third));
+    let saved: Value = serde_json::from_slice(&fs::read(&settings_path).unwrap()).unwrap();
+    assert_eq!(saved["tidy"]["groupTools"], false);
+
+    assert!(matches!(
+        third.prompt("/tidy off").await.unwrap(),
+        PromptOutcome::Handled
+    ));
+    let fourth = session.current();
+    assert!(!Arc::ptr_eq(&third, &fourth));
+    let saved: Value = serde_json::from_slice(&fs::read(&settings_path).unwrap()).unwrap();
+    assert_eq!(saved["features"]["tidy"], false);
+    assert!(
+        !fourth
+            .catalog()
+            .plugin_order()
+            .iter()
+            .any(|id| id.as_str() == "tidy")
+    );
+    assert!(
+        !fourth
+            .catalog()
+            .command_specs()
+            .iter()
+            .any(|spec| spec.name == "tidy")
+    );
+    assert!(!fourth.history().is_materialized());
     pi.sessions().shutdown().await.unwrap();
 }

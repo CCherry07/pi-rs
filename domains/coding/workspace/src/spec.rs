@@ -1,4 +1,4 @@
-//! Execution directories, independent of project storage and filesystem policy.
+//! Validated multi-root workspace execution values for Coding hosts.
 
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
@@ -60,7 +60,7 @@ impl WorkspaceRoot {
     }
 }
 
-/// A validated value owned by a session. Changing a project cannot change it.
+/// A validated value owned by a Coding session. Changing a project cannot change it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", try_from = "WorkspaceSpecWire")]
 pub struct WorkspaceSpec {
@@ -136,13 +136,7 @@ impl WorkspaceSpec {
         })
     }
 
-    /// Pure virtual workspace description requiring no existing directory on disk.
-    /// Used by stateless and custom-persisted sessions when no local checkout applies.
-    pub fn virtual_root() -> Self {
-        Self::from_cwd(".")
-    }
-
-    /// Compatibility adapter. Relative cwd values retain their existing meaning.
+    /// Single-root compatibility adapter. Relative cwd values retain their existing meaning.
     pub fn from_cwd(cwd: impl Into<PathBuf>) -> Self {
         let cwd = cwd.into();
         let cwd = if cwd.as_os_str().is_empty() {
@@ -160,18 +154,22 @@ impl WorkspaceSpec {
     pub fn roots(&self) -> &[WorkspaceRoot] {
         &self.roots
     }
+
     pub fn primary_root_id(&self) -> &WorkspaceRootId {
         &self.primary_root
     }
+
     pub fn primary_root(&self) -> &WorkspaceRoot {
         self.roots
             .iter()
             .find(|root| root.id == self.primary_root)
             .expect("validated primary root")
     }
+
     pub fn cwd(&self) -> &Path {
         &self.execution_dir
     }
+
     pub fn snapshot(&self) -> WorkspaceSnapshot {
         WorkspaceSnapshot(Arc::new(self.clone()))
     }
@@ -185,12 +183,15 @@ impl WorkspaceSnapshot {
     pub fn spec(&self) -> &WorkspaceSpec {
         &self.0
     }
+
     pub fn roots(&self) -> &[WorkspaceRoot] {
         self.0.roots()
     }
+
     pub fn primary_root(&self) -> &WorkspaceRoot {
         self.0.primary_root()
     }
+
     pub fn cwd(&self) -> &Path {
         self.0.cwd()
     }

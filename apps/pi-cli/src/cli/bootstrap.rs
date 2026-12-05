@@ -30,15 +30,30 @@ pub(crate) fn resolve_app_config(cli: &Cli) -> Result<AppConfig, String> {
                 .ok_or_else(|| "--workspace requires a non-empty preset name".to_string())
         })
         .transpose()?;
-    let cwd = match (&cli.cwd, &workspace_preset) {
-        (Some(explicit_cwd), _) => std::fs::canonicalize(explicit_cwd)
-            .map_err(|error| format!("cannot access cwd {}: {error}", explicit_cwd.display()))?,
+    let (workspace_preset, cwd) = match (&cli.cwd, &workspace_preset) {
+        (Some(explicit_cwd), Some(preset_name)) => {
+            let cwd = std::fs::canonicalize(explicit_cwd).map_err(|error| {
+                format!("cannot access cwd {}: {error}", explicit_cwd.display())
+            })?;
+            let canonical_name = pi_coding::resolve_workspace_preset_name(&agent_dir, preset_name)
+                .unwrap_or_else(|_| preset_name.clone());
+            (Some(canonical_name), cwd)
+        }
+        (Some(explicit_cwd), None) => (
+            None,
+            std::fs::canonicalize(explicit_cwd).map_err(|error| {
+                format!("cannot access cwd {}: {error}", explicit_cwd.display())
+            })?,
+        ),
         (None, Some(preset_name)) => {
-            pi_coding::resolve_workspace_preset_cwd(&agent_dir, preset_name)?
+            let (canonical_name, cwd) =
+                pi_coding::resolve_workspace_preset(&agent_dir, preset_name)?;
+            (Some(canonical_name), cwd)
         }
-        (None, None) => {
-            std::fs::canonicalize(".").map_err(|error| format!("cannot access cwd .: {error}"))?
-        }
+        (None, None) => (
+            None,
+            std::fs::canonicalize(".").map_err(|error| format!("cannot access cwd .: {error}"))?,
+        ),
     };
     let mut additional_dirs = Vec::with_capacity(cli.additional_dirs.len());
     for dir in &cli.additional_dirs {
@@ -111,6 +126,7 @@ pub(crate) fn resolve_app_config(cli: &Cli) -> Result<AppConfig, String> {
 pub(crate) fn prepare_session_launch(
     cli: &Cli,
     config: &mut AppConfig,
+    session_dir_override: Option<&str>,
 ) -> Result<PreparedSessionLaunch, String> {
     let startup_name = cli
         .name
@@ -130,10 +146,26 @@ pub(crate) fn prepare_session_launch(
             .session_path
             .parent()
             .map_or_else(|| config.agent_dir.join("sessions"), PathBuf::from);
-        match JsonlSessionRepo::new(sessions_root)
-            .resolve_exact_id(&config.cwd, session_id)
-            .map_err(|error| error.to_string())?
-        {
+        let resolution = if let Some(preset) = config.workspace_preset.as_deref() {
+            if session_dir_override.is_some_and(|path| !path.trim().is_empty()) {
+                JsonlSessionRepo::resolve_exact_id_in_directory(
+                    &sessions_root,
+                    &config.cwd,
+                    session_id,
+                )
+            } else {
+                let bucket = pi_coding::workspace_session_directory_name(preset);
+                JsonlSessionRepo::new(sessions_root).resolve_exact_id_in_bucket(
+                    &bucket,
+                    &config.cwd,
+                    session_id,
+                )
+            }
+        } else {
+            JsonlSessionRepo::new(sessions_root).resolve_exact_id(&config.cwd, session_id)
+        }
+        .map_err(|error| error.to_string())?;
+        match resolution {
             ExactSessionIdResolution::Existing(metadata) => {
                 config.session_path = metadata.path;
             }
@@ -142,18 +174,43 @@ pub(crate) fn prepare_session_launch(
                 create_session_id = Some(id);
             }
         }
+    } else if !cli.acp
+        && !cli.no_session
+        && cli.session.is_none()
+        && session_dir_override.is_none_or(|path| path.trim().is_empty())
+    {
+        let repo = JsonlSessionRepo::new(config.agent_dir.join("sessions"));
+        let target = if let Some(preset) = config.workspace_preset.as_deref() {
+            let bucket = pi_coding::workspace_session_directory_name(preset);
+            repo.allocate_new_in_bucket(&bucket, &config.cwd)
+        } else {
+            repo.allocate_new(&config.cwd)
+        }
+        .map_err(|error| error.to_string())?;
+        config.session_path = target.path;
+        create_session_id = Some(target.id);
     }
     let session_exists = !cli.acp && !cli.no_session && config.session_path.exists();
     let resumed_store = if session_exists {
         let store =
             SessionStore::open_handle(&config.session_path).map_err(|error| error.to_string())?;
+        use pi_coding::SessionHeaderWorkspaceExt;
         let header = store.header();
-        config.cwd = std::fs::canonicalize(&header.cwd).map_err(|error| {
+        let resumed_cwd = header
+            .cwd()
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "resumed session header does not contain a cwd".to_string())?;
+        config.cwd = std::fs::canonicalize(&resumed_cwd).map_err(|error| {
             format!(
                 "cannot access resumed session cwd {}: {error}",
-                header.cwd.display()
+                resumed_cwd.display()
             )
         })?;
+        if cli.workspace.is_none() {
+            let (saved_preset, _) =
+                pi_coding::parse_workspace_preset_metadata(header.metadata.as_deref());
+            config.workspace_preset = saved_preset;
+        }
         Some(store)
     } else {
         None
@@ -187,9 +244,10 @@ pub(crate) fn javascript_host_required(
     project_trusted: bool,
     settings: &SettingsManager,
 ) -> bool {
-    JsPackageManager::with_settings(
+    JsPackageManager::with_settings_context(
         config.javascript_resolve_request(project_trusted),
         settings.clone(),
+        config.settings_context(project_trusted),
     )
     .requires_javascript_host()
 }
@@ -203,7 +261,7 @@ mod tests {
     use pi_settings::SettingsManager;
     use serde_json::json;
 
-    use super::{ensure_javascript_host_available, resolve_app_config};
+    use super::{ensure_javascript_host_available, prepare_session_launch, resolve_app_config};
     use crate::cli::Cli;
 
     fn cli(arguments: &[&str]) -> Cli {
@@ -301,6 +359,61 @@ mod tests {
         resolve_app_config(&parsed).unwrap();
 
         assert!(!session_path.parent().unwrap().exists());
+    }
+
+    #[test]
+    fn default_startup_allocates_a_deferred_project_session() {
+        let directory = tempfile::tempdir().unwrap();
+        let agent_dir = directory.path().join("agent");
+        let parsed = cli(&[
+            "--cwd",
+            directory.path().to_str().unwrap(),
+            "--agent-dir",
+            agent_dir.to_str().unwrap(),
+        ]);
+        let mut config = resolve_app_config(&parsed).unwrap();
+        let target = pi_session::JsonlSessionRepo::new(agent_dir.join("sessions"))
+            .allocate_new(&config.cwd)
+            .unwrap();
+
+        let launch = prepare_session_launch(&parsed, &mut config, None).unwrap();
+
+        assert_eq!(config.session_path.parent(), target.path.parent());
+        let id = launch.create_session_id.expect("allocated session ID");
+        assert!(
+            config
+                .session_path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .ends_with(&format!("_{id}.jsonl"))
+        );
+        assert!(launch.resumed_store.is_none());
+        assert!(!agent_dir.join("sessions").exists());
+    }
+
+    #[test]
+    fn startup_keeps_the_custom_session_directory_without_adding_a_cwd_bucket() {
+        let directory = tempfile::tempdir().unwrap();
+        let agent_dir = directory.path().join("agent");
+        let sessions = directory.path().join("custom-sessions");
+        let parsed = cli(&[
+            "--cwd",
+            directory.path().to_str().unwrap(),
+            "--agent-dir",
+            agent_dir.to_str().unwrap(),
+        ]);
+        let mut config = resolve_app_config(&parsed).unwrap();
+        let session_dir_override = sessions.to_str();
+        config.apply_session_dir_setting(session_dir_override, false);
+        let configured_path = config.session_path.clone();
+
+        let launch = prepare_session_launch(&parsed, &mut config, session_dir_override).unwrap();
+
+        assert_eq!(config.session_path, configured_path);
+        assert_eq!(config.session_path.parent(), Some(sessions.as_path()));
+        assert!(launch.resumed_store.is_none());
+        assert!(!sessions.exists());
     }
 
     #[test]
@@ -405,15 +518,14 @@ mod tests {
         fs::create_dir_all(&service_dir).unwrap();
         fs::create_dir_all(&extra_dir).unwrap();
         fs::write(
-            agent_dir.join("workspace.json"),
-            serde_json::to_vec(&json!({
-                "workspaces": {
-                    "svc": {
-                        "cwd": service_dir,
-                        "roots": []
-                    }
+            agent_dir.join("workspaces.json"),
+            serde_json::to_vec(&json!([
+                {
+                    "name": "svc",
+                    "cwd": service_dir,
+                    "roots": []
                 }
-            }))
+            ]))
             .unwrap(),
         )
         .unwrap();
@@ -430,5 +542,148 @@ mod tests {
         assert_eq!(config.cwd, service_dir);
         assert_eq!(config.workspace_preset.as_deref(), Some("svc"));
         assert_eq!(config.additional_dirs, vec![extra_dir]);
+    }
+
+    #[test]
+    fn workspace_preset_settings_feed_config_and_tui_settings_state() {
+        let root = tempfile::tempdir().unwrap();
+        let root_canonical = fs::canonicalize(root.path()).unwrap();
+        let agent_dir = root_canonical.join("agent");
+        let service_dir = root_canonical.join("service");
+        fs::create_dir_all(&agent_dir).unwrap();
+        fs::create_dir_all(service_dir.join(".pi")).unwrap();
+        fs::write(
+            service_dir.join(".pi/settings.json"),
+            serde_json::to_vec(&json!({
+                "hideThinkingBlock": true,
+                "enabledModels": ["anthropic/claude-sonnet-4-5"]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            agent_dir.join("workspaces.json"),
+            serde_json::to_vec(&json!([
+                {
+                    "name": "svc-fast",
+                    "cwd": service_dir,
+                    "settings": {
+                        "hideThinkingBlock": true,
+                        "enabledModels": ["anthropic/claude-haiku-4-5"],
+                        "packages": ["npm:todo-extension"]
+                    }
+                },
+                {
+                    "name": "svc-plain",
+                    "cwd": service_dir
+                }
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let parsed = cli(&[
+            "--agent-dir",
+            agent_dir.to_str().unwrap(),
+            "--workspace",
+            "svc-fast",
+        ]);
+        let config = resolve_app_config(&parsed).unwrap();
+        let settings = SettingsManager::new(&agent_dir);
+        assert!(super::javascript_host_required(&config, false, &settings));
+
+        let ui = crate::tui::settings_view::UiSettingsState::load_with_preset(
+            &agent_dir,
+            &service_dir,
+            true,
+            Some("svc-fast"),
+        );
+        assert!(ui.hide_thinking_block);
+        assert_eq!(
+            ui.enabled_models.as_deref(),
+            Some(&["anthropic/claude-haiku-4-5".to_string()][..])
+        );
+
+        // A preset without inline `settings` still skips `<cwd>/.pi/settings.json`.
+        let plain_ui = crate::tui::settings_view::UiSettingsState::load_with_preset(
+            &agent_dir,
+            &service_dir,
+            true,
+            Some("svc-plain"),
+        );
+        assert!(!plain_ui.hide_thinking_block);
+        assert_eq!(plain_ui.enabled_models, None);
+    }
+
+    #[test]
+    fn workspace_startup_and_session_id_allocate_inside_workspace_bucket_and_expand_default() {
+        let root = tempfile::tempdir().unwrap();
+        let root_canonical = fs::canonicalize(root.path()).unwrap();
+        let agent_dir = root_canonical.join("agent");
+        let repo_dir = root_canonical.join("repo");
+        fs::create_dir_all(&agent_dir).unwrap();
+        fs::create_dir_all(&repo_dir).unwrap();
+        fs::write(
+            agent_dir.join("workspaces.json"),
+            serde_json::to_vec(&json!([
+                {
+                    "name": "review",
+                    "cwd": repo_dir,
+                    "default": true
+                },
+                {
+                    "name": "impl",
+                    "cwd": repo_dir
+                }
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // `--workspace default` canonicalizes to `review` and allocates inside `--workspace-review--`.
+        let default_cli = cli(&[
+            "--agent-dir",
+            agent_dir.to_str().unwrap(),
+            "--workspace",
+            "default",
+        ]);
+        let mut default_cfg = resolve_app_config(&default_cli).unwrap();
+        assert_eq!(default_cfg.workspace_preset.as_deref(), Some("review"));
+        let _ = prepare_session_launch(&default_cli, &mut default_cfg, None).unwrap();
+        assert_eq!(
+            default_cfg.session_path.parent(),
+            Some(agent_dir.join("sessions/--workspace-review--").as_path())
+        );
+
+        // Same `--session-id` across two same-repo presets resolves into separate workspace buckets.
+        let review_id_cli = cli(&[
+            "--agent-dir",
+            agent_dir.to_str().unwrap(),
+            "--workspace",
+            "review",
+            "--session-id",
+            "shared-id",
+        ]);
+        let mut review_id_cfg = resolve_app_config(&review_id_cli).unwrap();
+        let _ = prepare_session_launch(&review_id_cli, &mut review_id_cfg, None).unwrap();
+        assert_eq!(
+            review_id_cfg.session_path.parent(),
+            Some(agent_dir.join("sessions/--workspace-review--").as_path())
+        );
+
+        let impl_id_cli = cli(&[
+            "--agent-dir",
+            agent_dir.to_str().unwrap(),
+            "--workspace",
+            "impl",
+            "--session-id",
+            "shared-id",
+        ]);
+        let mut impl_id_cfg = resolve_app_config(&impl_id_cli).unwrap();
+        let _ = prepare_session_launch(&impl_id_cli, &mut impl_id_cfg, None).unwrap();
+        assert_eq!(
+            impl_id_cfg.session_path.parent(),
+            Some(agent_dir.join("sessions/--workspace-impl--").as_path())
+        );
     }
 }

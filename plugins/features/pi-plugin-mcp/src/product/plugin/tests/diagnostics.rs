@@ -44,10 +44,7 @@ async fn disconnected_status_keeps_frozen_catalog_and_shows_safe_stderr_tail() {
         .tool("mcp__fixture__close")
         .unwrap()
         .execute(
-            pi_plugin::ToolContext::standalone(
-                directory.path().into(),
-                pi_core::AbortHandle::new().1,
-            ),
+            pi_plugin::ToolContext::standalone(pi_core::AbortHandle::new().1),
             "close".into(),
             Arc::from(
                 serde_json::value::to_raw_value(&json!({}))
@@ -73,7 +70,6 @@ async fn disconnected_status_keeps_frozen_catalog_and_shows_safe_stderr_tail() {
     );
     let access = Arc::new(ManagerAccess::new(vec![], None));
     let context = CommandContext::with_plugin_context(
-        directory.path().into(),
         pi_core::AbortHandle::new().1,
         PluginContextEpoch::new(access.clone()).command_context(),
     );

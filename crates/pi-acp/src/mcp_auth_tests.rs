@@ -335,7 +335,7 @@ async fn oauth_mcp(
 
 async fn execute_oauth_tool(
     registry: &FrozenRegistries,
-    cwd: &Path,
+    _cwd: &Path,
     name: &str,
     arguments: Value,
 ) -> Result<ToolResult, ToolError> {
@@ -343,7 +343,7 @@ async fn execute_oauth_tool(
     tokio::time::timeout(
         HTTP_HANDOFF_TIMEOUT,
         registry.tool(name).unwrap().execute(
-            ToolContext::standalone(cwd.to_path_buf(), AbortHandle::new().1),
+            ToolContext::standalone(AbortHandle::new().1),
             "acp-handoff".into(),
             raw_fixture(&arguments),
             updates,

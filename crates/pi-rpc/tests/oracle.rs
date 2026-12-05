@@ -10,11 +10,10 @@ use serde_json::Value;
 
 #[tokio::test]
 async fn tool_event_results_preserve_legacy_structured_content() {
-    let directory = tempfile::tempdir().unwrap();
+    let _directory = tempfile::tempdir().unwrap();
     let runtime = PiRuntime::builder()
-        .provider_plugin(ScriptedProviderPlugin::scripted([]))
+        .provider(ScriptedProviderPlugin::scripted([]))
         .agent_options(AgentOptions {
-            cwd: directory.path().to_path_buf(),
             provider_id: "scripted".into(),
             model_id: "test".into(),
             ..AgentOptions::default()

@@ -111,19 +111,29 @@ fn manager_with_plugin(
         let preferences = preferences.clone();
         let plugin = plugin.clone();
         async move {
+            let cwd = request
+                .header_wire_fields
+                .get("cwd")
+                .and_then(|raw| serde_json::from_str::<PathBuf>(raw.get()).ok())
+                .unwrap_or_else(|| {
+                    request
+                        .session_path
+                        .parent()
+                        .unwrap_or_else(|| Path::new("."))
+                        .to_path_buf()
+                });
             let mut builder = PiRuntime::builder()
-                .provider_plugin(ScriptedProviderPlugin::scripted([]))
-                .provider_plugin(Models(models.clone()))
+                .provider(ScriptedProviderPlugin::scripted([]))
+                .provider(Models(models.clone()))
                 .plugin(PromptTemplatesPlugin::load(
-                    PromptTemplateLoaderOptions::new(&request.cwd, request.cwd.join("agent")),
+                    PromptTemplateLoaderOptions::new(&cwd, cwd.join("agent")),
                 ))
                 .plugin(SkillsPlugin::load(SkillLoaderOptions::new(
-                    &request.cwd,
-                    request.cwd.join("agent"),
+                    &cwd,
+                    cwd.join("agent"),
                 )))
                 .plugin(CatalogCommands)
                 .agent_options(AgentOptions {
-                    cwd: request.cwd,
                     provider_id: "scripted".into(),
                     model_id: models[0].id.clone(),
                     thinking_level: ThinkingLevel::Medium,
@@ -311,11 +321,7 @@ async fn session_cancellation_and_manual_compaction_match_rpc_responses() {
             "Nothing to compact (session too small)"
         );
         let path = directory.path().join("history.jsonl");
-        let store = SessionStore::create(
-            &path,
-            SessionHeader::new("control-history", directory.path()),
-        )
-        .unwrap();
+        let store = SessionStore::create(&path, SessionHeader::new("control-history")).unwrap();
         append(
             &store,
             json!({"role":"user","content":"first question","timestamp":1}),
@@ -413,7 +419,11 @@ async fn success(session: &PiSession, command: Value) -> Value {
 
 async fn create(manager: &MultiSessionManager, cwd: &Path) -> PiSession {
     manager
-        .create_session(CreateSessionOptions::new(cwd, cwd.join("session.jsonl")))
+        .create_session(
+            CreateSessionOptions::jsonl(cwd.join("session.jsonl"))
+                .wire_field("cwd", &cwd)
+                .unwrap(),
+        )
         .await
         .unwrap()
 }
@@ -629,8 +639,7 @@ async fn session_metadata_has_stable_entry_identity_and_label_timestamp() {
 async fn native_tree_navigation_and_labels_use_public_rpc_commands() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("tree.jsonl");
-    let store =
-        SessionStore::create(&path, SessionHeader::new("rpc-tree", directory.path())).unwrap();
+    let store = SessionStore::create(&path, SessionHeader::new("rpc-tree")).unwrap();
     append(
         &store,
         json!({"role":"user","content":"root question","timestamp":1}),
@@ -765,8 +774,7 @@ fn append(store: &SessionStore, message: Value) -> String {
 async fn history_queries_preserve_messages_labels_and_last_reply_semantics() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("history.jsonl");
-    let store =
-        SessionStore::create(&path, SessionHeader::new("rpc-history", directory.path())).unwrap();
+    let store = SessionStore::create(&path, SessionHeader::new("rpc-history")).unwrap();
     let user = json!({"role":"user","content":"first","timestamp":1,"futureField":{"keep":true}});
     let user_id = append(&store, user.clone());
     append(
@@ -868,8 +876,7 @@ async fn session_controls_clone_non_message_entries_and_fork_only_user_messages(
         "example"
     );
     let path = directory.path().join("saved.jsonl");
-    let store =
-        SessionStore::create(&path, SessionHeader::new("rpc-saved", directory.path())).unwrap();
+    let store = SessionStore::create(&path, SessionHeader::new("rpc-saved")).unwrap();
     let user = append(
         &store,
         json!({"role":"user","content":"fork text","timestamp":1}),
@@ -1236,7 +1243,7 @@ async fn last_assistant_text_matches_executed_legacy_oracle() {
         let directory = tempfile::tempdir().unwrap();
         let store = SessionStore::create(
             directory.path().join("history.jsonl"),
-            SessionHeader::new("last-text", directory.path()),
+            SessionHeader::new("last-text"),
         )
         .unwrap();
         for input in case["messages"].as_array().unwrap() {

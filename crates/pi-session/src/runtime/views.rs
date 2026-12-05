@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use pi_core::{ModelId, ModelSpec, PluginId, ProviderId, ToolSpec, WorkspaceSnapshot};
+use pi_core::{Environment, ModelId, ModelSpec, PluginId, ProviderId, ToolSpec};
 use pi_plugin::{CommandSpec, ContextUsage, PluginDiagnostic, ProviderStatus};
 use pi_runtime::{PiRuntime, ResourceDiagnostic};
 
@@ -65,12 +65,8 @@ pub struct SessionCatalog<'a> {
 }
 
 impl<'a> SessionCatalog<'a> {
-    pub fn workspace(&self) -> &'a WorkspaceSnapshot {
-        self.runtime.workspace()
-    }
-
-    pub fn cwd(&self) -> &'a Path {
-        self.runtime.cwd()
+    pub fn env(&self) -> &'a Environment {
+        self.runtime.env()
     }
 
     pub fn generation(&self) -> u64 {
@@ -83,6 +79,10 @@ impl<'a> SessionCatalog<'a> {
 
     pub fn models(&self) -> Vec<ModelSpec> {
         self.runtime.models()
+    }
+
+    pub fn presenters(&self) -> Arc<pi_plugin::PresentationRegistry> {
+        self.runtime.presenters()
     }
 
     pub fn available_models(&self) -> Vec<ModelSpec> {

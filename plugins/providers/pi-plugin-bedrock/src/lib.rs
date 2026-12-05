@@ -27,7 +27,7 @@ use url::Url;
 
 use crate::credentials::AwsCredentialResolver;
 use crate::sigv4::sign_request;
-use crate::wire::{request_body, stream_response};
+use crate::wire::{request_body_with_context, stream_response};
 
 pub const BEDROCK_CONVERSE_STREAM_API: &str = "bedrock-converse-stream";
 pub const AMAZON_BEDROCK_PROVIDER_ID: &str = "amazon-bedrock";
@@ -367,6 +367,8 @@ fn ambient_aws_environment() -> BTreeMap<String, String> {
         "AWS_BEARER_TOKEN_BEDROCK",
         "AWS_BEDROCK_BASE_URL",
         "AWS_BEDROCK_SKIP_AUTH",
+        "AWS_BEDROCK_FORCE_CACHE",
+        "PI_CACHE_RETENTION",
     ]
     .into_iter()
     .filter_map(|name| env(name).map(|value| (name.to_string(), value)))
@@ -410,7 +412,14 @@ impl AmazonBedrockProvider {
             .unwrap_or("us-east-1");
         let base = match candidate {
             Some(base) if standard_endpoint_region(base).is_none() => base.to_string(),
-            _ => standard_base_url(region),
+            Some(base) if is_fips_bedrock_endpoint(base) => {
+                if inferred_region.as_deref() == Some(region) {
+                    base.to_string()
+                } else {
+                    standard_base_url_with_fips(region, true)
+                }
+            }
+            _ => standard_base_url_with_fips(region, false),
         };
         let base = base.replace("{region}", region);
         validate_base_url(&base)?;
@@ -465,7 +474,20 @@ impl Provider for AmazonBedrockProvider {
         }
         let mut diagnostic = None;
         let response = loop {
-            let body = request_body(&request)?;
+            let force_cache = self
+                .config
+                .credential_settings
+                .get("AWS_BEDROCK_FORCE_CACHE")
+                == Some("1")
+                || pi_provider::lookup_provider_env(Some(context.env()), "AWS_BEDROCK_FORCE_CACHE")
+                    .as_deref()
+                    == Some("1");
+            let body = request_body_with_context(
+                &request,
+                Some(&region),
+                Some(context.env()),
+                force_cache,
+            )?;
             let payload = wire::raw_payload_adapter::build_request(
                 serde_json::to_vec(&body).map_err(|error| {
                     ProviderError::Failure(format!("failed to encode Bedrock request: {error}"))
@@ -648,13 +670,25 @@ fn standard_endpoint_region(base_url: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-fn standard_base_url(region: &str) -> String {
+fn is_fips_bedrock_endpoint(base_url: &str) -> bool {
+    Url::parse(base_url)
+        .ok()
+        .and_then(|url| url.host_str().map(|host| host.to_ascii_lowercase()))
+        .is_some_and(|host| host.starts_with("bedrock-runtime-fips."))
+}
+
+fn standard_base_url_with_fips(region: &str, fips: bool) -> String {
     let suffix = if region.starts_with("cn-") {
         "amazonaws.com.cn"
     } else {
         "amazonaws.com"
     };
-    format!("https://bedrock-runtime.{region}.{suffix}")
+    let host_prefix = if fips {
+        "bedrock-runtime-fips"
+    } else {
+        "bedrock-runtime"
+    };
+    format!("https://{host_prefix}.{region}.{suffix}")
 }
 
 fn is_reserved_header(name: &str) -> bool {
@@ -907,7 +941,6 @@ mod tests {
             .collect();
         let (_, signal) = AbortHandle::new();
         let context = ProviderCallContext::without_plugins(
-            "/",
             AMAZON_BEDROCK_PROVIDER_ID.into(),
             request.model.clone(),
         );
@@ -960,13 +993,15 @@ mod tests {
             headers: BTreeMap::new(),
             sampling_params: BTreeMap::new(),
             session_id: None,
+            service_tier: None,
+            thinking_display: None,
+            metadata_user_id: None,
         };
         let (_, signal) = AbortHandle::new();
         let events = provider
             .stream(
                 request,
                 ProviderCallContext::without_plugins(
-                    ".",
                     ProviderId::new(AMAZON_BEDROCK_PROVIDER_ID),
                     ModelId::new("us.anthropic.claude-sonnet-4-6"),
                 ),
@@ -1024,6 +1059,9 @@ mod tests {
             headers: BTreeMap::new(),
             sampling_params: BTreeMap::new(),
             session_id: None,
+            service_tier: None,
+            thinking_display: None,
+            metadata_user_id: None,
         }
     }
 

@@ -1,4 +1,3 @@
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -196,12 +195,7 @@ async fn hook_replacement_executes_without_second_validation_and_observers_keep_
         stages: Arc::clone(&stages),
     })];
     let (plugins, registries) = RegistriesBuilder::new().register_plugins(plugins).unwrap();
-    let scheduler = ToolScheduler::new(
-        Arc::new(registries),
-        Arc::new(plugins),
-        PathBuf::from("."),
-        8,
-    );
+    let scheduler = ToolScheduler::new(Arc::new(registries), Arc::new(plugins), 8);
     let events = Arc::new(ArgumentEvents::default());
     let (_abort, signal) = AbortHandle::new();
 

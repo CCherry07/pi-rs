@@ -11,8 +11,7 @@ fn raw_json(value: serde_json::Value) -> Arc<serde_json::value::RawValue> {
 fn system_and_provider_effort_survive_jsonl_without_duplicating_tool_results() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("session.jsonl");
-    let store =
-        SessionStore::create(&path, SessionHeader::new("history", directory.path())).unwrap();
+    let store = SessionStore::create(&path, SessionHeader::new("history")).unwrap();
     let assistant = json!({"role":"assistant","content":[{"type":"toolCall","id":"call|fc_1","name":"lookup","arguments":{}}],"provider":"openai","api":"openai-responses","model":"model","providerThinkingLevel":"high","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"toolUse","timestamp":2,"futureField":{"keep":true}});
     store
         .append_message(AgentMessage::custom(raw_json(assistant.clone())).unwrap())

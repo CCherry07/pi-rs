@@ -239,6 +239,7 @@ fn rust_extensions_default_off_and_merge_only_trusted_project_overrides() {
             skills: true,
             prompt_templates: true,
             session_transfer: true,
+            tidy: false,
         }
     );
     write_json(
@@ -267,6 +268,7 @@ fn rust_extensions_default_off_and_merge_only_trusted_project_overrides() {
             skills: false,
             prompt_templates: false,
             session_transfer: false,
+            tidy: false,
         }
     );
     assert!(!trusted.global().features.memory);
@@ -618,8 +620,8 @@ fn errors_can_be_drained_without_repeating_old_entries() {
 fn tui_parity_settings_round_trip_with_pi_defaults() {
     use pi_settings::{
         DoubleEscapeActionSetting, FullscreenExitOutputSetting, FullscreenScrollbarSetting,
-        MermaidModeSetting, QuietStartupSetting, TreeFilterModeSetting, TuiModeSetting,
-        UiSettingUpdate,
+        MermaidModeSetting, PresentationDensitySetting, PresentationIconSetSetting,
+        QuietStartupSetting, TreeFilterModeSetting, TuiModeSetting, UiSettingUpdate,
     };
 
     let root = tempfile::tempdir().unwrap();
@@ -646,6 +648,14 @@ fn tui_parity_settings_round_trip_with_pi_defaults() {
     assert_eq!(eff.markdown.mermaid, MermaidModeSetting::Streaming);
     assert_eq!(eff.tree_filter_mode, TreeFilterModeSetting::Default);
     assert_eq!(eff.double_escape_action, DoubleEscapeActionSetting::Tree);
+    assert_eq!(
+        eff.presentation_density,
+        PresentationDensitySetting::Comfortable
+    );
+    assert_eq!(
+        eff.presentation_icon_set,
+        PresentationIconSetSetting::Unicode
+    );
 
     for update in [
         UiSettingUpdate::TuiMode(TuiModeSetting::Regular),
@@ -653,6 +663,8 @@ fn tui_parity_settings_round_trip_with_pi_defaults() {
         UiSettingUpdate::FullscreenScrollbar(FullscreenScrollbarSetting::Always),
         UiSettingUpdate::FullscreenCopyOnSelect(false),
         UiSettingUpdate::EditorPaddingX(2),
+        UiSettingUpdate::PresentationDensity(PresentationDensitySetting::Compact),
+        UiSettingUpdate::PresentationIconSet(PresentationIconSetSetting::Ascii),
         UiSettingUpdate::AutocompleteMaxVisible(12),
         UiSettingUpdate::QuietStartup(QuietStartupSetting::Header),
         UiSettingUpdate::ShowHardwareCursor(true),
@@ -683,6 +695,271 @@ fn tui_parity_settings_round_trip_with_pi_defaults() {
     assert_eq!(eff.markdown.mermaid, MermaidModeSetting::Final);
     assert_eq!(eff.tree_filter_mode, TreeFilterModeSetting::NoTools);
     assert_eq!(eff.double_escape_action, DoubleEscapeActionSetting::Fork);
+    assert_eq!(
+        eff.presentation_density,
+        PresentationDensitySetting::Compact
+    );
+    assert_eq!(eff.presentation_icon_set, PresentationIconSetSetting::Ascii);
     assert_eq!(eff.default_provider.as_deref(), Some("anthropic"));
     assert_eq!(eff.default_model.as_deref(), Some("claude-sonnet-4-5"));
+}
+
+#[test]
+fn workspace_overlay_replaces_project_settings_even_when_empty_and_remains_read_only() {
+    let root = tempfile::tempdir().unwrap();
+    let agent_dir = root.path().join("agent");
+    let cwd = root.path().join("project");
+    let workspaces_path = agent_dir.join("workspaces.json");
+    fs::create_dir_all(&cwd).unwrap();
+
+    write_json(
+        &agent_dir.join("settings.json"),
+        json!({
+            "defaultProvider": "global-provider",
+            "defaultModel": "global-model",
+            "defaultProjectTrust": "ask",
+            "compaction": {"enabled": false, "reserveTokens": 100},
+            "futureUi": {"global": true, "shared": "global"}
+        }),
+    );
+    write_json(
+        &cwd.join(".pi/settings.json"),
+        json!({
+            "defaultModel": "project-model",
+            "defaultTools": ["read", "edit"],
+            "defaultProjectTrust": "never",
+            "compaction": {"reserveTokens": 200, "keepRecentTokens": 500},
+            "futureUi": {"project": true, "shared": "project"}
+        }),
+    );
+
+    let overlay = json!({
+        "defaultModel": "workspace-model",
+        "defaultTools": ["read", "grep"],
+        "defaultProjectTrust": "always",
+        "defaultThinkingLevel": "bogus-level",
+        "compaction": {"reserveTokens": 300},
+        "futureUi": {"workspace": true, "shared": "workspace"}
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+
+    let manager = SettingsManager::new(&agent_dir);
+    let trusted_ctx =
+        SettingsContext::new(&cwd, true).with_workspace_overlay(&workspaces_path, overlay.clone());
+    let snapshot = manager.load(&trusted_ctx);
+
+    assert_eq!(
+        snapshot.effective().default_provider.as_deref(),
+        Some("global-provider")
+    );
+    assert_eq!(
+        snapshot.effective().default_model.as_deref(),
+        Some("workspace-model")
+    );
+    assert_eq!(
+        snapshot.effective().default_tools.as_deref(),
+        Some(&["read".to_string(), "grep".to_string()][..])
+    );
+    assert!(!snapshot.effective().compaction.enabled);
+    assert_eq!(snapshot.effective().compaction.reserve_tokens, 300);
+    // Project `.pi/settings.json` is skipped completely when a workspace overlay is active.
+    assert_eq!(
+        snapshot.effective().compaction.keep_recent_tokens,
+        pi_settings::CompactionSettings::default().keep_recent_tokens
+    );
+    assert!(snapshot.raw_project().is_empty());
+    assert_eq!(
+        snapshot.default_project_trust(),
+        DefaultProjectTrust::Always
+    );
+    assert_eq!(
+        snapshot.raw_effective()["futureUi"],
+        json!({
+            "global": true,
+            "workspace": true,
+            "shared": "workspace"
+        })
+    );
+    assert!(snapshot.diagnostics().iter().any(|diag| {
+        diag.scope == SettingsScope::Workspace
+            && diag.path == workspaces_path
+            && diag.kind == SettingsDiagnosticKind::InvalidValue
+            && diag.message.contains("defaultThinkingLevel")
+    }));
+
+    // An active workspace preset with NO inline settings (empty map) still skips `.pi/settings.json`
+    // and falls back strictly to Global settings.
+    let empty_workspace_ctx = SettingsContext::new(&cwd, true)
+        .with_workspace_overlay(&workspaces_path, serde_json::Map::new());
+    let empty_workspace = manager.load(&empty_workspace_ctx);
+    assert!(empty_workspace.raw_project().is_empty());
+    assert_eq!(
+        empty_workspace.effective().default_model.as_deref(),
+        Some("global-model")
+    );
+    assert_eq!(empty_workspace.effective().default_tools, None);
+    assert_eq!(
+        empty_workspace.raw_effective()["futureUi"],
+        json!({
+            "global": true,
+            "shared": "global"
+        })
+    );
+
+    // User-owned workspace preset settings still apply when the project is untrusted.
+    let untrusted_ctx =
+        SettingsContext::new(&cwd, false).with_workspace_overlay(&workspaces_path, overlay);
+    let untrusted = manager.load(&untrusted_ctx);
+    assert_eq!(
+        untrusted.effective().default_model.as_deref(),
+        Some("workspace-model")
+    );
+    assert!(untrusted.raw_project().is_empty());
+
+    // Workspace preset settings are declarative/read-only.
+    assert!(matches!(
+        manager.replace_packages(&trusted_ctx, SettingsScope::Workspace, &[]),
+        Err(SettingsError::WorkspaceReadOnly)
+    ));
+}
+
+#[test]
+fn settings_json_schema_documents_decoded_fields_and_preserves_schema_reference_on_write() {
+    let schema = pi_settings::settings_json_schema();
+    assert_eq!(
+        schema["$schema"],
+        "https://json-schema.org/draft/2020-12/schema"
+    );
+    assert_eq!(schema["$id"], pi_settings::SETTINGS_SCHEMA_FILE_NAME);
+    assert_eq!(schema["type"], "object");
+    let props = schema["properties"].as_object().expect("properties object");
+    for expected in [
+        "$schema",
+        "features",
+        "codemode",
+        "defaultProvider",
+        "defaultModel",
+        "defaultThinkingLevel",
+        "modelThinkingLevels",
+        "thinkingBudgets",
+        "transport",
+        "steeringMode",
+        "followUpMode",
+        "compaction",
+        "branchSummary",
+        "retry",
+        "defaultProjectTrust",
+        "shellPath",
+        "shellCommandPrefix",
+        "npmCommand",
+        "packages",
+        "extensions",
+        "skills",
+        "prompts",
+        "themes",
+        "theme",
+        "hideThinkingBlock",
+        "externalEditor",
+        "outputPad",
+        "presentationDensity",
+        "presentationIconSet",
+        "editorPaddingX",
+        "autocompleteMaxVisible",
+        "quietStartup",
+        "showHardwareCursor",
+        "tuiMode",
+        "fullscreenExitOutput",
+        "fullscreenScrollbar",
+        "fullscreenCopyOnSelect",
+        "treeFilterMode",
+        "doubleEscapeAction",
+        "markdown",
+        "terminal",
+        "enableSkillCommands",
+        "enabledModels",
+        "defaultTools",
+        "sessionDir",
+        "httpProxy",
+        "httpIdleTimeoutMs",
+        "websocketConnectTimeoutMs",
+        "images",
+        "tidy",
+    ] {
+        assert!(
+            props.contains_key(expected),
+            "missing schema key {expected}"
+        );
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let agent_dir = root.path().join("agent");
+    let settings_path = agent_dir.join("settings.json");
+    write_json(
+        &settings_path,
+        json!({
+            "$schema": "./schemas/settings.schema.json",
+            "defaultModel": "claude-sonnet-4-5"
+        }),
+    );
+    let manager = SettingsManager::new(&agent_dir);
+    let snapshot = manager.load(&SettingsContext::new(root.path(), false));
+    assert!(snapshot.diagnostics().is_empty());
+    manager
+        .set_ui_setting(pi_settings::UiSettingUpdate::HideThinkingBlock(true))
+        .unwrap();
+    let persisted: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+    assert_eq!(persisted["$schema"], "./schemas/settings.schema.json");
+    assert_eq!(persisted["hideThinkingBlock"], true);
+}
+
+#[test]
+fn tidy_settings_decode_patch_and_honor_toolbox_alias() {
+    let root = tempfile::tempdir().unwrap();
+    let agent_dir = root.path().join("agent");
+    let cwd = root.path().join("project");
+    let manager = SettingsManager::new(&agent_dir);
+    let context = SettingsContext::new(&cwd, true);
+
+    let defaults = manager.load(&context).effective().tidy.clone();
+    assert_eq!(defaults.style, pi_settings::TidyStyleSetting::Rounded);
+    assert!(defaults.group_tools);
+    assert!(defaults.icons);
+    assert!(defaults.clean_copy);
+    assert!(!manager.load(&context).effective().features.tidy);
+
+    write_json(
+        &agent_dir.join("settings.json"),
+        json!({
+            "features": {"tidy": true},
+            "toolbox": {"style": "rail", "bashResultLines": 2, "cleanCopy": false}
+        }),
+    );
+    let loaded = manager.load(&context);
+    assert!(loaded.effective().features.tidy);
+    assert_eq!(
+        loaded.effective().tidy.style,
+        pi_settings::TidyStyleSetting::Rail
+    );
+    assert_eq!(loaded.effective().tidy.bash_result_lines, 2);
+    assert!(!loaded.effective().tidy.clean_copy);
+
+    let updated = manager
+        .patch_tidy(
+            &context,
+            SettingsScope::Global,
+            pi_settings::TidySettingsPatch {
+                style: Some(pi_settings::TidyStyleSetting::Rounded),
+                group_tools: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        updated.effective().tidy.style,
+        pi_settings::TidyStyleSetting::Rounded
+    );
+    assert!(!updated.effective().tidy.group_tools);
 }

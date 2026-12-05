@@ -158,7 +158,13 @@ async fn resource_only_mcp_is_callable_and_hidden_reload_preserves_its_history()
     let session_path = agent_dir.join("session.jsonl");
     let mut session = pi
         .sessions()
-        .create_session(pi_session::CreateSessionOptions::new(&cwd, &session_path))
+        .create_session(
+            pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
+                pi_session::CreateSessionOptions::jsonl(&session_path),
+                &cwd,
+            )
+            .unwrap(),
+        )
         .await
         .unwrap();
     let pi_session::PromptOutcome::Agent(outcome) = session

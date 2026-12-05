@@ -27,14 +27,14 @@ let run = runner.run(&case, "order-service", 1, |context| async move {
     let mut builder = AgentHarness::builder(
         ModelSelection::new("scripted", "test"),
         "Help customers with their orders.",
-    ).provider_plugin_factory(|| ScriptedProviderPlugin::scripted([
+    ).provider_factory(|| ScriptedProviderPlugin::scripted([
         ScriptedTurn::Text("Use the tracking link in your order receipt.".into()),
     ]));
     if let Some(tools) = context.active_tools {
         builder = builder.active_tools(tools);
     }
     Ok(PreparedEvalTarget::new(
-        builder.build().session_manager(), "scripted", "test",
+        builder.build().sessions().clone(), "scripted", "test",
     ))
 }).await?;
 assert!(run.passed);

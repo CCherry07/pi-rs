@@ -463,3 +463,110 @@ test("keyText formats macOS option/ctrl bindings cleanly", () => {
   assert.equal(keyText("app.editor.external"), "ctrl+g");
   assert.equal(keyText("app.model.select"), "ctrl+l");
 });
+
+test("AgentSession compatibility shim exposes thinking levels and pending messages through prototype-wrapped getContextUsage", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-rs-agent-session-shim-"));
+  try {
+    const extension = join(root, "starline-probe.ts");
+    await writeFile(
+      extension,
+      `
+        import { AgentSession, clampThinkingLevel, getSupportedThinkingLevels } from "@earendil-works/pi-coding-agent";
+
+        let captured: any;
+        const originalGetContextUsage = AgentSession.prototype.getContextUsage;
+        AgentSession.prototype.getContextUsage = function (...args: any[]) {
+          captured = this;
+          return originalGetContextUsage.apply(this, args);
+        };
+
+        export default function (pi: any) {
+          pi.registerCommand("probe-live-session", {
+            handler: async (_args: string, ctx: any) => {
+              const usage = ctx.getContextUsage();
+              const levels = captured?.getAvailableThinkingLevels();
+              const current = captured?.thinkingLevel;
+              const steering = captured?.getSteeringMessages();
+              const followUp = captured?.getFollowUpMessages();
+              captured?.setThinkingLevel("high");
+              return {
+                action: "handled",
+                message: JSON.stringify({
+                  usage,
+                  levels,
+                  current,
+                  steering,
+                  followUp,
+                  supportedHelper: getSupportedThinkingLevels({ reasoning: true, thinkingLevelMap: { minimal: null, xhigh: "max" } }),
+                  clampedHelper: clampThinkingLevel({ reasoning: true, thinkingLevelMap: { minimal: null } }, "minimal"),
+                }),
+              };
+            },
+          });
+        }
+      `,
+    );
+
+    const host = new ExtensionHost();
+    const manifest = parseGenerationManifest(await host.dispatch(JSON.stringify({
+      type: "prepareGeneration",
+      request: {
+        projectTrusted: true,
+        cwd: root,
+        extensionPaths: [extension],
+        mode: "print",
+      },
+    })));
+    const command = manifest.agentPlugins[0]?.commands[0];
+    assert.ok(command);
+
+    const notifications: unknown[] = [];
+    const native: NativeExtensionContext = {
+      query(raw) {
+        const parsed = JSON.parse(raw);
+        switch (parsed.type) {
+          case "contextUsage":
+            return JSON.stringify({ tokens: 16000, contextWindow: 475000, percent: 3.4 });
+          case "availableThinkingLevels":
+            return JSON.stringify(["off", "minimal", "low", "medium", "high"]);
+          case "thinkingLevel":
+            return JSON.stringify("medium");
+          case "pendingMessages":
+            return JSON.stringify({ steering: ["steer now"], followUp: ["next step"] });
+          default:
+            return "null";
+        }
+      },
+      notify(raw) {
+        notifications.push(JSON.parse(raw));
+      },
+      async request() {
+        return "null";
+      },
+    };
+
+    const result = JSON.parse(await host.dispatch(JSON.stringify({
+      type: "invoke",
+      invocation: {
+        generationId: manifest.generationId,
+        invocationId: "probe-live-session-1",
+        callbackId: command.callbackId,
+        kind: "command",
+        payload: { arguments: "", context: { cwd: root } },
+      },
+    }), native));
+    const parsed = JSON.parse(result.message);
+    assert.deepEqual(parsed.usage, { tokens: 16000, contextWindow: 475000, percent: 3.4 });
+    assert.deepEqual(parsed.levels, ["off", "minimal", "low", "medium", "high"]);
+    assert.equal(parsed.current, "medium");
+    assert.deepEqual(parsed.steering, ["steer now"]);
+    assert.deepEqual(parsed.followUp, ["next step"]);
+    assert.deepEqual(parsed.supportedHelper, ["off", "low", "medium", "high", "xhigh"]);
+    assert.equal(parsed.clampedHelper, "low");
+    assert.deepEqual(notifications, [{ type: "setThinkingLevel", level: "high" }]);
+
+    await host.dispatch(JSON.stringify({ type: "retireGeneration", generationId: manifest.generationId }));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

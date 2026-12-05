@@ -1,4 +1,3 @@
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -46,7 +45,6 @@ pub(crate) struct AgentEventDispatcher {
     listeners: Arc<RwLock<RegisteredListeners>>,
     plugins: Arc<PluginDriver>,
     run_id: RunId,
-    cwd: PathBuf,
     turn_index: AtomicU64,
     turn_control: Arc<dyn crate::AgentTurnControl>,
     registries: Arc<pi_plugin::FrozenRegistries>,
@@ -58,7 +56,6 @@ impl AgentEventDispatcher {
         listeners: Arc<RwLock<RegisteredListeners>>,
         plugins: Arc<PluginDriver>,
         run_id: RunId,
-        cwd: PathBuf,
         turn_control: Arc<dyn crate::AgentTurnControl>,
         registries: Arc<pi_plugin::FrozenRegistries>,
     ) -> Self {
@@ -67,7 +64,6 @@ impl AgentEventDispatcher {
             listeners,
             plugins,
             run_id,
-            cwd,
             turn_index: AtomicU64::new(0),
             turn_control,
             registries,
@@ -117,7 +113,7 @@ impl AgentEventDispatcher {
             AgentEvent::AgentStart => {
                 self.turn_index.store(0, Ordering::Relaxed);
                 self.plugins
-                    .agent_start(&self.run_id, &self.cwd, signal, AgentStartEvent)
+                    .agent_start(&self.run_id, signal, AgentStartEvent)
                     .await;
                 None
             }
@@ -125,7 +121,6 @@ impl AgentEventDispatcher {
                 self.plugins
                     .agent_end(
                         &self.run_id,
-                        &self.cwd,
                         signal,
                         AgentEndEvent {
                             messages: messages.clone(),
@@ -138,7 +133,6 @@ impl AgentEventDispatcher {
                 self.plugins
                     .turn_start(
                         &self.run_id,
-                        &self.cwd,
                         signal,
                         TurnStartEvent {
                             turn_index: self.turn_index.load(Ordering::Relaxed),
@@ -156,7 +150,6 @@ impl AgentEventDispatcher {
                 self.plugins
                     .turn_end(
                         &self.run_id,
-                        &self.cwd,
                         signal,
                         TurnEndEvent {
                             boundary: None,
@@ -175,7 +168,6 @@ impl AgentEventDispatcher {
                 self.plugins
                     .message_start(
                         &self.run_id,
-                        &self.cwd,
                         signal,
                         MessageStartEvent {
                             message: message.clone(),
@@ -188,7 +180,6 @@ impl AgentEventDispatcher {
                 self.plugins
                     .message_update(
                         &self.run_id,
-                        &self.cwd,
                         signal,
                         MessageUpdateEvent {
                             stream: stream.clone(),
@@ -202,7 +193,6 @@ impl AgentEventDispatcher {
                 self.plugins
                     .message_end(
                         &self.run_id,
-                        &self.cwd,
                         signal,
                         MessageEndEvent {
                             message: message.clone(),
@@ -218,7 +208,6 @@ impl AgentEventDispatcher {
                 self.plugins
                     .tool_execution_start(
                         &self.run_id,
-                        &self.cwd,
                         signal,
                         ToolExecutionStartEvent {
                             tool_call_id: tool_call_id.clone(),
@@ -238,7 +227,6 @@ impl AgentEventDispatcher {
                 self.plugins
                     .tool_execution_update(
                         &self.run_id,
-                        &self.cwd,
                         signal,
                         ToolExecutionUpdateEvent {
                             tool_call_id: tool_call_id.clone(),
@@ -260,7 +248,6 @@ impl AgentEventDispatcher {
                 self.plugins
                     .tool_execution_end(
                         &self.run_id,
-                        &self.cwd,
                         signal,
                         ToolExecutionEndEvent {
                             duration_ms: *duration_ms,

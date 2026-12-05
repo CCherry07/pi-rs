@@ -16,6 +16,7 @@ use crate::ModelsPluginError;
 
 const OPENAI_COMPLETIONS_API: &str = "openai-completions";
 const OPENAI_RESPONSES_API: &str = "openai-responses";
+const OPENAI_CODEX_RESPONSES_API: &str = "openai-codex-responses";
 const ANTHROPIC_MESSAGES_API: &str = "anthropic-messages";
 const GOOGLE_GENERATIVE_AI_API: &str = "google-generative-ai";
 const GOOGLE_VERTEX_API: &str = "google-vertex";
@@ -78,6 +79,7 @@ pub(crate) struct PreparedCostOverride {
     pub output: Option<f64>,
     pub cache_read: Option<f64>,
     pub cache_write: Option<f64>,
+    pub image_output: Option<f64>,
     pub tiers: Option<Vec<ModelCostTier>>,
 }
 
@@ -85,6 +87,10 @@ pub(crate) struct PreparedCostOverride {
 #[serde(deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 struct ModelsFile {
+    #[serde(default, rename = "$schema")]
+    #[schemars(rename = "$schema")]
+    #[allow(dead_code)]
+    schema: Option<String>,
     #[garde(custom(non_blank_map_keys), dive)]
     providers: BTreeMap<String, ProviderDefinition>,
 }
@@ -142,6 +148,7 @@ struct ModelDefinition {
     #[schemars(with = "Option<ModelPromptCacheSchema>")]
     #[garde(custom(validate_prompt_cache))]
     prompt_cache: Option<ModelPromptCache>,
+    #[garde(custom(validate_sampling_params_by_thinking_level))]
     sampling_params_by_thinking_level: Option<ConfigSamplingParamsByThinkingLevel>,
     cost: Option<ModelCostConfig>,
     #[garde(range(min = 1))]
@@ -200,6 +207,7 @@ struct ModelOverride {
     #[schemars(with = "Option<ModelPromptCacheSchema>")]
     #[garde(custom(validate_prompt_cache))]
     prompt_cache: Option<ModelPromptCache>,
+    #[garde(custom(validate_sampling_params_by_thinking_level))]
     sampling_params_by_thinking_level: Option<ConfigSamplingParamsByThinkingLevel>,
     cost: Option<ModelCostOverride>,
     #[garde(range(min = 1))]
@@ -334,6 +342,7 @@ struct ModelCostOverride {
     output: Option<f64>,
     cache_read: Option<f64>,
     cache_write: Option<f64>,
+    image_output: Option<f64>,
     tiers: Option<Vec<ModelCostTierConfig>>,
 }
 
@@ -361,6 +370,8 @@ struct ModelCostConfig {
     cache_read: f64,
     cache_write: f64,
     #[serde(default)]
+    image_output: Option<f64>,
+    #[serde(default)]
     tiers: Vec<ModelCostTierConfig>,
 }
 
@@ -371,6 +382,7 @@ impl From<ModelCostConfig> for ModelCost {
             output: value.output,
             cache_read: value.cache_read,
             cache_write: value.cache_write,
+            image_output: value.image_output,
             tiers: value.tiers.into_iter().map(Into::into).collect(),
         }
     }
@@ -393,7 +405,33 @@ enum ProviderCompatSchema {
     OpenAiCompletions(Box<OpenAiCompletionsCompatSchema>),
     OpenAiResponses(OpenAiResponsesCompatSchema),
     AnthropicMessages(AnthropicMessagesCompatSchema),
+    Bedrock(BedrockCompatSchema),
+    MistralConversations(MistralConversationsCompatSchema),
+    Google(GoogleCompatSchema),
     SystemOne(SystemOneCompatSchema),
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct BedrockCompatSchema {
+    supports_strict_mode: Option<bool>,
+    supports_reasoning_replay: Option<bool>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct MistralConversationsCompatSchema {
+    supports_mid_convo_system_messages: Option<bool>,
+    supports_strict_mode: Option<bool>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct GoogleCompatSchema {
+    supports_strict_mode: Option<bool>,
 }
 
 #[allow(dead_code)]
@@ -427,6 +465,8 @@ struct OpenAiCompletionsCompatSchema {
     max_tokens_field: Option<MaxTokensFieldSchema>,
     requires_tool_result_name: Option<bool>,
     requires_assistant_after_tool_result: Option<bool>,
+    requires_non_null_assistant_content: Option<bool>,
+    requires_tools_with_tool_history: Option<bool>,
     requires_thinking_as_text: Option<bool>,
     requires_reasoning_content_on_assistant_messages: Option<bool>,
     thinking_format: Option<ThinkingFormatSchema>,
@@ -441,11 +481,15 @@ struct OpenAiCompletionsCompatSchema {
     #[serde(rename = "supportsOpenAIGrammarTools")]
     #[schemars(rename = "supportsOpenAIGrammarTools")]
     supports_open_ai_grammar_tools: Option<bool>,
+    supports_mid_convo_system_messages: Option<bool>,
+    supports_mid_convo_tool_additions: Option<bool>,
     supports_strict_mode: Option<bool>,
     send_session_affinity_headers: Option<bool>,
     deferred_tools_mode: Option<DeferredToolsModeSchema>,
     session_affinity_format: Option<SessionAffinityFormatSchema>,
+    prompt_cache_key_mode: Option<PromptCacheKeyModeSchema>,
     supports_long_cache_retention: Option<bool>,
+    vllm_priority: Option<f64>,
 }
 
 #[allow(dead_code)]
@@ -475,13 +519,27 @@ struct AnthropicMessagesCompatSchema {
     supports_eager_tool_input_streaming: Option<bool>,
     supports_long_cache_retention: Option<bool>,
     send_session_affinity_headers: Option<bool>,
+    session_affinity_format: Option<AnthropicSessionAffinityFormatSchema>,
+    send_session_metadata_user_id: Option<bool>,
     supports_cache_control_on_tools: Option<bool>,
     supports_temperature: Option<bool>,
     force_adaptive_thinking: Option<bool>,
     allow_empty_signature: Option<bool>,
     supports_strict_tools: Option<bool>,
+    supports_mid_convo_effort: Option<bool>,
+    supports_mid_convo_system_messages: Option<bool>,
+    supports_mid_convo_tool_changes: Option<bool>,
+    supports_message_threads: Option<bool>,
     allowed_fallback_models: Option<Vec<AnthropicFallbackModelSchema>>,
     supports_tool_references: Option<bool>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+enum AnthropicSessionAffinityFormatSchema {
+    Anthropic,
+    Openrouter,
 }
 
 #[allow(dead_code)]
@@ -709,6 +767,7 @@ impl From<ModelCostOverride> for PreparedCostOverride {
             output: value.output,
             cache_read: value.cache_read,
             cache_write: value.cache_write,
+            image_output: value.image_output,
             tiers: value
                 .tiers
                 .map(|tiers| tiers.into_iter().map(Into::into).collect()),
@@ -768,6 +827,7 @@ pub(crate) fn compile_models_document(
     content: &str,
     runtime_api_keys: &BTreeMap<ProviderId, String>,
 ) -> Result<Vec<PreparedProvider>, ModelsPluginError> {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let stripped = strip_json_comments(content).map_err(|message| ModelsPluginError::Parse {
         path: path.to_path_buf(),
         message,
@@ -833,13 +893,6 @@ impl PreparedProvider {
         self.compose_prepared(&base, true)
     }
 
-    pub(crate) fn compose_with_prepared_base(
-        &self,
-        base_models: &[PreparedModel],
-    ) -> Result<Self, String> {
-        self.compose_prepared(base_models, true)
-    }
-
     pub(crate) fn overlay_on(&self, lower: &Self) -> Self {
         let mut overlay = self.clone();
         if overlay.name.is_none() {
@@ -870,6 +923,9 @@ impl PreparedProvider {
 
     pub(crate) fn apply_model_overrides(&self, models: &mut [PreparedModel]) -> Result<(), String> {
         for model in &mut *models {
+            if model.kind != ModelType::Chat {
+                continue;
+            }
             let Some(model_override) = self.model_overrides.get(&model.id) else {
                 continue;
             };
@@ -892,6 +948,15 @@ impl PreparedProvider {
         base_models: &[PreparedModel],
         apply_model_overrides: bool,
     ) -> Result<Self, String> {
+        self.compose_prepared_with_compat(base_models, apply_model_overrides, self.compat.as_ref())
+    }
+
+    pub(crate) fn compose_prepared_with_compat(
+        &self,
+        base_models: &[PreparedModel],
+        apply_model_overrides: bool,
+        base_overlay_compat: Option<&Value>,
+    ) -> Result<Self, String> {
         let defaults = base_models
             .iter()
             .cloned()
@@ -901,8 +966,10 @@ impl PreparedProvider {
                 {
                     model.spec.base_url = Some(base_url.clone());
                 }
-                model.spec.compat =
-                    merge_model_compat(model.spec.compat.take(), self.compat.clone());
+                if let Some(compat) = base_overlay_compat {
+                    model.spec.compat =
+                        merge_model_compat(model.spec.compat.take(), Some(compat.clone()));
+                }
                 model
             })
             .collect::<Vec<_>>();
@@ -916,22 +983,47 @@ impl PreparedProvider {
             let existing_index = models
                 .iter()
                 .position(|model| model.kind == configured.kind && model.id == configured.id);
-            let default = defaults
+            let preferred_api = (!configured.spec.api.is_empty())
+                .then_some(configured.spec.api.as_str())
+                .or(if configured.kind == ModelType::Chat {
+                    self.api.as_deref()
+                } else {
+                    None
+                });
+            let exact_default = defaults
                 .iter()
-                .find(|model| model.kind == configured.kind && model.id == configured.id)
+                .find(|model| model.kind == configured.kind && model.id == configured.id);
+            let default = exact_default
+                .or_else(|| {
+                    preferred_api.and_then(|api| {
+                        defaults
+                            .iter()
+                            .find(|model| model.kind == configured.kind && model.spec.api == api)
+                    })
+                })
+                .or_else(|| {
+                    (configured.kind == ModelType::Chat).then(|| {
+                        defaults.iter().find(|model| {
+                            model.kind == ModelType::Chat
+                                && model.spec.api == OPENAI_COMPLETIONS_API
+                        })
+                    })?
+                })
                 .or_else(|| defaults.iter().find(|model| model.kind == configured.kind));
             let mut model = configured.clone();
             if model.spec.api.is_empty() {
-                model.spec.api = self
-                    .api
-                    .clone()
-                    .or_else(|| default.map(|model| model.spec.api.clone()))
-                    .ok_or_else(|| {
-                        format!(
-                            "provider {}, model {}: no api specified at model or provider level",
-                            self.id, model.id
-                        )
-                    })?;
+                model.spec.api = (if model.kind == ModelType::Chat {
+                    self.api.clone()
+                } else {
+                    None
+                })
+                .or_else(|| default.map(|model| model.spec.api.clone()))
+                .ok_or_else(|| {
+                    format!(
+                        "provider {}, model {}: no api specified at model or provider level",
+                        self.id, model.id
+                    )
+                })?;
             }
             if model.spec.base_url.is_none() {
                 model.spec.base_url = self
@@ -945,11 +1037,14 @@ impl PreparedProvider {
                     self.id, model.id
                 ));
             }
-            let mut headers = default
-                .map(|model| model.headers.clone())
-                .unwrap_or_default();
-            headers.extend(std::mem::take(&mut model.headers));
-            model.headers = headers;
+            // Only inherit headers when overriding the same model id, never from an unrelated model.
+            if let Some(exact) = exact_default
+                && !exact.headers.is_empty()
+            {
+                let mut headers = exact.headers.clone();
+                headers.extend(std::mem::take(&mut model.headers));
+                model.headers = headers;
+            }
             match existing_index {
                 Some(index) => models[index] = model,
                 None => models.push(model),
@@ -978,14 +1073,20 @@ fn validate_compat(provider: &ProviderId, model: &ModelSpec) -> Result<(), Strin
         OPENAI_COMPLETIONS_API => {
             serde_json::from_str::<OpenAiCompletionsCompatSchema>(compat.get()).map(|_| ())
         }
-        OPENAI_RESPONSES_API => {
-            serde_json::from_str::<OpenAiResponsesCompatSchema>(compat.get()).map(|_| ())
-        }
-        AZURE_OPENAI_RESPONSES_API => {
+        OPENAI_RESPONSES_API | AZURE_OPENAI_RESPONSES_API | OPENAI_CODEX_RESPONSES_API => {
             serde_json::from_str::<OpenAiResponsesCompatSchema>(compat.get()).map(|_| ())
         }
         ANTHROPIC_MESSAGES_API => {
             serde_json::from_str::<AnthropicMessagesCompatSchema>(compat.get()).map(|_| ())
+        }
+        BEDROCK_CONVERSE_STREAM_API => {
+            serde_json::from_str::<BedrockCompatSchema>(compat.get()).map(|_| ())
+        }
+        MISTRAL_CONVERSATIONS_API => {
+            serde_json::from_str::<MistralConversationsCompatSchema>(compat.get()).map(|_| ())
+        }
+        GOOGLE_GENERATIVE_AI_API | GOOGLE_VERTEX_API => {
+            serde_json::from_str::<GoogleCompatSchema>(compat.get()).map(|_| ())
         }
         "typesafe-system-one" | "cloudflare-workers-ai-system-one" => {
             serde_json::from_str::<SystemOneCompatSchema>(compat.get()).map(|_| ())
@@ -1029,9 +1130,13 @@ impl ProviderDefinition {
                 "provider {id}: \"baseUrl\" is required when \"oauth\" is set"
             ));
         }
-        let has_models = provider.models.is_some();
+        let has_models_field = provider.models.is_some();
+        let has_non_empty_models = provider
+            .models
+            .as_ref()
+            .is_some_and(|models| !models.is_empty());
         if composition == ProviderModelComposition::Upsert
-            && !has_models
+            && !has_non_empty_models
             && !oauth_radius
             && provider.base_url.is_none()
             && provider.api_key.is_none()
@@ -1090,7 +1195,7 @@ impl ProviderDefinition {
             auth_header: provider.auth_header,
             models,
             model_overrides,
-            replace_models: composition == ProviderModelComposition::Replace && has_models,
+            replace_models: composition == ProviderModelComposition::Replace && has_models_field,
         })
     }
 }
@@ -1204,6 +1309,9 @@ pub(crate) fn apply_override(spec: &mut ModelSpec, value: &PreparedOverride) {
         if let Some(cache_write) = cost.cache_write {
             spec.cost.cache_write = cache_write;
         }
+        if let Some(image_output) = cost.image_output {
+            spec.cost.image_output = Some(image_output);
+        }
         if let Some(tiers) = &cost.tiers {
             spec.cost.tiers.clone_from(tiers);
         }
@@ -1225,6 +1333,7 @@ fn normalize_api(provider: &str, model: Option<&str>, api: &str) -> Result<Strin
             OPENAI_COMPLETIONS_API
         }
         OPENAI_RESPONSES_API => OPENAI_RESPONSES_API,
+        OPENAI_CODEX_RESPONSES_API => OPENAI_CODEX_RESPONSES_API,
         ANTHROPIC_MESSAGES_API => ANTHROPIC_MESSAGES_API,
         GOOGLE_GENERATIVE_AI_API => GOOGLE_GENERATIVE_AI_API,
         GOOGLE_VERTEX_API => GOOGLE_VERTEX_API,
@@ -1285,6 +1394,23 @@ fn optional_non_blank_map_keys<V>(
 fn validate_thinking_level_map(map: &BTreeMap<String, Option<String>>, _: &()) -> garde::Result {
     const LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
     if let Some(level) = map.keys().find(|level| !LEVELS.contains(&level.as_str())) {
+        return Err(garde::Error::new(format!(
+            "unknown thinking level {level:?}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_sampling_params_by_thinking_level(
+    map: &Option<ConfigSamplingParamsByThinkingLevel>,
+    _: &(),
+) -> garde::Result {
+    const LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+    if let Some(levels) = map
+        && let Some(level) = levels
+            .keys()
+            .find(|level| !LEVELS.contains(&level.as_str()))
+    {
         return Err(garde::Error::new(format!(
             "unknown thinking level {level:?}"
         )));
@@ -1719,6 +1845,29 @@ mod tests {
         assert_eq!(merged["chatTemplateKwargs"]["override"], 2);
         assert!(merged["ordinary"].get("base").is_none());
         assert_eq!(merged["ordinary"]["override"], true);
+    }
+
+    #[test]
+    fn schema_bom_empty_models_image_output_and_sampling_level_validation() {
+        // BOM + top-level $schema + imageOutput cost override + new compat fields succeed
+        let doc = "\u{feff}{\n  \"$schema\": \"https://pi.dev/schemas/models.schema.json\",\n  \"providers\": {\n    \"custom\": {\n      \"baseUrl\": \"https://example.test/v1\",\n      \"api\": \"anthropic-messages\",\n      \"compat\": {\"supportsMessageThreads\": true, \"supportsMidConvoEffort\": true, \"sessionAffinityFormat\": \"openrouter\", \"sendSessionMetadataUserId\": true},\n      \"models\": [{\"id\": \"m1\", \"cost\": {\"input\": 1, \"output\": 2, \"cacheRead\": 0, \"cacheWrite\": 0, \"imageOutput\": 10}}],\n      \"modelOverrides\": {\"m1\": {\"cost\": {\"imageOutput\": 12}}}\n    }\n  }\n}";
+        let providers =
+            compile_models_document(Path::new("models.json"), doc, &BTreeMap::new()).unwrap();
+        let composed = providers[0].compose_with_base(&[]).unwrap();
+        assert_eq!(composed.models[0].spec.cost.image_output, Some(12.0));
+
+        // Empty `"models": []` with no other fields is rejected (matches legacy/pi)
+        let empty_models = r#"{"providers":{"empty":{"models":[]}}}"#;
+        assert!(
+            compile_models_document(Path::new("models.json"), empty_models, &BTreeMap::new())
+                .is_err()
+        );
+
+        // Invalid thinking level key in samplingParamsByThinkingLevel is rejected
+        let bad_level = r#"{"providers":{"custom":{"baseUrl":"https://example.test/v1","api":"openai-completions","models":[{"id":"m1","samplingParamsByThinkingLevel":{"ultra":{"temperature":0.1}}}]}}}"#;
+        assert!(
+            compile_models_document(Path::new("models.json"), bad_level, &BTreeMap::new()).is_err()
+        );
     }
 }
 

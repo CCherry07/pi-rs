@@ -50,7 +50,6 @@ async fn registered_names_distinguish_temporary_unresolved_and_denied() {
             use pi_plugin::SessionContextAccess;
             let adapter = crate::PiPluginContext::new(
                 pi_plugin::PresentationMode::Print,
-                false,
                 crate::PluginContextBinding::new(),
             );
             adapter.bind_generation_session(session.clone());

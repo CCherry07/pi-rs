@@ -1,7 +1,8 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use pi_core::{ContextCategory, PromptContribution, WorkspaceSpec};
+use pi_core::{ContextCategory, PromptContribution};
+use pi_workspace::WorkspaceSpec;
 
 use crate::config::{WorkspaceContextFile, canonical_or_lexical};
 

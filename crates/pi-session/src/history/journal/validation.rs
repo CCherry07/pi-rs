@@ -237,7 +237,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         SessionStore::create_deferred(
             directory.path().join("session.jsonl"),
-            SessionHeader::new("session", directory.path()),
+            SessionHeader::new("session"),
         )
         .unwrap()
     }
@@ -423,6 +423,7 @@ mod tests {
                 cache_write: 2,
                 cache_write_1h: None,
                 reasoning: None,
+                image_output: None,
                 total_tokens: 20,
                 cost: UsageCost {
                     total_from_provider: None,
@@ -463,6 +464,7 @@ mod tests {
                         cache_write: 2,
                         cache_write_1h: None,
                         reasoning: None,
+                        image_output: None,
                         total_tokens: 20,
                         cost: UsageCost {
                             total: 10.0,

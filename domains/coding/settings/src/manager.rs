@@ -6,8 +6,8 @@ use serde_json::{Map, Value};
 
 use crate::{
     FeatureSettingsPatch, PackageSource, SessionPreference, SettingsContext, SettingsDiagnostic,
-    SettingsDiagnosticKind, SettingsError, SettingsScope, SettingsSnapshot, UiSettingUpdate,
-    document, store,
+    SettingsDiagnosticKind, SettingsError, SettingsScope, SettingsSnapshot, TidySettingsPatch,
+    UiSettingUpdate, document, store,
 };
 
 const CONFIG_DIRECTORY: &str = ".pi";
@@ -37,13 +37,18 @@ impl SettingsManager {
         &self.agent_dir
     }
 
-    /// Reloads both scopes and returns a generation-local immutable snapshot.
-    /// A malformed scope retains that path's last valid document.
+    /// Reloads configured scopes and returns a generation-local immutable snapshot.
+    /// When a workspace preset overlay is active (`context.workspace_overlay.is_some()`),
+    /// `<cwd>/.pi/settings.json` is skipped and only `Global < Workspace` is merged;
+    /// otherwise `Global < Project (when trusted)` is merged.
+    /// A malformed file scope retains that path's last valid document.
     pub fn load(&self, context: &SettingsContext) -> SettingsSnapshot {
         let global_path = self.global_path();
         let (raw_global, mut diagnostics) = self.load_scope(SettingsScope::Global, &global_path);
         let project_path = self.project_path(&context.cwd);
-        let raw_project = if context.project_trusted {
+        let has_workspace_overlay = context.workspace_overlay.is_some();
+        let load_project = context.project_trusted && !has_workspace_overlay;
+        let raw_project = if load_project {
             let (document, project_diagnostics) =
                 self.load_scope(SettingsScope::Project, &project_path);
             diagnostics.extend(project_diagnostics);
@@ -51,7 +56,16 @@ impl SettingsManager {
         } else {
             Map::new()
         };
-        let raw_effective = document::deep_merge(&raw_global, &raw_project);
+        let raw_workspace = context
+            .workspace_overlay
+            .as_ref()
+            .map(|overlay| overlay.settings.clone())
+            .unwrap_or_default();
+        let raw_effective = if has_workspace_overlay {
+            document::deep_merge(&raw_global, &raw_workspace)
+        } else {
+            document::deep_merge(&raw_global, &raw_project)
+        };
 
         let global = document::decode_values(
             &raw_global,
@@ -60,13 +74,23 @@ impl SettingsManager {
         );
         let project = document::decode_values(
             &raw_project,
+            load_project.then_some((SettingsScope::Project, project_path.as_path())),
+            &mut diagnostics,
+        );
+        let workspace = document::decode_values(
+            &raw_workspace,
             context
-                .project_trusted
-                .then_some((SettingsScope::Project, project_path.as_path())),
+                .workspace_overlay
+                .as_ref()
+                .map(|overlay| (SettingsScope::Workspace, overlay.path.as_path())),
             &mut diagnostics,
         );
         let mut effective = document::decode_values(&raw_effective, None, &mut diagnostics);
-        effective.default_project_trust = global.default_project_trust;
+        let workspace_trust = raw_workspace
+            .get("defaultProjectTrust")
+            .and_then(Value::as_str)
+            .and_then(crate::DefaultProjectTrust::parse_setting);
+        effective.default_project_trust = workspace_trust.unwrap_or(global.default_project_trust);
 
         self.state
             .lock()
@@ -77,9 +101,11 @@ impl SettingsManager {
         SettingsSnapshot {
             global,
             project,
+            workspace,
             effective,
             raw_global,
             raw_project,
+            raw_workspace,
             raw_effective,
             diagnostics,
             project_trusted: context.project_trusted,
@@ -130,6 +156,16 @@ impl SettingsManager {
             UiSettingUpdate::OutputPad(pad) => {
                 store::replace_top_level(&path, "outputPad", Value::from(u64::from(pad.min(1))))
             }
+            UiSettingUpdate::PresentationDensity(density) => store::replace_top_level(
+                &path,
+                "presentationDensity",
+                Value::String(density.as_str().into()),
+            ),
+            UiSettingUpdate::PresentationIconSet(icon_set) => store::replace_top_level(
+                &path,
+                "presentationIconSet",
+                Value::String(icon_set.as_str().into()),
+            ),
             UiSettingUpdate::EditorPaddingX(pad) => store::replace_top_level(
                 &path,
                 "editorPaddingX",
@@ -297,6 +333,30 @@ impl SettingsManager {
         Ok(self.load(context))
     }
 
+    /// Patches individual tidy presentation settings in one scope under the settings file lock.
+    /// Unedited fields and unrelated settings survive the write intact.
+    pub fn patch_tidy(
+        &self,
+        context: &SettingsContext,
+        scope: SettingsScope,
+        patch: TidySettingsPatch,
+    ) -> Result<SettingsSnapshot, SettingsError> {
+        let path = self.authorized_scope_path(context, scope)?;
+        if patch == TidySettingsPatch::default() {
+            return Ok(self.load(context));
+        }
+        let value = serde_json::to_value(patch).map_err(|error| SettingsError::Encode {
+            path: path.clone(),
+            message: error.to_string(),
+        })?;
+        let Value::Object(fields) = value else {
+            unreachable!("tidy patches serialize as objects");
+        };
+        let result = store::patch_object(&path, "tidy", fields);
+        self.record_write_outcome(scope, path, result)?;
+        Ok(self.load(context))
+    }
+
     pub fn drain_errors(&self) -> Vec<SettingsDiagnostic> {
         std::mem::take(
             &mut self
@@ -318,6 +378,7 @@ impl SettingsManager {
                 Ok(self.project_path(&context.cwd))
             }
             SettingsScope::Project => Err(SettingsError::ProjectNotTrusted),
+            SettingsScope::Workspace => Err(SettingsError::WorkspaceReadOnly),
         }
     }
 

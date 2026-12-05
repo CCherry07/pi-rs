@@ -7,6 +7,7 @@ mod catalog;
 mod declarations;
 mod models;
 mod output;
+mod presentation;
 mod prompt;
 #[allow(dead_code)]
 mod raw_bridge;
@@ -43,6 +44,7 @@ use store::transaction::CodemodeStore;
 use vm::{Outcome, Reply, VmInput};
 
 pub const CODEMODE_TOOL_NAME: &str = "codemode";
+pub use presentation::CodemodePresenter;
 pub use prompt::{CodemodeMode, CodemodeOptions, DEFAULT_CODEMODE_INLINE_BUDGET};
 
 pub const CODEMODE_SOURCE_GRAMMAR: &str = r#"
@@ -67,7 +69,9 @@ impl Plugin for CodemodePlugin {
     }
 
     fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
-        context.register_tool(codemode_tool())
+        context.register_tool(codemode_tool())?;
+        context.register_tool_presenter(Arc::new(CodemodePresenter));
+        Ok(())
     }
 }
 
@@ -92,7 +96,9 @@ impl Plugin for ConfiguredCodemodePlugin {
     fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
         context.register_tool(Arc::new(CodemodeTool {
             options: self.options.clone(),
-        }))
+        }))?;
+        context.register_tool_presenter(Arc::new(CodemodePresenter));
+        Ok(())
     }
 }
 

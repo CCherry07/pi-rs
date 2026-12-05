@@ -127,7 +127,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let log = crate::history::SessionStore::create(
             directory.path().join("child.jsonl"),
-            crate::history::SessionHeader::new("child", directory.path()),
+            crate::history::SessionHeader::new("child"),
         )
         .unwrap();
         let record = log

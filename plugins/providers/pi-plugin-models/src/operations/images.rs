@@ -93,6 +93,7 @@ mod tests {
             output: 2.0,
             cache_read: 0.1,
             cache_write: 0.2,
+            image_output: None,
             tiers: vec![],
         };
         let usage=usage(Some(&json!({"prompt_tokens":100,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":40,"cache_write_tokens":10}})),&cost).unwrap();

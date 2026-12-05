@@ -16,7 +16,7 @@ export interface CustomOptions {
   signal?: AbortSignal;
   timeout?: number;
   overlay?: boolean;
-  overlayOptions?: (OverlayOptions & { nonModal?: boolean }) | (() => OverlayOptions & { nonModal?: boolean });
+  overlayOptions?: (OverlayOptions & { nonModal?: boolean; modal?: boolean }) | (() => OverlayOptions & { nonModal?: boolean; modal?: boolean });
   onHandle?: (handle: OverlayHandle) => void;
 }
 export { getKeybindings };
@@ -188,7 +188,9 @@ export function customLayout(snapshot: UiSnapshot, options: CustomOptions, fallb
   };
   return { width, placement: "overlay", overlay: {
     width, maxHeight: Math.max(1, Math.min(availableHeight, dimension(opt.maxHeight, snapshot.rows) ?? availableHeight)),
-    modal: !opt.nonModal && !opt.nonCapturing, nonCapturing: opt.nonCapturing ?? false,
+    // Pi TUI showOverlay popovers capture keyboard focus (unless nonCapturing) without
+    // dimming the backdrop or blocking mouse clicks outside their bounds (e.g. footer pills).
+    modal: (opt.modal === true || opt.nonModal === false) && !opt.nonCapturing, nonCapturing: opt.nonCapturing ?? false,
     anchor: opt.anchor, offsetX: offset(opt.offsetX), offsetY: offset(opt.offsetY),
     row: position(opt.row), col: position(opt.col), margin,
     hidden: opt.visible ? !opt.visible(snapshot.columns, snapshot.rows) : false,

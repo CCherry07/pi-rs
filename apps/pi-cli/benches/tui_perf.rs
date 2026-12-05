@@ -296,7 +296,8 @@ fn encode_session_entries(entries: usize, payload_bytes: usize) -> BenchResult<V
 
 fn write_session_file(path: &Path, id: &str, cwd: &Path, body: &[u8]) -> BenchResult {
     let mut file = File::create(path)?;
-    let mut header = SessionHeader::new(id, cwd);
+    use pi_coding::SessionHeaderWorkspaceExt;
+    let mut header = SessionHeader::new(id).with_cwd(cwd)?;
     header.created_at = TIMESTAMP_MS;
     serde_json::to_writer(&mut file, &header)?;
     file.write_all(b"\n")?;

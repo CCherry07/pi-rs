@@ -277,7 +277,7 @@ fn session_options_only_adapt_settings_and_keep_model_inputs_distinct() {
     );
     assert_eq!(request.settings_model.as_deref(), Some("settings-model"));
     assert!(request.session_model.is_none());
-    let options = session_options(&settings, request.clone());
+    let options = session_options(&settings, request.clone(), Path::new("."));
     assert_eq!(options.initial_model, request);
     assert_eq!(
         options.compaction,
@@ -305,4 +305,40 @@ fn session_options_only_adapt_settings_and_keep_model_inputs_distinct() {
     assert!(request.requested_provider.is_none());
     assert!(request.requested_model.is_none());
     assert_eq!(request.settings_model, settings.default_model);
+}
+
+#[test]
+fn js_effective_settings_populates_defaults_and_preserves_custom_keys() {
+    let directory = tempfile::tempdir().unwrap();
+    let agent_dir = directory.path().join("agent");
+    let project_dir = directory.path().join("project");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    std::fs::create_dir_all(project_dir.join(".pi")).unwrap();
+    std::fs::write(
+        agent_dir.join("settings.json"),
+        json!({
+            "theme": "dark",
+            "customExtensionSetting": { "nested": 42 }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let config = Config::new(project_dir.clone(), agent_dir.clone());
+    let manager = SettingsManager::new(&agent_dir);
+    let settings = GenerationSettings::load(&manager, &config, true);
+    let projected = settings.js_effective_settings();
+
+    assert_eq!(projected["theme"], "dark");
+    assert_eq!(projected["customExtensionSetting"]["nested"], 42);
+    assert_eq!(
+        projected["compaction"],
+        json!({
+            "enabled": true,
+            "reserveTokens": 16_384,
+            "keepRecentTokens": 20_000,
+        })
+    );
+    assert_eq!(projected["codemode"]["mode"], "on");
+    assert_eq!(projected["codemode"]["inlineBudget"], 3000);
+    assert!(projected.get("defaultTools").is_none());
 }

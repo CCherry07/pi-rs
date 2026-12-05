@@ -1,5 +1,4 @@
 use std::future::Future;
-use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -68,7 +67,6 @@ pub struct AgentLoopConfig {
     pub tool_execution: ToolExecutionMode,
     pub max_tool_iterations: Option<usize>,
     pub max_parallel_tools: usize,
-    pub cwd: PathBuf,
     pub session_id: Option<String>,
 }
 
@@ -386,7 +384,6 @@ async fn run_loop(
     let scheduler = ToolScheduler::new(
         Arc::clone(&registries),
         Arc::clone(&plugins),
-        config.cwd.clone(),
         config.max_parallel_tools,
     );
     let response_services = AssistantResponseServices {
@@ -722,7 +719,7 @@ async fn stream_assistant_response(
     let events = Arc::clone(&services.events);
 
     let mut request_messages = plugins
-        .context(run_id, &config.cwd, &signal, context.messages.clone())
+        .context(run_id, &signal, context.messages.clone())
         .await
         .map_err(|error| AgentLoopError::Event(error.to_string()))?;
     if let Some(transform) = &config.transform_context {
@@ -771,12 +768,14 @@ async fn stream_assistant_response(
         headers: Default::default(),
         sampling_params: Default::default(),
         session_id: config.session_id.clone(),
+        service_tier: None,
+        thinking_display: None,
+        metadata_user_id: None,
     };
 
     events.record_context_request(&request);
     let call_context = ProviderCallContext::new(
         generation,
-        config.cwd.clone(),
         config.provider_id.clone(),
         config.model_id.clone(),
         provider_plugins,

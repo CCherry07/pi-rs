@@ -32,8 +32,10 @@ pub fn session_header_json(header: &SessionHeader) -> Result<Value, String> {
         "version": 3,
         "id": header.id,
         "timestamp": timestamp,
-        "cwd": header.cwd,
     });
+    if let Some(cwd) = header.wire_field("cwd") {
+        value["cwd"] = raw_json_value(cwd)?;
+    }
     if let Some(metadata) = &header.metadata {
         let metadata = raw_json_value(metadata)?;
         if let Some(parent) = metadata
@@ -637,7 +639,7 @@ mod tests {
     use pi_core::{
         AssistantMessage, AssistantStreamId, AssistantStreamView, TextContent, ToolCall, Usage,
     };
-    use pi_session::{HeaderKind, SESSION_SCHEMA_VERSION, SessionStore};
+    use pi_session::SessionStore;
     use pi_test_support::raw_json_value as raw_fixture;
 
     use super::*;
@@ -699,20 +701,18 @@ mod tests {
 
     #[test]
     fn header_uses_coding_agent_v3_wire() {
-        let value = session_header_json(&SessionHeader {
-            kind: HeaderKind::Header,
-            version: SESSION_SCHEMA_VERSION,
-            id: "session".to_string(),
-            created_at: 1_735_689_600_000,
-            cwd: PathBuf::from("/tmp/project"),
-            parent_session_id: Some("parent-id".to_string()),
-            metadata: None,
-        })
-        .unwrap();
+        let mut header = SessionHeader::new("session");
+        header.created_at = 1_735_689_600_000;
+        header.parent_session_id = Some("parent-id".to_string());
+        header
+            .set_wire_field_value("cwd", Some(&PathBuf::from("/tmp/project")))
+            .unwrap();
+        let value = session_header_json(&header).unwrap();
 
         assert_eq!(value["type"], "session");
         assert_eq!(value["version"], 3);
         assert_eq!(value["timestamp"], "2025-01-01T00:00:00Z");
+        assert_eq!(value["cwd"], "/tmp/project");
         assert!(value.get("parentSession").is_none());
         assert!(value.get("kind").is_none());
     }
@@ -833,7 +833,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let log = SessionStore::create(
             directory.path().join("session.jsonl"),
-            SessionHeader::new("session", directory.path()),
+            SessionHeader::new("session"),
         )
         .unwrap();
         let message: AgentMessage = serde_json::from_value(json!({

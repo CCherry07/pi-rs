@@ -7,6 +7,7 @@ use pi_core::{ContentBlock, CustomMessageContent, Message};
 use pi_session::{
     AgentMessage, AgentSession, SessionDocument, SessionEntry, SessionError, SessionStore,
 };
+use pi_workspace::{CodingContextExt, SessionHeaderWorkspaceExt};
 use pulldown_cmark::{CowStr, Event, Options, Parser, Tag, html};
 use serde_json::Value;
 
@@ -56,14 +57,19 @@ pub fn export_jsonl(
     session: &AgentSession,
     requested_path: Option<&str>,
 ) -> Result<PathBuf, String> {
+    let cwd = session
+        .catalog()
+        .env()
+        .require_cwd()
+        .map_err(|error| error.to_string())?;
     let destination = requested_path.map_or_else(
         || {
-            session.catalog().cwd().join(format!(
+            cwd.join(format!(
                 "pi-rs-session-{}.jsonl",
                 session.history().header().id
             ))
         },
-        |path| resolve_user_path(session.catalog().cwd(), path),
+        |path| resolve_user_path(&cwd, path),
     );
     export_history(session.history(), &destination).map_err(|error| error.to_string())
 }
@@ -137,14 +143,19 @@ pub fn export_html(
     session: &AgentSession,
     requested_path: Option<&str>,
 ) -> Result<PathBuf, String> {
+    let cwd = session
+        .catalog()
+        .env()
+        .require_cwd()
+        .map_err(|error| error.to_string())?;
     let destination = requested_path.map_or_else(
         || {
-            session.catalog().cwd().join(format!(
+            cwd.join(format!(
                 "pi-rs-session-{}.html",
                 session.history().header().id
             ))
         },
-        |path| resolve_user_path(session.catalog().cwd(), path),
+        |path| resolve_user_path(&cwd, path),
     );
     export_html_to(session, &destination)
 }
@@ -180,13 +191,19 @@ fn render_document_html(document: &SessionDocument) -> Result<String, SessionErr
         .map(str::to_string)
         .unwrap_or_else(|| format!("Pi session {}", document.header.id));
     let mut output = String::new();
+    let meta = match document.header.cwd().ok().flatten() {
+        Some(cwd) => format!(
+            "{} · {}",
+            escape_html(&document.header.id),
+            escape_html(&cwd.display().to_string())
+        ),
+        None => escape_html(&document.header.id),
+    };
     let _ = write!(
         output,
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{}</title><style>{HTML_STYLE}</style></head><body><main><header><h1>{}</h1><div class=\"meta\">{} · {}</div></header>",
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{}</title><style>{HTML_STYLE}</style></head><body><main><header><h1>{}</h1><div class=\"meta\">{meta}</div></header>",
         escape_html(&title),
         escape_html(&title),
-        escape_html(&document.header.id),
-        escape_html(&document.header.cwd.display().to_string()),
     );
     for record in branch {
         render_entry(&mut output, &record.entry);
@@ -569,9 +586,13 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let source = directory.path().join("source.jsonl");
         let destination = directory.path().join("portable.jsonl");
-        let log =
-            SessionStore::create_deferred(&source, SessionHeader::new("source", directory.path()))
-                .unwrap();
+        let log = SessionStore::create_deferred(
+            &source,
+            SessionHeader::new("source")
+                .with_cwd(directory.path())
+                .unwrap(),
+        )
+        .unwrap();
         log.append_message(Message::User(UserMessage::text("pending", 1)))
             .unwrap();
 
@@ -585,7 +606,9 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let source_path = directory.path().join("source.jsonl");
         let export_path = directory.path().join("portable.jsonl");
-        let mut source_header = SessionHeader::new("source", directory.path());
+        let mut source_header = SessionHeader::new("source")
+            .with_cwd(directory.path())
+            .unwrap();
         source_header.parent_session_id = Some("parent-session".to_string());
         let log = SessionStore::create(&source_path, source_header).unwrap();
         let root = log
@@ -624,9 +647,13 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let source_path = directory.path().join("source.jsonl");
         let export_path = directory.path().join("portable.jsonl");
-        let log =
-            SessionStore::create(&source_path, SessionHeader::new("source", directory.path()))
-                .unwrap();
+        let log = SessionStore::create(
+            &source_path,
+            SessionHeader::new("source")
+                .with_cwd(directory.path())
+                .unwrap(),
+        )
+        .unwrap();
         log.append_message(Message::User(UserMessage::text("root", 1)))
             .unwrap();
         let custom = log
@@ -647,8 +674,13 @@ mod tests {
     fn export_rejects_the_active_session_path() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("session.jsonl");
-        let log =
-            SessionStore::create(&path, SessionHeader::new("source", directory.path())).unwrap();
+        let log = SessionStore::create(
+            &path,
+            SessionHeader::new("source")
+                .with_cwd(directory.path())
+                .unwrap(),
+        )
+        .unwrap();
 
         let error = export_branch(&log, &path).unwrap_err();
 
@@ -661,7 +693,9 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let log = SessionStore::create(
             directory.path().join("session.jsonl"),
-            SessionHeader::new("html", directory.path()),
+            SessionHeader::new("html")
+                .with_cwd(directory.path())
+                .unwrap(),
         )
         .unwrap();
         log.append_message(Message::User(UserMessage::text(

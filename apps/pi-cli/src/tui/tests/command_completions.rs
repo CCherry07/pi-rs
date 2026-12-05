@@ -116,18 +116,17 @@ async fn command_completion_snapshots_follow_only_successful_generation_replacem
     let sessions = MultiSessionManager::new({
         let version = version.clone();
         let fail = fail.clone();
-        move |request: SessionGenerationRequest| {
+        move |_request: SessionGenerationRequest| {
             let plugin = plugin.clone();
             let version = version.load(Ordering::SeqCst);
             let fail = fail.load(Ordering::SeqCst);
             async move {
                 let mut builder = pi_runtime::PiRuntime::builder()
-                    .provider_plugin_arc(plugin)
+                    .provider_arc(plugin)
                     .plugin(Commands(version))
                     .agent_options(pi_agent::AgentOptions {
                         provider_id: ProviderId::new("scripted"),
                         model_id: ModelId::new("test"),
-                        cwd: request.cwd,
                         ..Default::default()
                     })
                     .system_prompt(pi_runtime::SystemPrompt::Final("test".into()));
@@ -143,10 +142,13 @@ async fn command_completion_snapshots_follow_only_successful_generation_replacem
     });
     let path = directory.path().join("session.jsonl");
     let handle = sessions
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
-            &path,
-        ))
+        .create_session(
+            pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
+                pi_session::CreateSessionOptions::jsonl(&path),
+                directory.path(),
+            )
+            .unwrap(),
+        )
         .await
         .unwrap();
     let first = handle.current();
@@ -179,4 +181,83 @@ async fn command_completion_snapshots_follow_only_successful_generation_replacem
     );
     assert!(provider.requests().is_empty());
     assert!(!path.exists(), "completion never materializes a session");
+}
+
+#[tokio::test]
+async fn workspace_command_completions_and_rebind_update_tui_cwd_and_suggestions() {
+    let root = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(root.path()).unwrap();
+    let agent_dir = base.join("agent");
+    let ws_a = base.join("ws-a");
+    let ws_b = base.join("ws-b");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    std::fs::create_dir_all(&ws_a).unwrap();
+    std::fs::create_dir_all(&ws_b).unwrap();
+    std::fs::write(
+        agent_dir.join("workspaces.json"),
+        serde_json::json!([
+            { "name": "alpha", "cwd": ws_a, "default": true },
+            { "name": "beta", "cwd": ws_b, "description": "Beta repo" }
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        agent_dir.join("memory.json"),
+        r#"{"version":1,"provider":"hermes","providers":{"hermes":{"reviewEnabled":false,"curator":{"enabled":false}}}}"#,
+    )
+    .unwrap();
+
+    let mut config = pi_coding::Config::new(ws_a.clone(), agent_dir.clone());
+    config.features = pi_coding::Features::none();
+    config.discover_extensions = false;
+    config.load_mcp_config = false;
+    config.offline = true;
+    config.trust_override = Some(true);
+    config.workspace_preset = Some("alpha".into());
+
+    let host = pi_coding::Pi::builder(config)
+        .presentation_mode(pi_plugin::PresentationMode::Tui)
+        .build()
+        .unwrap();
+    let session = host
+        .sessions()
+        .create_session(
+            pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
+                pi_session::CreateSessionOptions::jsonl(agent_dir.join("sessions/tui-ws.jsonl")),
+                &ws_a,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let mut app = App::new(&session.current(), &session.current().snapshot());
+    assert_eq!(app.cwd, ws_a.display().to_string());
+    app.input.set_text("/workspace b");
+    let suggestions = suggestions_for_app(&app);
+    assert_eq!(suggestions.len(), 1);
+    assert_eq!(suggestions[0].invocation, "/workspace beta");
+    assert!(suggestions[0].description.contains("Beta repo"));
+
+    session.current().prompt("/workspace beta").await.unwrap();
+    let next = session.current();
+    app.rebind_session(
+        &next,
+        &next.snapshot(),
+        &agent_dir,
+        true,
+        TerminalAppearance::Dark,
+        SessionRebindScope::Replacement {
+            epoch: 2,
+            status_override: None,
+        },
+    );
+    assert_eq!(app.cwd, ws_b.display().to_string());
+    app.input.set_text("/workspace switch a");
+    let switched = suggestions_for_app(&app);
+    assert_eq!(switched.len(), 1);
+    assert_eq!(switched[0].invocation, "/workspace switch alpha");
+
+    host.sessions().shutdown().await.unwrap();
 }

@@ -246,7 +246,6 @@ impl PluginDriver {
     pub async fn dispatch_boundary(
         &self,
         run_id: &RunId,
-        cwd: &std::path::Path,
         signal: &AbortSignal,
         turn: Option<TurnEndEvent>,
         outcome: AgentActivityOutcome,
@@ -270,7 +269,7 @@ impl PluginDriver {
         let mut valid = true;
         for registered in self.interested_plugins(hook) {
             let dispatch_id = NEXT_BOUNDARY_DISPATCH_ID.fetch_add(1, Ordering::Relaxed);
-            let count_context = self.agent_plugin_context(registered, run_id, cwd, signal);
+            let count_context = self.agent_plugin_context(registered, run_id, signal);
             let count_outcome = crate::unwind::catch_async_unwind(|| {
                 registered
                     .plugin
@@ -304,7 +303,7 @@ impl PluginDriver {
                     }),
                 };
                 let context: AgentPluginContext =
-                    self.agent_plugin_context(registered, run_id, cwd, signal);
+                    self.agent_plugin_context(registered, run_id, signal);
                 let outcome = crate::unwind::catch_async_unwind(|| {
                     registered
                         .plugin

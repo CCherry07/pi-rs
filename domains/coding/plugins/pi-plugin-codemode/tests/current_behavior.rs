@@ -357,7 +357,6 @@ async fn current_codemode_behavior() {
         let (_abort, signal) = AbortHandle::new();
         let epoch = PluginContextEpoch::new(Arc::new(FixtureModels(fixture.models.clone())));
         let context = ToolContext::with_plugin_context(
-            std::env::temp_dir(),
             signal,
             ContextParts::new(epoch.handle(PluginContextScope::Base)),
         )

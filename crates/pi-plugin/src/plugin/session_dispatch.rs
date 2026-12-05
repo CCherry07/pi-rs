@@ -291,7 +291,6 @@ mod tests {
             identity: SessionIdentity {
                 id: "session".to_string(),
                 path: "/tmp/session.jsonl".into(),
-                cwd: "/tmp".into(),
                 parent_session_id: None,
             },
         }
@@ -431,7 +430,6 @@ mod tests {
             identity: SessionIdentity {
                 id: "another-session".into(),
                 path: "/tmp/another/session.jsonl".into(),
-                cwd: "/tmp/another".into(),
                 parent_session_id: Some(first.identity.id.clone()),
             },
             generation: first.generation,
@@ -444,12 +442,7 @@ mod tests {
         driver.session_start(&first, &event).await;
         let (_, signal) = AbortHandle::new();
         driver
-            .agent_start(
-                &RunId::next(),
-                &first.identity.cwd,
-                &signal,
-                AgentStartEvent,
-            )
+            .agent_start(&RunId::next(), &signal, AgentStartEvent)
             .await;
         driver.session_start(&second, &event).await;
 

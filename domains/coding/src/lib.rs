@@ -19,13 +19,94 @@ pub use auth::{check_auth, modify_credentials, read_credentials, read_stored_cre
 pub use generation::ProductSessionFactory;
 pub(crate) use host::expand_tilde_path;
 pub use host::{
-    Config, Features, Pi, PiBuilder, ProjectTrustError, ProjectTrustEvaluation, ProjectTrustOption,
-    ProjectTrustPromptRequest, ProjectTrustService, ResolvedCodingWorkspace, default_agent_dir,
-    load_coding_workspace, mcp_client_auth, resolve_workspace_preset_cwd,
+    AGENT_SCHEMAS_DIR_NAME, Config, Features, Pi, PiBuilder, ProjectTrustError,
+    ProjectTrustEvaluation, ProjectTrustOption, ProjectTrustPromptRequest, ProjectTrustService,
+    ResolvedCodingWorkspace, default_agent_dir, load_coding_workspace, mcp_client_auth,
+    resolve_configured_session_dir, resolve_workspace_preset, resolve_workspace_preset_cwd,
+    resolve_workspace_preset_name, sync_agent_schemas, workspace_settings_context,
 };
 pub use pi::provider::{StoredCredential, pkce_s256_challenge};
 pub use pi::providers::catalog::{AuthCheckOptions, AuthCheckResult, AuthCheckStatus};
 pub use pi_plugin_gateways::{gateway_definitions, kimi_oauth, meta_oauth, radius};
 pub use pi_plugin_memory_hermes::curator;
-pub use pi_plugin_workspace::WorkspacePlugin;
+pub use pi_plugin_workspace::{
+    WorkspacePlugin, parse_workspace_preset_metadata, workspace_session_directory_name,
+};
+pub use pi_workspace::{
+    AGENT_DIR_ENV_KEY, CodingContextExt, CodingHostContext, CreateSessionOptionsWorkspaceExt,
+    MissingWorkspaceError, PROJECT_TRUSTED_ENV_KEY, SessionHeaderWorkspaceExt,
+    WORKSPACE_METADATA_KEY, WORKSPACE_WIRE_CWD_KEY, WorkspaceError, WorkspaceRoot, WorkspaceRootId,
+    WorkspaceRootOwnership, WorkspaceSnapshot, WorkspaceSpec, attach_coding_environment,
+    coding_environment, coding_prepare_context, workspace_environment,
+};
 pub use session::{CodingCompactionPolicy, CodingShellExecutor};
+
+/// Returns an immutable [`pi::plugin::PresentationRegistry`] populated with all first-party
+/// built-in coding and feature tool presenters (`read`, `write`, `edit`, `hashline_edit`, `bash`,
+/// `powershell`, `grep`, `find`, `ls`, `codemode`, `schedule`, `tool_search`, and Hermes
+/// memory/skill tools).
+///
+/// Live runtime generations register these automatically via each tool plugin; this helper
+/// lets standalone frontends, history viewers, benchmarks, and tests render coding tool cards
+/// through the exact same plugin presenters without booting a full generation.
+pub fn builtin_tool_presenters() -> pi::plugin::PresentationRegistry {
+    use std::sync::Arc;
+
+    use pi::plugin::{PluginId, PresentationRegistry, ToolPresenter};
+
+    let presenters: Vec<(PluginId, Arc<dyn ToolPresenter>)> = vec![
+        (
+            PluginId::new("read"),
+            Arc::new(pi_plugin_read::ReadPresenter),
+        ),
+        (
+            PluginId::new("write-tool"),
+            Arc::new(pi_plugin_write::WritePresenter),
+        ),
+        (
+            PluginId::new("edit-tool"),
+            Arc::new(pi_plugin_edit::EditPresenter),
+        ),
+        (
+            PluginId::new("hashline-edit-tool"),
+            Arc::new(pi_plugin_hashline_edit::HashlineEditPresenter),
+        ),
+        (
+            PluginId::new("bash-tool"),
+            Arc::new(pi_plugin_bash::BashPresenter),
+        ),
+        (
+            PluginId::new("powershell-tool"),
+            Arc::new(pi_plugin_powershell::PowerShellPresenter),
+        ),
+        (
+            PluginId::new("grep-tool"),
+            Arc::new(pi_plugin_grep::GrepPresenter),
+        ),
+        (
+            PluginId::new("find-tool"),
+            Arc::new(pi_plugin_find::FindPresenter),
+        ),
+        (
+            PluginId::new("ls-tool"),
+            Arc::new(pi_plugin_ls::LsPresenter),
+        ),
+        (
+            PluginId::new("codemode"),
+            Arc::new(pi_plugin_codemode::CodemodePresenter),
+        ),
+        (
+            PluginId::new("schedule"),
+            Arc::new(pi_plugin_schedule::SchedulePresenter),
+        ),
+        (
+            PluginId::new("memory-hermes"),
+            Arc::new(pi_plugin_memory_hermes::HermesMemoryPresenter),
+        ),
+        (
+            PluginId::new("tool-search"),
+            Arc::new(pi_plugin_tool_search::ToolSearchPresenter),
+        ),
+    ];
+    PresentationRegistry::from_registered(presenters, Vec::new())
+}

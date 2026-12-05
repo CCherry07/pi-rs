@@ -103,7 +103,6 @@ fn context() -> SessionDispatchContext {
         identity: SessionIdentity {
             id: "session".into(),
             path: "/sessions/session.jsonl".into(),
-            cwd: "/remote".into(),
             parent_session_id: None,
         },
     }
@@ -200,7 +199,7 @@ async fn user_bash_stops_at_first_result_and_reports_callback_errors() {
                 &context(),
                 &UserBashEvent {
                     command: "remote".into(),
-                    cwd: "/remote".into(),
+                    cwd: Some("/remote".into()),
                     exclude_from_context: true,
                     signal,
                 },
@@ -249,7 +248,7 @@ async fn user_bash_operations_forward_bytes_and_cancel_inflight_js_invocations()
                 &context(),
                 &UserBashEvent {
                     command: "remote".into(),
-                    cwd: "/remote".into(),
+                    cwd: Some("/remote".into()),
                     exclude_from_context: false,
                     signal: signal.clone(),
                 },

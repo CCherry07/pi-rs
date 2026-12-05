@@ -24,7 +24,7 @@ use pi_coding::ProductSessionFactory;
 use pi_js_plugin::JsPluginHost;
 use pi_plugin::PresentationMode;
 use pi_session::{MultiSessionManager, PluginContextBinding};
-use pi_settings::{SettingsContext, SettingsManager};
+use pi_settings::SettingsManager;
 
 /// Runs the product using the process argument vector and only native Rust plugins.
 pub async fn run_from_env() -> Result<(), String> {
@@ -125,9 +125,14 @@ async fn run(
     let mut config = resolve_app_config(&cli)?;
     config.extension_flag_values = extension_flag_values;
     let settings = SettingsManager::new(&config.agent_dir);
-    let startup_settings = settings.load(&SettingsContext::new(&config.cwd, false));
+    let startup_settings = settings.load(&config.settings_context(false));
+    let configured_session_dir =
+        pi_coding::resolve_configured_session_dir(&startup_settings, &config.cwd);
+    let configured_session_dir_str = configured_session_dir
+        .as_deref()
+        .map(|path| path.to_string_lossy().into_owned());
     config.apply_session_dir_setting(
-        startup_settings.global().session_dir.as_deref(),
+        configured_session_dir_str.as_deref(),
         cli.session.is_some() || cli.session_dir.is_some(),
     );
 
@@ -161,7 +166,11 @@ async fn run(
     }
 
     let startup_cwd = config.cwd.clone();
-    let launch = prepare_session_launch(&cli, &mut config)?;
+    let session_dir_override = cli
+        .session_dir
+        .as_deref()
+        .or(configured_session_dir_str.as_deref());
+    let launch = prepare_session_launch(&cli, &mut config, session_dir_override)?;
     let stdin_is_terminal = std::io::stdin().is_terminal();
     let interactive =
         CliMode::requested_presentation(&cli, stdin_is_terminal) == PresentationMode::Tui;
@@ -180,7 +189,7 @@ async fn run(
         None
     } else {
         let auto_resize = settings
-            .load(&SettingsContext::new(&config.cwd, trust.trusted()))
+            .load(&config.settings_context(trust.trusted()))
             .effective()
             .images
             .auto_resize;
@@ -214,6 +223,9 @@ async fn run(
 
     let cwd = config.cwd.clone();
     let agent_dir = config.agent_dir.clone();
+    if !cli.no_session || agent_dir.exists() {
+        let _ = pi_coding::sync_agent_schemas(&agent_dir);
+    }
     let session_path = config.session_path.clone();
     let plugin_context_binding = PluginContextBinding::new();
     // ACP owns transient per-session MCP configuration, even when its list is empty.
@@ -221,7 +233,7 @@ async fn run(
     config.load_mcp_config &= !matches!(cli_mode, CliMode::Acp);
 
     let (plugin_ui, mut plugin_surface_requests) = tui::extensions::PluginUiService::channel();
-    let ui_settings = settings.load(&SettingsContext::new(&config.cwd, trust.trusted()));
+    let ui_settings = settings.load(&config.settings_context(trust.trusted()));
     plugin_surface_requests.theme = ui_settings.effective().theme.clone();
     plugin_surface_requests.external_editor = ui_settings.effective().external_editor.clone();
     plugin_surface_requests.show_images = ui_settings.effective().terminal.show_images;
@@ -232,6 +244,12 @@ async fn run(
     let plugin_ui: Arc<dyn pi_session::PluginUiBridge> = match &rpc_connection {
         Some(connection) => connection.ui_bridge(),
         None => Arc::new(plugin_ui),
+    };
+
+    let initial_workspace = if !matches!(cli_mode, CliMode::Acp) && launch.resumed_store.is_none() {
+        Some(pi_coding::load_coding_workspace(&config)?)
+    } else {
+        None
     };
 
     let mut factory = ProductSessionFactory::new(config, trust.service.clone(), settings)
@@ -273,13 +291,21 @@ async fn run(
                 .open_session(pi_session::SessionSource::Store(store), Default::default())
                 .await
         } else {
-            sessions
-                .create_session(
-                    pi_session::CreateSessionOptions::new(&cwd, &session_path)
-                        .with_optional_session_id(launch.create_session_id)
-                        .with_persistence(!cli.no_session),
-                )
-                .await
+            use pi_coding::CreateSessionOptionsWorkspaceExt;
+            let mut options = pi_session::CreateSessionOptions::jsonl(&session_path)
+                .session_id(launch.create_session_id)
+                .persistent(!cli.no_session);
+            if let Some(workspace) = initial_workspace {
+                options = options
+                    .with_workspace(&workspace.spec)
+                    .map_err(|error| error.to_string())?;
+                if let Some(metadata) = workspace.session_metadata() {
+                    options = options.metadata(metadata);
+                }
+            } else {
+                options = options.with_cwd(&cwd).map_err(|error| error.to_string())?;
+            }
+            sessions.create_session(options).await
         }
         .map_err(|error| error.to_string())
     };

@@ -29,8 +29,8 @@ impl Plugin for Example {
 }
 ```
 
-Register once on `PiRuntime::builder()` using `plugin_factory`, `try_plugin_factory`, or typed
-`prepare_plugin::<P>(agent_dir, project_trusted, options)`. `AgentSessionOptions` has no separate plugin list.
+Register once on `PiRuntime::builder()` using `plugin_factory`, `try_plugin`, or typed
+`prepare_plugin::<P>(options)`. `AgentSessionOptions` has no separate plugin list.
 `PluginDriver` owns the immutable registration set and directly dispatches both callback families.
 Session dispatch receives a `SessionDispatchContext` containing identity and generation; capabilities
 come from the driver's generation-bound context. Agent, Session and Provider hooks return `PluginError`.
@@ -60,9 +60,9 @@ impl Plugin for Example {
     fn id(&self) -> PluginId { PluginId::new("example") }
 
     fn prepare(context: &PrepareContext, overrides: Options) -> Result<Option<Self>, PrepareError> {
-        // A real plugin reads its own config.json here and validates the merged result.
-        // The plugin chooses its own layout within the host's agent profile.
-        let _config_path = context.agent_dir().join("example/config.json");
+        // A real plugin reads domain environment facts from `context.env()` (typed extensions
+        // in-process or JSON metadata across native `cdylib` boundaries).
+        let _profile: Option<String> = context.env().metadata("example.profile").ok().flatten();
         let enabled = overrides.enabled.unwrap_or(true);
         Ok(enabled.then_some(Self { enabled }))
     }
@@ -86,15 +86,14 @@ To migrate, move `type Options` and `fn prepare` from the former `PluginFactory`
 `Plugin` or `ProviderPlugin` impl, and import that trait at direct preparation call sites.
 `prepare_plugin` requires only `P: Plugin + 'static` and cloneable options.
 
-`PrepareContext::new(workspace, agent_dir, project_trusted)` exposes the immutable `workspace()`,
-its derived `cwd()`, the host-supplied profile root through `agent_dir()`, and resolved project trust
-through `project_trusted()`. The host decides whether project-local settings and resources may be
-enabled; plugins read that decision from the context rather than their own `Options`. It is not a
-filesystem or tool-execution permission. Runtime typed registration takes the profile directory
-and resolved trust, then constructs the context from the candidate workspace on every preparation.
-The framework does not discover a default profile or create plugin data/cache directories. Plugins
-own those paths and may accept explicit resource paths in their options. Package resolution, load
-scope and generation bookkeeping remain host concerns, outside the preparation interface.
+`PrepareContext::new(environment)` exposes an immutable, domain-neutral `Environment` through
+`env()`, carrying both open JSON metadata (readable across native `cdylib` and JavaScript
+boundaries) and zero-cost in-process typed extensions. Domain hosts attach their own concepts
+(for example, Coding attaches `WorkspaceSnapshot`, `agent_dir`, and `project_trusted` via
+`pi-workspace`'s `coding_environment` and reads them through `CodingContextExt`). The framework
+itself does not bake in filesystem directories, workspaces, or trust policy. Runtime typed
+registration (`prepare_plugin::<P>(options)`) builds `PrepareContext` directly from the runtime's
+configured `Environment` on every preparation.
 
 Preparation occurs before registration and complete generation validation. Failure preserves the
 active generation. A successful product reload shuts down the old instances, starts the new ones,
@@ -130,7 +129,10 @@ command vtables, exported descriptors and library-lifetime policy are unchanged.
 
 Native authors enable the `native` feature and use `pi_plugin::prelude` and `#[pi_plugin::native_plugin]`. Configured native plugins
 use `#[pi_plugin::native_plugin(factory)]` and additionally derive `schemars::JsonSchema` for options.
-ABI 26 has two kinds (`plugin`, `provider`); older native libraries must be rebuilt. The SDK owns
+ABI 40 has two kinds (`plugin`, `provider`), passes domain-neutral `Environment` through
+`PrepareContext` and all execution contexts, and adds semantic `Presentation` IR presenters plus
+background `ActivitySnapshot` publishing and isolated-session progress subscriptions; older native
+libraries must be rebuilt. The SDK owns
 exports, macros generate their glue, and `pi-plugin-manager::loader` owns discovery and library lifetime.
 
 See the [native author guide](docs/native.md) and [host manager](../pi-plugin-manager/README.md).

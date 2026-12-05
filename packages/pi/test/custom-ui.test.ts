@@ -550,3 +550,207 @@ test("retirement disposes transcript components in their owning agent context", 
   ui.retire();
   assert.deepEqual(disposedIn, [agentDir]);
 });
+
+test("footer click using retained session_start ctx opens non-modal Pi overlay and toggles cleanly", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "pi-footer-click-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const extPath = join(root, "starline-like.ts");
+  await writeFile(extPath, `
+    export default (pi: any) => {
+      let closeBubble: (() => void) | undefined;
+      pi.on("session_start", (_event: unknown, ctx: any) => {
+        ctx.ui.setFooter(() => ({
+          render: () => ["[model] [git]"],
+          invalidate() {},
+          handleMouse(event: any) {
+            if (event.type !== "press" || event.y !== 0) return undefined;
+            if (closeBubble) {
+              closeBubble();
+              return { handled: true };
+            }
+            void ctx.ui.custom(
+              (_tui: unknown, _theme: unknown, _keys: unknown, done: (value: undefined) => void) => {
+                closeBubble = () => { closeBubble = undefined; done(undefined); };
+                return {
+                  render: () => ["╭─ Model ─╮", "│ ● test  │", "╰─────────╯"],
+                  invalidate() {},
+                  dispose() { closeBubble = undefined; },
+                };
+              },
+              { overlay: true, overlayOptions: { width: 24, anchor: "bottom-left", offsetX: 0, offsetY: -1 } },
+            );
+            return { handled: true };
+          },
+        }));
+      });
+      pi.registerCommand("popover", {
+        handler: (_args: string, ctx: any) => {
+          void ctx.ui.custom(
+            () => ({ render: () => ["floating"], invalidate() {} }),
+            { overlay: true, overlayOptions: { width: 16, anchor: "bottom-left", offsetY: -1 } },
+          );
+        },
+      });
+      pi.registerCommand("blocking", {
+        handler: async (_args: string, ctx: any) => {
+          await ctx.ui.custom(
+            () => ({ render: () => ["blocking"], invalidate() {} }),
+            { overlay: true },
+          );
+        },
+      });
+    };
+  `);
+
+  const host = new ExtensionHost();
+  const manifest = parseGenerationManifest(await host.dispatch(JSON.stringify({
+    type: "prepareGeneration",
+    request: { projectTrusted: true, extensionPaths: [extPath], mode: "tui" },
+  })));
+  const sessionStartHook = manifest.sessionPlugins[0]?.hooks.find((hook) => hook.name === "session_start");
+  const popoverCmd = manifest.agentPlugins[0]?.commands.find((cmd) => cmd.name === "popover");
+  const blockingCmd = manifest.agentPlugins[0]?.commands.find((cmd) => cmd.name === "blocking");
+  assert.ok(sessionStartHook && popoverCmd && blockingCmd);
+
+  const frames: any[] = [];
+  const mouseResults: any[] = [];
+  let pendingExchange: ((value: string) => void) | undefined;
+  const currentSnapshot: UiSnapshot = {
+    ...snapshot,
+    isRunning: false,
+    areas: [{ placement: "footer", row: 23, column: 0, width: 80, height: 1 }],
+  };
+  const deliver = (event: unknown) => {
+    const resolve = pendingExchange;
+    pendingExchange = undefined;
+    resolve?.(JSON.stringify(event));
+  };
+  const nativeContext: NativeExtensionContext = {
+    query(raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed.type === "hasUi") return JSON.stringify(true);
+      if (parsed.type === "mode") return JSON.stringify("tui");
+      if (parsed.type === "cwd") return JSON.stringify(root);
+      if (parsed.type === "availableModels") return JSON.stringify([]);
+      return JSON.stringify(currentSnapshot);
+    },
+    notify(raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed.type !== "uiCommand") return;
+      const command = parsed.command;
+      if (command.channel === "surface" && command.command.type === "mouseResult") {
+        mouseResults.push(command.command);
+      } else if (command.channel === "surface" && command.command.type === "wake") {
+        deliver({ type: "refresh", snapshot: currentSnapshot });
+      } else if (command.channel === "surface" && command.command.type === "close") {
+        deliver({ type: "closed" });
+      }
+    },
+    request(raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed.type === "uiExchange") {
+        frames.push(parsed.frame);
+        return new Promise((resolve) => { pendingExchange = resolve; });
+      }
+      return Promise.resolve("null");
+    },
+  };
+
+  try {
+    // 1. session_start installs footer and completes normally (aborting ctx.signal).
+    await host.dispatch(JSON.stringify({
+      type: "invoke",
+      invocation: {
+        invocationId: "start-1",
+        generationId: manifest.generationId,
+        callbackId: sessionStartHook.callbackId,
+        kind: "sessionHook",
+        payload: { hook: "session_start", context: { cwd: root }, event: { type: "session_start" } },
+      },
+    }), nativeContext);
+    await tick();
+    const footerFrame = frames.at(-1);
+    const footerRegion = footerFrame.regions.find((region: any) => region.id === "footer");
+    assert.ok(footerRegion);
+    assert.equal(footerRegion.root.mouse, true);
+
+    // 2. Clicking the footer after session_start returned opens the bubble overlay.
+    deliver({
+      type: "interaction",
+      regionId: "footer",
+      nodeId: "slot-content",
+      revision: footerFrame.revision,
+      snapshot: currentSnapshot,
+      event: {
+        type: "customMouse",
+        id: 1,
+        instanceId: footerRegion.root.instanceId,
+        event: { type: "press", button: "left", x: 2, y: 0, screenX: 2, screenY: 23, width: 80, height: 1, shift: false, alt: false, ctrl: false },
+      },
+    });
+    await tick();
+    await tick();
+    assert.equal(mouseResults.at(-1)?.result.handled, true);
+    const openFrame = frames.at(-1);
+    const bubble = openFrame.regions.find((region: any) => region.placement === "overlay");
+    assert.ok(bubble, "clicking footer pill must mount the bubble overlay");
+    assert.equal(bubble.overlay.modal, false, "Pi TUI overlays must not default to modal backdrop/mouse capture");
+    assert.equal(bubble.overlay.nonCapturing, false);
+    assert.equal(bubble.overlay.anchor, "bottom-left");
+    assert.equal(bubble.overlay.offsetY, -1);
+
+    // 3. Clicking the footer pill again toggles the bubble closed.
+    deliver({
+      type: "interaction",
+      regionId: "footer",
+      nodeId: "slot-content",
+      revision: openFrame.revision,
+      snapshot: currentSnapshot,
+      event: {
+        type: "customMouse",
+        id: 2,
+        instanceId: footerRegion.root.instanceId,
+        event: { type: "press", button: "left", x: 2, y: 0, screenX: 2, screenY: 23, width: 80, height: 1, shift: false, alt: false, ctrl: false },
+      },
+    });
+    await tick();
+    await tick();
+    assert.equal(frames.at(-1).regions.some((region: any) => region.placement === "overlay"), false);
+
+    // 4. An unawaited floating overlay opened by a command survives normal command completion.
+    await host.dispatch(JSON.stringify({
+      type: "invoke",
+      invocation: {
+        invocationId: "cmd-popover",
+        generationId: manifest.generationId,
+        callbackId: popoverCmd.callbackId,
+        kind: "command",
+        payload: { context: { cwd: root }, arguments: "" },
+      },
+    }), nativeContext);
+    await tick();
+    await tick();
+    assert.equal(frames.at(-1).regions.filter((region: any) => region.placement === "overlay").length, 1);
+
+    // 5. Explicit invocation cancellation still cancels a pending dialog.
+    const blockingPromise = host.dispatch(JSON.stringify({
+      type: "invoke",
+      invocation: {
+        invocationId: "cmd-blocking",
+        generationId: manifest.generationId,
+        callbackId: blockingCmd.callbackId,
+        kind: "command",
+        payload: { context: { cwd: root }, arguments: "" },
+      },
+    }), nativeContext);
+    await tick();
+    await tick();
+    assert.equal(frames.at(-1).regions.filter((region: any) => region.placement === "overlay").length, 2);
+    await host.dispatch(JSON.stringify({ type: "cancel", invocationId: "cmd-blocking" }));
+    await blockingPromise;
+    await tick();
+    assert.equal(frames.at(-1).regions.filter((region: any) => region.placement === "overlay").length, 1);
+  } finally {
+    await host.dispatch(JSON.stringify({ type: "retireGeneration", generationId: manifest.generationId }));
+  }
+});

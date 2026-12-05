@@ -23,7 +23,8 @@ use pi_plugin_mistral::{
     MISTRAL_CONVERSATIONS_API, MistralCompatibleConfig, MistralCompatibleProvider,
 };
 use pi_plugin_openai::{
-    OPENAI_RESPONSES_API, OpenAiCompatibleConfig, OpenAiCompatibleProvider,
+    CodexCredentials, CodexTransport, CodexTransportOptions, OPENAI_CODEX_RESPONSES_API,
+    OPENAI_RESPONSES_API, OpenAiCodexProvider, OpenAiCompatibleConfig, OpenAiCompatibleProvider,
     OpenAiResponsesCompatibleProvider,
 };
 #[cfg(test)]
@@ -107,32 +108,12 @@ impl ModelsJsonProvider {
         use_credential_source: bool,
         signal: &AbortSignal,
     ) -> Result<ResolvedRequestConfig, ProviderError> {
-        let mut headers = self
-            .resolve_header_set(
-                &self.configured.headers,
-                &format!("provider {}", self.configured.id),
-                signal,
-            )
-            .await?;
-        let mut api_key = match &self.configured.runtime_api_key {
-            Some(api_key) => Some(api_key.clone()),
-            None => match &self.configured.api_key {
-                Some(configured) => Some(
-                    self.resolver
-                        .resolve(
-                            configured,
-                            &format!("API key for provider {}", self.configured.id),
-                            signal,
-                        )
-                        .await
-                        .map_err(map_resolve_error)?,
-                ),
-                None => None,
-            },
-        };
         let mut provider_env = BTreeMap::new();
+        let mut credential_for_key = None;
         if use_credential_source && let Some(source) = &self.credentials {
-            let credential = if api_key.is_none() {
+            let needs_key =
+                self.configured.runtime_api_key.is_none() && self.configured.api_key.is_none();
+            let credential = if needs_key {
                 source.source.resolve(signal).await?
             } else {
                 // Routing metadata may still be needed with an explicit key,
@@ -148,21 +129,48 @@ impl ModelsJsonProvider {
             {
                 provider_env.extend(env);
             }
-            if api_key.is_none()
-                && model.is_some_and(|model| model.spec.api == "openai-decisions")
-                && credential
-                    .as_ref()
-                    .is_some_and(|value| value.kind == pi_provider::CredentialKind::OAuth)
-            {
-                return Err(ProviderError::Failure(
-                    "OpenAI Decisions requires an API key; OAuth is not supported".into(),
-                ));
-            }
-            if api_key.is_none() {
-                api_key = credential
-                    .map(|value| value.secret)
-                    .filter(|key| !key.trim().is_empty());
-            }
+            credential_for_key = credential;
+        }
+        let env_ref = (!provider_env.is_empty()).then_some(&provider_env);
+        let mut headers = self
+            .resolve_header_set(
+                &self.configured.headers,
+                &format!("provider {}", self.configured.id),
+                env_ref,
+                signal,
+            )
+            .await?;
+        let mut api_key = match &self.configured.runtime_api_key {
+            Some(api_key) => Some(api_key.clone()),
+            None => match &self.configured.api_key {
+                Some(configured) => Some(
+                    self.resolver
+                        .resolve_with_env(
+                            configured,
+                            &format!("API key for provider {}", self.configured.id),
+                            env_ref,
+                            signal,
+                        )
+                        .await
+                        .map_err(map_resolve_error)?,
+                ),
+                None => None,
+            },
+        };
+        if api_key.is_none()
+            && model.is_some_and(|model| model.spec.api == "openai-decisions")
+            && credential_for_key
+                .as_ref()
+                .is_some_and(|value| value.kind == pi_provider::CredentialKind::OAuth)
+        {
+            return Err(ProviderError::Failure(
+                "OpenAI Decisions requires an API key; OAuth is not supported".into(),
+            ));
+        }
+        if api_key.is_none() {
+            api_key = credential_for_key
+                .map(|value| value.secret)
+                .filter(|key| !key.trim().is_empty());
         }
         if self.configured.auth_header.unwrap_or(false) && api_key.is_none() {
             return Err(ProviderError::Failure(format!(
@@ -183,6 +191,7 @@ impl ModelsJsonProvider {
                 .resolve_header_set(
                     route_headers,
                     &format!("model {}/{}", self.configured.id, model_id),
+                    env_ref,
                     signal,
                 )
                 .await?;
@@ -201,13 +210,19 @@ impl ModelsJsonProvider {
         &self,
         configured: &BTreeMap<String, String>,
         description: &str,
+        provider_env: Option<&BTreeMap<String, String>>,
         signal: &AbortSignal,
     ) -> Result<BTreeMap<String, String>, ProviderError> {
         let mut resolved = BTreeMap::new();
         for (name, value) in configured {
             let value = self
                 .resolver
-                .resolve(value, &format!("{description} header {name:?}"), signal)
+                .resolve_with_env(
+                    value,
+                    &format!("{description} header {name:?}"),
+                    provider_env,
+                    signal,
+                )
                 .await
                 .map_err(map_resolve_error)?;
             insert_header(&mut resolved, name, value);
@@ -274,24 +289,16 @@ impl ModelsJsonProvider {
                 "openai-completions"
                     | OPENAI_RESPONSES_API
                     | AZURE_OPENAI_RESPONSES_API
-                    | MISTRAL_CONVERSATIONS_API
+                    | OPENAI_CODEX_RESPONSES_API
             )
         ) {
             model
                 .map(|model| {
-                    let mut params = model.spec.sampling_params.clone();
-                    // Resolve the Pi level before any provider-specific level map.
-                    // Explicit request params are merged last below.
-                    let level = model.spec.clamp_thinking_level(request.thinking_level);
-                    if let Some(overrides) = model
-                        .spec
-                        .sampling_params_by_thinking_level
-                        .as_ref()
-                        .and_then(|levels| levels.get(level.as_str()))
-                    {
-                        params.extend(overrides.clone());
-                    }
-                    params
+                    pi_provider::resolve_sampling_params(
+                        Some(&model.spec),
+                        request.thinking_level,
+                        &BTreeMap::new(),
+                    )
                 })
                 .unwrap_or_default()
         } else {
@@ -319,8 +326,17 @@ impl Provider for ModelsJsonProvider {
     }
 
     fn availability(&self) -> ProviderAvailability {
-        if self.configured.runtime_api_key.is_some()
-            || self.configured.api_key.is_some()
+        let configured = self.configured.runtime_api_key.is_some()
+            || self
+                .configured
+                .api_key
+                .as_deref()
+                .is_some_and(|key| self.resolver.is_configured(key));
+        if configured
+            || self
+                .credentials
+                .as_ref()
+                .is_some_and(|source| source.available)
             || self
                 .fallback
                 .as_ref()
@@ -333,9 +349,14 @@ impl Provider for ModelsJsonProvider {
     }
 
     fn model_availability(&self, model: &pi_core::AnyModelSpec) -> ProviderAvailability {
+        let configured = self.configured.runtime_api_key.is_some()
+            || self
+                .configured
+                .api_key
+                .as_deref()
+                .is_some_and(|key| self.resolver.is_configured(key));
         if model.model_type() == pi_core::ModelType::Chat {
-            return if self.configured.runtime_api_key.is_none() && self.configured.api_key.is_none()
-            {
+            return if !configured {
                 self.fallback.as_ref().map_or_else(
                     || self.availability(),
                     |provider| provider.model_availability(model),
@@ -346,8 +367,7 @@ impl Provider for ModelsJsonProvider {
         }
         if matches!(model, pi_core::AnyModelSpec::Classifier(model)
             if model.api == "llama-cpp-classify" && model.base_url.as_deref().is_some_and(|url| !url.is_empty()) && !self.configured.auth_header.unwrap_or(false))
-            || self.configured.runtime_api_key.is_some()
-            || self.configured.api_key.is_some()
+            || configured
             || self
                 .credentials
                 .as_ref()
@@ -490,11 +510,7 @@ impl Provider for ModelsJsonProvider {
             && (base_url.is_none() || (fallback_supports_api && resolved.api_key.is_none()))
         {
             if let Some(api_key) = &resolved.api_key {
-                insert_header(
-                    &mut request.headers,
-                    "Authorization",
-                    format!("Bearer {api_key}"),
-                );
+                insert_api_auth_header(&mut request.headers, api, api_key);
             }
             let stream = fallback.stream(request, context, signal).await?;
             return Ok(apply_cost(stream, cost));
@@ -530,6 +546,27 @@ impl Provider for ModelsJsonProvider {
                         config.provider_id(self.configured.id.clone()),
                         Arc::clone(&self.transport),
                     )?;
+                    provider.stream(request, context, signal).await
+                }
+                OPENAI_CODEX_RESPONSES_API => {
+                    let api_key = resolved.api_key.ok_or_else(|| {
+                        ProviderError::Failure(format!(
+                            "No API key for provider: {}",
+                            self.configured.id
+                        ))
+                    })?;
+                    let credentials = CodexCredentials::from_access_token(api_key);
+                    let options = CodexTransportOptions {
+                        base_url: Some(base_url.to_string()),
+                        transport: CodexTransport::Sse,
+                        ..CodexTransportOptions::default()
+                    };
+                    let provider = OpenAiCodexProvider::with_transport_options(
+                        credentials,
+                        Arc::clone(&self.transport),
+                        options,
+                    )
+                    .with_provider_id(self.configured.id.clone());
                     provider.stream(request, context, signal).await
                 }
                 AZURE_OPENAI_RESPONSES_API => {
@@ -583,8 +620,10 @@ impl Provider for ModelsJsonProvider {
                     provider.stream(request, context, signal).await
                 }
                 GOOGLE_VERTEX_API => {
-                    let mut config =
-                        GoogleVertexCompatibleConfig::from_environment(resolved.api_key)?;
+                    let mut config = GoogleVertexCompatibleConfig::from_environment_with_overrides(
+                        resolved.api_key,
+                        resolved.provider_env,
+                    )?;
                     config.base_url = Some(base_url.to_string());
                     let provider = GoogleVertexCompatibleProvider::with_transport(
                         config.provider_id(self.configured.id.clone()),
@@ -594,7 +633,7 @@ impl Provider for ModelsJsonProvider {
                 }
                 BEDROCK_CONVERSE_STREAM_API => {
                     let mut config =
-                        BedrockConfig::from_environment(resolved.api_key, BTreeMap::new())?;
+                        BedrockConfig::from_environment(resolved.api_key, resolved.provider_env)?;
                     config.base_url = Some(base_url.to_string());
                     let provider = AmazonBedrockProvider::with_transport(
                         config.provider_id(self.configured.id.clone()),
@@ -622,11 +661,7 @@ impl Provider for ModelsJsonProvider {
             return Ok(apply_cost(stream, cost));
         }
         if let Some(api_key) = resolved.api_key {
-            insert_header(
-                &mut request.headers,
-                "Authorization",
-                format!("Bearer {api_key}"),
-            );
+            insert_api_auth_header(&mut request.headers, api, &api_key);
         }
         let stream = match &self.fallback {
             Some(fallback) => fallback.stream(request, context, signal).await?,
@@ -639,13 +674,36 @@ impl Provider for ModelsJsonProvider {
     }
 }
 
+fn insert_api_auth_header(
+    headers: &mut BTreeMap<String, String>,
+    api: Option<&str>,
+    api_key: &str,
+) {
+    match api {
+        Some(ANTHROPIC_MESSAGES_API) if !api_key.contains("sk-ant-oat") => {
+            insert_header(headers, "x-api-key", api_key);
+        }
+        Some(GOOGLE_GENERATIVE_AI_API | GOOGLE_VERTEX_API) => {
+            insert_header(headers, "x-goog-api-key", api_key);
+        }
+        Some(AZURE_OPENAI_RESPONSES_API) => {
+            insert_header(headers, "api-key", api_key);
+        }
+        _ => {
+            insert_header(headers, "Authorization", format!("Bearer {api_key}"));
+        }
+    }
+}
+
 fn apply_cost(stream: ProviderStream, cost: Option<ModelCost>) -> ProviderStream {
     let Some(cost) = cost else {
         return stream;
     };
     Box::pin(stream.map(move |event| {
         event.map(|mut event| {
-            if let StreamEvent::Done { usage, .. } = &mut event {
+            if let StreamEvent::Done { usage, .. } = &mut event
+                && usage.cost.total_from_provider != Some(true)
+            {
                 usage.cost = cost.calculate(usage);
             }
             event
@@ -834,12 +892,11 @@ mod tests {
                         headers: BTreeMap::new(),
                         sampling_params: BTreeMap::new(),
                         session_id: Some("session".into()),
+                        service_tier: None,
+                        thinking_display: None,
+                        metadata_user_id: None,
                     },
-                    ProviderCallContext::without_plugins(
-                        "/",
-                        "openai".into(),
-                        "custom-model".into(),
-                    ),
+                    ProviderCallContext::without_plugins("openai".into(), "custom-model".into()),
                     signal,
                 )
                 .await
@@ -903,11 +960,8 @@ mod tests {
             Arc::new(ConfigValueResolver::default()),
         );
         let (_, signal) = AbortHandle::new();
-        let call_context = ProviderCallContext::without_plugins(
-            "/project",
-            ProviderId::new("custom"),
-            ModelId::new("model"),
-        );
+        let call_context =
+            ProviderCallContext::without_plugins(ProviderId::new("custom"), ModelId::new("model"));
         let _stream = provider
             .stream(
                 ProviderRequest {
@@ -923,6 +977,9 @@ mod tests {
                     headers: BTreeMap::from([("X-Request".to_string(), "request".to_string())]),
                     sampling_params: BTreeMap::new(),
                     session_id: None,
+                    service_tier: None,
+                    thinking_display: None,
+                    metadata_user_id: None,
                 },
                 call_context,
                 signal,
@@ -990,7 +1047,6 @@ mod tests {
         );
         let (_, signal) = AbortHandle::new();
         let call_context = ProviderCallContext::without_plugins(
-            "/project",
             ProviderId::new("custom-provider"),
             ModelId::new("custom-claude"),
         );
@@ -1010,6 +1066,9 @@ mod tests {
                     headers: BTreeMap::from([("X-Request".to_string(), "request".to_string())]),
                     sampling_params: BTreeMap::new(),
                     session_id: None,
+                    service_tier: None,
+                    thinking_display: None,
+                    metadata_user_id: None,
                 },
                 call_context,
                 signal,
@@ -1080,7 +1139,6 @@ mod tests {
         );
         let (_, signal) = AbortHandle::new();
         let call_context = ProviderCallContext::without_plugins(
-            "/project",
             ProviderId::new("custom-xai"),
             ModelId::new("grok-custom"),
         );
@@ -1100,6 +1158,9 @@ mod tests {
                     headers: BTreeMap::from([("X-Request".to_string(), "request".to_string())]),
                     sampling_params: BTreeMap::new(),
                     session_id: None,
+                    service_tier: None,
+                    thinking_display: None,
+                    metadata_user_id: None,
                 },
                 call_context,
                 signal,
@@ -1183,9 +1244,11 @@ mod tests {
                     headers: BTreeMap::new(),
                     sampling_params: BTreeMap::new(),
                     session_id: None,
+                    service_tier: None,
+                    thinking_display: None,
+                    metadata_user_id: None,
                 },
                 ProviderCallContext::without_plugins(
-                    "/project",
                     ProviderId::new("my-google"),
                     ModelId::new("gemma-4-31b-it"),
                 ),
@@ -1287,9 +1350,11 @@ mod tests {
                         headers: BTreeMap::new(),
                         sampling_params: BTreeMap::new(),
                         session_id: Some("session-1".to_string()),
+                        service_tier: None,
+                        thinking_display: None,
+                        metadata_user_id: None,
                     },
                     ProviderCallContext::without_plugins(
-                        "/project",
                         ProviderId::new("custom"),
                         ModelId::new("custom-model"),
                     ),
@@ -1311,7 +1376,7 @@ mod tests {
                 captured.headers
             );
             let body = captured.body.as_ref().unwrap();
-            if matches!(api, MISTRAL_CONVERSATIONS_API | AZURE_OPENAI_RESPONSES_API) {
+            if api == AZURE_OPENAI_RESPONSES_API {
                 assert_eq!(body["temperature"], 0.25, "API {api}");
             } else {
                 assert!(body.get("temperature").is_none(), "API {api}");
@@ -1327,6 +1392,7 @@ mod tests {
             output: 2.0,
             cache_read: 0.25,
             cache_write: 1.25,
+            image_output: None,
             tiers: vec![pi_core::ModelCostTier {
                 input_tokens_above: 200,
                 input: 5.0,
@@ -1379,9 +1445,11 @@ mod tests {
                     headers: BTreeMap::new(),
                     sampling_params: BTreeMap::new(),
                     session_id: None,
+                    service_tier: None,
+                    thinking_display: None,
+                    metadata_user_id: None,
                 },
                 ProviderCallContext::without_plugins(
-                    "/project",
                     ProviderId::new("priced"),
                     ModelId::new("model"),
                 ),
@@ -1474,9 +1542,11 @@ mod tests {
                     headers: BTreeMap::new(),
                     sampling_params: BTreeMap::new(),
                     session_id: None,
+                    service_tier: None,
+                    thinking_display: None,
+                    metadata_user_id: None,
                 },
                 ProviderCallContext::without_plugins(
-                    "/project",
                     ProviderId::new("fixture"),
                     ModelId::new("routed-model"),
                 ),

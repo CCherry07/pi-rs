@@ -26,6 +26,7 @@ mod layout_cache;
 mod login_dialog;
 mod message;
 mod pi_logo;
+pub(in crate::tui) mod presentation;
 mod search;
 mod session_catalog;
 pub(crate) mod settings_view;
@@ -152,6 +153,15 @@ fn render_tui_frame(
     finish_result
 }
 
+fn session_cwd(session: &pi_session::AgentSession) -> PathBuf {
+    use pi_coding::CodingContextExt;
+    session
+        .catalog()
+        .env()
+        .cwd()
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
 fn is_cwd_trusted(project_trust: &ProjectTrustService, cwd: &Path) -> bool {
     matches!(
         project_trust.evaluate(cwd),
@@ -187,7 +197,7 @@ async fn run_loop(
     }
     let mut observation = session_handle.observe();
     let mut session = observation.current();
-    let project_trusted = is_cwd_trusted(&project_trust, session.catalog().cwd());
+    let project_trusted = is_cwd_trusted(&project_trust, &session_cwd(&session));
     let mut app = app_for_session(
         &session,
         observation.snapshot(),
@@ -410,7 +420,7 @@ async fn run_loop(
                 }
                 Some(SessionUpdate::Reset { version, reason: SessionResetReason::Replacement, snapshot }) => {
                     session = observation.current();
-                    let project_trusted = is_cwd_trusted(&project_trust, session.catalog().cwd());
+                    let project_trusted = is_cwd_trusted(&project_trust, &session_cwd(&session));
                     app.rebind_session(
                         &session,
                         &snapshot,
@@ -424,7 +434,7 @@ async fn run_loop(
                     );
                 }
                 Some(SessionUpdate::Reset { reason: SessionResetReason::Lagged { .. }, snapshot, .. }) => {
-                    let project_trusted = is_cwd_trusted(&project_trust, session.catalog().cwd());
+                    let project_trusted = is_cwd_trusted(&project_trust, &session_cwd(&session));
                     app.rebind_session(
                         &session,
                         &snapshot,
@@ -441,7 +451,7 @@ async fn run_loop(
                 let refresh_transcript = done.refresh_transcript;
                 app.update(AppMessage::EffectCompleted(done));
                 if current_epoch && refresh_transcript {
-                    let project_trusted = is_cwd_trusted(&project_trust, session.catalog().cwd());
+                    let project_trusted = is_cwd_trusted(&project_trust, &session_cwd(&session));
                     app.rebind_session(
                         &session,
                         &session.snapshot(),
@@ -478,11 +488,12 @@ async fn run_loop(
                     match effect {
                         Effect::ClearOwner { owner } => terminal.clear_owner(&owner)?,
                         Effect::HostOperation { owner, id, operation } => {
+                            let cwd = session_cwd(&session);
                             let result = extensions::host::execute(
                                 operation,
                                 terminal,
                                 &mut clipboard,
-                                session.catalog().cwd(),
+                                &cwd,
                                 surface_requests.external_editor.as_deref(),
                             )
                             .await;
@@ -737,11 +748,12 @@ async fn run_loop(
         }
         if let Some(host_op) = app.pending_host_op.take() {
             drop(events);
+            let cwd = session_cwd(&session);
             let result = extensions::host::execute(
                 host_op,
                 terminal,
                 &mut clipboard,
-                session.catalog().cwd(),
+                &cwd,
                 surface_requests.external_editor.as_deref(),
             )
             .await;
@@ -817,6 +829,7 @@ async fn run_loop(
             transcript_width: size.width,
             areas: view::extension_surface_areas(Rect::new(0, 0, size.width, size.height), &app),
             regions: app.extension_surface.region_snapshots(),
+            presentation_preferences: app.ui_settings.presentation_preferences(),
         };
         let mut shared = surface_requests
             .snapshot

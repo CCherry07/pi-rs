@@ -125,14 +125,10 @@ async fn cancellation_of_the_initiating_waiter_does_not_abandon_session_repair()
     let (_server, state, pool) = start(1, false).await;
     let (abort, signal) = pi_core::AbortHandle::new();
     let first_pool = pool.clone();
-    let first = tokio::spawn(async move {
-        invoke(
-            &first_pool,
-            "echo",
-            ToolContext::standalone(PathBuf::from("/tmp"), signal),
-        )
-        .await
-    });
+    let first =
+        tokio::spawn(
+            async move { invoke(&first_pool, "echo", ToolContext::standalone(signal)).await },
+        );
     bounded(state.repairing.notified()).await;
     abort.abort();
     assert!(matches!(

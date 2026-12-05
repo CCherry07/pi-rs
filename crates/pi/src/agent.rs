@@ -2,7 +2,9 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use pi_core::{ContentBlock, Message, ModelSelection, ProviderId, ThinkingLevel, Usage};
+use pi_core::{
+    ContentBlock, Environment, Message, ModelSelection, ProviderId, ThinkingLevel, Usage,
+};
 use pi_plugin::{Plugin, ProviderPlugin, Tool};
 use pi_runtime::SystemPrompt;
 use pi_session::{
@@ -97,6 +99,11 @@ impl AgentBuilder {
         self
     }
 
+    /// Attaches generation-scoped domain environment metadata and typed extensions.
+    pub fn env(self, env: Environment) -> Self {
+        self.with_harness_transform(move |builder| builder.env(env))
+    }
+
     /// Sets the agent's system prompt (preamble).
     pub fn preamble(mut self, preamble: impl Into<String>) -> Self {
         self.preamble = SystemPrompt::Final(preamble.into());
@@ -184,7 +191,7 @@ impl AgentBuilder {
         P: Plugin + 'static,
         E: fmt::Display,
     {
-        self.with_harness_transform(move |builder| builder.try_plugin_factory(factory))
+        self.with_harness_transform(move |builder| builder.try_plugin(factory))
     }
 
     /// Registers an additional [`ProviderPlugin`] factory onto the harness.
@@ -193,7 +200,7 @@ impl AgentBuilder {
         F: Fn() -> P + Send + Sync + 'static,
         P: ProviderPlugin + 'static,
     {
-        self.with_harness_transform(move |builder| builder.provider_plugin_factory(factory))
+        self.with_harness_transform(move |builder| builder.provider_factory(factory))
     }
 
     /// Registers a fallible [`ProviderPlugin`] factory onto the harness.
@@ -203,7 +210,7 @@ impl AgentBuilder {
         P: ProviderPlugin + 'static,
         E: fmt::Display,
     {
-        self.with_harness_transform(move |builder| builder.try_provider_plugin_factory(factory))
+        self.with_harness_transform(move |builder| builder.try_provider(factory))
     }
 
     /// Attaches an in-memory [`pi_plugin_skills::SkillInfo`] (such as `Skill::inline(...)`).
@@ -363,31 +370,31 @@ impl<'a> SessionBuilder<'a> {
         F: Fn() -> Result<B, HistoryError> + Send + Sync + 'static,
         B: SessionJournalBackend + 'static,
     {
-        let workspace = self.options.workspace;
-        let session_id = self.options.session_id;
-        let metadata = self.options.metadata;
-        let overlay = self.options.generation_overlay;
-        let mut next = CreateSessionOptions::with_backend(factory).with_workspace(workspace);
-        next.session_id = session_id;
-        next.metadata = metadata;
-        next.generation_overlay = overlay;
+        let mut next = CreateSessionOptions::backend(factory);
+        next.session_id = self.options.session_id;
+        next.parent_session = self.options.parent_session;
+        next.parent_session_id = self.options.parent_session_id;
+        next.parent_reference = self.options.parent_reference;
+        next.metadata = self.options.metadata;
+        next.wire_fields = self.options.wire_fields;
+        next.generation_overlay = self.options.generation_overlay;
         self.options = next;
         self
     }
 
     /// Persists the session as a local deferred Pi v4 `.jsonl` file.
     pub fn jsonl_path(mut self, path: impl Into<PathBuf>) -> Self {
-        self.options = self.options.with_jsonl_path(path);
+        self.options = self.options.jsonl_path(path);
         self
     }
 
     pub fn session_id(mut self, id: impl Into<String>) -> Self {
-        self.options = self.options.with_session_id(id);
+        self.options = self.options.session_id(id.into());
         self
     }
 
     pub fn metadata(mut self, metadata: serde_json::Map<String, serde_json::Value>) -> Self {
-        self.options = self.options.with_metadata(metadata);
+        self.options = self.options.metadata(metadata);
         self
     }
 

@@ -1,4 +1,3 @@
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -65,7 +64,6 @@ struct FinalizedToolCall {
 pub struct ToolScheduler {
     registries: Arc<FrozenRegistries>,
     plugins: Arc<PluginDriver>,
-    cwd: PathBuf,
     max_parallel_tools: usize,
     nested_gate: Arc<tokio::sync::RwLock<()>>,
     parent_call_id: Option<pi_core::ToolCallId>,
@@ -78,13 +76,11 @@ impl ToolScheduler {
     pub fn new(
         registries: Arc<FrozenRegistries>,
         plugins: Arc<PluginDriver>,
-        cwd: PathBuf,
         max_parallel_tools: usize,
     ) -> Self {
         Self {
             registries,
             plugins,
-            cwd,
             max_parallel_tools: max_parallel_tools.max(1),
             nested_gate: Arc::new(tokio::sync::RwLock::with_max_readers(
                 (),
@@ -417,13 +413,10 @@ impl ToolScheduler {
         };
 
         let lifetime = InvocationLifetime::new();
-        let mut tool_context = ToolContext::with_plugin_context(
-            self.cwd.clone(),
-            lifetime.signal(),
-            self.plugins.context_parts(),
-        )
-        .with_run_id(run_id.clone())
-        .with_discoverable_tools(self.registries.discoverable_tools(discovery_active));
+        let mut tool_context =
+            ToolContext::with_plugin_context(lifetime.signal(), self.plugins.context_parts())
+                .with_run_id(run_id.clone())
+                .with_discoverable_tools(self.registries.discoverable_tools(discovery_active));
         // The first slice supports a model-issued compositor calling ordinary
         // tools. Further nesting needs an explicit reentrant scheduling model;
         // it must never silently bypass a sequential tool's exclusive lease.
@@ -503,7 +496,7 @@ impl ToolScheduler {
                     result: failed_tool_result("Operation aborted"),
                 };
             },
-            hook = self.plugins.tool_call(run_id, &self.cwd, signal, event) => hook,
+            hook = self.plugins.tool_call(run_id, signal, event) => hook,
         };
         match hook {
             Ok(patch) => {
@@ -654,7 +647,6 @@ impl ToolScheduler {
                 .plugins
                 .tool_result(
                     run_id,
-                    &self.cwd,
                     signal,
                     ToolResultEvent {
                         assistant_message: assistant.clone(),
@@ -980,12 +972,7 @@ mod tests {
             observed_contexts: None,
         })];
         let (plugins, registries) = RegistriesBuilder::new().register_plugins(plugins).unwrap();
-        ToolScheduler::new(
-            Arc::new(registries),
-            Arc::new(plugins),
-            PathBuf::from("."),
-            8,
-        )
+        ToolScheduler::new(Arc::new(registries), Arc::new(plugins), 8)
     }
 
     #[tokio::test]
@@ -1045,12 +1032,7 @@ mod tests {
                     Arc::new(Blocker),
                 ])
                 .unwrap();
-            let scheduler = ToolScheduler::new(
-                Arc::new(registries),
-                Arc::new(plugins),
-                PathBuf::from("."),
-                8,
-            );
+            let scheduler = ToolScheduler::new(Arc::new(registries), Arc::new(plugins), 8);
             let mut context = Arc::unwrap_or_clone(context());
             context.active_tools = vec!["echo".into(), "fail".into()];
             let context = Arc::new(context);
@@ -1236,12 +1218,7 @@ mod tests {
             observed_contexts: Some(Arc::clone(&observed_contexts)),
         })];
         let (plugins, registries) = RegistriesBuilder::new().register_plugins(plugins).unwrap();
-        let scheduler = ToolScheduler::new(
-            Arc::new(registries),
-            Arc::new(plugins),
-            PathBuf::from("."),
-            8,
-        );
+        let scheduler = ToolScheduler::new(Arc::new(registries), Arc::new(plugins), 8);
         let (_abort, signal) = AbortHandle::new();
         let events: Arc<dyn AgentEventSink> = Arc::new(RecordingEvents {
             log,
@@ -1298,12 +1275,7 @@ mod tests {
             observed_contexts: None,
         })];
         let (plugins, registries) = RegistriesBuilder::new().register_plugins(plugins).unwrap();
-        let scheduler = ToolScheduler::new(
-            Arc::new(registries),
-            Arc::new(plugins),
-            PathBuf::from("."),
-            8,
-        );
+        let scheduler = ToolScheduler::new(Arc::new(registries), Arc::new(plugins), 8);
         let (_abort, signal) = AbortHandle::new();
         let events: Arc<dyn AgentEventSink> = Arc::new(RecordingEvents {
             log: Arc::clone(&log),
@@ -1388,12 +1360,7 @@ mod tests {
             seen: Arc::clone(seen),
         })];
         let (plugins, registries) = RegistriesBuilder::new().register_plugins(plugins).unwrap();
-        ToolScheduler::new(
-            Arc::new(registries),
-            Arc::new(plugins),
-            PathBuf::from("."),
-            8,
-        )
+        ToolScheduler::new(Arc::new(registries), Arc::new(plugins), 8)
     }
 
     #[tokio::test]
@@ -1568,7 +1535,7 @@ mod tests {
         }
         let registries = Arc::new(builder.freeze());
         let plugins = Arc::new(PluginDriver::new(Vec::new()).unwrap());
-        let scheduler = ToolScheduler::new(registries, plugins, PathBuf::from("/tmp"), 4);
+        let scheduler = ToolScheduler::new(registries, plugins, 4);
         let mut ctx = (*context()).clone();
         ctx.active_tools = vec![
             "panic-prepare".to_string(),

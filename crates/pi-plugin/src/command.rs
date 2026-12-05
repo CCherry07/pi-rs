@@ -1,8 +1,6 @@
 mod completion;
 pub use completion::CommandCompletions;
 
-use std::path::PathBuf;
-
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
@@ -69,7 +67,7 @@ pub struct CommandCatalogEntry {
 
 #[derive(Clone)]
 pub struct CommandContext {
-    workspace: crate::WorkspaceSnapshot,
+    env: crate::Environment,
     abort_signal: AbortSignal,
     pub session: CommandSessionContext,
     pub models: CommandModelsContext,
@@ -81,18 +79,14 @@ impl CommandContext {
     ///
     /// Session, model, and presentation capabilities are intentionally
     /// unavailable on standalone contexts.
-    pub fn standalone(cwd: PathBuf, abort_signal: AbortSignal) -> Self {
-        Self::with_plugin_context(cwd, abort_signal, CommandContextParts::unavailable())
+    pub fn standalone(abort_signal: AbortSignal) -> Self {
+        Self::with_plugin_context(abort_signal, CommandContextParts::unavailable())
     }
 
     #[doc(hidden)]
-    pub fn with_plugin_context(
-        cwd: PathBuf,
-        abort_signal: AbortSignal,
-        context: CommandContextParts,
-    ) -> Self {
+    pub fn with_plugin_context(abort_signal: AbortSignal, context: CommandContextParts) -> Self {
         Self {
-            workspace: context.workspace_or_cwd(&cwd),
+            env: context.env().clone(),
             abort_signal,
             session: context.session,
             models: context.models,
@@ -100,12 +94,13 @@ impl CommandContext {
         }
     }
 
-    pub fn workspace(&self) -> &crate::WorkspaceSnapshot {
-        &self.workspace
+    pub fn env(&self) -> &crate::Environment {
+        &self.env
     }
 
-    pub fn cwd(&self) -> &std::path::Path {
-        self.workspace.cwd()
+    pub fn with_env(mut self, env: crate::Environment) -> Self {
+        self.env = env;
+        self
     }
 
     pub fn signal(&self) -> &AbortSignal {

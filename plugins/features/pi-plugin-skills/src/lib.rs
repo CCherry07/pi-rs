@@ -1332,7 +1332,6 @@ mod tests {
                 AgentPluginContext::unavailable_for_testing(
                     PluginId::new("skills"),
                     RunId::new("run"),
-                    "/tmp".into(),
                     signal,
                 ),
                 BeforeAgentStartEvent {
@@ -1407,7 +1406,6 @@ mod tests {
                 AgentPluginContext::unavailable_for_testing(
                     PluginId::new("skills"),
                     RunId::new("run"),
-                    "/project".into(),
                     signal,
                 ),
                 BeforeAgentStartEvent {
@@ -1941,7 +1939,7 @@ mod tests {
         .unwrap();
         let options = SkillLoaderOptions::new(&cwd, &agent_dir);
         let runtime = PiRuntime::builder()
-            .provider_plugin(ScriptedProviderPlugin::scripted([]))
+            .provider(ScriptedProviderPlugin::scripted([]))
             .plugin_factory(move || SkillsPlugin::load(options.clone()))
             .system_prompt(pi_runtime::SystemPrompt::Final(
                 "Test assistant".to_string(),

@@ -183,8 +183,10 @@ impl Command for CuratorCommand {
         context: CommandContext,
         arguments: String,
     ) -> Result<CommandOutcome, CommandError> {
+        let cwd = pi_workspace::CodingContextExt::require_cwd(&context)
+            .map_err(|error| CommandError::Execution(error.to_string()))?;
         let selected = scope::select(
-            &self.store.curator_targets(context.cwd()),
+            &self.store.curator_targets(&cwd),
             arguments.split_whitespace(),
         )
         .map_err(CommandError::Execution)?;

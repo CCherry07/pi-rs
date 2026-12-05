@@ -15,6 +15,7 @@ exec cargo test --locked \
   -p pi-provider \
   -p pi-session \
   -p pi-telemetry \
+  -p pi-workspace \
   -p pi-tool-support \
   -p pi-shell \
   -p pi-plugin-prompts \

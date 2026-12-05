@@ -1,23 +1,32 @@
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use pi::{AgentHarness, AgentSessionOptions};
+use pi::{AgentHarness, AgentSessionOptions, CreateSessionOptions};
 use pi_core::{
     ContentBlock, Message, ModelId, ModelSelection, PluginId, ProviderId, ToolCall, ToolCallId,
-    ToolExecutionMode, ToolResult, ToolSpec, WorkspaceRoot, WorkspaceRootId, WorkspaceSpec,
+    ToolExecutionMode, ToolResult, ToolSpec,
 };
 use pi_plugin::{Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
 use pi_session::AutoRetrySettings;
 use pi_test_support::{ScriptedProvider, ScriptedProviderPlugin, ScriptedTurn, raw_json_value};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 const PROMPT: &str = "Answer order questions using lookup_order. Use only returned order facts.";
+const ORDER_DOMAIN_KEY: &str = "orders.domain";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct OrderDomain {
+    tenant: String,
+    catalog_dir: PathBuf,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct LookupObservation {
     session_id: String,
-    workspace: WorkspaceSpec,
+    domain: Option<OrderDomain>,
     generation: usize,
 }
 
@@ -34,7 +43,7 @@ impl Fixture {
         let orders = self.clone();
         let providers = Arc::clone(&self.providers);
         AgentHarness::builder(ModelSelection::new("scripted", "test"), PROMPT)
-            .try_plugin_factory(move || {
+            .try_plugin(move || {
                 if orders.fail.load(Ordering::SeqCst) {
                     return Err("order service configuration is invalid");
                 }
@@ -43,7 +52,7 @@ impl Fixture {
                     lookups: Arc::clone(&orders.lookups),
                 })
             })
-            .provider_plugin_factory(move || {
+            .provider_factory(move || {
                 let plugin = ScriptedProviderPlugin::scripted([
                     ScriptedTurn::ToolCalls(vec![ToolCall::new(
                         "order-call",
@@ -122,14 +131,19 @@ impl Tool for OrderLookup {
     ) -> Result<ToolResult, ToolError> {
         // Real managed-session capabilities must be bound before a domain tool executes.
         let snapshot = context.session.snapshot()?;
-        assert_eq!(
-            context.session.workspace()?.spec(),
-            context.workspace().spec()
-        );
-        assert_eq!(context.session.cwd()?, context.cwd());
+        let tool_domain: Option<OrderDomain> = context
+            .env()
+            .metadata(ORDER_DOMAIN_KEY)
+            .map_err(|error| ToolError::Execution(error.to_string()))?;
+        let session_domain: Option<OrderDomain> = context
+            .session
+            .env()
+            .metadata(ORDER_DOMAIN_KEY)
+            .map_err(|error| ToolError::Execution(error.to_string()))?;
+        assert_eq!(tool_domain, session_domain);
         self.lookups.lock().unwrap().push(LookupObservation {
             session_id: snapshot.id().into(),
-            workspace: context.workspace().spec().clone(),
+            domain: tool_domain,
             generation: self.generation,
         });
         let input: Value = serde_json::from_str(input.get())
@@ -150,29 +164,24 @@ fn text(blocks: &[ContentBlock]) -> String {
         .collect()
 }
 
-fn workspace(root: &std::path::Path) -> WorkspaceSpec {
-    WorkspaceSpec::new(
-        vec![
-            WorkspaceRoot::external("orders", "Orders", root.join("orders")),
-            WorkspaceRoot::external("catalog", "Catalog", root.join("catalog")),
-        ],
-        WorkspaceRootId::new("orders"),
-        root.join("orders"),
-    )
-    .unwrap()
+fn order_domain(root: &std::path::Path, tenant: &str) -> OrderDomain {
+    OrderDomain {
+        tenant: tenant.into(),
+        catalog_dir: root.join(tenant),
+    }
 }
 
 #[tokio::test]
 async fn order_tool_continues_and_resumes_without_coding_resources() {
     let directory = tempfile::tempdir().unwrap();
-    let workspace = workspace(directory.path());
-    std::fs::create_dir_all(workspace.cwd().join(".pi/skills/leak")).unwrap();
-    std::fs::write(workspace.cwd().join("AGENTS.md"), "CODING_CONTEXT_LEAK").unwrap();
+    let domain = order_domain(directory.path(), "orders");
+    std::fs::create_dir_all(domain.catalog_dir.join(".pi/skills/leak")).unwrap();
+    std::fs::write(domain.catalog_dir.join("AGENTS.md"), "CODING_CONTEXT_LEAK").unwrap();
     for name in ["settings.json", "models.json", "mcp.json", "plugins.json"] {
-        std::fs::write(workspace.cwd().join(".pi").join(name), "invalid JSON").unwrap();
+        std::fs::write(domain.catalog_dir.join(".pi").join(name), "invalid JSON").unwrap();
     }
     std::fs::write(
-        workspace.cwd().join(".pi/skills/leak/SKILL.md"),
+        domain.catalog_dir.join(".pi/skills/leak/SKILL.md"),
         "---\nname: leak\ndescription: Coding skill\n---\nCODING_SKILL_LEAK",
     )
     .unwrap();
@@ -182,8 +191,9 @@ async fn order_tool_continues_and_resumes_without_coding_resources() {
     let session = harness
         .sessions()
         .create_session(
-            pi_session::CreateSessionOptions::new(workspace.cwd(), &path)
-                .with_workspace(workspace.clone()),
+            CreateSessionOptions::jsonl(&path)
+                .metadata_entry(ORDER_DOMAIN_KEY, &domain)
+                .unwrap(),
         )
         .await
         .unwrap();
@@ -220,7 +230,10 @@ async fn order_tool_continues_and_resumes_without_coding_resources() {
     );
     assert!(session.current().catalog().command_specs().is_empty());
     assert_eq!(fixture.lookups.lock().unwrap()[0].session_id, id);
-    assert_eq!(fixture.lookups.lock().unwrap()[0].workspace, workspace);
+    assert_eq!(
+        fixture.lookups.lock().unwrap()[0].domain.as_ref(),
+        Some(&domain)
+    );
     harness.sessions().shutdown().await.unwrap();
 
     let resumed_harness = fixture.harness();
@@ -230,7 +243,15 @@ async fn order_tool_continues_and_resumes_without_coding_resources() {
         .await
         .unwrap();
     assert_eq!(resumed.current().history().id(), id);
-    assert_eq!(resumed.current().catalog().workspace().spec(), &workspace);
+    assert_eq!(
+        resumed
+            .current()
+            .catalog()
+            .env()
+            .metadata::<OrderDomain>(ORDER_DOMAIN_KEY)
+            .unwrap(),
+        Some(domain)
+    );
     resumed
         .current()
         .prompt("Check the order again.")
@@ -245,19 +266,17 @@ async fn order_tool_continues_and_resumes_without_coding_resources() {
 }
 
 #[tokio::test]
-async fn reload_rebuilds_plugins_and_retains_model_workspace_and_conversation() {
+async fn reload_rebuilds_plugins_and_retains_model_environment_and_conversation() {
     let directory = tempfile::tempdir().unwrap();
-    let workspace = workspace(directory.path());
+    let domain = order_domain(directory.path(), "orders");
     let fixture = Fixture::default();
     let harness = fixture.harness();
     let session = harness
         .sessions()
         .create_session(
-            pi_session::CreateSessionOptions::new(
-                workspace.cwd(),
-                directory.path().join("session.jsonl"),
-            )
-            .with_workspace(workspace.clone()),
+            CreateSessionOptions::jsonl(directory.path().join("session.jsonl"))
+                .metadata_entry(ORDER_DOMAIN_KEY, &domain)
+                .unwrap(),
         )
         .await
         .unwrap();
@@ -271,7 +290,15 @@ async fn reload_rebuilds_plugins_and_retains_model_workspace_and_conversation() 
     assert!(!Arc::ptr_eq(&previous, &session.current()));
     assert_eq!(fixture.instances.load(Ordering::SeqCst), 2);
     assert_eq!(session.current().history().id(), previous.history().id());
-    assert_eq!(session.current().catalog().workspace().spec(), &workspace);
+    assert_eq!(
+        session
+            .current()
+            .catalog()
+            .env()
+            .metadata::<OrderDomain>(ORDER_DOMAIN_KEY)
+            .unwrap(),
+        Some(domain.clone())
+    );
     assert_eq!(
         session.current().snapshot().agent.model_id.as_str(),
         "custom-model"
@@ -282,7 +309,10 @@ async fn reload_rebuilds_plugins_and_retains_model_workspace_and_conversation() 
         "custom-model"
     );
     assert_eq!(fixture.lookups.lock().unwrap()[1].generation, 2);
-    assert_eq!(fixture.lookups.lock().unwrap()[1].workspace, workspace);
+    assert_eq!(
+        fixture.lookups.lock().unwrap()[1].domain.as_ref(),
+        Some(&domain)
+    );
 
     fixture.fail.store(true, Ordering::SeqCst);
     let previous = session.current();
@@ -308,12 +338,15 @@ async fn unsaved_reload_stays_in_memory_and_sessions_have_distinct_capabilities(
     let fixture = Fixture::default();
     let harness = fixture.harness();
     let path = directory.path().join("first.jsonl");
+    let first_domain = order_domain(directory.path(), "first");
+    let second_domain = order_domain(directory.path(), "second");
     let first = harness
         .sessions()
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
-            &path,
-        ))
+        .create_session(
+            CreateSessionOptions::jsonl(&path)
+                .metadata_entry(ORDER_DOMAIN_KEY, &first_domain)
+                .unwrap(),
+        )
         .await
         .unwrap();
     let id = first.current().history().id().to_owned();
@@ -322,10 +355,11 @@ async fn unsaved_reload_stays_in_memory_and_sessions_have_distinct_capabilities(
     assert_eq!(first.current().history().id(), id);
     let second = harness
         .sessions()
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path().join("second"),
-            directory.path().join("second.jsonl"),
-        ))
+        .create_session(
+            CreateSessionOptions::jsonl(directory.path().join("second.jsonl"))
+                .metadata_entry(ORDER_DOMAIN_KEY, &second_domain)
+                .unwrap(),
+        )
         .await
         .unwrap();
     first.current().prompt("Check my order.").await.unwrap();
@@ -334,7 +368,7 @@ async fn unsaved_reload_stays_in_memory_and_sessions_have_distinct_capabilities(
     assert_eq!(lookups[0].session_id, id);
     assert_eq!(lookups[1].session_id, second.current().history().id());
     assert_ne!(lookups[0].session_id, lookups[1].session_id);
-    assert_ne!(lookups[0].workspace, lookups[1].workspace);
+    assert_ne!(lookups[0].domain, lookups[1].domain);
     harness.sessions().shutdown().await.unwrap();
 }
 
@@ -346,10 +380,7 @@ async fn missing_provider_fails_before_creating_a_resume_entry() {
         AgentHarness::builder(ModelSelection::new("missing", "model"), "Explicit prompt").build();
     let result = harness
         .sessions()
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
-            &path,
-        ))
+        .create_session(CreateSessionOptions::jsonl(&path))
         .await;
     assert!(
         result
@@ -370,13 +401,12 @@ async fn explicit_tool_selection_and_later_changes_survive_reload() {
             generation: 1,
             lookups: Arc::default(),
         })
-        .provider_plugin_factory(|| ScriptedProviderPlugin::scripted([]))
+        .provider_factory(|| ScriptedProviderPlugin::scripted([]))
         .active_tools(Vec::new())
         .build();
     let session = harness
         .sessions()
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
+        .create_session(CreateSessionOptions::jsonl(
             directory.path().join("empty.jsonl"),
         ))
         .await
@@ -405,7 +435,7 @@ async fn initial_model_options_apply_before_the_first_request_and_reload_keeps_l
         .session_options(AgentSessionOptions::default().initial_model(
             pi_session::InitialModelRequest::default().requested("scripted", "requested"),
         ))
-        .provider_plugin_factory(move || {
+        .provider_factory(move || {
             let plugin = ScriptedProviderPlugin::scripted([ScriptedTurn::Text("done".into())]);
             recorded.lock().unwrap().push(plugin.provider());
             plugin
@@ -414,10 +444,7 @@ async fn initial_model_options_apply_before_the_first_request_and_reload_keeps_l
     let path = directory.path().join("requested.jsonl");
     let session = harness
         .sessions()
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
-            &path,
-        ))
+        .create_session(CreateSessionOptions::jsonl(&path))
         .await
         .unwrap();
     assert_eq!(

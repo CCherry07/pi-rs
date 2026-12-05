@@ -333,10 +333,13 @@ impl ProductFixture {
 
     async fn create(&self, manager: &MultiSessionManager, name: &str) -> PiSession {
         manager
-            .create_session(CreateSessionOptions::new(
-                &self.project,
-                self.agent.join(name),
-            ))
+            .create_session(
+                pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
+                    CreateSessionOptions::jsonl(self.agent.join(name)),
+                    &self.project,
+                )
+                .unwrap(),
+            )
             .await
             .unwrap()
     }
@@ -412,7 +415,15 @@ async fn invoke(session: &PiSession, expected_connection: &str) {
 async fn shared_product_factory_same_saved_path_has_independent_connections_and_shutdown() {
     let fixture = ProductFixture::new(false).await;
     let path = fixture.agent.join("shared.jsonl");
-    SessionStore::create(&path, SessionHeader::new("shared", &fixture.project)).unwrap();
+    SessionStore::create(
+        &path,
+        pi_coding::SessionHeaderWorkspaceExt::with_cwd(
+            SessionHeader::new("shared"),
+            &fixture.project,
+        )
+        .unwrap(),
+    )
+    .unwrap();
     let first_manager = fixture.manager();
     let second_manager = fixture.manager();
     let first = first_manager
@@ -459,7 +470,13 @@ async fn reload_reuses_transport_but_new_same_path_resume_and_fork_replace_it() 
 
     let second_path = fixture.agent.join("second.jsonl");
     session
-        .new_session(&fixture.project, &second_path)
+        .replace_session(
+            pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
+                CreateSessionOptions::jsonl(&second_path),
+                &fixture.project,
+            )
+            .unwrap(),
+        )
         .await
         .unwrap();
     fixture.http.deleted(&["connection-1"]).await;
@@ -539,7 +556,11 @@ async fn late_registration_failure_preserves_published_owner_and_prior_tool() {
     let session = manager
         .create_session(CreateSessionOptions {
             generation_overlay: overlay,
-            ..CreateSessionOptions::new(&fixture.project, &path)
+            ..pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
+                CreateSessionOptions::jsonl(&path),
+                &fixture.project,
+            )
+            .unwrap()
         })
         .await
         .unwrap();
@@ -577,10 +598,11 @@ async fn changed_connection_candidate_failure_keeps_the_original_transport_usabl
     let session = manager
         .create_session(CreateSessionOptions {
             generation_overlay: overlay,
-            ..CreateSessionOptions::new(
+            ..pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
+                CreateSessionOptions::jsonl(fixture.agent.join("connection-rollback.jsonl")),
                 &fixture.project,
-                fixture.agent.join("connection-rollback.jsonl"),
             )
+            .unwrap()
         })
         .await
         .unwrap();
@@ -716,7 +738,7 @@ async fn freshness_owner_drop_cancels_transport_despite_current_executable_snaps
     let retained = Arc::new(Mutex::new(None));
     let manager = MultiSessionManager::new({
         let retained = retained.clone();
-        move |request: SessionGenerationRequest| {
+        move |_request: SessionGenerationRequest| {
             let library = library.clone();
             let retained = retained.clone();
             async move {
@@ -732,11 +754,10 @@ async fn freshness_owner_drop_cancels_transport_despite_current_executable_snaps
                 let plugin = prepared.plugin;
                 let runtime = PiRuntime::builder()
                     .plugin_arc(plugin.clone())
-                    .provider_plugin(ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
+                    .provider(ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
                         "unused".into(),
                     )]))
                     .agent_options(AgentOptions {
-                        cwd: request.cwd,
                         provider_id: ProviderId::new("scripted"),
                         model_id: ModelId::new("test"),
                         ..AgentOptions::default()
@@ -763,7 +784,13 @@ async fn freshness_owner_drop_cancels_transport_despite_current_executable_snaps
     });
     let path = fixture.agent.join("executable-retention.jsonl");
     let session = manager
-        .create_session(CreateSessionOptions::new(&fixture.project, &path))
+        .create_session(
+            pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
+                CreateSessionOptions::jsonl(&path),
+                &fixture.project,
+            )
+            .unwrap(),
+        )
         .await
         .unwrap();
     let (runtime, plugin, command, tool, registries, weak_owner) =
@@ -771,7 +798,7 @@ async fn freshness_owner_drop_cancels_transport_despite_current_executable_snaps
     let execute = || {
         let (updates, _) = ToolUpdateSink::channel();
         tool.execute(
-            ToolContext::standalone(fixture.project.clone(), AbortHandle::new().1),
+            ToolContext::standalone(AbortHandle::new().1),
             "retained-call".into(),
             raw_json(&json!({})),
             updates,
@@ -906,7 +933,7 @@ async fn observed_library_readiness_publishes_on_the_first_next_idle_submission(
     let manager = MultiSessionManager::new({
         let owner = owner.clone();
         let generations = generations.clone();
-        move |request: SessionGenerationRequest| {
+        move |_request: SessionGenerationRequest| {
             let owner = owner.clone();
             let generations = generations.clone();
             let library = library.clone();
@@ -927,12 +954,11 @@ async fn observed_library_readiness_publishes_on_the_first_next_idle_submission(
                 let readiness = prepared.readiness_watch.expect("supervised lease");
                 let runtime = PiRuntime::builder()
                     .plugin_arc(prepared.plugin)
-                    .provider_plugin(ScriptedProviderPlugin::scripted([
+                    .provider(ScriptedProviderPlugin::scripted([
                         ScriptedTurn::Text("done".into()),
                         ScriptedTurn::Text("still current".into()),
                     ]))
                     .agent_options(AgentOptions {
-                        cwd: request.cwd,
                         provider_id: ProviderId::new("scripted"),
                         model_id: ModelId::new("test"),
                         ..AgentOptions::default()
@@ -948,10 +974,13 @@ async fn observed_library_readiness_publishes_on_the_first_next_idle_submission(
         }
     });
     let session = manager
-        .create_session(CreateSessionOptions::new(
-            &fixture.project,
-            fixture.agent.join("precise-idle.jsonl"),
-        ))
+        .create_session(
+            pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
+                CreateSessionOptions::jsonl(fixture.agent.join("precise-idle.jsonl")),
+                &fixture.project,
+            )
+            .unwrap(),
+        )
         .await
         .unwrap();
     let active = session.current();

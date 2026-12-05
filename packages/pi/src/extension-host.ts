@@ -9,6 +9,8 @@ import * as piTui from '@earendil-works/pi-tui'
 import * as compatibilityApi from './compat-api.js'
 import { CompatibilityResolver } from './compatibility-resolver.js'
 import { ExtensionUI } from './extension-ui.js'
+import type { ToolRenderers } from './extension-ui-transcript.js'
+import type { MessagePresenter, ToolPresenter } from './presentation.js'
 import { GenerationHookRegistry } from './generation-hook-registry.js'
 import { createExtensionContext } from './extension-context.js'
 import { ExtensionRuntime, type ExecOptions } from './extension-runtime.js'
@@ -76,6 +78,7 @@ const toolDefinitionSchema = z.looseObject({
   namespace: toolNamespaceSchema.optional(),
   executionMode: toolExecutionModeSchema.optional(),
   prepareArguments: callableSchema.optional(),
+  present: callableSchema.optional(),
   execute: callableSchema,
 })
 const commandOptionsSchema = z.looseObject({
@@ -603,7 +606,12 @@ type ExtensionCallback = (
   invocation: Invocation,
   signal: AbortSignal,
   nativeContext: NativeExtensionContext | undefined,
+  uiSignal?: AbortSignal,
 ) => Promise<unknown>
+
+interface ActiveInvocation {
+  cancel(): void
+}
 
 interface Contribution {
   tools: ToolManifest[]
@@ -637,7 +645,7 @@ interface ProviderCallbackBundle {
 interface GenerationState {
   ui: ExtensionUI
   callbacks: Map<string, ExtensionCallback>
-  active: Map<string, AbortController>
+  active: Map<string, ActiveInvocation>
   events: ExtensionEventBus
   mode: HostMode
   projectTrusted: boolean
@@ -691,6 +699,8 @@ interface ExtensionApi {
   registerMarkdownTransformer(transformer: unknown): void
   registerEntryRenderer(customType: string, renderer: unknown): void
   registerToolRenderer(resolver: unknown): void
+  registerToolPresenter(presenter: ToolPresenter): void
+  registerMessagePresenter(presenter: MessagePresenter): void
   sendMessage(message: unknown, options?: unknown): void
   sendUserMessage(content: unknown, options?: unknown): void
   appendEntry(customType: string, data?: unknown): void
@@ -1151,6 +1161,8 @@ export class ExtensionHost {
         registerMarkdownTransformer: () => undefined,
         registerEntryRenderer: () => undefined,
         registerToolRenderer: () => undefined,
+        registerToolPresenter: () => undefined,
+        registerMessagePresenter: () => undefined,
         sendMessage: () => undefined,
         sendUserMessage: () => undefined,
         appendEntry: () => undefined,
@@ -1518,7 +1530,7 @@ export class ExtensionHost {
         const definition = parseToolDefinition(value, path)
         const activeRegistration = state.registrations.acceptsTool(pluginId, definition.name)
         if (state.mode === 'tui' && activeRegistration) {
-          state.ui.transcript.registerTool(definition.name, definition)
+          state.ui.transcript.registerTool(definition.name, definition as ToolRenderers)
           enableUi()
         }
         const callbackId = this.#nextCallbackId(state, pluginId, 'tool')
@@ -1526,16 +1538,16 @@ export class ExtensionHost {
           ? undefined
           : this.#nextCallbackId(state, pluginId, 'tool-prepare')
         if (prepareCallbackId !== undefined) {
-          this.#registerCallback(state, prepareCallbackId, async (invocation, signal, nativeContext) => {
+          this.#registerCallback(state, prepareCallbackId, async (invocation, signal, nativeContext, uiSignal) => {
             const payload = parseExternal(
               toolPreparationPayloadSchema,
               invocation.payload,
               `JavaScript tool ${definition.name} preparation payload`,
             )
-            return definition.prepareArguments?.(payload.input, this.#extensionContext(payload.context, generationId, signal, nativeContext, false))
+            return definition.prepareArguments?.(payload.input, this.#extensionContext(payload.context, generationId, signal, nativeContext, false, undefined, uiSignal))
           })
         }
-        this.#registerCallback(state, callbackId, async (invocation, signal, nativeContext) => {
+        this.#registerCallback(state, callbackId, async (invocation, signal, nativeContext, uiSignal) => {
           const payload = parseExternal(toolInvocationPayloadSchema, invocation.payload, `JavaScript tool ${definition.name} invocation payload`)
           const update = nativeContext?.update === undefined
             ? undefined
@@ -1543,7 +1555,7 @@ export class ExtensionHost {
                 const normalized = parseExternal(toolUpdateSchema, partial, `JavaScript tool ${definition.name} update`)
                 nativeContext.update?.(JSON.stringify(normalized))
               }
-          const result = await definition.execute(payload.context.toolCallId, payload.input, signal, update, this.#extensionContext(payload.context, generationId, signal, nativeContext, false))
+          const result = await definition.execute(payload.context.toolCallId, payload.input, signal, update, this.#extensionContext(payload.context, generationId, signal, nativeContext, false, undefined, uiSignal))
           return normalizeToolResult(result, definition.name)
         })
         replaceNamed(contribution.tools, {
@@ -1591,7 +1603,7 @@ export class ExtensionHost {
           throw new Error(`pi.on(\"${event}\") is not a recognized Pi hook (${path})`)
         }
         const callbackId = this.#nextCallbackId(state, pluginId, `hook-${event}`)
-        this.#registerCallback(state, callbackId, async (invocation, signal, nativeContext) => {
+        this.#registerCallback(state, callbackId, async (invocation, signal, nativeContext, uiSignal) => {
           const payload = parseExternal(hookInvocationPayloadSchema, invocation.payload, `JavaScript hook ${event} invocation payload`)
           const eventValue = mcpServersChange
             ? { type: 'mcp_servers_change', servers: state.mcpServers.publicList() }
@@ -1638,6 +1650,7 @@ export class ExtensionHost {
                 nativeContext,
                 false,
                 currentSystemPrompt,
+                uiSignal,
               ),
             )
           } catch (error) {
@@ -1688,9 +1701,9 @@ export class ExtensionHost {
         if (!name) throw new Error(`registerCommand requires a name and handler (${path})`)
         const options = parseCommandOptions(value, path)
         const callbackId = this.#nextCallbackId(state, pluginId, 'command')
-        this.#registerCallback(state, callbackId, async (invocation, signal, nativeContext) => {
+        this.#registerCallback(state, callbackId, async (invocation, signal, nativeContext, uiSignal) => {
           const payload = parseExternal(commandInvocationPayloadSchema, invocation.payload, `JavaScript command ${name} invocation payload`)
-          const context = this.#extensionContext(payload.context, generationId, signal, nativeContext, true) as ExtensionCommandContext
+          const context = this.#extensionContext(payload.context, generationId, signal, nativeContext, true, undefined, uiSignal) as ExtensionCommandContext
           const result = await options.handler(payload.arguments, context)
           if (typeof result === 'string') return { action: 'transform', text: result }
           return isRecord(result) && result.action ? result : { action: 'handled' }
@@ -1708,13 +1721,11 @@ export class ExtensionHost {
         if (typeof handler !== 'function') throw new Error(`registerShortcut requires a handler (${path})`)
         state.ui.registerShortcut(key, async () => {
           await state.ui.run(async () => {
-            const id = `${pluginId}:shortcut:${key}:${Date.now()}`
-            const controller = new AbortController()
-            state.active.set(id, controller)
+            const active = this.#startInvocation(state, `${pluginId}:shortcut:${key}:${Date.now()}`)
             try {
-              const context = this.#extensionContext({}, generationId, controller.signal, state.ui.nativeContext, false)
+              const context = this.#extensionContext({}, generationId, active.signal, state.ui.nativeContext, false, undefined, active.uiSignal)
               await callDynamic(handler, undefined, [context])
-            } finally { controller.abort(); state.active.delete(id) }
+            } finally { active.finish() }
           })
         })
         enableUi()
@@ -1861,6 +1872,14 @@ export class ExtensionHost {
         if (state.mode !== 'tui') return inactive('pi.registerToolRenderer')
         state.ui.transcript.registerResolver(resolver); enableUi()
       },
+      registerToolPresenter: presenter => {
+        if (state.mode !== 'tui') return inactive('pi.registerToolPresenter')
+        state.ui.transcript.registerToolPresenter(presenter); enableUi()
+      },
+      registerMessagePresenter: presenter => {
+        if (state.mode !== 'tui') return inactive('pi.registerMessagePresenter')
+        state.ui.transcript.registerMessagePresenter(presenter); enableUi()
+      },
       sendMessage: (message, options) => state.runtime.notify({ type: 'sendMessage', message, options }),
       sendUserMessage: (content, options) => state.runtime.notify({ type: 'sendUserMessage', content, options }),
       appendEntry: (customType, data) => state.runtime.notify({ type: 'appendEntry', customType, data }),
@@ -1959,7 +1978,7 @@ export class ExtensionHost {
     if (state.callbacks.has(callbackId)) {
       throw new Error(`duplicate JavaScript callback id: ${callbackId}`)
     }
-    state.callbacks.set(callbackId, (invocation, signal, native) => state.ui.run(() => callback(invocation, signal, native)))
+    state.callbacks.set(callbackId, (invocation, signal, native, uiSignal) => state.ui.run(() => callback(invocation, signal, native, uiSignal)))
   }
 
   #prepareUserBashResult(state: GenerationState, pluginId: string, value: unknown): unknown {
@@ -2004,6 +2023,28 @@ export class ExtensionHost {
     return state
   }
 
+  #startInvocation(state: GenerationState, invocationId: string) {
+    const invocation = new AbortController()
+    const ui = new AbortController()
+    state.active.set(invocationId, {
+      cancel() {
+        invocation.abort()
+        ui.abort()
+      },
+    })
+    return {
+      signal: invocation.signal,
+      uiSignal: ui.signal,
+      finish() {
+        // Normal completion ends the callback's invocation signal (`ctx.signal`)
+        // while keeping `uiSignal` live for retained UI contexts (footers,
+        // widgets, floating overlays) until explicit cancellation or retirement.
+        invocation.abort()
+        state.active.delete(invocationId)
+      },
+    }
+  }
+
   #extensionContext(
     context: Record<string, unknown>,
     generationId: string,
@@ -2011,6 +2052,7 @@ export class ExtensionHost {
     nativeContext: NativeExtensionContext | undefined,
     command: boolean,
     currentSystemPrompt?: () => string,
+    uiSignal?: AbortSignal,
   ): ExtensionContext | ExtensionCommandContext {
     const parsedContext = extensionContextInputSchema.parse(context)
     const state = this.#requireGeneration(generationId)
@@ -2021,6 +2063,7 @@ export class ExtensionHost {
       mode: state.mode,
       projectTrusted: state.projectTrusted,
       signal,
+      uiSignal,
       command,
       assertActive: () => {
         this.#requireGeneration(generationId)
@@ -2040,13 +2083,11 @@ export class ExtensionHost {
     state.runtime.bind(nativeContext)
     const callback = state.callbacks.get(invocation.callbackId)
     if (!callback) throw new Error(`Unknown JavaScript callback: ${invocation.callbackId}`)
-    const controller = new AbortController()
-    state.active.set(invocation.invocationId, controller)
+    const active = this.#startInvocation(state, invocation.invocationId)
     try {
-      return await callback(invocation, controller.signal, nativeContext)
+      return await callback(invocation, active.signal, nativeContext, active.uiSignal)
     } finally {
-      controller.abort()
-      state.active.delete(invocation.invocationId)
+      active.finish()
     }
   }
 
@@ -2056,13 +2097,12 @@ export class ExtensionHost {
   ): Promise<{ errors: { callbackId: string; message: string }[] }> {
     const state = this.#requireGeneration(invocation.generationId)
     state.runtime.bind(nativeContext)
-    const controller = new AbortController()
-    state.active.set(invocation.invocationId, controller)
+    const active = this.#startInvocation(state, invocation.invocationId)
     const event = invocation.event
     const errors: { callbackId: string; message: string }[] = []
     try {
       for (const entry of invocation.callbacks) {
-        if (controller.signal.aborted) break
+        if (active.signal.aborted) break
         const callback = state.callbacks.get(entry.callbackId)
         if (!callback) {
           errors.push({
@@ -2083,15 +2123,14 @@ export class ExtensionHost {
           },
         }
         try {
-          await callback(callbackInvocation, controller.signal, nativeContext)
+          await callback(callbackInvocation, active.signal, nativeContext, active.uiSignal)
         } catch (error) {
           errors.push({ callbackId: entry.callbackId, message: callbackErrorMessage(error) })
         }
       }
       return { errors }
     } finally {
-      controller.abort()
-      state.active.delete(invocation.invocationId)
+      active.finish()
     }
   }
 
@@ -2100,13 +2139,12 @@ export class ExtensionHost {
     nativeContext: NativeExtensionContext | undefined,
   ): Promise<{ processed: number; errors: { callbackId: string; message: string }[]; replacement?: { messages: unknown } }> {
     const state = this.#requireGeneration(invocation.generationId)
-    const controller = new AbortController()
-    state.active.set(invocation.invocationId, controller)
+    const active = this.#startInvocation(state, invocation.invocationId)
     const errors: { callbackId: string; message: string }[] = []
     let processed = 0
     try {
       for (const entry of invocation.callbacks) {
-        if (controller.signal.aborted) break
+        if (active.signal.aborted) break
         processed++
         const callback = state.callbacks.get(entry.callbackId)
         if (!callback) {
@@ -2117,7 +2155,7 @@ export class ExtensionHost {
         // returned replacements advance the chain; retained inputs stay detached.
         const callbackController = new AbortController()
         const cancel = (): void => callbackController.abort()
-        controller.signal.addEventListener('abort', cancel, { once: true })
+        active.signal.addEventListener('abort', cancel, { once: true })
         try {
           // Another invocation may have rebound retained Pi APIs while the
           // preceding hook awaited. Match individual callback dispatch.
@@ -2126,7 +2164,7 @@ export class ExtensionHost {
             invocationId: invocation.invocationId, generationId: invocation.generationId,
             callbackId: entry.callbackId, kind: 'agentHook',
             payload: { hook: 'context', context: entry.context, event: { type: 'context', messages: structuredClone(invocation.messages) } },
-          }, callbackController.signal, nativeContext)
+          }, callbackController.signal, nativeContext, active.uiSignal)
           // Individual dispatch ends the callback before encoding its result.
           callbackController.abort()
           // Preserve JSON result semantics, including unserializable hook errors.
@@ -2139,13 +2177,12 @@ export class ExtensionHost {
           errors.push({ callbackId: entry.callbackId, message: callbackErrorMessage(error) })
         } finally {
           callbackController.abort()
-          controller.signal.removeEventListener('abort', cancel)
+          active.signal.removeEventListener('abort', cancel)
         }
       }
       return { processed, errors }
     } finally {
-      controller.abort()
-      state.active.delete(invocation.invocationId)
+      active.finish()
     }
   }
 
@@ -2170,12 +2207,11 @@ export class ExtensionHost {
     const event = createStreamHookEvent(invocation.streamId, stream, invocation.update)
     if (!event) return { errors: [] }
 
-    const controller = new AbortController()
-    generation.active.set(invocation.invocationId, controller)
+    const active = this.#startInvocation(generation, invocation.invocationId)
     const errors: { callbackId: string; message: string }[] = []
     try {
       for (const entry of invocation.callbacks) {
-        if (controller.signal.aborted) break
+        if (active.signal.aborted) break
         const callback = generation.callbacks.get(entry.callbackId)
         if (!callback) {
           errors.push({
@@ -2196,24 +2232,23 @@ export class ExtensionHost {
           },
         }
         try {
-          await callback(callbackInvocation, controller.signal, nativeContext)
+          await callback(callbackInvocation, active.signal, nativeContext, active.uiSignal)
         } catch (error) {
           errors.push({ callbackId: entry.callbackId, message: callbackErrorMessage(error) })
         }
       }
       return { errors }
     } finally {
-      controller.abort()
-      generation.active.delete(invocation.invocationId)
+      active.finish()
       if (invocation.update.type === 'done') generation.streams.delete(invocation.streamId)
     }
   }
 
   #cancel(invocationId: string): void {
     for (const state of this.#generations.values()) {
-      const controller = state.active.get(invocationId)
-      if (controller) {
-        controller.abort()
+      const active = state.active.get(invocationId)
+      if (active) {
+        active.cancel()
         return
       }
     }
@@ -2226,7 +2261,7 @@ export class ExtensionHost {
   #retireGeneration(generationId: string): void {
     const state = this.#generations.get(generationId)
     if (!state) return
-    for (const controller of state.active.values()) controller.abort()
+    for (const active of state.active.values()) active.cancel()
     state.active.clear()
     state.callbacks.clear()
     state.streams.clear()

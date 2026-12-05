@@ -315,7 +315,6 @@ impl TestLoop {
                 tool_execution: ToolExecutionMode::default(),
                 max_tool_iterations: Some(10),
                 max_parallel_tools: 8,
-                cwd: std::env::current_dir().unwrap(),
                 session_id: None,
             },
             services: AgentLoopServices {

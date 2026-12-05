@@ -185,10 +185,7 @@ async fn aborted_follow_up_waits_for_an_explicit_prompt_then_keeps_its_delivery_
         ScriptedTurn::Text("queued answer".into()),
     ]);
     let provider = plugin.provider();
-    let runtime = PiRuntime::builder()
-        .provider_plugin(plugin)
-        .build()
-        .unwrap();
+    let runtime = PiRuntime::builder().provider(plugin).build().unwrap();
     let session = Arc::new(
         AgentSession::create(runtime, &path, Default::default())
             .await
@@ -332,10 +329,7 @@ async fn aborted_live_queues_keep_modes_in_either_arrival_order_without_admittin
         let provider = plugin.provider();
         let session = Arc::new(
             AgentSession::create(
-                PiRuntime::builder()
-                    .provider_plugin(plugin)
-                    .build()
-                    .unwrap(),
+                PiRuntime::builder().provider(plugin).build().unwrap(),
                 &path,
                 Default::default(),
             )
@@ -429,7 +423,7 @@ async fn aborted_live_queues_keep_modes_in_either_arrival_order_without_admittin
         let replay_provider = replay_plugin.provider();
         let reopened = AgentSession::open(
             PiRuntime::builder()
-                .provider_plugin(replay_plugin)
+                .provider(replay_plugin)
                 .build()
                 .unwrap(),
             &path,

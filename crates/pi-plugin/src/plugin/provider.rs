@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -20,7 +19,7 @@ pub struct ProviderPluginContext {
     generation: u64,
     provider_id: ProviderId,
     model_id: ModelId,
-    workspace: crate::WorkspaceSnapshot,
+    env: crate::Environment,
     abort_signal: AbortSignal,
     pub session: SessionContext,
     pub models: ModelsContext,
@@ -41,7 +40,6 @@ impl ProviderPluginContext {
         generation: u64,
         provider_id: ProviderId,
         model_id: ModelId,
-        cwd: PathBuf,
         abort_signal: AbortSignal,
     ) -> Self {
         let context = ContextParts::unavailable();
@@ -50,7 +48,7 @@ impl ProviderPluginContext {
             generation,
             provider_id,
             model_id,
-            workspace: context.workspace_or_cwd(&cwd),
+            env: context.env().clone(),
             abort_signal,
             session: context.session,
             models: context.models,
@@ -75,12 +73,13 @@ impl ProviderPluginContext {
         &self.model_id
     }
 
-    pub fn workspace(&self) -> &crate::WorkspaceSnapshot {
-        &self.workspace
+    pub fn env(&self) -> &crate::Environment {
+        &self.env
     }
 
-    pub fn cwd(&self) -> &std::path::Path {
-        self.workspace.cwd()
+    pub fn with_env(mut self, env: crate::Environment) -> Self {
+        self.env = env;
+        self
     }
 
     pub fn signal(&self) -> &AbortSignal {
@@ -368,13 +367,15 @@ impl ProviderPluginDriver {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    pub fn env(&self) -> &crate::Environment {
+        self.context_epoch.env()
+    }
+
     pub async fn before_provider_request(
         &self,
         generation: u64,
         provider_id: &ProviderId,
         model_id: &ModelId,
-        cwd: &std::path::Path,
         signal: &AbortSignal,
         mut payload: Arc<RawValue>,
     ) -> std::result::Result<Arc<RawValue>, PluginError> {
@@ -388,7 +389,7 @@ impl ProviderPluginDriver {
                 generation,
                 provider_id: provider_id.clone(),
                 model_id: model_id.clone(),
-                workspace: context.workspace_or_cwd(cwd),
+                env: context.env().clone(),
                 abort_signal: signal.clone(),
                 session: context.session,
                 models: context.models,
@@ -427,13 +428,11 @@ impl ProviderPluginDriver {
         Ok(payload)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn before_provider_headers(
         &self,
         generation: u64,
         provider_id: &ProviderId,
         model_id: &ModelId,
-        cwd: &std::path::Path,
         signal: &AbortSignal,
         headers: BTreeMap<String, String>,
     ) -> BTreeMap<String, String> {
@@ -451,7 +450,7 @@ impl ProviderPluginDriver {
                 generation,
                 provider_id: provider_id.clone(),
                 model_id: model_id.clone(),
-                workspace: context.workspace_or_cwd(cwd),
+                env: context.env().clone(),
                 abort_signal: signal.clone(),
                 session: context.session,
                 models: context.models,
@@ -494,7 +493,6 @@ impl ProviderPluginDriver {
         generation: u64,
         provider_id: &ProviderId,
         model_id: &ModelId,
-        cwd: &std::path::Path,
         signal: &AbortSignal,
         status: u16,
         headers: BTreeMap<String, String>,
@@ -506,7 +504,7 @@ impl ProviderPluginDriver {
                 generation,
                 provider_id: provider_id.clone(),
                 model_id: model_id.clone(),
-                workspace: context.workspace_or_cwd(cwd),
+                env: context.env().clone(),
                 abort_signal: signal.clone(),
                 session: context.session,
                 models: context.models,
@@ -836,7 +834,6 @@ mod tests {
                 7,
                 &ProviderId::new("openai-compatible"),
                 &ModelId::new("model"),
-                std::path::Path::new("/project"),
                 &signal,
                 parse_raw_value(br#"{ "existing": true }"#).unwrap(),
             )
@@ -871,7 +868,6 @@ mod tests {
                 1,
                 &ProviderId::new("provider"),
                 &ModelId::new("model"),
-                std::path::Path::new("/workspace"),
                 &signal,
                 parse_raw_value(b"{}").unwrap(),
             )
@@ -914,7 +910,6 @@ mod tests {
                 8,
                 &provider,
                 &model,
-                std::path::Path::new("/workspace"),
                 &signal,
                 BTreeMap::from([
                     ("Existing".to_string(), "yes".to_string()),
@@ -932,7 +927,6 @@ mod tests {
                 8,
                 &provider,
                 &model,
-                std::path::Path::new("/workspace"),
                 &signal,
                 429,
                 BTreeMap::from([("x-request-id".to_string(), "request-1".to_string())]),

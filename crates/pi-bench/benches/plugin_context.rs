@@ -1,5 +1,4 @@
 use std::hint::black_box;
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -165,12 +164,7 @@ fn main() -> BenchResult<()> {
                     ]),
                     || {
                         let result = executor
-                            .block_on(driver.context(
-                                &run,
-                                Path::new("/bench"),
-                                &signal,
-                                messages.clone(),
-                            ))
+                            .block_on(driver.context(&run, &signal, messages.clone()))
                             .map_err(|error| error.to_string())?;
                         if result.len() != size {
                             return Err("context hooks changed the fixture".to_string());

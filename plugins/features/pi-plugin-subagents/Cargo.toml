@@ -30,4 +30,5 @@ pi-plugin-skills.workspace = true
 pi-runtime.workspace = true
 pi-session.workspace = true
 pi-test-support.workspace = true
+pi-workspace = { workspace = true, features = ["plugin", "session"] }
 tempfile = "3.21.0"

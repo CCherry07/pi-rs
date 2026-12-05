@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { presentationPreferencesSchema } from "./presentation.js";
 
 export type UiTone = "default" | "accent" | "muted" | "success" | "warning" | "error";
 export interface UiCompletion { value: string; label: string; description?: string }
@@ -114,6 +115,7 @@ export const uiSnapshotSchema = z.object({
   transcriptWidth: z.number().default(0),
   areas: z.array(z.object({ placement: z.enum(["header", "aboveEditor", "belowEditor", "footer", "editor", "overlay"]), row: z.number(), column: z.number(), width: z.number(), height: z.number() })).default([]),
   regions: z.array(z.object({ owner: z.string(), regionId: z.string(), focused: z.boolean(), bounds: z.object({ row: cells, col: cells, width: cells, height: cells }).nullable() })).default([]),
+  presentationPreferences: presentationPreferencesSchema.optional(),
 });
 export type UiSnapshot = z.infer<typeof uiSnapshotSchema>;
 export const uiMouseEventSchema = z.strictObject({

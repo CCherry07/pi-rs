@@ -59,8 +59,10 @@ pub struct AgentSessionOptions {
     pub parent_session_id: Option<String>,
     /// Exact adapter-provided ID for a new session.
     pub session_id: Option<String>,
-    /// Extra metadata for a new header; workspace metadata is supplied by the runtime.
+    /// Extra durable metadata for a new session header.
     pub header_metadata: Option<Arc<RawValue>>,
+    /// Extra top-level header wire fields (for example Pi v4 `"cwd"`).
+    pub header_wire_fields: BTreeMap<String, Arc<RawValue>>,
     /// Optional generation-local shell execution adapter. Shell shorthand is
     /// unavailable unless the product explicitly supplies an executor.
     pub shell_executor: Option<Arc<dyn SessionShellExecutor>>,
@@ -992,8 +994,8 @@ mod tests {
         }
 
         let runtime = PiRuntime::builder()
-            .provider_plugin(pi_test_support::ScriptedProviderPlugin::scripted([]))
-            .provider_plugin(Catalog)
+            .provider(pi_test_support::ScriptedProviderPlugin::scripted([]))
+            .provider(Catalog)
             .agent_options(pi_agent::AgentOptions {
                 provider_id: ProviderId::new("scripted"),
                 model_id: ModelId::new("test"),

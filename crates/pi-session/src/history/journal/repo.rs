@@ -39,7 +39,35 @@ impl JsonlSessionRepo {
     }
 
     pub fn allocate_new(&self, cwd: impl AsRef<Path>) -> Result<NewSessionTarget, HistoryError> {
-        self.new_target(
+        let cwd = absolute_path(cwd.as_ref())?;
+        let directory = self.session_directory(&cwd)?;
+        new_target_in(directory, cwd, uuid::Uuid::now_v7().to_string())
+    }
+
+    /// Allocates a fresh UUID and timestamped `.jsonl` path inside an explicit
+    /// single-segment bucket directory under `sessions_root`.
+    pub fn allocate_new_in_bucket(
+        &self,
+        bucket: &str,
+        cwd: impl AsRef<Path>,
+    ) -> Result<NewSessionTarget, HistoryError> {
+        let directory = self.bucket_directory(bucket)?;
+        new_target_in(
+            directory,
+            absolute_path(cwd.as_ref())?,
+            uuid::Uuid::now_v7().to_string(),
+        )
+    }
+
+    /// Allocates a fresh UUID and timestamped `.jsonl` path directly inside `directory`
+    /// without adding a cwd or bucket subdirectory.
+    pub fn allocate_new_in_directory(
+        directory: impl AsRef<Path>,
+        cwd: impl AsRef<Path>,
+    ) -> Result<NewSessionTarget, HistoryError> {
+        let directory = absolute_path(directory.as_ref())?;
+        new_target_in(
+            directory,
             absolute_path(cwd.as_ref())?,
             uuid::Uuid::now_v7().to_string(),
         )
@@ -55,22 +83,70 @@ impl JsonlSessionRepo {
         validate_session_id(id)?;
         let cwd = absolute_path(cwd.as_ref())?;
         let directory = self.session_directory(&cwd)?;
-        if let Some(metadata) = find_exact_metadata(&directory, id)? {
-            return Ok(ExactSessionIdResolution::Existing(metadata));
-        }
-        let NewSessionTarget { id, cwd, path } = self.new_target(cwd, id.to_string())?;
-        Ok(ExactSessionIdResolution::New { id, cwd, path })
+        resolve_exact_id_in_dir(directory, cwd, id)
+    }
+
+    /// Resolves `--session-id` inside an explicit single-segment bucket directory under `sessions_root`.
+    pub fn resolve_exact_id_in_bucket(
+        &self,
+        bucket: &str,
+        cwd: impl AsRef<Path>,
+        id: &str,
+    ) -> Result<ExactSessionIdResolution, HistoryError> {
+        validate_session_id(id)?;
+        let directory = self.bucket_directory(bucket)?;
+        resolve_exact_id_in_dir(directory, absolute_path(cwd.as_ref())?, id)
+    }
+
+    /// Resolves `--session-id` directly inside `directory` without adding a bucket subdirectory.
+    pub fn resolve_exact_id_in_directory(
+        directory: impl AsRef<Path>,
+        cwd: impl AsRef<Path>,
+        id: &str,
+    ) -> Result<ExactSessionIdResolution, HistoryError> {
+        validate_session_id(id)?;
+        let directory = absolute_path(directory.as_ref())?;
+        resolve_exact_id_in_dir(directory, absolute_path(cwd.as_ref())?, id)
     }
 
     fn session_directory(&self, cwd: &Path) -> Result<PathBuf, HistoryError> {
         Ok(absolute_path(&self.sessions_root)?.join(jsonl_session_directory_name(cwd)))
     }
 
-    fn new_target(&self, cwd: PathBuf, id: String) -> Result<NewSessionTarget, HistoryError> {
-        let directory = self.session_directory(&cwd)?;
-        let path = directory.join(format!("{}_{}.jsonl", session_timestamp(now_ms()), id));
-        Ok(NewSessionTarget { id, cwd, path })
+    fn bucket_directory(&self, bucket: &str) -> Result<PathBuf, HistoryError> {
+        validate_bucket_name(bucket)?;
+        Ok(absolute_path(&self.sessions_root)?.join(bucket))
     }
+}
+
+fn new_target_in(
+    directory: PathBuf,
+    cwd: PathBuf,
+    id: String,
+) -> Result<NewSessionTarget, HistoryError> {
+    let path = directory.join(format!("{}_{}.jsonl", session_timestamp(now_ms()), id));
+    Ok(NewSessionTarget { id, cwd, path })
+}
+
+fn resolve_exact_id_in_dir(
+    directory: PathBuf,
+    cwd: PathBuf,
+    id: &str,
+) -> Result<ExactSessionIdResolution, HistoryError> {
+    if let Some(metadata) = find_exact_metadata(&directory, id)? {
+        return Ok(ExactSessionIdResolution::Existing(metadata));
+    }
+    let NewSessionTarget { id, cwd, path } = new_target_in(directory, cwd, id.to_string())?;
+    Ok(ExactSessionIdResolution::New { id, cwd, path })
+}
+
+fn validate_bucket_name(bucket: &str) -> Result<(), HistoryError> {
+    if bucket.is_empty() || bucket == "." || bucket == ".." || bucket.contains(['/', '\\', '\0']) {
+        return Err(HistoryError::InvalidPayload(format!(
+            "invalid session bucket name: {bucket:?}"
+        )));
+    }
+    Ok(())
 }
 
 fn find_exact_metadata(
@@ -153,12 +229,13 @@ fn latest_in_chunk(entries: &[std::fs::DirEntry], id: &str) -> Option<JsonlSessi
             .and_then(|metadata| metadata.modified().ok())
             .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
             .map_or(0.0, |duration| duration.as_secs_f64() * 1_000.0);
+        let cwd = header.wire_field_as::<PathBuf>("cwd").ok().flatten();
         select_newer(
             &mut latest,
             Some(JsonlSessionMetadata {
                 id: header.id,
                 created_at: header.created_at,
-                cwd: header.cwd,
+                cwd,
                 path,
                 modified_at,
                 source_format: SESSION_SCHEMA_VERSION,
@@ -238,21 +315,16 @@ fn absolute_path(path: &Path) -> Result<PathBuf, HistoryError> {
 
 fn jsonl_session_directory_name(cwd: &Path) -> String {
     let raw = cwd.to_string_lossy();
-    let mut characters = raw.chars();
-    let first = characters.next();
-    let remainder = match first {
-        Some('/' | '\\') => characters.collect::<String>(),
-        Some(first) => std::iter::once(first).chain(characters).collect(),
-        None => String::new(),
+    // Windows canonicalization can add a verbatim prefix. Encode the equivalent
+    // regular path, keeping the second leading separator for UNC paths.
+    let (prefix, remainder) = if let Some(network) = raw.strip_prefix(r"\\?\UNC\") {
+        ("-", network)
+    } else {
+        let path = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        ("", path.strip_prefix(['/', '\\']).unwrap_or(path))
     };
-    let encoded = remainder
-        .chars()
-        .map(|character| match character {
-            '/' | '\\' | ':' => '-',
-            other => other,
-        })
-        .collect::<String>();
-    format!("--{encoded}--")
+    let encoded = remainder.replace(['/', '\\', ':'], "-");
+    format!("--{prefix}{encoded}--")
 }
 
 fn session_timestamp(timestamp_ms: i64) -> String {
@@ -286,6 +358,25 @@ fn civil_date_from_unix_days(days: i64) -> (i64, i64, i64) {
 mod tests {
     use super::*;
     use crate::history::{SessionHeader, SessionStore};
+
+    #[test]
+    fn windows_extended_paths_encode_like_regular_windows_paths() {
+        for (normal, extended, expected) in [
+            (
+                r"C:\work\project",
+                r"\\?\C:\work\project",
+                "--C--work-project--",
+            ),
+            (
+                r"\\server\share\project",
+                r"\\?\UNC\server\share\project",
+                "---server-share-project--",
+            ),
+        ] {
+            assert_eq!(jsonl_session_directory_name(Path::new(normal)), expected);
+            assert_eq!(jsonl_session_directory_name(Path::new(extended)), expected);
+        }
+    }
 
     #[test]
     fn allocating_new_id_is_pure_and_uses_the_existing_project_layout() {
@@ -331,7 +422,7 @@ mod tests {
             } else {
                 "other"
             };
-            drop(SessionStore::create(&path, SessionHeader::new(id, &cwd)).unwrap());
+            drop(SessionStore::create(&path, SessionHeader::new(id)).unwrap());
             File::open(&path)
                 .unwrap()
                 .set_times(FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(100)))
@@ -391,10 +482,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let repo = JsonlSessionRepo::new(directory.path().join("sessions"));
         let target = repo.allocate_new(directory.path()).unwrap();
-        drop(
-            SessionStore::create(&target.path, SessionHeader::new(&target.id, &target.cwd))
-                .unwrap(),
-        );
+        drop(SessionStore::create(&target.path, SessionHeader::new(&target.id)).unwrap());
         let parent = target.path.parent().unwrap();
         std::fs::set_permissions(&target.path, std::fs::Permissions::from_mode(0o444)).unwrap();
         std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o555)).unwrap();
@@ -429,14 +517,7 @@ mod tests {
 
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let existing_path = path.clone();
-        SessionStore::create(
-            &existing_path,
-            SessionHeader::new(
-                "botmux-session",
-                std::path::absolute(&first_project).unwrap(),
-            ),
-        )
-        .unwrap();
+        SessionStore::create(&existing_path, SessionHeader::new("botmux-session")).unwrap();
         assert!(matches!(
             repo.resolve_exact_id(&first_project, "botmux-session")
                 .unwrap(),
@@ -466,11 +547,11 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
 
         let escaped_path = root.join("escaped.jsonl");
-        let base_header = serde_json::to_string(&SessionHeader::new(
-            "wanted",
-            std::path::absolute(&cwd).unwrap(),
-        ))
-        .unwrap();
+        let mut escaped_src = SessionHeader::new("wanted");
+        escaped_src
+            .set_wire_field_value("cwd", Some(&std::path::absolute(&cwd).unwrap()))
+            .unwrap();
+        let base_header = serde_json::to_string(&escaped_src).unwrap();
         let escaped_header = base_header.replacen("\"wanted\"", "\"\\u0077anted\"", 1);
         assert_ne!(base_header, escaped_header);
         std::fs::write(&escaped_path, format!("{escaped_header}\n")).unwrap();
@@ -480,7 +561,10 @@ mod tests {
         ));
 
         let long_path = root.join("long.jsonl");
-        let mut long_header = SessionHeader::new("long-id", std::path::absolute(&cwd).unwrap());
+        let mut long_header = SessionHeader::new("long-id");
+        long_header
+            .set_wire_field_value("cwd", Some(&std::path::absolute(&cwd).unwrap()))
+            .unwrap();
         long_header.metadata = Some(std::sync::Arc::from(
             serde_json::value::to_raw_value(&serde_json::json!({ "padding": "p".repeat(1024) }))
                 .unwrap(),
@@ -489,6 +573,70 @@ mod tests {
         assert!(matches!(
             repo.resolve_exact_id(&cwd, "long-id").unwrap(),
             ExactSessionIdResolution::Existing(metadata) if metadata.path == long_path
+        ));
+    }
+
+    #[test]
+    fn bucket_and_directory_allocation_and_lookup_isolate_sessions_and_reject_traversal() {
+        let directory = tempfile::tempdir().unwrap();
+        let sessions_root = directory.path().join("sessions");
+        let cwd = directory.path().join("repo");
+        let custom_dir = directory.path().join("custom-sessions");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let repo = JsonlSessionRepo::new(&sessions_root);
+
+        for invalid in ["", ".", "..", "a/b", "a\\b", "bad\0name"] {
+            assert!(repo.allocate_new_in_bucket(invalid, &cwd).is_err());
+            assert!(
+                repo.resolve_exact_id_in_bucket(invalid, &cwd, "sid")
+                    .is_err()
+            );
+        }
+
+        let bucket_target = repo
+            .allocate_new_in_bucket("--workspace-review--", &cwd)
+            .unwrap();
+        assert_eq!(
+            bucket_target.path.parent(),
+            Some(sessions_root.join("--workspace-review--").as_path())
+        );
+
+        let ExactSessionIdResolution::New { path: rev_path, .. } = repo
+            .resolve_exact_id_in_bucket("--workspace-review--", &cwd, "shared-id")
+            .unwrap()
+        else {
+            panic!("expected new session in review bucket");
+        };
+        assert_eq!(
+            rev_path.parent(),
+            Some(sessions_root.join("--workspace-review--").as_path())
+        );
+        std::fs::create_dir_all(rev_path.parent().unwrap()).unwrap();
+        drop(SessionStore::create(&rev_path, SessionHeader::new("shared-id")).unwrap());
+
+        assert!(matches!(
+            repo.resolve_exact_id_in_bucket("--workspace-review--", &cwd, "shared-id")
+                .unwrap(),
+            ExactSessionIdResolution::Existing(meta) if meta.path == rev_path
+        ));
+        assert!(matches!(
+            repo.resolve_exact_id_in_bucket("--workspace-impl--", &cwd, "shared-id")
+                .unwrap(),
+            ExactSessionIdResolution::New { path, .. }
+                if path.parent() == Some(sessions_root.join("--workspace-impl--").as_path())
+        ));
+
+        let custom_target = JsonlSessionRepo::allocate_new_in_directory(&custom_dir, &cwd).unwrap();
+        assert_eq!(custom_target.path.parent(), Some(custom_dir.as_path()));
+        std::fs::create_dir_all(&custom_dir).unwrap();
+        drop(
+            SessionStore::create(&custom_target.path, SessionHeader::new(&custom_target.id))
+                .unwrap(),
+        );
+        assert!(matches!(
+            JsonlSessionRepo::resolve_exact_id_in_directory(&custom_dir, &cwd, &custom_target.id)
+                .unwrap(),
+            ExactSessionIdResolution::Existing(meta) if meta.path == custom_target.path
         ));
     }
 }

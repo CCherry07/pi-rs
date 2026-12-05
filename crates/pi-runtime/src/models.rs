@@ -85,7 +85,6 @@ impl PiRuntime {
             .ok_or_else(|| RuntimeError::Provider(format!("Provider {provider} is unavailable")))?;
         let context = ProviderCallContext::new(
             runtime.generation(),
-            self.cwd(),
             provider,
             model_id,
             std::sync::Arc::clone(runtime.provider_plugins()),
@@ -138,7 +137,6 @@ impl PiRuntime {
             .ok_or_else(|| RuntimeError::Provider(format!("Provider {provider} is unavailable")))?;
         let context = ProviderCallContext::new(
             runtime.generation(),
-            self.cwd(),
             provider,
             model_id,
             std::sync::Arc::clone(runtime.provider_plugins()),

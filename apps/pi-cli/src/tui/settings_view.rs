@@ -6,9 +6,9 @@
 
 use pi_settings::{
     DefaultProjectTrust, DoubleEscapeActionSetting, FullscreenExitOutputSetting,
-    FullscreenScrollbarSetting, MermaidModeSetting, QueueModeSetting, QuietStartupSetting,
-    SettingsContext, SettingsManager, SettingsValues, TransportSetting, TreeFilterModeSetting,
-    TuiModeSetting, UiSettingUpdate,
+    FullscreenScrollbarSetting, MermaidModeSetting, PresentationDensitySetting,
+    PresentationIconSetSetting, QueueModeSetting, QuietStartupSetting, SettingsManager,
+    SettingsValues, TransportSetting, TreeFilterModeSetting, TuiModeSetting, UiSettingUpdate,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,6 +27,8 @@ pub(crate) enum SettingRowKind {
     QuietStartup,
     EditorPaddingX,
     OutputPad,
+    PresentationDensity,
+    PresentationIconSet,
     AutocompleteMaxVisible,
     ShowHardwareCursor,
     DoubleEscapeAction,
@@ -55,6 +57,8 @@ impl SettingRowKind {
         Self::QuietStartup,
         Self::EditorPaddingX,
         Self::OutputPad,
+        Self::PresentationDensity,
+        Self::PresentationIconSet,
         Self::AutocompleteMaxVisible,
         Self::ShowHardwareCursor,
         Self::DoubleEscapeAction,
@@ -83,6 +87,8 @@ impl SettingRowKind {
             Self::QuietStartup => "Quiet startup",
             Self::EditorPaddingX => "Editor padding",
             Self::OutputPad => "Output padding",
+            Self::PresentationDensity => "Card density",
+            Self::PresentationIconSet => "Card icons",
             Self::AutocompleteMaxVisible => "Autocomplete max items",
             Self::ShowHardwareCursor => "Hardware cursor",
             Self::DoubleEscapeAction => "Double-escape action",
@@ -120,6 +126,12 @@ impl SettingRowKind {
             Self::QuietStartup => "Suppress startup banner and/or loaded resource listing",
             Self::EditorPaddingX => "Horizontal padding inside the prompt editor (0-3)",
             Self::OutputPad => "Horizontal padding inside transcript cards (0 or 1)",
+            Self::PresentationDensity => {
+                "Transcript card spacing and preview limits (comfortable or compact)"
+            }
+            Self::PresentationIconSet => {
+                "Glyph style for card rails, spinners, and status icons (unicode or ascii)"
+            }
             Self::AutocompleteMaxVisible => {
                 "Maximum visible suggestions in autocomplete dropdown (3-20)"
             }
@@ -156,6 +168,10 @@ pub(crate) struct UiSettingsState {
     pub(crate) quiet_startup: QuietStartupSetting,
     pub(crate) editor_padding_x: u8,
     pub(crate) output_pad: u8,
+    pub(crate) presentation_density: PresentationDensitySetting,
+    pub(crate) presentation_icon_set: PresentationIconSetSetting,
+    pub(crate) tidy_enabled: bool,
+    pub(crate) tidy: pi_settings::TidySettings,
     pub(crate) autocomplete_max_visible: u8,
     pub(crate) show_hardware_cursor: Option<bool>,
     pub(crate) double_escape_action: DoubleEscapeActionSetting,
@@ -191,6 +207,10 @@ impl Default for UiSettingsState {
             quiet_startup: defaults.quiet_startup,
             editor_padding_x: defaults.editor_padding_x,
             output_pad: defaults.output_pad,
+            presentation_density: defaults.presentation_density,
+            presentation_icon_set: defaults.presentation_icon_set,
+            tidy_enabled: defaults.features.tidy,
+            tidy: defaults.tidy,
             autocomplete_max_visible: defaults.autocomplete_max_visible,
             show_hardware_cursor: defaults.show_hardware_cursor,
             double_escape_action: defaults.double_escape_action,
@@ -211,13 +231,28 @@ impl Default for UiSettingsState {
 }
 
 impl UiSettingsState {
+    #[cfg(test)]
     pub(crate) fn load(
         agent_dir: &std::path::Path,
         cwd: &std::path::Path,
         project_trusted: bool,
     ) -> Self {
-        let snapshot =
-            SettingsManager::new(agent_dir).load(&SettingsContext::new(cwd, project_trusted));
+        Self::load_with_preset(agent_dir, cwd, project_trusted, None)
+    }
+
+    pub(crate) fn load_with_preset(
+        agent_dir: &std::path::Path,
+        cwd: &std::path::Path,
+        project_trusted: bool,
+        workspace_preset: Option<&str>,
+    ) -> Self {
+        let context = pi_coding::workspace_settings_context(
+            agent_dir,
+            cwd,
+            workspace_preset,
+            project_trusted,
+        );
+        let snapshot = SettingsManager::new(agent_dir).load(&context);
         let eff = snapshot.effective();
         Self {
             theme_name: eff
@@ -237,6 +272,10 @@ impl UiSettingsState {
             quiet_startup: eff.quiet_startup,
             editor_padding_x: eff.editor_padding_x,
             output_pad: eff.output_pad,
+            presentation_density: eff.presentation_density,
+            presentation_icon_set: eff.presentation_icon_set,
+            tidy_enabled: eff.features.tidy,
+            tidy: eff.tidy.clone(),
             autocomplete_max_visible: eff.autocomplete_max_visible,
             show_hardware_cursor: eff.show_hardware_cursor,
             double_escape_action: eff.double_escape_action,
@@ -252,6 +291,21 @@ impl UiSettingsState {
             enabled_models: eff.enabled_models.clone(),
             extra_themes: eff.themes.clone(),
             project_trusted,
+        }
+    }
+
+    pub(crate) fn presentation_preferences(&self) -> pi_plugin::PresentationPreferences {
+        pi_plugin::PresentationPreferences {
+            density: match self.presentation_density {
+                PresentationDensitySetting::Comfortable => {
+                    pi_plugin::PresentationDensity::Comfortable
+                }
+                PresentationDensitySetting::Compact => pi_plugin::PresentationDensity::Compact,
+            },
+            icon_set: match self.presentation_icon_set {
+                PresentationIconSetSetting::Unicode => pi_plugin::PresentationIconSet::Unicode,
+                PresentationIconSetSetting::Ascii => pi_plugin::PresentationIconSet::Ascii,
+            },
         }
     }
 
@@ -284,6 +338,8 @@ impl UiSettingsState {
             SettingRowKind::QuietStartup => self.quiet_startup.label().to_string(),
             SettingRowKind::EditorPaddingX => self.editor_padding_x.to_string(),
             SettingRowKind::OutputPad => self.output_pad.to_string(),
+            SettingRowKind::PresentationDensity => self.presentation_density.as_str().to_string(),
+            SettingRowKind::PresentationIconSet => self.presentation_icon_set.as_str().to_string(),
             SettingRowKind::AutocompleteMaxVisible => self.autocomplete_max_visible.to_string(),
             SettingRowKind::ShowHardwareCursor => on_off(
                 self.show_hardware_cursor
@@ -383,6 +439,20 @@ impl UiSettingsState {
             SettingRowKind::OutputPad => {
                 self.output_pad = if self.output_pad == 0 { 1 } else { 0 };
                 UiSettingUpdate::OutputPad(self.output_pad)
+            }
+            SettingRowKind::PresentationDensity => {
+                self.presentation_density = match self.presentation_density {
+                    PresentationDensitySetting::Comfortable => PresentationDensitySetting::Compact,
+                    PresentationDensitySetting::Compact => PresentationDensitySetting::Comfortable,
+                };
+                UiSettingUpdate::PresentationDensity(self.presentation_density)
+            }
+            SettingRowKind::PresentationIconSet => {
+                self.presentation_icon_set = match self.presentation_icon_set {
+                    PresentationIconSetSetting::Unicode => PresentationIconSetSetting::Ascii,
+                    PresentationIconSetSetting::Ascii => PresentationIconSetSetting::Unicode,
+                };
+                UiSettingUpdate::PresentationIconSet(self.presentation_icon_set)
             }
             SettingRowKind::AutocompleteMaxVisible => {
                 self.autocomplete_max_visible = match self.autocomplete_max_visible {

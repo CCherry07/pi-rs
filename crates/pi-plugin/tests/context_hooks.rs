@@ -54,12 +54,7 @@ async fn context_shares_read_snapshots_and_only_replaces_after_a_successful_patc
     let (_, signal) = AbortHandle::new();
     let original = Message::User(UserMessage::text("original", 1));
     let output = driver
-        .context(
-            &RunId::new("run"),
-            std::path::Path::new("."),
-            &signal,
-            vec![original.clone()],
-        )
+        .context(&RunId::new("run"), &signal, vec![original.clone()])
         .await
         .unwrap();
     let events = events.lock().unwrap();

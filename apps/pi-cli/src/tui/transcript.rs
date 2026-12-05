@@ -402,6 +402,20 @@ pub(in crate::tui) fn push_history_message(
                     .unwrap_or(false),
             },
         });
+    } else if message.role() == "custom"
+        && let Some(raw) = message.as_custom()
+        && let Ok(custom) = serde_json::from_str::<pi_core::CustomMessage>(raw.get())
+        && custom.display
+    {
+        transcript.push(TranscriptItem::Custom {
+            entry: serde_json::to_value(&custom).unwrap_or_default(),
+            message: true,
+            fallback: format!(
+                "[{}]\n{}",
+                custom.custom_type,
+                custom_content_text(&custom.content)
+            ),
+        });
     }
 }
 

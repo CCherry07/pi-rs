@@ -496,11 +496,11 @@ fn has_read(
     review.has_read(|name, args| {
         if matches!(name, "read" | "read_file") {
             return args.get("path").and_then(Value::as_str).is_some_and(|p| {
-                context
-                    .cwd()
-                    .join(p)
-                    .canonicalize()
-                    .is_ok_and(|read| target.canonicalize().is_ok_and(|target| read == target))
+                pi_workspace::CodingContextExt::cwd(context).is_some_and(|cwd| {
+                    cwd.join(p)
+                        .canonicalize()
+                        .is_ok_and(|read| target.canonicalize().is_ok_and(|target| read == target))
+                })
             });
         }
         if name == "skill_view"

@@ -119,12 +119,11 @@ async fn threshold_compaction_between_tool_turns_resumes_with_composed_turn_cont
     let runtime = PiRuntime::builder()
         .plugin(TestToolsPlugin::new())
         .plugin(DeterministicCompaction)
-        .provider_plugin(provider_plugin)
+        .provider(provider_plugin)
         .agent_options(AgentOptions {
             provider_id: ProviderId::new("scripted"),
             model_id: ModelId::new("test"),
             active_tools: vec!["echo".to_string()],
-            cwd: directory.path().to_path_buf(),
             turn_control: prior_turn_control,
             ..AgentOptions::default()
         })
@@ -194,12 +193,11 @@ async fn failed_in_run_compaction_is_best_effort_and_does_not_stop_the_agent() {
     let provider = provider_plugin.provider();
     let runtime = PiRuntime::builder()
         .plugin(TestToolsPlugin::new())
-        .provider_plugin(provider_plugin)
+        .provider(provider_plugin)
         .agent_options(AgentOptions {
             provider_id: ProviderId::new("scripted"),
             model_id: ModelId::new("test"),
             active_tools: vec!["echo".to_string()],
-            cwd: directory.path().to_path_buf(),
             ..AgentOptions::default()
         })
         .system_prompt(generic_system_prompt())
@@ -278,12 +276,11 @@ async fn permanent_turn_control_does_not_keep_a_dropped_session_alive() {
     }));
     let runtime = PiRuntime::builder()
         .plugin(TestToolsPlugin::new())
-        .provider_plugin(provider_plugin)
+        .provider(provider_plugin)
         .agent_options(AgentOptions {
             provider_id: ProviderId::new("scripted"),
             model_id: ModelId::new("test"),
             active_tools: vec!["echo".to_string()],
-            cwd: directory.path().to_path_buf(),
             turn_control: base_control,
             ..AgentOptions::default()
         })
@@ -313,7 +310,7 @@ async fn permanent_turn_control_does_not_keep_a_dropped_session_alive() {
 }
 
 fn generic_system_prompt() -> SystemPrompt {
-    SystemPrompt::dynamic(|_: &pi_core::WorkspaceSnapshot| {
+    SystemPrompt::dynamic(|_: &pi_core::Environment| {
         Ok(pi_runtime::PreparedSystemPrompt::new(
             |_: pi_runtime::PromptContext<'_>| {
                 Ok(pi_runtime::PromptOutput::new(

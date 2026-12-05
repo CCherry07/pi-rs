@@ -114,7 +114,7 @@ fn prepare_target(
         builder = builder.js_plugin_host(host);
     }
     let host = builder.build().map_err(EvalError::Runtime)?;
-    let mut target = PreparedEvalTarget::new(host.session_manager(), provider, model);
+    let mut target = PreparedEvalTarget::new(host.sessions().clone(), provider, model);
     target.template_bindings = BTreeMap::from([
         (
             "workspace".to_string(),

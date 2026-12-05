@@ -1097,3 +1097,125 @@ fn ime_hardware_cursor_parks_at_composer_and_extension_inputs_after_always_updat
     assert_eq!(areas.ime_cursor, None);
     assert!(!terminal.backend().cursor_visible());
 }
+
+#[test]
+fn deleting_wide_cjk_in_custom_editor_emits_unreversed_trailing_cell_for_xtermjs() {
+    use pi_plugin::{
+        UiNode, UiNodeKind, UiRegion, UiRegionPlacement, UiSurfaceFrame, UiSurfaceSnapshot,
+    };
+
+    #[derive(Clone, Default)]
+    struct SharedBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl io::Write for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut app = demo_app();
+    app.queue = QueueSnapshot::default();
+    let palette = UiPalette::from_background(Some(RgbColor::new(25, 26, 27)));
+
+    let sink = SharedBuf::default();
+    let mut ansi_terminal = Terminal::with_options(
+        CrosstermBackend::new(sink.clone()),
+        TerminalOptions {
+            viewport: Viewport::Fixed(Rect::new(0, 0, 80, 20)),
+        },
+    )
+    .unwrap();
+
+    let push_editor = |app: &mut App, revision: u64, draft: &str, cursor_col: u16| {
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        app.extension_surface.exchange(
+            UiSurfaceFrame {
+                owner: "starline".into(),
+                revision,
+                regions: vec![UiRegion {
+                    id: "editor".into(),
+                    placement: UiRegionPlacement::Editor,
+                    root: UiNode {
+                        id: "slot-content".into(),
+                        kind: UiNodeKind::Custom {
+                            lines: vec![
+                                "──────────".into(),
+                                "│ ".into(),
+                                format!("│ {draft}\x1b[7m \x1b[27m"),
+                                "│ ".into(),
+                                "──────────".into(),
+                            ],
+                            interactive: true,
+                            mouse: true,
+                            instance_id: "starline-editor".into(),
+                            key_release: false,
+                            cursor: Some((2, cursor_col)),
+                        },
+                    },
+                    overlay: None,
+                }],
+                ..UiSurfaceFrame::default()
+            },
+            tx,
+            &UiSurfaceSnapshot {
+                columns: 80,
+                rows: 20,
+                ..UiSurfaceSnapshot::default()
+            },
+        );
+    };
+
+    // Frame 1: 4 wide CJK characters ("你好世界") occupying columns 2..10, REVERSED cursor at col 10.
+    push_editor(&mut app, 1, "你好世界", 10);
+    app.extension_surface.begin_frame();
+    ansi_terminal
+        .draw(|frame| {
+            let _ = draw_with_areas_and_cursor_mode(frame, &app, palette, false);
+        })
+        .unwrap();
+
+    // Frame 2: Backspace deletes "界" (cols 8..9), moving REVERSED cursor onto col 8.
+    // In xterm.js (VS Code), writing SGR 7 " " onto col 8 splits "界" and paints col 9 with SGR 7
+    // unless col 9 is explicitly redrawn with SGR 27 ("NoReverse") + space right after col 8.
+    sink.0.lock().unwrap().clear();
+    push_editor(&mut app, 2, "你好世", 8);
+    app.extension_surface.begin_frame();
+    ansi_terminal
+        .draw(|frame| {
+            let _ = draw_with_areas_and_cursor_mode(frame, &app, palette, false);
+        })
+        .unwrap();
+    let frame2_ansi = String::from_utf8_lossy(&sink.0.lock().unwrap()).into_owned();
+    assert!(
+        frame2_ansi.contains("\x1b[7m \x1b[27m ")
+            || frame2_ansi.contains("\x1b[7m \x1b[27m\x1b[39m\x1b[49m ")
+            || frame2_ansi.contains("\x1b[7m \x1b[27m\x1b[0m "),
+        "expected un-reversed space immediately after REVERSED cursor to clear xterm.js split CJK trailing cell; got: {frame2_ansi:?}"
+    );
+
+    // Also prove guard_styled_wide_glyph_trailing_cells protects non-composer areas (e.g. overlays):
+    // replacing normal wide "界" (cols 4..5) with REVERSED " " at col 4 must yield col 5 in Buffer::diff.
+    let area = Rect::new(0, 0, 12, 1);
+    let mut prev = ratatui::buffer::Buffer::empty(area);
+    prev.set_string(4, 0, "界", Style::default());
+    let mut next = ratatui::buffer::Buffer::empty(area);
+    next[(4, 0)]
+        .set_symbol(" ")
+        .set_style(Style::default().add_modifier(Modifier::REVERSED));
+    // Without the guard, ratatui-core 0.1.2 omits col 5 because prev[5] == next[5].
+    let raw_diff_cols: Vec<u16> = prev.diff(&next).into_iter().map(|(x, _, _)| x).collect();
+    assert_eq!(raw_diff_cols, vec![4]);
+    view::guard_styled_wide_glyph_trailing_cells(&mut next);
+    let guarded_diff: Vec<(u16, Modifier)> = prev
+        .diff(&next)
+        .into_iter()
+        .map(|(x, _, cell)| (x, cell.modifier))
+        .collect();
+    assert_eq!(
+        guarded_diff,
+        vec![(4, Modifier::REVERSED), (5, Modifier::empty())]
+    );
+}

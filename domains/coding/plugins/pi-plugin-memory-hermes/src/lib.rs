@@ -13,6 +13,7 @@ mod database;
 mod execution;
 mod flush;
 mod preparation;
+mod presentation;
 mod project;
 mod review_plugin;
 mod skill_review;
@@ -38,6 +39,7 @@ use pi_session::{
     SessionBeforeCompactEvent, SessionPluginContext, SessionShutdownEvent, SessionShutdownReason,
     SessionStartEvent,
 };
+use pi_workspace::CodingContextExt;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
@@ -47,6 +49,7 @@ use crate::execution::{HermesRunLease, HermesRunState, HermesRuns};
 use crate::store::HermesMemoryStore;
 
 pub use preparation::HermesMemoryOptions;
+pub use presentation::HermesMemoryPresenter;
 
 pub const HERMES_MEMORY_PLUGIN_ID: &str = "memory-hermes";
 
@@ -171,11 +174,14 @@ impl Plugin for HermesMemoryPlugin {
         context: AgentPluginContext,
         _: AgentStartEvent,
     ) -> Result<(), PluginError> {
+        let cwd = context
+            .require_cwd()
+            .map_err(|error| hook_error(self, "agent_start", error))?;
         let activity = if context.session.execution_origin().ok()
             == Some(pi_plugin::SessionExecutionOrigin::User)
         {
             self.store
-                .curator_targets(context.cwd())
+                .curator_targets(&cwd)
                 .into_iter()
                 .filter(|target| target.root.exists())
                 .filter_map(|target| curator::metadata::ActivityLease::acquire(&target.root).ok())
@@ -209,8 +215,10 @@ impl Plugin for HermesMemoryPlugin {
         context: AgentPluginContext,
         _: AgentEndEvent,
     ) -> Result<(), PluginError> {
-        for target in self.store.curator_targets(context.cwd()) {
-            curator::runtime::observe_foreground(&target.root, &context);
+        if let Some(cwd) = context.cwd() {
+            for target in self.store.curator_targets(&cwd) {
+                curator::runtime::observe_foreground(&target.root, &context);
+            }
         }
         self.foreground_runs
             .lock()
@@ -241,11 +249,14 @@ impl Plugin for HermesMemoryPlugin {
         {
             worker.cancel_run();
         }
-        for target in self.store.curator_targets(context.cwd()) {
+        let cwd = context
+            .require_cwd()
+            .map_err(|error| hook_error(self, "before_agent_start", error))?;
+        for target in self.store.curator_targets(&cwd) {
             curator::runtime::observe_foreground(&target.root, &context);
         }
         self.store
-            .bind_project(context.cwd())
+            .bind_project(&cwd)
             .map_err(|error| hook_error(self, "before_agent_start", error))?;
         let prompt_contributions = self.store.global_context_contributions();
         let mut addition = prompt_contributions
@@ -300,12 +311,13 @@ impl Plugin for HermesMemoryPlugin {
             .map_err(|error| PluginError::Failure(error.to_string()))?;
         if !event.result.is_error
             && matches!(event.tool_call.name.as_str(), "read" | "read_file")
+            && let Some(cwd) = context.cwd()
             && let Some(path) = validated_args
                 .get("path")
                 .and_then(serde_json::Value::as_str)
-            && let Ok(path) = pi_tool_support::resolve_read_path(context.cwd(), path)
+            && let Ok(path) = pi_tool_support::resolve_read_path(&cwd, path)
         {
-            for target in self.store.curator_targets(context.cwd()) {
+            for target in self.store.curator_targets(&cwd) {
                 curator::observe_read(&target.root, &path);
             }
         }
@@ -453,9 +465,10 @@ impl Plugin for HermesMemoryPlugin {
         {
             let _ = context.ui.notify(NoticeLevel::Warning, warning);
         }
-        self.store
-            .start_session(&context.identity().cwd)
-            .map_err(session_error)?;
+        let cwd = context
+            .require_cwd()
+            .map_err(|error| PluginError::Failure(error.to_string()))?;
+        self.store.start_session(&cwd).map_err(session_error)?;
         if self.config.curator.enabled
             && context.session.execution_origin()? == pi_plugin::SessionExecutionOrigin::User
         {
@@ -465,7 +478,7 @@ impl Plugin for HermesMemoryPlugin {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if worker.is_none() {
                 *worker = Some(curator::start_worker(
-                    self.store.curator_targets(&context.identity().cwd),
+                    self.store.curator_targets(&cwd),
                     self.config.clone(),
                     self.runs.clone(),
                     context.clone(),

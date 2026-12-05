@@ -64,7 +64,7 @@ impl Plugin for PauseInput {
     }
 }
 fn manager(control: Arc<Control>) -> MultiSessionManager {
-    MultiSessionManager::new(move |request: SessionGenerationRequest| {
+    MultiSessionManager::new(move |_request: SessionGenerationRequest| {
         let control = control.clone();
         async move {
             let index = control.builds.fetch_add(1, Ordering::SeqCst);
@@ -77,12 +77,11 @@ fn manager(control: Arc<Control>) -> MultiSessionManager {
             );
             control.providers.lock().unwrap().push(provider.provider());
             let runtime = PiRuntime::builder()
-                .provider_plugin(provider)
+                .provider(provider)
                 .plugin(PauseInput(control.clone()))
                 .agent_options(AgentOptions {
                     provider_id: ProviderId::new("scripted"),
                     model_id: ModelId::new("test"),
-                    cwd: request.cwd,
                     ..AgentOptions::default()
                 })
                 .build()?;
@@ -114,7 +113,7 @@ async fn abort_while_preparing_a_refresh_never_submits_the_cancelled_input() {
     let control = Arc::new(Control::default());
     let manager = manager(control.clone());
     let session = manager
-        .create_session(CreateSessionOptions::new(directory.path(), &path))
+        .create_session(CreateSessionOptions::jsonl(&path))
         .await
         .unwrap();
     control.revision.store(1, Ordering::SeqCst);
@@ -155,8 +154,7 @@ async fn concurrent_submitters_share_one_fresh_candidate_and_are_each_admitted_o
     let control = Arc::new(Control::default());
     let manager = manager(control.clone());
     let session = manager
-        .create_session(CreateSessionOptions::new(
-            directory.path(),
+        .create_session(CreateSessionOptions::jsonl(
             directory.path().join("draft.jsonl"),
         ))
         .await
@@ -197,8 +195,7 @@ async fn a_waiting_submission_rechecks_freshness_after_the_active_input_without_
     let control = Arc::new(Control::default());
     let manager = manager(control.clone());
     let session = manager
-        .create_session(CreateSessionOptions::new(
-            directory.path(),
+        .create_session(CreateSessionOptions::jsonl(
             directory.path().join("draft.jsonl"),
         ))
         .await
@@ -240,8 +237,7 @@ async fn queued_inputs_keep_their_order_across_freshness_replacement() {
     let control = Arc::new(Control::default());
     let manager = manager(control.clone());
     let session = manager
-        .create_session(CreateSessionOptions::new(
-            directory.path(),
+        .create_session(CreateSessionOptions::jsonl(
             directory.path().join("draft.jsonl"),
         ))
         .await

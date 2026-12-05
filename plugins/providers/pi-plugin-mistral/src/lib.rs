@@ -13,16 +13,18 @@ use async_stream::stream;
 use async_trait::async_trait;
 use futures::StreamExt;
 use pi_core::{
-    AbortSignal, ContentBlock, Message, ModelInput, PluginId, ProviderId, ResponseMetadata,
-    ResponseMetadataPatch, StopReason, StreamEvent, ThinkingLevel, ToolCallId, Usage,
+    AbortSignal, ContentBlock, Environment, Message, ModelInput, PluginId, ProviderId,
+    ResponseMetadata, ResponseMetadataPatch, StopReason, StreamEvent, ThinkingLevel, ToolCallId,
+    Usage,
 };
 use pi_plugin::{
-    Provider, ProviderAvailability, ProviderCallContext, ProviderError, ProviderPlugin,
-    ProviderRegisterContext, ProviderRequest, ProviderStream,
+    CacheRetention, Provider, ProviderAvailability, ProviderCallContext, ProviderError,
+    ProviderPlugin, ProviderRegisterContext, ProviderRequest, ProviderStream,
 };
 use pi_provider::{
-    HttpTransport, ReqwestTransport, SseDecoder, TransportError, insert_header,
-    post_json_with_provider_hooks, read_error_response,
+    HttpTransport, ReqwestTransport, SseDecoder, TransformTarget, TransportError, insert_header,
+    post_json_with_provider_hooks, read_error_response, resolve_cache_retention,
+    transform_messages,
 };
 use pi_utils::time::unix_timestamp_ms as now_ms;
 use serde_json::{Value, json};
@@ -79,14 +81,14 @@ impl MistralPlugin {
     }
 
     pub fn from_stored(api_key: Option<String>) -> Result<Self, ProviderError> {
-        Self::new(std::env::var("MISTRAL_API_KEY").ok().or(api_key))
+        Self::new(env("MISTRAL_API_KEY").or(api_key))
     }
 
     pub fn from_stored_with_transport(
         api_key: Option<String>,
         transport: Arc<dyn HttpTransport>,
     ) -> Result<Self, ProviderError> {
-        Self::new_with_transport(std::env::var("MISTRAL_API_KEY").ok().or(api_key), transport)
+        Self::new_with_transport(env("MISTRAL_API_KEY").or(api_key), transport)
     }
 
     pub fn new(api_key: Option<String>) -> Result<Self, ProviderError> {
@@ -188,7 +190,11 @@ impl MistralCompatibleProvider {
         Ok(Self { config, transport })
     }
 
-    fn headers(&self, request: &ProviderRequest) -> BTreeMap<String, String> {
+    fn headers(
+        &self,
+        request: &ProviderRequest,
+        env: Option<&Environment>,
+    ) -> BTreeMap<String, String> {
         let mut headers = self.config.headers.clone();
         insert_header(&mut headers, "Accept", "text/event-stream");
         insert_header(&mut headers, "Content-Type", "application/json");
@@ -196,7 +202,11 @@ impl MistralCompatibleProvider {
         if let Some(api_key) = &self.config.api_key {
             insert_header(&mut headers, "Authorization", format!("Bearer {api_key}"));
         }
-        if let Some(session_id) = &request.session_id
+        if resolve_cache_retention(request.cache_retention, env) != CacheRetention::None
+            && let Some(session_id) = request
+                .session_id
+                .as_deref()
+                .filter(|value| !value.is_empty())
             && !contains_header(&headers, "x-affinity")
             && !contains_header(&request.headers, "x-affinity")
         {
@@ -243,8 +253,8 @@ impl Provider for MistralCompatibleProvider {
             .and_then(|model| model.base_url.as_deref())
             .map(mistral_endpoint)
             .unwrap_or_else(|| mistral_endpoint(&self.config.base_url));
-        let headers = self.headers(&request);
-        let body = request_body(&request)?;
+        let headers = self.headers(&request, Some(context.env()));
+        let body = request_body_with_env(&request, Some(context.env()))?;
         let payload =
             raw_payload_adapter::build_request(serde_json::to_vec(&body).map_err(|error| {
                 ProviderError::Failure(format!("failed to encode Mistral request: {error}"))
@@ -287,18 +297,76 @@ impl Provider for MistralCompatibleProvider {
 }
 
 pub fn request_body(request: &ProviderRequest) -> Result<Value, ProviderError> {
+    request_body_with_env(request, None)
+}
+
+fn supports_mid_convo_system_messages(request: &ProviderRequest) -> bool {
+    request
+        .model_spec
+        .as_ref()
+        .and_then(|model| model.compat.as_ref())
+        .and_then(|compat| serde_json::from_str::<Value>(compat.get()).ok())
+        .and_then(|compat| compat["supportsMidConvoSystemMessages"].as_bool())
+        .unwrap_or(false)
+}
+
+pub(crate) fn request_body_with_env(
+    request: &ProviderRequest,
+    env: Option<&Environment>,
+) -> Result<Value, ProviderError> {
     let supports_images = request
         .model_spec
         .as_ref()
         .is_some_and(|model| model.input.contains(&ModelInput::Image));
+    let mid_convo_system = supports_mid_convo_system_messages(request);
     let mut normalizer = ToolCallIdNormalizer::default();
+    let target_provider = request
+        .model_spec
+        .as_ref()
+        .map_or(MISTRAL_PROVIDER_ID, |model| model.provider.as_str());
+    let target = TransformTarget::from_request(
+        target_provider,
+        MISTRAL_CONVERSATIONS_API,
+        &request.model,
+        request.model_spec.as_ref(),
+    );
+    let transformed = transform_messages(
+        &request.messages,
+        target,
+        Some(|id: &str, _: &pi_core::AssistantMessage| normalizer.normalize(id)),
+    );
     let mut messages = Vec::new();
-    let system_prompt = pi_core::SystemMessage::fold(&request.system_prompt, &request.messages);
-    if !system_prompt.is_empty() {
-        messages.push(json!({"role": "system", "content": system_prompt}));
+    let leading_is_system = matches!(transformed.first(), Some(Message::System(_)));
+    if mid_convo_system {
+        let mut parts = Vec::new();
+        if !request.system_prompt.is_empty() {
+            parts.push(request.system_prompt.clone());
+        }
+        if let Some(Message::System(head)) = transformed.first() {
+            let rendered = head.render();
+            if !rendered.is_empty() {
+                parts.push(rendered);
+            }
+        }
+        let leading = parts.join("\n\n");
+        if !leading.is_empty() {
+            messages.push(json!({"role": "system", "content": leading}));
+        }
+    } else {
+        let system_prompt = pi_core::SystemMessage::fold(&request.system_prompt, &request.messages);
+        if !system_prompt.is_empty() {
+            messages.push(json!({"role": "system", "content": system_prompt}));
+        }
     }
-    for message in &request.messages {
-        if let Some(message) = project_message(message, supports_images, &mut normalizer) {
+    let body_slice = if mid_convo_system && leading_is_system {
+        &transformed[1..]
+    } else {
+        &transformed[..]
+    };
+    for message in body_slice {
+        if let Some(message) =
+            project_message(message, supports_images, mid_convo_system, &mut normalizer)
+        {
             messages.push(message);
         }
     }
@@ -315,39 +383,64 @@ pub fn request_body(request: &ProviderRequest) -> Result<Value, ProviderError> {
             .and_then(|compat| serde_json::from_str::<Value>(compat.get()).ok())
             .and_then(|compat| compat["supportsStrictMode"].as_bool())
             .unwrap_or(false);
-        payload["tools"]=Value::Array(request.tools.iter().map(|tool|{
-            let strict=pi_provider::resolve_json_schema_sampling(tool,supports).map_err(ProviderError::Protocol)?;
-            let parameters: Value=serde_json::from_str(tool.parameters.get()).map_err(|error|ProviderError::Protocol(error.to_string()))?;
-            Ok(json!({"type":"function","function":{"name":tool.name,"description":tool.description,"parameters":strict.as_ref().unwrap_or(&parameters),"strict":strict.is_some()}}))
-        }).collect::<Result<Vec<_>,ProviderError>>()?);
+        payload["tools"] = Value::Array(
+            request
+                .tools
+                .iter()
+                .map(|tool| {
+                    let strict = pi_provider::resolve_json_schema_sampling(tool, supports)
+                        .map_err(ProviderError::Protocol)?;
+                    let parameters: Value = serde_json::from_str(tool.parameters.get())
+                        .map_err(|error| ProviderError::Protocol(error.to_string()))?;
+                    Ok(json!({
+                        "type": "function",
+                        "function": {
+                            "name": tool.name,
+                            "description": tool.description,
+                            "parameters": strict.as_ref().unwrap_or(&parameters),
+                            "strict": strict.is_some()
+                        }
+                    }))
+                })
+                .collect::<Result<Vec<_>, ProviderError>>()?,
+        );
     }
     if let Some(max_tokens) = request.max_output_tokens {
         payload["max_tokens"] = json!(max_tokens);
     }
-    if request.cache_retention != Some(pi_plugin::CacheRetention::None)
-        && let Some(session_id) = &request.session_id
+    if resolve_cache_retention(request.cache_retention, env) != CacheRetention::None
+        && let Some(session_id) = request
+            .session_id
+            .as_deref()
+            .filter(|value| !value.is_empty())
     {
-        payload["prompt_cache_key"] = Value::String(session_id.clone());
+        payload["prompt_cache_key"] = Value::String(session_id.to_string());
     }
-    if request
-        .model_spec
-        .as_ref()
-        .is_some_and(|model| model.reasoning)
-        && request.thinking_level != ThinkingLevel::Off
-    {
-        if uses_reasoning_effort(request.model.as_str()) {
-            let effort = request
-                .model_spec
-                .as_ref()
-                .and_then(|model| {
+    if let Some(model) = request.model_spec.as_ref().filter(|model| model.reasoning) {
+        let clamped = model.clamp_thinking_level(request.thinking_level);
+        if !model.thinking_level_map.is_empty() {
+            // Models with a thinking level map use `reasoning_effort` (including "off" -> "none").
+            let effort = if clamped == ThinkingLevel::Off {
+                model
+                    .thinking_level_map
+                    .get("off")
+                    .and_then(|value| value.as_deref())
+                    .map(str::to_string)
+            } else {
+                Some(
                     model
                         .thinking_level_map
-                        .get(request.thinking_level.as_str())
-                })
-                .and_then(Clone::clone)
-                .unwrap_or_else(|| "high".to_string());
-            payload["reasoning_effort"] = Value::String(effort);
-        } else {
+                        .get(clamped.as_str())
+                        .and_then(|value| value.as_deref())
+                        .unwrap_or("high")
+                        .to_string(),
+                )
+            };
+            if let Some(effort) = effort {
+                payload["reasoning_effort"] = Value::String(effort);
+            }
+        } else if clamped != ThinkingLevel::Off {
+            // Reasoning models without a thinkingLevelMap use `prompt_mode: "reasoning"`.
             payload["prompt_mode"] = Value::String("reasoning".to_string());
         }
     }
@@ -366,10 +459,17 @@ pub fn request_body(request: &ProviderRequest) -> Result<Value, ProviderError> {
 fn project_message(
     message: &Message,
     supports_images: bool,
+    mid_convo_system: bool,
     normalizer: &mut ToolCallIdNormalizer,
 ) -> Option<Value> {
     match message {
-        Message::System(_) => None,
+        Message::System(system) => {
+            if !mid_convo_system {
+                return None;
+            }
+            let rendered = system.render();
+            (!rendered.is_empty()).then(|| json!({"role": "system", "content": rendered}))
+        }
         Message::User(message) => project_user_blocks(&message.content, supports_images),
         Message::Custom(message) => {
             project_user_blocks(&message.content.clone().into_blocks(), supports_images)
@@ -500,13 +600,6 @@ fn tool_result_text(message: &pi_core::ToolResultMessage, supports_images: bool)
         (false, _, true) => "[tool error] (no tool output)".to_string(),
         (false, _, false) => "(no tool output)".to_string(),
     }
-}
-
-fn uses_reasoning_effort(model: &str) -> bool {
-    matches!(
-        model,
-        "mistral-small-2603" | "mistral-small-latest" | "mistral-medium-3.5"
-    )
 }
 
 fn mistral_endpoint(base: &str) -> String {
@@ -820,7 +913,9 @@ impl MistralStreamState {
         }
         let mut events = Vec::new();
         self.close_active(&mut events);
-        for (_, index) in self.tools.drain() {
+        let mut tool_indices: Vec<usize> = self.tools.drain().map(|(_, index)| index).collect();
+        tool_indices.sort_unstable();
+        for index in tool_indices {
             events.push(StreamEvent::ToolCallEnd {
                 content_index: index,
                 thought_signature: None,
@@ -840,6 +935,7 @@ fn parse_usage(value: &Value) -> Usage {
         .and_then(Value::as_u64)
         .unwrap_or(0);
     let cache_read = [
+        "/promptTokensDetails/cachedTokens",
         "/prompt_tokens_details/cached_tokens",
         "/promptTokenDetails/cachedTokens",
         "/prompt_token_details/cached_tokens",
@@ -861,6 +957,7 @@ fn parse_usage(value: &Value) -> Usage {
         cache_write: 0,
         cache_write_1h: None,
         reasoning: None,
+        image_output: None,
         total_tokens: value
             .get("total_tokens")
             .and_then(Value::as_u64)
@@ -948,6 +1045,12 @@ fn base36(mut value: u32) -> String {
 
 fn contains_header(headers: &BTreeMap<String, String>, target: &str) -> bool {
     headers.keys().any(|name| name.eq_ignore_ascii_case(target))
+}
+
+fn env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
 }
 
 fn map_transport_error(error: TransportError) -> ProviderError {
@@ -1079,6 +1182,9 @@ mod tests {
             headers: BTreeMap::new(),
             sampling_params: BTreeMap::new(),
             session_id: Some("session-1".to_string()),
+            service_tier: None,
+            thinking_display: None,
+            metadata_user_id: None,
         }
     }
 
@@ -1163,15 +1269,55 @@ mod tests {
 
     #[test]
     fn reasoning_payload_uses_model_specific_mistral_controls() {
-        let prompt_mode = request_body(&request("magistral-medium-latest")).unwrap();
+        // Model without thinkingLevelMap uses prompt_mode: "reasoning"
+        let prompt_mode = request_body(&request("magistral-legacy")).unwrap();
         assert_eq!(prompt_mode["prompt_mode"], "reasoning");
         assert_eq!(prompt_mode["prompt_cache_key"], "session-1");
         assert_eq!(prompt_mode["max_tokens"], 1234);
         assert_eq!(prompt_mode["tools"][0]["function"]["strict"], false);
 
-        let effort = request_body(&request("mistral-small-latest")).unwrap();
+        // Catalog models with thinkingLevelMap use reasoning_effort (including "off" -> "none")
+        let mut req_map = request("mistral-small-latest");
+        req_map.model_spec = mistral_models()
+            .into_iter()
+            .find(|m| m.id.as_str() == "mistral-small-latest");
+        let effort = request_body(&req_map).unwrap();
         assert_eq!(effort["reasoning_effort"], "high");
         assert!(effort.get("prompt_mode").is_none());
+
+        req_map.thinking_level = ThinkingLevel::Off;
+        let off_effort = request_body(&req_map).unwrap();
+        assert_eq!(off_effort["reasoning_effort"], "none");
+
+        // Mid-conversation system messages preserved when supportsMidConvoSystemMessages is true
+        let mut mid = request("mistral-medium-latest");
+        mid.model_spec.as_mut().unwrap().compat =
+            Some(raw(json!({"supportsMidConvoSystemMessages": true})));
+        mid.messages = vec![
+            Message::User(pi_core::UserMessage::text("turn 1", 1)),
+            Message::System(pi_core::SystemMessage {
+                content: vec![ContentBlock::Text(pi_core::TextContent::new("mid notice"))],
+                sections: Vec::new(),
+                tools_added: None,
+                tools_removed: None,
+                timestamp_ms: 2,
+            }),
+            Message::User(pi_core::UserMessage::text("turn 2", 3)),
+        ];
+        let mid_body = request_body(&mid).unwrap();
+        let msgs = mid_body["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 4);
+        assert_eq!(msgs[2]["role"], "system");
+        assert_eq!(msgs[2]["content"], "mid notice");
+
+        // promptTokensDetails.cachedTokens is parsed
+        let parsed = parse_usage(&json!({
+            "prompt_tokens": 20,
+            "completion_tokens": 5,
+            "promptTokensDetails": {"cachedTokens": 8}
+        }));
+        assert_eq!(parsed.input, 12);
+        assert_eq!(parsed.cache_read, 8);
     }
 
     #[tokio::test]
@@ -1192,14 +1338,16 @@ mod tests {
             }),
         )
         .unwrap();
-        let request = request("mistral-small-latest");
+        let mut request = request("mistral-small-latest");
+        request.model_spec = mistral_models()
+            .into_iter()
+            .find(|m| m.id.as_str() == "mistral-small-latest");
         let (abort, signal) = AbortHandle::new();
         drop(abort);
         let events = provider
             .stream(
                 request,
                 ProviderCallContext::without_plugins(
-                    ".",
                     ProviderId::new(MISTRAL_PROVIDER_ID),
                     ModelId::new("mistral-small-latest"),
                 ),

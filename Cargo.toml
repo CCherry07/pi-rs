@@ -14,6 +14,8 @@ members = [
     "crates/pi-session",
     "crates/pi-shell",
     "domains/coding/settings",
+    "domains/coding/workspace",
+    "domains/coding/tool-support",
     "domains/coding",
     "domains/coding/eval",
     "examples/order-agent",
@@ -35,6 +37,7 @@ members = [
     "plugins/features/pi-plugin-prompts",
     "plugins/features/pi-plugin-skills",
     "plugins/features/pi-plugin-subagents",
+    "plugins/features/pi-plugin-tidy",
     "plugins/providers/pi-plugin-models",
     "plugins/providers/pi-provider-catalog",
     "plugins/providers/pi-plugin-gateways",
@@ -47,7 +50,6 @@ members = [
     "plugins/providers/pi-plugin-openrouter",
     "plugins/providers/pi-plugin-copilot",
     "plugins/providers/pi-plugin-bedrock",
-    "crates/pi-tool-support",
     "domains/coding/plugins/pi-plugin-workspace",
     "domains/coding/plugins/pi-plugin-codemode",
     "domains/coding/plugins/pi-plugin-session-transfer",
@@ -109,6 +111,7 @@ pi-utils = { path = "crates/pi-utils" }
 pi-session = { path = "crates/pi-session" }
 pi-shell = { path = "crates/pi-shell" }
 pi-settings = { path = "domains/coding/settings" }
+pi-workspace = { path = "domains/coding/workspace" }
 pi-coding = { path = "domains/coding" }
 pi-coding-eval = { path = "domains/coding/eval" }
 pi-plugin-macros = { path = "crates/pi-plugin-macros" }
@@ -127,6 +130,7 @@ pi-plugin-tool-search = { path = "plugins/features/pi-plugin-tool-search" }
 pi-plugin-prompts = { path = "plugins/features/pi-plugin-prompts" }
 pi-plugin-skills = { path = "plugins/features/pi-plugin-skills" }
 pi-plugin-subagents = { path = "plugins/features/pi-plugin-subagents" }
+pi-plugin-tidy = { path = "plugins/features/pi-plugin-tidy" }
 pi-plugin-gateways = { path = "plugins/providers/pi-plugin-gateways" }
 pi-plugin-models = { path = "plugins/providers/pi-plugin-models" }
 pi-provider-catalog = { path = "plugins/providers/pi-provider-catalog" }
@@ -139,7 +143,7 @@ pi-plugin-azure-openai = { path = "plugins/providers/pi-plugin-azure-openai" }
 pi-plugin-openrouter = { path = "plugins/providers/pi-plugin-openrouter" }
 pi-plugin-copilot = { path = "plugins/providers/pi-plugin-copilot" }
 pi-plugin-bedrock = { path = "plugins/providers/pi-plugin-bedrock" }
-pi-tool-support = { path = "crates/pi-tool-support" }
+pi-tool-support = { path = "domains/coding/tool-support" }
 pi-plugin-workspace = { path = "domains/coding/plugins/pi-plugin-workspace" }
 pi-plugin-codemode = { path = "domains/coding/plugins/pi-plugin-codemode" }
 pi-plugin-session-transfer = { path = "domains/coding/plugins/pi-plugin-session-transfer" }

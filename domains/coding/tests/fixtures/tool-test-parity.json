@@ -2418,7 +2418,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "crates/pi-tool-support/src/lib.rs",
+          "path": "domains/coding/tool-support/src/lib.rs",
           "name": "leading_tilde_expands_to_the_user_home"
         }
       ]
@@ -2436,7 +2436,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "crates/pi-tool-support/src/lib.rs",
+          "path": "domains/coding/tool-support/src/lib.rs",
           "name": "leading_tilde_expands_to_the_user_home"
         }
       ]
@@ -2454,7 +2454,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "crates/pi-tool-support/src/lib.rs",
+          "path": "domains/coding/tool-support/src/lib.rs",
           "name": "tilde_prefixed_filenames_stay_literal_and_resolve_from_cwd"
         }
       ]
@@ -2472,7 +2472,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "crates/pi-tool-support/src/lib.rs",
+          "path": "domains/coding/tool-support/src/lib.rs",
           "name": "tool_path_input_strips_at_and_normalizes_unicode_spaces"
         }
       ]
@@ -2490,7 +2490,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "crates/pi-tool-support/src/lib.rs",
+          "path": "domains/coding/tool-support/src/lib.rs",
           "name": "absolute_paths_are_not_confined_to_the_working_directory"
         }
       ]
@@ -2508,7 +2508,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "crates/pi-tool-support/src/lib.rs",
+          "path": "domains/coding/tool-support/src/lib.rs",
           "name": "relative_paths_resolve_from_cwd"
         }
       ]
@@ -2526,7 +2526,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "crates/pi-tool-support/src/lib.rs",
+          "path": "domains/coding/tool-support/src/lib.rs",
           "name": "tilde_prefixed_filenames_stay_literal_and_resolve_from_cwd"
         }
       ]
@@ -2544,7 +2544,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "crates/pi-tool-support/src/lib.rs",
+          "path": "domains/coding/tool-support/src/lib.rs",
           "name": "read_path_prefers_an_existing_path"
         }
       ]
@@ -2562,7 +2562,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "crates/pi-tool-support/src/lib.rs",
+          "path": "domains/coding/tool-support/src/lib.rs",
           "name": "read_path_resolves_nfc_input_to_an_nfd_filename"
         }
       ]
@@ -2580,7 +2580,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "crates/pi-tool-support/src/lib.rs",
+          "path": "domains/coding/tool-support/src/lib.rs",
           "name": "read_path_resolves_straight_quote_to_a_curly_quote_filename"
         }
       ]
@@ -2598,7 +2598,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "crates/pi-tool-support/src/lib.rs",
+          "path": "domains/coding/tool-support/src/lib.rs",
           "name": "read_path_resolves_combined_nfd_and_curly_quote_filename"
         }
       ]
@@ -2616,7 +2616,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "crates/pi-tool-support/src/lib.rs",
+          "path": "domains/coding/tool-support/src/lib.rs",
           "name": "read_path_uses_macos_screenshot_space_variants_case_insensitively"
         }
       ]
@@ -2634,7 +2634,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "crates/pi-tool-support/src/lib.rs",
+          "path": "domains/coding/tool-support/src/lib.rs",
           "name": "read_path_uses_macos_screenshot_space_variants_case_insensitively"
         }
       ]
@@ -2934,7 +2934,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "crates/pi-tool-support/src/file_mutation.rs",
+          "path": "domains/coding/tool-support/src/file_mutation.rs",
           "name": "same_file_operations_run_in_registration_order"
         }
       ]
@@ -2951,7 +2951,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "crates/pi-tool-support/src/file_mutation.rs",
+          "path": "domains/coding/tool-support/src/file_mutation.rs",
           "name": "same_file_waits_through_caller_cancellation_and_other_files_do_not"
         }
       ]
@@ -2968,7 +2968,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "crates/pi-tool-support/src/file_mutation.rs",
+          "path": "domains/coding/tool-support/src/file_mutation.rs",
           "name": "symlink_aliases_share_the_mutation_queue"
         }
       ]
@@ -3019,7 +3019,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "crates/pi-tool-support/src/file_mutation.rs",
+          "path": "domains/coding/tool-support/src/file_mutation.rs",
           "name": "same_file_waits_through_caller_cancellation_and_other_files_do_not"
         },
         {
@@ -3040,7 +3040,7 @@
       "disposition": "covered",
       "rustTests": [
         {
-          "path": "crates/pi-tool-support/src/file_mutation.rs",
+          "path": "domains/coding/tool-support/src/file_mutation.rs",
           "name": "same_file_waits_through_caller_cancellation_and_other_files_do_not"
         },
         {

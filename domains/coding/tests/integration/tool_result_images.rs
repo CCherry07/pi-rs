@@ -162,8 +162,11 @@ impl Fixture {
         config.load_mcp_config = false;
         config.trust_override = Some(false);
         let pi = Pi::builder(config).build().unwrap();
-        let mut options =
-            pi_session::CreateSessionOptions::new(&cwd, agent_dir.join("tool-result-images.jsonl"));
+        let mut options = pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
+            pi_session::CreateSessionOptions::jsonl(agent_dir.join("tool-result-images.jsonl")),
+            &cwd,
+        )
+        .unwrap();
         options.generation_overlay = overlay;
         let session = pi.sessions().create_session(options).await.unwrap();
         Self {

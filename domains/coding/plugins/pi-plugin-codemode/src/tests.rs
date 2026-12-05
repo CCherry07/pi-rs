@@ -24,7 +24,7 @@ fn text_of(result: &ToolResult) -> String {
 
 async fn script(code: &str) -> ToolResult {
     let (_abort, signal) = AbortHandle::new();
-    let context = ToolContext::standalone(std::env::temp_dir(), signal);
+    let context = ToolContext::standalone(signal);
     codemode_tool()
         .execute(
             context,
@@ -237,7 +237,7 @@ fn fake_context(signal: AbortSignal, executor: Arc<dyn NestedToolExecutor>) -> T
             discovery: ToolDiscovery::default(),
         })
         .collect();
-    ToolContext::standalone(std::env::temp_dir(), signal).with_nested_executor(tools, executor)
+    ToolContext::standalone(signal).with_nested_executor(tools, executor)
 }
 
 struct CancellationFinalizer {
@@ -722,12 +722,7 @@ async fn with_workers(
     workers: Arc<workers::Workers>,
     signal: AbortSignal,
 ) -> ToolResult {
-    with_context_and_workers(
-        code,
-        workers,
-        ToolContext::standalone(std::env::temp_dir(), signal),
-    )
-    .await
+    with_context_and_workers(code, workers, ToolContext::standalone(signal)).await
 }
 
 #[tokio::test]
@@ -806,7 +801,7 @@ async fn plain_codemode_has_no_models_but_configured_feature_exposes_them() {
         },
     }
     .execute(
-        ToolContext::standalone(std::env::temp_dir(), signal),
+        ToolContext::standalone(signal),
         ToolCallId::new("models-test"),
         super::raw(&json!({"code":"return typeof models.getModelsOfType"})),
         ToolUpdateSink::channel().0,
@@ -828,8 +823,8 @@ async fn model_named_tools_stay_in_the_tool_dispatch_scope() {
     let context = fake_context(signal.clone(), executor.clone());
     let mut tool = context.nested_tools()[0].clone();
     tool.spec.name = "models.getModelsOfType".into();
-    let context = ToolContext::standalone(std::env::temp_dir(), signal)
-        .with_nested_executor(vec![tool], executor.clone());
+    let context =
+        ToolContext::standalone(signal).with_nested_executor(vec![tool], executor.clone());
     let result = codemode_tool()
         .execute(
             context,

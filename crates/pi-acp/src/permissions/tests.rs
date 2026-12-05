@@ -43,7 +43,7 @@ fn manager(tools: TestToolsPlugin) -> MultiSessionManager {
         let tools = tools.clone();
         async move {
             let builder = PiRuntime::builder()
-                .provider_plugin(ScriptedProviderPlugin::scripted([
+                .provider(ScriptedProviderPlugin::scripted([
                     ScriptedTurn::ToolCalls(vec![ToolCall::new(
                         "call-1",
                         "delay",
@@ -56,7 +56,6 @@ fn manager(tools: TestToolsPlugin) -> MultiSessionManager {
                 .agent_options(AgentOptions {
                     provider_id: ProviderId::new("scripted"),
                     model_id: ModelId::new("test"),
-                    cwd: request.cwd,
                     active_tools: vec!["delay".into()],
                     ..AgentOptions::default()
                 });

@@ -1,22 +1,23 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use pi::{
-    AgentHarness, AgentHarnessBuilder, ModelSelection, PreparedSystemPrompt, PromptContext,
-    PromptOutput, SystemPrompt,
+    AgentHarness, AgentHarnessBuilder, CreateSessionOptions, Environment, ModelSelection,
+    PreparedSystemPrompt, PromptContext, PromptOutput, SystemPrompt,
 };
-use pi_core::{WorkspaceSnapshot, WorkspaceSpec};
 use pi_test_support::{
     ScriptedProvider, ScriptedProviderPlugin, ScriptedTurn, TestToolsPlugin, raw_json_value,
 };
 use serde_json::json;
 
+const POLICY_DIR_KEY: &str = "domain.policyDir";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Rendered {
     policy: String,
     tools: Vec<String>,
-    workspace: WorkspaceSpec,
+    policy_dir: PathBuf,
 }
 
 #[derive(Clone, Default)]
@@ -33,73 +34,74 @@ impl Domain {
         let registrations = Arc::clone(&self.registrations);
         let providers = Arc::clone(&self.providers);
         AgentHarness::builder(ModelSelection::new("scripted", "test"), "static fallback")
-            .system_prompt(SystemPrompt::dynamic(
-                move |workspace: &WorkspaceSnapshot| {
-                    source.prepares.fetch_add(1, Ordering::SeqCst);
-                    // Domain-owned IO: the SDK does not choose a filename or discover this resource.
-                    let policy = std::fs::read_to_string(workspace.cwd().join("policy.txt"))
-                        .map_err(|error| error.to_string())?;
-                    if policy == "invalid-prepare" {
-                        return Err("policy preparation failed".into());
+            .system_prompt(SystemPrompt::dynamic(move |env: &Environment| {
+                source.prepares.fetch_add(1, Ordering::SeqCst);
+                let policy_dir = env
+                    .metadata::<PathBuf>(POLICY_DIR_KEY)
+                    .map_err(|error| error.to_string())?
+                    .ok_or_else(|| "missing domain.policyDir metadata".to_string())?;
+                // Domain-owned IO: the SDK does not choose a filename or discover this resource.
+                let policy = std::fs::read_to_string(policy_dir.join("policy.txt"))
+                    .map_err(|error| error.to_string())?;
+                if policy == "invalid-prepare" {
+                    return Err("policy preparation failed".into());
+                }
+                let prepared_dir = policy_dir.clone();
+                let rendered = Arc::clone(&source.rendered);
+                let mut prepared = PreparedSystemPrompt::new(move |context: PromptContext<'_>| {
+                    let live_dir = context
+                        .env
+                        .metadata::<PathBuf>(POLICY_DIR_KEY)
+                        .map_err(|error| error.to_string())?
+                        .ok_or_else(|| "missing domain.policyDir metadata".to_string())?;
+                    assert_eq!(live_dir, prepared_dir);
+                    let tools = context
+                        .active_tools
+                        .iter()
+                        .map(|tool| tool.name.clone())
+                        .collect::<Vec<_>>();
+                    if policy == "invalid-render" {
+                        return Err("policy render failed".into());
                     }
-                    let prepared_workspace = workspace.spec().clone();
-                    let rendered = Arc::clone(&source.rendered);
-                    let mut prepared =
-                        PreparedSystemPrompt::new(move |context: PromptContext<'_>| {
-                            assert_eq!(context.workspace.spec(), &prepared_workspace);
-                            let tools = context
-                                .active_tools
-                                .iter()
-                                .map(|tool| tool.name.clone())
-                                .collect::<Vec<_>>();
-                            if policy == "invalid-render" {
-                                return Err("policy render failed".into());
-                            }
-                            if policy == "echo-only" && tools != ["echo"] {
-                                return Err("policy permits only echo".into());
-                            }
-                            if policy == "delay-only" && tools != ["delay"] {
-                                return Err("policy permits only delay".into());
-                            }
-                            if policy == "requires-delay"
-                                && !tools.iter().any(|tool| tool == "delay")
-                            {
-                                return Err("policy requires delay".into());
-                            }
-                            if policy != "allow-empty" && tools.is_empty() {
-                                return Err(
-                                    "this policy requires selected tools on its first render"
-                                        .into(),
-                                );
-                            }
-                            rendered.lock().unwrap().push(Rendered {
-                                policy: policy.clone(),
-                                tools: tools.clone(),
-                                workspace: prepared_workspace.clone(),
-                            });
-                            Ok(PromptOutput {
-                                system_prompt: format!(
-                                    "{policy}; tools={}; cwd={}",
-                                    tools.join(","),
-                                    context.workspace.cwd().display()
-                                ),
-                                options: Some(raw_json_value(
-                                    &json!({"policy": policy, "tools": tools}),
-                                )),
-                                ..Default::default()
-                            })
-                        });
-                    prepared.resource_options = Some(raw_json_value(
-                        &json!({"policyFile": workspace.cwd().join("policy.txt")}),
-                    ));
-                    Ok(prepared)
-                },
-            ))
+                    if policy == "echo-only" && tools != ["echo"] {
+                        return Err("policy permits only echo".into());
+                    }
+                    if policy == "delay-only" && tools != ["delay"] {
+                        return Err("policy permits only delay".into());
+                    }
+                    if policy == "requires-delay" && !tools.iter().any(|tool| tool == "delay") {
+                        return Err("policy requires delay".into());
+                    }
+                    if policy != "allow-empty" && tools.is_empty() {
+                        return Err(
+                            "this policy requires selected tools on its first render".into()
+                        );
+                    }
+                    rendered.lock().unwrap().push(Rendered {
+                        policy: policy.clone(),
+                        tools: tools.clone(),
+                        policy_dir: prepared_dir.clone(),
+                    });
+                    Ok(PromptOutput {
+                        system_prompt: format!(
+                            "{policy}; tools={}; dir={}",
+                            tools.join(","),
+                            live_dir.display()
+                        ),
+                        options: Some(raw_json_value(&json!({"policy": policy, "tools": tools}))),
+                        ..Default::default()
+                    })
+                });
+                prepared.resource_options = Some(raw_json_value(
+                    &json!({"policyFile": policy_dir.join("policy.txt")}),
+                ));
+                Ok(prepared)
+            }))
             .plugin_factory(move || {
                 registrations.fetch_add(1, Ordering::SeqCst);
                 TestToolsPlugin::new()
             })
-            .provider_plugin_factory(move || {
+            .provider_factory(move || {
                 let plugin = ScriptedProviderPlugin::scripted(
                     (0..5).map(|_| ScriptedTurn::Text("Domain response".into())),
                 );
@@ -115,6 +117,23 @@ impl Domain {
 
 fn policy(root: &Path, content: &str) {
     std::fs::write(root.join("policy.txt"), content).unwrap();
+}
+
+fn create_in_policy_dir(
+    policy_dir: &Path,
+    session_path: impl Into<PathBuf>,
+) -> CreateSessionOptions {
+    CreateSessionOptions::jsonl(session_path)
+        .metadata_entry(POLICY_DIR_KEY, &policy_dir)
+        .unwrap()
+}
+
+fn legacy_header(id: &str, policy_dir: &Path) -> pi_session::SessionHeader {
+    let mut header = pi_session::SessionHeader::new(id);
+    header
+        .set_metadata_value(POLICY_DIR_KEY, Some(&policy_dir))
+        .unwrap();
+    header
 }
 
 #[tokio::test]
@@ -133,7 +152,7 @@ async fn first_render_uses_registered_tools_or_the_exact_explicit_selection() {
         };
         let session = harness
             .sessions()
-            .create_session(pi_session::CreateSessionOptions::new(
+            .create_session(create_in_policy_dir(
                 directory.path(),
                 directory.path().join("session.jsonl"),
             ))
@@ -174,7 +193,7 @@ async fn first_render_uses_registered_tools_or_the_exact_explicit_selection() {
     let harness = domain.builder().active_tools(Vec::new()).build();
     let session = harness
         .sessions()
-        .create_session(pi_session::CreateSessionOptions::new(
+        .create_session(create_in_policy_dir(
             directory.path(),
             directory.path().join("empty.jsonl"),
         ))
@@ -193,7 +212,7 @@ async fn frozen_prompt_inputs_survive_tool_changes_and_turns_until_reload() {
     let harness = domain.builder().build();
     let session = harness
         .sessions()
-        .create_session(pi_session::CreateSessionOptions::new(
+        .create_session(create_in_policy_dir(
             directory.path(),
             directory.path().join("session.jsonl"),
         ))
@@ -250,10 +269,7 @@ async fn failed_preparation_or_render_preserves_the_live_session_and_journal() {
     let path = directory.path().join("session.jsonl");
     let session = harness
         .sessions()
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
-            &path,
-        ))
+        .create_session(create_in_policy_dir(directory.path(), &path))
         .await
         .unwrap();
     session.current().prompt("Start.").await.unwrap();
@@ -300,33 +316,17 @@ async fn failed_preparation_or_render_preserves_the_live_session_and_journal() {
 }
 
 #[tokio::test]
-async fn resume_prepares_current_domain_resources_in_the_saved_workspace_and_restores_tools() {
+async fn resume_prepares_current_domain_resources_in_the_saved_environment_and_restores_tools() {
     let directory = tempfile::tempdir().unwrap();
     let orders = directory.path().join("orders");
     std::fs::create_dir(&orders).unwrap();
     policy(&orders, "version-1");
-    let workspace = WorkspaceSpec::new(
-        vec![
-            pi_core::WorkspaceRoot::external("orders", "Orders", &orders),
-            pi_core::WorkspaceRoot::external(
-                "catalog",
-                "Catalog",
-                directory.path().join("catalog"),
-            ),
-        ],
-        pi_core::WorkspaceRootId::new("orders"),
-        &orders,
-    )
-    .unwrap();
     let path = directory.path().join("session.jsonl");
     let domain = Domain::default();
     let harness = domain.builder().build();
     let session = harness
         .sessions()
-        .create_session(
-            pi_session::CreateSessionOptions::new(workspace.cwd(), &path)
-                .with_workspace(workspace.clone()),
-        )
+        .create_session(create_in_policy_dir(&orders, &path))
         .await
         .unwrap();
     let id = session.current().history().id().to_owned();
@@ -347,7 +347,15 @@ async fn resume_prepares_current_domain_resources_in_the_saved_workspace_and_res
         .await
         .unwrap();
     assert_eq!(resumed.current().history().id(), id);
-    assert_eq!(resumed.current().catalog().workspace().spec(), &workspace);
+    assert_eq!(
+        resumed
+            .current()
+            .catalog()
+            .env()
+            .metadata::<PathBuf>(POLICY_DIR_KEY)
+            .unwrap(),
+        Some(orders.clone())
+    );
     assert_eq!(resumed.current().snapshot().agent.active_tools, ["echo"]);
     assert!(
         current_domain
@@ -355,7 +363,7 @@ async fn resume_prepares_current_domain_resources_in_the_saved_workspace_and_res
             .lock()
             .unwrap()
             .iter()
-            .all(|rendered| rendered.workspace == workspace && rendered.policy == "echo-only")
+            .all(|rendered| rendered.policy_dir == orders && rendered.policy == "echo-only")
     );
     assert_eq!(current_domain.prepares.load(Ordering::SeqCst), 1);
     resumed
@@ -383,10 +391,7 @@ async fn unknown_explicit_tools_fail_before_first_render_and_persistence() {
     let path = directory.path().join("session.jsonl");
     let result = harness
         .sessions()
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
-            &path,
-        ))
+        .create_session(create_in_policy_dir(directory.path(), &path))
         .await;
     assert!(result.err().unwrap().to_string().contains("unknown"));
     assert!(domain.rendered.lock().unwrap().is_empty());
@@ -398,11 +403,9 @@ async fn legacy_journal_without_tool_selection_renders_defaults_and_additions_to
     let directory = tempfile::tempdir().unwrap();
     policy(directory.path(), "requires-delay");
     let path = directory.path().join("legacy.jsonl");
-    let log = pi_session::SessionStore::create(
-        &path,
-        pi_session::SessionHeader::new("legacy-tools", directory.path()),
-    )
-    .unwrap();
+    let log =
+        pi_session::SessionStore::create(&path, legacy_header("legacy-tools", directory.path()))
+            .unwrap();
     assert!(log.context().unwrap().active_tool_names.is_none());
     drop(log);
     let domain = Domain::default();
@@ -452,11 +455,9 @@ async fn legacy_journal_keeps_explicit_caller_tools_strict_before_first_render()
     let directory = tempfile::tempdir().unwrap();
     policy(directory.path(), "requires-delay");
     let path = directory.path().join("legacy.jsonl");
-    let log = pi_session::SessionStore::create(
-        &path,
-        pi_session::SessionHeader::new("legacy-unknown", directory.path()),
-    )
-    .unwrap();
+    let log =
+        pi_session::SessionStore::create(&path, legacy_header("legacy-unknown", directory.path()))
+            .unwrap();
     drop(log);
     let saved = std::fs::read(&path).unwrap();
     let domain = Domain::default();
@@ -495,7 +496,7 @@ async fn accepted_recovery_writes_determine_first_render_without_mutating_a_reje
     let path = directory.path().join("interrupted.jsonl");
     let log = pi_session::SessionStore::create(
         &path,
-        pi_session::SessionHeader::new("interrupted-tools", directory.path()),
+        legacy_header("interrupted-tools", directory.path()),
     )
     .unwrap();
     let anchor = log

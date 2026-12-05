@@ -7,6 +7,7 @@ use pi_plugin::{
     SessionExecutionOrigin,
 };
 use pi_session::{PluginError, SessionPluginContext, SessionShutdownEvent, SessionStartEvent};
+use pi_workspace::CodingContextExt;
 
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -143,7 +144,11 @@ async fn tick(
         }
         let store = options.store(scope)?;
         let work_store = store.clone();
-        let workspace = context.workspace().spec().clone();
+        let workspace = context
+            .require_workspace()
+            .map_err(|error| Error::Invalid(error.to_string()))?
+            .spec()
+            .clone();
         let claim =
             tokio::task::spawn_blocking(move || work_store.claim_workspace(&workspace, now_ms()))
                 .await

@@ -150,7 +150,7 @@ async fn explicit_sampling_opt_out_preserves_tool_contract_and_execution() {
     let directory = tempfile::tempdir().unwrap();
     std::fs::write(directory.path().join("sample.txt"), "still works").unwrap();
     let (_, signal) = AbortHandle::new();
-    let context = ToolContext::standalone(directory.path().into(), signal);
+    let context = pi_workspace::standalone_tool_context(directory.path(), signal);
     let edit = NonStrictTool(Arc::new(pi_plugin_edit::EditTool));
     let arguments = edit
         .prepare_arguments(

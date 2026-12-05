@@ -54,3 +54,4 @@ docs/
 !/docs/research/prompt-legacy-comparison.md
 !/docs/research/rpc-parity-audit.md
 !/docs/research/rpc-command-parity-audit.md
+.DS_Store

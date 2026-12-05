@@ -7,6 +7,7 @@ mod config;
 mod fork_context;
 mod launch_context;
 mod launch_plan;
+mod presentation;
 mod profiles;
 mod runtime;
 #[cfg(test)]
@@ -163,6 +164,11 @@ impl Plugin for SubagentsPlugin {
             )))?;
         }
         commands::register_commands(context, &self.runtime)?;
+        let presenter = Arc::new(presentation::SubagentPresenter::new(self.runtime.clone()));
+        let tool_presenter: Arc<dyn pi_plugin::ToolPresenter> = presenter.clone();
+        let message_presenter: Arc<dyn pi_plugin::MessagePresenter> = presenter;
+        context.register_tool_presenter(tool_presenter);
+        context.register_message_presenter(message_presenter);
         Ok(())
     }
 

@@ -130,11 +130,10 @@ async fn check_inner(
     let models = ModelsPlugin::load(builtins.model_options(config)).map_err(|_| ())?;
     let runtime = builtins
         .register_runtime(PiRuntime::builder(), config)
-        .provider_plugin(models.clone())
+        .provider(models.clone())
         .agent_options(pi_agent::AgentOptions {
             provider_id: ProviderId::new(&config.primary_provider),
             model_id: ModelId::new(&defaults.fallback_model),
-            cwd: defaults.cwd.clone(),
             ..Default::default()
         })
         .build()

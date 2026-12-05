@@ -65,9 +65,9 @@ impl PiRuntime {
         // registrations stay in the immutable parent generation.
         let plugins = PluginDriver::new_with_context(
             request.plugins,
-            pi_plugin::PluginContextEpoch::with_workspace(
+            pi_plugin::PluginContextEpoch::with_env(
                 Arc::new(pi_plugin::UnavailablePluginContext),
-                Some(self.workspace().clone()),
+                self.env().clone(),
             ),
         )
         .map_err(|error| RuntimeError::Build(error.to_string()))?;
@@ -115,7 +115,6 @@ impl PiRuntime {
             Arc::new(compaction::DetachedCompactor::new(
                 Arc::clone(&generation.agent),
                 model.clone(),
-                self.cwd().to_path_buf(),
                 self.agent.session_id(),
                 options,
             ))
@@ -267,7 +266,6 @@ impl PiRuntime {
                 },
                 max_tool_iterations: Some(request.max_tool_iterations),
                 turn_control: Arc::new(control),
-                cwd: self.cwd().to_path_buf(),
                 ..AgentOptions::default()
             },
             Arc::new(AgentRuntime::new(

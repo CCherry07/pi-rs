@@ -4,18 +4,19 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::responses::{
-    codex_tools as response_tools, replay_input, stream_with_grammar as responses_stream,
+    codex_request_body_and_effort, stream_with_options as responses_stream_with_options,
 };
 use async_trait::async_trait;
 use futures::{SinkExt, StreamExt};
-use pi_core::{AbortSignal, ProviderId};
+use pi_core::{AbortSignal, ProviderId, StreamEvent};
 use pi_plugin::{
-    Provider, ProviderAvailability, ProviderCallContext, ProviderError, ProviderRequest,
-    ProviderStream,
+    CacheRetention, Provider, ProviderAvailability, ProviderCallContext, ProviderError,
+    ProviderRequest, ProviderStream,
 };
 use pi_provider::{
-    HttpBodyStream, HttpTransport, ReqwestTransport, TransportError, insert_header,
-    post_json_with_provider_hooks, read_error_response, remove_header,
+    HttpBodyStream, HttpTransport, ReqwestTransport, TransportError, clamp_prompt_cache_key,
+    insert_header, post_json_with_provider_hooks, read_error_response, remove_header,
+    resolve_cache_retention,
 };
 use serde_json::{Value, json};
 
@@ -37,12 +38,13 @@ use tokio_tungstenite::tungstenite::{Error as WebSocketError, Message as WebSock
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
 const PROVIDER_ID: &str = "openai-codex";
-const API_NAME: &str = "openai-codex-responses";
+pub const OPENAI_CODEX_RESPONSES_API: &str = "openai-codex-responses";
+const API_NAME: &str = OPENAI_CODEX_RESPONSES_API;
 const CODEX_RESPONSES_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
 const DEFAULT_WEBSOCKET_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_WEBSOCKET_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const SESSION_WEBSOCKET_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
-const SESSION_WEBSOCKET_MAX_AGE: Duration = Duration::from_secs(55 * 60);
+const SESSION_WEBSOCKET_MAX_AGE: Duration = Duration::from_secs(45 * 60);
 const OPENAI_BETA_RESPONSES_WEBSOCKETS: &str = "responses_websockets=2026-02-06";
 
 type CodexWebSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -107,6 +109,7 @@ struct WebSocketSessionState {
 pub use crate::codex_auth::CodexCredentials;
 
 pub struct OpenAiCodexProvider {
+    provider_id: ProviderId,
     credentials: CodexCredentials,
     transport: Arc<dyn HttpTransport>,
     transport_options: CodexTransportOptions,
@@ -135,11 +138,17 @@ impl OpenAiCodexProvider {
         transport_options: CodexTransportOptions,
     ) -> Self {
         Self {
+            provider_id: ProviderId::new(PROVIDER_ID),
             credentials,
             transport,
             transport_options,
             websocket_sessions: Arc::new(WebSocketSessionState::default()),
         }
+    }
+
+    pub fn with_provider_id(mut self, provider_id: impl Into<ProviderId>) -> Self {
+        self.provider_id = provider_id.into();
+        self
     }
 
     fn headers(
@@ -170,6 +179,15 @@ impl OpenAiCodexProvider {
             ("originator".to_string(), "pi".to_string()),
             ("User-Agent".to_string(), "pi-rs".to_string()),
         ]);
+        if let Some(session_id) = request
+            .session_id
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+        {
+            let clamped = clamp_prompt_cache_key(session_id);
+            insert_header(&mut headers, "session-id", &clamped);
+            insert_header(&mut headers, "x-client-request-id", &clamped);
+        }
         for (name, value) in &request.headers {
             insert_header(&mut headers, name, value);
         }
@@ -192,7 +210,9 @@ impl OpenAiCodexProvider {
         );
         let request_id = request
             .session_id
-            .clone()
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .map(clamp_prompt_cache_key)
             .unwrap_or_else(next_websocket_request_id);
         insert_header(&mut headers, "x-client-request-id", &request_id);
         insert_header(&mut headers, "session-id", &request_id);
@@ -229,7 +249,7 @@ impl OpenAiCodexProvider {
 #[async_trait]
 impl Provider for OpenAiCodexProvider {
     fn id(&self) -> ProviderId {
-        ProviderId::new(PROVIDER_ID)
+        self.provider_id.clone()
     }
 
     fn availability(&self) -> ProviderAvailability {
@@ -248,11 +268,14 @@ impl Provider for OpenAiCodexProvider {
     ) -> Result<ProviderStream, ProviderError> {
         // Codex uses the cache identity for connection reuse and continuation too.
         // A one-off uncached request must not reuse or poison the parent connection.
-        if request.cache_retention == Some(pi_plugin::CacheRetention::None) {
+        let cache_retention = resolve_cache_retention(request.cache_retention, Some(context.env()));
+        if cache_retention == CacheRetention::None {
             request.session_id = None;
         }
         let grammar = crate::responses::grammar_properties(&request)?;
-        let body = responses_request_body(&request)?;
+        let (body, effort) = codex_request_body_and_effort(&request, cache_retention)?;
+        let model_spec = request.model_spec.clone();
+        let service_tier = request.service_tier.clone();
         let payload =
             raw_payload_adapter::build_request(serde_json::to_vec(&body).map_err(|error| {
                 ProviderError::Failure(format!("failed to encode Codex request: {error}"))
@@ -282,13 +305,26 @@ impl Provider for OpenAiCodexProvider {
             .await
             {
                 Ok(body) => {
-                    return Ok(responses_stream(
-                        ProviderId::new(PROVIDER_ID),
-                        request.model,
-                        API_NAME,
-                        body,
-                        signal,
-                        grammar,
+                    return Ok(Box::pin(
+                        responses_stream_with_options(
+                            self.provider_id.clone(),
+                            request.model,
+                            API_NAME,
+                            body,
+                            signal,
+                            grammar,
+                            model_spec,
+                            service_tier,
+                            true,
+                        )
+                        .map(move |event| {
+                            event.map(|mut event| {
+                                if let StreamEvent::Start { metadata } = &mut event {
+                                    metadata.provider_thinking_level.clone_from(&effort);
+                                }
+                                event
+                            })
+                        }),
                     ));
                 }
                 Err(TransportError::Aborted) => return Err(ProviderError::Aborted),
@@ -335,13 +371,26 @@ impl Provider for OpenAiCodexProvider {
             )));
         }
 
-        Ok(responses_stream(
-            ProviderId::new(PROVIDER_ID),
-            request.model,
-            API_NAME,
-            response.body,
-            signal,
-            grammar,
+        Ok(Box::pin(
+            responses_stream_with_options(
+                self.provider_id.clone(),
+                request.model,
+                API_NAME,
+                response.body,
+                signal,
+                grammar,
+                model_spec,
+                service_tier,
+                true,
+            )
+            .map(move |event| {
+                event.map(|mut event| {
+                    if let StreamEvent::Start { metadata } = &mut event {
+                        metadata.provider_thinking_level.clone_from(&effort);
+                    }
+                    event
+                })
+            }),
         ))
     }
 }
@@ -852,48 +901,10 @@ fn next_websocket_request_id() -> String {
     format!("pi-rs-{timestamp:x}-{sequence:x}")
 }
 
+#[cfg(test)]
 pub(crate) fn responses_request_body(request: &ProviderRequest) -> Result<Value, ProviderError> {
-    let input = replay_input(request)?;
-    let tools = response_tools(request)?;
-    let mut body = json!({
-        "model": request.model.as_str(),
-        "input": input,
-        "instructions": request.system_prompt,
-        "stream": true,
-        "store": false,
-        "tool_choice": "auto",
-        "parallel_tool_calls": true,
-        "text": {"verbosity": "medium"},
-        "include": ["reasoning.encrypted_content"]
-    });
-    if request.thinking_level != pi_core::ThinkingLevel::Off {
-        let mapped = request.model_spec.as_ref().and_then(|model| {
-            model
-                .thinking_level_map
-                .get(request.thinking_level.as_str())
-        });
-        let effort = match mapped {
-            Some(Some(effort)) => Some(effort.as_str()),
-            Some(None) => None,
-            None => Some(request.thinking_level.as_str()),
-        };
-        if let Some(effort) = effort {
-            body["reasoning"] = json!({"effort": effort, "summary": "auto"});
-        }
-    }
-    if !tools.is_empty() {
-        body["tools"] = Value::Array(tools);
-    }
-    if let Value::Object(body) = &mut body {
-        for (name, value) in &request.sampling_params {
-            body.insert(
-                name.clone(),
-                serde_json::from_str(value.get())
-                    .map_err(|error| ProviderError::Protocol(error.to_string()))?,
-            );
-        }
-    }
-    Ok(body)
+    let cache_retention = resolve_cache_retention(request.cache_retention, None);
+    codex_request_body_and_effort(request, cache_retention).map(|(body, _)| body)
 }
 
 fn map_transport_error(error: TransportError) -> ProviderError {
@@ -968,11 +979,18 @@ mod tests {
             headers: BTreeMap::new(),
             sampling_params: BTreeMap::new(),
             session_id: None,
+            service_tier: None,
+            thinking_display: None,
+            metadata_user_id: None,
         };
         let body = responses_request_body(&request).unwrap();
-        assert_eq!(body["input"][0]["content"][0]["type"], "input_text");
+        assert!(body.get("instructions").is_none());
+        assert_eq!(body["input"][0]["role"], "developer");
+        assert_eq!(body["input"][0]["content"], "system");
+        assert_eq!(body["input"][1]["content"][0]["type"], "input_text");
         assert_eq!(body["reasoning"]["effort"], "high");
-        assert!(body.get("max_output_tokens").is_none());
+        assert_eq!(body["max_output_tokens"], 123);
+        assert_eq!(body["text"]["verbosity"], "low");
 
         request.thinking_level = pi_core::ThinkingLevel::Minimal;
         let body = responses_request_body(&request).unwrap();
@@ -984,7 +1002,7 @@ mod tests {
 
         request.thinking_level = pi_core::ThinkingLevel::Off;
         let body = responses_request_body(&request).unwrap();
-        assert!(body.get("reasoning").is_none());
+        assert_eq!(body["reasoning"]["effort"], "none");
     }
 
     #[test]
@@ -1009,6 +1027,9 @@ mod tests {
             headers: BTreeMap::new(),
             sampling_params: BTreeMap::new(),
             session_id: None,
+            service_tier: None,
+            thinking_display: None,
+            metadata_user_id: None,
         };
 
         let body = responses_request_body(&request).unwrap();
@@ -1119,7 +1140,6 @@ mod tests {
             },
         );
         let context = ProviderCallContext::without_plugins(
-            "/workspace",
             ProviderId::new(PROVIDER_ID),
             pi_core::ModelId::new("gpt-5.5"),
         );
@@ -1151,7 +1171,8 @@ mod tests {
         let requests = server.await.unwrap();
         assert_eq!(requests.len(), 2);
         assert!(requests[0].get("previous_response_id").is_none());
-        assert_eq!(requests[0]["input"].as_array().unwrap().len(), 1);
+        assert!(requests[0].get("instructions").is_none());
+        assert_eq!(requests[0]["input"].as_array().unwrap().len(), 2);
         assert_eq!(requests[1]["previous_response_id"], "response-1");
         assert_eq!(requests[1]["input"].as_array().unwrap().len(), 1);
         assert_eq!(requests[1]["input"][0]["role"], "user");
@@ -1308,7 +1329,6 @@ mod tests {
                 .stream(
                     request_with_messages(vec![user_message("hello")]),
                     ProviderCallContext::without_plugins(
-                        "/workspace",
                         ProviderId::new(PROVIDER_ID),
                         pi_core::ModelId::new("gpt-5.5"),
                     ),
@@ -1416,7 +1436,6 @@ mod tests {
             &provider,
             request_with_messages(vec![user_message("hello")]),
             ProviderCallContext::without_plugins(
-                "/workspace",
                 ProviderId::new(PROVIDER_ID),
                 pi_core::ModelId::new("gpt-5.5"),
             ),
@@ -1499,11 +1518,8 @@ mod tests {
                 ..CodexTransportOptions::default()
             },
         );
-        let context = ProviderCallContext::without_plugins(
-            "/workspace",
-            ProviderId::new(PROVIDER_ID),
-            "gpt-5.5".into(),
-        );
+        let context =
+            ProviderCallContext::without_plugins(ProviderId::new(PROVIDER_ID), "gpt-5.5".into());
         for _ in 0..2 {
             let mut request = request_with_messages(vec![user_message("history")]);
             request.cache_retention = Some(pi_plugin::CacheRetention::None);
@@ -1544,7 +1560,6 @@ mod tests {
             },
         );
         let context = ProviderCallContext::without_plugins(
-            "/workspace",
             ProviderId::new(PROVIDER_ID),
             pi_core::ModelId::new("gpt-5.5"),
         );
@@ -1593,6 +1608,9 @@ mod tests {
             headers: BTreeMap::new(),
             sampling_params: BTreeMap::new(),
             session_id: Some("session-1".to_string()),
+            service_tier: None,
+            thinking_display: None,
+            metadata_user_id: None,
         }
     }
 

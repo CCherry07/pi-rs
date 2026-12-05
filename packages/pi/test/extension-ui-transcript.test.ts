@@ -14,7 +14,7 @@ test("tool presentation retains details and state while Rust receives only nodes
   });
   host.registerResolver((name: string, next: () => unknown) => { order.push(name); return next(); });
   const payload = { kind: "tool", name: "read", toolCallId: "call-1", args: { path: "a" }, result: { content: [], details: { kept: 7 } }, executionStarted: true, argsComplete: false, isPartial: true, cwd: "/tmp" };
-  assert.match(plain(host.render(snapshot(payload))[0]!.root), /"kept":7/);
+  assert.match(plain(host.render(snapshot(payload))[0]!.root!), /"kept":7/);
   assert.deepEqual(order, ["read"]); assert.equal(context?.isPartial, true); assert.equal(context?.outputPad, 0); assert.equal(context?.showImages, false);
   host.render(snapshot({ ...payload, argsComplete: true, isPartial: false, result: { ...payload.result, durationMs: 12 } }, "b"));
   assert.equal(context?.durationMs, 12); assert.equal(context?.argsComplete, true); host.dispose();
@@ -23,10 +23,10 @@ test("tool presentation retains details and state while Rust receives only nodes
 test("custom messages and Markdown transformations describe content without terminal width", () => {
   const host = new ExtensionTranscript(() => {});
   host.registerMessage("notice", (entry: Record<string, unknown>) => ({ id: "message", type: "markdown", text: String(entry.content) }));
-  assert.equal(plain(host.render(snapshot({ kind: "customMessage", entry: { customType: "notice", content: "visible" } }))[0]!.root), "visible");
+  assert.equal(plain(host.render(snapshot({ kind: "customMessage", entry: { customType: "notice", content: "visible" } }))[0]!.root!), "visible");
   host.registerMarkdown((value: string, context: Record<string, unknown>) => { assert.equal("availableWidth" in context, false); return value.replace("before", "after"); });
   host.setHiddenThinkingLabel("Reasoning hidden");
-  assert.match(plain(host.render(snapshot({ kind: "assistant", text: "before", thinking: "reasoning", streaming: true }, "b"))[0]!.root), /Reasoning hidden\nafter/); host.dispose();
+  assert.match(plain(host.render(snapshot({ kind: "assistant", text: "before", thinking: "reasoning", streaming: true }, "b"))[0]!.root!), /Reasoning hidden\nafter/); host.dispose();
 });
 
 test("retired presentation callbacks cannot trigger another generation render", () => {

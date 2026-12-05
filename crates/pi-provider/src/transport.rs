@@ -986,7 +986,6 @@ mod tests {
         );
         let context = ProviderCallContext::new(
             9,
-            "/workspace",
             ProviderId::new("provider"),
             ModelId::new("model"),
             plugins,

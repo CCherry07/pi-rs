@@ -1,16 +1,29 @@
 pub mod diff;
 mod file_mutation;
+pub mod presentation;
 pub use diff::{
     ContextDiff, LineEditSpan, generate_context_diff, generate_diff_with_offsets,
     generate_windowed_line_diff,
 };
 pub use file_mutation::with_file_mutation_queue;
+pub use pi_workspace::{
+    CodingContextExt, WorkspaceSpec, standalone_tool_context, standalone_tool_context_in,
+    workspace_environment,
+};
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use pi_core::{ToolExecutionMode, ToolSpec};
-use pi_plugin::ToolError;
+use pi_plugin::{ToolContext, ToolError};
+
+/// Returns the Coding workspace execution directory from `context`, or an actionable execution error
+/// if no Coding workspace is attached to the active [`pi_core::Environment`].
+pub fn require_tool_cwd(context: &ToolContext) -> Result<PathBuf, ToolError> {
+    context
+        .require_cwd()
+        .map_err(|error| execution(error.to_string()))
+}
 use serde_json::{Value, json, value::RawValue};
 use unicode_normalization::UnicodeNormalization as _;
 

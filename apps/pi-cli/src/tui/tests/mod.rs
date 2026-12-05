@@ -1,6 +1,8 @@
 mod command_completions;
 mod commands_and_pickers;
 mod composer_and_selection;
+mod presenters;
+mod subagents;
 mod transcript_and_layout;
 
 use super::bottom_pane::*;
@@ -134,6 +136,7 @@ fn demo_app() -> App {
         registered_plugins: RegisteredPluginInventory::default(),
         session_choices: Vec::new(),
         session_choices_source: None,
+        active_workspace_preset: None,
         tree_choices: Vec::new(),
         fork_choices: Vec::new(),
         login_providers: Vec::new(),
@@ -169,10 +172,13 @@ fn demo_app() -> App {
         tools_expanded: false,
         hide_thinking_block: false,
         item_expanded_overrides: HashMap::new(),
+        expanded_tool_groups: std::collections::HashSet::new(),
         overrides_revision: 0,
         tool_edit_previews: HashMap::new(),
         pending_edit_preview_jobs: Vec::new(),
         async_edit_previews: false,
+        presenters: Arc::new(pi_coding::builtin_tool_presenters()),
+        activities: super::presentation::ActivityState::default(),
         agent_dir: None,
         theme_override: None,
         theme_file_stamp: None,

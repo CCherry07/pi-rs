@@ -77,7 +77,7 @@ fn runtime_with_factories(
         builder = builder.plugin_factory(move || BenchPlugin { id: id.clone() });
     }
     if let Some(failure) = failure {
-        builder = builder.try_plugin_factory(move || {
+        builder = builder.try_plugin(move || {
             if failure.load(Ordering::Acquire) {
                 Err("intentional benchmark reload failure")
             } else {
@@ -88,8 +88,6 @@ fn runtime_with_factories(
         });
     }
     builder
-        .provider_plugin_factory(|| {
-            ScriptedProviderPlugin::scripted(std::iter::empty::<ScriptedTurn>())
-        })
+        .provider_factory(|| ScriptedProviderPlugin::scripted(std::iter::empty::<ScriptedTurn>()))
         .build()
 }

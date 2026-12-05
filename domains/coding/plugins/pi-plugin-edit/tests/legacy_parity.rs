@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use pi_core::{AbortHandle, AbortSignal, ContentBlock, ToolCallId, ToolResult};
-use pi_plugin::{Tool, ToolContext, ToolError, ToolUpdateSink};
+use pi_plugin::{Tool, ToolError, ToolUpdateSink};
 use pi_plugin_edit::EditTool;
 use pi_plugin_write::WriteTool;
 use pi_tool_support::{json_value, raw_json, with_file_mutation_queue};
@@ -29,7 +29,7 @@ async fn execute_edit_with_signal(
     let (updates, _) = ToolUpdateSink::channel();
     EditTool
         .execute(
-            ToolContext::standalone(cwd, signal),
+            pi_tool_support::standalone_tool_context(cwd, signal),
             ToolCallId::new("legacy-edit-parity"),
             raw_json(input),
             updates,
@@ -50,7 +50,7 @@ async fn execute_write_with_signal(
     let (updates, _) = ToolUpdateSink::channel();
     WriteTool
         .execute(
-            ToolContext::standalone(cwd, signal),
+            pi_tool_support::standalone_tool_context(cwd, signal),
             ToolCallId::new("legacy-write-parity"),
             raw_json(input),
             updates,
@@ -415,7 +415,7 @@ async fn multi_edit_matches_original_regions_and_collapses_distant_diff_context(
 async fn prepare_arguments_matches_legacy_and_stringified_input_contract() {
     let root = tempfile::tempdir().unwrap();
     let (_, signal) = AbortHandle::new();
-    let context = ToolContext::standalone(root.path().to_path_buf(), signal);
+    let context = pi_tool_support::standalone_tool_context(root.path(), signal);
 
     let schema = json_value(&EditTool.spec().parameters).unwrap();
     assert!(schema.pointer("/properties/oldText").is_none());

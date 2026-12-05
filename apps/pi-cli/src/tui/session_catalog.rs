@@ -17,6 +17,7 @@ pub(in crate::tui) struct SessionChoice {
     pub(in crate::tui) id: String,
     pub(in crate::tui) parent_session_id: Option<String>,
     pub(in crate::tui) cwd: PathBuf,
+    pub(in crate::tui) workspace_preset: Option<String>,
     pub(in crate::tui) name: Option<String>,
     pub(in crate::tui) first_message: String,
     pub(in crate::tui) message_count: u64,
@@ -156,12 +157,22 @@ pub(in crate::tui) fn discover_session_choices(
     current_path: &Path,
     current_cwd: &Path,
 ) -> Vec<SessionChoice> {
-    discover_session_choices_with_scope(current_path, current_cwd, false)
+    discover_session_choices_for_workspace(current_path, current_cwd, None, false)
 }
 
+#[allow(dead_code)]
 pub(in crate::tui) fn discover_session_choices_with_scope(
     current_path: &Path,
     current_cwd: &Path,
+    all_folders: bool,
+) -> Vec<SessionChoice> {
+    discover_session_choices_for_workspace(current_path, current_cwd, None, all_folders)
+}
+
+pub(in crate::tui) fn discover_session_choices_for_workspace(
+    current_path: &Path,
+    current_cwd: &Path,
+    current_workspace_preset: Option<&str>,
     all_folders: bool,
 ) -> Vec<SessionChoice> {
     let root = session_catalog_root(current_path);
@@ -176,6 +187,7 @@ pub(in crate::tui) fn discover_session_choices_with_scope(
                 &path,
                 &current_path,
                 &current_cwd,
+                current_workspace_preset,
                 all_folders,
                 &mut canonical_cache,
                 &mut line,
@@ -240,6 +252,7 @@ fn summarize_session_choice(
     path: &Path,
     current_path: &Path,
     current_cwd: &Path,
+    current_workspace_preset: Option<&str>,
     all_folders: bool,
     canonical_cache: &mut HashMap<PathBuf, PathBuf>,
     line: &mut String,
@@ -258,10 +271,22 @@ fn summarize_session_choice(
     if reader.read_line(line).ok()? == 0 {
         return None;
     }
+    use pi_coding::SessionHeaderWorkspaceExt;
     let header: pi_session::SessionHeader =
         serde_json::from_str(line.trim_end_matches(['\r', '\n'])).ok()?;
-    if !all_folders && canonical_path_cached(&header.cwd, canonical_cache) != current_cwd {
-        return None;
+    let header_cwd = header.cwd().ok().flatten()?;
+    let (header_preset, _) = pi_coding::parse_workspace_preset_metadata(header.metadata.as_deref());
+    if !all_folders {
+        let matches_scope = match current_workspace_preset {
+            Some(active) => header_preset.as_deref() == Some(active),
+            None => {
+                header_preset.is_none()
+                    && canonical_path_cached(&header_cwd, canonical_cache) == current_cwd
+            }
+        };
+        if !matches_scope {
+            return None;
+        }
     }
 
     let mut message_count = 0u64;
@@ -336,7 +361,8 @@ fn summarize_session_choice(
         path: path.to_path_buf(),
         id: header.id,
         parent_session_id: header.parent_session_id,
-        cwd: header.cwd,
+        cwd: header_cwd,
+        workspace_preset: header_preset,
         name: name.and_then(|value| {
             let trimmed = value.trim().to_string();
             (!trimmed.is_empty()).then_some(trimmed)

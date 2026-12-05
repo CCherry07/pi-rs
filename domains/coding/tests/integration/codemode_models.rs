@@ -219,10 +219,13 @@ impl Fixture {
         let pi = Pi::builder(config).build().unwrap();
         let session = pi
             .sessions()
-            .create_session(pi_session::CreateSessionOptions::new(
-                &cwd,
-                agent.join("session.jsonl"),
-            ))
+            .create_session(
+                pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
+                    pi_session::CreateSessionOptions::jsonl(agent.join("session.jsonl")),
+                    &cwd,
+                )
+                .unwrap(),
+            )
             .await
             .unwrap();
         Self {

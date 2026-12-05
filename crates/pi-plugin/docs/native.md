@@ -58,10 +58,13 @@ impl Plugin for HelloPlugin {
 
 ## Runtime context / 运行时上下文
 
-Execution contexts and `PrepareContext` expose `workspace()` as an immutable multi-root view.
-`cwd()` is its execution-directory projection. Supplemental roots do not change relative path
-resolution or automatically merge resources. Rebuild native plugins against this SDK: the existing
-exact-build fingerprint rejects artifacts with the previous context layout.
+Execution contexts and `PrepareContext` expose `env()` as an immutable, domain-neutral
+`Environment` carrying open JSON metadata (readable across native `cdylib` and JavaScript
+boundaries) and zero-cost in-process typed extensions. Coding plugins and hosts layer
+`WorkspaceSnapshot`, `cwd`, `agent_dir`, and `project_trusted` onto `Environment` through
+`pi-workspace` (`CodingContextExt`, `coding_environment`, and metadata keys `"pi-rs.workspace"`,
+`"pi-rs.agent-dir"`, `"pi-rs.project-trusted"`). Rebuild native plugins against this SDK: ABI 40
+and the exact-build fingerprint reject artifacts with previous context layouts.
 
 Native callbacks receive Pi plugin capabilities directly on their context. There is no `pi()`
 accessor and plugins never retain or lock the concrete `AgentSession`. The host PluginContext is
@@ -78,7 +81,12 @@ impl Plugin for HelloPlugin {
     ) -> std::result::Result<BeforeAgentStartPatch, PluginError> {
         let model = context.models.current()?;
         let session = context.session.snapshot()?;
-        let trusted = context.session.is_project_trusted()?;
+        let trusted: bool = context
+            .env()
+            .metadata("pi-rs.project-trusted")
+            .ok()
+            .flatten()
+            .unwrap_or(false);
 
         context.ui.notify(
             NoticeLevel::Info,
@@ -99,11 +107,12 @@ There is no implicit `Deref` or generic `runtime` bucket. Session identity and l
 model-catalogue queries, and semantic product interaction therefore remain visibly separate at call
 sites. Their existing callback metadata such as plugin ID, run ID, provider/model ID, tool-call ID,
 and session identity remains available through read-only accessors such as `plugin_id()`,
-`run_id()`, `cwd()`, and `signal()`. `context.session.snapshot()` captures identity, entries, the
+`run_id()`, `env()`, and `signal()`. `context.session.snapshot()` captures identity, entries, the
 current branch, leaf, and labels in one coherent read; each entry has typed metadata and retains its
-complete Pi wire value through `raw()`. `context.cwd()` is the callback execution directory;
-`context.session.cwd()?` is the directory recorded by the active session. Standalone tool and
-command tests use `ToolContext::standalone(...)` / `CommandContext::standalone(...)`, making the
+complete Pi wire value through `raw()`. Domain plugins read workspace/host facts from
+`context.env()` (or via `pi_workspace::CodingContextExt` in Coding plugins). Standalone tool and
+command tests use `ToolContext::standalone(signal)` / `CommandContext::standalone(signal)` (plus
+`.with_env(...)` or `pi_workspace::standalone_tool_context(...)`), making the
 absence of session, model, and presentation capabilities explicit.
 Session contexts also expose typed `active_tools()`, `tools()`, and `commands()` reads. Async
 `context.ui.confirm(title, message)` requests a semantic yes/no decision from an interactive
@@ -155,7 +164,11 @@ for the extended provider/context traits and typed values; the existing exact-bu
 rejects previous artifacts before constructor resolution. Descriptor and loading policy are unchanged.
 
 Registered commands receive the stronger `CommandContext`; session replacement and navigation are
-unavailable on ordinary hooks and tools:
+unavailable on ordinary hooks and tools. `NewSessionOptions` accepts an optional `parent_session`
+and durable header `metadata` map so domain commands such as Coding's `/workspace` can encode target
+workspace metadata (e.g. `"pi-rs.workspace"`, `"pi-rs.workspace-preset"`, `"pi-rs.workspace-confine"`)
+and let the host's `SessionGenerationFactory::allocate_new_session` port allocate the target session
+file and header wire fields atomically:
 
 ```rust
 match context.session.create(NewSessionOptions::default()).await? {
@@ -259,29 +272,28 @@ The same pattern applies to `#[pi_plugin::native_plugin(factory)] impl Plugin`.
 The `factory` option requires an explicit `prepare`; without it, the macro supplies unit options
 and prepares through `Default`. Both native constructors call the owning trait's `prepare`.
 This replaces the separate `PluginFactory` author interface. Rebuild native plugins against the
-updated SDK. ABI 38 exports use the `PluginCreateV38` and `ProviderPluginCreateV38` constructor
-aliases with the `pi_plugin_create_v38` and `pi_provider_plugin_create_v38` symbols. The descriptor
+updated SDK. ABI 40 exports use the `PluginCreateV40` and `ProviderPluginCreateV40` constructor
+aliases with the `pi_plugin_create_v40` and `pi_provider_plugin_create_v40` symbols. The descriptor
 layout and process-long library-pinning contract remain current.
 
-`PrepareContext` exposes the immutable `workspace()`, its derived `cwd()`, the host's agent profile
-root through `agent_dir()`, and resolved project trust through `project_trusted()`. Native and
-statically linked plugins receive the same host environment. The trust decision controls whether
-project-local settings and resources may be enabled; it is supplied by the host, independently of
-manifest options and plugin load scope. It is not a filesystem or tool-execution permission.
-Plugins own configuration, data and cache paths within the profile root and
-create their own directories when needed; the loader no longer creates per-plugin data/cache
-directories. Existing files are retained. Plugins needing external resource paths accept them
-through their options. Package paths remain internal to manifest/artifact resolution, while load
+`PrepareContext` exposes the immutable domain-neutral `Environment` through `env()`. Native and
+statically linked plugins receive the same host environment (JSON metadata works across `cdylib`
+boundaries; in-process plugins may also use typed extensions). For Coding hosts, `pi-workspace`
+populates `"pi-rs.workspace"`, `"pi-rs.agent-dir"`, and `"pi-rs.project-trusted"` on `Environment`
+without persisting runtime-only host facts (`agent_dir`, `project_trusted`) into durable `.jsonl`
+session headers. The host decides whether project-local settings and resources may be enabled;
+plugins read that decision from the environment rather than their own `Options`. It is not a
+filesystem or tool-execution permission. Plugins own configuration, data and cache paths and
+create their own directories when needed; the loader does not create per-plugin data/cache
+directories. Package paths remain internal to manifest/artifact resolution, while load
 scope and generation bookkeeping stay outside the preparation interface. Terminal state, mutable
 registries, sessions and provider credentials are also unavailable during preparation.
 
-Direct callers use `PrepareContext::new(workspace, agent_dir, project_trusted)`; runtime callers use
-`prepare_plugin::<P>(agent_dir, project_trusted, options)` and let the runtime supply its candidate
-workspace. Native loaders use the same resolved trust for discovery and preparation.
-Replace the removed `package_dir()` / `data_dir()` / `cache_dir()` accessors with plugin-owned
-path resolution; `agent_dir()` is a profile root, not a per-plugin data directory. The removed
-`scope()` / `generation()` accessors have no preparation replacement. Rebuild native libraries
-against this SDK: the exact-build fingerprint rejects artifacts using the previous context layout.
+Direct callers use `PrepareContext::new(environment)` (or `pi_workspace::coding_prepare_context`
+for Coding); runtime callers configure `.env(environment)` on `PiRuntime::builder()` and register
+`prepare_plugin::<P>(options)`. Native loaders use the same resolved trust for discovery and
+preparation. Rebuild native libraries against this SDK: ABI 40 and the exact-build fingerprint
+reject artifacts using previous context layouts.
 
 ## Local loading / 本地加载
 
@@ -328,19 +340,23 @@ unchanged content reuses one pinned handle, while a rebuilt artifact gets a new 
 The SDK also pins the `serde_json::Value` map representation used by constructor options, so feature
 unification in a host workspace cannot silently change that Rust-ABI type's layout.
 
-The current contract is native **ABI 38**. `SessionContext` exposes `send_message`,
-`append_entry_with_receipt`, `path`, and `restore_isolated_session`, `IsolatedSessionHandle` exposes
-`send_custom_message`, and `SessionEntryView::shared_record` exposes typed `pi_core::session`
-records. ABI 37 switched open JSON values in tool, plugin, provider, prompt,
-session, and UI contracts to `Arc<serde_json::value::RawValue>` directly. Raw values retain member
-order, duplicate members, number lexemes, string escapes, and internal whitespace. Leading and
-trailing whitespace around the root value is discarded during admission. Constructor type aliases are
-`PluginCreateV38` and `ProviderPluginCreateV38`; exported constructor symbols are
-`pi_plugin_create_v38` and `pi_provider_plugin_create_v38`. The stable descriptor entry point and
-layout remain `pi_plugin_descriptor_v1`, `PluginDescriptorFnV1`, and
+The current contract is native **ABI 40**. ABI 40 adds frontend-agnostic semantic
+`Presentation` IR (`ToolPresenter` / `MessagePresenter` middleware registration on
+`RegisterContext`), plugin-published background `ActivitySnapshot`s (`publish_activity` /
+`clear_activity` on `SessionContext`), and read-only `IsolatedSessionHandle::subscribe_progress`.
+Previously, ABI 39 replaced hardcoded `workspace` / `cwd` /
+`agent_dir` / `project_trusted` fields on `PrepareContext`, execution contexts, `SessionIdentity`,
+`SessionSnapshot`, and `NewSessionOptions` with the domain-neutral `Environment` carrier (`env()`),
+moving Coding workspace types into `domains/coding/workspace` (`pi-workspace`), ABI 38
+exposed `send_message`, `append_entry_with_receipt`, `path`, and `restore_isolated_session` on
+`SessionContext`, `send_custom_message` on `IsolatedSessionHandle`, and `shared_record` on
+`SessionEntryView`, while ABI 37 switched open JSON values to `Arc<serde_json::value::RawValue>`.
+Constructor type aliases are `PluginCreateV40` and `ProviderPluginCreateV40`; exported constructor
+symbols are `pi_plugin_create_v40` and `pi_provider_plugin_create_v40`. The stable descriptor entry
+point and layout remain `pi_plugin_descriptor_v1`, `PluginDescriptorFnV1`, and
 `NativePluginDescriptorV1`.
 
-The loader resolves the descriptor first, then verifies ABI 38 and the exact-build fingerprint.
+The loader resolves the descriptor first, then verifies ABI 40 and the exact-build fingerprint.
 Only after both checks pass does it resolve the constructor selected by the descriptor kind.
 Rebuild native plugins against this SDK after any public contract or fingerprint input changes. The
 RawValue migration changes Rust layouts throughout both native plugin traits and their event values,
@@ -478,8 +494,8 @@ ABI 5 added the generation-bound Pi product context shared by agent, tool prepar
 command, provider, and session callbacks. ABI 4 added provider header/response hooks,
 ABI 3 added macro-derived agent hook interests, and ABI 2 added the shared `AgentContext` /
 `added_tool_names` surface. Older artifacts are rejected before any Rust-ABI constructor is
-resolved. The stable C descriptor remains `pi_plugin_descriptor_v1`; ABI 38 constructors use the
-`pi_plugin_create_v38` and `pi_provider_plugin_create_v38` symbols. Rebuild every native plugin
+resolved. The stable C descriptor remains `pi_plugin_descriptor_v1`; ABI 40 constructors use the
+`pi_plugin_create_v40` and `pi_provider_plugin_create_v40` symbols. Rebuild every native plugin
 against the current SDK after upgrading the host.
 
 Every factory call creates a fresh instance. Runtime and session reload continue to use the existing

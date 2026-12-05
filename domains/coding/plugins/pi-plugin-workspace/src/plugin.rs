@@ -1,24 +1,26 @@
+use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use async_trait::async_trait;
-use pi_core::{WorkspaceSnapshot, WorkspaceSpec};
 use pi_plugin::{
-    AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, Command, CommandContext,
-    CommandError, CommandOutcome, CommandSpec, CoreError, NoticeLevel, Plugin, PluginError,
-    PluginId, RegisterContext, ToolCallBlock, ToolCallEvent, ToolCallPatch,
+    AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, CoreError, Plugin,
+    PluginError, PluginId, RegisterContext, ToolCallEvent, ToolCallPatch,
 };
-use pi_plugin_bash::BashTool;
-use pi_plugin_edit::EditTool;
-use pi_plugin_find::FindTool;
-use pi_plugin_grep::GrepTool;
-use pi_plugin_ls::LsTool;
-use pi_plugin_read::ReadTool;
-use pi_plugin_write::WriteTool;
+use pi_plugin_bash::{BashPresenter, BashTool};
+use pi_plugin_edit::{EditPresenter, EditTool};
+use pi_plugin_find::{FindPresenter, FindTool};
+use pi_plugin_grep::{GrepPresenter, GrepTool};
+use pi_plugin_ls::{LsPresenter, LsTool};
+use pi_plugin_read::{ReadPresenter, ReadTool};
+use pi_plugin_write::{WritePresenter, WriteTool};
+use pi_workspace::{CodingContextExt, WorkspaceSnapshot, WorkspaceSpec};
 
+use crate::command::WorkspaceCommand;
 use crate::config::{
-    WorkspaceAccessMode, WorkspaceConfig, WorkspaceContextFile, WorkspaceRootEntry,
+    NamedWorkspacePreset, WorkspaceAccessMode, WorkspaceConfig, WorkspaceContextFile,
+    WorkspaceRootEntry,
 };
+use crate::confinement::check_tool_call_confinement;
 use crate::context::{discover_workspace_context_files, render_context_files};
 use crate::tools::{PathArgRequirement, WorkspaceBoundTool, WorkspacePathGuard};
 
@@ -130,9 +132,28 @@ impl WorkspacePlugin {
         self
     }
 
-    /// Registers the `/workspace` inspection slash command.
+    /// Registers the `/workspace` inspection and switching slash command.
     pub fn with_command(mut self, enabled: bool) -> Self {
         self.config.register_command = enabled;
+        self
+    }
+
+    /// Records the active preset name from `workspaces.json`.
+    pub fn active_workspace_name(mut self, name: impl Into<String>) -> Self {
+        let name = name.into();
+        self.config.active_workspace_name = (!name.trim().is_empty()).then_some(name);
+        self
+    }
+
+    /// Configures the `<agent_dir>/workspaces.json` path used by `/workspace` for listing and switching.
+    pub fn workspaces_file(mut self, path: impl Into<PathBuf>) -> Self {
+        self.config.workspaces_file = Some(path.into());
+        self
+    }
+
+    /// Attaches a workspace catalog snapshot for generation-local `/workspace` completions and in-memory switching.
+    pub fn configured_workspaces(mut self, workspaces: Vec<NamedWorkspacePreset>) -> Self {
+        self.config.configured_workspaces = workspaces;
         self
     }
 
@@ -171,21 +192,25 @@ impl Plugin for WorkspacePlugin {
                 guard.clone(),
                 PathArgRequirement::Required,
             )))?;
+            context.register_tool_presenter(Arc::new(ReadPresenter));
             context.register_tool(Arc::new(WorkspaceBoundTool::new(
                 GrepTool,
                 guard.clone(),
                 PathArgRequirement::OptionalDefaultCwd,
             )))?;
+            context.register_tool_presenter(Arc::new(GrepPresenter));
             context.register_tool(Arc::new(WorkspaceBoundTool::new(
                 FindTool,
                 guard.clone(),
                 PathArgRequirement::OptionalDefaultCwd,
             )))?;
+            context.register_tool_presenter(Arc::new(FindPresenter));
             context.register_tool(Arc::new(WorkspaceBoundTool::new(
                 LsTool,
                 guard.clone(),
                 PathArgRequirement::OptionalDefaultCwd,
             )))?;
+            context.register_tool_presenter(Arc::new(LsPresenter));
 
             if self.config.access_mode == WorkspaceAccessMode::ReadWrite {
                 context.register_tool(Arc::new(WorkspaceBoundTool::new(
@@ -193,26 +218,35 @@ impl Plugin for WorkspacePlugin {
                     guard.clone(),
                     PathArgRequirement::Required,
                 )))?;
+                context.register_tool_presenter(Arc::new(WritePresenter));
                 context.register_tool(Arc::new(WorkspaceBoundTool::new(
                     EditTool,
                     guard.clone(),
                     PathArgRequirement::Required,
                 )))?;
+                context.register_tool_presenter(Arc::new(EditPresenter));
                 if self.config.enable_bash {
                     context.register_tool(Arc::new(WorkspaceBoundTool::new(
                         BashTool,
                         guard,
                         PathArgRequirement::None,
                     )))?;
+                    context.register_tool_presenter(Arc::new(BashPresenter));
                 }
             }
         }
 
         if self.config.register_command {
-            context.register_command(Arc::new(WorkspaceCommand {
+            let command = Arc::new(WorkspaceCommand {
                 explicit_spec,
                 confine_to_roots: self.config.confine_to_roots,
-            }))?;
+                active_workspace_name: self.config.active_workspace_name.clone(),
+                active_workspace_settings: self.config.active_workspace_settings.clone(),
+                workspaces_file: self.config.workspaces_file.clone(),
+                configured_workspaces: self.config.configured_workspaces.clone(),
+            });
+            let completions = command.argument_completions();
+            context.register_command_with_completions(command, completions)?;
         }
 
         Ok(())
@@ -227,9 +261,16 @@ impl Plugin for WorkspacePlugin {
             .config
             .resolve_explicit_spec()
             .map_err(|error| PluginError::Failure(error.to_string()))?;
-        let active_spec = explicit_spec
-            .as_ref()
-            .unwrap_or_else(|| context.workspace().spec());
+        let active_spec: Cow<'_, WorkspaceSpec> = match explicit_spec.as_ref() {
+            Some(spec) => Cow::Borrowed(spec),
+            None => Cow::Owned(
+                context
+                    .require_workspace()
+                    .map_err(|error| PluginError::Failure(error.to_string()))?
+                    .spec()
+                    .clone(),
+            ),
+        };
 
         let mut sections = Vec::new();
 
@@ -271,7 +312,7 @@ impl Plugin for WorkspacePlugin {
 
         let mut context_files = self.config.inline_context_files.clone();
         if self.config.discover_context_files {
-            context_files.extend(discover_workspace_context_files(active_spec));
+            context_files.extend(discover_workspace_context_files(&active_spec));
         }
         let (rendered_context, contributions) = render_context_files(&context_files);
         if let Some(rendered_context) = rendered_context {
@@ -301,108 +342,7 @@ impl Plugin for WorkspacePlugin {
         context: AgentPluginContext,
         event: ToolCallEvent,
     ) -> Result<ToolCallPatch, PluginError> {
-        if !self.config.confine_to_roots {
-            return Ok(ToolCallPatch::default());
-        }
-        let path_mode = match event.tool_call.name.as_str() {
-            "read" | "write" | "edit" | "hashline_edit" => PathArgRequirement::Required,
-            "grep" | "find" | "ls" => PathArgRequirement::OptionalDefaultCwd,
-            _ => return Ok(ToolCallPatch::default()),
-        };
-
-        let explicit_spec = self
-            .config
-            .resolve_explicit_spec()
-            .map_err(|error| PluginError::Failure(error.to_string()))?;
-        let snapshot = explicit_spec
-            .map(WorkspaceSnapshot::from)
-            .unwrap_or_else(|| context.workspace().clone());
-        let guard = WorkspacePathGuard::new(snapshot, true);
-
-        let parsed: serde_json::Value =
-            serde_json::from_str(event.validated_args.get()).unwrap_or(serde_json::Value::Null);
-        let requested = match path_mode {
-            PathArgRequirement::Required => parsed.get("path").and_then(serde_json::Value::as_str),
-            PathArgRequirement::OptionalDefaultCwd => Some(
-                parsed
-                    .get("path")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("."),
-            ),
-            PathArgRequirement::None => None,
-        };
-
-        if let Some(requested) = requested
-            && let Err(error) = guard.check_path(requested)
-        {
-            return Ok(ToolCallPatch {
-                arguments: None,
-                block: Some(ToolCallBlock {
-                    reason: error.to_string(),
-                    terminate: false,
-                }),
-            });
-        }
-
-        Ok(ToolCallPatch::default())
-    }
-}
-
-struct WorkspaceCommand {
-    explicit_spec: Option<WorkspaceSpec>,
-    confine_to_roots: bool,
-}
-
-#[async_trait]
-impl Command for WorkspaceCommand {
-    fn spec(&self) -> CommandSpec {
-        CommandSpec {
-            name: "workspace".into(),
-            description: "Show active workspace directory and roots".into(),
-            argument_hint: None,
-        }
-    }
-
-    async fn execute(
-        &self,
-        context: CommandContext,
-        arguments: String,
-    ) -> Result<CommandOutcome, CommandError> {
-        let trimmed = arguments.trim();
-        if !trimmed.is_empty() && trimmed != "list" && trimmed != "status" {
-            return Err(CommandError::InvalidArguments(
-                "usage: /workspace [list|status] (configure persistent roots in .pi/workspace.json or ~/.pi/agent/workspace.json, or pass --add-dir / --workspace on launch)".into(),
-            ));
-        }
-        let spec = self
-            .explicit_spec
-            .as_ref()
-            .unwrap_or_else(|| context.workspace().spec());
-        let mut lines = vec![format!("Working directory: {}", spec.cwd().display())];
-        lines.push(format!(
-            "Path confinement: {}",
-            if self.confine_to_roots {
-                "confined to workspace roots"
-            } else {
-                "unconfined (OS permissions)"
-            }
-        ));
-        lines.push("Workspace roots:".into());
-        for root in spec.roots() {
-            let marker = if root.id == *spec.primary_root_id() {
-                " (primary)"
-            } else {
-                ""
-            };
-            lines.push(format!(
-                "  - {}{}: {}",
-                root.name,
-                marker,
-                root.path.display()
-            ));
-        }
-        context.ui.notify(NoticeLevel::Info, lines.join("\n"))?;
-        Ok(CommandOutcome::Handled)
+        check_tool_call_confinement(&self.config, &context, &event)
     }
 }
 
@@ -410,26 +350,30 @@ impl Command for WorkspaceCommand {
 mod tests {
     use std::sync::Arc;
 
+    use pi_workspace::{
+        WorkspaceRoot, WorkspaceRootId, WorkspaceRootOwnership, workspace_environment,
+    };
+
     use super::*;
 
     #[tokio::test]
     async fn roots_are_described_per_run_without_accumulating_in_base_prompt() {
-        let mut primary = pi_core::WorkspaceRoot::external("internal-app-id", "app", "/app");
-        primary.ownership = pi_core::WorkspaceRootOwnership::ManagedWorktree {
+        let mut primary = WorkspaceRoot::external("internal-app-id", "app", "/app");
+        primary.ownership = WorkspaceRootOwnership::ManagedWorktree {
             source_root: "/source-repository".into(),
         };
-        let spec = pi_core::WorkspaceSpec::new(
+        let spec = WorkspaceSpec::new(
             vec![
                 primary,
-                pi_core::WorkspaceRoot::external("internal-shared-id", "shared\nfiles", "/shared"),
+                WorkspaceRoot::external("internal-shared-id", "shared\nfiles", "/shared"),
             ],
-            pi_core::WorkspaceRootId::new("internal-app-id"),
+            WorkspaceRootId::new("internal-app-id"),
             "/app/src",
         )
         .unwrap();
-        let epoch = pi_plugin::PluginContextEpoch::with_workspace(
+        let epoch = pi_plugin::PluginContextEpoch::with_env(
             Arc::new(pi_plugin::UnavailablePluginContext),
-            Some(spec.snapshot()),
+            workspace_environment(spec.snapshot()),
         );
         let driver = pi_plugin::PluginDriver::new_with_context(
             vec![Arc::new(WorkspacePlugin::new())],
@@ -448,7 +392,6 @@ mod tests {
             let result = driver
                 .before_agent_start(
                     &pi_core::RunId::next(),
-                    spec.cwd(),
                     &pi_core::AbortHandle::new().1,
                     event.clone(),
                 )

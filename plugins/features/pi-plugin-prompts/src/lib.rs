@@ -974,7 +974,7 @@ mod tests {
             },
         };
         let runtime = pi_runtime::PiRuntime::builder()
-            .provider_plugin(ScriptedProviderPlugin::scripted([]))
+            .provider(ScriptedProviderPlugin::scripted([]))
             .plugin(PromptTemplatesPlugin::from_templates([template]))
             .build()
             .unwrap();
@@ -1002,7 +1002,7 @@ mod tests {
             },
         };
         let runtime = pi_runtime::PiRuntime::builder()
-            .provider_plugin(ScriptedProviderPlugin::scripted([]))
+            .provider(ScriptedProviderPlugin::scripted([]))
             .plugin(PromptTemplatesPlugin::from_templates([template]))
             .build()
             .unwrap();

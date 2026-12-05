@@ -73,13 +73,12 @@ fn options(allowed: bool) -> AgentSessionOptions {
     })
 }
 
-fn runtime(cwd: &Path, ready: bool) -> (PiRuntime, Arc<ScriptedProvider>) {
+fn runtime(_cwd: &Path, ready: bool) -> (PiRuntime, Arc<ScriptedProvider>) {
     let provider = ScriptedProviderPlugin::scripted(vec![ScriptedTurn::Text("done".into()); 8]);
     let capture = provider.provider();
     let runtime = PiRuntime::builder()
-        .workspace(pi_core::WorkspaceSpec::from_cwd(cwd))
         .plugin(Tools(ready))
-        .provider_plugin(provider)
+        .provider(provider)
         .agent_options(AgentOptions {
             provider_id: "scripted".into(),
             model_id: "test".into(),
@@ -91,8 +90,8 @@ fn runtime(cwd: &Path, ready: bool) -> (PiRuntime, Arc<ScriptedProvider>) {
     (runtime, capture)
 }
 
-fn saved(cwd: &Path, path: &Path, tools: &[&str]) {
-    let store = SessionStore::create(path, SessionHeader::new("intent", cwd)).unwrap();
+fn saved(_cwd: &Path, path: &Path, tools: &[&str]) {
+    let store = SessionStore::create(path, SessionHeader::new("intent")).unwrap();
     store
         .append_batch([
             SessionEntry::ModelChange(ModelChangeEntry {
@@ -291,19 +290,18 @@ async fn branch_checkout_fork_and_reload_restore_branch_local_pending_intent() {
     let mode = Arc::new(AtomicUsize::new(0));
     let manager = MultiSessionManager::new({
         let mode = mode.clone();
-        move |request: SessionGenerationRequest| {
+        move |_request: SessionGenerationRequest| {
             let mode = mode.load(Ordering::Acquire);
             async move {
                 Ok(PreparedSessionGeneration::new(
-                    runtime(&request.cwd, mode == 0).0,
+                    runtime(Path::new("."), mode == 0).0,
                     options(mode == 1),
                 ))
             }
         }
     });
     let session = manager
-        .create_session(CreateSessionOptions::new(
-            dir.path(),
+        .create_session(CreateSessionOptions::jsonl(
             dir.path().join("session.jsonl"),
         ))
         .await
@@ -359,24 +357,20 @@ async fn branch_checkout_fork_and_reload_restore_branch_local_pending_intent() {
 #[tokio::test]
 async fn plugin_setter_and_live_desired_reader_preserve_exact_intent_and_current_empty() {
     let dir = tempfile::tempdir().unwrap();
-    let manager = MultiSessionManager::new(|request: SessionGenerationRequest| async move {
+    let manager = MultiSessionManager::new(|_request: SessionGenerationRequest| async move {
         Ok(PreparedSessionGeneration::new(
-            runtime(&request.cwd, false).0,
+            runtime(Path::new("."), false).0,
             options(true),
         ))
     });
     let managed = manager
-        .create_session(CreateSessionOptions::new(
-            dir.path(),
-            dir.path().join("draft.jsonl"),
-        ))
+        .create_session(CreateSessionOptions::jsonl(dir.path().join("draft.jsonl")))
         .await
         .unwrap();
     let session = managed.current();
     use pi_plugin::SessionContextAccess;
     let context = crate::PiPluginContext::new(
         pi_plugin::PresentationMode::Print,
-        false,
         crate::PluginContextBinding::new(),
     );
     context.bind_generation_session(session.clone());
@@ -414,7 +408,7 @@ fn historical_candidates_include_header_all_branches_lanes_and_accepted_recovery
     };
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("draft.jsonl");
-    let mut header = SessionHeader::new("history-candidates", dir.path());
+    let mut header = SessionHeader::new("history-candidates");
     header
         .set_initial_active_tools(vec!["initial".into(), "duplicate".into()])
         .unwrap();

@@ -19,8 +19,8 @@ fn host_context(pool: &McpToolSet) -> (pi_plugin::PluginContextEpoch, ToolContex
     specs.extend(pool.inner.resource_tools.iter().map(|tool| tool.spec()));
     let epoch = pi_plugin::PluginContextEpoch::new(Arc::new(Catalog(specs)));
     let (_, signal) = pi_core::AbortHandle::new();
-    let context = ToolContext::with_plugin_context(PathBuf::from("/tmp"), signal, epoch.context())
-        .with_run_id("frozen-run".into());
+    let context =
+        ToolContext::with_plugin_context(signal, epoch.context()).with_run_id("frozen-run".into());
     (epoch, context)
 }
 
@@ -146,12 +146,8 @@ async fn ephemeral_context_uses_scoped_grants_without_parent_capabilities() {
     let fixture = Fixture::new(false).await;
     let (owner, _source, pool) = fixture.prepare().await;
     let epoch = pi_plugin::PluginContextEpoch::unavailable();
-    let context = ToolContext::with_plugin_context(
-        PathBuf::from("/tmp"),
-        pi_core::AbortHandle::new().1,
-        epoch.context(),
-    )
-    .with_run_id("ephemeral-run".into());
+    let context = ToolContext::with_plugin_context(pi_core::AbortHandle::new().1, epoch.context())
+        .with_run_id("ephemeral-run".into());
     assert!(matches!(
         context.session.tools(),
         Err(pi_plugin::PluginContextError::Unbound)
@@ -227,12 +223,8 @@ async fn ephemeral_context_cannot_bypass_retired_generation_or_missing_host_inve
     assert!(error.to_string().contains("retired"));
     assert_eq!(fixture.calls(), 0);
     let empty = pi_plugin::PluginContextEpoch::new(Arc::new(Catalog(vec![])));
-    let missing = ToolContext::with_plugin_context(
-        PathBuf::from("/tmp"),
-        pi_core::AbortHandle::new().1,
-        empty.context(),
-    )
-    .with_run_id("host-run".into());
+    let missing = ToolContext::with_plugin_context(pi_core::AbortHandle::new().1, empty.context())
+        .with_run_id("host-run".into());
     let error = invoke(&next_pool, "echo", missing).await.unwrap_err();
     assert!(error.to_string().contains("inventory changed"));
     assert_eq!(fixture.calls(), 0);

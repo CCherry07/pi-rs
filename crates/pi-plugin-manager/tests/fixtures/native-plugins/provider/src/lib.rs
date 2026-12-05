@@ -19,17 +19,26 @@ impl ProviderPlugin for FixtureProviderPlugin {
     type Options = FixtureOptions;
 
     fn prepare(context: &PrepareContext, options: Self::Options) -> PrepareResult<Option<Self>> {
-        if let Some(expected) = &options.expected_agent_dir
-            && context.agent_dir() != expected
-        {
-            return Err(PrepareError::initialization(
-                "incorrect agent profile directory",
-            ));
+        if let Some(expected) = &options.expected_agent_dir {
+            let actual = context
+                .env()
+                .metadata::<std::path::PathBuf>("pi-rs.agent-dir")
+                .map_err(|error| PrepareError::initialization(error.to_string()))?;
+            if actual.as_ref() != Some(expected) {
+                return Err(PrepareError::initialization(
+                    "incorrect agent profile directory",
+                ));
+            }
         }
-        if let Some(expected) = options.expected_project_trusted
-            && context.project_trusted() != expected
-        {
-            return Err(PrepareError::initialization("incorrect project trust"));
+        if let Some(expected) = options.expected_project_trusted {
+            let actual = context
+                .env()
+                .metadata::<bool>("pi-rs.project-trusted")
+                .map_err(|error| PrepareError::initialization(error.to_string()))?
+                .unwrap_or(false);
+            if actual != expected {
+                return Err(PrepareError::initialization("incorrect project trust"));
+            }
         }
         Ok(Some(Self {
             _marker: options.marker,

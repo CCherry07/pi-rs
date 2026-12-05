@@ -79,18 +79,11 @@ impl SessionGenerationFactory for Factory {
                 "scope fixture rejected candidate".into(),
             ));
         }
-        let cwd = if failure == 2 {
-            // Return a complete candidate which fails the slot's later validation.
-            request.cwd.join("wrong-workspace")
-        } else {
-            request.cwd
-        };
         let runtime = PiRuntime::builder()
-            .provider_plugin(ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
+            .provider(ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
                 "scope fixture response".into(),
             )]))
             .agent_options(AgentOptions {
-                cwd,
                 provider_id: ProviderId::new("scripted"),
                 model_id: ModelId::new("test"),
                 ..AgentOptions::default()
@@ -98,12 +91,21 @@ impl SessionGenerationFactory for Factory {
             .build()?;
         let revision = self.revision.clone();
         let baseline = revision.load(Ordering::Acquire);
-        Ok(PreparedSessionGeneration::new(
-            runtime,
+        let mut options =
             AgentSessionOptions::default().generation_freshness(Arc::new(move || {
                 Ok(revision.load(Ordering::Acquire) != baseline)
-            })),
-        ))
+            }));
+        if failure == 2 {
+            // Return a complete candidate which fails the slot's later validation.
+            options
+                .header_wire_fields
+                .insert("id".into(), crate::test_raw_json(serde_json::json!("bad")));
+            options = options.initial_model(
+                crate::InitialModelRequest::default()
+                    .requested("missing-provider", "missing-model"),
+            );
+        }
+        Ok(PreparedSessionGeneration::new(runtime, options))
     }
 }
 
@@ -133,7 +135,7 @@ fn runtime_scope_allocation_is_unique_under_concurrency() {
 async fn shared_factory_same_saved_path_isolates_managers_and_reopen() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("shared.jsonl");
-    drop(SessionStore::create(&path, SessionHeader::new("saved", directory.path())).unwrap());
+    drop(SessionStore::create(&path, SessionHeader::new("saved")).unwrap());
     let factory = Arc::new(Factory::default());
     let first_manager = factory.manager();
     let second_manager = factory.manager();
@@ -181,7 +183,7 @@ async fn reload_and_automatic_refresh_preserve_scope_without_new_wire_records() 
     let factory = Arc::new(Factory::default());
     let manager = factory.manager();
     let session = manager
-        .create_session(CreateSessionOptions::new(directory.path(), &path))
+        .create_session(CreateSessionOptions::jsonl(&path))
         .await
         .unwrap();
     let scope = factory.last_scope();
@@ -241,12 +243,12 @@ async fn new_resume_same_path_and_forks_allocate_fresh_scopes() {
     let factory = Arc::new(Factory::default());
     let manager = factory.manager();
     let session = manager
-        .create_session(CreateSessionOptions::new(directory.path(), &first_path))
+        .create_session(CreateSessionOptions::jsonl(&first_path))
         .await
         .unwrap();
     let mut scopes = HashSet::from([factory.last_scope()]);
     session
-        .new_session(directory.path(), &second_path)
+        .replace_session(CreateSessionOptions::jsonl(&second_path))
         .await
         .unwrap();
     assert!(scopes.insert(factory.last_scope()));
@@ -287,7 +289,7 @@ async fn failed_preparation_and_post_factory_validation_keep_published_scope() {
     let factory = Arc::new(Factory::default());
     let manager = factory.manager();
     let session = manager
-        .create_session(CreateSessionOptions::new(directory.path(), &path))
+        .create_session(CreateSessionOptions::jsonl(&path))
         .await
         .unwrap();
     let scope = factory.last_scope();
@@ -303,7 +305,9 @@ async fn failed_preparation_and_post_factory_validation_keep_published_scope() {
             factory.failure.store(failure, Ordering::Release);
             let result = match transition {
                 0 => session
-                    .new_session(directory.path(), directory.path().join("new.jsonl"))
+                    .replace_session(CreateSessionOptions::jsonl(
+                        directory.path().join("new.jsonl"),
+                    ))
                     .await
                     .map(|_| ()),
                 1 => session.resume_session(&path).await.map(|_| ()),
@@ -339,7 +343,7 @@ async fn concurrent_replacements_publish_scopes_only_after_preparation() {
     let factory = Arc::new(Factory::default());
     let manager = factory.manager();
     let session = manager
-        .create_session(CreateSessionOptions::new(directory.path(), &first_path))
+        .create_session(CreateSessionOptions::jsonl(&first_path))
         .await
         .unwrap();
     let original = session.current();
@@ -347,17 +351,23 @@ async fn concurrent_replacements_publish_scopes_only_after_preparation() {
     *factory.gate.lock().unwrap() = Some(gate.clone());
     let first = tokio::spawn({
         let session = session.clone();
-        let cwd = directory.path().to_owned();
-        async move { session.new_session(cwd, second_path).await }
+        async move {
+            session
+                .replace_session(CreateSessionOptions::jsonl(second_path))
+                .await
+        }
     });
     gate.entered.notified().await;
     assert!(Arc::ptr_eq(&original, &session.current()));
     assert_eq!(session.path(), first_path);
     let second = tokio::spawn({
         let session = session.clone();
-        let cwd = directory.path().to_owned();
         let third_path = third_path.clone();
-        async move { session.new_session(cwd, third_path).await }
+        async move {
+            session
+                .replace_session(CreateSessionOptions::jsonl(third_path))
+                .await
+        }
     });
     gate.release.notify_one();
     first.await.unwrap().unwrap();
@@ -387,7 +397,7 @@ async fn abrupt_slot_drop_then_same_path_creation_never_reuses_scope() {
     let factory = Arc::new(Factory::default());
     let manager = factory.manager();
     let session = manager
-        .create_session(CreateSessionOptions::new(directory.path(), &path))
+        .create_session(CreateSessionOptions::jsonl(&path))
         .await
         .unwrap();
     let scope = factory.last_scope();
@@ -396,7 +406,7 @@ async fn abrupt_slot_drop_then_same_path_creation_never_reuses_scope() {
     drop(manager);
     let manager = factory.manager();
     let session = manager
-        .create_session(CreateSessionOptions::new(directory.path(), &path))
+        .create_session(CreateSessionOptions::jsonl(&path))
         .await
         .unwrap();
     assert_ne!(factory.last_scope(), scope);

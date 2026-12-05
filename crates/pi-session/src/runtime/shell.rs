@@ -2,10 +2,27 @@ use super::activity::ActivityPhase;
 use super::context::ContextActivation;
 use super::{AgentSession, ShellExecutionOptions};
 use crate::{AgentMessage, SessionEntry, SessionError, next_unique_id, now_ms};
+use async_trait::async_trait;
 use pi_core::AbortHandle;
 use pi_plugin::{UserBashEvent, UserBashOperations, UserBashOverride, UserBashRequest};
-use pi_shell::{ShellChunk, ShellRequest, ShellResult};
+use pi_shell::{ShellChunk, ShellError, ShellRequest, ShellResult};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+/// Optional execution adapter supplied by the product generation.
+///
+/// The session owns cancellation, operation ordering, events and persistence.
+/// The adapter owns how a submitted command executes and its product defaults.
+/// Opening or replaying a session never calls this adapter.
+#[async_trait]
+pub trait SessionShellExecutor: Send + Sync {
+    /// Optional default working directory used when [`ShellExecutionOptions::cwd`] is omitted.
+    fn default_cwd(&self) -> Option<&Path> {
+        None
+    }
+
+    async fn execute(&self, request: ShellRequest) -> Result<ShellResult, ShellError>;
+}
 
 impl AgentSession {
     pub async fn execute_shell(
@@ -32,6 +49,11 @@ impl AgentSession {
             .publish_bash_start(id.clone(), command.clone(), options.exclude_from_context);
         let events = Arc::clone(&self.events);
         let update_id = id.clone();
+        let effective_cwd = options.cwd.clone().or_else(|| {
+            self.shell_executor
+                .as_deref()
+                .and_then(|executor| executor.default_cwd().map(Path::to_path_buf))
+        });
         let execution = async {
             let replacement = self
                 .plugin_driver()
@@ -40,7 +62,7 @@ impl AgentSession {
                     &UserBashEvent {
                         command: command.clone(),
                         exclude_from_context: options.exclude_from_context,
-                        cwd: self.runtime.cwd().to_path_buf(),
+                        cwd: effective_cwd.clone(),
                         signal: signal.clone(),
                     },
                 )
@@ -59,7 +81,7 @@ impl AgentSession {
             }
             let request = ShellRequest {
                 command: command.clone(),
-                cwd: self.runtime.cwd().to_path_buf(),
+                cwd: effective_cwd.unwrap_or_else(|| PathBuf::from(".")),
                 timeout: options.timeout,
                 shell_path: options.shell_path,
                 abort_signal: signal,

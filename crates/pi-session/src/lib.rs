@@ -25,9 +25,10 @@ pub use runtime::{
 };
 
 pub use management::{
-    AgentSessionReplacement, LiveRuntimeScopeId, PreparedSessionGeneration,
-    SessionGenerationActivation, SessionGenerationFactory, SessionGenerationOverlay,
-    SessionGenerationRequest,
+    AgentSessionReplacement, AllocatedSessionTarget, LiveRuntimeScopeId,
+    NewSessionAllocationRequest, PreparedSessionGeneration, SessionGenerationActivation,
+    SessionGenerationFactory, SessionGenerationOverlay, SessionGenerationRequest,
+    SessionPersistenceSnapshot, default_allocate_new_session,
 };
 pub(crate) use runtime::PreparedAgentSession;
 pub use runtime::compaction::{

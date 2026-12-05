@@ -107,7 +107,7 @@ fn runtime(
     stop: bool,
 ) -> PiRuntime {
     let mut builder = PiRuntime::builder()
-        .provider_plugin(provider)
+        .provider(provider)
         .agent_options(AgentOptions {
             provider_id: ProviderId::new("scripted"),
             model_id: ModelId::new("test"),
@@ -288,7 +288,6 @@ async fn boundary_cache_refreshes_journal_changes_on_error_and_reads_queues_live
     let slot = Arc::new(std::sync::Mutex::new(None));
     let access = Arc::new(pi_session::PiPluginContext::new(
         pi_plugin::PresentationMode::Print,
-        true,
         pi_session::PluginContextBinding::new(),
     ));
     let provider = ScriptedProviderPlugin::scripted([
@@ -297,7 +296,7 @@ async fn boundary_cache_refreshes_journal_changes_on_error_and_reads_queues_live
     ]);
     let mut builder = PiRuntime::builder()
         .plugin_context(access.clone())
-        .provider_plugin(provider)
+        .provider(provider)
         .agent_options(AgentOptions {
             provider_id: ProviderId::new("scripted"),
             model_id: ModelId::new("test"),
@@ -700,7 +699,7 @@ async fn abort_during_before_settle_signals_the_hook_and_prevents_another_reques
     let p = ScriptedProviderPlugin::scripted([ScriptedTurn::Text("done".into())]);
     let provider = p.provider();
     let runtime = PiRuntime::builder()
-        .provider_plugin(p)
+        .provider(p)
         .plugin(BlockingBoundary(started.clone()))
         .agent_options(AgentOptions {
             provider_id: ProviderId::new("scripted"),
@@ -784,7 +783,7 @@ fn content_edits_preserve_wire_metadata_and_reject_cross_branch_batches() {
     let dir = tempfile::tempdir().unwrap();
     let log = SessionStore::create(
         dir.path().join("s.jsonl"),
-        pi_session::SessionHeader::new("s", dir.path()),
+        pi_session::SessionHeader::new("s"),
     )
     .unwrap();
     let original = pi_session::AgentMessage::custom(raw_json(json!({"role":"user","content":"original","timestamp":1,"signature":"signed","extra":{"version":9}}))).unwrap();
@@ -851,7 +850,7 @@ async fn tool_results_are_durable_and_editable_before_the_next_provider_request(
     ]);
     let provider = p.provider();
     let runtime = PiRuntime::builder()
-        .provider_plugin(p)
+        .provider(p)
         .plugin(plugin)
         .plugin(pi_test_support::TestToolsPlugin::new())
         .agent_options(AgentOptions {
@@ -981,7 +980,7 @@ async fn edits_invalidate_stale_usage_and_unsent_boundary_input_survives_compact
         ]);
         let provider = p.provider();
         let runtime = PiRuntime::builder()
-            .provider_plugin(p)
+            .provider(p)
             .plugin(BoundaryCompactionProbe {
                 edits,
                 calls: calls.clone(),

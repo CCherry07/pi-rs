@@ -455,7 +455,13 @@ impl PreparedProviderLayers {
             (Some(file), Some(extension)) => {
                 let lower = file.compose_prepared(base, false)?;
                 let merged = extension.overlay_on(file);
-                let mut composed = merged.compose_with_prepared_base(&lower.models)?;
+                // Only apply the extension's own compat over `lower.models`; `file.compat`
+                // was already merged underneath file-defined model compat in `lower`.
+                let mut composed = merged.compose_prepared_with_compat(
+                    &lower.models,
+                    true,
+                    extension.compat.as_ref(),
+                )?;
                 file.apply_model_overrides(&mut composed.models)?;
                 Ok(composed)
             }
@@ -932,7 +938,7 @@ mod tests {
         std::fs::write(&path, config("Generation 1")).unwrap();
         let options = ModelsPluginOptions::new(&path);
         let runtime = PiRuntime::builder()
-            .try_provider_plugin_factory({
+            .try_provider({
                 let options = options.clone();
                 move || ModelsPlugin::load(options.clone())
             })
@@ -1114,9 +1120,11 @@ mod tests {
                     session_id: None,
                     headers: BTreeMap::new(),
                     sampling_params: BTreeMap::new(),
+                    service_tier: None,
+                    thinking_display: None,
+                    metadata_user_id: None,
                 },
                 pi_plugin::ProviderCallContext::without_plugins(
-                    directory.path(),
                     ProviderId::new("radius-dev"),
                     ModelId::new("custom-rad"),
                 ),

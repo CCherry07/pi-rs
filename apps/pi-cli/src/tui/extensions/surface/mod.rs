@@ -317,6 +317,28 @@ impl ExtensionSurface {
     pub(in crate::tui) fn ime_cursor_position(&self) -> Option<ratatui::layout::Position> {
         self.owners.focused_cursor_position()
     }
+    pub(in crate::tui) fn has_spinning_presentation(&self) -> bool {
+        self.frame.transcript.iter().any(|item| {
+            self.expected_transcript.get(&item.index) == Some(&item.fingerprint)
+                && item
+                    .presentation
+                    .as_ref()
+                    .is_some_and(pi_plugin::Presentation::contains_spinner)
+        })
+    }
+    pub(in crate::tui) fn transcript_presentation(
+        &self,
+        index: usize,
+    ) -> Option<&pi_plugin::Presentation> {
+        self.frame
+            .transcript
+            .iter()
+            .find(|item| {
+                item.index == index
+                    && self.expected_transcript.get(&index) == Some(&item.fingerprint)
+            })
+            .and_then(|item| item.presentation.as_ref())
+    }
     pub(in crate::tui) fn transcript_lines(&self, index: usize) -> Option<Vec<Line<'static>>> {
         let theme = self.theme.borrow();
         self.frame
@@ -325,10 +347,10 @@ impl ExtensionSurface {
             .find(|item| {
                 item.index == index
                     && self.expected_transcript.get(&index) == Some(&item.fingerprint)
+                    && item.presentation.is_none()
             })
-            .map(|item| {
-                runtime::render_lines(&item.root, self.snapshot.transcript_width.max(1), &theme)
-            })
+            .and_then(|item| item.root.as_ref())
+            .map(|root| runtime::render_lines(root, self.snapshot.transcript_width.max(1), &theme))
     }
     pub(in crate::tui) fn record_transcript_graphics(
         &self,
@@ -337,10 +359,18 @@ impl ExtensionSurface {
         scroll: usize,
     ) {
         let theme = self.theme.borrow();
-        if let Some(item) = self.frame.transcript.iter().find(|item| {
-            item.index == index && self.expected_transcript.get(&index) == Some(&item.fingerprint)
-        }) {
-            runtime::visit_paint_nodes(&item.root, area.width, &theme, &mut |node, image| {
+        if let Some(root) = self
+            .frame
+            .transcript
+            .iter()
+            .find(|item| {
+                item.index == index
+                    && self.expected_transcript.get(&index) == Some(&item.fingerprint)
+                    && item.presentation.is_none()
+            })
+            .and_then(|item| item.root.as_ref())
+        {
+            runtime::visit_paint_nodes(root, area.width, &theme, &mut |node, image| {
                 let scroll = scroll.min(usize::from(u16::MAX)) as u16;
                 if image.y < scroll {
                     return;

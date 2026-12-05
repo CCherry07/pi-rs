@@ -38,8 +38,7 @@ async fn current_oracle_invisible_cut_survives_live_persisted_rpc_replay_and_for
         assert_eq!(summary["persistedFirstKeptEntryId"], boundary);
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("session.jsonl");
-        let store =
-            SessionStore::create(&path, SessionHeader::new(name, directory.path())).unwrap();
+        let store = SessionStore::create(&path, SessionHeader::new(name)).unwrap();
         let records: Vec<SessionRecord> =
             serde_json::from_str(&serde_json::to_string(&case["rustEntries"]).unwrap()).unwrap();
         for mut record in records {
@@ -64,9 +63,8 @@ async fn current_oracle_invisible_cut_survives_live_persisted_rpc_replay_and_for
                 .map(|_| ScriptedTurn::Text("summary".into())),
         );
         let runtime = PiRuntime::builder()
-            .provider_plugin(plugin)
+            .provider(plugin)
             .agent_options(AgentOptions {
-                cwd: directory.path().to_path_buf(),
                 provider_id: ProviderId::new("scripted"),
                 model_id: ModelId::new("test"),
                 ..AgentOptions::default()
@@ -138,7 +136,7 @@ async fn current_oracle_invisible_cut_survives_live_persisted_rpc_replay_and_for
             let fork = replayed
                 .fork(
                     directory.path().join(format!("fork-{index}.jsonl")),
-                    SessionHeader::new(format!("fork-{index}"), directory.path()),
+                    SessionHeader::new(format!("fork-{index}")),
                     &options,
                 )
                 .unwrap();

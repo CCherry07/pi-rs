@@ -18,12 +18,13 @@ pi-plugin-ls.workspace = true
 pi-plugin-read.workspace = true
 pi-plugin-write.workspace = true
 pi-tool-support.workspace = true
+pi-workspace = { workspace = true, features = ["plugin"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
 
 [dev-dependencies]
 pi = { path = "../../../../crates/pi", default-features = false }
 pi-test-support.workspace = true
 tempfile = "3.21.0"
-tokio.workspace = true

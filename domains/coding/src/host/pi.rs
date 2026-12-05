@@ -5,7 +5,7 @@ use pi::plugin::PresentationMode;
 use pi::session::{PluginContextBinding, PluginUiBridge};
 use pi::{AgentHarness, MultiSessionManager};
 use pi_js_plugin::JsPluginHost;
-use pi_settings::{SettingsContext, SettingsManager};
+use pi_settings::SettingsManager;
 use tokio::sync::mpsc;
 
 use crate::{Config, ProductSessionFactory, ProjectTrustPromptRequest, ProjectTrustService};
@@ -45,10 +45,6 @@ impl Pi {
 
     pub fn sessions(&self) -> &MultiSessionManager {
         self.harness.sessions()
-    }
-
-    pub fn session_manager(&self) -> MultiSessionManager {
-        self.harness.session_manager()
     }
 
     pub fn agent_dir(&self) -> &Path {
@@ -93,7 +89,7 @@ impl PiBuilder {
     pub fn build(self) -> Result<Pi, String> {
         let settings = SettingsManager::new(&self.config.agent_dir);
         let default_trust = settings
-            .load(&SettingsContext::new(&self.config.cwd, false))
+            .load(&self.config.settings_context(false))
             .default_project_trust();
         let (project_trust, trust_requests) = ProjectTrustService::new(
             &self.config.agent_dir,
@@ -141,6 +137,7 @@ mod tests {
 
     #[tokio::test]
     async fn host_creates_independent_unsaved_sessions() {
+        use pi_workspace::CreateSessionOptionsWorkspaceExt;
         let directory = tempfile::tempdir().unwrap();
         let agent_dir = directory.path().join("agent");
         let host = Pi::builder(config(directory.path(), &agent_dir))
@@ -150,16 +147,21 @@ mod tests {
         let first_path = directory.path().join("first.jsonl");
         let first = host
             .sessions()
-            .create_session(pi::CreateSessionOptions::new(directory.path(), &first_path))
+            .create_session(
+                pi::CreateSessionOptions::jsonl(&first_path)
+                    .with_cwd(directory.path())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         let second_path = directory.path().join("second.jsonl");
         let second = host
             .sessions()
-            .create_session(pi::CreateSessionOptions::new(
-                directory.path(),
-                &second_path,
-            ))
+            .create_session(
+                pi::CreateSessionOptions::jsonl(&second_path)
+                    .with_cwd(directory.path())
+                    .unwrap(),
+            )
             .await
             .unwrap();
 
@@ -173,6 +175,7 @@ mod tests {
 
     #[tokio::test]
     async fn host_exposes_project_trust_before_loading_project_skills() {
+        use pi_workspace::CreateSessionOptionsWorkspaceExt;
         let directory = tempfile::tempdir().unwrap();
         let skill = directory.path().join(".pi/skills/desktop-probe");
         std::fs::create_dir_all(&skill).unwrap();
@@ -187,11 +190,15 @@ mod tests {
             .interactive_project_trust(true)
             .build()
             .unwrap();
-        let sessions = host.session_manager();
+        let sessions = host.sessions().clone();
         let cwd = directory.path().to_path_buf();
         let session = tokio::spawn(async move {
             sessions
-                .create_session(pi::CreateSessionOptions::new(&cwd, cwd.join("task.jsonl")))
+                .create_session(
+                    pi::CreateSessionOptions::jsonl(cwd.join("task.jsonl"))
+                        .with_cwd(&cwd)
+                        .unwrap(),
+                )
                 .await
         });
         let prompt = tokio::time::timeout(

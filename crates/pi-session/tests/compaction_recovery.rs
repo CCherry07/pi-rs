@@ -96,8 +96,8 @@ impl Harness {
         let provider = plugin.provider();
         let reasons = Arc::new(Mutex::new(Vec::new()));
         let runtime = PiRuntime::builder()
-            .provider_plugin(plugin)
-            .provider_plugin(Catalog)
+            .provider(plugin)
+            .provider(Catalog)
             .plugin(pi_test_support::TestToolsPlugin::new())
             .plugin(SummaryHook {
                 reasons: reasons.clone(),
@@ -533,7 +533,7 @@ async fn steering_during_successful_or_cancelled_compaction_is_delivered_once() 
         let release = Arc::new(tokio::sync::Notify::new());
         let session = AgentSession::create(
             PiRuntime::builder()
-                .provider_plugin(plugin)
+                .provider(plugin)
                 .plugin(PausedSummary {
                     entered: entered.clone(),
                     release: release.clone(),
@@ -610,8 +610,8 @@ async fn recovery_budget_resets_when_a_queued_user_message_starts() {
     let release = Arc::new(tokio::sync::Notify::new());
     let session = AgentSession::create(
         PiRuntime::builder()
-            .provider_plugin(plugin)
-            .provider_plugin(Catalog)
+            .provider(plugin)
+            .provider(Catalog)
             .plugin(PausedSummary {
                 entered: entered.clone(),
                 release: release.clone(),
@@ -672,11 +672,9 @@ async fn prompt_too_long_recovers_without_requiring_the_word_context() {
 async fn resumed_recovery_omits_the_failed_tool_call_and_its_result_before_the_new_prompt() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("session.jsonl");
-    let store = pi_session::SessionStore::create(
-        &path,
-        pi_session::SessionHeader::new("resumed-recovery", directory.path()),
-    )
-    .unwrap();
+    let store =
+        pi_session::SessionStore::create(&path, pi_session::SessionHeader::new("resumed-recovery"))
+            .unwrap();
     store
         .append_message(Message::User(pi_core::UserMessage::text(
             "unfinished work",
@@ -699,10 +697,9 @@ async fn resumed_recovery_omits_the_failed_tool_call_and_its_result_before_the_n
     let provider = plugin.provider();
     let session = AgentSession::open(
         PiRuntime::builder()
-            .provider_plugin(plugin)
-            .provider_plugin(Catalog)
+            .provider(plugin)
+            .provider(Catalog)
             .agent_options(pi_agent::AgentOptions {
-                cwd: directory.path().to_path_buf(),
                 ..Default::default()
             })
             .plugin(SummaryHook {
@@ -754,10 +751,7 @@ async fn failed_summary_does_not_resurrect_the_recovery_attempt() {
     ]);
     let provider = plugin.provider();
     let session = AgentSession::create(
-        PiRuntime::builder()
-            .provider_plugin(plugin)
-            .build()
-            .unwrap(),
+        PiRuntime::builder().provider(plugin).build().unwrap(),
         directory.path().join("session.jsonl"),
         AgentSessionOptions::default()
             .compaction(CompactionSettings {
@@ -848,7 +842,7 @@ async fn cancelled_recovery_omission_is_durable_even_without_a_summary() {
     harness.session.shutdown().await;
     let reopened = AgentSession::open(
         PiRuntime::builder()
-            .provider_plugin(ScriptedProviderPlugin::scripted([]))
+            .provider(ScriptedProviderPlugin::scripted([]))
             .build()
             .unwrap(),
         harness.directory.path().join("session.jsonl"),

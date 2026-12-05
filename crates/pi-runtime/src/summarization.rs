@@ -202,8 +202,8 @@ mod tests {
             ScriptedProviderPlugin::scripted((0..4).map(|_| ScriptedTurn::Text("ok".into())));
         let provider = scripted.provider();
         let runtime = PiRuntime::builder()
-            .provider_plugin(scripted)
-            .provider_plugin(Catalog(model()))
+            .provider(scripted)
+            .provider(Catalog(model()))
             .build()
             .unwrap();
         runtime.agent().set_session_id(Some("parent".into()));
@@ -248,8 +248,8 @@ mod tests {
         ]);
         let provider = scripted.provider();
         let runtime = PiRuntime::builder()
-            .provider_plugin(scripted)
-            .provider_plugin(Catalog(model()))
+            .provider(scripted)
+            .provider(Catalog(model()))
             .build()
             .unwrap();
         let request = runtime.prepare_summarization_request(request());
@@ -282,8 +282,8 @@ mod tests {
         chosen.max_tokens = 0;
         chosen.context_window = 0;
         let runtime = PiRuntime::builder()
-            .provider_plugin(ScriptedProviderPlugin::scripted([]))
-            .provider_plugin(Catalog(chosen))
+            .provider(ScriptedProviderPlugin::scripted([]))
+            .provider(Catalog(chosen))
             .build()
             .unwrap();
         let mut req = request();
@@ -313,8 +313,8 @@ mod tests {
     #[test]
     fn summary_fit_uses_only_usage_that_covers_the_current_prefix() {
         let runtime = PiRuntime::builder()
-            .provider_plugin(ScriptedProviderPlugin::scripted([]))
-            .provider_plugin(Catalog(model()))
+            .provider(ScriptedProviderPlugin::scripted([]))
+            .provider(Catalog(model()))
             .build()
             .unwrap();
         let mut req = request();
@@ -345,8 +345,8 @@ mod tests {
     #[test]
     fn summarization_policy_estimates_custom_message_content_without_panicking() {
         let runtime = PiRuntime::builder()
-            .provider_plugin(ScriptedProviderPlugin::scripted([]))
-            .provider_plugin(Catalog(model()))
+            .provider(ScriptedProviderPlugin::scripted([]))
+            .provider(Catalog(model()))
             .build()
             .unwrap();
         let content = "😀custom context".repeat(5_000);
@@ -386,8 +386,8 @@ mod tests {
             model.max_tokens = cap;
             model.context_window = window;
             let runtime = PiRuntime::builder()
-                .provider_plugin(ScriptedProviderPlugin::scripted([]))
-                .provider_plugin(Catalog(model))
+                .provider(ScriptedProviderPlugin::scripted([]))
+                .provider(Catalog(model))
                 .build()
                 .unwrap();
             let mut req = request();

@@ -3,6 +3,7 @@ mod abort;
 mod agent_context;
 mod assistant_stream;
 mod context_usage;
+mod environment;
 mod events;
 mod ids;
 pub mod json;
@@ -14,7 +15,6 @@ pub mod session;
 mod stream;
 mod tool;
 mod usage;
-mod workspace;
 pub use abort::{AbortError, AbortHandle, AbortSignal};
 pub use agent_context::AgentContext;
 pub use assistant_stream::{AssistantStream, AssistantStreamId, AssistantStreamView};
@@ -22,6 +22,7 @@ pub use context_usage::{
     ContextBudget, ContextCategory, ContextCategoryUsage, ContextRequestUsage, ContextUsageItem,
     PromptContribution,
 };
+pub use environment::{Environment, EnvironmentBuilder};
 pub use events::AgentEvent;
 pub use ids::{ModelId, PluginId, ProviderId, RunId, ToolCallId};
 pub use message::{
@@ -45,7 +46,3 @@ pub use tool::{
     ToolResult, ToolSchemaStrict, ToolSpec, ToolUpdate,
 };
 pub use usage::{Usage, UsageCost};
-pub use workspace::{
-    WorkspaceError, WorkspaceRoot, WorkspaceRootId, WorkspaceRootOwnership, WorkspaceSnapshot,
-    WorkspaceSpec,
-};

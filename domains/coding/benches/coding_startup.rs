@@ -71,8 +71,9 @@ fn main() -> BenchResult {
                 .parent()
                 .ok_or("allocated session path missing parent directory")?;
             fs::create_dir_all(parent)?;
+            use pi_coding::SessionHeaderWorkspaceExt;
             for index in 0..1_000 {
-                let header = SessionHeader::new(format!("known-{index}"), &fixture.cwd);
+                let header = SessionHeader::new(format!("known-{index}")).with_cwd(&fixture.cwd)?;
                 let mut file = File::create(parent.join(format!("session-{index:04}.jsonl")))?;
                 serde_json::to_writer(&mut file, &header)?;
                 file.write_all(b"\n")?;
@@ -85,9 +86,14 @@ fn main() -> BenchResult {
             let host = Pi::builder(fixture.config.clone())
                 .presentation_mode(PresentationMode::Rpc)
                 .build()?;
-            let session = executor.block_on(host.sessions().create_session(
-                CreateSessionOptions::new(&fixture.cwd, &target.path).with_session_id(target.id),
-            ))?;
+            use pi_coding::CreateSessionOptionsWorkspaceExt;
+            let session = executor.block_on(
+                host.sessions().create_session(
+                    CreateSessionOptions::jsonl(&target.path)
+                        .session_id(target.id)
+                        .with_cwd(&fixture.cwd)?,
+                ),
+            )?;
             let path = session.path();
             black_box(&session);
             executor.block_on(host.sessions().shutdown())?;
@@ -109,9 +115,14 @@ fn run_create_session(
         .build()?;
     let repo = JsonlSessionRepo::new(fixture.agent_dir.join("sessions"));
     let target = repo.allocate_new(&fixture.cwd)?;
-    let session = executor.block_on(host.sessions().create_session(
-        CreateSessionOptions::new(&fixture.cwd, target.path).with_session_id(target.id),
-    ))?;
+    use pi_coding::CreateSessionOptionsWorkspaceExt;
+    let session = executor.block_on(
+        host.sessions().create_session(
+            CreateSessionOptions::jsonl(target.path)
+                .session_id(target.id)
+                .with_cwd(&fixture.cwd)?,
+        ),
+    )?;
     let live = session.current();
     if expect_skills {
         let skill_commands = live

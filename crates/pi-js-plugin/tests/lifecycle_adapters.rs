@@ -387,8 +387,26 @@ async fn dynamic_hook_snapshots_replace_the_frozen_manifest_callbacks() {
         dispatcher.clone(),
     )
     .unwrap();
-    let (driver, _) = RegistriesBuilder::new()
-        .register_plugins(generation.plugins())
+    let env = pi_core::Environment::builder()
+        .metadata(
+            pi_js_plugin::WORKSPACE_METADATA_KEY,
+            &json!({
+                "roots": [{"id": "primary", "label": "workspace", "path": "/workspace", "ownership": "external"}],
+                "primaryRootId": "primary",
+                "executionDir": "/workspace",
+            }),
+        )
+        .unwrap()
+        .build();
+    let (driver, _, _) = RegistriesBuilder::new()
+        .register_plugin_sets_with_context(
+            generation.plugins(),
+            Vec::new(),
+            pi_plugin::PluginContextEpoch::with_env(
+                Arc::new(pi_plugin::UnavailablePluginContext),
+                env,
+            ),
+        )
         .unwrap();
     let (_, signal) = AbortHandle::new();
 
@@ -396,7 +414,6 @@ async fn dynamic_hook_snapshots_replace_the_frozen_manifest_callbacks() {
         driver
             .agent_end(
                 &RunId::new(run),
-                std::path::Path::new("/workspace"),
                 &signal,
                 pi_plugin::AgentEndEvent {
                     messages: Vec::new(),
@@ -524,7 +541,6 @@ async fn dynamic_provider_and_session_hooks_need_no_frozen_callback_manifest() {
                 1,
                 ProviderId::new("provider"),
                 ModelId::new("model"),
-                "/workspace".into(),
                 signal,
             ),
             BeforeProviderRequestEvent {
@@ -538,8 +554,26 @@ async fn dynamic_provider_and_session_hooks_need_no_frozen_callback_manifest() {
         Some(r#"{"dynamic":true}"#)
     );
 
-    let (driver, _) = RegistriesBuilder::new()
-        .register_plugins(generation.plugins())
+    let env = pi_core::Environment::builder()
+        .metadata(
+            pi_js_plugin::WORKSPACE_METADATA_KEY,
+            &json!({
+                "roots": [{"id": "primary", "label": "workspace", "path": "/workspace", "ownership": "external"}],
+                "primaryRootId": "primary",
+                "executionDir": "/workspace",
+            }),
+        )
+        .unwrap()
+        .build();
+    let (driver, _, _) = RegistriesBuilder::new()
+        .register_plugin_sets_with_context(
+            generation.plugins(),
+            Vec::new(),
+            pi_plugin::PluginContextEpoch::with_env(
+                Arc::new(pi_plugin::UnavailablePluginContext),
+                env,
+            ),
+        )
         .unwrap();
     let session_result = driver
         .session_before_switch(
@@ -548,7 +582,6 @@ async fn dynamic_provider_and_session_hooks_need_no_frozen_callback_manifest() {
                 identity: SessionIdentity {
                     id: "session".to_string(),
                     path: "/sessions/session.jsonl".into(),
-                    cwd: "/workspace".into(),
                     parent_session_id: None,
                 },
             },
@@ -616,7 +649,6 @@ async fn javascript_callbacks_use_the_runtime_plugin_context_epoch() {
 
     driver
         .input(
-            std::path::Path::new("/workspace"),
             &signal,
             InputEvent {
                 text: "original".to_string(),
@@ -644,15 +676,32 @@ async fn javascript_callbacks_use_the_runtime_plugin_context_epoch() {
 async fn before_agent_start_exposes_pi_prompt_and_images_to_javascript() {
     let dispatcher = Arc::new(LifecycleDispatcher::default());
     let generation = generation(Arc::clone(&dispatcher));
-    let (driver, _) = RegistriesBuilder::new()
-        .register_plugins(generation.plugins())
+    let env = pi_core::Environment::builder()
+        .metadata(
+            pi_js_plugin::WORKSPACE_METADATA_KEY,
+            &json!({
+                "roots": [{"id": "primary", "label": "workspace", "path": "/workspace", "ownership": "external"}],
+                "primaryRootId": "primary",
+                "executionDir": "/workspace",
+            }),
+        )
+        .unwrap()
+        .build();
+    let (driver, _, _) = RegistriesBuilder::new()
+        .register_plugin_sets_with_context(
+            generation.plugins(),
+            Vec::new(),
+            pi_plugin::PluginContextEpoch::with_env(
+                Arc::new(pi_plugin::UnavailablePluginContext),
+                env,
+            ),
+        )
         .unwrap();
     let (_, signal) = AbortHandle::new();
 
     let patch = driver
         .before_agent_start(
             &RunId::new("run"),
-            std::path::Path::new("/workspace"),
             &signal,
             BeforeAgentStartEvent {
                 prompt_state: None,
@@ -727,7 +776,7 @@ async fn one_javascript_source_shares_one_plugin_across_agent_and_session_hooks(
     assert_eq!(
         command
             .execute(
-                CommandContext::standalone("/workspace".into(), signal.clone()),
+                CommandContext::standalone(signal.clone()),
                 "original".to_string(),
             )
             .await
@@ -737,7 +786,6 @@ async fn one_javascript_source_shares_one_plugin_across_agent_and_session_hooks(
     assert_eq!(
         driver
             .input(
-                std::path::Path::new("/workspace"),
                 &signal,
                 InputEvent {
                     text: "original".to_string(),
@@ -768,7 +816,6 @@ async fn one_javascript_source_shares_one_plugin_across_agent_and_session_hooks(
                 3,
                 ProviderId::new("provider"),
                 ModelId::new("model"),
-                "/workspace".into(),
                 signal,
             ),
             BeforeProviderRequestEvent {
@@ -790,7 +837,6 @@ async fn one_javascript_source_shares_one_plugin_across_agent_and_session_hooks(
                 SessionIdentity {
                     id: "session".to_string(),
                     path: "/sessions/session.jsonl".into(),
-                    cwd: "/workspace".into(),
                     parent_session_id: None,
                 },
             ),
@@ -810,7 +856,6 @@ async fn one_javascript_source_shares_one_plugin_across_agent_and_session_hooks(
                 SessionIdentity {
                     id: "session".to_string(),
                     path: "/sessions/session.jsonl".into(),
-                    cwd: "/workspace".into(),
                     parent_session_id: None,
                 },
             ),
@@ -860,17 +905,34 @@ async fn one_javascript_source_shares_one_plugin_across_agent_and_session_hooks(
 async fn turn_metadata_and_message_end_replacement_match_pi() {
     let dispatcher = Arc::new(LifecycleDispatcher::default());
     let generation = generation(Arc::clone(&dispatcher));
-    let (driver, _) = RegistriesBuilder::new()
-        .register_plugins(generation.plugins())
+    let env = pi_core::Environment::builder()
+        .metadata(
+            pi_js_plugin::WORKSPACE_METADATA_KEY,
+            &json!({
+                "roots": [{"id": "primary", "label": "workspace", "path": "/workspace", "ownership": "external"}],
+                "primaryRootId": "primary",
+                "executionDir": "/workspace",
+            }),
+        )
+        .unwrap()
+        .build();
+    let (driver, _, _) = RegistriesBuilder::new()
+        .register_plugin_sets_with_context(
+            generation.plugins(),
+            Vec::new(),
+            pi_plugin::PluginContextEpoch::with_env(
+                Arc::new(pi_plugin::UnavailablePluginContext),
+                env,
+            ),
+        )
         .unwrap();
     let (_, signal) = AbortHandle::new();
     let run_id = RunId::new("run");
-    let cwd = std::path::Path::new("/workspace");
+    let _cwd = std::path::Path::new("/workspace");
 
     driver
         .turn_start(
             &run_id,
-            cwd,
             &signal,
             TurnStartEvent {
                 turn_index: 3,
@@ -881,7 +943,6 @@ async fn turn_metadata_and_message_end_replacement_match_pi() {
     driver
         .turn_end(
             &run_id,
-            cwd,
             &signal,
             TurnEndEvent {
                 boundary: None,
@@ -896,7 +957,6 @@ async fn turn_metadata_and_message_end_replacement_match_pi() {
     let replacement = driver
         .message_end(
             &run_id,
-            cwd,
             &signal,
             MessageEndEvent {
                 message: Message::User(UserMessage::text("original", 1)),
@@ -928,15 +988,32 @@ async fn turn_metadata_and_message_end_replacement_match_pi() {
 async fn agent_settled_is_active_and_isolates_callback_failures() {
     let dispatcher = Arc::new(LifecycleDispatcher::default());
     let generation = generation(Arc::clone(&dispatcher));
-    let (driver, _) = RegistriesBuilder::new()
-        .register_plugins(generation.plugins())
+    let env = pi_core::Environment::builder()
+        .metadata(
+            pi_js_plugin::WORKSPACE_METADATA_KEY,
+            &json!({
+                "roots": [{"id": "primary", "label": "workspace", "path": "/workspace", "ownership": "external"}],
+                "primaryRootId": "primary",
+                "executionDir": "/workspace",
+            }),
+        )
+        .unwrap()
+        .build();
+    let (driver, _, _) = RegistriesBuilder::new()
+        .register_plugin_sets_with_context(
+            generation.plugins(),
+            Vec::new(),
+            pi_plugin::PluginContextEpoch::with_env(
+                Arc::new(pi_plugin::UnavailablePluginContext),
+                env,
+            ),
+        )
         .unwrap();
     let (_, signal) = AbortHandle::new();
 
     driver
         .agent_settled(
             &RunId::new("settled-run"),
-            std::path::Path::new("/workspace"),
             &signal,
             AgentSettledEvent { aborted: true },
         )
@@ -994,8 +1071,26 @@ async fn observer_hooks_share_one_generation_batch_and_one_compact_stream_encodi
         dispatcher.clone(),
     )
     .unwrap();
-    let (driver, _) = RegistriesBuilder::new()
-        .register_plugins(generation.plugins())
+    let env = pi_core::Environment::builder()
+        .metadata(
+            pi_js_plugin::WORKSPACE_METADATA_KEY,
+            &json!({
+                "roots": [{"id": "primary", "label": "workspace", "path": "/workspace", "ownership": "external"}],
+                "primaryRootId": "primary",
+                "executionDir": "/workspace",
+            }),
+        )
+        .unwrap()
+        .build();
+    let (driver, _, _) = RegistriesBuilder::new()
+        .register_plugin_sets_with_context(
+            generation.plugins(),
+            Vec::new(),
+            pi_plugin::PluginContextEpoch::with_env(
+                Arc::new(pi_plugin::UnavailablePluginContext),
+                env,
+            ),
+        )
         .unwrap();
     assert_eq!(
         driver.plugin_order(),
@@ -1009,7 +1104,6 @@ async fn observer_hooks_share_one_generation_batch_and_one_compact_stream_encodi
     driver
         .message_update(
             &RunId::new("batch-run"),
-            std::path::Path::new("/workspace"),
             &signal,
             MessageUpdateEvent {
                 stream: assistant_stream(assistant("cumulative-message-only")),
@@ -1316,7 +1410,6 @@ async fn deep_lifecycle_values_cross_the_javascript_adapter() {
     let agent_context = AgentPluginContext::unavailable_for_testing(
         PluginId::new("extension"),
         RunId::new("run"),
-        "/workspace".into(),
         signal.clone(),
     );
     assert_eq!(
@@ -1332,15 +1425,32 @@ async fn deep_lifecycle_values_cross_the_javascript_adapter() {
         .unwrap();
     plugin.boundary_hook_finished(1);
 
-    let (driver, _) = RegistriesBuilder::new()
-        .register_plugins(generation.plugins())
+    let env = pi_core::Environment::builder()
+        .metadata(
+            pi_js_plugin::WORKSPACE_METADATA_KEY,
+            &json!({
+                "roots": [{"id": "primary", "label": "workspace", "path": "/workspace", "ownership": "external"}],
+                "primaryRootId": "primary",
+                "executionDir": "/workspace",
+            }),
+        )
+        .unwrap()
+        .build();
+    let (driver, _, _) = RegistriesBuilder::new()
+        .register_plugin_sets_with_context(
+            generation.plugins(),
+            Vec::new(),
+            pi_plugin::PluginContextEpoch::with_env(
+                Arc::new(pi_plugin::UnavailablePluginContext),
+                env,
+            ),
+        )
         .unwrap();
     let dispatch_context = SessionDispatchContext {
         generation: 1,
         identity: SessionIdentity {
             id: "session".to_string(),
             path: "/sessions/session.jsonl".into(),
-            cwd: "/workspace".into(),
             parent_session_id: None,
         },
     };
@@ -1431,14 +1541,31 @@ async fn boundary_callbacks_rebuild_previews_between_handlers_and_sources() {
         Arc::new(BoundaryDispatcher),
     )
     .unwrap();
-    let (driver, _) = RegistriesBuilder::new()
-        .register_plugins(generation.plugins())
+    let env = pi_core::Environment::builder()
+        .metadata(
+            pi_js_plugin::WORKSPACE_METADATA_KEY,
+            &json!({
+                "roots": [{"id": "primary", "label": "workspace", "path": "/workspace", "ownership": "external"}],
+                "primaryRootId": "primary",
+                "executionDir": "/workspace",
+            }),
+        )
+        .unwrap()
+        .build();
+    let (driver, _, _) = RegistriesBuilder::new()
+        .register_plugin_sets_with_context(
+            generation.plugins(),
+            Vec::new(),
+            pi_plugin::PluginContextEpoch::with_env(
+                Arc::new(pi_plugin::UnavailablePluginContext),
+                env,
+            ),
+        )
         .unwrap();
     let (_, signal) = AbortHandle::new();
     let result = driver
         .dispatch_boundary(
             &RunId::new("run"),
-            std::path::Path::new("."),
             &signal,
             None,
             pi_plugin::AgentActivityOutcome::Completed,

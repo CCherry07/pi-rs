@@ -330,14 +330,9 @@ impl AgentSession {
         let mut preview_cache = BoundaryPreviewCache::default();
         let result = self
             .plugin_driver
-            .dispatch_boundary(
-                run_id,
-                self.runtime.cwd(),
-                signal,
-                turn,
-                outcome,
-                |drafts| self.boundary_preview(drafts, hook, &mut preview_cache),
-            )
+            .dispatch_boundary(run_id, signal, turn, outcome, |drafts| {
+                self.boundary_preview(drafts, hook, &mut preview_cache)
+            })
             .await;
         let drafts = result.entries.unwrap_or_default();
         if !drafts.is_empty() {

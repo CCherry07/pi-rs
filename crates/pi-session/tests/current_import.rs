@@ -9,8 +9,8 @@ fn custom_message(value: Value) -> AgentMessage {
     AgentMessage::custom(Arc::from(serde_json::value::to_raw_value(&value).unwrap())).unwrap()
 }
 
-fn create_current_session(path: &Path, cwd: &Path) {
-    let store = SessionStore::create(path, SessionHeader::new("native-session", cwd)).unwrap();
+fn create_current_session(path: &Path, _cwd: &Path) {
+    let store = SessionStore::create(path, SessionHeader::new("native-session")).unwrap();
     store
         .append_message(custom_message(json!({
             "role": "user",

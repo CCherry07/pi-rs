@@ -4,6 +4,8 @@
 //! Runs OAuth (browser callback, device code, manual code entry) and API-key login flows
 //! directly inside the editor region framed by `DynamicBorder`, without suspending the TUI.
 
+use std::sync::Arc;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
 use ratatui::style::Modifier;
@@ -42,14 +44,34 @@ pub(in crate::tui) enum LoginUiEvent {
     Finished(Result<String, String>),
 }
 
+pub(in crate::tui) trait BrowserOpener: Send + Sync {
+    fn open(&self, url: &str) -> Result<(), String>;
+}
+
+pub(in crate::tui) struct SystemBrowserOpener;
+
+impl BrowserOpener for SystemBrowserOpener {
+    fn open(&self, url: &str) -> Result<(), String> {
+        auth::open_browser(url)
+    }
+}
+
 /// Async [`AuthPrompter`] bridged into the TUI event loop via an unbounded channel.
 pub(in crate::tui) struct TuiAuthPrompter {
     tx: mpsc::UnboundedSender<LoginUiEvent>,
+    browser: Arc<dyn BrowserOpener>,
 }
 
 impl TuiAuthPrompter {
     pub(in crate::tui) fn new(tx: mpsc::UnboundedSender<LoginUiEvent>) -> Self {
-        Self { tx }
+        Self::with_browser(tx, Arc::new(SystemBrowserOpener))
+    }
+
+    pub(in crate::tui) fn with_browser(
+        tx: mpsc::UnboundedSender<LoginUiEvent>,
+        browser: Arc<dyn BrowserOpener>,
+    ) -> Self {
+        Self { tx, browser }
     }
 }
 
@@ -61,7 +83,7 @@ impl AuthPrompter for TuiAuthPrompter {
 
     async fn show_auth_url(&self, url: &str, instructions: Option<&str>) {
         // Attempt to launch browser automatically just like legacy/pi LoginDialogComponent.showAuth.
-        let _ = auth::open_browser(url);
+        let _ = self.browser.open(url);
         let _ = self.tx.send(LoginUiEvent::AuthUrl {
             url: url.to_string(),
             instructions: instructions.map(str::to_string),
@@ -137,10 +159,19 @@ pub(in crate::tui) struct LoginDialogState {
     pub(in crate::tui) info_lines: Vec<String>,
     pub(in crate::tui) step: LoginStep,
     task: Option<tokio::task::JoinHandle<()>>,
+    browser: Arc<dyn BrowserOpener>,
 }
 
 impl LoginDialogState {
     pub(in crate::tui) fn new(provider: String, task: Option<tokio::task::JoinHandle<()>>) -> Self {
+        Self::with_browser(provider, task, Arc::new(SystemBrowserOpener))
+    }
+
+    pub(in crate::tui) fn with_browser(
+        provider: String,
+        task: Option<tokio::task::JoinHandle<()>>,
+        browser: Arc<dyn BrowserOpener>,
+    ) -> Self {
         Self {
             provider,
             auth_url: None,
@@ -148,6 +179,7 @@ impl LoginDialogState {
             info_lines: Vec::new(),
             step: LoginStep::Waiting("Starting authentication…".to_string()),
             task,
+            browser,
         }
     }
 
@@ -311,9 +343,10 @@ impl LoginDialogState {
             LoginStep::Waiting(_) => {
                 if matches!(key.code, KeyCode::Enter)
                     && let Some((uri, code, status)) = &mut self.device_code
+                    && status.is_none()
                 {
                     let copied = clipboard.set_text(code).is_ok();
-                    let _ = auth::open_browser(uri);
+                    let _ = self.browser.open(uri);
                     *status = Some(if copied {
                         "Code copied to clipboard".to_string()
                     } else {
@@ -526,17 +559,37 @@ mod tests {
     use crate::tui::theme::Theme;
 
     #[derive(Default)]
-    struct TestClipboard(Option<String>);
+    struct TestClipboard(Vec<String>);
     impl ClipboardWriter for TestClipboard {
         fn set_text(&mut self, text: &str) -> Result<(), String> {
-            self.0 = Some(text.to_string());
+            self.0.push(text.to_string());
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct TestBrowser {
+        opened: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl TestBrowser {
+        fn opened_urls(&self) -> Vec<String> {
+            self.opened.lock().unwrap().clone()
+        }
+    }
+
+    impl BrowserOpener for TestBrowser {
+        fn open(&self, url: &str) -> Result<(), String> {
+            self.opened.lock().unwrap().push(url.to_string());
             Ok(())
         }
     }
 
     #[test]
     fn login_dialog_handles_select_secret_input_and_device_code_copy() {
-        let mut dialog = LoginDialogState::new("anthropic".to_string(), None);
+        let browser = Arc::new(TestBrowser::default());
+        let mut dialog =
+            LoginDialogState::with_browser("anthropic".to_string(), None, browser.clone());
         let mut clip = TestClipboard::default();
 
         // 1. Auth method select step
@@ -581,12 +634,37 @@ mod tests {
         dialog.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut clip);
         assert_eq!(rx.try_recv().unwrap().unwrap(), "sk-secret-123");
 
-        // 3. Device code step copies code on Enter
+        // 3. Device code step copies code and requests browser open once on Enter
         dialog.apply_event(LoginUiEvent::DeviceCode {
             verification_uri: "https://example.com/device".into(),
             user_code: "ABCD-1234".into(),
         });
+        assert!(clip.0.is_empty());
+        assert!(browser.opened_urls().is_empty());
+
         dialog.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut clip);
-        assert_eq!(clip.0.as_deref(), Some("ABCD-1234"));
+        dialog.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut clip);
+        assert_eq!(clip.0, vec!["ABCD-1234"]);
+        assert_eq!(browser.opened_urls(), vec!["https://example.com/device"]);
+    }
+
+    #[tokio::test]
+    async fn tui_auth_prompter_uses_injected_browser_opener() {
+        let browser = Arc::new(TestBrowser::default());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let prompter = TuiAuthPrompter::with_browser(tx, browser.clone());
+
+        prompter
+            .show_auth_url("https://example.com/auth", Some("Finish in browser"))
+            .await;
+
+        assert_eq!(browser.opened_urls(), vec!["https://example.com/auth"]);
+        match rx.try_recv().expect("auth url event") {
+            LoginUiEvent::AuthUrl { url, instructions } => {
+                assert_eq!(url, "https://example.com/auth");
+                assert_eq!(instructions.as_deref(), Some("Finish in browser"));
+            }
+            _ => panic!("expected AuthUrl event"),
+        }
     }
 }

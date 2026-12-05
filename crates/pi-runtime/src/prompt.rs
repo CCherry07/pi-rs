@@ -2,7 +2,7 @@
 
 use std::{fmt, path::PathBuf, sync::Arc};
 
-use pi_core::{ToolSpec, WorkspaceSnapshot};
+use pi_core::{Environment, ToolSpec};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
@@ -48,21 +48,21 @@ impl fmt::Debug for SystemPrompt {
 /// Prepares immutable prompt inputs for a candidate generation. This runs on the
 /// same construction path as plugin factories and must not mutate a live runtime.
 pub trait SystemPromptFactory: Send + Sync {
-    fn prepare(&self, workspace: &WorkspaceSnapshot) -> Result<PreparedSystemPrompt, String>;
+    fn prepare(&self, env: &Environment) -> Result<PreparedSystemPrompt, String>;
 }
 
 impl<F> SystemPromptFactory for F
 where
-    F: Fn(&WorkspaceSnapshot) -> Result<PreparedSystemPrompt, String> + Send + Sync,
+    F: Fn(&Environment) -> Result<PreparedSystemPrompt, String> + Send + Sync,
 {
-    fn prepare(&self, workspace: &WorkspaceSnapshot) -> Result<PreparedSystemPrompt, String> {
-        self(workspace)
+    fn prepare(&self, env: &Environment) -> Result<PreparedSystemPrompt, String> {
+        self(env)
     }
 }
 
 /// Only selected, registered tools are exposed, in selection order.
 pub struct PromptContext<'a> {
-    pub workspace: &'a WorkspaceSnapshot,
+    pub env: &'a Environment,
     pub selected_tools: &'a [String],
     pub active_tools: &'a [ToolSpec],
     pub available_tools: &'a [ToolSpec],
@@ -148,12 +148,12 @@ impl PreparedSystemPrompt {
 
     pub(crate) fn resolver(
         &self,
-        workspace: WorkspaceSnapshot,
+        env: Environment,
         registries: Arc<pi_plugin::FrozenRegistries>,
     ) -> Arc<dyn pi_plugin::SystemPromptResolver> {
         Arc::new(GenerationPromptResolver {
             prompt: self.clone(),
-            workspace,
+            env,
             registries,
         })
     }
@@ -161,7 +161,7 @@ impl PreparedSystemPrompt {
 
 struct GenerationPromptResolver {
     prompt: PreparedSystemPrompt,
-    workspace: WorkspaceSnapshot,
+    env: Environment,
     registries: Arc<pi_plugin::FrozenRegistries>,
 }
 
@@ -182,7 +182,7 @@ impl GenerationPromptResolver {
                 .prepare_tool_loadout(&selection)
                 .map_err(|error| error.to_string())?;
             let context = PromptContext {
-                workspace: &self.workspace,
+                env: &self.env,
                 selected_tools: &selection,
                 active_tools: &loadout.tools,
                 available_tools: &available,

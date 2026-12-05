@@ -81,10 +81,7 @@ impl SessionFixture {
     fn create(name: &str, turns: usize, payload_bytes: usize) -> BenchResult<Self> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join(format!("{name}.jsonl"));
-        let log = SessionStore::create(
-            &path,
-            SessionHeader::new(format!("bench-{name}"), directory.path()),
-        )?;
+        let log = SessionStore::create(&path, SessionHeader::new(format!("bench-{name}")))?;
         let payload = "x".repeat(payload_bytes);
         let mut entries = Vec::with_capacity(turns * 3);
         for turn in 0..turns {
@@ -151,10 +148,8 @@ impl SessionFixture {
     fn create_mixed(name: &str, turns: usize, payload_bytes: usize) -> BenchResult<Self> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join(format!("{name}.jsonl"));
-        let log = SessionStore::create_deferred(
-            &path,
-            SessionHeader::new(format!("bench-{name}"), directory.path()),
-        )?;
+        let log =
+            SessionStore::create_deferred(&path, SessionHeader::new(format!("bench-{name}")))?;
         let payload = "x".repeat(payload_bytes);
         for turn in 0..turns {
             let source_leaf_id = log.leaf_id();

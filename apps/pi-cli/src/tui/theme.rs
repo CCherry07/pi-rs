@@ -396,6 +396,8 @@ pub(crate) struct Theme {
     fg_colors: [Option<Color>; FgToken::ALL.len()],
     bg_colors: [Option<Color>; BgToken::ALL.len()],
     dim_tokens: [bool; FgToken::ALL.len()],
+    slots: BTreeMap<String, Color>,
+    quantized: bool,
     pub(crate) export: ExportColors,
     pub(crate) source_path: Option<PathBuf>,
 }
@@ -414,6 +416,8 @@ impl Theme {
             fg_colors,
             bg_colors,
             dim_tokens,
+            slots: BTreeMap::new(),
+            quantized: false,
             export: ExportColors::default(),
             source_path: None,
         }
@@ -425,6 +429,7 @@ impl Theme {
 
     pub(crate) fn quantized_256(&self) -> Self {
         let mut copy = self.clone();
+        copy.quantized = true;
         for slot in &mut copy.fg_colors {
             if let Some(Color::Rgb(r, g, b)) = *slot {
                 *slot = Some(Color::Indexed(quantize_rgb_to_256(r, g, b)));
@@ -433,6 +438,11 @@ impl Theme {
         for slot in &mut copy.bg_colors {
             if let Some(Color::Rgb(r, g, b)) = *slot {
                 *slot = Some(Color::Indexed(quantize_rgb_to_256(r, g, b)));
+            }
+        }
+        for color in copy.slots.values_mut() {
+            if let Color::Rgb(r, g, b) = *color {
+                *color = Color::Indexed(quantize_rgb_to_256(r, g, b));
             }
         }
         copy
@@ -533,6 +543,8 @@ impl Theme {
             fg_colors,
             bg_colors: [None; BgToken::ALL.len()],
             dim_tokens,
+            slots: BTreeMap::new(),
+            quantized: false,
             export: ExportColors::default(),
             source_path: None,
         }
@@ -689,12 +701,24 @@ impl Theme {
             ExportColors::default()
         };
 
+        let mut slots = BTreeMap::new();
+        if let Some(slots_obj) = object.get("slots").and_then(Value::as_object) {
+            for (slot_key, raw_value) in slots_obj {
+                let resolved = resolve_var_ref(raw_value, vars, &mut BTreeSet::new())?;
+                if let Some(color) = parse_theme_color(&resolved)? {
+                    slots.insert(slot_key.clone(), color);
+                }
+            }
+        }
+
         Ok(Self {
             name,
             appearance,
             fg_colors,
             bg_colors,
             dim_tokens: [false; FgToken::ALL.len()],
+            slots,
+            quantized: false,
             export,
             source_path: None,
         })
@@ -741,6 +765,122 @@ impl Theme {
             _ => FgToken::Border,
         };
         self.fg(token)
+    }
+
+    pub(crate) fn slot_color(&self, key: &str) -> Option<Color> {
+        self.slots.get(key).copied()
+    }
+
+    pub(crate) fn resolve_style_color(
+        &self,
+        color: &pi_plugin::StyleColor,
+        is_bg: bool,
+    ) -> Option<Color> {
+        match color {
+            pi_plugin::StyleColor::Semantic { color: sem } => {
+                if is_bg {
+                    self.resolve_semantic_bg(*sem)
+                } else {
+                    self.fg_color(semantic_to_fg_token(*sem))
+                }
+            }
+            pi_plugin::StyleColor::Slot { key, fallback } => {
+                self.slots.get(key.as_ref()).copied().or_else(|| {
+                    if is_bg {
+                        self.resolve_semantic_bg(*fallback)
+                    } else {
+                        self.fg_color(semantic_to_fg_token(*fallback))
+                    }
+                })
+            }
+            pi_plugin::StyleColor::Rgb { r, g, b } => Some(if self.quantized {
+                Color::Indexed(quantize_rgb_to_256(*r, *g, *b))
+            } else {
+                Color::Rgb(*r, *g, *b)
+            }),
+        }
+    }
+
+    pub(crate) fn resolve_fg_style(&self, color: &pi_plugin::StyleColor) -> Style {
+        match color {
+            pi_plugin::StyleColor::Semantic { color: sem } => self.fg(semantic_to_fg_token(*sem)),
+            pi_plugin::StyleColor::Slot { key, fallback } => {
+                if let Some(&slot_color) = self.slots.get(key.as_ref()) {
+                    Style::default().fg(slot_color)
+                } else {
+                    self.fg(semantic_to_fg_token(*fallback))
+                }
+            }
+            pi_plugin::StyleColor::Rgb { r, g, b } => Style::default().fg(if self.quantized {
+                Color::Indexed(quantize_rgb_to_256(*r, *g, *b))
+            } else {
+                Color::Rgb(*r, *g, *b)
+            }),
+        }
+    }
+
+    pub(crate) fn resolve_view_style(&self, view_style: &pi_plugin::ViewStyle) -> Style {
+        let mut style = match &view_style.fg {
+            Some(fg) => self.resolve_fg_style(fg),
+            None => Style::default(),
+        };
+        if let Some(bg) = &view_style.bg
+            && let Some(color) = self.resolve_style_color(bg, true)
+        {
+            style = style.bg(color);
+        }
+        let m = view_style.modifiers;
+        if m.bold {
+            style = style.add_modifier(Modifier::BOLD);
+        }
+        if m.italic {
+            style = style.add_modifier(Modifier::ITALIC);
+        }
+        if m.dim {
+            style = style.add_modifier(Modifier::DIM);
+        }
+        if m.underline {
+            style = style.add_modifier(Modifier::UNDERLINED);
+        }
+        if m.strikethrough {
+            style = style.add_modifier(Modifier::CROSSED_OUT);
+        }
+        style
+    }
+
+    fn resolve_semantic_bg(&self, color: pi_plugin::SemanticColor) -> Option<Color> {
+        match color {
+            pi_plugin::SemanticColor::ToolPendingBg => self.bg_color(BgToken::ToolPendingBg),
+            pi_plugin::SemanticColor::ToolSuccessBg => self.bg_color(BgToken::ToolSuccessBg),
+            pi_plugin::SemanticColor::ToolErrorBg => self.bg_color(BgToken::ToolErrorBg),
+            pi_plugin::SemanticColor::CustomMessageBg => self.bg_color(BgToken::CustomMessageBg),
+            other => self.fg_color(semantic_to_fg_token(other)),
+        }
+    }
+}
+
+fn semantic_to_fg_token(color: pi_plugin::SemanticColor) -> FgToken {
+    match color {
+        pi_plugin::SemanticColor::Text
+        | pi_plugin::SemanticColor::ToolPendingBg
+        | pi_plugin::SemanticColor::ToolSuccessBg
+        | pi_plugin::SemanticColor::ToolErrorBg
+        | pi_plugin::SemanticColor::CustomMessageBg => FgToken::Text,
+        pi_plugin::SemanticColor::Muted => FgToken::Muted,
+        pi_plugin::SemanticColor::Dim => FgToken::Dim,
+        pi_plugin::SemanticColor::Accent => FgToken::Accent,
+        pi_plugin::SemanticColor::Info => FgToken::MdLink,
+        pi_plugin::SemanticColor::Success => FgToken::Success,
+        pi_plugin::SemanticColor::Warning => FgToken::Warning,
+        pi_plugin::SemanticColor::Error => FgToken::Error,
+        pi_plugin::SemanticColor::Border => FgToken::Border,
+        pi_plugin::SemanticColor::BorderAccent => FgToken::BorderAccent,
+        pi_plugin::SemanticColor::BorderMuted => FgToken::BorderMuted,
+        pi_plugin::SemanticColor::ThinkingText => FgToken::ThinkingText,
+        pi_plugin::SemanticColor::ToolTitle => FgToken::ToolTitle,
+        pi_plugin::SemanticColor::ToolOutput => FgToken::ToolOutput,
+        pi_plugin::SemanticColor::CustomMessageLabel => FgToken::CustomMessageLabel,
+        pi_plugin::SemanticColor::CustomMessageText => FgToken::CustomMessageText,
     }
 }
 

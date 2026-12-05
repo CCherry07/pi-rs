@@ -6,6 +6,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use pi_plugin::{PrepareContext, PrepareError};
+use pi_workspace::CodingContextExt;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -29,8 +30,15 @@ pub(super) fn prepare(
     context: &PrepareContext,
     options: HermesMemoryOptions,
 ) -> Result<Option<HermesMemoryPlugin>, PrepareError> {
-    let agent_dir = context.agent_dir();
-    let document = read_document(agent_dir)?;
+    let agent_dir = context.agent_dir().ok_or_else(|| {
+        PrepareError::initialization(
+            "Hermes memory requires a Coding host agent_dir in PrepareContext environment",
+        )
+    })?;
+    let cwd = context
+        .require_cwd()
+        .map_err(|error| PrepareError::initialization(error.to_string()))?;
+    let document = read_document(&agent_dir)?;
     if !document.enabled {
         return Ok(None);
     }
@@ -41,12 +49,12 @@ pub(super) fn prepare(
         )));
     }
     let provider_document =
-        HermesMemoryConfig::load_document(agent_dir, document.providers.get(PROVIDER_ID));
-    let config = HermesMemoryConfig::from_document(agent_dir, provider_document.as_ref());
-    let session_roots = session_roots(agent_dir, options, provider_document.as_ref())?;
+        HermesMemoryConfig::load_document(&agent_dir, document.providers.get(PROVIDER_ID));
+    let config = HermesMemoryConfig::from_document(&agent_dir, provider_document.as_ref());
+    let session_roots = session_roots(&agent_dir, options, provider_document.as_ref())?;
     let store = HermesMemoryStore::load(
-        agent_dir,
-        context.cwd(),
+        &agent_dir,
+        &cwd,
         config.clone(),
         session_roots,
         context.project_trusted(),

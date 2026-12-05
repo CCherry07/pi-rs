@@ -538,8 +538,9 @@ fn versioned_base(base: &str) -> Result<String, ProviderError> {
             "invalid Google Vertex base URL: {base}"
         )));
     }
-    let last = base.rsplit('/').next().unwrap_or_default();
-    if is_api_version(last) {
+    let after_scheme = base.split_once("://").map_or("", |(_, rest)| rest);
+    let path = after_scheme.split_once('/').map_or("", |(_, path)| path);
+    if path.split('/').any(is_api_version) {
         Ok(base.to_string())
     } else {
         Ok(format!("{base}/v1"))
@@ -968,13 +969,15 @@ mod tests {
             headers: BTreeMap::new(),
             sampling_params: BTreeMap::new(),
             session_id: None,
+            service_tier: None,
+            thinking_display: None,
+            metadata_user_id: None,
         };
         let (_, signal) = AbortHandle::new();
         let events = provider
             .stream(
                 request,
                 ProviderCallContext::without_plugins(
-                    ".",
                     ProviderId::new(GOOGLE_VERTEX_PROVIDER_ID),
                     ModelId::new("gemini-2.5-flash"),
                 ),

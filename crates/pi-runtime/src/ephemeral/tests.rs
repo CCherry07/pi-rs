@@ -19,7 +19,8 @@ use pi_plugin::{
 use pi_test_support::{ScriptedProvider, ScriptedProviderPlugin, ScriptedTurn, raw_json};
 use serde_json::value::RawValue;
 
-use crate::{AgentOptions, PiRuntime};
+use crate::PiRuntime;
+use pi_agent::AgentOptions;
 
 mod tool_plugins;
 
@@ -122,7 +123,7 @@ async fn tool_loop_is_scoped_and_does_not_emit_parent_events_or_hooks() {
     ]);
     let provider = scripted.provider();
     let runtime = PiRuntime::builder()
-        .provider_plugin(scripted)
+        .provider(scripted)
         .plugin(ProbePlugin {
             allowed: allowed.clone(),
             forbidden: forbidden.clone(),
@@ -191,7 +192,7 @@ async fn tool_loop_is_scoped_and_does_not_emit_parent_events_or_hooks() {
 #[tokio::test]
 async fn requested_tools_cannot_exceed_the_parent_ceiling() {
     let runtime = PiRuntime::builder()
-        .provider_plugin(ScriptedProviderPlugin::scripted([]))
+        .provider(ScriptedProviderPlugin::scripted([]))
         .build()
         .unwrap();
     assert!(
@@ -208,10 +209,7 @@ async fn requested_tools_cannot_exceed_the_parent_ceiling() {
 async fn ephemeral_session_pins_its_generation_without_blocking_reload() {
     let scripted = ScriptedProviderPlugin::scripted([ScriptedTurn::WaitForAbort]);
     let provider = scripted.provider();
-    let runtime = PiRuntime::builder()
-        .provider_plugin(scripted)
-        .build()
-        .unwrap();
+    let runtime = PiRuntime::builder().provider(scripted).build().unwrap();
     let old_context = runtime.plugin_context_handle(pi_plugin::PluginContextScope::Base);
     let (abort, signal) = AbortHandle::new();
     let mut run = Box::pin(runtime.run_ephemeral(request(&[]), signal));
@@ -245,7 +243,7 @@ async fn timeout_cancel_and_dropped_future_abort_the_provider_without_detached_w
             signals: Mutex::new(Vec::new()),
         });
         let runtime = PiRuntime::builder()
-            .provider_plugin(AuthPlugin {
+            .provider(AuthPlugin {
                 provider: provider.clone(),
                 credential: Arc::new(Mutex::new("fixture".to_string())),
             })
@@ -298,7 +296,7 @@ async fn cancellation_and_timeout_return_completed_balanced_tool_receipts() {
         ]);
         let provider = scripted.provider();
         let runtime = PiRuntime::builder()
-            .provider_plugin(scripted)
+            .provider(scripted)
             .plugin(ProbePlugin {
                 allowed: calls.clone(),
                 forbidden: Arc::new(AtomicUsize::new(0)),
@@ -355,7 +353,7 @@ async fn only_a_different_explicit_model_gets_independent_thinking_settings() {
         high: Some(400),
     };
     let runtime = PiRuntime::builder()
-        .provider_plugin(scripted)
+        .provider(scripted)
         .agent_options(AgentOptions {
             thinking_level: ThinkingLevel::High,
             thinking_budgets: Some(budgets),
@@ -396,10 +394,7 @@ async fn repeated_tool_calls_stop_at_the_iteration_budget() {
     });
     let scripted = ScriptedProviderPlugin::scripted(turns);
     let provider = scripted.provider();
-    let runtime = PiRuntime::builder()
-        .provider_plugin(scripted)
-        .build()
-        .unwrap();
+    let runtime = PiRuntime::builder().provider(scripted).build().unwrap();
     let mut input = request(&[]);
     input.max_tool_iterations = 2;
     let result = runtime
@@ -486,7 +481,7 @@ async fn detached_compaction_preserves_first_replay_and_only_rewrites_private_co
     let provider = scripted.provider();
     let history = long_history();
     let runtime = PiRuntime::builder()
-        .provider_plugin(scripted)
+        .provider(scripted)
         .agent_options(AgentOptions {
             messages: history.clone(),
             system_prompt: "Effective parent instructions".into(),
@@ -576,7 +571,7 @@ async fn incomplete_or_failed_compaction_never_commits_a_partial_summary() {
         let provider = scripted.provider();
         let history = long_history();
         let runtime = PiRuntime::builder()
-            .provider_plugin(scripted)
+            .provider(scripted)
             .agent_options(AgentOptions {
                 messages: history.clone(),
                 ..AgentOptions::default()
@@ -605,7 +600,7 @@ async fn final_response_and_exhausted_iteration_budget_do_not_pay_for_compaction
         let scripted = ScriptedProviderPlugin::scripted([turn]);
         let provider = scripted.provider();
         let runtime = PiRuntime::builder()
-            .provider_plugin(scripted)
+            .provider(scripted)
             .agent_options(AgentOptions {
                 messages: long_history(),
                 ..AgentOptions::default()
@@ -653,7 +648,7 @@ async fn compaction_summary_usage_shares_the_aggregate_input_budget() {
     ]);
     let provider = scripted.provider();
     let runtime = PiRuntime::builder()
-        .provider_plugin(scripted)
+        .provider(scripted)
         .agent_options(AgentOptions {
             messages: long_history(),
             ..AgentOptions::default()
@@ -695,7 +690,7 @@ async fn cancellation_and_reload_during_summary_keep_parent_generation_and_histo
         });
         let history = long_history();
         let runtime = PiRuntime::builder()
-            .provider_plugin(AuthPlugin {
+            .provider(AuthPlugin {
                 provider: provider.clone(),
                 credential: Arc::new(Mutex::new("fixture".into())),
             })
@@ -780,10 +775,7 @@ async fn aggregate_input_budget_counts_cached_tokens_and_stops_after_balanced_to
     };
     let scripted = ScriptedProviderPlugin::scripted([turn(), turn(), turn()]);
     let provider = scripted.provider();
-    let runtime = PiRuntime::builder()
-        .provider_plugin(scripted)
-        .build()
-        .unwrap();
+    let runtime = PiRuntime::builder().provider(scripted).build().unwrap();
     let mut request = request(&[]);
     request.max_input_tokens = Some(100);
     let outcome = runtime
@@ -820,7 +812,7 @@ async fn inherited_history_uses_the_parents_message_converter() {
     let plugin = ScriptedProviderPlugin::scripted([ScriptedTurn::Text("done".to_string())]);
     let provider = plugin.provider();
     let runtime = PiRuntime::builder()
-        .provider_plugin(plugin)
+        .provider(plugin)
         .agent_options(AgentOptions {
             messages: vec![custom.clone()],
             ..AgentOptions::default()
@@ -865,10 +857,7 @@ async fn cold_history_digest_preserves_the_tool_group_at_the_cut() {
         ScriptedTurn::Text("review done".into()),
     ]);
     let provider = scripted.provider();
-    let runtime = PiRuntime::builder()
-        .provider_plugin(scripted)
-        .build()
-        .unwrap();
+    let runtime = PiRuntime::builder().provider(scripted).build().unwrap();
     runtime
         .agent()
         .prompt(vec![Message::User(UserMessage::text("original task", 0))])
@@ -958,7 +947,7 @@ async fn registered_auth_adapter_and_request_time_credentials_are_reused() {
     });
     let credential = Arc::new(Mutex::new("fixture-token-one".to_string()));
     let runtime = PiRuntime::builder()
-        .provider_plugin(AuthPlugin {
+        .provider(AuthPlugin {
             provider: provider.clone(),
             credential: credential.clone(),
         })

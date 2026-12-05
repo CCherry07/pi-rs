@@ -477,3 +477,34 @@ async fn resolves_explicit_file_urls_without_node_path_helpers() {
 
     assert_eq!(resolution.extension_paths, [extension]);
 }
+
+#[tokio::test]
+async fn workspace_overlay_resolves_extensions_relative_to_cwd_even_when_untrusted() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().join("project");
+    let agent_dir = root.path().join("agent");
+    let ws_extension = cwd.join("preset-ext.ts");
+    let project_extension = cwd.join(".pi/extensions/untrusted.ts");
+    touch(&ws_extension);
+    touch(&project_extension);
+
+    let overlay = json!({
+        "extensions": ["./preset-ext.ts"]
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    let settings_manager = pi_settings::SettingsManager::new(&agent_dir);
+    let settings_context = pi_settings::SettingsContext::new(&cwd, false)
+        .with_workspace_overlay(agent_dir.join("workspaces.json"), overlay);
+
+    let manager = PackageManager::with_settings_context(
+        request(&cwd, &agent_dir, Vec::new(), false, true),
+        settings_manager,
+        settings_context,
+    );
+    assert!(manager.requires_javascript_host());
+
+    let resolution = manager.resolve().await.unwrap();
+    assert_eq!(resolution.extension_paths, [ws_extension]);
+}

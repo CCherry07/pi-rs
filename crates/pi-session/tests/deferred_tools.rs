@@ -5,8 +5,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use pi_agent::AgentOptions;
 use pi_core::{
-    Message, PluginId, ToolCall, ToolCallId, ToolExecutionMode, ToolResult, ToolSpec,
-    WorkspaceSnapshot,
+    Environment, Message, PluginId, ToolCall, ToolCallId, ToolExecutionMode, ToolResult, ToolSpec,
 };
 use pi_plugin::{
     AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, MessageEndEvent,
@@ -163,16 +162,15 @@ fn fixture(patch_result: bool, result_error: bool) -> DiscoveryPlugin {
     }
 }
 
-fn runtime(cwd: &Path, plugin: DiscoveryPlugin, provider: ScriptedProviderPlugin) -> PiRuntime {
+fn runtime(_cwd: &Path, plugin: DiscoveryPlugin, provider: ScriptedProviderPlugin) -> PiRuntime {
     PiRuntime::builder()
         .plugin(plugin)
-        .provider_plugin(provider)
+        .provider(provider)
         .agent_options(AgentOptions {
-            cwd: cwd.to_path_buf(),
             active_tools: vec!["discover".into()],
             ..AgentOptions::default()
         })
-        .system_prompt(SystemPrompt::dynamic(|_: &WorkspaceSnapshot| {
+        .system_prompt(SystemPrompt::dynamic(|_: &Environment| {
             Ok(PreparedSystemPrompt::new(|context: PromptContext<'_>| {
                 Ok(PromptOutput::new(
                     context
@@ -439,9 +437,8 @@ async fn failed_discovery_write_restores_the_saved_selection_before_settlement()
             path: path.clone(),
             backup: backup.clone(),
         })
-        .provider_plugin(provider)
+        .provider(provider)
         .agent_options(AgentOptions {
-            cwd: directory.path().into(),
             active_tools: vec!["discover".into()],
             ..AgentOptions::default()
         })
@@ -484,15 +481,14 @@ async fn a_failed_discovery_prompt_refresh_is_retried_before_the_next_provider_r
     let requests = provider.provider();
     let runtime = PiRuntime::builder()
         .plugin(fixture(false, false))
-        .provider_plugin(provider)
+        .provider(provider)
         .agent_options(AgentOptions {
-            cwd: directory.path().into(),
             active_tools: vec!["discover".into()],
             ..AgentOptions::default()
         })
         .system_prompt(SystemPrompt::dynamic({
             let fail_render = Arc::clone(&fail_render);
-            move |_: &WorkspaceSnapshot| {
+            move |_: &Environment| {
                 let fail_render = Arc::clone(&fail_render);
                 Ok(PreparedSystemPrompt::new(
                     move |context: PromptContext<'_>| {

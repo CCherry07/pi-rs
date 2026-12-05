@@ -245,9 +245,10 @@ fn filtered_sessions(app: &App) -> Vec<FlatSessionRow<'_>> {
                 return false;
             }
             let hay = format!(
-                "{} {} {} {} {}",
+                "{} {} {} {} {} {}",
                 choice.id,
                 choice.name.as_deref().unwrap_or_default(),
+                choice.workspace_preset.as_deref().unwrap_or_default(),
                 choice.first_message,
                 choice.cwd.display(),
                 choice.path.display()
@@ -1574,19 +1575,23 @@ fn render_resume_selector(app: &App, area: Rect, theme: &Theme) -> Vec<Line<'sta
     drop(selection);
 
     let mut lines = vec![border.clone()];
+    let scope_label = match app.active_workspace_preset.as_deref() {
+        Some(preset) => format!("Workspace: {preset}"),
+        None => "Current Folder".to_string(),
+    };
     let title = if app.selector_state.resume_all_folders {
-        "Resume Session (All)"
+        "Resume Session (All)".to_string()
     } else {
-        "Resume Session (Current Folder)"
+        format!("Resume Session ({scope_label})")
     };
     let scope_spans = if app.selector_state.resume_all_folders {
         vec![
-            Span::styled("○ Current Folder | ", theme.fg(FgToken::Muted)),
+            Span::styled(format!("○ {scope_label} | "), theme.fg(FgToken::Muted)),
             Span::styled("◉ All", theme.fg(FgToken::Accent)),
         ]
     } else {
         vec![
-            Span::styled("◉ Current Folder", theme.fg(FgToken::Accent)),
+            Span::styled(format!("◉ {scope_label}"), theme.fg(FgToken::Accent)),
             Span::styled(" | ○ All", theme.fg(FgToken::Muted)),
         ]
     };
@@ -1649,12 +1654,14 @@ fn render_resume_selector(app: &App, area: Rect, theme: &Theme) -> Vec<Line<'sta
             let age = format_session_age(choice.modified_at_ms, now_ms);
             let meta =
                 if app.selector_state.resume_all_folders || app.selector_state.resume_show_path {
-                    format!(
-                        "{} · {}m · {}",
-                        compact_path(&choice.cwd.to_string_lossy()),
-                        choice.message_count,
-                        age
-                    )
+                    let location = compact_path(&choice.cwd.to_string_lossy());
+                    match choice.workspace_preset.as_deref() {
+                        Some(preset) => format!(
+                            "[{preset}] {location} · {}m · {}",
+                            choice.message_count, age
+                        ),
+                        None => format!("{location} · {}m · {}", choice.message_count, age),
+                    }
                 } else {
                     format!("{} msgs · {}", choice.message_count, age)
                 };

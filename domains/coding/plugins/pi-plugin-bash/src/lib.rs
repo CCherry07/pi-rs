@@ -6,15 +6,35 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use pi_core::{ContentBlock, TextContent, ToolCallId, ToolResult, ToolSpec, ToolUpdate};
-use pi_plugin::{Tool, ToolContext, ToolError, ToolUpdateSink};
+use pi_plugin::{
+    Presentation, Tool, ToolContext, ToolError, ToolPresentationContext, ToolPresenter,
+    ToolUpdateSink,
+};
 use pi_shell::{MAX_OUTPUT_BYTES, MAX_OUTPUT_LINES, ShellChunk, ShellRequest, TruncatedBy};
 use serde_json::{Value, json, value::RawValue};
 
 use pi_tool_support::with_prompt;
-use pi_tool_support::{execution, invalid, json_value, raw_json, require_str, spec};
+use pi_tool_support::{
+    execution, invalid, json_value, raw_json, require_str, require_tool_cwd, spec,
+};
 
 pub struct BashPlugin;
 pub struct BashTool;
+pub struct BashPresenter;
+
+impl ToolPresenter for BashPresenter {
+    fn matches_tool(&self, tool_name: &str) -> bool {
+        tool_name == "bash"
+    }
+
+    fn present_tool(
+        &self,
+        ctx: &ToolPresentationContext<'_>,
+        _next: &dyn Fn() -> Option<Presentation>,
+    ) -> Option<Presentation> {
+        Some(pi_tool_support::presentation::present_shell_tool(ctx, "$"))
+    }
+}
 
 /// Immutable settings captured when a runtime generation is built.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,7 +82,9 @@ impl pi_plugin::Plugin for BashPlugin {
         pi_core::PluginId::new("bash-tool")
     }
     fn register(&self, context: &mut pi_plugin::RegisterContext<'_>) -> pi_plugin::Result<()> {
-        context.register_tool(std::sync::Arc::new(BashTool))
+        context.register_tool(std::sync::Arc::new(BashTool))?;
+        context.register_tool_presenter(std::sync::Arc::new(BashPresenter));
+        Ok(())
     }
 }
 
@@ -75,7 +97,9 @@ impl pi_plugin::Plugin for ConfiguredBashPlugin {
     fn register(&self, context: &mut pi_plugin::RegisterContext<'_>) -> pi_plugin::Result<()> {
         context.register_tool(std::sync::Arc::new(ConfiguredBashTool {
             options: self.options.clone(),
-        }))
+        }))?;
+        context.register_tool_presenter(std::sync::Arc::new(BashPresenter));
+        Ok(())
     }
 }
 
@@ -198,7 +222,7 @@ pub async fn execute_shell_tool(
     let environment = session_environment(&context, options.expose_session_environment)?;
     let request = ShellRequest {
         command: prefixed_command(options.command_prefix.as_deref(), command),
-        cwd: context.cwd().to_path_buf(),
+        cwd: require_tool_cwd(&context)?,
         timeout,
         shell_path: options.shell_path.clone(),
         abort_signal: context.signal().clone(),
@@ -519,13 +543,14 @@ mod tests {
             file: Some(directory.path().join("session with spaces.jsonl")),
             model: Mutex::new(ModelSelection::new("provider-one", "model-one")),
         });
-        let epoch = PluginContextEpoch::new(metadata.clone());
-        let (_, signal) = AbortHandle::new();
-        let context = ToolContext::with_plugin_context(
-            directory.path().to_path_buf(),
-            signal,
-            epoch.context(),
+        let epoch = PluginContextEpoch::with_env(
+            metadata.clone(),
+            pi_tool_support::workspace_environment(pi_tool_support::WorkspaceSpec::from_cwd(
+                directory.path(),
+            )),
         );
+        let (_, signal) = AbortHandle::new();
+        let context = ToolContext::with_plugin_context(signal, epoch.context());
         for model in ["model-one", "model-two"] {
             *metadata.model.lock().unwrap() = ModelSelection::new("provider-one", model);
             let (updates, _) = ToolUpdateSink::channel();
@@ -548,20 +573,24 @@ mod tests {
     #[test]
     fn session_environment_clears_absent_or_disabled_metadata() {
         let (_, signal) = AbortHandle::new();
-        let context = ToolContext::standalone(std::env::current_dir().unwrap(), signal.clone());
+        let context = pi_tool_support::standalone_tool_context(
+            std::env::current_dir().unwrap(),
+            signal.clone(),
+        );
         let standalone = session_environment(&context, true).unwrap();
         assert_eq!(standalone.len(), 5);
         assert!(standalone.values().all(Option::is_none));
 
-        let epoch = PluginContextEpoch::new(Arc::new(SessionMetadata {
-            file: None,
-            model: Mutex::new(ModelSelection::new("provider", "model")),
-        }));
-        let context = ToolContext::with_plugin_context(
-            std::env::current_dir().unwrap(),
-            signal,
-            epoch.context(),
+        let epoch = PluginContextEpoch::with_env(
+            Arc::new(SessionMetadata {
+                file: None,
+                model: Mutex::new(ModelSelection::new("provider", "model")),
+            }),
+            pi_tool_support::workspace_environment(pi_tool_support::WorkspaceSpec::from_cwd(
+                std::env::current_dir().unwrap(),
+            )),
         );
+        let context = ToolContext::with_plugin_context(signal, epoch.context());
         let exposed = session_environment(&context, true).unwrap();
         assert_eq!(
             exposed.get(std::ffi::OsStr::new("PI_SESSION_FILE")),
@@ -590,7 +619,7 @@ mod tests {
         let (updates, _) = ToolUpdateSink::channel();
         let result = BashTool
             .execute(
-                ToolContext::standalone(dir.path().to_path_buf(), signal),
+                pi_tool_support::standalone_tool_context(dir.path(), signal),
                 ToolCallId::new("1"),
                 raw_json(json!({"command":"i=0; while [ $i -lt 10000 ]; do echo line-$i; i=$((i+1)); done"})),
                 updates,
@@ -625,7 +654,7 @@ mod tests {
         let (updates, _) = ToolUpdateSink::channel();
         let result = BashTool
             .execute(
-                ToolContext::standalone(dir.path().to_path_buf(), signal),
+                pi_tool_support::standalone_tool_context(dir.path(), signal),
                 ToolCallId::new("1"),
                 raw_json(json!({"command":"printf hello; printf error >&2; exit 7"})),
                 updates,
@@ -659,7 +688,7 @@ mod tests {
         let (updates, _) = ToolUpdateSink::channel();
         let result = BashTool
             .execute(
-                ToolContext::standalone(directory.path().into(), signal),
+                pi_tool_support::standalone_tool_context(directory.path(), signal),
                 ToolCallId::new("simple"),
                 raw_json(json!({"command":"echo 'test output'"})),
                 updates,
@@ -684,7 +713,7 @@ mod tests {
         let (updates, _) = ToolUpdateSink::channel();
         let failed = BashTool
             .execute(
-                ToolContext::standalone(directory.path().into(), signal.clone()),
+                pi_tool_support::standalone_tool_context(directory.path(), signal.clone()),
                 ToolCallId::new("failed"),
                 raw_json(json!({"command":"echo out; exit 3"})),
                 updates,
@@ -703,7 +732,7 @@ mod tests {
         let (updates, _) = ToolUpdateSink::channel();
         let empty = BashTool
             .execute(
-                ToolContext::standalone(directory.path().into(), signal),
+                pi_tool_support::standalone_tool_context(directory.path(), signal),
                 ToolCallId::new("empty"),
                 raw_json(json!({"command":"true"})),
                 updates,
@@ -725,7 +754,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let (_, signal) = AbortHandle::new();
         let (updates, _) = ToolUpdateSink::channel();
-        let result = BashTool.execute(ToolContext::standalone(directory.path().into(), signal), ToolCallId::new("large"), raw_json(json!({"command":"printf head; head -c 1100000 /dev/zero | tr '\\0' x; printf tail"})), updates).await.unwrap();
+        let result = BashTool.execute(pi_tool_support::standalone_tool_context(directory.path(), signal), ToolCallId::new("large"), raw_json(json!({"command":"printf head; head -c 1100000 /dev/zero | tr '\\0' x; printf tail"})), updates).await.unwrap();
         let structured = decoded(result.structured_content.as_ref().unwrap());
         let output = structured["output"].as_str().unwrap();
         assert_eq!(structured["truncated"], true);
@@ -746,7 +775,7 @@ mod tests {
             let (updates, _) = ToolUpdateSink::channel();
             let result = BashTool
                 .execute(
-                    ToolContext::standalone(directory.path().into(), signal.clone()),
+                    pi_tool_support::standalone_tool_context(directory.path(), signal.clone()),
                     ToolCallId::new(format!("signal-{name}")),
                     raw_json(
                         json!({"command":format!("printf 'before-kill\\n'; kill -{name} $$")}),
@@ -775,7 +804,7 @@ mod tests {
         let (updates, _) = ToolUpdateSink::channel();
         let result = BashTool
             .execute(
-                ToolContext::standalone(dir.path().to_path_buf(), signal),
+                pi_tool_support::standalone_tool_context(dir.path(), signal),
                 ToolCallId::new("1"),
                 raw_json(json!({"command":""})),
                 updates,
@@ -801,7 +830,7 @@ mod tests {
         let error = tokio::time::timeout(
             Duration::from_secs(3),
             BashTool.execute(
-                ToolContext::standalone(directory.path().into(), signal),
+                pi_tool_support::standalone_tool_context(directory.path(), signal),
                 ToolCallId::new("background"),
                 // Builtins avoid making post-exit output depend on interpreter
                 // startup or spawning a sleep process before the 100ms grace.
@@ -834,7 +863,7 @@ mod tests {
         let (updates, _) = ToolUpdateSink::channel();
         let error = BashTool
             .execute(
-                ToolContext::standalone(directory.path().into(), signal),
+                pi_tool_support::standalone_tool_context(directory.path(), signal),
                 ToolCallId::new("timeout"),
                 raw_json(json!({"command":"sleep 1", "timeout":0.05})),
                 updates,
@@ -854,7 +883,7 @@ mod tests {
         let (updates, _) = ToolUpdateSink::channel();
         let error = BashTool
             .execute(
-                ToolContext::standalone(dir.path().to_path_buf(), signal),
+                pi_tool_support::standalone_tool_context(dir.path(), signal),
                 ToolCallId::new("1"),
                 raw_json(json!({"command":"sleep 1","timeout":0.05})),
                 updates,
@@ -873,7 +902,7 @@ mod tests {
         let (updates, _) = ToolUpdateSink::channel();
         let timeout_error = BashTool
             .execute(
-                ToolContext::standalone(directory.path().into(), timeout_signal),
+                pi_tool_support::standalone_tool_context(directory.path(), timeout_signal),
                 ToolCallId::new("timeout-output"),
                 raw_json(json!({
                     "command":"i=1; while [ $i -le 3000 ]; do echo $i; i=$((i+1)); done; sleep 30",
@@ -899,7 +928,7 @@ mod tests {
         let running = tokio::spawn(async move {
             BashTool
                 .execute(
-                    ToolContext::standalone(cwd, abort_signal),
+                    pi_tool_support::standalone_tool_context(cwd, abort_signal),
                     ToolCallId::new("abort-output"),
                     raw_json(json!({
                         "command":"i=1; while [ $i -le 3000 ]; do echo $i; i=$((i+1)); done; touch ready; sleep 30"
@@ -934,7 +963,7 @@ mod tests {
         let (updates, _) = ToolUpdateSink::channel();
         let cwd_error = BashTool
             .execute(
-                ToolContext::standalone(missing_cwd.clone(), signal.clone()),
+                pi_tool_support::standalone_tool_context(missing_cwd.clone(), signal.clone()),
                 ToolCallId::new("cwd"),
                 raw_json(json!({"command":"echo test"})),
                 updates,
@@ -952,7 +981,7 @@ mod tests {
             options: BashToolOptions::new(Some(missing_shell.clone()), None),
         }
         .execute(
-            ToolContext::standalone(directory.path().into(), signal),
+            pi_tool_support::standalone_tool_context(directory.path(), signal),
             ToolCallId::new("shell"),
             raw_json(json!({"command":"echo test"})),
             updates,
@@ -1008,7 +1037,7 @@ mod tests {
         let (updates, _) = ToolUpdateSink::channel();
         BashTool
             .execute(
-                ToolContext::standalone(directory.path().into(), signal),
+                pi_tool_support::standalone_tool_context(directory.path(), signal),
                 ToolCallId::new("cwd"),
                 raw_json(json!({"command":"printf marker > ctx-cwd-marker"})),
                 updates,
@@ -1094,7 +1123,7 @@ console.log("child-exiting");
         let result = tokio::time::timeout(
             Duration::from_secs(3),
             BashTool.execute(
-                ToolContext::standalone(directory.path().into(), signal),
+                pi_tool_support::standalone_tool_context(directory.path(), signal),
                 ToolCallId::new("windows-inherited-handles"),
                 raw_json(json!({"command":command})),
                 updates,
@@ -1120,7 +1149,7 @@ console.log("child-exiting");
             options: BashToolOptions::new(None, Some("configured_value=from-settings".to_string())),
         }
         .execute(
-            ToolContext::standalone(dir.path().to_path_buf(), signal),
+            pi_tool_support::standalone_tool_context(dir.path(), signal),
             ToolCallId::new("1"),
             raw_json(json!({"command":"printf '%s' \"$configured_value\""})),
             updates,
@@ -1143,7 +1172,7 @@ console.log("child-exiting");
             options: BashToolOptions::new(None, Some("echo prefix-output".to_string())),
         }
         .execute(
-            ToolContext::standalone(directory.path().into(), signal),
+            pi_tool_support::standalone_tool_context(directory.path(), signal),
             ToolCallId::new("prefix-output"),
             raw_json(json!({"command":"echo command-output"})),
             updates,
@@ -1167,7 +1196,7 @@ console.log("child-exiting");
             options: BashToolOptions::new(Some("/bin/sh".into()), None),
         }
         .execute(
-            ToolContext::standalone(dir.path().to_path_buf(), signal),
+            pi_tool_support::standalone_tool_context(dir.path(), signal),
             ToolCallId::new("1"),
             raw_json(json!({"command":"printf '%s' \"$0\""})),
             updates,

@@ -66,6 +66,9 @@ fn request(messages: Vec<Message>, level: ThinkingLevel) -> ProviderRequest {
         headers: BTreeMap::new(),
         sampling_params: BTreeMap::new(),
         session_id: None,
+        service_tier: None,
+        thinking_display: None,
+        metadata_user_id: None,
     }
 }
 async fn run(
@@ -83,7 +86,7 @@ async fn run(
     )
     .unwrap();
     let (_, signal) = AbortHandle::new();
-    let context = ProviderCallContext::without_plugins("/", "openai".into(), request.model.clone());
+    let context = ProviderCallContext::without_plugins("openai".into(), request.model.clone());
     let mut stream = provider.stream(request, context, signal).await.unwrap();
     let mut assembler = pi_agent::StreamAssembler::new();
     while let Some(event) = stream.next().await {

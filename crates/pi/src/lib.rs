@@ -24,7 +24,9 @@ pub use agent::{
 };
 pub use error::PiError;
 pub use harness::{AgentHarness, AgentHarnessBuilder, GenerationBuilder};
-pub use pi_core::{ModelId, ModelSelection, ProviderId, ThinkingLevel, Usage};
+pub use pi_core::{
+    Environment, EnvironmentBuilder, ModelId, ModelSelection, ProviderId, ThinkingLevel, Usage,
+};
 pub use pi_macros::tool;
 pub use pi_plugin::{Plugin, ProviderPlugin, Tool, ToolContext, ToolError, ToolResult};
 pub use pi_provider::{
@@ -36,12 +38,13 @@ pub use pi_runtime::{
     SystemPromptRenderer,
 };
 pub use pi_session::{
-    AgentSessionOptions, CreateSessionOptions, HistoryError, JsonlJournalBackend,
-    MultiSessionManager, MultiSessionManagerError, OpenSessionOptions, PiSession, PromptOutcome,
+    AgentSessionOptions, AllocatedSessionTarget, CreateSessionOptions, HistoryError,
+    JsonlJournalBackend, MultiSessionManager, MultiSessionManagerError,
+    NewSessionAllocationRequest, OpenSessionOptions, PiSession, PromptOutcome,
     SessionBackendFactory, SessionGenerationFactory, SessionGenerationOverlay,
     SessionGenerationRequest, SessionHeader, SessionInput, SessionJournalBackend,
-    SessionObservation, SessionPersistenceConfig, SessionResetReason, SessionSource, SessionUpdate,
-    SessionVersion,
+    SessionObservation, SessionPersistenceConfig, SessionPersistenceSnapshot, SessionResetReason,
+    SessionSource, SessionUpdate, SessionVersion,
 };
 pub use tool::{IntoToolFactory, IntoToolOutput, Json, ToolFn};
 
@@ -108,9 +111,9 @@ pub mod prelude {
     #[cfg(feature = "subagents")]
     pub use crate::SubagentProfile;
     pub use crate::{
-        Agent, AgentBuilder, AgentSessionHandle, HistoryError, IntoModelSelection, Json, PiError,
-        PromptResponse, SessionHeader, SessionJournalBackend, ThinkingLevel, ToolContext, ToolFn,
-        ToolResult,
+        Agent, AgentBuilder, AgentSessionHandle, Environment, HistoryError, IntoModelSelection,
+        Json, PiError, PromptResponse, SessionHeader, SessionJournalBackend, ThinkingLevel,
+        ToolContext, ToolFn, ToolResult,
     };
 }
 

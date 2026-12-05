@@ -7,7 +7,7 @@ use std::{
 };
 
 use pi_core::{AbortHandle, ContentBlock, ToolCallId};
-use pi_plugin::{Tool, ToolContext, ToolUpdateSink};
+use pi_plugin::{Tool, ToolUpdateSink};
 use pi_plugin_edit::EditTool;
 use pi_tool_support::{json_value, raw_json};
 use serde_json::json;
@@ -146,7 +146,7 @@ fn edits_twenty_megabyte_file_under_ninety_six_mib_live_allocation_budget() {
         let (updates, _) = ToolUpdateSink::channel();
         EditTool
             .execute(
-                ToolContext::standalone(directory.path().to_path_buf(), signal),
+                pi_tool_support::standalone_tool_context(directory.path(), signal),
                 ToolCallId::new("resource"),
                 raw_json(input),
                 updates,

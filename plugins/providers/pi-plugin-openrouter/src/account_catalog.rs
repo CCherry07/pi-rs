@@ -50,11 +50,16 @@ fn rate(value: &Value, name: &str, fallback: f64) -> f64 {
         .unwrap_or(fallback)
 }
 fn pricing_cost(value: &Value) -> ModelCost {
+    let output = rate(value, "completion", 0.0);
+    let image_output = value
+        .get("image_output")
+        .map(|_| rate(value, "image_output", output));
     let mut cost = ModelCost {
         input: rate(value, "prompt", 0.0),
-        output: rate(value, "completion", 0.0),
+        output,
         cache_read: rate(value, "input_cache_read", 0.0),
         cache_write: rate(value, "input_cache_write", 0.0),
+        image_output,
         tiers: Vec::new(),
     };
     if let Some(overrides) = value.get("overrides").and_then(Value::as_array) {
@@ -129,12 +134,13 @@ mod tests {
             ModelSpec::new("openrouter", "allowed", "Allowed", "openai-completions"),
             ModelSpec::new("openrouter", "blocked", "Blocked", "openai-completions"),
         ];
-        let body = serde_json::json!({"data":[{"id":"allowed","context_length":100000,"top_provider":{"max_completion_tokens":8192},"pricing":{"prompt":"0.000002","completion":"0.00001","overrides":[{"min_prompt_tokens":50000,"prompt":"0.000004"},{"min_prompt_tokens":0,"utc_start":0,"prompt":"1"}]}}]});
+        let body = serde_json::json!({"data":[{"id":"allowed","context_length":100000,"top_provider":{"max_completion_tokens":8192},"pricing":{"prompt":"0.000002","completion":"0.00001","image_output":"0.00004","overrides":[{"min_prompt_tokens":50000,"prompt":"0.000004"},{"min_prompt_tokens":0,"utc_start":0,"prompt":"1"}]}}]});
         let models = personalize_catalog(models, &body).unwrap();
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].context_window, 100000);
         assert_eq!(models[0].max_tokens, 8192);
         assert_eq!(models[0].cost.input, 2.0);
+        assert_eq!(models[0].cost.image_output, Some(40.0));
         assert_eq!(models[0].cost.tiers.len(), 1);
         assert_eq!(models[0].cost.tiers[0].input, 4.0);
         assert_eq!(models[0].cost.tiers[0].output, 10.0);

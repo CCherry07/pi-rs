@@ -5,7 +5,10 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use pi_core::{PluginId, ToolCallId, ToolResult, ToolSpec};
-use pi_plugin::{Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
+use pi_plugin::{
+    Plugin, Presentation, RegisterContext, Tool, ToolContext, ToolError, ToolPresentationContext,
+    ToolPresenter, ToolUpdateSink,
+};
 use pi_plugin_bash::{BashToolOptions, execute_shell_tool, shell_tool_spec};
 use pi_shell::ShellConfiguration;
 use pi_tool_support::{execution, json_value, raw_json, require_str};
@@ -17,6 +20,23 @@ const WINDOWS_POWERSHELL_EXIT_SUFFIX: &str = "\n;\nif ($?) { exit 0 }\nif (($LAS
 
 pub struct PowerShellPlugin;
 pub struct PowerShellTool;
+pub struct PowerShellPresenter;
+
+impl ToolPresenter for PowerShellPresenter {
+    fn matches_tool(&self, tool_name: &str) -> bool {
+        tool_name == "powershell"
+    }
+
+    fn present_tool(
+        &self,
+        ctx: &ToolPresentationContext<'_>,
+        _next: &dyn Fn() -> Option<Presentation>,
+    ) -> Option<Presentation> {
+        Some(pi_tool_support::presentation::present_shell_tool(
+            ctx, "PS>",
+        ))
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PowerShellToolOptions {
@@ -52,7 +72,9 @@ impl Plugin for PowerShellPlugin {
     }
 
     fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
-        context.register_tool(Arc::new(PowerShellTool))
+        context.register_tool(Arc::new(PowerShellTool))?;
+        context.register_tool_presenter(Arc::new(PowerShellPresenter));
+        Ok(())
     }
 }
 
@@ -65,7 +87,9 @@ impl Plugin for ConfiguredPowerShellPlugin {
     fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
         context.register_tool(Arc::new(ConfiguredPowerShellTool {
             options: self.options.clone(),
-        }))
+        }))?;
+        context.register_tool_presenter(Arc::new(PowerShellPresenter));
+        Ok(())
     }
 }
 
@@ -460,7 +484,7 @@ mod tests {
         let (updates, _) = ToolUpdateSink::channel();
         let result = PowerShellTool
             .execute(
-                ToolContext::standalone(directory.path().into(), signal),
+                pi_tool_support::standalone_tool_context(directory.path(), signal),
                 ToolCallId::new("powershell-utf8"),
                 raw_json(serde_json::json!({
                     "command":"Write-Output 'héllo €'; Get-ExecutionPolicy -Scope Process"
@@ -558,7 +582,7 @@ mod tests {
         let (updates, _) = ToolUpdateSink::channel();
         let error = PowerShellTool
             .execute(
-                ToolContext::standalone(directory.path().into(), signal),
+                pi_tool_support::standalone_tool_context(directory.path(), signal),
                 ToolCallId::new("powershell"),
                 raw_json(json!({"command":"Write-Output ok"})),
                 updates,

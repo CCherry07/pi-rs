@@ -190,10 +190,11 @@ impl AgentSession {
                 .session_id
                 .clone()
                 .unwrap_or_else(|| next_unique_id("session")),
-            runtime.cwd(),
         );
         header.metadata = options.header_metadata.take();
-        header.set_workspace(runtime.workspace().spec())?;
+        for (key, value) in std::mem::take(&mut options.header_wire_fields) {
+            header.set_wire_field(key, Some(value))?;
+        }
         header.set_initial_active_tools(desired_tools)?;
         header.parent_session_id = options.parent_session_id.clone();
         runtime.agent().set_session_id(Some(header.id.clone()));
@@ -278,11 +279,6 @@ impl AgentSession {
         recovery: SessionRecoveryPlan,
     ) -> Result<PreparedAgentSession, SessionError> {
         let header = store.header();
-        if header.workspace()? != *runtime.workspace().spec() {
-            return Err(SessionError::Runtime(
-                "runtime workspace differs from saved session workspace".into(),
-            ));
-        }
         default_configure_session_message_conversion(&runtime)?;
         let recovered_queue = recover_interrupted_state(&store, recovery)?;
         let tool_selection = Arc::new(ToolSelection::new(&runtime, &options));
@@ -421,7 +417,6 @@ pub(super) fn session_identity(header: &SessionHeader, path: PathBuf) -> Session
     SessionIdentity {
         id: header.id.clone(),
         path,
-        cwd: header.cwd.clone(),
         parent_session_id: header.parent_session_id.clone(),
     }
 }

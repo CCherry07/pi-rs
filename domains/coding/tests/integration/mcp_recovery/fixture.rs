@@ -103,10 +103,13 @@ impl Fixture {
             });
         let manager = MultiSessionManager::new(factory);
         let session = manager
-            .create_session(CreateSessionOptions::new(
-                &project,
-                agent.join("recovery.jsonl"),
-            ))
+            .create_session(
+                pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
+                    CreateSessionOptions::jsonl(agent.join("recovery.jsonl")),
+                    &project,
+                )
+                .unwrap(),
+            )
             .await
             .unwrap();
         let fixture = Self {

@@ -1,31 +1,35 @@
-use std::future::Future;
-use std::path::PathBuf;
+//! Atomic session replacement transactions and slot publication.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use async_trait::async_trait;
 use pi_core::{AbortHandle, AbortSignal, ModelSelection};
-use pi_plugin::Plugin;
-use pi_runtime::{PiRuntime, PiRuntimeBuilder};
+use serde_json::value::RawValue;
 use tokio::sync::watch;
 
 use super::LiveRuntimeScopeId;
+use super::generation::{
+    PreparedSessionGeneration, SessionGenerationFactory, SessionGenerationOverlay,
+    SessionGenerationRequest, SessionPersistenceSnapshot,
+};
 use super::options::SessionPersistenceConfig;
 use super::paths::comparable_path;
-use crate::runtime::{RestoredSessionConfiguration, SessionRecoveryPlan};
+use crate::runtime::SessionRecoveryPlan;
 use crate::{
-    AgentSession, AgentSessionInitialState, AgentSessionOptions, ForkOptions, ForkPosition,
-    PiSession, PreparedAgentSession, SessionBeforeForkEvent, SessionBeforeSwitchEvent,
-    SessionError, SessionHeader, SessionShutdownEvent, SessionShutdownReason, SessionStartEvent,
-    SessionStartReason, SessionStore, SessionSwitchReason,
+    AgentSession, AgentSessionInitialState, ForkOptions, ForkPosition, PreparedAgentSession,
+    SessionBeforeForkEvent, SessionBeforeSwitchEvent, SessionError, SessionHeader,
+    SessionShutdownEvent, SessionShutdownReason, SessionStartEvent, SessionStartReason,
+    SessionStore, SessionSwitchReason,
 };
 
 #[derive(Debug, Clone)]
 pub(crate) enum SessionTarget {
     Create {
-        workspace: pi_core::WorkspaceSnapshot,
-        metadata: Option<Arc<serde_json::value::RawValue>>,
         persistence: SessionPersistenceConfig,
+        metadata: Option<Arc<RawValue>>,
+        wire_fields: BTreeMap<String, Arc<RawValue>>,
         parent_session_id: Option<String>,
         session_id: Option<String>,
     },
@@ -38,83 +42,17 @@ pub(crate) enum SessionTarget {
 }
 
 impl SessionTarget {
-    pub(crate) fn create(cwd: impl Into<PathBuf>, path: impl Into<PathBuf>) -> Self {
-        Self::Create {
-            workspace: pi_core::WorkspaceSpec::from_cwd(cwd).snapshot(),
-            metadata: None,
-            persistence: SessionPersistenceConfig::Jsonl(path.into()),
-            parent_session_id: None,
-            session_id: None,
-        }
-    }
-
-    pub(crate) fn create_ephemeral(cwd: impl Into<PathBuf>) -> Self {
-        Self::Create {
-            workspace: pi_core::WorkspaceSpec::from_cwd(cwd).snapshot(),
-            metadata: None,
-            persistence: SessionPersistenceConfig::Ephemeral,
-            parent_session_id: None,
-            session_id: None,
-        }
-    }
-
-    fn create_with_parent(
-        cwd: impl Into<PathBuf>,
-        path: impl Into<PathBuf>,
-        parent_session_id: String,
-    ) -> Self {
-        Self::Create {
-            workspace: pi_core::WorkspaceSpec::from_cwd(cwd).snapshot(),
-            metadata: None,
-            persistence: SessionPersistenceConfig::Jsonl(path.into()),
-            parent_session_id: Some(parent_session_id),
-            session_id: None,
-        }
-    }
-
-    pub(crate) fn with_workspace(
-        mut self,
-        workspace: pi_core::WorkspaceSpec,
-        metadata: Option<Arc<serde_json::value::RawValue>>,
-    ) -> Self {
-        if let Self::Create {
-            workspace: saved,
-            metadata: extra,
-            ..
-        } = &mut self
-        {
-            *saved = workspace.snapshot();
-            *extra = metadata;
-        }
-        self
-    }
-
     pub(crate) fn open(path: impl Into<PathBuf>) -> Self {
         Self::Open {
             source: path.into(),
         }
     }
 
-    fn reuse_store(store: SessionStore) -> Self {
+    pub(crate) fn reuse_store(store: SessionStore) -> Self {
         Self::Reuse { store }
     }
 
-    fn without_persistence(mut self) -> Self {
-        if let Self::Create { persistence, .. } = &mut self {
-            *persistence = match std::mem::take(persistence) {
-                SessionPersistenceConfig::Jsonl(path)
-                | SessionPersistenceConfig::EphemeralAt(path) => {
-                    SessionPersistenceConfig::EphemeralAt(path)
-                }
-                SessionPersistenceConfig::Ephemeral | SessionPersistenceConfig::Custom(_) => {
-                    SessionPersistenceConfig::Ephemeral
-                }
-            };
-        }
-        self
-    }
-
-    pub(crate) fn route_path(&self) -> Option<&std::path::Path> {
+    pub(crate) fn route_path(&self) -> Option<&Path> {
         match self {
             Self::Create {
                 persistence:
@@ -135,204 +73,6 @@ impl SessionTarget {
     }
 }
 
-type OverlayPluginFactory = Arc<dyn Fn() -> Arc<dyn Plugin> + Send + Sync>;
-
-/// Session-local additions layered onto every product runtime generation.
-///
-/// The overlay is deliberately transient: it survives new/resume/fork/reload
-/// replacements on the live handle, but is never serialized into the v4 log.
-#[derive(Clone, Default)]
-pub struct SessionGenerationOverlay {
-    agent_plugins: Vec<OverlayPluginFactory>,
-    execution_origin: pi_plugin::SessionExecutionOrigin,
-    allowed_tools: Option<Vec<String>>,
-}
-
-impl std::fmt::Debug for SessionGenerationOverlay {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("SessionGenerationOverlay")
-            .field("agent_plugins", &self.agent_plugins.len())
-            .field("execution_origin", &self.execution_origin)
-            .field("allowed_tools", &self.allowed_tools)
-            .finish()
-    }
-}
-
-impl SessionGenerationOverlay {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Provenance follows the live handle across replacement and reload, not
-    /// the persisted parent-session pointer (a user fork is still user work).
-    pub fn with_execution_origin(mut self, origin: pi_plugin::SessionExecutionOrigin) -> Self {
-        self.execution_origin = origin;
-        self
-    }
-
-    /// A tool capability ceiling retained across live generation replacements.
-    pub fn with_allowed_tools(mut self, tools: Vec<String>) -> Self {
-        self.allowed_tools = Some(tools);
-        self
-    }
-
-    /// Queries only this overlay's capability ceiling, not registry availability
-    /// or whether the tool is currently selected. No ceiling allows every name.
-    pub fn allows_tool(&self, name: &str) -> bool {
-        self.allowed_tools
-            .as_ref()
-            .is_none_or(|tools| tools.iter().any(|tool| tool == name))
-    }
-
-    /// Adds one session-local plugin that is rebuilt for every runtime generation.
-    pub fn with_plugin<F>(mut self, plugin: F) -> Self
-    where
-        F: Fn() -> Arc<dyn Plugin> + Send + Sync + 'static,
-    {
-        self.agent_plugins.push(Arc::new(plugin));
-        self
-    }
-
-    /// Applies the opaque session-local additions to a product runtime builder.
-    pub fn apply_to(&self, mut builder: PiRuntimeBuilder) -> PiRuntimeBuilder {
-        builder = builder.execution_origin(self.execution_origin);
-        if let Some(tools) = &self.allowed_tools {
-            builder = builder.allowed_tools(tools.clone());
-        }
-        for plugin in &self.agent_plugins {
-            let plugin = Arc::clone(plugin);
-            builder = builder.try_plugin_arc_factory(move || {
-                Ok::<Arc<dyn Plugin>, std::convert::Infallible>(plugin())
-            });
-        }
-        builder
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct SessionGenerationRequest {
-    /// Live ownership scope, independent of journal path and session ID. Only
-    /// reload/automatic refresh reuse it; other replacements prepare a fresh scope.
-    pub runtime_scope: LiveRuntimeScopeId,
-    pub workspace: pi_core::WorkspaceSnapshot,
-    /// Compatibility projection of workspace.cwd(); factories should use the full workspace.
-    pub cwd: PathBuf,
-    pub session_path: PathBuf,
-    pub reason: SessionStartReason,
-    pub generation_overlay: SessionGenerationOverlay,
-    /// Complete initial state for a fresh runtime. Product factories must
-    /// validate any product-specific policy; `SessionSlot` applies it
-    /// before constructing the session so persistence and provider state agree.
-    pub initial_state: Option<AgentSessionInitialState>,
-    /// Settled selection restored from the current conversation when the
-    /// generation is being rebuilt for reload. Product policy may use this to
-    /// avoid reapplying startup-only model arguments.
-    pub reload_model: Option<ModelSelection>,
-    /// Tool names registered in the live generation being reloaded, including
-    /// inactive tools. Product policy may enable newly available tools without
-    /// re-enabling tools the user deselected. Absent for other transitions.
-    pub reload_registered_tools: Option<Vec<String>>,
-    /// Read-only projection of an existing journal after accepted recovery writes.
-    /// Present for every existing journal, including those without configuration entries.
-    pub restored_configuration: Option<RestoredSessionConfiguration>,
-}
-
-/// Product state that commits atomically with a prepared session generation.
-///
-/// Implementations should own rollback-on-drop guards as the cancellation
-/// fallback. `rollback` is called when session construction returns an error
-/// so adapters can preserve any more specific rollback diagnostics.
-pub trait SessionGenerationActivation: Send {
-    fn commit(self: Box<Self>);
-
-    fn rollback(self: Box<Self>, error: SessionError) -> SessionError {
-        error
-    }
-}
-
-type SessionGenerationBinding = Box<dyn FnOnce(Arc<AgentSession>) + Send>;
-
-/// A complete runtime and session-plugin generation that has not yet been
-/// bound to storage or activated.
-#[must_use = "prepared generations must be bound to a session or dropped to roll back staged state"]
-pub struct PreparedSessionGeneration {
-    runtime: PiRuntime,
-    options: AgentSessionOptions,
-    session_bindings: Vec<SessionGenerationBinding>,
-    activations: Vec<Box<dyn SessionGenerationActivation>>,
-}
-
-impl PreparedSessionGeneration {
-    pub fn new(runtime: PiRuntime, options: AgentSessionOptions) -> Self {
-        Self {
-            runtime,
-            options,
-            session_bindings: Vec::new(),
-            activations: Vec::new(),
-        }
-    }
-
-    /// Binds generation-scoped capabilities after the session is constructed
-    /// and before its `session_start` hooks run.
-    pub fn bind_session(
-        mut self,
-        binding: impl FnOnce(Arc<AgentSession>) + Send + 'static,
-    ) -> Self {
-        self.session_bindings.push(Box::new(binding));
-        self
-    }
-
-    /// Stages generation-external state for the same activation transaction.
-    pub fn with_activation(
-        mut self,
-        activation: impl SessionGenerationActivation + 'static,
-    ) -> Self {
-        self.activations.push(Box::new(activation));
-        self
-    }
-
-    fn rollback(
-        mut activations: Vec<Box<dyn SessionGenerationActivation>>,
-        mut error: SessionError,
-    ) -> SessionError {
-        while let Some(activation) = activations.pop() {
-            error = activation.rollback(error);
-        }
-        error
-    }
-}
-
-#[async_trait]
-pub trait SessionGenerationFactory: Send + Sync {
-    /// Prepare a complete product generation without opening or mutating the
-    /// session journal and without emitting `session_start`.
-    async fn prepare_generation(
-        &self,
-        request: SessionGenerationRequest,
-    ) -> Result<PreparedSessionGeneration, SessionError>;
-
-    /// Observe a stable frontend handle after the multi-session manager has
-    /// registered it and after each replacement has been published. Product
-    /// adapters use this lifecycle seam to rebind outer capabilities without
-    /// requiring callers to perform a second setup step.
-    fn session_registered(&self, _session: &PiSession) {}
-}
-
-#[async_trait]
-impl<F, Fut> SessionGenerationFactory for F
-where
-    F: Fn(SessionGenerationRequest) -> Fut + Send + Sync,
-    Fut: Future<Output = Result<PreparedSessionGeneration, SessionError>> + Send,
-{
-    async fn prepare_generation(
-        &self,
-        request: SessionGenerationRequest,
-    ) -> Result<PreparedSessionGeneration, SessionError> {
-        self(request).await
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentSessionReplacement {
     Replaced,
@@ -346,10 +86,7 @@ struct SessionReplacementEvents {
 
 pub(crate) enum ResolvedSessionTransition {
     New {
-        cwd: PathBuf,
-        path: PathBuf,
-        parent_session_id: Option<String>,
-        parent_reference: Option<String>,
+        target: SessionTarget,
     },
     Resume {
         path: PathBuf,
@@ -376,6 +113,7 @@ pub(crate) enum ResolvedSessionTransition {
 pub(crate) struct SessionSlot {
     current: watch::Sender<Arc<AgentSession>>,
     runtime_scope: Arc<std::sync::Mutex<LiveRuntimeScopeId>>,
+    persistence: Arc<std::sync::Mutex<SessionPersistenceSnapshot>>,
     state: Arc<SessionSlotState>,
     factory: Arc<dyn SessionGenerationFactory>,
     generation_overlay: SessionGenerationOverlay,
@@ -441,7 +179,8 @@ enum ResolvedSessionTarget {
         persistence: SessionPersistenceConfig,
         parent_session_id: Option<String>,
         session_id: Option<String>,
-        metadata: Option<Arc<serde_json::value::RawValue>>,
+        metadata: Option<Arc<RawValue>>,
+        wire_fields: BTreeMap<String, Arc<RawValue>>,
     },
     Existing {
         store: SessionStore,
@@ -451,12 +190,46 @@ enum ResolvedSessionTarget {
 
 struct PreparedSessionCandidate {
     session: PreparedAgentSession,
+    persistence: SessionPersistenceSnapshot,
 }
 
 impl PreparedSessionCandidate {
     #[cfg(test)]
     async fn activate(self, event: SessionStartEvent) -> Arc<AgentSession> {
         self.session.activate(event).await
+    }
+}
+
+fn snapshot_for_persistence(persistence: &SessionPersistenceConfig) -> SessionPersistenceSnapshot {
+    match persistence {
+        SessionPersistenceConfig::Ephemeral => SessionPersistenceSnapshot::Ephemeral,
+        SessionPersistenceConfig::EphemeralAt(path) => {
+            SessionPersistenceSnapshot::EphemeralAt(path.clone())
+        }
+        SessionPersistenceConfig::Jsonl(path) => SessionPersistenceSnapshot::Jsonl(path.clone()),
+        SessionPersistenceConfig::Custom(factory) => {
+            SessionPersistenceSnapshot::Custom(Some(Arc::clone(factory)))
+        }
+    }
+}
+
+fn snapshot_for_existing_store(
+    store: &SessionStore,
+    prior_custom: Option<&SessionPersistenceSnapshot>,
+) -> SessionPersistenceSnapshot {
+    let path = store.path();
+    if store.is_persistent() {
+        if !path.as_os_str().is_empty() {
+            SessionPersistenceSnapshot::Jsonl(path.to_path_buf())
+        } else if let Some(SessionPersistenceSnapshot::Custom(factory)) = prior_custom {
+            SessionPersistenceSnapshot::Custom(factory.clone())
+        } else {
+            SessionPersistenceSnapshot::Custom(None)
+        }
+    } else if !path.as_os_str().is_empty() {
+        SessionPersistenceSnapshot::EphemeralAt(path.to_path_buf())
+    } else {
+        SessionPersistenceSnapshot::Ephemeral
     }
 }
 
@@ -467,7 +240,8 @@ impl ResolvedSessionTarget {
         generation_overlay: SessionGenerationOverlay,
         initial_state: Option<AgentSessionInitialState>,
         runtime_scope: LiveRuntimeScopeId,
-    ) -> Result<(Self, SessionGenerationRequest), SessionError> {
+        prior_persistence: Option<&SessionPersistenceSnapshot>,
+    ) -> Result<(Self, SessionGenerationRequest, SessionPersistenceSnapshot), SessionError> {
         if initial_state.is_some() && !matches!(&target, SessionTarget::Create { .. }) {
             return Err(SessionError::Runtime(
                 "initial runtime state is valid only for a fresh session".to_string(),
@@ -475,12 +249,13 @@ impl ResolvedSessionTarget {
         }
         match target {
             SessionTarget::Create {
-                workspace,
-                metadata,
                 persistence,
+                metadata,
+                wire_fields,
                 parent_session_id,
                 session_id,
             } => {
+                let snapshot = snapshot_for_persistence(&persistence);
                 let session_path = match &persistence {
                     SessionPersistenceConfig::Jsonl(path)
                     | SessionPersistenceConfig::EphemeralAt(path) => path.clone(),
@@ -490,8 +265,6 @@ impl ResolvedSessionTarget {
                 };
                 let request = SessionGenerationRequest {
                     runtime_scope,
-                    cwd: workspace.cwd().to_path_buf(),
-                    workspace,
                     session_path,
                     reason,
                     generation_overlay,
@@ -499,6 +272,8 @@ impl ResolvedSessionTarget {
                     reload_model: None,
                     reload_registered_tools: None,
                     restored_configuration: None,
+                    header_metadata: metadata.clone(),
+                    header_wire_fields: wire_fields.clone(),
                 };
                 Ok((
                     Self::Create {
@@ -506,17 +281,29 @@ impl ResolvedSessionTarget {
                         parent_session_id,
                         session_id,
                         metadata,
+                        wire_fields,
                     },
                     request,
+                    snapshot,
                 ))
             }
             SessionTarget::Open { source } => {
                 let store = SessionStore::open_handle(&source)?;
-                Self::resolve_existing(store, reason, generation_overlay, runtime_scope)
+                Self::resolve_existing(
+                    store,
+                    reason,
+                    generation_overlay,
+                    runtime_scope,
+                    prior_persistence,
+                )
             }
-            SessionTarget::Reuse { store } => {
-                Self::resolve_existing(store, reason, generation_overlay, runtime_scope)
-            }
+            SessionTarget::Reuse { store } => Self::resolve_existing(
+                store,
+                reason,
+                generation_overlay,
+                runtime_scope,
+                prior_persistence,
+            ),
         }
     }
 
@@ -525,15 +312,15 @@ impl ResolvedSessionTarget {
         reason: SessionStartReason,
         generation_overlay: SessionGenerationOverlay,
         runtime_scope: LiveRuntimeScopeId,
-    ) -> Result<(Self, SessionGenerationRequest), SessionError> {
+        prior_persistence: Option<&SessionPersistenceSnapshot>,
+    ) -> Result<(Self, SessionGenerationRequest, SessionPersistenceSnapshot), SessionError> {
         let reload_model = reload_model(&store, reason)?;
         let recovery = SessionRecoveryPlan::prepare(&store)?;
         let restored_configuration = Some(recovery.configuration(&store)?);
         let header = store.header();
+        let snapshot = snapshot_for_existing_store(&store, prior_persistence);
         let request = SessionGenerationRequest {
             runtime_scope,
-            workspace: header.workspace()?.snapshot(),
-            cwd: header.cwd.clone(),
             session_path: store.path().to_path_buf(),
             reason,
             generation_overlay,
@@ -541,8 +328,10 @@ impl ResolvedSessionTarget {
             reload_model,
             reload_registered_tools: None,
             restored_configuration,
+            header_metadata: header.metadata,
+            header_wire_fields: header.extra,
         };
-        Ok((Self::Existing { store, recovery }, request))
+        Ok((Self::Existing { store, recovery }, request, snapshot))
     }
 }
 
@@ -580,14 +369,24 @@ impl SessionSlot {
             initial_state,
             None,
             runtime_scope,
+            None,
         )
         .await?;
-        let PreparedSessionCandidate { session: prepared } = candidate;
+        let PreparedSessionCandidate {
+            session: prepared,
+            persistence,
+        } = candidate;
         if let Some(seed) = initial_context {
             prepared.session().initialize_isolated_context(seed)?;
         }
         let session = prepared.activate(start_event).await;
-        let slot = Self::from_parts(session, factory, generation_overlay, runtime_scope);
+        let slot = Self::from_parts(
+            session,
+            factory,
+            generation_overlay,
+            runtime_scope,
+            persistence,
+        );
         Ok(slot)
     }
 
@@ -596,11 +395,13 @@ impl SessionSlot {
         factory: Arc<dyn SessionGenerationFactory>,
         generation_overlay: SessionGenerationOverlay,
         runtime_scope: LiveRuntimeScopeId,
+        persistence: SessionPersistenceSnapshot,
     ) -> Self {
         let (current, _) = watch::channel(session);
         Self {
             current,
             runtime_scope: Arc::new(std::sync::Mutex::new(runtime_scope)),
+            persistence: Arc::new(std::sync::Mutex::new(persistence)),
             state: Arc::default(),
             factory,
             generation_overlay,
@@ -609,6 +410,13 @@ impl SessionSlot {
 
     pub(crate) fn session(&self) -> Arc<AgentSession> {
         Arc::clone(&self.current.borrow())
+    }
+
+    pub(crate) fn persistence_snapshot(&self) -> SessionPersistenceSnapshot {
+        self.persistence
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     pub(crate) fn subscribe(&self) -> watch::Receiver<Arc<AgentSession>> {
@@ -664,7 +472,12 @@ impl SessionSlot {
         }
     }
 
-    fn publish(&self, next: Arc<AgentSession>, runtime_scope: LiveRuntimeScopeId) {
+    fn publish(
+        &self,
+        next: Arc<AgentSession>,
+        runtime_scope: LiveRuntimeScopeId,
+        persistence: SessionPersistenceSnapshot,
+    ) {
         // Bind before publication: observers may submit immediately.
         if let Some(owner) = self.session().generation_owner() {
             next.bind_generation_owner(owner);
@@ -676,6 +489,10 @@ impl SessionSlot {
                 .runtime_scope
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = runtime_scope;
+            *self
+                .persistence
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = persistence;
             *current = next;
             self.state.epoch.fetch_add(1, Ordering::Release);
         });
@@ -737,41 +554,13 @@ impl SessionSlot {
         let previous_session_file = current.store().path().to_path_buf();
         let (target, start_reason, shutdown_reason, target_session_file, publication) =
             match transition {
-                ResolvedSessionTransition::New {
-                    cwd,
-                    path,
-                    parent_session_id,
-                    parent_reference,
-                } => {
-                    let inherit_workspace = cwd == current.runtime().cwd();
-                    let mut target = match parent_session_id {
-                        Some(parent) => SessionTarget::create_with_parent(cwd, &path, parent),
-                        None => SessionTarget::create(cwd, &path),
-                    };
-                    if !current.store().is_persistent() {
-                        target = target.without_persistence();
-                    }
-                    let mut target = if inherit_workspace {
-                        let header = current.store().header();
-                        target.with_workspace(
-                            current.runtime().workspace().spec().clone(),
-                            header.metadata,
-                        )
-                    } else {
-                        target
-                    };
-                    if let SessionTarget::Create { metadata, .. } = &mut target {
-                        SessionHeader::update_metadata_value(
-                            metadata,
-                            "pi.coding-agent.parentSession",
-                            parent_reference.as_ref(),
-                        )?;
-                    }
+                ResolvedSessionTransition::New { target } => {
+                    let target_session_file = target.route_path().map(Path::to_path_buf);
                     (
                         target,
                         SessionStartReason::New,
                         SessionShutdownReason::New,
-                        Some(path),
+                        target_session_file,
                         None,
                     )
                 }
@@ -853,13 +642,18 @@ impl SessionSlot {
             .store()
             .path()
             .parent()
-            .unwrap_or_else(|| std::path::Path::new("."))
+            .unwrap_or_else(|| Path::new("."))
             .join(format!("{id}.jsonl"));
-        let mut header = SessionHeader::new(id, source.cwd);
+        let mut header = SessionHeader::new(id);
         header.metadata = source.metadata;
+        header.extra = source.extra;
         if current.store().is_persistent() {
             let parent = current.store().path().to_string_lossy().into_owned();
-            header.set_metadata_value("pi.coding-agent.parentSession", Some(&parent))?;
+            if !parent.is_empty() {
+                header.set_metadata_value("pi.coding-agent.parentSession", Some(&parent))?;
+            } else {
+                header.set_metadata_value::<String>("pi.coding-agent.parentSession", None)?;
+            }
         } else {
             header.set_metadata_value::<String>("pi.coding-agent.parentSession", None)?;
         }
@@ -879,6 +673,7 @@ impl SessionSlot {
             previous_session_file: Some(previous_session_file),
         };
         let runtime_scope = LiveRuntimeScopeId::new();
+        let prior_persistence = self.persistence_snapshot();
         let candidate = match Self::prepare_session(
             self.factory.as_ref(),
             SessionTarget::reuse_store(fork),
@@ -887,6 +682,7 @@ impl SessionSlot {
             None,
             None,
             runtime_scope,
+            Some(&prior_persistence),
         )
         .await
         {
@@ -898,7 +694,10 @@ impl SessionSlot {
                 return Err(error);
             }
         };
-        let PreparedSessionCandidate { session: prepared } = candidate;
+        let PreparedSessionCandidate {
+            session: prepared,
+            persistence,
+        } = candidate;
         current
             .shutdown_with(SessionShutdownEvent {
                 reason: SessionShutdownReason::Fork,
@@ -906,7 +705,7 @@ impl SessionSlot {
             })
             .await;
         let next = prepared.activate(start_event).await;
-        self.publish(next, runtime_scope);
+        self.publish(next, runtime_scope, persistence);
         Ok(AgentSessionReplacement::Replaced)
     }
 
@@ -991,6 +790,8 @@ impl SessionSlot {
         } else {
             LiveRuntimeScopeId::new()
         };
+        let prior_persistence =
+            (start.reason == SessionStartReason::Reload).then(|| self.persistence_snapshot());
         let candidate = Self::prepare_session(
             self.factory.as_ref(),
             target,
@@ -999,6 +800,7 @@ impl SessionSlot {
             initial_state,
             reload_registered_tools,
             runtime_scope,
+            prior_persistence.as_ref(),
         )
         .await?;
         if let Some(publication) = publication.as_deref() {
@@ -1012,19 +814,22 @@ impl SessionSlot {
         // Shutdown closes the current session, while activation commits the
         // candidate generation and emits session_start. The lifecycle APIs
         // expose only forward execution. Directory writers can still replace a
-        // validated pathname
-        // during those asynchronous hooks, which is the documented portable
-        // publication-identity residual.
-        let PreparedSessionCandidate { session: prepared } = candidate;
+        // validated pathname during those asynchronous hooks, which is the
+        // documented portable publication-identity residual.
+        let PreparedSessionCandidate {
+            session: prepared,
+            persistence,
+        } = candidate;
         current.shutdown_with(shutdown).await;
         let next = prepared.activate(start).await;
-        self.publish(next, runtime_scope);
+        self.publish(next, runtime_scope, persistence);
         if let Some(publication) = publication {
             publication.commit();
         }
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn prepare_session(
         factory: &dyn SessionGenerationFactory,
         target: SessionTarget,
@@ -1033,16 +838,17 @@ impl SessionSlot {
         initial_state: Option<AgentSessionInitialState>,
         reload_registered_tools: Option<Vec<String>>,
         runtime_scope: LiveRuntimeScopeId,
+        prior_persistence: Option<&SessionPersistenceSnapshot>,
     ) -> Result<PreparedSessionCandidate, SessionError> {
-        let (target, mut request) = ResolvedSessionTarget::resolve(
+        let (target, mut request, persistence_snapshot) = ResolvedSessionTarget::resolve(
             target,
             reason,
             generation_overlay,
             initial_state.clone(),
             runtime_scope,
+            prior_persistence,
         )?;
         request.reload_registered_tools = reload_registered_tools;
-        let expected_workspace = request.workspace.clone();
         let generation = factory.prepare_generation(request).await?;
         let PreparedSessionGeneration {
             runtime,
@@ -1050,15 +856,6 @@ impl SessionSlot {
             session_bindings,
             activations,
         } = generation;
-
-        if runtime.workspace() != &expected_workspace {
-            return Err(PreparedSessionGeneration::rollback(
-                activations,
-                SessionError::Runtime(
-                    "generation factory did not preserve requested workspace".into(),
-                ),
-            ));
-        }
 
         if let Some(initial_state) = initial_state
             && let Err(error) = initial_state.apply_to(&runtime)
@@ -1072,10 +869,20 @@ impl SessionSlot {
                 parent_session_id,
                 session_id,
                 metadata,
+                wire_fields,
             } => {
                 options.parent_session_id = parent_session_id;
                 options.session_id = session_id;
-                options.header_metadata = metadata;
+                if options.header_metadata.is_none() {
+                    options.header_metadata = metadata;
+                }
+                if options.header_wire_fields.is_empty() {
+                    options.header_wire_fields = wire_fields;
+                } else {
+                    for (key, value) in wire_fields {
+                        options.header_wire_fields.entry(key).or_insert(value);
+                    }
+                }
                 AgentSession::prepare_create_with_persistence(runtime, persistence, options)
             }
             ResolvedSessionTarget::Existing { store, recovery } => {
@@ -1096,7 +903,10 @@ impl SessionSlot {
             binding(Arc::clone(&session));
         }
         if activations.is_empty() {
-            Ok(PreparedSessionCandidate { session: prepared })
+            Ok(PreparedSessionCandidate {
+                session: prepared,
+                persistence: persistence_snapshot,
+            })
         } else {
             Ok(PreparedSessionCandidate {
                 session: prepared.with_activation_commit(move || {
@@ -1104,6 +914,7 @@ impl SessionSlot {
                         activation.commit();
                     }
                 }),
+                persistence: persistence_snapshot,
             })
         }
     }

@@ -168,7 +168,21 @@ async fn manifest_tool_registers_and_dispatches_through_the_public_tool_interfac
     assert_eq!(spec.prompt_snippet.as_deref(), Some("Greet a person"));
     let (_, abort_signal) = AbortHandle::new();
     let (updates, mut update_receiver) = ToolUpdateSink::channel();
-    let tool_context = ToolContext::standalone("/workspace".into(), abort_signal);
+    let workspace_wire = json!({
+        "roots": [{
+            "id": "primary",
+            "label": "workspace",
+            "path": "/workspace",
+            "ownership": "external"
+        }],
+        "primaryRootId": "primary",
+        "executionDir": "/workspace"
+    });
+    let env = pi_core::Environment::builder()
+        .metadata(pi_js_plugin::WORKSPACE_METADATA_KEY, &workspace_wire)
+        .unwrap()
+        .build();
+    let tool_context = ToolContext::standalone(abort_signal).with_env(env);
     let prepared = tool
         .prepare_arguments(&tool_context, raw_json(json!({"name": "Alice"})))
         .await
@@ -204,7 +218,7 @@ async fn manifest_tool_registers_and_dispatches_through_the_public_tool_interfac
     assert_eq!(invocations[0].kind, JsInvocationKind::ToolPrepareArguments);
     assert_eq!(
         invocations[0].payload,
-        json!({"input": {"name": "Alice"}, "context": {"cwd":"/workspace", "workspace": pi_core::WorkspaceSpec::from_cwd("/workspace")}})
+        json!({"input": {"name": "Alice"}, "context": {"cwd":"/workspace", "workspace": workspace_wire}})
     );
     assert_eq!(invocations[1].generation_id, "js-7");
     assert_eq!(invocations[1].callback_id, "example:tool:greet");
@@ -213,7 +227,7 @@ async fn manifest_tool_registers_and_dispatches_through_the_public_tool_interfac
         invocations[1].payload,
         json!({
             "context": {"cwd": "/workspace",
-                "workspace": pi_core::WorkspaceSpec::from_cwd("/workspace"), "toolCallId": "call-1"},
+                "workspace": workspace_wire, "toolCallId": "call-1"},
             "input": {"name": "ALICE"}
         })
     );
@@ -271,7 +285,6 @@ async fn provider_wire_hooks_chain_mutations_and_isolate_javascript_failures() {
             3,
             &provider,
             &model,
-            std::path::Path::new("/workspace"),
             &signal,
             BTreeMap::from([
                 ("Existing".to_string(), "yes".to_string()),
@@ -289,7 +302,6 @@ async fn provider_wire_hooks_chain_mutations_and_isolate_javascript_failures() {
             3,
             &provider,
             &model,
-            std::path::Path::new("/workspace"),
             &signal,
             429,
             BTreeMap::from([("retry-after".to_string(), "2".to_string())]),

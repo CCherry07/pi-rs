@@ -1,6 +1,6 @@
 //! Coding's imperative disk shell: loads `models.json`, `models-store.json`, `~/.codex`,
-//! `auth.json`, `workspace.json`, and `.pi/mcp.json` from disk and feeds pure values/traits
-//! into the SDK.
+//! `auth.json`, `workspaces.json`, and `.pi/mcp.json` from disk and feeds
+//! pure values/traits into the SDK.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -19,8 +19,9 @@ use pi_plugin_mcp_session::{
 };
 use pi_plugin_openai::CodexCredentials;
 use pi_plugin_workspace::{
-    GlobalWorkspaceDocument, ProjectWorkspaceDocument, WorkspaceConfig, WorkspacePlugin,
-    WorkspaceRootEntry, build_workspace_spec,
+    NamedWorkspacePreset, WORKSPACES_FILE_NAME, WORKSPACES_SCHEMA_FILE_NAME, WorkspaceConfig,
+    WorkspacePlugin, WorkspaceRootEntry, WorkspacesDocument, build_workspace_spec,
+    load_preset_settings, resolve_preset_cwd, workspace_preset_metadata, workspaces_json_schema,
 };
 use pi_settings::SettingsValues;
 
@@ -179,77 +180,204 @@ pub(crate) async fn prepare_coding_mcp(
     .await
 }
 
-/// Resolves the canonical primary `cwd` of a named preset in `<agent_dir>/workspace.json`.
+/// Subdirectory under `<agent_dir>` containing local JSON Schema files for configuration editors.
+pub const AGENT_SCHEMAS_DIR_NAME: &str = "schemas";
+
+/// Idempotently materializes `<agent_dir>/schemas/{settings,workspaces}.schema.json`
+/// so `<agent_dir>/settings.json`, `<cwd>/.pi/settings.json`, and `<agent_dir>/workspaces.json`
+/// can reference local `$schema` paths offline.
+pub fn sync_agent_schemas(agent_dir: &Path) -> std::io::Result<()> {
+    let schemas_dir = agent_dir.join(AGENT_SCHEMAS_DIR_NAME);
+    std::fs::create_dir_all(&schemas_dir)?;
+    let artifacts = [
+        (
+            pi_settings::SETTINGS_SCHEMA_FILE_NAME,
+            pi_settings::settings_json_schema(),
+        ),
+        (WORKSPACES_SCHEMA_FILE_NAME, workspaces_json_schema()),
+    ];
+    for (filename, schema) in artifacts {
+        let mut rendered = serde_json::to_string_pretty(&schema)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        rendered.push('\n');
+        let path = schemas_dir.join(filename);
+        let unchanged = std::fs::read_to_string(&path)
+            .ok()
+            .is_some_and(|existing| existing == rendered);
+        if !unchanged {
+            std::fs::write(&path, rendered)?;
+        }
+    }
+    Ok(())
+}
+
+/// Resolves the canonical workspace preset name (expanding `"default"`) and primary `cwd`
+/// from `<agent_dir>/workspaces.json`.
+pub fn resolve_workspace_preset(
+    agent_dir: &Path,
+    preset_name: &str,
+) -> Result<(String, PathBuf), String> {
+    let path = agent_dir.join(WORKSPACES_FILE_NAME);
+    let document = WorkspacesDocument::load_file(&path)
+        .map_err(|error| format!("{} ({error})", path.display()))?
+        .ok_or_else(|| {
+            format!(
+                "workspace '{preset_name}' requested, but {} does not exist",
+                path.display()
+            )
+        })?;
+    let preset = document
+        .resolve(preset_name)
+        .map_err(|error| format!("{} ({error})", path.display()))?;
+    let cwd = resolve_preset_cwd(preset, agent_dir).map_err(|error| error.to_string())?;
+    Ok((preset.name.clone(), cwd))
+}
+
+/// Resolves the canonical workspace preset name (expanding `"default"`) from `<agent_dir>/workspaces.json`.
+pub fn resolve_workspace_preset_name(
+    agent_dir: &Path,
+    preset_name: &str,
+) -> Result<String, String> {
+    let path = agent_dir.join(WORKSPACES_FILE_NAME);
+    let document = WorkspacesDocument::load_file(&path)
+        .map_err(|error| format!("{} ({error})", path.display()))?
+        .ok_or_else(|| {
+            format!(
+                "workspace '{preset_name}' requested, but {} does not exist",
+                path.display()
+            )
+        })?;
+    let preset = document
+        .resolve(preset_name)
+        .map_err(|error| format!("{} ({error})", path.display()))?;
+    Ok(preset.name.clone())
+}
+
+/// Resolves the canonical primary `cwd` of a named workspace in `<agent_dir>/workspaces.json`.
 pub fn resolve_workspace_preset_cwd(
     agent_dir: &Path,
     preset_name: &str,
 ) -> Result<PathBuf, String> {
-    let path = agent_dir.join("workspace.json");
-    let raw = std::fs::read_to_string(&path).map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            format!(
-                "workspace preset '{preset_name}' requested, but {} does not exist",
-                path.display()
-            )
-        } else {
-            format!("failed to read {}: {error}", path.display())
-        }
-    })?;
-    let document = GlobalWorkspaceDocument::parse_json(&raw)
-        .map_err(|error| format!("{} ({error})", path.display()))?;
-    let effective_name = if preset_name == "default" && !document.workspaces.contains_key("default")
+    resolve_workspace_preset(agent_dir, preset_name).map(|(_, cwd)| cwd)
+}
+
+/// Resolves the effective configured custom `sessionDir` (if any) from a settings snapshot:
+/// workspace preset `settings.sessionDir` (relative paths resolved against `cwd`) takes priority
+/// over global `settings.json` `sessionDir`.
+pub fn resolve_configured_session_dir(
+    snapshot: &pi_settings::SettingsSnapshot,
+    cwd: &Path,
+) -> Option<PathBuf> {
+    if let Some(raw) = snapshot
+        .workspace()
+        .session_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
     {
-        document
-            .default_workspace
-            .as_deref()
-            .ok_or_else(|| format!("{} has no defaultWorkspace configured", path.display()))?
-    } else {
-        preset_name
+        let expanded = expand_tilde_path(raw);
+        return Some(if expanded.is_absolute() {
+            expanded
+        } else {
+            cwd.join(expanded)
+        });
+    }
+    snapshot
+        .global()
+        .session_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .map(expand_tilde_path)
+}
+
+/// Builds a [`pi_settings::SettingsContext`] including any inline `settings` overlay
+/// from `workspace_preset` in `<agent_dir>/workspaces.json`.
+pub fn workspace_settings_context(
+    agent_dir: &Path,
+    cwd: &Path,
+    workspace_preset: Option<&str>,
+    project_trusted: bool,
+) -> pi_settings::SettingsContext {
+    let context = pi_settings::SettingsContext::new(cwd, project_trusted);
+    let Some(preset_name) = workspace_preset
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    else {
+        return context;
     };
-    let preset = document
-        .preset(effective_name)
-        .map_err(|error| format!("{} ({error})", path.display()))?;
-    let expanded = expand_tilde_path(&preset.cwd.to_string_lossy());
-    let resolved = if expanded.is_absolute() {
-        expanded
-    } else {
-        agent_dir.join(expanded)
-    };
-    std::fs::canonicalize(&resolved).map_err(|error| {
-        format!(
-            "cannot access workspace preset '{effective_name}' cwd {}: {error}",
-            resolved.display()
-        )
-    })
+    match load_preset_settings(agent_dir, preset_name) {
+        Ok(Some(loaded)) => context.with_workspace_overlay(loaded.path, loaded.settings),
+        Ok(None) | Err(_) => context
+            .with_workspace_overlay(agent_dir.join(WORKSPACES_FILE_NAME), serde_json::Map::new()),
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct ResolvedCodingWorkspace {
-    pub spec: pi_core::WorkspaceSpec,
+    pub spec: pi_workspace::WorkspaceSpec,
     pub confine_to_roots: bool,
+    pub preset_confine_to_roots: bool,
+    pub preset_settings: Option<pi_settings::WorkspaceSettingsOverlay>,
+    pub active_workspace_name: Option<String>,
+    pub workspaces_file: Option<PathBuf>,
+    pub configured_workspaces: Vec<NamedWorkspacePreset>,
     pub diagnostics: Vec<ResourceDiagnostic>,
 }
 
 impl ResolvedCodingWorkspace {
     pub fn into_plugin(self) -> WorkspacePlugin {
+        let active_workspace_settings = self
+            .preset_settings
+            .as_ref()
+            .map(|overlay| overlay.settings.clone());
         WorkspacePlugin::from_config(WorkspaceConfig {
             workspace: Some(self.spec),
             confine_to_roots: self.confine_to_roots,
             register_command: true,
+            active_workspace_name: self.active_workspace_name,
+            active_workspace_settings,
+            workspaces_file: self.workspaces_file,
+            configured_workspaces: self.configured_workspaces,
             ..WorkspaceConfig::default()
         })
     }
+
+    /// Builds the generation [`pi_settings::SettingsContext`] including any inline preset `settings`.
+    pub fn settings_context(&self, project_trusted: bool) -> pi_settings::SettingsContext {
+        pi_settings::SettingsContext::new(self.spec.cwd(), project_trusted)
+            .with_optional_workspace_overlay(self.preset_settings.clone())
+    }
+
+    /// Returns session header metadata recording the selected workspace preset, when active.
+    pub fn session_metadata(&self) -> Option<serde_json::Map<String, serde_json::Value>> {
+        let name = self.active_workspace_name.as_deref()?;
+        Some(workspace_preset_metadata(
+            name,
+            self.preset_confine_to_roots,
+        ))
+    }
 }
 
-/// Loads `<agent_dir>/workspace.json`, trusted `<cwd>/.pi/workspace.json`, saved session roots,
+/// Loads `<agent_dir>/workspaces.json`, saved session roots,
 /// and CLI `--add-dir` paths into a pure [`ResolvedCodingWorkspace`].
-pub fn load_coding_workspace(
+pub fn load_coding_workspace(config: &Config) -> Result<ResolvedCodingWorkspace, String> {
+    load_coding_workspace_for_generation(config, true, false)
+}
+
+pub(crate) fn load_coding_workspace_for_generation(
     config: &Config,
-    project_trusted: bool,
+    strict_preset: bool,
+    saved_confine: bool,
 ) -> Result<ResolvedCodingWorkspace, String> {
     let mut diagnostics = Vec::new();
     let mut entries = Vec::new();
     let mut confine_to_roots = false;
+    let mut preset_confine_to_roots = false;
+    let mut preset_settings = None;
+    let mut active_workspace_name = None;
+    let mut workspaces_file = None;
+    let mut configured_workspaces = Vec::new();
 
     if let Some(saved) = &config.workspace {
         for root in saved.roots() {
@@ -263,95 +391,108 @@ pub fn load_coding_workspace(
     }
 
     if config.load_workspace_config {
-        if let Some(preset_name) = config
+        let global_path = config.agent_dir.join(WORKSPACES_FILE_NAME);
+        workspaces_file = Some(global_path.clone());
+        let requested_preset = config
             .workspace_preset
             .as_deref()
             .map(str::trim)
-            .filter(|name| !name.is_empty())
-        {
-            let global_path = config.agent_dir.join("workspace.json");
-            let raw = std::fs::read_to_string(&global_path).map_err(|error| {
-                format!(
-                    "failed to read {} for workspace '{preset_name}': {error}",
-                    global_path.display()
-                )
-            })?;
-            let doc = GlobalWorkspaceDocument::parse_json(&raw)
-                .map_err(|error| format!("{} ({error})", global_path.display()))?;
-            let effective_name =
-                if preset_name == "default" && !doc.workspaces.contains_key("default") {
-                    doc.default_workspace.as_deref().ok_or_else(|| {
-                        format!(
-                            "{} has no defaultWorkspace configured",
-                            global_path.display()
-                        )
-                    })?
-                } else {
-                    preset_name
-                };
-            let preset = doc
-                .preset(effective_name)
-                .map_err(|error| format!("{} ({error})", global_path.display()))?;
-            let preset_base = {
-                let expanded = expand_tilde_path(&preset.cwd.to_string_lossy());
-                if expanded.is_absolute() {
-                    expanded
-                } else {
-                    config.agent_dir.join(expanded)
-                }
-            };
-            confine_to_roots |= preset.confine_to_roots;
-            for root in &preset.roots {
-                let expanded = expand_tilde_path(&root.path.to_string_lossy());
-                let resolved = if expanded.is_absolute() {
-                    expanded
-                } else {
-                    preset_base.join(expanded)
-                };
-                entries.push(WorkspaceRootEntry {
-                    name: root.name.clone(),
-                    path: resolved,
-                });
-            }
-        }
+            .filter(|name| !name.is_empty());
 
-        if project_trusted {
-            let project_path = config.cwd.join(".pi").join("workspace.json");
-            match std::fs::read_to_string(&project_path) {
-                Ok(raw) => match ProjectWorkspaceDocument::parse_json(&raw) {
-                    Ok(doc) => {
-                        if let Some(confine) = doc.confine_to_roots {
-                            confine_to_roots |= confine;
-                        }
-                        for root in doc.roots {
-                            let expanded = expand_tilde_path(&root.path.to_string_lossy());
-                            let resolved = if expanded.is_absolute() {
-                                expanded
-                            } else {
-                                config.cwd.join(expanded)
+        match WorkspacesDocument::load_file(&global_path) {
+            Ok(Some(doc)) => {
+                configured_workspaces = doc.workspaces().to_vec();
+                if let Some(preset_name) = requested_preset {
+                    match doc.resolve(preset_name) {
+                        Ok(preset) => {
+                            active_workspace_name = Some(preset.name.clone());
+                            let preset_base = {
+                                let expanded = expand_tilde_path(&preset.cwd.to_string_lossy());
+                                if expanded.is_absolute() {
+                                    expanded
+                                } else {
+                                    config.agent_dir.join(expanded)
+                                }
                             };
-                            entries.push(WorkspaceRootEntry {
-                                name: root.name,
-                                path: resolved,
+                            preset_confine_to_roots = preset.confine_to_roots;
+                            confine_to_roots |= preset.confine_to_roots;
+                            preset_settings = Some(pi_settings::WorkspaceSettingsOverlay::new(
+                                global_path.clone(),
+                                preset.settings.clone().unwrap_or_default(),
+                            ));
+                            for root in &preset.roots {
+                                let expanded = expand_tilde_path(&root.path.to_string_lossy());
+                                let resolved = if expanded.is_absolute() {
+                                    expanded
+                                } else {
+                                    preset_base.join(expanded)
+                                };
+                                entries.push(WorkspaceRootEntry {
+                                    name: root.name.clone(),
+                                    path: resolved,
+                                });
+                            }
+                        }
+                        Err(error) => {
+                            if strict_preset {
+                                return Err(format!("{} ({error})", global_path.display()));
+                            }
+                            preset_confine_to_roots = saved_confine;
+                            confine_to_roots |= saved_confine;
+                            preset_settings = Some(pi_settings::WorkspaceSettingsOverlay::new(
+                                global_path.clone(),
+                                serde_json::Map::new(),
+                            ));
+                            diagnostics.push(ResourceDiagnostic {
+                                kind: DiagnosticKind::Warning,
+                                message: error.to_string(),
+                                path: global_path.clone(),
                             });
                         }
                     }
-                    Err(error) => {
-                        diagnostics.push(ResourceDiagnostic {
-                            kind: DiagnosticKind::Warning,
-                            message: error.to_string(),
-                            path: project_path,
-                        });
+                }
+            }
+            Ok(None) => {
+                if let Some(preset_name) = requested_preset {
+                    if strict_preset {
+                        return Err(format!(
+                            "workspace '{preset_name}' requested, but {} does not exist",
+                            global_path.display()
+                        ));
                     }
-                },
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
+                    preset_confine_to_roots = saved_confine;
+                    confine_to_roots |= saved_confine;
+                    preset_settings = Some(pi_settings::WorkspaceSettingsOverlay::new(
+                        global_path.clone(),
+                        serde_json::Map::new(),
+                    ));
                     diagnostics.push(ResourceDiagnostic {
                         kind: DiagnosticKind::Warning,
-                        message: format!("failed to read workspace.json: {error}"),
-                        path: project_path,
+                        message: format!(
+                            "workspace '{preset_name}' not found because {} does not exist; retaining saved workspace",
+                            global_path.display()
+                        ),
+                        path: global_path.clone(),
                     });
                 }
+            }
+            Err(error) => {
+                if requested_preset.is_some() && strict_preset {
+                    return Err(format!("{} ({error})", global_path.display()));
+                }
+                if requested_preset.is_some() {
+                    preset_confine_to_roots = saved_confine;
+                    confine_to_roots |= saved_confine;
+                    preset_settings = Some(pi_settings::WorkspaceSettingsOverlay::new(
+                        global_path.clone(),
+                        serde_json::Map::new(),
+                    ));
+                }
+                diagnostics.push(ResourceDiagnostic {
+                    kind: DiagnosticKind::Warning,
+                    message: error.to_string(),
+                    path: global_path.clone(),
+                });
             }
         }
     }
@@ -370,6 +511,11 @@ pub fn load_coding_workspace(
     Ok(ResolvedCodingWorkspace {
         spec,
         confine_to_roots,
+        preset_confine_to_roots,
+        preset_settings,
+        active_workspace_name,
+        workspaces_file,
+        configured_workspaces,
         diagnostics,
     })
 }
@@ -427,7 +573,7 @@ mod tests {
     }
 
     #[test]
-    fn workspace_json_resolves_global_presets_and_gates_project_workspace_on_trust() {
+    fn workspaces_json_resolves_global_presets_and_ignores_project_pi_directory() {
         let root = tempfile::tempdir().unwrap();
         let root_canonical = std::fs::canonicalize(root.path()).unwrap();
         let agent_dir = root_canonical.join("agent");
@@ -440,32 +586,28 @@ mod tests {
         std::fs::create_dir_all(&web_dir).unwrap();
 
         std::fs::write(
-            agent_dir.join("workspace.json"),
-            serde_json::json!({
-                "defaultWorkspace": "order-fullstack",
-                "workspaces": {
-                    "order-fullstack": {
-                        "cwd": service_dir,
-                        "roots": [
-                            { "name": "proto", "path": "../shared-proto" }
-                        ],
-                        "confineToRoots": false
-                    }
+            agent_dir.join("workspaces.json"),
+            serde_json::json!([
+                {
+                    "name": "order-fullstack",
+                    "cwd": service_dir,
+                    "roots": [
+                        { "name": "proto", "path": "../shared-proto" }
+                    ],
+                    "confineToRoots": false,
+                    "default": true,
+                    "description": "Order service + shared proto"
                 }
-            })
+            ])
             .to_string(),
         )
         .unwrap();
 
+        // Any `<cwd>/.pi/workspace.json` file is ignored; workspace roots come solely from
+        // `<agent_dir>/workspaces.json` and explicit CLI `--add-dir` paths.
         std::fs::write(
             service_dir.join(".pi/workspace.json"),
-            serde_json::json!({
-                "roots": [
-                    { "name": "web", "path": "../order-web" }
-                ],
-                "confineToRoots": true
-            })
-            .to_string(),
+            r#"{"roots":["../order-web"],"confineToRoots":true}"#,
         )
         .unwrap();
 
@@ -476,22 +618,78 @@ mod tests {
 
         let mut config = Config::new(service_dir.clone(), agent_dir);
         config.workspace_preset = Some("order-fullstack".into());
+        config.additional_dirs = vec![web_dir.clone()];
 
-        // Untrusted project: global preset applies, but .pi/workspace.json is ignored.
-        let untrusted = load_coding_workspace(&config, false).unwrap();
-        assert_eq!(untrusted.spec.roots().len(), 2);
-        assert!(!untrusted.confine_to_roots);
-
-        // Trusted project: .pi/workspace.json roots and confineToRoots merge in.
-        let trusted = load_coding_workspace(&config, true).unwrap();
-        assert_eq!(trusted.spec.roots().len(), 3);
-        assert!(trusted.confine_to_roots);
+        let resolved = load_coding_workspace(&config).unwrap();
+        assert_eq!(resolved.spec.roots().len(), 3);
+        assert_eq!(
+            resolved.active_workspace_name.as_deref(),
+            Some("order-fullstack")
+        );
+        assert_eq!(resolved.configured_workspaces.len(), 1);
+        assert!(!resolved.confine_to_roots);
         assert!(
-            trusted
+            resolved
                 .spec
                 .roots()
                 .iter()
-                .any(|entry| entry.name == "web" && entry.path == web_dir)
+                .any(|entry| entry.path == web_dir)
         );
+    }
+
+    #[test]
+    fn sync_agent_schemas_writes_linked_settings_and_workspace_schemas_idempotently() {
+        let root = tempfile::tempdir().unwrap();
+        let agent_dir = root.path().join("agent");
+        let service_dir = root.path().join("service");
+        std::fs::create_dir_all(&service_dir).unwrap();
+
+        sync_agent_schemas(&agent_dir).unwrap();
+        let schemas_dir = agent_dir.join(AGENT_SCHEMAS_DIR_NAME);
+        let settings_schema_path = schemas_dir.join("settings.schema.json");
+        let workspaces_schema_path = schemas_dir.join("workspaces.schema.json");
+        assert!(settings_schema_path.is_file());
+        assert!(workspaces_schema_path.is_file());
+        assert!(!schemas_dir.join("workspace.schema.json").exists());
+
+        let workspaces_schema: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&workspaces_schema_path).unwrap())
+                .unwrap();
+        assert_eq!(
+            workspaces_schema["$defs"]["WorkspacePreset"]["properties"]["settings"]["$ref"],
+            "./settings.schema.json"
+        );
+
+        // Idempotent repeat sync leaves identical contents.
+        let before = std::fs::read_to_string(&settings_schema_path).unwrap();
+        sync_agent_schemas(&agent_dir).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&settings_schema_path).unwrap(),
+            before
+        );
+
+        // Object-wrapped workspaces.json with $schema resolves presets and inline settings cleanly.
+        let canonical_service = std::fs::canonicalize(&service_dir).unwrap();
+        std::fs::write(
+            agent_dir.join("workspaces.json"),
+            serde_json::json!({
+                "$schema": "./schemas/workspaces.schema.json",
+                "workspaces": [
+                    {
+                        "name": "fast",
+                        "cwd": canonical_service,
+                        "default": true,
+                        "settings": {
+                            "defaultModel": "claude-haiku-4-5"
+                        }
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let (name, cwd) = resolve_workspace_preset(&agent_dir, "default").unwrap();
+        assert_eq!(name, "fast");
+        assert_eq!(cwd, canonical_service);
     }
 }

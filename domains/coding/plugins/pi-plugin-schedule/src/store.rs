@@ -20,7 +20,7 @@ pub(crate) struct Job {
     pub name: String,
     pub cwd: PathBuf,
     #[serde(default)]
-    pub workspace: Option<pi_core::WorkspaceSpec>,
+    pub workspace: Option<pi_workspace::WorkspaceSpec>,
     pub prompt: String,
     pub schedule: Schedule,
     pub options: IsolatedSessionOptions,
@@ -173,12 +173,12 @@ impl Store {
 
     #[cfg(test)]
     pub fn claim(&self, cwd: &Path, now: i64) -> Result<Option<Claim>> {
-        self.claim_workspace(&pi_core::WorkspaceSpec::from_cwd(cwd), now)
+        self.claim_workspace(&pi_workspace::WorkspaceSpec::from_cwd(cwd), now)
     }
 
     pub fn claim_workspace(
         &self,
-        workspace: &pi_core::WorkspaceSpec,
+        workspace: &pi_workspace::WorkspaceSpec,
         now: i64,
     ) -> Result<Option<Claim>> {
         let cwd = workspace.cwd();
@@ -209,7 +209,7 @@ impl Store {
                             .workspace
                             .as_ref()
                             .cloned()
-                            .unwrap_or_else(|| pi_core::WorkspaceSpec::from_cwd(&job.cwd))
+                            .unwrap_or_else(|| pi_workspace::WorkspaceSpec::from_cwd(&job.cwd))
                             == *workspace
                 })
                 .collect::<Vec<_>>();
@@ -420,16 +420,16 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let store = Store::new(directory.path().join("schedule"));
         let workspace = |shared: &str| {
-            pi_core::WorkspaceSpec::new(
+            pi_workspace::WorkspaceSpec::new(
                 vec![
-                    pi_core::WorkspaceRoot::external("primary", "primary", directory.path()),
-                    pi_core::WorkspaceRoot::external(
+                    pi_workspace::WorkspaceRoot::external("primary", "primary", directory.path()),
+                    pi_workspace::WorkspaceRoot::external(
                         "shared",
                         "shared",
                         directory.path().join(shared),
                     ),
                 ],
-                pi_core::WorkspaceRootId::new("primary"),
+                pi_workspace::WorkspaceRootId::new("primary"),
                 directory.path(),
             )
             .unwrap()

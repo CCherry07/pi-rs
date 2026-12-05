@@ -81,6 +81,9 @@ fn public_plugin_open_json_contracts_are_raw_values() {
         headers: BTreeMap::new(),
         sampling_params,
         session_id: None,
+        service_tier: None,
+        thinking_display: None,
+        metadata_user_id: None,
     };
     assert_raw(&request.sampling_params["fixture"]);
 }

@@ -31,7 +31,7 @@ const SUBAGENT_TOOLS: &[&str] = &[
 ];
 const SKILL_NAME: &str = "sdk-feature-skill";
 
-fn feature_values(features: &Features) -> [bool; 7] {
+fn feature_values(features: &Features) -> [bool; 8] {
     [
         features.hashline,
         features.memory,
@@ -40,6 +40,7 @@ fn feature_values(features: &Features) -> [bool; 7] {
         features.skills,
         features.prompt_templates,
         features.session_transfer,
+        features.tidy,
     ]
 }
 
@@ -55,6 +56,7 @@ fn write_features(path: &Path, features: Features) {
             "skills": features.skills,
             "promptTemplates": features.prompt_templates,
             "sessionTransfer": features.session_transfer,
+            "tidy": features.tidy,
         }})
         .to_string(),
     )
@@ -114,7 +116,11 @@ async fn create_session(config: Config) -> (Pi, PiSession) {
         .sessions()
         .create_session(pi_session::CreateSessionOptions {
             generation_overlay: overlay,
-            ..pi_session::CreateSessionOptions::new(cwd, path)
+            ..pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
+                pi_session::CreateSessionOptions::jsonl(path),
+                cwd,
+            )
+            .unwrap()
         })
         .await
         .unwrap();
@@ -189,6 +195,7 @@ fn assert_feature_registrations(session: &AgentSession, features: &Features) {
             &["export", "import", "share"][..],
             features.session_transfer,
         ),
+        (&["tidy"][..], features.tidy),
     ] {
         for name in names {
             assert_eq!(commands.contains(*name), enabled, "command {name}");
@@ -201,6 +208,7 @@ fn assert_feature_registrations(session: &AgentSession, features: &Features) {
         ("subagents", features.subagents),
         ("session-transfer", features.session_transfer),
         ("schedule", features.schedule),
+        ("tidy", features.tidy),
     ];
     let plugins = catalog.plugin_order();
     let actual = plugins
@@ -263,13 +271,13 @@ async fn projected_prompt(session: &AgentSession) -> String {
 
 #[test]
 fn features_default_and_all_enable_every_feature_and_none_disables_every_feature() {
-    assert_eq!(feature_values(&Features::default()), [true; 7]);
-    assert_eq!(feature_values(&Features::all()), [true; 7]);
-    assert_eq!(feature_values(&Features::none()), [false; 7]);
+    assert_eq!(feature_values(&Features::default()), [true; 8]);
+    assert_eq!(feature_values(&Features::all()), [true; 8]);
+    assert_eq!(feature_values(&Features::none()), [false; 8]);
     let root = tempfile::tempdir().unwrap();
     assert_eq!(
         feature_values(&fixture_config(root.path()).features),
-        [true; 7]
+        [true; 8]
     );
 }
 
@@ -278,6 +286,15 @@ async fn explicitly_enabled_features_retain_registrations_and_skill_prompt() {
     let root = tempfile::tempdir().unwrap();
     let (pi, session) = create_session(fixture_config(root.path())).await;
     assert_feature_registrations(&session.current(), &Features::all());
+    let initial_prompt = session
+        .current()
+        .plugin_context(pi_plugin::PluginContextScope::Command)
+        .access_for_adapter()
+        .unwrap()
+        .system_prompt()
+        .unwrap();
+    assert!(initial_prompt.contains("<skills>\n"));
+    assert!(initial_prompt.contains(SKILL_NAME));
     assert!(
         projected_prompt(&session.current())
             .await
@@ -344,6 +361,10 @@ async fn each_feature_can_be_enabled_without_enabling_the_others() {
             session_transfer: true,
             ..Features::none()
         },
+        Features {
+            tidy: true,
+            ..Features::none()
+        },
     ];
     for features in selections {
         let root = tempfile::tempdir().unwrap();
@@ -351,6 +372,18 @@ async fn each_feature_can_be_enabled_without_enabling_the_others() {
         config.features = features;
         let (pi, session) = create_session(config).await;
         assert_feature_registrations(&session.current(), &features);
+        assert_eq!(
+            session
+                .current()
+                .plugin_context(pi_plugin::PluginContextScope::Command)
+                .access_for_adapter()
+                .unwrap()
+                .system_prompt()
+                .unwrap()
+                .contains("<skills>\n"),
+            features.skills,
+            "initial skills section with selection {features:?}",
+        );
         assert_eq!(
             projected_prompt(&session.current())
                 .await
@@ -383,10 +416,13 @@ async fn disabled_memory_skips_invalid_configuration_on_create_and_reload() {
         let enabled = Pi::builder(enabled_config).build().unwrap();
         let error = match enabled
             .sessions()
-            .create_session(pi_session::CreateSessionOptions::new(
-                &config.cwd,
-                &config.session_path,
-            ))
+            .create_session(
+                pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
+                    pi_session::CreateSessionOptions::jsonl(&config.session_path),
+                    &config.cwd,
+                )
+                .unwrap(),
+            )
             .await
         {
             Ok(_) => panic!("enabled memory accepted invalid configuration {invalid}"),
@@ -572,10 +608,15 @@ async fn settings_features_can_be_reenabled_without_mutating_other_sessions_or_d
     let (pi, session) = create_session(config).await;
     let other = pi
         .sessions()
-        .create_session(pi_session::CreateSessionOptions::new(
-            &cwd,
-            pi.agent_dir().join("sessions/other.jsonl"),
-        ))
+        .create_session(
+            pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
+                pi_session::CreateSessionOptions::jsonl(
+                    pi.agent_dir().join("sessions/other.jsonl"),
+                ),
+                &cwd,
+            )
+            .unwrap(),
+        )
         .await
         .unwrap();
     assert_feature_registrations(&session.current(), &Features::none());
@@ -617,10 +658,15 @@ async fn settings_features_can_be_reenabled_without_mutating_other_sessions_or_d
     // New sessions use the current settings too, rather than the first generation's selection.
     let fresh = pi
         .sessions()
-        .create_session(pi_session::CreateSessionOptions::new(
-            &cwd,
-            pi.agent_dir().join("sessions/fresh.jsonl"),
-        ))
+        .create_session(
+            pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
+                pi_session::CreateSessionOptions::jsonl(
+                    pi.agent_dir().join("sessions/fresh.jsonl"),
+                ),
+                &cwd,
+            )
+            .unwrap(),
+        )
         .await
         .unwrap();
     assert_feature_registrations(&fresh.current(), &Features::all());
@@ -659,5 +705,135 @@ async fn failed_feature_activation_preserves_the_previous_generation() {
     session.reload().await.unwrap();
     assert_feature_registrations(&session.current(), &requested);
     assert!(original.is_closed());
+    pi.sessions().shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn default_tools_and_features_recompute_independently_across_reload_and_project_trust() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = fixture_config(root.path());
+    // Start with default untrusted evaluation (`Ask` in print mode resolves to false).
+    config.trust_override = None;
+    let global_settings_path = config.agent_dir.join("settings.json");
+    let project_settings_path = config.cwd.join(".pi/settings.json");
+    let memory_path = config.agent_dir.join("memory.json");
+    let valid_memory = fs::read(&memory_path).unwrap();
+
+    fs::write(
+        &global_settings_path,
+        json!({
+            "defaultTools": ["grep"],
+            "features": {
+                "hashline": false,
+                "memory": false,
+                "subagents": false,
+                "schedule": false,
+                "skills": false,
+                "promptTemplates": false,
+                "sessionTransfer": false
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::create_dir_all(project_settings_path.parent().unwrap()).unwrap();
+    fs::write(
+        &project_settings_path,
+        json!({
+            "defaultTools": ["grep", "find", "spawn_agent"],
+            "features": {
+                "hashline": true,
+                "subagents": true,
+                "memory": true
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let (pi, session) = create_session(config.clone()).await;
+    // Untrusted project settings are ignored: only global `grep` is active (no `bash` added back,
+    // and `spawn_agent` is unavailable while subagents are off).
+    assert_eq!(session.current().snapshot().agent.active_tools, ["grep"]);
+    assert!(
+        !session
+            .current()
+            .catalog()
+            .tool_specs()
+            .iter()
+            .any(|spec| spec.name == "spawn_agent")
+    );
+
+    // Trust the project, break `memory.json`, and verify a failed reload rolls back cleanly
+    // without poisoning the session scope's committed `defaultTools` baseline (`["grep"]`).
+    pi.project_trust().save_decision(&config.cwd, true).unwrap();
+    fs::write(&memory_path, "not json").unwrap();
+    assert!(session.reload().await.is_err());
+    assert_eq!(session.current().snapshot().agent.active_tools, ["grep"]);
+
+    // Restore valid `memory.json`: reload must still detect `find` as newly added to `defaultTools`
+    // alongside newly enabled `hashline`, `subagents`, and `memory` tools, without adding `bash`.
+    fs::write(&memory_path, &valid_memory).unwrap();
+    session.reload().await.unwrap();
+    assert_eq!(
+        session.current().snapshot().agent.active_tools,
+        [
+            "grep",
+            "find",
+            "hashline_edit",
+            "spawn_agent",
+            "send_message",
+            "followup_task",
+            "wait_agent",
+            "interrupt_agent",
+            "list_agents",
+            "memory",
+            "memory_search",
+            "session_search",
+            "skill_view",
+            "skills_list",
+            "skill_manage",
+        ]
+    );
+
+    // `defaultTools: []` in a fresh session retains enabled feature tools and zero base tools.
+    fs::write(
+        &project_settings_path,
+        json!({
+            "defaultTools": [],
+            "features": {
+                "hashline": true,
+                "subagents": true,
+                "memory": false
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let empty_base = pi
+        .sessions()
+        .create_session(
+            pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
+                pi_session::CreateSessionOptions::jsonl(
+                    pi.agent_dir().join("sessions/empty-base.jsonl"),
+                ),
+                &config.cwd,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        empty_base.current().snapshot().agent.active_tools,
+        [
+            "hashline_edit",
+            "spawn_agent",
+            "send_message",
+            "followup_task",
+            "wait_agent",
+            "interrupt_agent",
+            "list_agents",
+        ]
+    );
     pi.sessions().shutdown().await.unwrap();
 }

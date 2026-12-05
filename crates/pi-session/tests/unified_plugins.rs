@@ -54,14 +54,24 @@ impl Plugin for UnifiedPlugin {
 
     fn prepare(context: &PrepareContext, options: Options) -> Result<Option<Self>, PrepareError> {
         let instance = options.observations.prepared.fetch_add(1, Ordering::SeqCst) + 1;
+        let project_trusted = context
+            .env()
+            .metadata::<bool>("test.project-trusted")
+            .map_err(|error| PrepareError::Initialization(error.to_string()))?
+            .unwrap_or(false);
+        let agent_dir = context
+            .env()
+            .metadata::<PathBuf>("test.agent-dir")
+            .map_err(|error| PrepareError::Initialization(error.to_string()))?
+            .ok_or_else(|| PrepareError::Initialization("missing agent dir".into()))?;
         options
             .observations
             .prepared_trust
             .lock()
             .unwrap()
-            .push(context.project_trusted());
+            .push(project_trusted);
         let file: Options = serde_json::from_slice(
-            &std::fs::read(context.agent_dir().join("config.json"))
+            &std::fs::read(agent_dir.join("config.json"))
                 .map_err(|error| PrepareError::Initialization(error.to_string()))?,
         )
         .map_err(|error| PrepareError::InvalidOptions(error.to_string()))?;
@@ -70,7 +80,7 @@ impl Plugin for UnifiedPlugin {
         }
         Ok(Some(Self {
             instance,
-            project_trusted: context.project_trusted(),
+            project_trusted,
             observations: options.observations,
             started: AtomicUsize::new(0),
         }))
@@ -144,22 +154,25 @@ impl SessionGenerationFactory for Factory {
         &self,
         request: SessionGenerationRequest,
     ) -> Result<PreparedSessionGeneration, SessionError> {
-        let cwd = request.cwd;
+        let env = pi_core::Environment::builder()
+            .metadata("test.agent-dir", &self.agent_dir)
+            .map_err(|error| SessionError::Runtime(error.to_string()))?
+            .metadata(
+                "test.project-trusted",
+                &self.project_trusted.load(Ordering::SeqCst),
+            )
+            .map_err(|error| SessionError::Runtime(error.to_string()))?
+            .build();
         let runtime = request
             .generation_overlay
             .apply_to(PiRuntime::builder())
-            .workspace(request.workspace)
-            .prepare_plugin::<UnifiedPlugin>(
-                &self.agent_dir,
-                self.project_trusted.load(Ordering::SeqCst),
-                self.options.clone(),
-            )
-            .provider_plugin(ScriptedProviderPlugin::scripted([
+            .env(env)
+            .prepare_plugin::<UnifiedPlugin>(self.options.clone())
+            .provider(ScriptedProviderPlugin::scripted([
                 ScriptedTurn::Text("one".into()),
                 ScriptedTurn::Text("two".into()),
             ]))
             .agent_options(AgentOptions {
-                cwd,
                 provider_id: "scripted".into(),
                 model_id: "test".into(),
                 ..AgentOptions::default()
@@ -191,8 +204,7 @@ async fn one_preparation_and_instance_span_both_hook_families_and_transactional_
         },
     });
     let session = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
+        .create_session(pi_session::CreateSessionOptions::jsonl(
             directory.path().join("session.jsonl"),
         ))
         .await
@@ -275,8 +287,7 @@ async fn explicit_override_can_enable_a_plugin_disabled_in_its_own_config() {
         },
     });
     let session = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
+        .create_session(pi_session::CreateSessionOptions::jsonl(
             directory.path().join("session.jsonl"),
         ))
         .await

@@ -4,7 +4,7 @@
 //! projected by `pi_json_wire`, so JSON and RPC cannot drift independently.
 
 use std::future::{Future, poll_fn};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
@@ -479,17 +479,20 @@ async fn handle_command(
             })))
         }
         RpcCommand::NewSession { parent_session, .. } => {
-            let current = session.current();
-            let path = new_session_path(current.history().path());
-            let replacement = match parent_session.filter(|parent| !parent.is_empty()) {
-                Some(parent) => {
-                    session
-                        .new_session_with_parent_reference(current.catalog().cwd(), &path, parent)
-                        .await
-                }
-                None => session.new_session(current.catalog().cwd(), &path).await,
-            }
-            .map_err(|error| error.to_string())?;
+            let metadata = parent_session
+                .filter(|parent| !parent.is_empty())
+                .map(|parent| {
+                    let mut map = serde_json::Map::new();
+                    map.insert("pi.coding-agent.parentSession".into(), json!(parent));
+                    map
+                });
+            let replacement = session
+                .new_session(pi_plugin::NewSessionOptions {
+                    parent_session: None,
+                    metadata,
+                })
+                .await
+                .map_err(|error| error.to_string())?;
             Ok(Some(
                 json!({"cancelled":replacement_cancelled(replacement)}),
             ))
@@ -992,13 +995,6 @@ fn queue_mode_name(mode: QueueMode) -> &'static str {
 
 fn replacement_cancelled(replacement: AgentSessionReplacement) -> bool {
     replacement == AgentSessionReplacement::Cancelled
-}
-
-fn new_session_path(current: &Path) -> PathBuf {
-    current
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join(format!("{}.jsonl", uuid::Uuid::now_v7()))
 }
 
 fn success_response(id: Option<&str>, command: &str, data: Option<Value>) -> Value {

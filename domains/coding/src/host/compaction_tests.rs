@@ -76,13 +76,15 @@ impl ProviderPlugin for Catalog {
 
 fn runtime(cwd: &Path, turns: Vec<ScriptedTurn>, preparations: Preparations) -> PiRuntime {
     PiRuntime::builder()
-        .provider_plugin(ScriptedProviderPlugin::scripted(turns))
-        .provider_plugin(Catalog)
+        .env(crate::workspace_environment(
+            crate::WorkspaceSpec::from_cwd(cwd),
+        ))
+        .provider(ScriptedProviderPlugin::scripted(turns))
+        .provider(Catalog)
         .plugin(Capture(preparations))
         .agent_options(AgentOptions {
             provider_id: "scripted".into(),
             model_id: "small".into(),
-            cwd: cwd.to_path_buf(),
             ..AgentOptions::default()
         })
         .build()
@@ -96,13 +98,16 @@ fn options(root: &Path, compaction: Value) -> AgentSessionOptions {
     )
     .unwrap();
     let snapshot = SettingsManager::new(root).load(&SettingsContext::new(root, false));
-    session_options(snapshot.effective(), InitialModelRequest::default())
+    session_options(snapshot.effective(), InitialModelRequest::default(), root)
 }
 
 fn seed(path: &Path, total_tokens: u64, model: &str) {
+    use crate::SessionHeaderWorkspaceExt;
     let store = SessionStore::create(
         path,
-        SessionHeader::new("compaction-settings", path.parent().unwrap()),
+        SessionHeader::new("compaction-settings")
+            .with_cwd(path.parent().unwrap())
+            .unwrap(),
     )
     .unwrap();
     store

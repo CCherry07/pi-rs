@@ -81,7 +81,13 @@ async fn external_login(provider_auth: bool) {
     let path = agent.join("draft.jsonl");
     let session = pi
         .sessions()
-        .create_session(pi_session::CreateSessionOptions::new(&project, &path))
+        .create_session(
+            pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
+                pi_session::CreateSessionOptions::jsonl(&path),
+                &project,
+            )
+            .unwrap(),
+        )
         .await
         .unwrap();
     let before = session.current();

@@ -36,7 +36,6 @@ async fn project_toggles_preserve_global_definition_and_failed_reload_context() 
             let epoch = PluginContextEpoch::new(access.clone());
             *access.old.lock().unwrap() = Some(epoch.clone());
             let context = CommandContext::with_plugin_context(
-                cwd.clone(),
                 pi_core::AbortHandle::new().1,
                 epoch.command_context(),
             );
@@ -228,7 +227,6 @@ async fn eligible_pickers_prefer_pending_oauth_and_keep_cancellation_read_only()
     );
     let access = Arc::new(ManagerAccess::new(vec![Some(1), None], None));
     let context = CommandContext::with_plugin_context(
-        directory.path().into(),
         pi_core::AbortHandle::new().1,
         PluginContextEpoch::new(access.clone()).command_context(),
     );
@@ -280,7 +278,6 @@ async fn eligible_pickers_prefer_pending_oauth_and_keep_cancellation_read_only()
         );
     }
     let context = CommandContext::with_plugin_context(
-        directory.path().into(),
         pi_core::AbortHandle::new().1,
         PluginContextEpoch::new(Arc::new(NoUi)).command_context(),
     );

@@ -145,9 +145,8 @@ async fn measure(
     let runtime = PiRuntime::builder()
         .plugin(CodemodePlugin)
         .plugin(tool)
-        .provider_plugin(provider)
+        .provider(provider)
         .agent_options(AgentOptions {
-            cwd: std::env::current_dir()?,
             active_tools: vec!["synthetic".into(), "codemode".into()],
             max_parallel_tools: 8,
             ..Default::default()

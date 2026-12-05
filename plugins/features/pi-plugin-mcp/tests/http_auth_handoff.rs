@@ -238,7 +238,7 @@ async fn execute(
     tokio::time::timeout(
         TIMEOUT,
         registry.tool(name).unwrap().execute(
-            ToolContext::standalone(std::env::temp_dir(), AbortHandle::new().1),
+            ToolContext::standalone(AbortHandle::new().1),
             "explicit-handoff".into(),
             Arc::from(
                 serde_json::value::to_raw_value(&arguments)

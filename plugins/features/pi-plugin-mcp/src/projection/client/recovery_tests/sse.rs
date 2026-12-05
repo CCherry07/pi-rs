@@ -117,7 +117,7 @@ fn call(pool: &McpToolSet, remote: &str, lane: &str) -> Call {
     let remote = remote.to_owned();
     let lane = lane.to_owned();
     let (abort, signal) = pi_core::AbortHandle::new();
-    let context = ToolContext::standalone(PathBuf::from("/tmp"), signal);
+    let context = ToolContext::standalone(signal);
     let (updates, received) = ToolUpdateSink::channel();
     let task = tokio::spawn(async move {
         let tool = pool

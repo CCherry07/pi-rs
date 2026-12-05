@@ -16,6 +16,7 @@ fs2 = "0.4.3"
 pi-core.workspace = true
 pi-session.workspace = true
 pi-utils.workspace = true
+pi-workspace = { workspace = true, features = ["plugin", "session"] }
 serde.workspace = true
 serde_json.workspace = true
 tempfile = "3.21.0"

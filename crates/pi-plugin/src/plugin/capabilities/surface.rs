@@ -462,9 +462,16 @@ impl UiSurfaceFrame {
             if !transcript.insert(item.index) {
                 return Err(format!("duplicate UI transcript index: {}", item.index));
             }
-            item.root
-                .validate()
-                .map_err(|error| format!("UI transcript {}: {error}", item.index))?;
+            if item.root.is_none() && item.presentation.is_none() {
+                return Err(format!(
+                    "UI transcript {} must provide either `root` or `presentation`",
+                    item.index
+                ));
+            }
+            if let Some(root) = &item.root {
+                root.validate()
+                    .map_err(|error| format!("UI transcript {}: {error}", item.index))?;
+            }
         }
         Ok(())
     }
@@ -494,7 +501,10 @@ impl Eq for UiTranscriptItem {}
 pub struct UiTranscriptRender {
     pub index: usize,
     pub fingerprint: String,
-    pub root: UiNode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<UiNode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presentation: Option<crate::Presentation>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -514,6 +524,8 @@ pub struct UiSurfaceSnapshot {
     pub areas: Vec<UiSurfaceArea>,
     #[serde(default)]
     pub regions: Vec<UiRegionSnapshot>,
+    #[serde(default)]
+    pub presentation_preferences: crate::PresentationPreferences,
 }
 
 /// Last frontend layout and focus of a mounted region, including hidden overlays.
@@ -557,6 +569,7 @@ impl Default for UiSurfaceSnapshot {
             transcript_width: 0,
             areas: Vec::new(),
             regions: Vec::new(),
+            presentation_preferences: crate::PresentationPreferences::default(),
         }
     }
 }

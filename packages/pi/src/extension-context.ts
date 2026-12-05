@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { AgentSession } from './compat-api.js'
 import type { ExtensionUI } from './extension-ui.js'
 
 import type {
@@ -23,6 +24,11 @@ const contextUsageSchema = z.strictObject({
   contextWindow: z.number(),
   percent: z.number().nullable(),
 }).nullable().transform(value => value ?? undefined)
+const stringArraySchema = z.array(z.string())
+const pendingMessagesSchema = z.strictObject({
+  steering: z.array(z.string()),
+  followUp: z.array(z.string()),
+})
 const promptOptionsSchema = z.looseObject({})
 
 type ContextOperation = Record<string, unknown> & { type: string }
@@ -80,6 +86,7 @@ interface ExtensionContextOptions {
   mode: HostMode
   projectTrusted: boolean
   signal: AbortSignal
+  uiSignal?: AbortSignal
   command: boolean
   assertActive(): void
 }
@@ -266,12 +273,31 @@ export function createExtensionContext(
     },
   }
 
+  const liveSession = new AgentSession({
+    getContextUsage: () => query({ type: 'contextUsage' }, contextUsageSchema, () => undefined),
+    getAvailableThinkingLevels: () => query(
+      { type: 'availableThinkingLevels' },
+      stringArraySchema,
+      () => ['off', 'minimal', 'low', 'medium', 'high'],
+    ),
+    getThinkingLevel: () => query({ type: 'thinkingLevel' }, stringSchema.optional(), () => undefined),
+    setThinkingLevel: level => notify({ type: 'setThinkingLevel', level }),
+    getPendingMessages: () => query(
+      { type: 'pendingMessages' },
+      pendingMessagesSchema,
+      () => ({ steering: [], followUp: [] }),
+    ),
+    prompt: async text => {
+      notify({ type: 'sendUserMessage', content: text, options: {} })
+    },
+  })
+
   const context = {
     ...options.payload,
     get ui() {
       if (!options.ui || !hasUI()) return inactiveUI
       if (options.nativeContext) options.ui.bind(options.nativeContext)
-      return options.ui.forContext(options.signal)
+      return options.ui.forContext(options.uiSignal ?? options.signal)
     },
     sessionManager,
     modelRegistry,
@@ -281,7 +307,7 @@ export function createExtensionContext(
     abort: () => notify({ type: 'abort' }),
     hasPendingMessages: () => query({ type: 'hasPendingMessages' }, booleanSchema, () => false),
     shutdown: () => notify({ type: 'shutdown' }),
-    getContextUsage: () => query({ type: 'contextUsage' }, contextUsageSchema, () => undefined),
+    getContextUsage: () => liveSession.getContextUsage(),
     compact: (compactOptions?: { customInstructions?: string }) => notify({
       type: 'compact',
       ...(compactOptions?.customInstructions === undefined

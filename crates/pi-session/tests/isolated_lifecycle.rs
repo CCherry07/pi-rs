@@ -136,9 +136,9 @@ fn manager_with_prepare_gate(
             }
             let mut builder = request.generation_overlay.apply_to(PiRuntime::builder());
             if probe.panic_on_start {
-                builder = builder.provider_plugin(PanickingProviderPlugin);
+                builder = builder.provider(PanickingProviderPlugin);
             } else {
-                builder = builder.provider_plugin(ScriptedProviderPlugin::scripted([
+                builder = builder.provider(ScriptedProviderPlugin::scripted([
                     ScriptedTurn::WaitForAbort,
                 ]));
             }
@@ -147,7 +147,6 @@ fn manager_with_prepare_gate(
                 .agent_options(AgentOptions {
                     provider_id: ProviderId::new("scripted"),
                     model_id: ModelId::new("test"),
-                    cwd: request.cwd,
                     ..AgentOptions::default()
                 })
                 .build()?;
@@ -171,8 +170,7 @@ async fn bounded<T>(future: impl Future<Output = T>) -> T {
 
 async fn owner(manager: &MultiSessionManager, directory: &tempfile::TempDir) -> PiSession {
     manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
+        .create_session(pi_session::CreateSessionOptions::jsonl(
             directory.path().join("owner.jsonl"),
         ))
         .await
@@ -465,4 +463,234 @@ async fn dropping_the_isolated_manager_cancels_rather_than_detaches_tasks() {
     bounded(probe.settled_dropped.notified()).await;
     assert!(!probe.finished.load(Ordering::SeqCst));
     assert!(bounded(wait).await.is_err());
+}
+
+#[tokio::test]
+async fn isolated_launch_succeeds_when_child_generation_becomes_stale_before_first_turn() {
+    let directory = tempfile::tempdir().unwrap();
+    let revision = Arc::new(AtomicUsize::new(0));
+    let child_builds = Arc::new(AtomicUsize::new(0));
+    let probe = LifecycleProbe::default();
+    let manager = {
+        let revision = Arc::clone(&revision);
+        let child_builds = Arc::clone(&child_builds);
+        let probe = probe.clone();
+        MultiSessionManager::new(move |request: SessionGenerationRequest| {
+            let revision = Arc::clone(&revision);
+            let child_builds = Arc::clone(&child_builds);
+            let probe = probe.clone();
+            async move {
+                let is_isolated = request
+                    .session_path
+                    .components()
+                    .any(|component| component.as_os_str() == "isolated");
+                let baseline = revision.load(Ordering::SeqCst);
+                if is_isolated && child_builds.fetch_add(1, Ordering::SeqCst) == 0 {
+                    // Simulate background MCP readiness advancing between child
+                    // generation preparation and its first prompt admission.
+                    revision.store(baseline + 1, Ordering::SeqCst);
+                }
+                let runtime = request
+                    .generation_overlay
+                    .apply_to(PiRuntime::builder())
+                    .provider(ScriptedProviderPlugin::scripted([
+                        ScriptedTurn::WaitForAbort,
+                    ]))
+                    .plugin(probe)
+                    .agent_options(AgentOptions {
+                        provider_id: ProviderId::new("scripted"),
+                        model_id: ModelId::new("test"),
+                        ..AgentOptions::default()
+                    })
+                    .build()?;
+                let mut options = AgentSessionOptions::default();
+                if is_isolated {
+                    let revision = Arc::clone(&revision);
+                    options = options.generation_freshness(Arc::new(move || {
+                        Ok(revision.load(Ordering::SeqCst) != baseline)
+                    }));
+                }
+                Ok(PreparedSessionGeneration::new(runtime, options))
+            }
+        })
+    };
+
+    let owner = owner(&manager, &directory).await;
+    let id = bounded(owner.launch_isolated_session(request()))
+        .await
+        .unwrap();
+    assert_eq!(child_builds.load(Ordering::SeqCst), 2);
+
+    owner.abort_isolated_session(&id).unwrap();
+    bounded(probe.settled.notified()).await;
+    probe.release_settled.notify_one();
+    assert!(
+        bounded(owner.wait_for_isolated_session(&id))
+            .await
+            .unwrap()
+            .aborted
+    );
+    bounded(manager.shutdown()).await.unwrap();
+}
+
+#[tokio::test]
+async fn isolated_follow_up_tracks_generation_refresh_before_turn_admission() {
+    let directory = tempfile::tempdir().unwrap();
+    let revision = Arc::new(AtomicUsize::new(0));
+    let child_builds = Arc::new(AtomicUsize::new(0));
+    let probe = LifecycleProbe::default();
+    let manager = {
+        let revision = Arc::clone(&revision);
+        let child_builds = Arc::clone(&child_builds);
+        let probe = probe.clone();
+        MultiSessionManager::new(move |request: SessionGenerationRequest| {
+            let revision = Arc::clone(&revision);
+            let child_builds = Arc::clone(&child_builds);
+            let probe = probe.clone();
+            async move {
+                let is_isolated = request
+                    .session_path
+                    .components()
+                    .any(|component| component.as_os_str() == "isolated");
+                let baseline = revision.load(Ordering::SeqCst);
+                let build_index = if is_isolated {
+                    child_builds.fetch_add(1, Ordering::SeqCst)
+                } else {
+                    0
+                };
+                let turn = if build_index == 0 {
+                    ScriptedTurn::Text("first turn complete".into())
+                } else {
+                    ScriptedTurn::WaitForAbort
+                };
+                let runtime = request
+                    .generation_overlay
+                    .apply_to(PiRuntime::builder())
+                    .provider(ScriptedProviderPlugin::scripted([turn]))
+                    .plugin(probe)
+                    .agent_options(AgentOptions {
+                        provider_id: ProviderId::new("scripted"),
+                        model_id: ModelId::new("test"),
+                        ..AgentOptions::default()
+                    })
+                    .build()?;
+                let mut options = AgentSessionOptions::default();
+                if is_isolated {
+                    let revision = Arc::clone(&revision);
+                    options = options.generation_freshness(Arc::new(move || {
+                        Ok(revision.load(Ordering::SeqCst) != baseline)
+                    }));
+                }
+                Ok(PreparedSessionGeneration::new(runtime, options))
+            }
+        })
+    };
+
+    let owner = owner(&manager, &directory).await;
+    let id = bounded(owner.launch_isolated_session(request()))
+        .await
+        .unwrap();
+    bounded(probe.settled.notified()).await;
+    probe.release_settled.notify_one();
+    let first = bounded(owner.wait_for_isolated_session(&id)).await.unwrap();
+    assert!(!first.aborted);
+    assert_eq!(child_builds.load(Ordering::SeqCst), 1);
+
+    revision.store(1, Ordering::SeqCst);
+    let receipt = bounded(owner.follow_up_isolated_session(
+        &id,
+        CustomMessageContent::Text("second turn after refresh".into()),
+    ))
+    .await
+    .unwrap();
+    assert!(receipt.started);
+    assert_eq!(child_builds.load(Ordering::SeqCst), 2);
+
+    owner
+        .abort_isolated_session_turn(&id, &receipt.turn_id)
+        .unwrap();
+    bounded(probe.settled.notified()).await;
+    probe.release_settled.notify_one();
+    bounded(manager.shutdown()).await.unwrap();
+    assert_eq!(probe.settled_count.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn activity_publish_and_clear_update_snapshot_and_broadcast_events() {
+    use pi_plugin::{
+        ActivityId, ActivitySnapshot, ActivityStatus, PluginContext, PresentationMode,
+    };
+    use pi_session::{AgentSessionEvent, PiPluginContext, PluginContextBinding};
+
+    let directory = tempfile::tempdir().unwrap();
+    let binding = PluginContextBinding::new();
+    let manager = MultiSessionManager::new({
+        let binding = binding.clone();
+        move |request: SessionGenerationRequest| {
+            let binding = binding.clone();
+            async move {
+                let plugin_context = Arc::new(PiPluginContext::new(PresentationMode::Tui, binding));
+                let context_access: Arc<dyn PluginContext> = plugin_context.clone();
+                let runtime = request
+                    .generation_overlay
+                    .apply_to(PiRuntime::builder())
+                    .plugin_context(context_access)
+                    .provider(ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
+                        "ok".into(),
+                    )]))
+                    .agent_options(AgentOptions {
+                        provider_id: ProviderId::new("scripted"),
+                        model_id: ModelId::new("test"),
+                        ..AgentOptions::default()
+                    })
+                    .build()?;
+                Ok(
+                    PreparedSessionGeneration::new(runtime, AgentSessionOptions::default())
+                        .bind_session(move |session| {
+                            plugin_context.bind_generation_session(session);
+                        }),
+                )
+            }
+        }
+    });
+    let owner = owner(&manager, &directory).await;
+    binding.bind(owner.clone());
+    let session = owner.current();
+    let mut subscription = session.subscribe();
+
+    let id = ActivityId::new("act-1");
+    let activity = ActivitySnapshot {
+        id: id.clone(),
+        parent_id: None,
+        linked_tool_call_id: None,
+        kind: "subagent".to_string(),
+        status: ActivityStatus::Running,
+        status_bar_label: Some("scout: read".to_string()),
+        status_bar_compact_label: Some("scout".to_string()),
+        started_at_ms: Some(1_000),
+        updated_at_ms: Some(1_500),
+        detail: None,
+    };
+    let plugin_session =
+        pi_plugin::ContextParts::new(session.plugin_context(pi_plugin::PluginContextScope::Base))
+            .session;
+    plugin_session.publish_activity(activity.clone()).unwrap();
+    assert_eq!(session.snapshot().activities, vec![activity.clone()]);
+
+    let updated = bounded(subscription.events.recv()).await.unwrap();
+    assert!(matches!(
+        updated.event,
+        AgentSessionEvent::ActivityUpdated { activity: ref got } if got == &activity
+    ));
+
+    plugin_session.clear_activity(id.clone()).unwrap();
+    assert!(session.snapshot().activities.is_empty());
+
+    let removed = bounded(subscription.events.recv()).await.unwrap();
+    assert!(matches!(
+        removed.event,
+        AgentSessionEvent::ActivityRemoved { id: ref got } if got == &id
+    ));
+
+    bounded(manager.shutdown()).await.unwrap();
 }

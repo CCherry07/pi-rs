@@ -689,11 +689,7 @@ mod tests {
             let epoch = PluginContextEpoch::new(access.clone());
             *access.old.lock().unwrap() = Some(epoch.clone());
             let (_, signal) = pi_core::AbortHandle::new();
-            let context = CommandContext::with_plugin_context(
-                directory.path().into(),
-                signal,
-                epoch.command_context(),
-            );
+            let context = CommandContext::with_plugin_context(signal, epoch.command_context());
             command
                 .execute(context.clone(), String::new())
                 .await
@@ -737,11 +733,7 @@ mod tests {
         let access = Arc::new(ManagerAccess::new(vec![], None));
         let epoch = PluginContextEpoch::new(access.clone());
         let (_, signal) = pi_core::AbortHandle::new();
-        let context = CommandContext::with_plugin_context(
-            directory.path().into(),
-            signal,
-            epoch.command_context(),
-        );
+        let context = CommandContext::with_plugin_context(signal, epoch.command_context());
         let error = command
             .execute(context.clone(), "enable docs".into())
             .await
@@ -896,7 +888,6 @@ mod tests {
                 SessionIdentity {
                     id: "selection".into(),
                     path: directory.path().join("session.jsonl"),
-                    cwd: directory.path().into(),
                     parent_session_id: None,
                 },
             );
@@ -1000,7 +991,6 @@ mod tests {
                 SessionIdentity {
                     id: "test".into(),
                     path: directory.path().join("session.jsonl"),
-                    cwd: directory.path().into(),
                     parent_session_id: None,
                 },
             );

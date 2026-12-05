@@ -85,7 +85,6 @@ async fn semantic_auth_mutations_reload_and_notify_only_through_the_replacement_
             let epoch = PluginContextEpoch::new(access.clone());
             *access.old.lock().unwrap() = Some(epoch.clone());
             let context = CommandContext::with_plugin_context(
-                directory.path().into(),
                 pi_core::AbortHandle::new().1,
                 epoch.command_context(),
             );
@@ -333,7 +332,6 @@ async fn supervised_login_escalates_step_up_challenge_and_unions_granted_scopes(
             pi_plugin::SessionIdentity {
                 id: "step-up".into(),
                 path: directory.path().join("session.jsonl"),
-                cwd: directory.path().into(),
                 parent_session_id: None,
             },
         );
@@ -366,7 +364,6 @@ async fn supervised_login_escalates_step_up_challenge_and_unions_granted_scopes(
         .unwrap()
         .execute(
             CommandContext::with_plugin_context(
-                directory.path().into(),
                 pi_core::AbortHandle::new().1,
                 epoch.command_context(),
             ),
@@ -415,10 +412,7 @@ async fn supervised_login_escalates_step_up_challenge_and_unions_granted_scopes(
     let (updates, _) = pi_plugin::ToolUpdateSink::channel();
     let err = tool
         .execute(
-            pi_plugin::ToolContext::standalone(
-                directory.path().into(),
-                pi_core::AbortHandle::new().1,
-            ),
+            pi_plugin::ToolContext::standalone(pi_core::AbortHandle::new().1),
             "call-1".into(),
             Arc::from(serde_json::value::to_raw_value(&json!({})).unwrap()),
             updates,
@@ -441,7 +435,6 @@ async fn supervised_login_escalates_step_up_challenge_and_unions_granted_scopes(
         .unwrap()
         .execute(
             CommandContext::with_plugin_context(
-                directory.path().into(),
                 pi_core::AbortHandle::new().1,
                 epoch2.command_context(),
             ),
@@ -495,10 +488,7 @@ async fn supervised_login_escalates_step_up_challenge_and_unions_granted_scopes(
         .tool("mcp__account__write_item")
         .unwrap()
         .execute(
-            pi_plugin::ToolContext::standalone(
-                directory.path().into(),
-                pi_core::AbortHandle::new().1,
-            ),
+            pi_plugin::ToolContext::standalone(pi_core::AbortHandle::new().1),
             "call-2".into(),
             Arc::from(serde_json::value::to_raw_value(&json!({})).unwrap()),
             updates,

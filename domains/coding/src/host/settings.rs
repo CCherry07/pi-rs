@@ -34,9 +34,14 @@ pub(crate) struct GenerationSettings {
 impl GenerationSettings {
     pub(crate) fn from_snapshot(config: &Config, settings: &SettingsSnapshot) -> Self {
         let mut values = settings.effective().clone();
-        // Pi treats the proxy as process/bootstrap configuration. A trusted
-        // project may tune request behavior, but cannot redirect HTTP traffic.
-        values.http_proxy = settings.global().http_proxy.clone();
+        // Pi treats the proxy as user/bootstrap configuration. A trusted
+        // project may tune request behavior, but cannot redirect HTTP traffic;
+        // user-owned `workspaces.json` presets may override the global proxy.
+        values.http_proxy = settings
+            .workspace()
+            .http_proxy
+            .clone()
+            .or_else(|| settings.global().http_proxy.clone());
         let raw_effective = settings.raw_effective().clone();
         let diagnostics = settings
             .diagnostics()
@@ -47,17 +52,31 @@ impl GenerationSettings {
                 path: diagnostic.path.clone(),
             })
             .collect();
-        let skill_paths = scoped_setting_paths(
+        let mut skill_paths = scoped_setting_paths(
             &settings.global().skills,
             &config.agent_dir,
             &settings.project().skills,
             &config.cwd.join(".pi"),
         );
-        let prompt_paths = scoped_setting_paths(
+        skill_paths.extend(
+            settings
+                .workspace()
+                .skills
+                .iter()
+                .map(|path| setting_path(path, &config.cwd)),
+        );
+        let mut prompt_paths = scoped_setting_paths(
             &settings.global().prompts,
             &config.agent_dir,
             &settings.project().prompts,
             &config.cwd.join(".pi"),
+        );
+        prompt_paths.extend(
+            settings
+                .workspace()
+                .prompts
+                .iter()
+                .map(|path| setting_path(path, &config.cwd)),
         );
         Self {
             values,
@@ -69,8 +88,107 @@ impl GenerationSettings {
     }
 
     pub(crate) fn load(settings: &SettingsManager, config: &Config, project_trusted: bool) -> Self {
-        let snapshot = settings.load(&SettingsContext::new(&config.cwd, project_trusted));
+        let context = config.settings_context(project_trusted);
+        Self::load_with_context(settings, config, &context)
+    }
+
+    pub(crate) fn load_with_context(
+        settings: &SettingsManager,
+        config: &Config,
+        context: &SettingsContext,
+    ) -> Self {
+        let snapshot = settings.load(context);
         Self::from_snapshot(config, &snapshot)
+    }
+
+    /// Projects effective settings with resolved product defaults for `pi.getSettings()`
+    /// while preserving unknown extension-owned raw keys from `settings.json`.
+    pub(crate) fn js_effective_settings(&self) -> serde_json::Value {
+        let mut base = serde_json::json!({
+            "compaction": {
+                "enabled": self.values.compaction.enabled,
+                "reserveTokens": self.values.compaction.reserve_tokens,
+                "keepRecentTokens": self.values.compaction.keep_recent_tokens,
+            },
+            "branchSummary": {
+                "reserveTokens": self.values.branch_summary.reserve_tokens,
+                "skipPrompt": self.values.branch_summary.skip_prompt,
+            },
+            "retry": {
+                "enabled": self.values.retry.enabled,
+                "maxRetries": self.values.retry.max_retries,
+                "baseDelayMs": self.values.retry.base_delay_ms,
+            },
+            "codemode": {
+                "mode": match self.values.codemode.mode {
+                    pi_settings::CodemodeModeSetting::On => "on",
+                    pi_settings::CodemodeModeSetting::Only => "only",
+                },
+                "inlineBudget": self.values.codemode.inline_budget,
+            },
+            "images": {
+                "autoResize": self.values.images.auto_resize,
+                "blockImages": self.values.images.block_images,
+            },
+            "terminal": {
+                "showImages": self.values.terminal.show_images,
+                "imageWidthCells": self.values.terminal.image_width_cells,
+            },
+            "steeringMode": match self.values.steering_mode {
+                QueueModeSetting::All => "all",
+                QueueModeSetting::OneAtATime => "one-at-a-time",
+            },
+            "followUpMode": match self.values.follow_up_mode {
+                QueueModeSetting::All => "all",
+                QueueModeSetting::OneAtATime => "one-at-a-time",
+            },
+            "enableSkillCommands": self.values.enable_skill_commands,
+            "hideThinkingBlock": self.values.hide_thinking_block,
+            "outputPad": self.values.output_pad,
+            "editorPaddingX": self.values.editor_padding_x,
+            "autocompleteMaxVisible": self.values.autocomplete_max_visible,
+            "fullscreenCopyOnSelect": self.values.fullscreen_copy_on_select,
+        });
+        if let serde_json::Value::Object(target) = &mut base {
+            merge_json_maps(target, &self.raw_effective);
+            let compaction = target
+                .entry("compaction")
+                .or_insert_with(|| serde_json::json!({}));
+            if !compaction.is_object() {
+                *compaction = serde_json::json!({});
+            }
+            if let serde_json::Value::Object(compaction_map) = compaction {
+                compaction_map.insert(
+                    "enabled".to_string(),
+                    serde_json::Value::Bool(self.values.compaction.enabled),
+                );
+                compaction_map.insert(
+                    "reserveTokens".to_string(),
+                    serde_json::json!(self.values.compaction.reserve_tokens),
+                );
+                compaction_map.insert(
+                    "keepRecentTokens".to_string(),
+                    serde_json::json!(self.values.compaction.keep_recent_tokens),
+                );
+            }
+        }
+        base
+    }
+}
+
+fn merge_json_maps(
+    target: &mut serde_json::Map<String, serde_json::Value>,
+    overrides: &serde_json::Map<String, serde_json::Value>,
+) {
+    for (key, value) in overrides {
+        match (target.get_mut(key), value) {
+            (Some(serde_json::Value::Object(existing)), serde_json::Value::Object(incoming)) => {
+                merge_json_maps(existing, incoming);
+            }
+            _ => {
+                target.insert(key.clone(), value.clone());
+            }
+        }
     }
 }
 
@@ -225,6 +343,7 @@ impl CompactionSettingsResolver for CodingCompactionSettings {
 pub(crate) fn session_options(
     settings: &SettingsValues,
     initial_model: InitialModelRequest,
+    default_cwd: &Path,
 ) -> AgentSessionOptions {
     AgentSessionOptions::default()
         .compaction(session_compaction_settings(settings.compaction))
@@ -249,10 +368,13 @@ pub(crate) fn session_options(
                 .map(|(model, level)| (model.clone(), settings_thinking_level(None, Some(*level))))
                 .collect(),
         })
-        .shell_executor(Arc::new(crate::session::CodingShellExecutor::new(
-            settings.shell_path.as_deref().map(expand_tilde_path),
-            settings.shell_command_prefix.clone(),
-        )))
+        .shell_executor(Arc::new(
+            crate::session::CodingShellExecutor::new(
+                settings.shell_path.as_deref().map(expand_tilde_path),
+                settings.shell_command_prefix.clone(),
+            )
+            .with_default_cwd(default_cwd),
+        ))
         .compaction_policy(Arc::new(crate::session::CodingCompactionPolicy))
 }
 

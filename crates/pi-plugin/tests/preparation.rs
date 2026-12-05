@@ -51,7 +51,7 @@ impl ProviderPlugin for HostProviderPlugin {
 }
 
 fn context() -> PrepareContext {
-    PrepareContext::new(WorkspaceSpec::from_cwd(".").snapshot(), "./agent", false)
+    PrepareContext::new(Environment::empty())
 }
 
 #[test]

@@ -54,9 +54,11 @@ pub struct CompactOptions {
     pub custom_instructions: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct NewSessionOptions {
     pub parent_session: Option<String>,
+    /// Optional durable header metadata fields attached to the replacement session.
+    pub metadata: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 pub use pi_core::session::ForkPosition;

@@ -2,9 +2,10 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use pi_core::{ToolCallId, ToolResult, ToolSpec, WorkspaceSnapshot};
+use pi_core::{ToolCallId, ToolResult, ToolSpec};
 use pi_plugin::{Tool, ToolContext, ToolError, ToolUpdateSink};
 use pi_tool_support::{execution, json_value, resolve_to_cwd};
+use pi_workspace::{CodingContextExt, WorkspaceSnapshot, attach_coding_environment};
 use serde_json::{Value, value::RawValue};
 
 use crate::config::canonical_or_lexical;
@@ -144,7 +145,9 @@ impl<T> WorkspaceBoundTool<T> {
 
     fn rebind_context(&self, context: ToolContext) -> ToolContext {
         if let Some(snapshot) = self.guard.explicit_snapshot() {
-            context.with_workspace(snapshot.clone())
+            let env = attach_coding_environment(context.env().to_builder(), snapshot.clone(), None)
+                .build();
+            context.with_env(env)
         } else {
             context
         }
@@ -189,7 +192,10 @@ impl<T: Tool> Tool for WorkspaceBoundTool<T> {
     ) -> Result<Arc<RawValue>, ToolError> {
         let rebound = self.rebind_context(context.clone());
         let prepared = self.inner.prepare_arguments(&rebound, input).await?;
-        self.enforce_confinement(rebound.workspace(), &prepared)?;
+        let active_workspace = rebound
+            .require_workspace()
+            .map_err(|error| execution(error.to_string()))?;
+        self.enforce_confinement(&active_workspace, &prepared)?;
         Ok(prepared)
     }
 
@@ -201,7 +207,10 @@ impl<T: Tool> Tool for WorkspaceBoundTool<T> {
         updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
         let rebound = self.rebind_context(context);
-        self.enforce_confinement(rebound.workspace(), &input)?;
+        let active_workspace = rebound
+            .require_workspace()
+            .map_err(|error| execution(error.to_string()))?;
+        self.enforce_confinement(&active_workspace, &input)?;
         self.inner
             .execute(rebound, tool_call_id, input, updates)
             .await

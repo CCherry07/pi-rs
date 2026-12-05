@@ -1,4 +1,3 @@
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -119,7 +118,7 @@ impl ToolUpdateSink {
 
 #[derive(Clone)]
 pub struct ToolContext {
-    workspace: crate::WorkspaceSnapshot,
+    env: crate::Environment,
     abort_signal: AbortSignal,
     pub session: SessionContext,
     pub models: ModelsContext,
@@ -135,18 +134,14 @@ impl ToolContext {
     ///
     /// Session, model, and presentation capabilities are intentionally
     /// unavailable on standalone contexts.
-    pub fn standalone(cwd: PathBuf, abort_signal: AbortSignal) -> Self {
-        Self::with_plugin_context(cwd, abort_signal, ContextParts::unavailable())
+    pub fn standalone(abort_signal: AbortSignal) -> Self {
+        Self::with_plugin_context(abort_signal, ContextParts::unavailable())
     }
 
     #[doc(hidden)]
-    pub fn with_plugin_context(
-        cwd: PathBuf,
-        abort_signal: AbortSignal,
-        context: ContextParts,
-    ) -> Self {
+    pub fn with_plugin_context(abort_signal: AbortSignal, context: ContextParts) -> Self {
         Self {
-            workspace: context.workspace_or_cwd(&cwd),
+            env: context.env().clone(),
             abort_signal,
             session: context.session,
             models: context.models,
@@ -158,19 +153,15 @@ impl ToolContext {
         }
     }
 
-    pub fn workspace(&self) -> &crate::WorkspaceSnapshot {
-        &self.workspace
+    pub fn env(&self) -> &crate::Environment {
+        &self.env
     }
 
-    /// Returns a cloned context rebound to `workspace` while retaining session,
+    /// Returns a cloned context rebound to `env` while retaining session,
     /// model, UI, cancellation, and nested-tool capabilities.
-    pub fn with_workspace(mut self, workspace: crate::WorkspaceSnapshot) -> Self {
-        self.workspace = workspace;
+    pub fn with_env(mut self, env: crate::Environment) -> Self {
+        self.env = env;
         self
-    }
-
-    pub fn cwd(&self) -> &std::path::Path {
-        self.workspace.cwd()
     }
 
     pub fn signal(&self) -> &AbortSignal {

@@ -1,8 +1,14 @@
 //! Acquisition options for managed sessions.
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::{HistoryError, SessionGenerationOverlay, SessionJournalBackend, SessionStore};
+use serde::Serialize;
+use serde_json::value::RawValue;
+
+use crate::{
+    HistoryError, SessionGenerationOverlay, SessionHeader, SessionJournalBackend, SessionStore,
+};
 
 /// Factory producing a fresh [`SessionJournalBackend`] for a newly created session.
 pub type SessionBackendFactory =
@@ -36,13 +42,17 @@ impl std::fmt::Debug for SessionPersistenceConfig {
     }
 }
 
-/// Configuration for creating a new managed session.
+/// Configuration for creating or explicitly replacing a managed session.
 #[derive(Debug, Clone)]
 pub struct CreateSessionOptions {
-    pub workspace: pi_core::WorkspaceSpec,
     pub persistence: SessionPersistenceConfig,
     pub session_id: Option<String>,
+    pub parent_session: Option<PathBuf>,
+    pub parent_session_id: Option<String>,
+    pub parent_reference: Option<String>,
     pub metadata: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Preserved top-level wire extension fields written into [`SessionHeader::extra`].
+    pub wire_fields: BTreeMap<String, Arc<RawValue>>,
     /// Transient factories rebuilt on every generation of the returned handle.
     pub generation_overlay: SessionGenerationOverlay,
 }
@@ -54,56 +64,43 @@ impl Default for CreateSessionOptions {
 }
 
 impl CreateSessionOptions {
-    /// Creates a pure ephemeral session with a virtual workspace and no filesystem paths.
+    /// Creates a pure ephemeral session with no filesystem paths or external persistence.
     pub fn ephemeral() -> Self {
         Self {
-            workspace: pi_core::WorkspaceSpec::virtual_root(),
             persistence: SessionPersistenceConfig::Ephemeral,
             session_id: None,
+            parent_session: None,
+            parent_session_id: None,
+            parent_reference: None,
             metadata: None,
+            wire_fields: BTreeMap::new(),
             generation_overlay: SessionGenerationOverlay::default(),
         }
     }
 
-    /// Creates a session backed by a custom [`SessionJournalBackend`] factory without local paths.
-    pub fn with_backend<F, B>(factory: F) -> Self
+    /// Creates a session backed by a deferred Pi v4 `.jsonl` file at `path`.
+    pub fn jsonl(path: impl Into<PathBuf>) -> Self {
+        Self {
+            persistence: SessionPersistenceConfig::Jsonl(path.into()),
+            ..Self::ephemeral()
+        }
+    }
+
+    /// Creates a session backed by a caller-supplied [`SessionJournalBackend`] factory.
+    pub fn backend<F, B>(factory: F) -> Self
     where
         F: Fn() -> Result<B, HistoryError> + Send + Sync + 'static,
         B: SessionJournalBackend + 'static,
     {
         Self {
-            workspace: pi_core::WorkspaceSpec::virtual_root(),
             persistence: SessionPersistenceConfig::Custom(Arc::new(move || {
                 factory().map(|backend| Box::new(backend) as Box<dyn SessionJournalBackend>)
             })),
-            session_id: None,
-            metadata: None,
-            generation_overlay: SessionGenerationOverlay::default(),
+            ..Self::ephemeral()
         }
     }
 
-    /// Creates a session at `cwd` backed by a deferred Pi v4 `.jsonl` file at `path`.
-    pub fn new(cwd: impl Into<PathBuf>, path: impl Into<PathBuf>) -> Self {
-        Self {
-            workspace: pi_core::WorkspaceSpec::from_cwd(cwd),
-            persistence: SessionPersistenceConfig::Jsonl(path.into()),
-            session_id: None,
-            metadata: None,
-            generation_overlay: SessionGenerationOverlay::default(),
-        }
-    }
-
-    pub fn with_workspace(mut self, workspace: pi_core::WorkspaceSpec) -> Self {
-        self.workspace = workspace;
-        self
-    }
-
-    pub fn with_cwd(mut self, cwd: impl Into<PathBuf>) -> Self {
-        self.workspace = pi_core::WorkspaceSpec::from_cwd(cwd);
-        self
-    }
-
-    pub fn with_jsonl_path(mut self, path: impl Into<PathBuf>) -> Self {
+    pub fn jsonl_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.persistence = SessionPersistenceConfig::Jsonl(path.into());
         self
     }
@@ -121,7 +118,7 @@ impl CreateSessionOptions {
         self
     }
 
-    pub fn with_persistence(self, persistent: bool) -> Self {
+    pub fn persistent(self, persistent: bool) -> Self {
         if persistent {
             self
         } else {
@@ -129,22 +126,67 @@ impl CreateSessionOptions {
         }
     }
 
-    pub fn with_session_id(mut self, session_id: impl Into<String>) -> Self {
-        self.session_id = Some(session_id.into());
+    pub fn session_id(mut self, session_id: impl Into<Option<String>>) -> Self {
+        self.session_id = session_id.into();
         self
     }
 
-    pub fn with_optional_session_id(mut self, session_id: Option<String>) -> Self {
-        self.session_id = session_id;
+    pub fn parent_session(mut self, path: impl Into<PathBuf>) -> Self {
+        self.parent_session = Some(path.into());
         self
     }
 
-    pub fn with_metadata(mut self, metadata: serde_json::Map<String, serde_json::Value>) -> Self {
+    pub fn parent_session_id(mut self, id: impl Into<String>) -> Self {
+        self.parent_session_id = Some(id.into());
+        self
+    }
+
+    pub fn parent_reference(mut self, reference: impl Into<String>) -> Self {
+        self.parent_reference = Some(reference.into());
+        self
+    }
+
+    pub fn metadata(mut self, metadata: serde_json::Map<String, serde_json::Value>) -> Self {
         self.metadata = Some(metadata);
         self
     }
 
-    pub fn with_overlay(mut self, overlay: SessionGenerationOverlay) -> Self {
+    pub fn metadata_entry<T: Serialize>(
+        mut self,
+        key: impl Into<String>,
+        value: &T,
+    ) -> Result<Self, HistoryError> {
+        let encoded = serde_json::to_value(value).map_err(|error| {
+            HistoryError::InvalidPayload(format!("invalid session metadata value: {error}"))
+        })?;
+        self.metadata
+            .get_or_insert_with(serde_json::Map::new)
+            .insert(key.into(), encoded);
+        Ok(self)
+    }
+
+    pub fn wire_field<T: Serialize>(
+        mut self,
+        key: impl Into<String>,
+        value: &T,
+    ) -> Result<Self, HistoryError> {
+        let key = key.into();
+        let raw = SessionHeader::encode_wire_field(&key, value)?;
+        self.wire_fields.insert(key, raw);
+        Ok(self)
+    }
+
+    pub fn wire_field_raw(mut self, key: impl Into<String>, value: Arc<RawValue>) -> Self {
+        self.wire_fields.insert(key.into(), value);
+        self
+    }
+
+    pub fn wire_fields(mut self, wire_fields: BTreeMap<String, Arc<RawValue>>) -> Self {
+        self.wire_fields = wire_fields;
+        self
+    }
+
+    pub fn overlay(mut self, overlay: SessionGenerationOverlay) -> Self {
         self.generation_overlay = overlay;
         self
     }

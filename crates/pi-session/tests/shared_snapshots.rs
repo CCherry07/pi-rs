@@ -21,8 +21,7 @@ use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 async fn session_stream_snapshots_share_history_and_context_edits_preserve_old_views() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("session.jsonl");
-    let log =
-        SessionStore::create(&path, SessionHeader::new("snapshot-test", directory.path())).unwrap();
+    let log = SessionStore::create(&path, SessionHeader::new("snapshot-test")).unwrap();
     let original_id = log
         .append_message(Message::User(UserMessage::text("seed", 0)))
         .unwrap();
@@ -99,11 +98,10 @@ async fn session_stream_snapshots_share_history_and_context_edits_preserve_old_v
     );
 }
 
-fn runtime(cwd: &std::path::Path, turns: impl IntoIterator<Item = ScriptedTurn>) -> PiRuntime {
+fn runtime(_cwd: &std::path::Path, turns: impl IntoIterator<Item = ScriptedTurn>) -> PiRuntime {
     PiRuntime::builder()
-        .provider_plugin(ScriptedProviderPlugin::scripted(turns))
+        .provider(ScriptedProviderPlugin::scripted(turns))
         .agent_options(AgentOptions {
-            cwd: cwd.to_path_buf(),
             ..AgentOptions::default()
         })
         .build()
@@ -216,8 +214,7 @@ async fn a_lagged_stream_subscription_recovers_from_the_current_snapshot() {
 async fn navigation_compaction_and_branch_summary_refresh_the_public_snapshot() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("navigation.jsonl");
-    let log =
-        SessionStore::create(&path, SessionHeader::new("navigation", directory.path())).unwrap();
+    let log = SessionStore::create(&path, SessionHeader::new("navigation")).unwrap();
     let root = log
         .append_message(Message::User(UserMessage::text("root", 0)))
         .unwrap();
@@ -371,11 +368,7 @@ async fn boundary_edits_without_continuation_are_visible_before_settled_callback
     for before_settle in [false, true] {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("boundary.jsonl");
-        let log = SessionStore::create(
-            &path,
-            SessionHeader::new("boundary-snapshot", directory.path()),
-        )
-        .unwrap();
+        let log = SessionStore::create(&path, SessionHeader::new("boundary-snapshot")).unwrap();
         let original = Message::User(UserMessage::text("original input", 0));
         let target_id = log.append_message(original.clone()).unwrap();
         let settled = Arc::new(tokio::sync::Notify::new());
@@ -384,7 +377,7 @@ async fn boundary_edits_without_continuation_are_visible_before_settled_callback
             ScriptedProviderPlugin::scripted([ScriptedTurn::Text("answer".into())]);
         let provider = provider_plugin.provider();
         let runtime = PiRuntime::builder()
-            .provider_plugin(provider_plugin)
+            .provider(provider_plugin)
             .plugin(FinalContextEdit {
                 target_id,
                 before_settle,
@@ -392,7 +385,6 @@ async fn boundary_edits_without_continuation_are_visible_before_settled_callback
                 release: release.clone(),
             })
             .agent_options(AgentOptions {
-                cwd: directory.path().to_path_buf(),
                 ..AgentOptions::default()
             })
             .build()

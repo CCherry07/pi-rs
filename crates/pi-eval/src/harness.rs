@@ -158,10 +158,14 @@ impl EvalRunner {
             });
             let session = target
                 .manager
-                .create_session(pi_session::CreateSessionOptions {
-                    generation_overlay: overlay,
-                    ..pi_session::CreateSessionOptions::new(&workspace, &session_path)
-                })
+                .create_session(
+                    pi_session::CreateSessionOptions::jsonl(&session_path)
+                        .wire_field("cwd", &workspace)
+                        .map_err(|error| EvalError::Runtime(error.to_string()))?
+                        .metadata_entry("eval.workspace", &workspace)
+                        .map_err(|error| EvalError::Runtime(error.to_string()))?
+                        .overlay(overlay),
+                )
                 .await
                 .map_err(|error| EvalError::Runtime(error.to_string()))?;
 
@@ -691,12 +695,11 @@ mod tests {
 
         let directory = tempfile::tempdir().unwrap();
         let harness = AgentHarness::builder(ModelSelection::new("scripted", "test"), "test")
-            .provider_plugin_factory(|| pi_test_support::ScriptedProviderPlugin::scripted([]))
+            .provider_factory(|| pi_test_support::ScriptedProviderPlugin::scripted([]))
             .build();
         let session = harness
             .sessions()
-            .create_session(pi_session::CreateSessionOptions::new(
-                directory.path(),
+            .create_session(pi_session::CreateSessionOptions::jsonl(
                 directory.path().join("session.jsonl"),
             ))
             .await

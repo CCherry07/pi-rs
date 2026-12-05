@@ -241,7 +241,7 @@ async fn execute(
     let tool = registry.tool(name).expect("resource tool registered");
     let (updates, _) = ToolUpdateSink::channel();
     tool.execute(
-        ToolContext::standalone(std::env::temp_dir(), AbortHandle::new().1),
+        ToolContext::standalone(AbortHandle::new().1),
         "resource-call".into(),
         raw_json(input),
         updates,
@@ -556,7 +556,6 @@ async fn server_directory_uses_configured_exposure_without_active_entry_points_o
             let patch = driver
                 .before_agent_start(
                     &pi_core::RunId::next(),
-                    directory.path(),
                     &AbortHandle::new().1,
                     pi_plugin::BeforeAgentStartEvent {
                         system_prompt: "base".into(),
@@ -640,7 +639,7 @@ async fn resource_timeout_and_abort_cancel_remote_reads() {
         let (updates, _) = ToolUpdateSink::channel();
         let call = tokio::spawn(async move {
             tool.execute(
-                ToolContext::standalone(std::env::temp_dir(), signal),
+                ToolContext::standalone(signal),
                 "read".into(),
                 raw_json(json!({"server":"docs","uri":"doc://wait"})),
                 updates,

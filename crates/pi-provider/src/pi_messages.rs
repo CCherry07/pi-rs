@@ -808,6 +808,9 @@ mod tests {
                 Arc::from(serde_json::value::to_raw_value(&true).unwrap()),
             )]),
             session_id: Some("session-1".into()),
+            service_tier: None,
+            thinking_display: None,
+            metadata_user_id: None,
         };
         request.sampling_params.insert(
             "toolChoice".into(),
@@ -816,7 +819,7 @@ mod tests {
 
         let (_, signal) = pi_core::AbortHandle::new();
         let context =
-            ProviderCallContext::without_plugins(".", ProviderId::new("radius"), "balanced".into());
+            ProviderCallContext::without_plugins(ProviderId::new("radius"), "balanced".into());
         let events = provider
             .stream(request, context, signal)
             .await
@@ -896,10 +899,13 @@ mod tests {
             headers: BTreeMap::new(),
             sampling_params: BTreeMap::new(),
             session_id: None,
+            service_tier: None,
+            thinking_display: None,
+            metadata_user_id: None,
         };
         let (_, signal) = pi_core::AbortHandle::new();
         let context =
-            ProviderCallContext::without_plugins(".", ProviderId::new("radius"), "balanced".into());
+            ProviderCallContext::without_plugins(ProviderId::new("radius"), "balanced".into());
         let err = match provider
             .stream(request.clone(), context.clone(), signal.clone())
             .await

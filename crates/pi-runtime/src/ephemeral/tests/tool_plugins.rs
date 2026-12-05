@@ -331,7 +331,7 @@ async fn private_plugins_receive_normal_agent_hooks_in_order_without_parent_or_s
     let provider = scripted.provider();
     let history = vec![Message::User(UserMessage::text("parent history", 0))];
     let runtime = PiRuntime::builder()
-        .provider_plugin(scripted)
+        .provider(scripted)
         .plugin(ParentPlugin(trace.clone()))
         .agent_options(AgentOptions {
             active_tools: vec!["allowed".into(), "forbidden".into()],
@@ -424,7 +424,7 @@ async fn explicit_tool_hooks_share_execution_identity_and_preserve_guards_and_in
     ]);
     let provider = scripted.provider();
     let runtime = PiRuntime::builder()
-        .provider_plugin(scripted)
+        .provider(scripted)
         .plugin(ParentPlugin(trace.clone()))
         .agent_options(AgentOptions {
             active_tools: vec!["allowed".into(), "forbidden".into()],
@@ -511,10 +511,7 @@ async fn explicit_tool_hooks_share_execution_identity_and_preserve_guards_and_in
 async fn duplicate_private_plugin_ids_fail_before_any_provider_request_or_registration() {
     let scripted = ScriptedProviderPlugin::scripted([]);
     let provider = scripted.provider();
-    let runtime = PiRuntime::builder()
-        .provider_plugin(scripted)
-        .build()
-        .unwrap();
+    let runtime = PiRuntime::builder().provider(scripted).build().unwrap();
     let trace = Arc::new(Trace::default());
     let mut input = request(&[]);
     input.plugins = vec![
@@ -558,10 +555,7 @@ async fn private_plugins_drop_on_all_exit_paths_and_do_not_pin_retired_generatio
             _ => ScriptedTurn::WaitForAbort,
         }]);
         let provider = scripted.provider();
-        let runtime = PiRuntime::builder()
-            .provider_plugin(scripted)
-            .build()
-            .unwrap();
+        let runtime = PiRuntime::builder().provider(scripted).build().unwrap();
         let old_context = runtime.plugin_context_handle(pi_plugin::PluginContextScope::Base);
         let lifetime = Arc::new(());
         let weak = Arc::downgrade(&lifetime);

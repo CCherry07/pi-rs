@@ -66,7 +66,7 @@ impl OpenRouterPlugin {
 
     pub fn from_stored(api_key: Option<String>) -> Result<Self, ProviderError> {
         Self::new_with_transport(
-            std::env::var("OPENROUTER_API_KEY").ok().or(api_key),
+            env("OPENROUTER_API_KEY").or(api_key),
             Arc::new(ReqwestTransport::new()),
         )
     }
@@ -75,10 +75,7 @@ impl OpenRouterPlugin {
         api_key: Option<String>,
         transport: Arc<dyn HttpTransport>,
     ) -> Result<Self, ProviderError> {
-        Self::new_with_transport(
-            std::env::var("OPENROUTER_API_KEY").ok().or(api_key),
-            transport,
-        )
+        Self::new_with_transport(env("OPENROUTER_API_KEY").or(api_key), transport)
     }
 
     pub fn new_with_transport(
@@ -173,6 +170,12 @@ impl Provider for OpenRouterProvider {
             self.inner.stream(request, context, signal).await
         }
     }
+}
+
+fn env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
 }
 
 #[cfg(test)]
@@ -320,7 +323,7 @@ mod tests {
                 OpenRouterProvider::with_transport(Some("fixture".into()), capture.clone())
                     .unwrap();
             let context =
-                ProviderCallContext::without_plugins("/", model.provider.clone(), model.id.clone());
+                ProviderCallContext::without_plugins(model.provider.clone(), model.id.clone());
             let request = ProviderRequest {
                 model: model.id.clone(),
                 model_spec: Some(model),
@@ -333,7 +336,10 @@ mod tests {
                 cache_retention: None,
                 headers: BTreeMap::new(),
                 sampling_params: BTreeMap::new(),
-                session_id: None,
+                session_id: Some("or-sess-1".into()),
+                service_tier: None,
+                thinking_display: None,
+                metadata_user_id: None,
             };
             let (_, signal) = pi_core::AbortHandle::new();
             assert!(provider.stream(request, context, signal).await.is_err());
@@ -351,6 +357,34 @@ mod tests {
                     .unwrap()
                     .1,
                 "Bearer fixture"
+            );
+            assert_eq!(
+                headers
+                    .iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case("http-referer"))
+                    .map(|(_, v)| v.as_str()),
+                Some("https://pi.dev")
+            );
+            assert_eq!(
+                headers
+                    .iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case("x-openrouter-title"))
+                    .map(|(_, v)| v.as_str()),
+                Some("pi")
+            );
+            assert_eq!(
+                headers
+                    .iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case("x-openrouter-categories"))
+                    .map(|(_, v)| v.as_str()),
+                Some("cli-agent")
+            );
+            assert_eq!(
+                headers
+                    .iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case("x-session-id"))
+                    .map(|(_, v)| v.as_str()),
+                Some("or-sess-1")
             );
             assert!(
                 !headers

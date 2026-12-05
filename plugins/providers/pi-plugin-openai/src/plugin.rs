@@ -240,14 +240,14 @@ mod tests {
     #[test]
     fn codex_catalog_distinguishes_registered_from_available_models() {
         let runtime = PiRuntime::builder()
-            .provider_plugin(
+            .provider(
                 OpenAiCompatiblePlugin::new(
                     OpenAiCompatibleConfig::without_api_key("https://chatgpt.com/backend-api")
                         .provider_id("openai-codex"),
                 )
                 .unwrap(),
             )
-            .provider_plugin(OpenAiCodexCatalogPlugin)
+            .provider(OpenAiCodexCatalogPlugin)
             .build()
             .unwrap();
 
@@ -262,14 +262,14 @@ mod tests {
     #[test]
     fn codex_catalog_registers_current_models_and_context_windows() {
         let runtime = PiRuntime::builder()
-            .provider_plugin(
+            .provider(
                 OpenAiCompatiblePlugin::new(
                     OpenAiCompatibleConfig::without_api_key("https://chatgpt.com/backend-api")
                         .provider_id("openai-codex"),
                 )
                 .unwrap(),
             )
-            .provider_plugin(OpenAiCodexCatalogPlugin)
+            .provider(OpenAiCodexCatalogPlugin)
             .build()
             .unwrap();
 

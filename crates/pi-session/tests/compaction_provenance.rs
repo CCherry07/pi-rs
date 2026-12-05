@@ -24,8 +24,7 @@ fn metadata() -> SessionEntry {
 fn compaction_boundary_must_be_on_selected_branch_before_single_or_batch_append() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("session.jsonl");
-    let store =
-        SessionStore::create(&path, SessionHeader::new("provenance", directory.path())).unwrap();
+    let store = SessionStore::create(&path, SessionHeader::new("provenance")).unwrap();
     let root = store.append_session_record(metadata()).unwrap();
     let foreign = store.append_session_record(metadata()).unwrap();
     store.branch(Some(&root.id)).unwrap();
@@ -64,8 +63,7 @@ fn compaction_boundary_must_be_on_selected_branch_before_single_or_batch_append(
 fn old_checkpoint_omission_and_imported_retain_none_self_identity_are_lossless() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("session.jsonl");
-    let store =
-        SessionStore::create(&path, SessionHeader::new("provenance", directory.path())).unwrap();
+    let store = SessionStore::create(&path, SessionHeader::new("provenance")).unwrap();
     let old: CompactionEntry = serde_json::from_value(json!({
         "summary":"old", "retainedTail":[], "tokensBefore":5,
     }))

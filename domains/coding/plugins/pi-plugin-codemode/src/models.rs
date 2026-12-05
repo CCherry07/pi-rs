@@ -589,7 +589,7 @@ mod tests {
     #[test]
     fn empty_provider_means_all_only_for_available_queries() {
         let (_, signal) = pi_core::AbortHandle::new();
-        let context = ToolContext::standalone(std::env::temp_dir(), signal);
+        let context = ToolContext::standalone(signal);
         for (operation, expected) in [
             (ModelOperation::List, Some("")),
             (ModelOperation::Available, None),

@@ -15,6 +15,7 @@ use pi_plugin::{
     Command, CommandContext, CommandError, CommandOutcome, CommandSpec, NoticeLevel, Plugin,
     RegisterContext, SessionReplacement,
 };
+use pi_workspace::{CodingContextExt, SessionHeaderWorkspaceExt};
 
 const DEFAULT_SHARE_VIEWER_URL: &str = "https://pi.dev/session/";
 
@@ -72,13 +73,12 @@ impl Command for ExportCommand {
         let requested = parse_path_argument(&arguments, "export")?;
         let source = materialized_session_file(&context)?;
         let session_id = context.session.id()?;
+        let cwd = context
+            .require_cwd()
+            .map_err(|error| CommandError::Execution(error.to_string()))?;
         let destination = requested.map_or_else(
-            || {
-                context
-                    .cwd()
-                    .join(format!("pi-rs-session-{session_id}.html"))
-            },
-            |path| resolve_user_path(context.cwd(), &path),
+            || cwd.join(format!("pi-rs-session-{session_id}.html")),
+            |path| resolve_user_path(&cwd, &path),
         );
         let export_jsonl = destination
             .extension()
@@ -122,7 +122,10 @@ impl Command for ImportCommand {
         ensure_not_aborted(&context)?;
         let requested = parse_path_argument(&arguments, "import")?
             .ok_or_else(|| CommandError::InvalidArguments("usage: /import <path.jsonl>".into()))?;
-        let source = resolve_user_path(context.cwd(), &requested);
+        let cwd = context
+            .require_cwd()
+            .map_err(|error| CommandError::Execution(error.to_string()))?;
+        let source = resolve_user_path(&cwd, &requested);
 
         let confirmed = context
             .ui
@@ -146,7 +149,13 @@ impl Command for ImportCommand {
         let staged_source = source.clone();
         let staged_destination = destination.clone();
         let staged = tokio::task::spawn_blocking(move || {
-            stage_session_import(&staged_source, &staged_destination)
+            let staged = stage_session_import(&staged_source, &staged_destination)?;
+            staged
+                .store()
+                .header()
+                .workspace()
+                .map_err(|error| pi_session::SessionError::Runtime(error.to_string()))?;
+            Ok::<_, pi_session::SessionError>(staged)
         })
         .await
         .map_err(|error| CommandError::Execution(format!("session import task failed: {error}")))?
@@ -545,21 +554,25 @@ mod tests {
                 ));
             }
             let plugin_context = Arc::new(
-                PiPluginContext::new(PresentationMode::Tui, true, self.binding.clone())
+                PiPluginContext::new(PresentationMode::Tui, self.binding.clone())
                     .with_ui_bridge(self.ui.clone()),
             );
             let context_access: Arc<dyn PluginContext> = plugin_context.clone();
+            let workspace = pi_workspace::decode_workspace_from_header_parts(
+                request.header_metadata.as_deref(),
+                &request.header_wire_fields,
+            )
+            .map_err(|error| SessionError::Runtime(error.to_string()))?
+            .unwrap_or_else(|| pi_workspace::WorkspaceSpec::from_cwd("/"));
             let runtime = PiRuntime::builder()
+                .env(pi_workspace::workspace_environment(workspace))
                 .plugin(LifecyclePlugin(self.lifecycle.clone()))
                 .plugin(SessionTransferPlugin {
                     uploader: self.uploader.clone(),
                 })
-                .provider_plugin(ScriptedProviderPlugin::scripted([]))
+                .provider(ScriptedProviderPlugin::scripted([]))
                 .plugin_context(context_access)
-                .agent_options(AgentOptions {
-                    cwd: request.cwd,
-                    ..AgentOptions::default()
-                })
+                .agent_options(AgentOptions::default())
                 .system_prompt(SystemPrompt::Final("test".to_string()))
                 .build()?;
             let lifecycle = Arc::clone(&self.lifecycle);
@@ -625,7 +638,9 @@ mod tests {
         let initial_path = session_directory.join("current.jsonl");
         let initial_log = pi_session::SessionStore::create(
             &initial_path,
-            pi_session::SessionHeader::new("transfer-fixture", &workspace),
+            pi_session::SessionHeader::new("transfer-fixture")
+                .with_cwd(&workspace)
+                .unwrap(),
         )
         .unwrap();
         initial_log
@@ -741,7 +756,9 @@ mod tests {
             } else {
                 pi_session::SessionStore::create(
                     &source,
-                    pi_session::SessionHeader::new("portable", directory.path()),
+                    pi_session::SessionHeader::new("portable")
+                        .with_cwd(directory.path())
+                        .unwrap(),
                 )
                 .unwrap()
                 .append_message(Message::User(UserMessage::text("keep me", 1)))
@@ -756,10 +773,15 @@ mod tests {
                 lifecycle: lifecycle.clone(),
             });
             let handle = sessions
-                .create_session(pi_session::CreateSessionOptions::new(
-                    directory.path(),
-                    session_directory.join("current.jsonl"),
-                ))
+                .create_session(
+                    pi_workspace::CreateSessionOptionsWorkspaceExt::with_cwd(
+                        pi_session::CreateSessionOptions::jsonl(
+                            session_directory.join("current.jsonl"),
+                        ),
+                        directory.path(),
+                    )
+                    .unwrap(),
+                )
                 .await
                 .unwrap();
             let current = handle.current();
@@ -795,7 +817,9 @@ mod tests {
         let source = directory.path().join("portable.jsonl");
         pi_session::SessionStore::create(
             &source,
-            pi_session::SessionHeader::new("portable", directory.path()),
+            pi_session::SessionHeader::new("portable")
+                .with_cwd(directory.path())
+                .unwrap(),
         )
         .unwrap()
         .append_message(Message::User(UserMessage::text("keep me", 1)))
@@ -810,10 +834,15 @@ mod tests {
             lifecycle: lifecycle.clone(),
         });
         let handle = sessions
-            .create_session(pi_session::CreateSessionOptions::new(
-                directory.path(),
-                session_directory.join("current.jsonl"),
-            ))
+            .create_session(
+                pi_workspace::CreateSessionOptionsWorkspaceExt::with_cwd(
+                    pi_session::CreateSessionOptions::jsonl(
+                        session_directory.join("current.jsonl"),
+                    ),
+                    directory.path(),
+                )
+                .unwrap(),
+            )
             .await
             .unwrap();
         let mut replacements = handle.subscribe();
@@ -872,7 +901,9 @@ mod tests {
         let source = directory.path().join("portable.jsonl");
         pi_session::SessionStore::create(
             &source,
-            pi_session::SessionHeader::new("portable", directory.path()),
+            pi_session::SessionHeader::new("portable")
+                .with_cwd(directory.path())
+                .unwrap(),
         )
         .unwrap()
         .append_message(Message::User(UserMessage::text("keep me", 1)))
@@ -890,10 +921,15 @@ mod tests {
             lifecycle: lifecycle.clone(),
         });
         let handle = sessions
-            .create_session(pi_session::CreateSessionOptions::new(
-                directory.path(),
-                session_directory.join("current.jsonl"),
-            ))
+            .create_session(
+                pi_workspace::CreateSessionOptionsWorkspaceExt::with_cwd(
+                    pi_session::CreateSessionOptions::jsonl(
+                        session_directory.join("current.jsonl"),
+                    ),
+                    directory.path(),
+                )
+                .unwrap(),
+            )
             .await
             .unwrap();
         let command = tokio::spawn({
@@ -951,7 +987,9 @@ mod tests {
         let source = directory.path().join("portable.jsonl");
         pi_session::SessionStore::create(
             &source,
-            pi_session::SessionHeader::new("portable", directory.path()),
+            pi_session::SessionHeader::new("portable")
+                .with_cwd(directory.path())
+                .unwrap(),
         )
         .unwrap()
         .append_message(Message::User(UserMessage::text("keep me", 1)))
@@ -968,10 +1006,15 @@ mod tests {
             lifecycle: lifecycle.clone(),
         });
         let handle = sessions
-            .create_session(pi_session::CreateSessionOptions::new(
-                directory.path(),
-                session_directory.join("current.jsonl"),
-            ))
+            .create_session(
+                pi_workspace::CreateSessionOptionsWorkspaceExt::with_cwd(
+                    pi_session::CreateSessionOptions::jsonl(
+                        session_directory.join("current.jsonl"),
+                    ),
+                    directory.path(),
+                )
+                .unwrap(),
+            )
             .await
             .unwrap();
         lifecycle.fail_prepare.store(true, Ordering::Release);
@@ -996,7 +1039,9 @@ mod tests {
         let source = directory.path().join("portable.jsonl");
         pi_session::SessionStore::create(
             &source,
-            pi_session::SessionHeader::new("portable", directory.path()),
+            pi_session::SessionHeader::new("portable")
+                .with_cwd(directory.path())
+                .unwrap(),
         )
         .unwrap()
         .append_message(Message::User(UserMessage::text("keep me", 1)))
@@ -1011,10 +1056,15 @@ mod tests {
             lifecycle: lifecycle.clone(),
         });
         let handle = sessions
-            .create_session(pi_session::CreateSessionOptions::new(
-                directory.path(),
-                session_directory.join("current.jsonl"),
-            ))
+            .create_session(
+                pi_workspace::CreateSessionOptionsWorkspaceExt::with_cwd(
+                    pi_session::CreateSessionOptions::jsonl(
+                        session_directory.join("current.jsonl"),
+                    ),
+                    directory.path(),
+                )
+                .unwrap(),
+            )
             .await
             .unwrap();
         let command = tokio::spawn({
@@ -1090,10 +1140,15 @@ mod tests {
             lifecycle: Arc::new(RecordingLifecycle::default()),
         });
         let handle = sessions
-            .create_session(pi_session::CreateSessionOptions::new(
-                &workspace,
-                session_directory.join("current.jsonl"),
-            ))
+            .create_session(
+                pi_workspace::CreateSessionOptionsWorkspaceExt::with_cwd(
+                    pi_session::CreateSessionOptions::jsonl(
+                        session_directory.join("current.jsonl"),
+                    ),
+                    &workspace,
+                )
+                .unwrap(),
+            )
             .await
             .unwrap();
         let original = handle.path();

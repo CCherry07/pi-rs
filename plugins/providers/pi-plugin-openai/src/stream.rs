@@ -1,22 +1,48 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
-use pi_core::{ModelId, ResponseMetadataPatch, StopReason, StreamEvent, ToolCallId, Usage};
+use pi_core::{
+    ModelId, ModelSpec, ResponseMetadataPatch, StopReason, StreamEvent, ToolCallId, Usage,
+};
 use pi_plugin::ProviderError;
+use pi_provider::{
+    apply_openrouter_reported_cost, combine_openrouter_raw_stop_reason,
+    openrouter_empty_stop_error, read_openrouter_native_finish_reason,
+};
 use serde_json::Value;
+
+use crate::completions_reasoning::{
+    CompletionsThinkingSignature, OPENAI_COMPLETIONS_REASONING_FIELDS,
+    append_openai_reasoning_detail, encode_thinking_signature, parse_openai_reasoning_detail,
+};
+
+struct TrackedToolCall {
+    content_index: usize,
+    name: String,
+    grammar: Option<(String, pi_provider::GrammarInputBuffer)>,
+}
 
 pub(crate) struct ChunkState {
     text_index: Option<usize>,
     thinking_index: Option<usize>,
-    tools: BTreeMap<usize, usize>,
+    has_visible_output: bool,
+    tools: Vec<TrackedToolCall>,
+    tools_by_index: HashMap<usize, usize>,
+    tools_by_id: HashMap<String, usize>,
     grammar_properties: BTreeMap<String, String>,
-    grammar_calls: BTreeMap<usize, (String, pi_provider::GrammarInputBuffer)>,
     next_index: usize,
     reason: Option<StopReason>,
-    thinking_signature: Option<String>,
+    finish_error: Option<String>,
+    native_finish_reason: Option<String>,
+    streamed_reasoning_field: Option<String>,
+    streamed_reasoning_opaque: Option<String>,
+    streamed_reasoning_details: Option<Vec<Value>>,
     usage: Usage,
     closed: bool,
     supports_finish_reason: bool,
     saw_finish_reason: bool,
+    provider_id: Option<String>,
+    is_openrouter: bool,
+    model_spec: Option<ModelSpec>,
     requested_model: Option<String>,
     response_id: Option<String>,
     response_model: Option<String>,
@@ -33,16 +59,25 @@ impl ChunkState {
         Self {
             text_index: None,
             thinking_index: None,
-            tools: BTreeMap::new(),
+            has_visible_output: false,
+            tools: Vec::new(),
+            tools_by_index: HashMap::new(),
+            tools_by_id: HashMap::new(),
             grammar_properties: BTreeMap::new(),
-            grammar_calls: BTreeMap::new(),
             next_index: 0,
             reason: None,
-            thinking_signature: None,
+            finish_error: None,
+            native_finish_reason: None,
+            streamed_reasoning_field: None,
+            streamed_reasoning_opaque: None,
+            streamed_reasoning_details: None,
             usage: Usage::default(),
             closed: false,
             supports_finish_reason,
             saw_finish_reason: false,
+            provider_id: None,
+            is_openrouter: false,
+            model_spec: None,
             requested_model: None,
             response_id: None,
             response_model: None,
@@ -51,6 +86,18 @@ impl ChunkState {
 
     pub(crate) fn with_grammar(mut self, properties: BTreeMap<String, String>) -> Self {
         self.grammar_properties = properties;
+        self
+    }
+
+    pub(crate) fn with_provider_context(
+        mut self,
+        provider_id: &str,
+        is_openrouter: bool,
+        model_spec: Option<ModelSpec>,
+    ) -> Self {
+        self.provider_id = Some(provider_id.to_string());
+        self.is_openrouter = is_openrouter;
+        self.model_spec = model_spec;
         self
     }
 
@@ -104,14 +151,10 @@ impl ChunkState {
                 },
             });
         }
+        let mut saw_chunk_usage = false;
         if let Some(usage) = chunk.get("usage").filter(|value| !value.is_null()) {
-            self.usage = parse_usage(usage);
-            events.push(StreamEvent::Metadata {
-                patch: ResponseMetadataPatch {
-                    usage: Some(self.usage.clone()),
-                    ..Default::default()
-                },
-            });
+            saw_chunk_usage = true;
+            self.apply_usage(usage, &mut events);
         }
         if let Some(message) = chunk.pointer("/error/message").and_then(Value::as_str) {
             return Err(ProviderError::Failure(message.to_string()));
@@ -119,8 +162,19 @@ impl ChunkState {
         let Some(choice) = chunk.pointer("/choices/0") else {
             return Ok(events);
         };
+        // Fallback: some providers (e.g., Moonshot/Kimi) emit usage inside choice.usage.
+        if !saw_chunk_usage
+            && let Some(usage) = choice.get("usage").filter(|value| !value.is_null())
+        {
+            self.apply_usage(usage, &mut events);
+        }
+        if self.is_openrouter
+            && let Some(native) = read_openrouter_native_finish_reason(choice)
+        {
+            self.native_finish_reason = Some(native.to_string());
+        }
         let delta = choice.get("delta").unwrap_or(&Value::Null);
-        let reasoning = ["reasoning_content", "reasoning", "reasoning_text"]
+        let reasoning = OPENAI_COMPLETIONS_REASONING_FIELDS
             .into_iter()
             .find_map(|field| {
                 delta
@@ -130,26 +184,42 @@ impl ChunkState {
                     .map(|value| (field, value))
             });
         if let Some((field, value)) = reasoning {
-            self.thinking_signature
-                .get_or_insert_with(|| field.to_string());
-            let index = *self.thinking_index.get_or_insert_with(|| {
-                let index = self.next_index;
-                self.next_index += 1;
-                events.push(StreamEvent::ThinkingStart {
-                    content_index: index,
-                });
-                index
-            });
+            let wire_field =
+                if self.provider_id.as_deref() == Some("opencode-go") && field == "reasoning" {
+                    "reasoning_content"
+                } else {
+                    field
+                };
+            self.streamed_reasoning_field = Some(wire_field.to_string());
+            let index = self.ensure_thinking_index(&mut events);
             events.push(StreamEvent::ThinkingDelta {
                 content_index: index,
                 delta: value.to_string(),
             });
+        }
+        if let Some(opaque) = delta
+            .get("reasoning_opaque")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+        {
+            self.ensure_thinking_index(&mut events);
+            self.streamed_reasoning_opaque = Some(opaque.to_string());
+        }
+        if let Some(details) = delta.get("reasoning_details").and_then(Value::as_array) {
+            for raw_detail in details {
+                if let Some(detail) = parse_openai_reasoning_detail(raw_detail) {
+                    self.ensure_thinking_index(&mut events);
+                    let list = self.streamed_reasoning_details.get_or_insert_with(Vec::new);
+                    append_openai_reasoning_detail(list, detail);
+                }
+            }
         }
         if let Some(value) = delta
             .get("content")
             .and_then(Value::as_str)
             .filter(|v| !v.is_empty())
         {
+            self.has_visible_output = true;
             let index = *self.text_index.get_or_insert_with(|| {
                 let index = self.next_index;
                 self.next_index += 1;
@@ -165,55 +235,106 @@ impl ChunkState {
         }
         if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
             for call in calls {
-                let source = call.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                self.has_visible_output = true;
+                let stream_index = call
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .map(|i| i as usize);
+                let call_id = call
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
                 let custom = call.get("custom");
-                if !self.tools.contains_key(&source) {
-                    let name = custom
-                        .and_then(|custom| custom["name"].as_str())
-                        .or_else(|| call.pointer("/function/name").and_then(Value::as_str))
-                        .unwrap_or_default();
-                    if custom.is_some() || call["type"] == "custom" {
-                        let property = self.grammar_properties.get(name).ok_or_else(|| {
-                            ProviderError::Protocol(format!(
-                                "Received custom tool call for unconfigured grammar tool {name}"
-                            ))
-                        })?;
-                        self.grammar_calls.insert(
-                            source,
-                            (property.clone(), pi_provider::GrammarInputBuffer::default()),
-                        );
+                let function = call.get("function");
+                let name = custom
+                    .and_then(|c| c["name"].as_str())
+                    .or_else(|| function.and_then(|f| f["name"].as_str()))
+                    .unwrap_or_default();
+
+                let existing_slot = stream_index
+                    .and_then(|idx| self.tools_by_index.get(&idx).copied())
+                    .or_else(|| call_id.and_then(|id| self.tools_by_id.get(id).copied()));
+
+                let slot_idx = if let Some(slot_idx) = existing_slot {
+                    if let Some(idx) = stream_index {
+                        self.tools_by_index.insert(idx, slot_idx);
                     }
-                    let index = self.next_index;
+                    if let Some(id) = call_id {
+                        self.tools_by_id.insert(id.to_string(), slot_idx);
+                    }
+                    let tracked = &mut self.tools[slot_idx];
+                    if tracked.name.is_empty() && !name.is_empty() {
+                        tracked.name = name.to_string();
+                    }
+                    if (custom.is_some() || call["type"] == "custom")
+                        && function.is_none()
+                        && tracked.grammar.is_none()
+                    {
+                        let effective_name = tracked.name.as_str();
+                        let property =
+                            self.grammar_properties.get(effective_name).ok_or_else(|| {
+                                ProviderError::Protocol(format!(
+                                    "Received custom tool call for unconfigured grammar tool {effective_name}"
+                                ))
+                            })?;
+                        tracked.grammar =
+                            Some((property.clone(), pi_provider::GrammarInputBuffer::default()));
+                    }
+                    slot_idx
+                } else {
+                    let grammar =
+                        if (custom.is_some() || call["type"] == "custom") && function.is_none() {
+                            let property = self.grammar_properties.get(name).ok_or_else(|| {
+                                ProviderError::Protocol(format!(
+                                    "Received custom tool call for unconfigured grammar tool {name}"
+                                ))
+                            })?;
+                            Some((property.clone(), pi_provider::GrammarInputBuffer::default()))
+                        } else {
+                            None
+                        };
+                    let content_index = self.next_index;
                     self.next_index += 1;
                     events.push(StreamEvent::ToolCallStart {
-                        content_index: index,
-                        id: ToolCallId::new(
-                            call.get("id").and_then(Value::as_str).unwrap_or_default(),
-                        ),
+                        content_index,
+                        id: ToolCallId::new(call_id.unwrap_or_default()),
                         name: name.to_string(),
                     });
-                    self.tools.insert(source, index);
-                }
-                if let Some((property, buffer)) = self.grammar_calls.get_mut(&source) {
-                    if let Some(input) = custom.and_then(|custom| custom["input"].as_str())
+                    let slot_idx = self.tools.len();
+                    self.tools.push(TrackedToolCall {
+                        content_index,
+                        name: name.to_string(),
+                        grammar,
+                    });
+                    if let Some(idx) = stream_index {
+                        self.tools_by_index.insert(idx, slot_idx);
+                    }
+                    if let Some(id) = call_id {
+                        self.tools_by_id.insert(id.to_string(), slot_idx);
+                    }
+                    slot_idx
+                };
+
+                let tracked = &mut self.tools[slot_idx];
+                if let Some((property, buffer)) = tracked.grammar.as_mut() {
+                    if let Some(input) = custom.and_then(|c| c["input"].as_str())
                         && let Some(delta) = buffer
                             .append(property, input)
                             .map_err(ProviderError::Protocol)?
                     {
                         events.push(StreamEvent::ToolCallDelta {
-                            content_index: self.tools[&source],
+                            content_index: tracked.content_index,
                             arguments_delta: delta,
                         });
                     }
                     continue;
                 }
-                if let Some(value) = call
-                    .pointer("/function/arguments")
-                    .and_then(Value::as_str)
+                if let Some(value) = function
+                    .and_then(|f| f["arguments"].as_str())
                     .filter(|v| !v.is_empty())
                 {
                     events.push(StreamEvent::ToolCallDelta {
-                        content_index: self.tools[&source],
+                        content_index: tracked.content_index,
                         arguments_delta: value.to_string(),
                     });
                 }
@@ -221,21 +342,78 @@ impl ChunkState {
         }
         if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
             self.saw_finish_reason = true;
-            self.reason = Some(match reason {
-                "length" => StopReason::Length,
-                "tool_calls" | "function_call" => StopReason::ToolUse,
-                "content_filter" | "error" => StopReason::Error,
-                _ => StopReason::Stop,
-            });
+            let (mapped, error_msg) = match reason {
+                "stop" | "end" => (StopReason::Stop, None),
+                "length" => (StopReason::Length, None),
+                "tool_calls" | "function_call" => (StopReason::ToolUse, None),
+                other => (
+                    StopReason::Error,
+                    Some(format!("Provider finish_reason: {other}")),
+                ),
+            };
+            self.reason = Some(mapped);
+            self.finish_error = error_msg;
+            let raw_stop = if let Some(native) = self.native_finish_reason.as_deref() {
+                combine_openrouter_raw_stop_reason(reason, native)
+            } else {
+                reason.to_string()
+            };
             events.push(StreamEvent::Metadata {
                 patch: ResponseMetadataPatch {
-                    raw_stop_reason: Some(reason.to_string()),
+                    raw_stop_reason: Some(raw_stop),
                     ..ResponseMetadataPatch::default()
                 },
             });
             events.extend(self.close()?);
         }
         Ok(events)
+    }
+
+    fn apply_usage(&mut self, raw_usage: &Value, events: &mut Vec<StreamEvent>) {
+        let mut usage = parse_usage(raw_usage);
+        if let Some(model_spec) = &self.model_spec {
+            usage.cost = model_spec.cost.calculate(&usage);
+        }
+        if self.is_openrouter {
+            apply_openrouter_reported_cost(&mut usage, raw_usage);
+        }
+        self.usage = usage.clone();
+        events.push(StreamEvent::Metadata {
+            patch: ResponseMetadataPatch {
+                usage: Some(usage),
+                ..Default::default()
+            },
+        });
+    }
+
+    fn ensure_thinking_index(&mut self, events: &mut Vec<StreamEvent>) -> usize {
+        *self.thinking_index.get_or_insert_with(|| {
+            let index = self.next_index;
+            self.next_index += 1;
+            events.push(StreamEvent::ThinkingStart {
+                content_index: index,
+            });
+            index
+        })
+    }
+
+    fn build_thinking_signature(&mut self) -> Option<String> {
+        if let Some(details) = self.streamed_reasoning_details.take() {
+            return Some(encode_thinking_signature(
+                &CompletionsThinkingSignature::Details(details),
+            ));
+        }
+        if let Some(opaque) = self.streamed_reasoning_opaque.take() {
+            return Some(encode_thinking_signature(
+                &CompletionsThinkingSignature::Opaque {
+                    field: self.streamed_reasoning_field.take(),
+                    opaque,
+                },
+            ));
+        }
+        self.streamed_reasoning_field
+            .take()
+            .map(|field| encode_thinking_signature(&CompletionsThinkingSignature::Field(field)))
     }
 
     fn close(&mut self) -> Result<Vec<StreamEvent>, ProviderError> {
@@ -247,7 +425,7 @@ impl ChunkState {
         if let Some(index) = self.thinking_index {
             events.push(StreamEvent::ThinkingEnd {
                 content_index: index,
-                thinking_signature: self.thinking_signature.take(),
+                thinking_signature: self.build_thinking_signature(),
             });
         }
         if let Some(index) = self.text_index {
@@ -256,19 +434,19 @@ impl ChunkState {
                 text_signature: None,
             });
         }
-        for (source, index) in &self.tools {
-            if let Some((property, buffer)) = self.grammar_calls.get_mut(source)
+        for tracked in &mut self.tools {
+            if let Some((property, buffer)) = tracked.grammar.as_mut()
                 && let Some(delta) = buffer
                     .close(property, None)
                     .map_err(ProviderError::Protocol)?
             {
                 events.push(StreamEvent::ToolCallDelta {
-                    content_index: *index,
+                    content_index: tracked.content_index,
                     arguments_delta: delta,
                 });
             }
             events.push(StreamEvent::ToolCallEnd {
-                content_index: *index,
+                content_index: tracked.content_index,
                 thought_signature: None,
             });
         }
@@ -288,12 +466,26 @@ impl ChunkState {
                 StopReason::ToolUse
             });
         }
-        let mut events = self.close()?;
-        events.push(StreamEvent::Done {
+        let events = self.close()?;
+        if let Some(native) = self.native_finish_reason.as_deref()
+            && self.reason == Some(StopReason::Stop)
+            && let Some(msg) = openrouter_empty_stop_error("stop", native, self.has_visible_output)
+        {
+            return Err(ProviderError::Failure(msg));
+        }
+        if self.reason == Some(StopReason::Error) {
+            return Err(ProviderError::Failure(
+                self.finish_error
+                    .take()
+                    .unwrap_or_else(|| "Provider returned an error stop reason".to_string()),
+            ));
+        }
+        let mut out = events;
+        out.push(StreamEvent::Done {
             reason: self.reason.unwrap_or(StopReason::Stop),
             usage: self.usage.clone(),
         });
-        Ok(events)
+        Ok(out)
     }
 }
 
@@ -337,6 +529,7 @@ fn parse_usage(value: &Value) -> Usage {
                 .or_else(|| value.get("reasoning_tokens").and_then(Value::as_u64))
                 .unwrap_or(0),
         ),
+        image_output: None,
         total_tokens: input + output + cache_read + cache_write,
         cost: pi_core::UsageCost::default(),
     }
@@ -462,5 +655,78 @@ mod tests {
             StreamEvent::Metadata { patch }
                 if patch.raw_stop_reason.as_deref() == Some("length")
         )));
+    }
+
+    #[test]
+    fn parses_choice_usage_openrouter_cost_native_finish_reason_and_reasoning_details() {
+        let mut state = ChunkState::for_model(true, &ModelId::new("deepseek/r1"))
+            .with_provider_context("openrouter", true, None);
+        let events = state
+            .consume(&json!({
+                "choices": [{
+                    "delta": {
+                        "reasoning_details": [
+                            {"type": "reasoning.text", "text": "part1", "index": 0},
+                            {"type": "reasoning.text", "text": " part2", "signature": "sig1", "index": 0}
+                        ],
+                        "content": "answer"
+                    },
+                    "usage": {
+                        "prompt_tokens": 100,
+                        "completion_tokens": 20,
+                        "cost": 0.0123,
+                        "is_byok": false
+                    },
+                    "finish_reason": "stop",
+                    "native_finish_reason": "END_TURN"
+                }]
+            }))
+            .unwrap();
+        let thinking_sig = events
+            .iter()
+            .find_map(|event| match event {
+                StreamEvent::ThinkingEnd {
+                    thinking_signature, ..
+                } => thinking_signature.clone(),
+                _ => None,
+            })
+            .unwrap();
+        let parsed: Value = serde_json::from_str(&thinking_sig).unwrap();
+        assert_eq!(parsed[0]["text"], "part1 part2");
+        assert_eq!(parsed[0]["signature"], "sig1");
+        assert!(events.iter().any(|event| matches!(
+            event,
+            StreamEvent::Metadata { patch } if patch.raw_stop_reason.as_deref() == Some("stop.END_TURN")
+        )));
+        let done = state.finish().unwrap();
+        assert!(matches!(
+            done.last(),
+            Some(StreamEvent::Done { usage, .. })
+                if usage.cost.total_from_provider == Some(true)
+                    && (usage.cost.total - 0.0123).abs() < 1e-9
+        ));
+
+        // OpenRouter empty stop with MALFORMED_RESPONSE becomes an error
+        let mut empty = ChunkState::for_model(true, &ModelId::new("google/gemini-2.5"))
+            .with_provider_context("openrouter", true, None);
+        empty
+            .consume(&json!({
+                "choices": [{
+                    "delta": {},
+                    "finish_reason": "stop",
+                    "native_finish_reason": "MALFORMED_RESPONSE"
+                }]
+            }))
+            .unwrap();
+        assert!(empty.finish().is_err());
+
+        // network_error finish_reason becomes a failure
+        let mut net_err = ChunkState::default();
+        net_err
+            .consume(&json!({
+                "choices": [{"delta": {"content": "hi"}, "finish_reason": "network_error"}]
+            }))
+            .unwrap();
+        assert!(net_err.finish().is_err());
     }
 }

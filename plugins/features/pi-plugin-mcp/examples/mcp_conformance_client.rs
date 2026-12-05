@@ -348,7 +348,6 @@ impl HarnessAccess {
             SessionIdentity {
                 id: "conformance".into(),
                 path: self.cwd.join("session.jsonl"),
-                cwd: self.cwd.clone(),
                 parent_session_id: None,
             },
         );
@@ -388,11 +387,8 @@ impl HarnessAccess {
             (command, active.epoch.clone())
         };
         log(format!("sign-in {sign_in_index}"));
-        let context = CommandContext::with_plugin_context(
-            self.cwd.clone(),
-            AbortHandle::new().1,
-            epoch.command_context(),
-        );
+        let context =
+            CommandContext::with_plugin_context(AbortHandle::new().1, epoch.command_context());
         match command
             .execute(context, format!("login {SERVER_NAME}"))
             .await
@@ -726,7 +722,7 @@ async fn call_tool_with_sign_in(
         let (updates, _) = ToolUpdateSink::channel();
         let result = tool
             .execute(
-                ToolContext::standalone(harness.cwd.clone(), AbortHandle::new().1),
+                ToolContext::standalone(AbortHandle::new().1),
                 format!("conformance-{}", call.name).into(),
                 raw_args,
                 updates,

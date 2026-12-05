@@ -43,7 +43,7 @@ fn replay_preserves_deep_header_metadata_and_main_lane_custom_data() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("deep-open-json.jsonl");
     let deep = deep_raw_object(10_000);
-    let mut header = SessionHeader::new("deep-open-json", directory.path());
+    let mut header = SessionHeader::new("deep-open-json");
     header.metadata = Some(Arc::clone(&deep));
     let store = SessionStore::create(&path, header).unwrap();
     store
@@ -78,9 +78,8 @@ fn custom_entry(custom_type: &str, data: Value) -> SharedSessionEntry {
 async fn in_memory_session() -> (tempfile::TempDir, Arc<AgentSession>) {
     let directory = tempfile::tempdir().unwrap();
     let runtime = PiRuntime::builder()
-        .provider_plugin(ScriptedProviderPlugin::scripted([]))
+        .provider(ScriptedProviderPlugin::scripted([]))
         .agent_options(AgentOptions {
-            cwd: directory.path().to_path_buf(),
             provider_id: "scripted".into(),
             model_id: "test".into(),
             ..AgentOptions::default()
@@ -180,7 +179,7 @@ async fn append_shares_one_record_across_mutation_state_document_query_projectio
 fn lane_append_shares_one_record_across_mutation_state_document_and_query() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("lane.jsonl");
-    let store = SessionStore::create(&path, SessionHeader::new("lane", directory.path())).unwrap();
+    let store = SessionStore::create(&path, SessionHeader::new("lane")).unwrap();
     let assistant = AgentMessage::custom(raw_json(json!({
         "role": "assistant",
         "content": [{"type": "toolCall", "id": "call-1", "name": "deep", "arguments": {}}],
@@ -292,7 +291,7 @@ fn fork_renumbers_envelopes_but_shares_ordinary_entries() {
     let directory = tempfile::tempdir().unwrap();
     let source = SessionStore::create(
         directory.path().join("source.jsonl"),
-        SessionHeader::new("source", directory.path()),
+        SessionHeader::new("source"),
     )
     .unwrap();
     source
@@ -324,7 +323,7 @@ fn fork_renumbers_envelopes_but_shares_ordinary_entries() {
     let fork = source
         .fork(
             directory.path().join("fork.jsonl"),
-            SessionHeader::new("fork", directory.path()),
+            SessionHeader::new("fork"),
             &ForkOptions::Tree,
         )
         .unwrap();
@@ -341,8 +340,7 @@ fn fork_renumbers_envelopes_but_shares_ordinary_entries() {
 fn fork_detaches_replay_backing_without_mutating_the_source() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("source.jsonl");
-    let store =
-        SessionStore::create(&path, SessionHeader::new("source", directory.path())).unwrap();
+    let store = SessionStore::create(&path, SessionHeader::new("source")).unwrap();
     store
         .append_message(pi_core::Message::User(pi_core::UserMessage::text(
             "hello", 1,
@@ -365,7 +363,7 @@ fn fork_detaches_replay_backing_without_mutating_the_source() {
     let fork = source
         .fork(
             directory.path().join("fork.jsonl"),
-            SessionHeader::new("fork", directory.path()),
+            SessionHeader::new("fork"),
             &ForkOptions::Tree,
         )
         .unwrap();
@@ -396,7 +394,7 @@ fn queued_compaction_timestamp_binding_keeps_the_draft_immutable() {
     let directory = tempfile::tempdir().unwrap();
     let store = SessionStore::create(
         directory.path().join("compaction.jsonl"),
-        SessionHeader::new("compaction", directory.path()),
+        SessionHeader::new("compaction"),
     )
     .unwrap();
     let snapshot = SystemMessageSnapshot::new(

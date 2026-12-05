@@ -854,22 +854,33 @@ pub(in crate::tui) async fn run_effect(
     if let Some(arguments) = input.strip_prefix("/new")
         && (arguments.is_empty() || arguments.starts_with(char::is_whitespace))
     {
+        use pi_coding::{CodingContextExt, CreateSessionOptionsWorkspaceExt};
         let requested = arguments.trim();
-        let path = if requested.is_empty() {
-            session
-                .history()
-                .path()
-                .parent()
-                .unwrap_or_else(|| std::path::Path::new("."))
-                .join(format!("{}.jsonl", uuid::Uuid::now_v7()))
+        let next = if requested.is_empty() {
+            session_handle
+                .new_session(pi_plugin::NewSessionOptions::default())
+                .await
+                .map_err(|error| error.to_string())?
         } else {
-            std::path::PathBuf::from(requested)
+            let mut options = pi_session::CreateSessionOptions::jsonl(requested);
+            if let Some(workspace) = session.catalog().env().workspace() {
+                options = options
+                    .with_workspace(workspace.spec())
+                    .map_err(|error| error.to_string())?;
+            }
+            session_handle
+                .replace_session(options)
+                .await
+                .map_err(|error| error.to_string())?
         };
-        session_handle
-            .new_session(session.catalog().cwd(), &path)
-            .await
-            .map_err(|error| error.to_string())?;
-        return Ok(format!("Created {}", path.display()));
+        return match next {
+            pi_session::AgentSessionReplacement::Replaced => {
+                Ok(format!("Created {}", session_handle.path().display()))
+            }
+            pi_session::AgentSessionReplacement::Cancelled => {
+                Ok("New session cancelled".to_string())
+            }
+        };
     }
     if input == "/resume" {
         return Err("no resumable sessions found; pass /resume <session.jsonl>".to_string());

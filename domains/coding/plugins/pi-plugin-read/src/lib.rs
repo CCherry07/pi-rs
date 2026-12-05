@@ -8,16 +8,212 @@ use pi_core::{
     ToolResult, ToolSpec,
 };
 use pi_media::image::{ImagePolicy, detect_mime_type, process_image};
-use pi_plugin::{Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
+use pi_plugin::{
+    Plugin, Presentation, RegisterContext, SemanticColor, Tool, ToolContext, ToolError,
+    ToolPresentationContext, ToolPresenter, ToolUpdateSink, ViewBlock, ViewLine, ViewSpan,
+    ViewStyle,
+};
+use pi_tool_support::presentation::{
+    DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, arg_str, blank_line_block, classify_compact_read,
+    extract_error_text, extract_result_text, format_read_line_range,
+    format_size as format_presentation_size, push_error_block, push_result_images,
+    tool_frame_for_ctx, tool_line_range_style, tool_path_spans, tool_path_style, tool_title_span,
+    trim_trailing_blank_lines,
+};
 use pi_tool_support::{
-    execution, hashline_tag, json_value, optional_number, raw_json, require_str, resolve_read_path,
-    spec, with_prompt,
+    execution, hashline_tag, json_value, optional_number, raw_json, require_str, require_tool_cwd,
+    resolve_read_path, spec, with_prompt,
 };
 use serde_json::{Value, json, value::RawValue};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 pub struct ReadPlugin;
 pub struct ReadTool;
+pub struct ReadPresenter;
+
+impl ToolPresenter for ReadPresenter {
+    fn matches_tool(&self, tool_name: &str) -> bool {
+        tool_name == "read"
+    }
+
+    fn present_tool(
+        &self,
+        ctx: &ToolPresentationContext<'_>,
+        _next: &dyn Fn() -> Option<Presentation>,
+    ) -> Option<Presentation> {
+        let raw_path = arg_str(ctx.args, "file_path")
+            .or_else(|| arg_str(ctx.args, "path"))
+            .or(ctx.fallback_detail.map(Ok));
+        let path_str = raw_path.as_ref().and_then(|res| res.as_ref().ok()).copied();
+        let line_range = format_read_line_range(ctx.args.get("offset"), ctx.args.get("limit"));
+
+        let details = ctx.details();
+        let unsupported_by = details
+            .and_then(|d| d.get("imageUnsupportedByModel"))
+            .and_then(Value::as_str);
+
+        if !ctx.expanded
+            && !ctx.is_error
+            && unsupported_by.is_none()
+            && let Some(path_str) = path_str
+            && let Some((kind, label)) = classify_compact_read(path_str, ctx.cwd)
+        {
+            let mut spans = Vec::new();
+            if kind == "skill" {
+                spans.push(ViewSpan::styled(
+                    "[skill] ",
+                    ViewStyle::semantic(SemanticColor::CustomMessageLabel).bold(),
+                ));
+                spans.push(ViewSpan::styled(
+                    label,
+                    ViewStyle::semantic(SemanticColor::CustomMessageText),
+                ));
+            } else {
+                spans.push(tool_title_span(format!("read {kind}")));
+                spans.push(ViewSpan::raw(" "));
+                spans.push(ViewSpan::styled(label, tool_path_style()));
+            }
+            if !line_range.is_empty() {
+                spans.push(ViewSpan::styled(line_range, tool_line_range_style()));
+            }
+            spans.push(ViewSpan::styled(
+                format!(" ({} to expand)", ctx.expand_hint),
+                ViewStyle::semantic(SemanticColor::Dim),
+            ));
+            let mut body = Vec::new();
+            push_result_images(&mut body, ctx.render_result);
+            return Some(Presentation {
+                frame: tool_frame_for_ctx(ctx),
+                icon: None,
+                header: ViewLine::new(spans),
+                body,
+                footer: None,
+                collapsible: true,
+            });
+        }
+
+        let mut header_spans = vec![tool_title_span("read"), ViewSpan::raw(" ")];
+        header_spans.extend(tool_path_spans(raw_path, ctx.cwd, None));
+        if !line_range.is_empty() {
+            header_spans.push(ViewSpan::styled(line_range, tool_line_range_style()));
+        }
+        let header = ViewLine::new(header_spans);
+        let mut body = Vec::new();
+
+        if ctx.is_error {
+            let err = extract_error_text(ctx);
+            if !err.is_empty() {
+                push_error_block(&mut body, &err);
+            }
+            push_result_images(&mut body, ctx.render_result);
+            return Some(Presentation {
+                frame: tool_frame_for_ctx(ctx),
+                icon: None,
+                header,
+                body,
+                footer: None,
+                collapsible: true,
+            });
+        }
+
+        // Match legacy/pi renderers/read.ts: collapsed successful `read` shows header only.
+        if !ctx.expanded {
+            if let Some(model) = unsupported_by {
+                body.push(ViewBlock::Line(ViewLine::new(vec![ViewSpan::styled(
+                    format!("[{model} does not support images; it saw a placeholder instead]"),
+                    ViewStyle::semantic(SemanticColor::Warning),
+                )])));
+            }
+            push_result_images(&mut body, ctx.render_result);
+            return Some(Presentation {
+                frame: tool_frame_for_ctx(ctx),
+                icon: None,
+                header,
+                body,
+                footer: None,
+                collapsible: true,
+            });
+        }
+
+        let output = extract_result_text(ctx);
+        if !output.trim().is_empty() {
+            let trimmed = trim_trailing_blank_lines(&output);
+            if !trimmed.is_empty() {
+                body.push(blank_line_block());
+                body.push(ViewBlock::Code {
+                    code: trimmed,
+                    language: path_str.map(ToString::to_string),
+                    start_line: None,
+                    max_lines: None,
+                });
+            }
+        }
+
+        if let Some(truncation) = details.and_then(|d| d.get("truncation"))
+            && truncation
+                .get("truncated")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        {
+            let first_line_exceeds = truncation
+                .get("firstLineExceedsLimit")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let output_lines = truncation
+                .get("outputLines")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let total_lines = truncation
+                .get("totalLines")
+                .and_then(Value::as_u64)
+                .unwrap_or(output_lines);
+            let max_lines = truncation
+                .get("maxLines")
+                .and_then(Value::as_u64)
+                .unwrap_or(DEFAULT_MAX_LINES);
+            let max_bytes = truncation
+                .get("maxBytes")
+                .and_then(Value::as_u64)
+                .unwrap_or(DEFAULT_MAX_BYTES);
+            let warning = if first_line_exceeds {
+                format!(
+                    "[First line exceeds {} limit]",
+                    format_presentation_size(max_bytes)
+                )
+            } else if truncation.get("truncatedBy").and_then(Value::as_str) == Some("lines") {
+                format!(
+                    "[Truncated: showing {output_lines} of {total_lines} lines ({max_lines} line limit)]"
+                )
+            } else {
+                format!(
+                    "[Truncated: {output_lines} lines shown ({} limit)]",
+                    format_presentation_size(max_bytes)
+                )
+            };
+            body.push(ViewBlock::Line(ViewLine::new(vec![ViewSpan::styled(
+                warning,
+                ViewStyle::semantic(SemanticColor::Warning),
+            )])));
+        }
+
+        if let Some(model) = unsupported_by {
+            body.push(ViewBlock::Line(ViewLine::new(vec![ViewSpan::styled(
+                format!("[{model} does not support images; it saw a placeholder instead]"),
+                ViewStyle::semantic(SemanticColor::Warning),
+            )])));
+        }
+
+        push_result_images(&mut body, ctx.render_result);
+        Some(Presentation {
+            frame: tool_frame_for_ctx(ctx),
+            icon: None,
+            header,
+            body,
+            footer: None,
+            collapsible: true,
+        })
+    }
+}
 
 pub struct ConfiguredReadPlugin {
     resize_options: Option<ModelImageResizeOptions>,
@@ -63,7 +259,9 @@ impl Plugin for ReadPlugin {
         PluginId::new("read")
     }
     fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
-        context.register_tool(Arc::new(ReadTool))
+        context.register_tool(Arc::new(ReadTool))?;
+        context.register_tool_presenter(Arc::new(ReadPresenter));
+        Ok(())
     }
 }
 
@@ -78,7 +276,9 @@ impl Plugin for ConfiguredReadPlugin {
             resize_options: self.resize_options,
             auto_resize_images: self.auto_resize_images,
             hashline: self.hashline,
-        }))
+        }))?;
+        context.register_tool_presenter(Arc::new(ReadPresenter));
+        Ok(())
     }
 }
 
@@ -168,7 +368,8 @@ async fn execute_read(
     let input = json_value(&input)?;
     context.signal().check().map_err(|_| ToolError::Aborted)?;
     let requested = require_str(&input, "path")?;
-    let path = resolve_read_path(context.cwd(), requested)?;
+    let cwd = require_tool_cwd(&context)?;
+    let path = resolve_read_path(&cwd, requested)?;
     let requested_offset = optional_number(&input, "offset")?.unwrap_or(1.0);
     let limit = optional_number(&input, "limit")?;
     let hashline = enable_hashline
@@ -941,7 +1142,7 @@ mod tests {
         let (updates, _) = ToolUpdateSink::channel();
         let result = ReadTool
             .execute(
-                ToolContext::standalone(directory.path().into(), signal),
+                pi_tool_support::standalone_tool_context(directory.path(), signal),
                 ToolCallId::new("read"),
                 raw_json(json!({"path":"a.txt","hashline":true})),
                 updates,
@@ -966,7 +1167,7 @@ mod tests {
         let (updates, _) = ToolUpdateSink::channel();
         let result = ReadTool
             .execute(
-                ToolContext::standalone(dir.path().to_path_buf(), signal),
+                pi_tool_support::standalone_tool_context(dir.path(), signal),
                 ToolCallId::new("1"),
                 raw_json(json!({"path":"a.png"})),
                 updates,
@@ -1012,7 +1213,7 @@ mod tests {
                     hashline: false,
                 }
                 .execute(
-                    ToolContext::standalone(cwd, signal),
+                    pi_tool_support::standalone_tool_context(cwd, signal),
                     ToolCallId::new("1"),
                     raw_json(json!({"path":"wide.png"})),
                     updates,
@@ -1083,7 +1284,7 @@ mod tests {
             let (updates, _) = ToolUpdateSink::channel();
             let result = ReadTool
                 .execute(
-                    ToolContext::standalone(directory.path().to_path_buf(), signal),
+                    pi_tool_support::standalone_tool_context(directory.path(), signal),
                     ToolCallId::new("range"),
                     raw_json(json!({"path":"range.txt", "offset":offset, "limit":limit})),
                     updates,
@@ -1129,7 +1330,7 @@ mod tests {
             let (updates, _) = ToolUpdateSink::channel();
             let result = ReadTool
                 .execute(
-                    ToolContext::standalone(directory.path().to_path_buf(), signal),
+                    pi_tool_support::standalone_tool_context(directory.path(), signal),
                     ToolCallId::new("window"),
                     raw_json(input),
                     updates,
@@ -1178,7 +1379,7 @@ mod tests {
             hashline: true,
         }
         .execute(
-            ToolContext::standalone(dir.path().to_path_buf(), signal),
+            pi_tool_support::standalone_tool_context(dir.path(), signal),
             ToolCallId::new("1"),
             raw_json(json!({"path":"a.txt","offset":2,"limit":1,"hashline":true})),
             updates,
@@ -1212,7 +1413,7 @@ mod tests {
         let (updates, _) = ToolUpdateSink::channel();
         let result = ReadTool
             .execute(
-                ToolContext::standalone(dir.path().to_path_buf(), signal),
+                pi_tool_support::standalone_tool_context(dir.path(), signal),
                 ToolCallId::new("1"),
                 raw_json(json!({"path":"a.txt"})),
                 updates,
@@ -1240,7 +1441,7 @@ mod tests {
 
         let result = ReadTool
             .execute(
-                ToolContext::standalone(directory.path().to_path_buf(), signal),
+                pi_tool_support::standalone_tool_context(directory.path(), signal),
                 ToolCallId::new("cwd"),
                 raw_json(json!({"path":"ctx-cwd-read.txt"})),
                 updates,
@@ -1267,7 +1468,7 @@ mod tests {
 
         let result = ReadTool
             .execute(
-                ToolContext::standalone(cwd, signal),
+                pi_tool_support::standalone_tool_context(cwd, signal),
                 ToolCallId::new("1"),
                 raw_json(json!({"path":target})),
                 updates,
@@ -1288,7 +1489,7 @@ mod tests {
         let (updates, _) = ToolUpdateSink::channel();
         let result = ReadTool
             .execute(
-                ToolContext::standalone(dir.path().to_path_buf(), signal),
+                pi_tool_support::standalone_tool_context(dir.path(), signal),
                 ToolCallId::new("1"),
                 raw_json(json!({"path":"a.txt"})),
                 updates,
@@ -1322,7 +1523,7 @@ mod tests {
         let (updates, _) = ToolUpdateSink::channel();
         let result = ReadTool
             .execute(
-                ToolContext::standalone(dir.path().to_path_buf(), signal),
+                pi_tool_support::standalone_tool_context(dir.path(), signal),
                 ToolCallId::new("1"),
                 raw_json(json!({"path":"large.txt"})),
                 updates,
@@ -1373,7 +1574,7 @@ mod tests {
         let (updates, _) = ToolUpdateSink::channel();
         let result = ReadTool
             .execute(
-                ToolContext::standalone(dir.path().to_path_buf(), signal),
+                pi_tool_support::standalone_tool_context(dir.path(), signal),
                 ToolCallId::new("1"),
                 raw_json(json!({"path":"a.txt","offset":2,"limit":2})),
                 updates,
@@ -1405,7 +1606,7 @@ mod tests {
         let (updates, _) = ToolUpdateSink::channel();
         let result = ReadTool
             .execute(
-                ToolContext::standalone(dir.path().to_path_buf(), signal),
+                pi_tool_support::standalone_tool_context(dir.path(), signal),
                 ToolCallId::new("1"),
                 raw_json(json!({"path":"a.bmp"})),
                 updates,
@@ -1636,7 +1837,7 @@ mod tests {
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             ReadTool.execute(
-                ToolContext::standalone(directory.path().to_path_buf(), signal),
+                pi_tool_support::standalone_tool_context(directory.path(), signal),
                 ToolCallId::new("fifo"),
                 raw_json(json!({"path":"stream.fifo"})),
                 updates,
@@ -1663,7 +1864,7 @@ mod tests {
         let (updates, _) = ToolUpdateSink::channel();
         let error = ReadTool
             .execute(
-                ToolContext::standalone(directory.path().to_path_buf(), signal),
+                pi_tool_support::standalone_tool_context(directory.path(), signal),
                 ToolCallId::new("aborted"),
                 raw_json(json!({"path":"missing.txt"})),
                 updates,
@@ -1744,7 +1945,7 @@ mod tests {
             let (updates, _) = ToolUpdateSink::channel();
             let error = ReadTool
                 .execute(
-                    ToolContext::standalone(directory.path().to_path_buf(), signal),
+                    pi_tool_support::standalone_tool_context(directory.path(), signal),
                     ToolCallId::new("error"),
                     raw_json(input),
                     updates,
@@ -1774,7 +1975,7 @@ mod tests {
             let (updates, _) = ToolUpdateSink::channel();
             let result = ReadTool
                 .execute(
-                    ToolContext::standalone(directory.path().to_path_buf(), signal),
+                    pi_tool_support::standalone_tool_context(directory.path(), signal),
                     ToolCallId::new(path),
                     raw_json(json!({"path":path})),
                     updates,
@@ -1803,7 +2004,7 @@ mod tests {
         let (updates, _) = ToolUpdateSink::channel();
         let result = ReadTool
             .execute(
-                ToolContext::standalone(directory.path().to_path_buf(), signal),
+                pi_tool_support::standalone_tool_context(directory.path(), signal),
                 ToolCallId::new("bytes"),
                 raw_json(json!({"path":"large-bytes.txt"})),
                 updates,

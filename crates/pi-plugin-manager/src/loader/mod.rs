@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use libloading::{Library, Symbol};
 
 use pi_plugin::native::{
-    BUILD_FINGERPRINT, NATIVE_PLUGIN_ABI_VERSION, NativePluginKind, PluginCreateV38,
-    PluginDescriptorFnV1, PluginOptionsValue, ProviderPluginCreateV38,
+    BUILD_FINGERPRINT, NATIVE_PLUGIN_ABI_VERSION, NativePluginKind, PluginCreateV40,
+    PluginDescriptorFnV1, PluginOptionsValue, ProviderPluginCreateV40,
 };
 use pi_plugin::{Plugin, PrepareContext, ProviderPlugin};
 use pi_runtime::PiRuntimeBuilder;
@@ -18,8 +18,8 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 const DESCRIPTOR_SYMBOL: &[u8] = b"pi_plugin_descriptor_v1\0";
-const PLUGIN_CONSTRUCTOR_SYMBOL: &[u8] = b"pi_plugin_create_v38\0";
-const PROVIDER_CONSTRUCTOR_SYMBOL: &[u8] = b"pi_provider_plugin_create_v38\0";
+const PLUGIN_CONSTRUCTOR_SYMBOL: &[u8] = b"pi_plugin_create_v40\0";
+const PROVIDER_CONSTRUCTOR_SYMBOL: &[u8] = b"pi_provider_plugin_create_v40\0";
 const MANIFEST_FILE_NAME: &str = "pi-plugin.toml";
 
 #[derive(Debug, thiserror::Error)]
@@ -162,12 +162,7 @@ impl NativePluginLoader {
                 expected: None,
             }
         };
-        load_library(
-            resolved,
-            &self.options.cwd,
-            &self.options.agent_dir,
-            self.options.project_trusted,
-        )
+        load_library(resolved, &self.options.agent_dir)
     }
 }
 
@@ -198,15 +193,11 @@ impl NativePlugins {
     pub fn apply_runtime(&self, mut builder: PiRuntimeBuilder) -> PiRuntimeBuilder {
         for factory in &self.plugins {
             let factory = factory.clone();
-            builder = builder.try_prepared_plugin_workspace_factory(move |workspace| {
-                factory.create_in(workspace)
-            });
+            builder = builder.prepare_plugin_with(move |context| factory.create(context));
         }
         for factory in &self.provider {
             let factory = factory.clone();
-            builder = builder.try_prepared_provider_workspace_factory(move |workspace| {
-                factory.create_in(workspace)
-            });
+            builder = builder.prepare_provider_with(move |context| factory.create(context));
         }
         builder
     }
@@ -227,14 +218,13 @@ struct PinnedLibrary {
 struct FactoryCommon {
     _library: Arc<PinnedLibrary>,
     descriptor: NativePluginDescriptor,
-    context: PrepareContext,
     options: PluginOptionsValue,
 }
 
 #[derive(Clone)]
 pub struct NativePluginFactory {
     common: Arc<FactoryCommon>,
-    create: PluginCreateV38,
+    create: PluginCreateV40,
 }
 
 impl NativePluginFactory {
@@ -242,25 +232,15 @@ impl NativePluginFactory {
         &self.common.descriptor
     }
 
-    pub fn create(&self) -> Result<Option<Arc<dyn Plugin>>, NativePluginError> {
-        self.create_in(self.common.context.workspace())
-    }
-
-    pub fn create_in(
+    pub fn create(
         &self,
-        workspace: &pi_plugin::WorkspaceSnapshot,
+        context: &PrepareContext,
     ) -> Result<Option<Arc<dyn Plugin>>, NativePluginError> {
-        (self.create)(
-            &PrepareContext::new(
-                workspace.clone(),
-                self.common.context.agent_dir(),
-                self.common.context.project_trusted(),
-            ),
-            &self.common.options,
-        )
-        .map_err(|error| NativePluginError::Initialization {
-            id: self.common.descriptor.id.clone(),
-            message: error.to_string(),
+        (self.create)(context, &self.common.options).map_err(|error| {
+            NativePluginError::Initialization {
+                id: self.common.descriptor.id.clone(),
+                message: error.to_string(),
+            }
         })
     }
 }
@@ -268,7 +248,7 @@ impl NativePluginFactory {
 #[derive(Clone)]
 pub struct NativeProviderPluginFactory {
     common: Arc<FactoryCommon>,
-    create: ProviderPluginCreateV38,
+    create: ProviderPluginCreateV40,
 }
 
 impl NativeProviderPluginFactory {
@@ -276,25 +256,15 @@ impl NativeProviderPluginFactory {
         &self.common.descriptor
     }
 
-    pub fn create(&self) -> Result<Option<Arc<dyn ProviderPlugin>>, NativePluginError> {
-        self.create_in(self.common.context.workspace())
-    }
-
-    pub fn create_in(
+    pub fn create(
         &self,
-        workspace: &pi_plugin::WorkspaceSnapshot,
+        context: &PrepareContext,
     ) -> Result<Option<Arc<dyn ProviderPlugin>>, NativePluginError> {
-        (self.create)(
-            &PrepareContext::new(
-                workspace.clone(),
-                self.common.context.agent_dir(),
-                self.common.context.project_trusted(),
-            ),
-            &self.common.options,
-        )
-        .map_err(|error| NativePluginError::Initialization {
-            id: self.common.descriptor.id.clone(),
-            message: error.to_string(),
+        (self.create)(context, &self.common.options).map_err(|error| {
+            NativePluginError::Initialization {
+                id: self.common.descriptor.id.clone(),
+                message: error.to_string(),
+            }
         })
     }
 }
@@ -402,9 +372,7 @@ fn resolve_manifest(path: &Path) -> Result<ResolvedPackage, NativePluginError> {
 
 fn load_library(
     package: ResolvedPackage,
-    cwd: &Path,
     agent_dir: &Path,
-    project_trusted: bool,
 ) -> Result<LoadedFactory, NativePluginError> {
     let load_path = snapshot_artifact(&package.artifact, agent_dir)?;
     let pinned = pinned_library(&load_path, &package.artifact)?;
@@ -464,15 +432,9 @@ fn load_library(
         kind,
         artifact: package.artifact.clone(),
     };
-    let context = PrepareContext::new(
-        pi_plugin::WorkspaceSpec::from_cwd(cwd).snapshot(),
-        agent_dir,
-        project_trusted,
-    );
     let common = Arc::new(FactoryCommon {
         _library: Arc::clone(&pinned),
         descriptor,
-        context,
         options: package.options,
     });
 
@@ -481,11 +443,11 @@ fn load_library(
             // SAFETY: The exact build fingerprint was verified before resolving
             // this Rust-ABI constructor, and the library remains pinned.
             let create = unsafe {
-                load_symbol::<PluginCreateV38>(
+                load_symbol::<PluginCreateV40>(
                     &pinned._library,
                     &package.artifact,
                     PLUGIN_CONSTRUCTOR_SYMBOL,
-                    "pi_plugin_create_v38",
+                    "pi_plugin_create_v40",
                 )?
             };
             Ok(LoadedFactory::Plugin(NativePluginFactory {
@@ -496,11 +458,11 @@ fn load_library(
         NativePluginKind::Provider => {
             // SAFETY: See the agent constructor branch above.
             let create = unsafe {
-                load_symbol::<ProviderPluginCreateV38>(
+                load_symbol::<ProviderPluginCreateV40>(
                     &pinned._library,
                     &package.artifact,
                     PROVIDER_CONSTRUCTOR_SYMBOL,
-                    "pi_provider_plugin_create_v38",
+                    "pi_provider_plugin_create_v40",
                 )?
             };
             Ok(LoadedFactory::Provider(NativeProviderPluginFactory {

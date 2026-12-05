@@ -142,7 +142,6 @@ async fn boundary_throw_and_invalid_patch_report_once_then_continue_with_the_rig
         let result = driver
             .dispatch_boundary(
                 &RunId::new("run"),
-                std::path::Path::new("/workspace"),
                 &signal,
                 None,
                 AgentActivityOutcome::Completed,
@@ -170,7 +169,6 @@ async fn user_bash_throw_and_invalid_patch_report_once_and_never_fall_back_to_lo
             identity: SessionIdentity {
                 id: "session".into(),
                 path: "/sessions/session.jsonl".into(),
-                cwd: "/workspace".into(),
                 parent_session_id: None,
             },
         };
@@ -180,7 +178,7 @@ async fn user_bash_throw_and_invalid_patch_report_once_and_never_fall_back_to_lo
                 &context,
                 &UserBashEvent {
                     command: "must not execute".into(),
-                    cwd: "/workspace".into(),
+                    cwd: Some("/workspace".into()),
                     exclude_from_context: false,
                     signal,
                 },
@@ -207,7 +205,6 @@ async fn tool_call_failure_propagates_without_an_extra_extension_error() {
     let error = driver
         .tool_call(
             &RunId::new("run"),
-            std::path::Path::new("/workspace"),
             &signal,
             ToolCallEvent {
                 assistant_message,

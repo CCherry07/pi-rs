@@ -185,16 +185,46 @@ impl Provider for GatewayProvider {
             }
         }
         model.base_url = Some(base.clone());
-        if matches!(self.id.as_str(), "opencode" | "opencode-go")
-            && !request
+        let host = reqwest::Url::parse(&base)
+            .ok()
+            .and_then(|url| url.host_str().map(|host| host.to_ascii_lowercase()));
+        let is_opencode = matches!(self.id.as_str(), "opencode" | "opencode-go")
+            || host.as_deref() == Some("opencode.ai");
+        if is_opencode {
+            if !request
+                .headers
+                .keys()
+                .any(|key| key.eq_ignore_ascii_case("x-opencode-client"))
+            {
+                request
+                    .headers
+                    .insert("x-opencode-client".into(), "pi".into());
+            }
+            if !request
                 .headers
                 .keys()
                 .any(|key| key.eq_ignore_ascii_case("x-opencode-session"))
-            && let Some(session) = &request.session_id
+                && let Some(session) = request
+                    .session_id
+                    .as_deref()
+                    .filter(|session| !session.is_empty())
+            {
+                request
+                    .headers
+                    .insert("x-opencode-session".into(), session.to_string());
+            }
+        }
+        let is_nvidia =
+            self.id.as_str() == "nvidia" || host.as_deref() == Some("integrate.api.nvidia.com");
+        if is_nvidia
+            && !request
+                .headers
+                .keys()
+                .any(|key| key.eq_ignore_ascii_case("x-billing-invoke-origin"))
         {
             request
                 .headers
-                .insert("x-opencode-session".into(), session.clone());
+                .insert("X-BILLING-INVOKE-ORIGIN".into(), "Pi".into());
         }
         let provider: Arc<dyn Provider> = match api.as_str() {
             "openai-completions" | "openai-responses" => {
@@ -503,9 +533,12 @@ mod tests {
                 },
                 sampling_params: BTreeMap::new(),
                 session_id: None,
+                service_tier: None,
+                thinking_display: None,
+                metadata_user_id: None,
             };
             let (_, signal) = AbortHandle::new();
-            let context = ProviderCallContext::without_plugins("/", id.into(), model.id.clone());
+            let context = ProviderCallContext::without_plugins(id.into(), model.id.clone());
             assert!(
                 plugin
                     .provider
@@ -530,6 +563,15 @@ mod tests {
             if id.starts_with("cloudflare-") {
                 assert!(url.contains("account%2Fsegment"), "{url}");
                 assert!(!url.contains('{'), "{url}");
+            }
+            if id == "nvidia" {
+                assert_eq!(
+                    headers
+                        .iter()
+                        .find(|(name, _)| name.eq_ignore_ascii_case("x-billing-invoke-origin"))
+                        .map(|(_, value)| value.as_str()),
+                    Some("Pi")
+                );
             }
             if id == "cloudflare-ai-gateway" {
                 assert!(
@@ -574,9 +616,11 @@ mod tests {
                 headers: BTreeMap::new(),
                 sampling_params: BTreeMap::new(),
                 session_id: Some("session".into()),
+                service_tier: None,
+                thinking_display: None,
+                metadata_user_id: None,
             };
             let context = ProviderCallContext::without_plugins(
-                "/",
                 definition.id.clone().into(),
                 ModelId::new(model.id.as_str()),
             );
@@ -599,6 +643,26 @@ mod tests {
                 headers.get("x-opencode-session").map(String::as_str),
                 Some("session")
             );
+            assert_eq!(
+                headers.get("x-opencode-client").map(String::as_str),
+                Some("pi")
+            );
+        }
+    }
+
+    #[test]
+    fn radius_claude_models_declare_prompt_cache_windows() {
+        let models = radius::radius_baseline_models_for("radius", "https://radius.pi.dev");
+        let with_cache: Vec<&str> = models
+            .iter()
+            .filter(|m| m.prompt_cache.is_some())
+            .map(|m| m.id.as_str())
+            .collect();
+        assert_eq!(with_cache.len(), 8);
+        for model in models.iter().filter(|m| m.prompt_cache.is_some()) {
+            let cache = model.prompt_cache.as_deref().unwrap();
+            assert_eq!(cache.short, Some(300.0));
+            assert_eq!(cache.long, Some(3600.0));
         }
     }
 }

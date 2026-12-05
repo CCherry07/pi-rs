@@ -18,10 +18,12 @@ use pi::providers::catalog::{
 };
 use pi::runtime::{DiagnosticKind, ResourceDiagnostic};
 use pi::session::{
-    AgentSession, LiveRuntimeScopeId, PiPluginContext, PiSession, PluginContextBinding,
+    AgentSession, AllocatedSessionTarget, JsonlSessionRepo, LiveRuntimeScopeId,
+    NewSessionAllocationRequest, PiPluginContext, PiSession, PluginContextBinding,
     PluginMcpMutationAccess, PluginProviderMutationAccess, PluginUiBridge,
     PreparedSessionGeneration, SessionError, SessionGenerationFactory, SessionGenerationRequest,
-    SessionRuntimeInventory, SessionStartReason, validate_initial_model_scope,
+    SessionPersistenceConfig, SessionPersistenceSnapshot, SessionRuntimeInventory,
+    SessionStartReason, default_allocate_new_session, validate_initial_model_scope,
 };
 use pi_js_package_manager::PackageManager as JsPackageManager;
 use pi_js_plugin::{
@@ -34,7 +36,7 @@ use pi_settings::{SettingsContext, SettingsManager};
 
 use crate::auth::{CodingProviderAuthAccess, JsOAuthCredentialSource};
 use crate::host::disk_bridge::{
-    CodingMcpInput, load_coding_workspace, load_provider_catalog_config,
+    CodingMcpInput, load_coding_workspace_for_generation, load_provider_catalog_config,
     persist_refreshed_catalog_caches, prepare_coding_mcp,
 };
 use crate::host::settings::{
@@ -43,10 +45,10 @@ use crate::host::settings::{
 use crate::host::{FeaturesPlugin, ProjectTrustService};
 use crate::{Config, read_stored_credential};
 
-use activation::{PreparedProductActivation, prepare_native_packages};
+use activation::{BaseToolSelectionScopes, PreparedProductActivation, prepare_native_packages};
 use composition::{
-    GenerationComponents, RuntimeBuildInput, RuntimeBuildOutcome, additional_active_tools,
-    prepare_memory,
+    CodingTidyStore, GenerationComponents, RuntimeBuildInput, RuntimeBuildOutcome,
+    additional_active_tools, prepare_memory,
 };
 use inventory::{configured_native_plugin_ids, javascript_inventory_labels};
 
@@ -67,6 +69,7 @@ pub struct ProductSessionFactory {
     presentation_mode: PresentationMode,
     dynamic_providers: DynamicProviderOverlay,
     dynamic_mcp: DynamicMcpRegistry,
+    base_tool_scopes: BaseToolSelectionScopes,
     subagents: SubagentRuntime,
 }
 
@@ -91,6 +94,7 @@ impl ProductSessionFactory {
             presentation_mode: PresentationMode::Print,
             dynamic_providers: DynamicProviderOverlay::default(),
             dynamic_mcp: DynamicMcpRegistry::default(),
+            base_tool_scopes: BaseToolSelectionScopes::default(),
             subagents: SubagentRuntime::default(),
         }
     }
@@ -148,13 +152,90 @@ impl SessionGenerationFactory for ProductSessionFactory {
         self.plugin_context_binding.bind(session.clone());
     }
 
+    async fn allocate_new_session(
+        &self,
+        request: NewSessionAllocationRequest<'_>,
+    ) -> Result<AllocatedSessionTarget, SessionError> {
+        let Some(requested) = request.requested_metadata else {
+            return default_allocate_new_session(request);
+        };
+        let Some(workspace_value) = requested.get(pi_workspace::WORKSPACE_METADATA_KEY) else {
+            return default_allocate_new_session(request);
+        };
+        let raw_workspace = serde_json::value::to_raw_value(workspace_value)
+            .map_err(|error| SessionError::Runtime(error.to_string()))?;
+        let target_spec = pi_workspace::decode_workspace_metadata_raw(&raw_workspace, None)
+            .map_err(|error| SessionError::Runtime(error.to_string()))?;
+
+        let metadata: Arc<serde_json::value::RawValue> =
+            serde_json::value::to_raw_value(&serde_json::Value::Object(requested.clone()))
+                .map(Arc::from)
+                .map_err(|error| SessionError::Runtime(error.to_string()))?;
+        let mut wire_fields = BTreeMap::new();
+        wire_fields.insert(
+            pi_workspace::WORKSPACE_WIRE_CWD_KEY.to_string(),
+            pi_workspace::encode_wire_cwd(target_spec.cwd())
+                .map_err(|error| SessionError::Runtime(error.to_string()))?,
+        );
+
+        let (target_preset, _) =
+            pi_plugin_workspace::parse_workspace_preset_metadata(Some(metadata.as_ref()));
+        let settings_context = crate::host::workspace_settings_context(
+            &self.config.agent_dir,
+            target_spec.cwd(),
+            target_preset.as_deref(),
+            false,
+        );
+        let target_settings = self.settings.load(&settings_context);
+        let custom_session_dir =
+            crate::host::resolve_configured_session_dir(&target_settings, target_spec.cwd());
+        let repo = JsonlSessionRepo::new(self.config.agent_dir.join("sessions"));
+        let allocate_target = || -> Result<pi::session::NewSessionTarget, SessionError> {
+            let target = if let Some(dir) = &custom_session_dir {
+                JsonlSessionRepo::allocate_new_in_directory(dir, target_spec.cwd())?
+            } else if let Some(preset) = target_preset.as_deref() {
+                let bucket = pi_plugin_workspace::workspace_session_directory_name(preset);
+                repo.allocate_new_in_bucket(&bucket, target_spec.cwd())?
+            } else {
+                repo.allocate_new(target_spec.cwd())?
+            };
+            Ok(target)
+        };
+        let (persistence, session_id) = match request.current_persistence {
+            SessionPersistenceSnapshot::Jsonl(_) => {
+                let target = allocate_target()?;
+                (
+                    SessionPersistenceConfig::Jsonl(target.path),
+                    Some(target.id),
+                )
+            }
+            SessionPersistenceSnapshot::EphemeralAt(_) => {
+                let target = allocate_target()?;
+                (
+                    SessionPersistenceConfig::EphemeralAt(target.path),
+                    Some(target.id),
+                )
+            }
+            SessionPersistenceSnapshot::Ephemeral => (SessionPersistenceConfig::Ephemeral, None),
+            SessionPersistenceSnapshot::Custom(Some(factory)) => {
+                (SessionPersistenceConfig::Custom(factory), None)
+            }
+            SessionPersistenceSnapshot::Custom(None) => (SessionPersistenceConfig::Ephemeral, None),
+        };
+
+        Ok(AllocatedSessionTarget {
+            persistence,
+            session_id,
+            metadata: Some(metadata),
+            wire_fields,
+        })
+    }
+
     async fn prepare_generation(
         &self,
         request: SessionGenerationRequest,
     ) -> Result<PreparedSessionGeneration, SessionError> {
         let SessionGenerationRequest {
-            cwd,
-            workspace,
             session_path: _,
             runtime_scope,
             reason,
@@ -163,20 +244,46 @@ impl SessionGenerationFactory for ProductSessionFactory {
             reload_model,
             reload_registered_tools,
             restored_configuration,
+            header_metadata,
+            header_wire_fields,
         } = request;
-        if workspace.cwd() != cwd {
-            return Err(SessionError::Runtime(
-                "generation cwd disagrees with workspace".into(),
-            ));
-        }
+
+        let requested_workspace = pi_workspace::decode_workspace_from_header_parts(
+            header_metadata.as_deref(),
+            &header_wire_fields,
+        )
+        .map_err(|error| SessionError::Runtime(error.to_string()))?;
+        let base_workspace = match requested_workspace {
+            Some(spec) => spec.snapshot(),
+            None => self.config.workspace.clone().unwrap_or_else(|| {
+                pi_workspace::WorkspaceSpec::from_cwd(&self.config.cwd).snapshot()
+            }),
+        };
 
         let reloading = reason == SessionStartReason::Reload;
         let dynamic_provider_preparation = self.dynamic_providers.begin_preparation();
         let dynamic_mcp_preparation = self.dynamic_mcp.begin_preparation(runtime_scope);
 
         let mut config = self.config.clone();
-        config.cwd = cwd;
-        config.workspace = Some(workspace);
+        config.cwd = base_workspace.cwd().to_path_buf();
+        config.workspace = Some(base_workspace);
+        let (metadata_preset, metadata_confine) =
+            pi_plugin_workspace::parse_workspace_preset_metadata(header_metadata.as_deref());
+        let has_metadata_preset = metadata_preset.is_some();
+        let allow_startup_workspace_overrides = !has_metadata_preset
+            && matches!(
+                reason,
+                SessionStartReason::Startup | SessionStartReason::Reload
+            )
+            && config.cwd == self.config.cwd;
+        config.workspace_preset = metadata_preset.or_else(|| {
+            allow_startup_workspace_overrides
+                .then(|| self.config.workspace_preset.clone())
+                .flatten()
+        });
+        if !allow_startup_workspace_overrides {
+            config.additional_dirs.clear();
+        }
         if reloading {
             // Startup CLI selections must not overwrite later model changes.
             // Treat the settled live selection as explicit during reload so
@@ -192,21 +299,37 @@ impl SessionGenerationFactory for ProductSessionFactory {
             .resolve(&config.cwd)
             .await
             .map_err(|error| SessionError::Runtime(error.to_string()))?;
-        let mut settings = GenerationSettings::load(&self.settings, &config, project_trusted);
-        let resolved_workspace =
-            load_coding_workspace(&config, project_trusted).map_err(SessionError::Runtime)?;
+        if config.agent_dir.exists() {
+            let _ = crate::host::sync_agent_schemas(&config.agent_dir);
+        }
+        let strict_workspace_preset = reason == SessionStartReason::Startup && !has_metadata_preset;
+        let resolved_workspace = load_coding_workspace_for_generation(
+            &config,
+            strict_workspace_preset,
+            metadata_confine,
+        )
+        .map_err(SessionError::Runtime)?;
+        let resolved_cwd = resolved_workspace.spec.cwd().to_path_buf();
+        config.cwd = resolved_cwd.clone();
+        config.workspace = Some(resolved_workspace.spec.clone().into());
+        let settings_context = resolved_workspace.settings_context(project_trusted);
+        let mut settings =
+            GenerationSettings::load_with_context(&self.settings, &config, &settings_context);
         settings
             .diagnostics
             .extend(resolved_workspace.diagnostics.clone());
         let workspace_plugin = resolved_workspace.into_plugin();
 
+        let execution_origin = generation_overlay.execution_origin();
         let js_phase = self
             .prepare_javascript_generation(
                 &config,
+                &settings_context,
                 &mut settings,
                 project_trusted,
                 reloading,
                 runtime_scope,
+                execution_origin,
             )
             .await?;
 
@@ -243,19 +366,19 @@ impl SessionGenerationFactory for ProductSessionFactory {
         let plugin_context = self.build_plugin_context(
             &config,
             &settings,
-            project_trusted,
             runtime_scope,
+            execution_origin,
             js_phase.oauth_sources,
             js_phase.explicit_api_keys,
         );
         let context_access: Arc<dyn PluginContext> = plugin_context.clone();
 
+        let tidy_store: Arc<dyn pi_plugin_tidy::TidySettingsStore> = Arc::new(
+            CodingTidyStore::new(self.settings.clone(), settings_context.clone()),
+        );
         let components = GenerationComponents {
-            features: FeaturesPlugin::new(
-                self.settings.clone(),
-                SettingsContext::new(&config.cwd, project_trusted),
-                config.features,
-            ),
+            features: FeaturesPlugin::new(self.settings.clone(), settings_context, config.features),
+            tidy_store,
             workspace_plugin,
             native: &native_plugins,
             javascript: js_phase.generation.as_ref(),
@@ -267,6 +390,7 @@ impl SessionGenerationFactory for ProductSessionFactory {
 
         let dynamic_provider_candidate = js_phase.dynamic_provider_candidate;
         let catalog_config = load_provider_catalog_config(&config, &settings.values);
+        let base_tool_lease = self.base_tool_scopes.lease(runtime_scope);
         let built_runtime = match BuiltinProviderSet::prepare_with_catalog(
             &catalog_config,
             dynamic_provider_candidate.as_ref(),
@@ -285,6 +409,7 @@ impl SessionGenerationFactory for ProductSessionFactory {
                 dynamic_providers: dynamic_provider_candidate.as_ref(),
                 builtin_providers,
                 telemetry: telemetry_context,
+                base_tool_lease: Some(base_tool_lease),
             })
         })
         .map_err(SessionError::from)
@@ -310,12 +435,17 @@ impl SessionGenerationFactory for ProductSessionFactory {
 
         let RuntimeBuildOutcome {
             runtime,
+            resolved_base_tools,
             initial_model_fallback_message,
             context_files,
             skills,
             prompts,
             diagnostics,
         } = built_runtime;
+        let base_tool_candidate = self
+            .base_tool_scopes
+            .candidate(runtime_scope, resolved_base_tools);
+        let reload_added_base_tools = base_tool_candidate.added_on_reload(reloading);
         let mut session_options = session_options(
             &settings.values,
             initial_model_request(
@@ -323,12 +453,14 @@ impl SessionGenerationFactory for ProductSessionFactory {
                 config.model.as_deref(),
                 &settings.values,
             ),
+            &resolved_cwd,
         )
         .initial_model_fallback_message(initial_model_fallback_message)
         .settings_writer(Arc::new(CodingSessionSettings(self.settings.clone())))
         .additional_active_tools(additional_active_tools(
             &runtime,
             reload_registered_tools.as_deref(),
+            &reload_added_base_tools,
         ))
         .tool_selection_availability(mcp_phase.tool_selection)
         .runtime_inventory(
@@ -338,6 +470,11 @@ impl SessionGenerationFactory for ProductSessionFactory {
                 .with_prompts(prompts)
                 .with_diagnostics(diagnostics),
         );
+        session_options.header_wire_fields.insert(
+            pi_workspace::WORKSPACE_WIRE_CWD_KEY.to_string(),
+            pi_workspace::encode_wire_cwd(&resolved_cwd)
+                .map_err(|error| SessionError::Runtime(error.to_string()))?,
+        );
         session_options.generation_freshness = mcp_phase.freshness;
 
         let activation = PreparedProductActivation {
@@ -346,6 +483,7 @@ impl SessionGenerationFactory for ProductSessionFactory {
             dynamic_provider_preparation,
             dynamic_mcp_candidate: js_phase.dynamic_mcp_candidate,
             dynamic_mcp_preparation,
+            base_tool_candidate,
             package_reconciliations,
         };
         let bindings = self.session_bindings.clone();
@@ -368,17 +506,21 @@ impl SessionGenerationFactory for ProductSessionFactory {
 }
 
 impl ProductSessionFactory {
+    #[allow(clippy::too_many_arguments)]
     async fn prepare_javascript_generation(
         &self,
         config: &Config,
+        settings_context: &SettingsContext,
         settings: &mut GenerationSettings,
         project_trusted: bool,
         reloading: bool,
         runtime_scope: LiveRuntimeScopeId,
+        execution_origin: pi_plugin::SessionExecutionOrigin,
     ) -> Result<PreparedJavaScriptPhase, SessionError> {
-        let js_packages = JsPackageManager::with_settings(
+        let js_packages = JsPackageManager::with_settings_context(
             config.javascript_resolve_request(project_trusted),
             self.settings.clone(),
+            settings_context.clone(),
         );
         // Native-only frontends must not silently omit extensions or install
         // packages before discovering that they cannot execute their code.
@@ -435,6 +577,12 @@ impl ProductSessionFactory {
         };
 
         let extension_labels = javascript_inventory_labels(&js_resolution.extension_identities);
+        let workspace_json = config
+            .workspace
+            .as_ref()
+            .map(|workspace| serde_json::to_value(workspace.spec()))
+            .transpose()
+            .map_err(|error| SessionError::Runtime(error.to_string()))?;
         let manifest = host
             .prepare_generation(JsGenerationRequest {
                 project_trusted,
@@ -442,12 +590,12 @@ impl ProductSessionFactory {
                 extension_paths,
                 output_pad: settings.values.output_pad,
                 show_images: settings.values.terminal.show_images,
-                mode: self.presentation_mode,
+                mode: match execution_origin {
+                    pi_plugin::SessionExecutionOrigin::User => self.presentation_mode,
+                    pi_plugin::SessionExecutionOrigin::Subagent => PresentationMode::Print,
+                },
                 cwd: config.cwd.display().to_string(),
-                workspace: config
-                    .workspace
-                    .as_ref()
-                    .map(|workspace| workspace.spec().clone()),
+                workspace: workspace_json,
                 flag_values: config.extension_flag_values.clone(),
                 mcp_server_mutations: dynamic_mcp_candidate
                     .as_ref()
@@ -462,7 +610,7 @@ impl ProductSessionFactory {
                     JsResourceDiscoverReason::Startup
                 },
                 offline: config.offline,
-                settings: serde_json::Value::Object(settings.raw_effective.clone()),
+                settings: settings.js_effective_settings(),
             })
             .await
             .map_err(|error| SessionError::Runtime(error.to_string()))?;
@@ -569,8 +717,8 @@ impl ProductSessionFactory {
         &self,
         config: &Config,
         settings: &GenerationSettings,
-        project_trusted: bool,
         runtime_scope: LiveRuntimeScopeId,
+        execution_origin: pi_plugin::SessionExecutionOrigin,
         oauth_sources: BTreeMap<pi_core::ProviderId, Arc<JsOAuthCredentialSource>>,
         explicit_api_keys: BTreeMap<pi_core::ProviderId, String>,
     ) -> Arc<PiPluginContext> {
@@ -578,22 +726,25 @@ impl ProductSessionFactory {
             Arc::new(self.dynamic_providers.clone());
         let mcp_mutation_access: Arc<dyn PluginMcpMutationAccess> =
             self.dynamic_mcp.scoped_access(runtime_scope);
-        let plugin_context = PiPluginContext::new(
-            self.presentation_mode,
-            project_trusted,
-            self.plugin_context_binding.clone(),
-        )
-        .with_model_scope(settings.values.enabled_models.clone().unwrap_or_default())
-        .with_provider_mutations(mutation_access)
-        .with_provider_auth(Arc::new(CodingProviderAuthAccess {
-            agent_dir: config.agent_dir.clone(),
-            oauth_sources,
-            explicit_api_keys,
-        }))
-        .with_mcp_mutations(mcp_mutation_access);
-        let plugin_context = match &self.plugin_ui_bridge {
-            Some(bridge) => plugin_context.with_ui_bridge(Arc::clone(bridge)),
-            None => plugin_context,
+        let presentation_mode = match execution_origin {
+            pi_plugin::SessionExecutionOrigin::User => self.presentation_mode,
+            pi_plugin::SessionExecutionOrigin::Subagent => PresentationMode::Print,
+        };
+        let plugin_context =
+            PiPluginContext::new(presentation_mode, self.plugin_context_binding.clone())
+                .with_model_scope(settings.values.enabled_models.clone().unwrap_or_default())
+                .with_provider_mutations(mutation_access)
+                .with_provider_auth(Arc::new(CodingProviderAuthAccess {
+                    agent_dir: config.agent_dir.clone(),
+                    oauth_sources,
+                    explicit_api_keys,
+                }))
+                .with_mcp_mutations(mcp_mutation_access);
+        let plugin_context = match (execution_origin, &self.plugin_ui_bridge) {
+            (pi_plugin::SessionExecutionOrigin::User, Some(bridge)) => {
+                plugin_context.with_ui_bridge(Arc::clone(bridge))
+            }
+            _ => plugin_context,
         };
         Arc::new(plugin_context)
     }

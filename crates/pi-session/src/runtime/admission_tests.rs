@@ -66,7 +66,7 @@ async fn live_model_and_thinking_changes_reach_the_next_request_and_preserve_str
             release: release.clone(),
             seen: AtomicUsize::new(0),
         })
-        .provider_plugin(scripted)
+        .provider(scripted)
         .build()
         .unwrap();
     let session = AgentSession::create(
@@ -215,7 +215,7 @@ async fn resource_commands_expand_after_input_hooks_across_submission_paths() {
     let inputs = Arc::new(Mutex::new(Vec::new()));
     let runtime = PiRuntime::builder()
         .plugin(InputOrderPlugin(inputs.clone()))
-        .provider_plugin(ScriptedProviderPlugin::scripted([
+        .provider(ScriptedProviderPlugin::scripted([
             ScriptedTurn::Text("done".into()),
             ScriptedTurn::Text("done".into()),
             ScriptedTurn::WaitForAbort,
@@ -355,7 +355,7 @@ async fn explicit_streaming_policy_runs_commands_and_rpc_input_hooks_before_reje
     let runtime = PiRuntime::builder()
         .plugin(ExplicitCommandPlugin(calls.clone()))
         .plugin(RpcInputProbe(inputs.clone()))
-        .provider_plugin(ScriptedProviderPlugin::scripted([
+        .provider(ScriptedProviderPlugin::scripted([
             ScriptedTurn::WaitForAbort,
         ]))
         .build()
@@ -470,7 +470,7 @@ async fn abort_waits_for_settled_callbacks_before_acknowledging_idle() {
             entered: entered.clone(),
             release: release.clone(),
         })
-        .provider_plugin(ScriptedProviderPlugin::scripted([
+        .provider(ScriptedProviderPlugin::scripted([
             ScriptedTurn::WaitForAbort,
         ]))
         .build()
@@ -784,7 +784,7 @@ async fn prompt_receipt_follows_admission_and_precedes_provider_execution() {
     let plugin = ScriptedProviderPlugin::scripted([ScriptedTurn::WaitForAbort]);
     let provider = plugin.provider();
     let runtime = PiRuntime::builder()
-        .provider_plugin(plugin)
+        .provider(plugin)
         .agent_options(AgentOptions {
             provider_id: ProviderId::new("scripted"),
             model_id: ModelId::new("test"),

@@ -46,7 +46,7 @@ fn runtime(base: &str) -> PiRuntime {
             thinking_level: ThinkingLevel::High,
             ..Default::default()
         })
-        .provider_plugin(FixtureProvider(base.into()))
+        .provider(FixtureProvider(base.into()))
         .build()
         .unwrap()
 }
@@ -204,7 +204,11 @@ async fn resume_keeps_successful_tool_pairs_after_an_interrupted_turn() {
         let runtime = runtime(&base);
         let store = SessionStore::create(
             &path,
-            SessionHeader::new(format!("history-{index}"), runtime.cwd()),
+            pi_coding::SessionHeaderWorkspaceExt::with_cwd(
+                SessionHeader::new(format!("history-{index}")),
+                directory.path(),
+            )
+            .unwrap(),
         )
         .unwrap();
         let completed_result: Message = serde_json::from_value(json!({

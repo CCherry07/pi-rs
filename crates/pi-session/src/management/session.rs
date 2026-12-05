@@ -14,10 +14,10 @@ use super::IsolatedSessionObservation;
 use super::paths::comparable_path;
 use super::replacement::SessionTarget;
 use super::{
-    AgentSessionReplacement, ExistingSessionPolicy, ManagedSessionReplacement,
-    MultiSessionManagerError, MultiSessionManagerInner, PiSession, SessionAcquisition,
-    SessionGenerationOverlay, SessionObservation, SessionReplacementRequest,
-    UnclaimedSessionPolicy, WeakPiSession,
+    AgentSessionReplacement, CreateSessionOptions, ExistingSessionPolicy,
+    ManagedSessionReplacement, MultiSessionManagerError, MultiSessionManagerInner, PiSession,
+    SessionAcquisition, SessionGenerationOverlay, SessionObservation, SessionPersistenceConfig,
+    SessionReplacementRequest, UnclaimedSessionPolicy, WeakPiSession,
 };
 use crate::{
     AgentSession, AgentSessionInitialModelSource, AgentSessionInitialState, ForkPosition,
@@ -55,10 +55,6 @@ impl PiSession {
 
     pub fn path(&self) -> PathBuf {
         self.current().store().path().to_path_buf()
-    }
-
-    pub fn cwd(&self) -> PathBuf {
-        self.current().runtime().cwd().to_path_buf()
     }
 
     pub(crate) fn registration_id(&self) -> &str {
@@ -121,19 +117,23 @@ impl PiSession {
         let parent_header = parent.store().header();
         let parent_session_id = parent.store().id().to_owned();
         let owner_path = self.path();
-        let base_target = if parent.store().is_persistent() && !owner_path.as_os_str().is_empty() {
-            SessionTarget::create(self.cwd(), isolated_session_path(&owner_path))
+        let persistence = if parent.store().is_persistent() && !owner_path.as_os_str().is_empty() {
+            SessionPersistenceConfig::Jsonl(isolated_session_path(&owner_path))
         } else {
-            SessionTarget::create_ephemeral(self.cwd())
+            SessionPersistenceConfig::Ephemeral
+        };
+        let target = SessionTarget::Create {
+            persistence,
+            metadata: parent_header.metadata,
+            wire_fields: parent_header.extra,
+            parent_session_id: None,
+            session_id: None,
         };
         let acquired = Arc::clone(&manager)
             .acquire_with_guard(
                 operation,
                 SessionAcquisition {
-                    target: base_target.with_workspace(
-                        parent.runtime().workspace().spec().clone(),
-                        parent_header.metadata,
-                    ),
+                    target,
                     existing: ExistingSessionPolicy::Reject,
                     generation_overlay: SessionGenerationOverlay::default()
                         .with_execution_origin(pi_plugin::SessionExecutionOrigin::Subagent)
@@ -144,7 +144,7 @@ impl PiSession {
                 },
             )
             .await?;
-        let (child, _operation) = acquired.claim();
+        let (child, operation) = acquired.claim();
         if fresh_context {
             let origin = crate::SessionEntry::Custom(crate::CustomEntry {
                 custom_type: crate::history::ISOLATED_ORIGIN_TYPE.into(),
@@ -162,10 +162,17 @@ impl PiSession {
                 ));
             }
         }
-        Ok(manager
-            .isolated_sessions
-            .launch(self.registration_id().to_owned(), child, request.input)
-            .await)
+        let pending = manager.isolated_sessions.begin_launch(
+            self.registration_id().to_owned(),
+            child,
+            request.input,
+        );
+        // Once the child and its initial turn are registered under this owner,
+        // close/shutdown will drain them. Release the shared lifecycle gate
+        // before waiting for turn admission so an idle freshness refresh on the
+        // child can acquire the exclusive gate without deadlocking.
+        drop(operation);
+        Ok(pending.wait_until_live().await)
     }
 
     /// Reattaches one persisted direct child as an idle isolated session.
@@ -409,49 +416,36 @@ impl PiSession {
             .map_err(PluginContextError::Failed)
     }
 
+    pub(crate) fn subscribe_isolated_session_progress(
+        &self,
+        id: &IsolatedSessionId,
+    ) -> Result<pi_plugin::IsolatedSessionProgressSubscription, PluginContextError> {
+        let observation = self.observe_isolated_session(id)?;
+        Ok(super::isolated::spawn_progress_subscription(
+            self.downgrade(),
+            observation,
+            id.clone(),
+        ))
+    }
+
+    /// Replaces this managed session with a fresh session allocated through the
+    /// factory's [`crate::SessionGenerationFactory::allocate_new_session`] port.
     pub async fn new_session(
         &self,
-        cwd: impl Into<PathBuf>,
-        path: impl Into<PathBuf>,
+        options: pi_plugin::NewSessionOptions,
     ) -> Result<AgentSessionReplacement, MultiSessionManagerError> {
-        self.replace(SessionReplacementRequest::New {
-            cwd: cwd.into(),
-            path: path.into(),
-            parent_session: None,
-            parent_reference: None,
-        })
-        .await
+        self.replace(SessionReplacementRequest::New { options })
+            .await
     }
 
-    pub async fn new_session_with_parent(
+    /// Replaces this managed session with an explicitly configured session target
+    /// (persistence, metadata, top-level wire fields, or parent linkage).
+    pub async fn replace_session(
         &self,
-        cwd: impl Into<PathBuf>,
-        path: impl Into<PathBuf>,
-        parent_session: impl Into<PathBuf>,
+        options: CreateSessionOptions,
     ) -> Result<AgentSessionReplacement, MultiSessionManagerError> {
-        self.replace(SessionReplacementRequest::New {
-            cwd: cwd.into(),
-            path: path.into(),
-            parent_session: Some(parent_session.into()),
-            parent_reference: None,
-        })
-        .await
-    }
-
-    /// Records an external parent's opaque reference without requiring its journal to exist locally.
-    pub async fn new_session_with_parent_reference(
-        &self,
-        cwd: impl Into<PathBuf>,
-        path: impl Into<PathBuf>,
-        parent_reference: String,
-    ) -> Result<AgentSessionReplacement, MultiSessionManagerError> {
-        self.replace(SessionReplacementRequest::New {
-            cwd: cwd.into(),
-            path: path.into(),
-            parent_session: None,
-            parent_reference: Some(parent_reference),
-        })
-        .await
+        self.replace(SessionReplacementRequest::Replace { options })
+            .await
     }
 
     pub async fn resume_session(

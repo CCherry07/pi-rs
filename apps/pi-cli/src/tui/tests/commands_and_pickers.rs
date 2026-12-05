@@ -125,15 +125,14 @@ async fn image_attachments_reach_provider_and_storage_in_each_frontend() {
             "done".to_string(),
         )]));
         let provider = plugin.provider();
-        let sessions = MultiSessionManager::new(move |request: SessionGenerationRequest| {
+        let sessions = MultiSessionManager::new(move |_request: SessionGenerationRequest| {
             let plugin = plugin.clone();
             async move {
                 let runtime = pi_runtime::PiRuntime::builder()
-                    .provider_plugin_arc(plugin)
+                    .provider_arc(plugin)
                     .agent_options(pi_agent::AgentOptions {
                         provider_id: ProviderId::new("scripted"),
                         model_id: ModelId::new("test"),
-                        cwd: request.cwd,
                         ..pi_agent::AgentOptions::default()
                     })
                     .system_prompt(pi_runtime::SystemPrompt::Final("test".to_string()))
@@ -146,10 +145,13 @@ async fn image_attachments_reach_provider_and_storage_in_each_frontend() {
         });
         let path = directory.path().join("session.jsonl");
         let handle = sessions
-            .create_session(pi_session::CreateSessionOptions::new(
-                directory.path(),
-                &path,
-            ))
+            .create_session(
+                pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
+                    pi_session::CreateSessionOptions::jsonl(&path),
+                    directory.path(),
+                )
+                .unwrap(),
+            )
             .await
             .unwrap();
         let session = handle.current();
@@ -202,9 +204,9 @@ fn image_path_paste_edits_at_cursor_and_respects_focused_views() {
 #[tokio::test]
 async fn name_and_session_commands_use_the_active_session_log() {
     let directory = tempfile::tempdir().unwrap();
-    let sessions = MultiSessionManager::new(|request: SessionGenerationRequest| async move {
+    let sessions = MultiSessionManager::new(|_request: SessionGenerationRequest| async move {
         let pi_runtime = pi_runtime::PiRuntime::builder()
-            .provider_plugin(
+            .provider(
                 pi_plugin_openai::OpenAiCompatiblePlugin::new(
                     pi_plugin_openai::OpenAiCompatibleConfig::without_api_key(
                         "https://example.invalid/v1",
@@ -214,7 +216,6 @@ async fn name_and_session_commands_use_the_active_session_log() {
             )
             .agent_options(pi_agent::AgentOptions {
                 provider_id: ProviderId::new("openai-compatible"),
-                cwd: request.cwd,
                 ..pi_agent::AgentOptions::default()
             })
             .system_prompt(pi_runtime::SystemPrompt::Final("test".to_string()))
@@ -225,10 +226,13 @@ async fn name_and_session_commands_use_the_active_session_log() {
         ))
     });
     let runtime = sessions
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
-            directory.path().join("session.jsonl"),
-        ))
+        .create_session(
+            pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
+                pi_session::CreateSessionOptions::jsonl(directory.path().join("session.jsonl")),
+                directory.path(),
+            )
+            .unwrap(),
+        )
         .await
         .unwrap();
     let session = runtime.current();
@@ -327,16 +331,15 @@ async fn slash_commands_do_not_show_working_before_agent_execution() {
         (0..5).map(|_| pi_test_support::ScriptedTurn::Text("done".into())),
     ));
     let provider = plugin.provider();
-    let sessions = MultiSessionManager::new(move |request: SessionGenerationRequest| {
+    let sessions = MultiSessionManager::new(move |_request: SessionGenerationRequest| {
         let plugin = plugin.clone();
         async move {
             let runtime = pi_runtime::PiRuntime::builder()
-                .provider_plugin_arc(plugin)
+                .provider_arc(plugin)
                 .plugin(Commands)
                 .agent_options(pi_agent::AgentOptions {
                     provider_id: ProviderId::new("scripted"),
                     model_id: ModelId::new("test"),
-                    cwd: request.cwd,
                     ..pi_agent::AgentOptions::default()
                 })
                 .system_prompt(pi_runtime::SystemPrompt::Final("test".into()))
@@ -348,10 +351,13 @@ async fn slash_commands_do_not_show_working_before_agent_execution() {
         }
     });
     let handle = sessions
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
-            directory.path().join("session.jsonl"),
-        ))
+        .create_session(
+            pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
+                pi_session::CreateSessionOptions::jsonl(directory.path().join("session.jsonl")),
+                directory.path(),
+            )
+            .unwrap(),
+        )
         .await
         .unwrap();
     let session = handle.current();
@@ -749,7 +755,7 @@ fn at_file_autocomplete_and_tab_path_completion_resolve_workspace_files() {
 async fn app_reads_skill_commands_from_the_active_runtime_generation() {
     let directory = tempfile::tempdir().unwrap();
     let runtime = pi_runtime::PiRuntime::builder()
-        .provider_plugin(
+        .provider(
             pi_plugin_openai::OpenAiCompatiblePlugin::new(
                 pi_plugin_openai::OpenAiCompatibleConfig::without_api_key(
                     "https://example.invalid/v1",
@@ -768,7 +774,6 @@ async fn app_reads_skill_commands_from_the_active_runtime_generation() {
         ]))
         .agent_options(pi_agent::AgentOptions {
             provider_id: pi_core::ProviderId::new("openai-compatible"),
-            cwd: directory.path().to_path_buf(),
             ..pi_agent::AgentOptions::default()
         })
         .build()
@@ -872,8 +877,15 @@ fn live_usage_counts_entries_and_detached_adjustments_once() {
 async fn resumed_app_restores_all_entry_usage_and_unknown_compacted_context() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("session.jsonl");
-    let log =
-        SessionStore::create(&path, SessionHeader::new("usage-resume", directory.path())).unwrap();
+    let log = SessionStore::create(
+        &path,
+        pi_coding::SessionHeaderWorkspaceExt::with_cwd(
+            SessionHeader::new("usage-resume"),
+            directory.path(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
     let assistant = Message::assistant(pi_core::AssistantMessage {
         duration_ms: None,
         thinking_level: None,
@@ -923,7 +935,7 @@ async fn resumed_app_restores_all_entry_usage_and_unknown_compacted_context() {
     drop(log);
 
     let runtime = pi_runtime::PiRuntime::builder()
-        .provider_plugin(
+        .provider(
             pi_plugin_openai::OpenAiCompatiblePlugin::new(
                 pi_plugin_openai::OpenAiCompatibleConfig::without_api_key(
                     "https://example.invalid/v1",
@@ -933,7 +945,6 @@ async fn resumed_app_restores_all_entry_usage_and_unknown_compacted_context() {
         )
         .agent_options(pi_agent::AgentOptions {
             provider_id: ProviderId::new("openai-compatible"),
-            cwd: directory.path().to_path_buf(),
             ..pi_agent::AgentOptions::default()
         })
         .system_prompt(pi_runtime::SystemPrompt::Final("test".to_string()))
@@ -976,7 +987,7 @@ async fn model_command_opens_models_from_the_active_runtime_registry() {
     )
     .unwrap();
     let runtime = pi_runtime::PiRuntime::builder()
-        .provider_plugin(
+        .provider(
             pi_plugin_models::ModelsPlugin::load(pi_plugin_models::ModelsPluginOptions::new(
                 &models_path,
             ))
@@ -985,7 +996,6 @@ async fn model_command_opens_models_from_the_active_runtime_registry() {
         .agent_options(pi_agent::AgentOptions {
             provider_id: ProviderId::new("custom"),
             model_id: ModelId::new("alpha"),
-            cwd: directory.path().to_path_buf(),
             ..pi_agent::AgentOptions::default()
         })
         .system_prompt(pi_runtime::SystemPrompt::Final("test".to_string()))
@@ -1028,7 +1038,11 @@ fn resume_catalog_discovers_session_information_for_the_current_cwd() {
     let current_path = sessions.join("current.jsonl");
     let current = pi_session::SessionStore::create(
         &current_path,
-        pi_session::SessionHeader::new("current", &cwd),
+        pi_coding::SessionHeaderWorkspaceExt::with_cwd(
+            pi_session::SessionHeader::new("current"),
+            &cwd,
+        )
+        .unwrap(),
     )
     .unwrap();
     current
@@ -1041,7 +1055,11 @@ fn resume_catalog_discovers_session_information_for_the_current_cwd() {
     let previous_path = sessions.join("previous.jsonl");
     let previous = pi_session::SessionStore::create(
         &previous_path,
-        pi_session::SessionHeader::new("previous", &cwd),
+        pi_coding::SessionHeaderWorkspaceExt::with_cwd(
+            pi_session::SessionHeader::new("previous"),
+            &cwd,
+        )
+        .unwrap(),
     )
     .unwrap();
     previous
@@ -1056,7 +1074,11 @@ fn resume_catalog_discovers_session_information_for_the_current_cwd() {
 
     pi_session::SessionStore::create(
         sessions.join("other.jsonl"),
-        pi_session::SessionHeader::new("other", &other_cwd),
+        pi_coding::SessionHeaderWorkspaceExt::with_cwd(
+            pi_session::SessionHeader::new("other"),
+            &other_cwd,
+        )
+        .unwrap(),
     )
     .unwrap();
 
@@ -1075,6 +1097,64 @@ fn resume_catalog_discovers_session_information_for_the_current_cwd() {
 }
 
 #[test]
+fn resume_session_catalog_isolates_same_cwd_workspace_presets_and_shows_all_on_toggle() {
+    use crate::tui::session_catalog::discover_session_choices_for_workspace;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(temp.path()).unwrap();
+    let cwd = root.join("repo");
+    let sessions = root.join("agent/sessions");
+    let review_dir = sessions.join("--workspace-review--");
+    let impl_dir = sessions.join("--workspace-impl--");
+    let cwd_dir = sessions.join("--plain-repo--");
+    for dir in [&cwd, &review_dir, &impl_dir, &cwd_dir] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+
+    let review_path = review_dir.join("review.jsonl");
+    let impl_path = impl_dir.join("impl.jsonl");
+    let plain_path = cwd_dir.join("plain.jsonl");
+
+    let write_session = |path: &PathBuf, id: &str, preset: Option<&str>| {
+        let mut header = pi_coding::SessionHeaderWorkspaceExt::with_cwd(
+            pi_session::SessionHeader::new(id),
+            &cwd,
+        )
+        .unwrap();
+        if let Some(preset) = preset {
+            let encoded = std::sync::Arc::from(
+                serde_json::value::to_raw_value(&serde_json::json!(preset)).unwrap(),
+            );
+            header
+                .set_metadata_field("pi-rs.workspace-preset", Some(encoded))
+                .unwrap();
+        }
+        drop(pi_session::SessionStore::create(path, header).unwrap());
+    };
+    write_session(&review_path, "s-review", Some("review"));
+    write_session(&impl_path, "s-impl", Some("impl"));
+    write_session(&plain_path, "s-plain", None);
+
+    let review_only =
+        discover_session_choices_for_workspace(&review_path, &cwd, Some("review"), false);
+    assert_eq!(review_only.len(), 1);
+    assert_eq!(review_only[0].id, "s-review");
+    assert_eq!(review_only[0].workspace_preset.as_deref(), Some("review"));
+
+    let impl_only = discover_session_choices_for_workspace(&impl_path, &cwd, Some("impl"), false);
+    assert_eq!(impl_only.len(), 1);
+    assert_eq!(impl_only[0].id, "s-impl");
+
+    let plain_only = discover_session_choices_for_workspace(&plain_path, &cwd, None, false);
+    assert_eq!(plain_only.len(), 1);
+    assert_eq!(plain_only[0].id, "s-plain");
+    assert_eq!(plain_only[0].workspace_preset, None);
+
+    let all = discover_session_choices_for_workspace(&review_path, &cwd, Some("review"), true);
+    assert_eq!(all.len(), 3);
+}
+
+#[test]
 fn resume_command_lists_filters_and_applies_session_information() {
     let mut app = demo_app();
     app.session_choices = vec![
@@ -1083,6 +1163,7 @@ fn resume_command_lists_filters_and_applies_session_information() {
             id: "resume-polish".to_string(),
             parent_session_id: None,
             cwd: PathBuf::from("/workspace/project"),
+            workspace_preset: None,
             name: Some("Resume polish".to_string()),
             first_message: "Improve the session picker".to_string(),
             message_count: 12,
@@ -1094,6 +1175,7 @@ fn resume_command_lists_filters_and_applies_session_information() {
             id: "older".to_string(),
             parent_session_id: None,
             cwd: PathBuf::from("/workspace/project"),
+            workspace_preset: None,
             name: None,
             first_message: "Older conversation".to_string(),
             message_count: 4,
@@ -1227,15 +1309,14 @@ async fn pi_hotkeys_theme_preview_and_settings_picker_persist_and_revert_cleanly
     std::fs::create_dir_all(&cwd).unwrap();
 
     let sessions = pi_session::MultiSessionManager::new(
-        |request: pi_session::SessionGenerationRequest| async move {
+        |_request: pi_session::SessionGenerationRequest| async move {
             let runtime = pi_runtime::PiRuntime::builder()
-                .provider_plugin(pi_test_support::ScriptedProviderPlugin::scripted(
+                .provider(pi_test_support::ScriptedProviderPlugin::scripted(
                     std::iter::empty::<pi_test_support::ScriptedTurn>(),
                 ))
                 .agent_options(pi_agent::AgentOptions {
                     provider_id: ProviderId::new("scripted"),
                     model_id: ModelId::new("test"),
-                    cwd: request.cwd,
                     ..pi_agent::AgentOptions::default()
                 })
                 .system_prompt(pi_runtime::SystemPrompt::Final("test".into()))
@@ -1247,10 +1328,13 @@ async fn pi_hotkeys_theme_preview_and_settings_picker_persist_and_revert_cleanly
         },
     );
     let session_handle = sessions
-        .create_session(pi_session::CreateSessionOptions::new(
-            &cwd,
-            cwd.join("session.jsonl"),
-        ))
+        .create_session(
+            pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
+                pi_session::CreateSessionOptions::jsonl(cwd.join("session.jsonl")),
+                &cwd,
+            )
+            .unwrap(),
+        )
         .await
         .unwrap();
     let session = session_handle.current();
@@ -1372,7 +1456,11 @@ fn resume_scanner_handles_multibyte_cjk_at_128_and_256_byte_boundaries() {
         let candidate_path = sessions.join(format!("cjk-{pad}.jsonl"));
         let store = pi_session::SessionStore::create(
             &candidate_path,
-            pi_session::SessionHeader::new(format!("cjk-{pad}"), &cwd),
+            pi_coding::SessionHeaderWorkspaceExt::with_cwd(
+                pi_session::SessionHeader::new(format!("cjk-{pad}")),
+                &cwd,
+            )
+            .unwrap(),
         )
         .unwrap();
         let prefix = "a".repeat(pad);
@@ -1520,15 +1608,14 @@ async fn execute_app_action_dispatches_model_thinking_and_tools_actions() {
     let plugin = Arc::new(pi_test_support::ScriptedProviderPlugin::scripted([
         pi_test_support::ScriptedTurn::Text("ok".into()),
     ]));
-    let sessions = MultiSessionManager::new(move |request: SessionGenerationRequest| {
+    let sessions = MultiSessionManager::new(move |_request: SessionGenerationRequest| {
         let plugin = plugin.clone();
         async move {
             let runtime = pi_runtime::PiRuntime::builder()
-                .provider_plugin_arc(plugin)
+                .provider_arc(plugin)
                 .agent_options(pi_agent::AgentOptions {
                     provider_id: ProviderId::new("scripted"),
                     model_id: ModelId::new("test"),
-                    cwd: request.cwd,
                     ..pi_agent::AgentOptions::default()
                 })
                 .system_prompt(pi_runtime::SystemPrompt::Final("test".into()))
@@ -1540,10 +1627,13 @@ async fn execute_app_action_dispatches_model_thinking_and_tools_actions() {
         }
     });
     let handle = sessions
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
-            directory.path().join("session.jsonl"),
-        ))
+        .create_session(
+            pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
+                pi_session::CreateSessionOptions::jsonl(directory.path().join("session.jsonl")),
+                directory.path(),
+            )
+            .unwrap(),
+        )
         .await
         .unwrap();
     let session = handle.current();

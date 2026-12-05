@@ -20,7 +20,6 @@ mod tests {
             SessionIdentity {
                 id: "root".to_string(),
                 path: PathBuf::from("session.jsonl"),
-                cwd: PathBuf::from("."),
                 parent_session_id: None,
             },
         );

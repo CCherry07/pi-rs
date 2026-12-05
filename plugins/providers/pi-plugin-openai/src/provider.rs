@@ -11,13 +11,15 @@ use pi_plugin::{
 };
 use pi_provider::{
     HttpTransport, ReqwestTransport, SseDecoder, TransportError, insert_header,
-    post_json_with_provider_hooks, read_error_response,
+    insert_openrouter_attribution_headers, is_openrouter_endpoint, post_json_with_provider_hooks,
+    read_error_response,
 };
 use pi_utils::time::unix_timestamp_ms as now_ms;
 
 use crate::config::{OpenAiCompatibleConfig, OpenAiConfig, validate_config};
 use crate::request::{
-    ResolvedOpenAiCompletionsCompat, affinity_headers, raw_payload_adapter, request_body,
+    ResolvedOpenAiCompletionsCompat, affinity_headers_with_env, raw_payload_adapter,
+    request_body_with_env,
 };
 use crate::stream::{ChunkState, consume_json};
 
@@ -45,14 +47,25 @@ impl OpenAiCompatibleProvider {
         completions_endpoint(&self.config.base_url)
     }
 
-    fn headers(&self, request: &ProviderRequest) -> BTreeMap<String, String> {
-        let mut headers = self.config.headers.clone();
+    fn headers(
+        &self,
+        request: &ProviderRequest,
+        env: &pi_core::Environment,
+        is_openrouter: bool,
+    ) -> BTreeMap<String, String> {
+        let mut headers = BTreeMap::new();
         insert_header(&mut headers, "Accept", "text/event-stream");
         insert_header(&mut headers, "Content-Type", "application/json");
         if let Some(key) = &self.config.api_key {
             insert_header(&mut headers, "Authorization", format!("Bearer {key}"));
         }
-        for (name, value) in affinity_headers(request) {
+        for (name, value) in &self.config.headers {
+            insert_header(&mut headers, name, value);
+        }
+        if is_openrouter {
+            insert_openrouter_attribution_headers(&mut headers);
+        }
+        for (name, value) in affinity_headers_with_env(request, Some(env)) {
             insert_header(&mut headers, name, value);
         }
         for (name, value) in &request.headers {
@@ -82,7 +95,19 @@ impl Provider for OpenAiCompatibleProvider {
         context: ProviderCallContext,
         signal: AbortSignal,
     ) -> Result<ProviderStream, ProviderError> {
-        let headers = self.headers(&request);
+        let base_url = request
+            .model_spec
+            .as_ref()
+            .and_then(|model| model.base_url.as_deref())
+            .unwrap_or(&self.config.base_url);
+        let effective_provider = request
+            .model_spec
+            .as_ref()
+            .map_or(self.config.provider_id.as_str(), |spec| {
+                spec.provider.as_str()
+            });
+        let is_openrouter = is_openrouter_endpoint(effective_provider, Some(base_url));
+        let headers = self.headers(&request, context.env(), is_openrouter);
         let grammar_properties = pi_provider::grammar_tool_input_properties(
             &request.tools,
             ResolvedOpenAiCompletionsCompat::for_request(&request).supports_open_ai_grammar_tools,
@@ -96,7 +121,9 @@ impl Provider for OpenAiCompatibleProvider {
             .and_then(|model| model.base_url.as_deref())
             .map(completions_endpoint)
             .unwrap_or_else(|| self.endpoint());
-        let body = request_body(&request)?;
+        let body = request_body_with_env(&request, Some(context.env()))?;
+        let model_spec = request.model_spec.clone();
+        let effective_provider_owned = effective_provider.to_string();
         let payload =
             raw_payload_adapter::build_request(serde_json::to_vec(&body).map_err(|error| {
                 ProviderError::Failure(format!("failed to encode OpenAI request: {error}"))
@@ -137,7 +164,9 @@ impl Provider for OpenAiCompatibleProvider {
                 metadata: ResponseMetadata::new(provider_id, model.clone(), API_NAME, now_ms()),
             });
             let mut decoder = SseDecoder::new();
-            let mut state = ChunkState::for_model(supports_finish_reason, &model).with_grammar(grammar_properties);
+            let mut state = ChunkState::for_model(supports_finish_reason, &model)
+                .with_grammar(grammar_properties)
+                .with_provider_context(&effective_provider_owned, is_openrouter, model_spec);
             loop {
                 let next = tokio::select! {
                     _ = signal.wait() => {
@@ -444,8 +473,11 @@ mod tests {
             headers: BTreeMap::from([("authorization".to_string(), "Bearer request".to_string())]),
             sampling_params: BTreeMap::new(),
             session_id: None,
+            service_tier: None,
+            thinking_display: None,
+            metadata_user_id: None,
         };
-        let headers = provider.headers(&request);
+        let headers = provider.headers(&request, &pi_core::Environment::empty(), false);
 
         assert_eq!(headers["authorization"], "Bearer request");
         assert!(!headers.contains_key("Authorization"));
@@ -473,7 +505,6 @@ mod tests {
         );
         let call_context = ProviderCallContext::new(
             3,
-            "/project",
             ProviderId::new("custom"),
             ModelId::new("model"),
             provider_plugins,
@@ -491,6 +522,9 @@ mod tests {
             headers: BTreeMap::new(),
             sampling_params: BTreeMap::new(),
             session_id: None,
+            service_tier: None,
+            thinking_display: None,
+            metadata_user_id: None,
         };
         let (_, signal) = pi_core::AbortHandle::new();
 
@@ -527,7 +561,6 @@ mod tests {
         .unwrap();
         let call_context = ProviderCallContext::new(
             1,
-            "/project",
             ProviderId::new("openai-compatible"),
             ModelId::new("model"),
             Arc::new(ProviderPluginDriver::new(Vec::new()).unwrap()),
@@ -545,6 +578,9 @@ mod tests {
             headers: BTreeMap::new(),
             sampling_params: BTreeMap::new(),
             session_id: None,
+            service_tier: None,
+            thinking_display: None,
+            metadata_user_id: None,
         };
         let (_, signal) = pi_core::AbortHandle::new();
 

@@ -82,21 +82,20 @@ async fn managed_with_turns(
     turns: Vec<ScriptedTurn>,
     shutdown: Option<Arc<Notify>>,
 ) -> (MultiSessionManager, PiSession) {
-    let manager = MultiSessionManager::new(move |request: SessionGenerationRequest| {
+    let manager = MultiSessionManager::new(move |_request: SessionGenerationRequest| {
         let bridge = bridge.clone();
         let turns = turns.clone();
         let shutdown = shutdown.clone();
         async move {
             let owner = Arc::new(Mutex::new(Weak::<AgentSession>::new()));
             let runtime = PiRuntime::builder()
-                .provider_plugin(ScriptedProviderPlugin::scripted(turns))
+                .provider(ScriptedProviderPlugin::scripted(turns))
                 .plugin(StartupBurst {
                     session: owner.clone(),
                     count: burst,
                     shutdown,
                 })
                 .agent_options(AgentOptions {
-                    cwd: request.cwd,
                     provider_id: "scripted".into(),
                     model_id: "test".into(),
                     ..Default::default()
@@ -112,7 +111,7 @@ async fn managed_with_turns(
             )
         }
     });
-    let options = CreateSessionOptions::new(cwd, cwd.join("memory.jsonl")).without_persistence();
+    let options = CreateSessionOptions::jsonl(cwd.join("memory.jsonl")).without_persistence();
     let session = manager.create_session(options).await.unwrap();
     (manager, session)
 }
@@ -146,12 +145,12 @@ async fn startup_hook_failure_is_published_once_before_later_hooks_continue() {
     let directory = tempfile::tempdir().unwrap();
     let (connection, _input, mut output) = connection(4096);
     let bridge = connection.ui_bridge();
-    let manager = MultiSessionManager::new(move |request: SessionGenerationRequest| {
+    let manager = MultiSessionManager::new(move |_request: SessionGenerationRequest| {
         let bridge = bridge.clone();
         async move {
             let owner = Arc::new(Mutex::new(Weak::<AgentSession>::new()));
             let runtime = PiRuntime::builder()
-                .provider_plugin(ScriptedProviderPlugin::scripted([]))
+                .provider(ScriptedProviderPlugin::scripted([]))
                 .plugin(Failing)
                 .plugin(StartupBurst {
                     session: owner.clone(),
@@ -159,7 +158,6 @@ async fn startup_hook_failure_is_published_once_before_later_hooks_continue() {
                     shutdown: None,
                 })
                 .agent_options(AgentOptions {
-                    cwd: request.cwd,
                     provider_id: "scripted".into(),
                     model_id: "test".into(),
                     ..Default::default()
@@ -175,8 +173,7 @@ async fn startup_hook_failure_is_published_once_before_later_hooks_continue() {
         }
     });
     let session = manager
-        .create_session(CreateSessionOptions::new(
-            directory.path(),
+        .create_session(CreateSessionOptions::jsonl(
             directory.path().join("memory.jsonl"),
         ))
         .await
@@ -778,7 +775,7 @@ async fn pending_ui_and_agent_writer_ack_retire_together_without_losing_the_old_
     let replacement_started = replaced.clone();
     let scripted = Arc::new(ScriptedProviderPlugin::scripted([]));
     let provider = scripted.provider();
-    let manager = MultiSessionManager::new(move |request: SessionGenerationRequest| {
+    let manager = MultiSessionManager::new(move |_request: SessionGenerationRequest| {
         let bridge = factory_bridge.clone();
         let answer = answer.clone();
         let starts = starts.clone();
@@ -788,21 +785,19 @@ async fn pending_ui_and_agent_writer_ack_retire_together_without_losing_the_old_
             let context = Arc::new(
                 pi_session::PiPluginContext::new(
                     pi_plugin::PresentationMode::Rpc,
-                    false,
                     pi_session::PluginContextBinding::new(),
                 )
                 .with_ui_bridge(bridge.clone()),
             );
             let runtime = PiRuntime::builder()
                 .plugin_context(context.clone())
-                .provider_plugin_arc(scripted)
+                .provider_arc(scripted)
                 .plugin(BackgroundQuestion {
                     starts,
                     replaced,
                     answer,
                 })
                 .agent_options(AgentOptions {
-                    cwd: request.cwd,
                     provider_id: "scripted".into(),
                     model_id: "test".into(),
                     ..Default::default()
@@ -818,8 +813,7 @@ async fn pending_ui_and_agent_writer_ack_retire_together_without_losing_the_old_
         }
     });
     let options =
-        CreateSessionOptions::new(directory.path(), directory.path().join("memory.jsonl"))
-            .without_persistence();
+        CreateSessionOptions::jsonl(directory.path().join("memory.jsonl")).without_persistence();
     let session = manager.create_session(options).await.unwrap();
     let old = session.current();
     let mut native = old.subscribe();
@@ -921,14 +915,12 @@ async fn pending_ui_and_agent_writer_ack_retire_together_without_losing_the_old_
 
 #[tokio::test]
 async fn actual_writer_backpressure_stops_the_agent_and_output_disconnect_releases_it() {
-    let directory = tempfile::tempdir().unwrap();
     let (connection, _input, output) = connection(1);
     let scripted = ScriptedProviderPlugin::scripted([ScriptedTurn::Text("done".into())]);
     let provider = scripted.provider();
     let runtime = PiRuntime::builder()
-        .provider_plugin(scripted)
+        .provider(scripted)
         .agent_options(AgentOptions {
-            cwd: directory.path().to_path_buf(),
             provider_id: "scripted".into(),
             model_id: "test".into(),
             ..Default::default()

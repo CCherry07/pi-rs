@@ -12,7 +12,7 @@ use pi_session::{
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 
 fn manager(revision: Arc<AtomicUsize>, fail: Arc<AtomicBool>) -> MultiSessionManager {
-    MultiSessionManager::new(move |request: SessionGenerationRequest| {
+    MultiSessionManager::new(move |_request: SessionGenerationRequest| {
         let revision = revision.clone();
         let fail = fail.clone();
         async move {
@@ -21,13 +21,12 @@ fn manager(revision: Arc<AtomicUsize>, fail: Arc<AtomicBool>) -> MultiSessionMan
             }
             let baseline = revision.load(Ordering::SeqCst);
             let runtime = PiRuntime::builder()
-                .provider_plugin(ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
+                .provider(ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
                     format!("fresh revision {baseline}"),
                 )]))
                 .agent_options(AgentOptions {
                     provider_id: ProviderId::new("scripted"),
                     model_id: ModelId::new("test"),
-                    cwd: request.cwd,
                     ..AgentOptions::default()
                 })
                 .build()?;
@@ -48,7 +47,7 @@ async fn external_change_publishes_before_provider_submission_without_materializ
     let revision = Arc::new(AtomicUsize::new(0));
     let manager = manager(revision.clone(), Arc::new(AtomicBool::new(false)));
     let session = manager
-        .create_session(CreateSessionOptions::new(directory.path(), &path))
+        .create_session(CreateSessionOptions::jsonl(&path))
         .await
         .unwrap();
     let before = session.current();
@@ -73,7 +72,7 @@ async fn failed_freshness_preparation_preserves_old_generation_and_retries_witho
     let fail = Arc::new(AtomicBool::new(false));
     let manager = manager(revision.clone(), fail.clone());
     let session = manager
-        .create_session(CreateSessionOptions::new(directory.path(), &path))
+        .create_session(CreateSessionOptions::jsonl(&path))
         .await
         .unwrap();
     let before = session.current();

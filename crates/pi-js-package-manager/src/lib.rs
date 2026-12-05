@@ -157,6 +157,7 @@ pub struct PackageManager {
     settings_context: SettingsContext,
     user_settings: SettingsValues,
     project_settings: SettingsValues,
+    workspace_settings: SettingsValues,
 }
 
 impl PackageManager {
@@ -168,9 +169,20 @@ impl PackageManager {
     /// Uses a product-owned settings manager so discovery and management
     /// commands share its trust, recovery, and persistence behavior.
     pub fn with_settings(request: ResolveRequest, settings_manager: SettingsManager) -> Self {
+        let settings_context = SettingsContext::new(&request.cwd, request.project_trusted);
+        Self::with_settings_context(request, settings_manager, settings_context)
+    }
+
+    /// Uses an explicit [`SettingsContext`] (including any active workspace-preset overlay).
+    pub fn with_settings_context(
+        request: ResolveRequest,
+        settings_manager: SettingsManager,
+        mut settings_context: SettingsContext,
+    ) -> Self {
         let cwd = absolute_clean(&request.cwd, None);
         let agent_dir = absolute_clean(&request.agent_dir, Some(&cwd));
-        let settings_context = SettingsContext::new(&cwd, request.project_trusted);
+        settings_context.cwd = cwd.clone();
+        settings_context.project_trusted = request.project_trusted;
         let settings = settings_manager.load(&settings_context);
         Self {
             cwd,
@@ -183,6 +195,7 @@ impl PackageManager {
             settings_context,
             user_settings: settings.global().clone(),
             project_settings: settings.project().clone(),
+            workspace_settings: settings.workspace().clone(),
         }
     }
 
@@ -305,14 +318,13 @@ impl PackageManager {
         let mut extensions = Vec::new();
         let mut unresolved_package = false;
         for entry in &packages {
-            let shadowed_by_project_delta = entry.scope == SourceScope::User
-                && packages.iter().any(|candidate| {
-                    candidate.scope == SourceScope::Project
-                        && candidate.package.is_autoload_delta()
-                        && self.package_identity(candidate.package.source(), candidate.scope)
-                            == self.package_identity(entry.package.source(), entry.scope)
-                });
-            if shadowed_by_project_delta || !entry.package.may_enable_extensions() {
+            let shadowed_by_higher_delta = packages.iter().any(|candidate| {
+                candidate.scope.outweighs(entry.scope)
+                    && candidate.package.is_autoload_delta()
+                    && self.package_identity(candidate.package.source(), candidate.scope)
+                        == self.package_identity(entry.package.source(), entry.scope)
+            });
+            if shadowed_by_higher_delta || !entry.package.may_enable_extensions() {
                 continue;
             }
 
@@ -375,6 +387,13 @@ impl PackageManager {
 
     fn configured_packages(&self) -> Vec<ScopedPackage> {
         let mut packages = Vec::new();
+        packages.extend(
+            self.workspace_settings
+                .packages
+                .iter()
+                .cloned()
+                .map(|package| ScopedPackage::new(package, SourceScope::Workspace)),
+        );
         if self.project_trusted {
             packages.extend(
                 self.project_settings
@@ -396,6 +415,12 @@ impl PackageManager {
 
     fn configured_local_entries_require_javascript_host(&self) -> bool {
         let mut extensions = Vec::new();
+        self.resolve_local_entries(
+            &self.workspace_settings.extensions,
+            &mut extensions,
+            SourceScope::Workspace,
+            &self.cwd,
+        );
         if self.project_trusted {
             self.resolve_local_entries(
                 &self.project_settings.extensions,
@@ -738,6 +763,7 @@ impl PackageManager {
 
     fn settings_for_scope(&self, scope: SourceScope) -> &SettingsValues {
         match scope {
+            SourceScope::Workspace => &self.workspace_settings,
             SourceScope::User | SourceScope::Temporary => &self.user_settings,
             SourceScope::Project => &self.project_settings,
         }
@@ -752,7 +778,9 @@ impl PackageManager {
             return Err(PackageManagerError::ProjectNotTrusted);
         }
         let settings_scope = match scope {
-            SourceScope::User | SourceScope::Temporary => SettingsScope::Global,
+            SourceScope::Workspace | SourceScope::User | SourceScope::Temporary => {
+                SettingsScope::Global
+            }
             SourceScope::Project => SettingsScope::Project,
         };
         let settings = self.settings_manager.replace_packages(
@@ -762,6 +790,7 @@ impl PackageManager {
         )?;
         self.user_settings = settings.global().clone();
         self.project_settings = settings.project().clone();
+        self.workspace_settings = settings.workspace().clone();
         Ok(())
     }
 
@@ -774,6 +803,14 @@ impl PackageManager {
         self.resolve_package_sources(&packages, &mut extensions, &mut resources, false)
             .await?;
 
+        if self.discover_extensions {
+            self.resolve_local_entries(
+                &self.workspace_settings.extensions,
+                &mut extensions,
+                SourceScope::Workspace,
+                &self.cwd,
+            );
+        }
         if self.discover_extensions && self.project_trusted {
             self.resolve_local_entries(
                 &self.project_settings.extensions,
@@ -897,12 +934,9 @@ impl PackageManager {
             let identity = self.package_identity(entry.package.source(), entry.scope);
             if let Some(index) = identities.iter().position(|seen| seen == &identity) {
                 let existing = &result[index];
-                if existing.scope == SourceScope::Project
-                    && entry.scope == SourceScope::User
-                    && existing.package.is_autoload_delta()
-                {
+                if existing.scope.outweighs(entry.scope) && existing.package.is_autoload_delta() {
                     result.push(entry);
-                } else if entry.scope == SourceScope::Project {
+                } else if existing.scope == entry.scope || entry.scope.outweighs(existing.scope) {
                     result[index] = entry;
                 }
             } else {
@@ -992,20 +1026,23 @@ impl PackageManager {
         entry: &ScopedPackage,
         sources: &[ScopedPackage],
     ) -> Option<DeltaBase> {
-        if entry.scope != SourceScope::Project || !entry.package.is_autoload_delta() {
+        if !matches!(entry.scope, SourceScope::Workspace | SourceScope::Project)
+            || !entry.package.is_autoload_delta()
+        {
             return None;
         }
-        let identity = self.package_identity(entry.package.source(), SourceScope::Project);
+        let identity = self.package_identity(entry.package.source(), entry.scope);
         sources
             .iter()
             .find(|candidate| {
-                candidate.scope == SourceScope::User
-                    && self.package_identity(candidate.package.source(), SourceScope::User)
+                entry.scope.outweighs(candidate.scope)
+                    && !candidate.package.is_autoload_delta()
+                    && self.package_identity(candidate.package.source(), candidate.scope)
                         == identity
             })
             .map(|candidate| DeltaBase {
                 source: candidate.package.source().to_string(),
-                scope: SourceScope::User,
+                scope: candidate.scope,
             })
     }
 
@@ -1022,6 +1059,7 @@ impl PackageManager {
 
     fn base_directory(&self, scope: SourceScope) -> PathBuf {
         match scope {
+            SourceScope::Workspace => self.cwd.clone(),
             SourceScope::Project => self.cwd.join(CONFIG_DIRECTORY),
             SourceScope::User => self.agent_dir.clone(),
             SourceScope::Temporary => self.cwd.clone(),
@@ -1030,9 +1068,14 @@ impl PackageManager {
 
     fn npm_command(&self) -> Result<(&str, &[String]), PackageManagerError> {
         let configured = self
-            .project_settings
+            .workspace_settings
             .npm_command
             .as_ref()
+            .or_else(|| {
+                self.project_trusted
+                    .then_some(self.project_settings.npm_command.as_ref())
+                    .flatten()
+            })
             .or(self.user_settings.npm_command.as_ref());
         match configured {
             Some(command) => command
@@ -1064,7 +1107,7 @@ impl PackageManager {
         match scope {
             SourceScope::Temporary => self.temporary_directory("npm", ""),
             SourceScope::Project => Ok(self.cwd.join(CONFIG_DIRECTORY).join("npm")),
-            SourceScope::User => Ok(self.agent_dir.join("npm")),
+            SourceScope::Workspace | SourceScope::User => Ok(self.agent_dir.join("npm")),
         }
     }
 
@@ -1387,7 +1430,7 @@ impl PackageManager {
         }
         let root = match scope {
             SourceScope::Project => self.cwd.join(CONFIG_DIRECTORY).join("git"),
-            SourceScope::User => self.agent_dir.join("git"),
+            SourceScope::Workspace | SourceScope::User => self.agent_dir.join("git"),
             SourceScope::Temporary => return Ok(()),
         };
         prune_empty_parents(&target, &root);
@@ -1398,8 +1441,9 @@ impl PackageManager {
         if !target.join("package.json").exists() {
             return Ok(());
         }
-        let configured =
-            self.project_settings.npm_command.is_some() || self.user_settings.npm_command.is_some();
+        let configured = self.workspace_settings.npm_command.is_some()
+            || (self.project_trusted && self.project_settings.npm_command.is_some())
+            || self.user_settings.npm_command.is_some();
         let arguments = if configured {
             vec!["install".to_string()]
         } else {
@@ -1579,9 +1623,22 @@ struct PiManifest {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SourceScope {
+    Workspace,
     Project,
     User,
     Temporary,
+}
+
+impl SourceScope {
+    fn outweighs(self, other: Self) -> bool {
+        let rank = |scope| match scope {
+            Self::Workspace => 3u8,
+            Self::Project => 2u8,
+            Self::User => 1u8,
+            Self::Temporary => 0u8,
+        };
+        rank(self) > rank(other)
+    }
 }
 
 impl From<PackageScope> for SourceScope {
@@ -1597,7 +1654,7 @@ impl From<SourceScope> for PackageScope {
     fn from(scope: SourceScope) -> Self {
         match scope {
             SourceScope::Project => Self::Project,
-            SourceScope::User | SourceScope::Temporary => Self::User,
+            SourceScope::Workspace | SourceScope::User | SourceScope::Temporary => Self::User,
         }
     }
 }
@@ -1645,12 +1702,12 @@ impl ExtensionMetadata {
 
     fn rank(&self) -> u8 {
         if self.origin == ExtensionOrigin::Package {
-            return 4;
+            return 6;
         }
-        let scope = if self.scope == SourceScope::Project {
-            0
-        } else {
-            2
+        let scope = match self.scope {
+            SourceScope::Workspace => 0,
+            SourceScope::Project => 2,
+            SourceScope::User | SourceScope::Temporary => 4,
         };
         scope + u8::from(self.source != "local")
     }

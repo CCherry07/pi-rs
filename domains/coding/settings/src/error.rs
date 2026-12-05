@@ -24,6 +24,8 @@ pub struct SettingsDiagnostic {
 pub enum SettingsError {
     #[error("project is not trusted; refusing to write project settings")]
     ProjectNotTrusted,
+    #[error("workspace preset settings in workspaces.json are read-only")]
+    WorkspaceReadOnly,
     #[error("cannot {operation} settings {path}: {source}")]
     Io {
         operation: &'static str,

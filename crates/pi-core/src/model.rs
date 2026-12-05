@@ -41,6 +41,8 @@ pub struct ModelCost {
     pub output: f64,
     pub cache_read: f64,
     pub cache_write: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_output: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tiers: Vec<ModelCostTier>,
 }
@@ -78,9 +80,16 @@ impl ModelCost {
         );
         let long_cache_write = usage.cache_write_1h.unwrap_or(0).min(usage.cache_write);
         let short_cache_write = usage.cache_write.saturating_sub(long_cache_write);
+        let image_tokens = match self.image_output {
+            Some(_) => usage.output.min(usage.image_output.unwrap_or(usage.output)),
+            None => 0,
+        };
+        let text_output_tokens = usage.output.saturating_sub(image_tokens);
         let per_million = 1_000_000.0;
         let input = input_rate * usage.input as f64 / per_million;
-        let output = output_rate * usage.output as f64 / per_million;
+        let output = (output_rate * text_output_tokens as f64
+            + self.image_output.unwrap_or(0.0) * image_tokens as f64)
+            / per_million;
         let cache_read = cache_read_rate * usage.cache_read as f64 / per_million;
         let cache_write = (cache_write_rate * short_cache_write as f64
             + input_rate * 2.0 * long_cache_write as f64)
@@ -282,6 +291,7 @@ mod cost_tests {
             output: 2.0,
             cache_read: 0.25,
             cache_write: 1.25,
+            image_output: None,
             tiers: vec![
                 ModelCostTier {
                     input_tokens_above: 100,
@@ -371,6 +381,23 @@ mod cost_tests {
         assert_eq!(calculated.cache_read, 0.000_04);
         assert_eq!(calculated.cache_write, 0.000_612_5);
         assert_eq!(calculated.total, 0.001_272_5);
+    }
+
+    #[test]
+    fn image_output_pricing_splits_image_and_text_tokens_with_full_output_fallback() {
+        let mut model_cost = cost();
+        model_cost.image_output = Some(10.0);
+        let split = model_cost.calculate(&Usage {
+            output: 100,
+            image_output: Some(30),
+            ..Usage::default()
+        });
+        assert!((split.output - (70.0 * 2.0 + 30.0 * 10.0) / 1_000_000.0).abs() < 1e-12);
+        let unsplit = model_cost.calculate(&Usage {
+            output: 100,
+            ..Usage::default()
+        });
+        assert!((unsplit.output - (100.0 * 10.0) / 1_000_000.0).abs() < 1e-12);
     }
 
     #[test]

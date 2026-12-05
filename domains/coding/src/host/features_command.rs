@@ -106,7 +106,11 @@ impl FeaturesPlugin {
         }
         let scope = match requested_scope {
             Some(scope) => scope,
-            None if !self.settings_context.project_trusted => SettingsScope::Global,
+            None if !self.settings_context.project_trusted
+                || self.settings_context.workspace_overlay.is_some() =>
+            {
+                SettingsScope::Global
+            }
             None => {
                 let selected = tokio::select! {
                     selected = context.ui.select("Features — save scope", vec![
@@ -127,18 +131,35 @@ impl FeaturesPlugin {
                 snapshot.global().features,
                 self.settings.agent_dir().join("settings.json"),
             ),
-            SettingsScope::Project => (
-                snapshot.effective().features,
-                self.settings_context.cwd.join(".pi/settings.json"),
-            ),
+            SettingsScope::Project | SettingsScope::Workspace => {
+                let project_snapshot = self.settings.load(&SettingsContext::new(
+                    &self.settings_context.cwd,
+                    self.settings_context.project_trusted,
+                ));
+                (
+                    project_snapshot.effective().features,
+                    self.settings_context.cwd.join(".pi/settings.json"),
+                )
+            }
         };
-        let project_overrides = scope == SettingsScope::Global
-            && snapshot
-                .raw_project()
-                .get("features")
-                .and_then(serde_json::Value::as_object)
-                .is_some_and(|fields| !fields.is_empty());
-        let editor = FeaturesEditor::new(selection, self.allowed, scope, project_overrides);
+        let higher_overrides = match scope {
+            SettingsScope::Global => {
+                snapshot
+                    .raw_project()
+                    .get("features")
+                    .and_then(serde_json::Value::as_object)
+                    .is_some_and(|fields| !fields.is_empty())
+                    || snapshot
+                        .raw_workspace()
+                        .get("features")
+                        .and_then(serde_json::Value::as_object)
+                        .is_some_and(|fields| !fields.is_empty())
+            }
+            SettingsScope::Project | SettingsScope::Workspace => {
+                self.settings_context.workspace_overlay.is_some()
+            }
+        };
+        let editor = FeaturesEditor::new(selection, self.allowed, scope, higher_overrides);
         let Some(patch) = context.ui.custom(editor, context.signal().clone()).await? else {
             return Ok(CommandOutcome::Handled);
         };
@@ -176,8 +197,21 @@ impl FeaturesPlugin {
             format!(
                 "Features saved to {} and reloaded{}",
                 path.display(),
-                if project_overrides {
-                    "; project feature overrides still apply"
+                if higher_overrides {
+                    if scope == SettingsScope::Global {
+                        if snapshot
+                            .raw_project()
+                            .get("features")
+                            .and_then(serde_json::Value::as_object)
+                            .is_some_and(|fields| !fields.is_empty())
+                        {
+                            "; project feature overrides still apply"
+                        } else {
+                            "; workspace feature overrides still apply"
+                        }
+                    } else {
+                        "; project settings are not merged while a workspace preset is active"
+                    }
                 } else {
                     ""
                 }
@@ -187,7 +221,7 @@ impl FeaturesPlugin {
     }
 }
 
-const LABELS: [&str; 7] = [
+const LABELS: [&str; 8] = [
     "Memory — persistent recall and session search",
     "Subagents — delegate work to other agents",
     "Schedule — run tasks at scheduled times",
@@ -195,12 +229,13 @@ const LABELS: [&str; 7] = [
     "Prompt templates — reusable prompt commands",
     "Session transfer — export, import and share",
     "Hashline — edit with validated line anchors",
+    "Tidy — rounded transparent frames, tool folding & bash highlight",
 ];
 
 struct FeaturesEditor {
-    initial: [bool; 7],
-    selected: [bool; 7],
-    allowed: [bool; 7],
+    initial: [bool; 8],
+    selected: [bool; 8],
+    allowed: [bool; 8],
     focused: usize,
     scope: SettingsScope,
     project_overrides: bool,
@@ -221,6 +256,7 @@ impl FeaturesEditor {
             settings.prompt_templates,
             settings.session_transfer,
             settings.hashline,
+            settings.tidy,
         ];
         Self {
             initial,
@@ -233,6 +269,7 @@ impl FeaturesEditor {
                 allowed.prompt_templates,
                 allowed.session_transfer,
                 allowed.hashline,
+                allowed.tidy,
             ],
             focused: 0,
             scope,
@@ -253,6 +290,7 @@ impl FeaturesEditor {
             prompt_templates: changed(4),
             session_transfer: changed(5),
             hashline: changed(6),
+            tidy: changed(7),
         }
     }
 }
@@ -282,10 +320,13 @@ impl UiComponent for FeaturesEditor {
             .collect::<Vec<_>>();
         let description = match self.scope {
             SettingsScope::Global if self.project_overrides => {
-                "Choose global defaults. This project's overrides still apply."
+                "Choose global defaults. Project or workspace overrides still apply."
             }
             SettingsScope::Global => "Choose global defaults for optional capabilities.",
-            SettingsScope::Project => {
+            SettingsScope::Project | SettingsScope::Workspace if self.project_overrides => {
+                "Choose this project's capabilities. Project settings are ignored while a workspace preset is active."
+            }
+            SettingsScope::Project | SettingsScope::Workspace => {
                 "Choose this project's capabilities. Unset flags inherit global defaults."
             }
         };

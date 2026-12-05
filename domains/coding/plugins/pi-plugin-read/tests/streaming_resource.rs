@@ -6,7 +6,7 @@ use std::{
 };
 
 use pi_core::{AbortHandle, ContentBlock, ToolCallId};
-use pi_plugin::{Tool, ToolContext, ToolUpdateSink};
+use pi_plugin::{Tool, ToolUpdateSink};
 use pi_plugin_read::ReadTool;
 use serde_json::json;
 
@@ -131,7 +131,7 @@ fn reads_sparse_200mb_single_line_in_a_memory_capped_child() {
         let (updates, _) = ToolUpdateSink::channel();
         ReadTool
             .execute(
-                ToolContext::standalone(directory.path().to_path_buf(), signal),
+                pi_tool_support::standalone_tool_context(directory.path(), signal),
                 ToolCallId::new("resource"),
                 std::sync::Arc::from(
                     serde_json::value::to_raw_value(&json!({"path":"big.log"}))

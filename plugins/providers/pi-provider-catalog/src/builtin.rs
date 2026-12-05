@@ -60,7 +60,7 @@ impl ProviderPluginSink for PiRuntimeBuilder {
         F: Fn() -> P + Send + Sync + 'static,
         P: ProviderPlugin + 'static,
     {
-        self.provider_plugin_factory(factory)
+        self.provider_factory(factory)
     }
 
     fn try_register_provider<F, P, E>(self, factory: F) -> Self
@@ -69,7 +69,7 @@ impl ProviderPluginSink for PiRuntimeBuilder {
         P: ProviderPlugin + 'static,
         E: std::fmt::Display,
     {
-        self.try_provider_plugin_factory(factory)
+        self.try_provider(factory)
     }
 }
 

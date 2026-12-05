@@ -35,8 +35,10 @@ pub enum ExtensionContextQuery {
     ProviderDisplayName { provider: String },
     IsUsingOAuth { provider: String },
     ThinkingLevel,
+    AvailableThinkingLevels,
     IsIdle,
     HasPendingMessages,
+    PendingMessages,
     ContextUsage,
     SystemPrompt,
     SystemPromptOptions,
@@ -209,14 +211,15 @@ pub fn execute_context_query(
         ExtensionContextQuery::Mode => value(access.mode()?),
         ExtensionContextQuery::HasUi => value(access.has_ui()?),
         ExtensionContextQuery::UiSnapshot => value(access.ui_surface_snapshot()?),
-        ExtensionContextQuery::Cwd => value(access.cwd()?),
-        ExtensionContextQuery::Workspace => value(
-            context
-                .workspace()
-                .map(|workspace| workspace.spec().clone())
-                .unwrap_or(pi_core::WorkspaceSpec::from_cwd(access.cwd()?)),
-        ),
-        ExtensionContextQuery::IsProjectTrusted => value(access.is_project_trusted()?),
+        ExtensionContextQuery::Cwd => Ok(Value::String(crate::projection::env_cwd_string(
+            context.env(),
+        ))),
+        ExtensionContextQuery::Workspace => {
+            Ok(crate::projection::env_workspace_value(context.env()))
+        }
+        ExtensionContextQuery::IsProjectTrusted => Ok(Value::Bool(
+            crate::projection::env_project_trusted(context.env()),
+        )),
         ExtensionContextQuery::Model => value(access.model()?),
         ExtensionContextQuery::ScopedModels => value(access.scoped_models()?),
         ExtensionContextQuery::Models => value(access.models()?),
@@ -228,8 +231,29 @@ pub fn execute_context_query(
             value(access.is_using_oauth(&ProviderId::new(provider))?)
         }
         ExtensionContextQuery::ThinkingLevel => value(access.thinking_level()?),
+        ExtensionContextQuery::AvailableThinkingLevels => {
+            let levels = match access.model()? {
+                Some(model) => model.supported_thinking_levels(),
+                None => vec![
+                    ThinkingLevel::Off,
+                    ThinkingLevel::Minimal,
+                    ThinkingLevel::Low,
+                    ThinkingLevel::Medium,
+                    ThinkingLevel::High,
+                    ThinkingLevel::XHigh,
+                ],
+            };
+            value(levels)
+        }
         ExtensionContextQuery::IsIdle => value(access.is_idle()?),
         ExtensionContextQuery::HasPendingMessages => value(access.has_pending_messages()?),
+        ExtensionContextQuery::PendingMessages => {
+            let (steering, follow_up) = access.pending_messages()?;
+            Ok(json!({
+                "steering": steering,
+                "followUp": follow_up,
+            }))
+        }
         ExtensionContextQuery::ContextUsage => value(access.context_usage()?),
         ExtensionContextQuery::SystemPrompt => value(access.system_prompt()?),
         ExtensionContextQuery::SystemPromptOptions => {
@@ -238,7 +262,9 @@ pub fn execute_context_query(
         ExtensionContextQuery::RenderSystemPrompt { options } => {
             value(access.render_system_prompt(value_raw(&options)?)?)
         }
-        ExtensionContextQuery::SessionCwd => value(access.session_cwd()?),
+        ExtensionContextQuery::SessionCwd => Ok(Value::String(
+            crate::projection::header_cwd_string(&access.session_header()?),
+        )),
         ExtensionContextQuery::SessionDir => value(access.session_dir()?),
         ExtensionContextQuery::SessionId => value(access.session_id()?),
         ExtensionContextQuery::SessionFile => value(access.session_file()?),
@@ -257,17 +283,31 @@ pub fn execute_context_query(
         ExtensionContextQuery::ActiveTools => value(access.active_tools()?),
         ExtensionContextQuery::AllTools => Ok(Value::Array(
             access
-                .all_tools()?
+                .all_tool_infos()?
                 .into_iter()
-                .map(|tool| {
-                    json!({
-                        "name": tool.name,
-                        "label": tool.label,
-                        "description": tool.description,
-                        "parameters": tool.parameters,
-                        "promptSnippet": tool.prompt_snippet,
-                        "promptGuidelines": tool.prompt_guidelines,
-                    })
+                .map(|info| {
+                    let mut object = serde_json::Map::from_iter([
+                        ("name".to_string(), json!(info.spec.name)),
+                        ("label".to_string(), json!(info.spec.label)),
+                        ("description".to_string(), json!(info.spec.description)),
+                        ("parameters".to_string(), json!(info.spec.parameters)),
+                        ("promptSnippet".to_string(), json!(info.spec.prompt_snippet)),
+                        (
+                            "promptGuidelines".to_string(),
+                            json!(info.spec.prompt_guidelines),
+                        ),
+                        (
+                            "exposure".to_string(),
+                            json!(match info.discovery.exposure {
+                                pi_plugin::ToolExposure::Direct => "direct",
+                                pi_plugin::ToolExposure::Deferred => "deferred",
+                            }),
+                        ),
+                    ]);
+                    if let Some(namespace) = info.discovery.namespace {
+                        object.insert("namespace".to_string(), json!(namespace));
+                    }
+                    Value::Object(object)
                 })
                 .collect(),
         )),
@@ -389,7 +429,13 @@ pub async fn execute_context_request(
         }
         ExtensionContextRequest::NewSession { parent_session } => replacement_output(
             access
-                .new_session(context.scope(), NewSessionOptions { parent_session })
+                .new_session(
+                    context.scope(),
+                    NewSessionOptions {
+                        parent_session,
+                        ..NewSessionOptions::default()
+                    },
+                )
                 .await?,
         ),
         ExtensionContextRequest::Fork { entry_id, position } => replacement_output(
@@ -761,6 +807,120 @@ mod tests {
             )
             .unwrap(),
             json!("json")
+        );
+    }
+
+    #[test]
+    fn context_queries_project_tool_exposure_available_thinking_levels_and_pending_messages() {
+        struct QueryFixture {
+            model: Option<pi_core::ModelSpec>,
+        }
+
+        impl ModelsContextAccess for QueryFixture {
+            fn model(&self) -> pi_plugin::PluginContextResult<Option<pi_core::ModelSpec>> {
+                Ok(self.model.clone())
+            }
+        }
+
+        #[async_trait]
+        impl SessionContextAccess for QueryFixture {
+            fn all_tool_infos(&self) -> pi_plugin::PluginContextResult<Vec<pi_plugin::ToolInfo>> {
+                Ok(vec![
+                    pi_plugin::ToolInfo {
+                        spec: pi_core::ToolSpec {
+                            name: "read".into(),
+                            label: "read".into(),
+                            description: "Read file".into(),
+                            parameters: crate::raw_from_value(&json!({"type":"object"})).unwrap(),
+                            output_schema: None,
+                            constrained_sampling: None,
+                            execution_mode: pi_core::ToolExecutionMode::Parallel,
+                            prompt_snippet: None,
+                            prompt_guidelines: Vec::new(),
+                        },
+                        discovery: pi_plugin::ToolDiscovery {
+                            origin: pi_plugin::ToolOrigin::Local,
+                            exposure: pi_plugin::ToolExposure::Direct,
+                            namespace: None,
+                        },
+                    },
+                    pi_plugin::ToolInfo {
+                        spec: pi_core::ToolSpec {
+                            name: "mcp__docs__search".into(),
+                            label: "mcp__docs__search".into(),
+                            description: "Search docs".into(),
+                            parameters: crate::raw_from_value(&json!({"type":"object"})).unwrap(),
+                            output_schema: None,
+                            constrained_sampling: None,
+                            execution_mode: pi_core::ToolExecutionMode::Parallel,
+                            prompt_snippet: None,
+                            prompt_guidelines: Vec::new(),
+                        },
+                        discovery: pi_plugin::ToolDiscovery {
+                            origin: pi_plugin::ToolOrigin::Mcp,
+                            exposure: pi_plugin::ToolExposure::Deferred,
+                            namespace: Some(pi_plugin::ToolNamespace {
+                                name: "mcp__docs".into(),
+                                aliases: Vec::new(),
+                                description: Some("Docs server".into()),
+                                instructions: None,
+                            }),
+                        },
+                    },
+                ])
+            }
+
+            fn pending_messages(
+                &self,
+            ) -> pi_plugin::PluginContextResult<(Vec<String>, Vec<String>)> {
+                Ok((
+                    vec!["steer-1".into()],
+                    vec!["follow-1".into(), "follow-2".into()],
+                ))
+            }
+        }
+
+        impl UiContextAccess for QueryFixture {}
+
+        let mut reasoning_model = pi_core::ModelSpec::new(
+            "anthropic",
+            "claude-sonnet-4-5",
+            "Claude Sonnet 4.5",
+            "anthropic-messages",
+        );
+        reasoning_model.reasoning = true;
+        reasoning_model
+            .thinking_level_map
+            .insert("xhigh".into(), Some("max".into()));
+
+        let epoch = PluginContextEpoch::new(Arc::new(QueryFixture {
+            model: Some(reasoning_model),
+        }));
+        let handle = epoch.handle(PluginContextScope::Command);
+
+        let tools = execute_context_query(&handle, ExtensionContextQuery::AllTools).unwrap();
+        assert_eq!(tools[0]["name"], "read");
+        assert_eq!(tools[0]["exposure"], "direct");
+        assert!(tools[0].get("namespace").is_none());
+        assert_eq!(tools[1]["name"], "mcp__docs__search");
+        assert_eq!(tools[1]["exposure"], "deferred");
+        assert_eq!(tools[1]["namespace"]["name"], "mcp__docs");
+
+        let levels =
+            execute_context_query(&handle, ExtensionContextQuery::AvailableThinkingLevels).unwrap();
+        assert_eq!(
+            levels,
+            json!(["off", "minimal", "low", "medium", "high", "xhigh"])
+        );
+
+        let pending =
+            execute_context_query(&handle, ExtensionContextQuery::PendingMessages).unwrap();
+        assert_eq!(
+            pending,
+            json!({
+                "steering": ["steer-1"],
+                "followUp": ["follow-1", "follow-2"],
+            })
         );
     }
 }

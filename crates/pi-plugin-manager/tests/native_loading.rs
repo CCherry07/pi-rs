@@ -91,7 +91,18 @@ expected_project_trusted = {}
     assert_eq!(descriptors[0].kind, NativePluginKind::Plugin);
     assert_eq!(descriptors[1].kind, NativePluginKind::Plugin);
     assert_eq!(descriptors[2].kind, NativePluginKind::Provider);
-    let plugin = plugins.plugin_factories()[0].create().unwrap().unwrap();
+    let default_context = pi_plugin::PrepareContext::new(
+        pi_core::Environment::builder()
+            .metadata("pi-rs.agent-dir", &agent_dir)
+            .unwrap()
+            .metadata("pi-rs.project-trusted", &false)
+            .unwrap()
+            .build(),
+    );
+    let plugin = plugins.plugin_factories()[0]
+        .create(&default_context)
+        .unwrap()
+        .unwrap();
     assert_eq!(plugin.id().as_str(), "native-fixture-agent");
     assert!(plugin.hook_interests().contains(AgentHook::Input));
     assert!(!plugin.hook_interests().contains(AgentHook::Context));
@@ -108,7 +119,6 @@ expected_project_trusted = {}
                 SessionIdentity {
                     id: "native-session".into(),
                     path: target.path().join("session.jsonl"),
-                    cwd: target.path().to_path_buf(),
                     parent_session_id: None,
                 },
             ),
@@ -122,12 +132,7 @@ expected_project_trusted = {}
     let (_, signal) = pi_core::AbortHandle::new();
     let patch = plugin
         .before_agent_start(
-            AgentPluginContext::unavailable_for_testing(
-                plugin.id(),
-                "native-run".into(),
-                target.path().to_path_buf(),
-                signal,
-            ),
+            AgentPluginContext::unavailable_for_testing(plugin.id(), "native-run".into(), signal),
             BeforeAgentStartEvent {
                 prompt_state: None,
                 system_prompt: String::new(),
@@ -142,7 +147,7 @@ expected_project_trusted = {}
     assert_eq!(patch.system_prompt.as_deref(), Some("started=true"));
     assert_eq!(
         plugins.provider_factories()[0]
-            .create()
+            .create(&default_context)
             .unwrap()
             .unwrap()
             .id()
@@ -151,7 +156,7 @@ expected_project_trusted = {}
     );
     assert_eq!(
         plugins.plugin_factories()[1]
-            .create()
+            .create(&default_context)
             .unwrap()
             .unwrap()
             .id()
@@ -160,7 +165,7 @@ expected_project_trusted = {}
     );
     assert_eq!(
         plugins.plugin_factories()[0]
-            .create()
+            .create(&default_context)
             .unwrap()
             .unwrap()
             .id()
@@ -168,19 +173,18 @@ expected_project_trusted = {}
         "native-fixture-agent"
     );
 
-    // Native preparation gets the candidate workspace, host profile and trust,
-    // even when the package and loader's original cwd are elsewhere.
+    // Native preparation gets the candidate workspace, host profile and trust via
+    // Environment metadata even when the package and loader's original cwd are elsewhere.
     let workspace_dir = target.path().join("workspace");
-    let workspace = pi_plugin::WorkspaceSpec::new(
-        vec![
-            pi_plugin::WorkspaceRoot::external("primary", "Primary", &workspace_dir),
-            pi_plugin::WorkspaceRoot::external("shared", "Shared", target.path().join("shared")),
-        ],
-        pi_plugin::WorkspaceRootId::new("primary"),
-        &workspace_dir,
-    )
-    .unwrap()
-    .snapshot();
+    let workspace_meta = serde_json::json!({
+        "schemaVersion": 1,
+        "executionDir": workspace_dir,
+        "primaryRootId": "primary",
+        "roots": [
+            {"id": "primary", "label": "Primary", "path": workspace_dir, "ownership": "external"},
+            {"id": "shared", "label": "Shared", "path": target.path().join("shared"), "ownership": "external"},
+        ]
+    });
     let session_package = target.path().join("session-package");
     std::fs::create_dir_all(&session_package).unwrap();
     std::fs::copy(
@@ -214,17 +218,28 @@ expected_project_trusted = "{}"
         options.project_trusted = project_trusted;
         options.explicit_paths.push(session_package.clone());
         let plugins = NativePluginLoader::new(options).discover().unwrap();
-        assert!(plugins.plugin_factories()[0].create().is_err());
+        let mismatched = pi_plugin::PrepareContext::default();
+        assert!(plugins.plugin_factories()[0].create(&mismatched).is_err());
+        let candidate_context = pi_plugin::PrepareContext::new(
+            pi_core::Environment::builder()
+                .metadata("pi-rs.workspace", &workspace_meta)
+                .unwrap()
+                .metadata("pi-rs.agent-dir", &agent_dir)
+                .unwrap()
+                .metadata("pi-rs.project-trusted", &project_trusted)
+                .unwrap()
+                .build(),
+        );
         for _ in 0..2 {
             assert!(
                 plugins.plugin_factories()[0]
-                    .create_in(&workspace)
+                    .create(&candidate_context)
                     .unwrap()
                     .is_some()
             );
             assert!(
                 plugins.provider_factories()[0]
-                    .create_in(&workspace)
+                    .create(&candidate_context)
                     .unwrap()
                     .is_some()
             );
@@ -256,7 +271,7 @@ expected_project_trusted = "{}"
     assert_eq!(second_build.descriptors()[0].kind, NativePluginKind::Plugin);
     assert_eq!(
         second_build.plugin_factories()[0]
-            .create()
+            .create(&pi_plugin::PrepareContext::default())
             .unwrap()
             .unwrap()
             .id()

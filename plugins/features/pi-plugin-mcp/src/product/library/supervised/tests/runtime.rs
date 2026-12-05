@@ -11,7 +11,6 @@ fn context(root: &Path) -> SessionPluginContext {
         SessionIdentity {
             id: "test".into(),
             path: root.join("session.jsonl"),
-            cwd: root.into(),
             parent_session_id: None,
         },
     )
@@ -90,14 +89,16 @@ async fn publication_precedes_failed_pending_direct_notice_and_shutdown_is_reaso
     );
 }
 
-async fn prompt(prepared: &PreparedMcpGeneration, root: &Path) -> pi_plugin::BeforeAgentStartPatch {
+async fn prompt(
+    prepared: &PreparedMcpGeneration,
+    _root: &Path,
+) -> pi_plugin::BeforeAgentStartPatch {
     prepared
         .plugin
         .before_agent_start(
             pi_plugin::AgentPluginContext::unavailable_for_testing(
                 "mcp".into(),
                 pi_core::RunId::next(),
-                root.into(),
                 pi_core::AbortHandle::new().1,
             ),
             pi_plugin::BeforeAgentStartEvent {

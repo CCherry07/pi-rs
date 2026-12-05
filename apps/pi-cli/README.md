@@ -210,10 +210,20 @@ per-tool editing UI or interactive live log viewer.
 ## Tool selection
 
 New sessions start with `read`, `bash`, `edit`, and `write`, in that order. Optional `grep`,
-`find`, `ls`, `powershell`, and `codemode` tools are registered for explicit selection.
-PowerShell execution requires Windows. Set `defaultTools` in settings.json or pass `--tools`
-to choose the active tools. MCP configuration may enable its codemode or tool-search entry point.
-Enabling the `hashline`, `memory`, `subagents`, or `schedule` feature adds that capability's tools.
+`find`, `ls`, `powershell`, `codemode`, and `tool_search` tools are registered in the ordinary
+built-in family for explicit selection. PowerShell execution requires Windows.
+
+- `defaultTools` in `settings.json` replaces only that ordinary built-in base selection (`[]`
+  selects no base tools).
+- Enabling the `hashline`, `memory`, `subagents`, or `schedule` feature independently appends that
+  capability's default tools in order, without duplicates. Naming a feature tool in `defaultTools`
+  neither activates a disabled feature nor reorders or excludes an enabled feature's tools.
+- On `/reload`, newly enabled feature tools and ordinary tools newly added to `defaultTools` become
+  active, disabled feature tools are removed, and existing in-session tool adjustments stay intact.
+- CLI flags take precedence for the run: `--tools <list>` selects exact active tools from the
+  registered tools (overriding both `defaultTools` and automatic feature/plugin additions without
+  registering disabled features), and `--no-tools` disables all tools. MCP configuration may still
+  enable its `codemode` or `tool_search` entry point when CLI tool overrides are not set.
 
 ```json
 {
@@ -373,6 +383,7 @@ Common commands:
 | `/session`                    | Show session details, usage, and the latest request’s estimated context breakdown                     |
 | `/reload`                     | Atomically rebuild plugins, models, resources, and session extensions |
 | `/features [global\|project]` | Select optional capabilities, save, and reload the current session    |
+| `/workspace [name\|list\|status]` | Inspect or interactively switch configured workspaces             |
 | `/mcp [action]`               | Inspect and transactionally manage configured MCP servers              |
 | `/trust`                      | Review or change trust for the current project                        |
 | `/copy`                       | Copy the last completed assistant response                            |
@@ -511,8 +522,13 @@ it replaces the active generation, so invalid configuration leaves the current s
 ## Sessions and context
 
 Sessions use the Pi v4 JSONL format. A new session exists in memory immediately, but its file is
-created only after the first assistant response completes. Quitting before that response, or using
-only shell shorthand, does not leave an empty resume entry.
+created only when conversation history is first persisted. Quitting before sending a prompt, or
+using only shell shorthand, does not leave an empty resume entry.
+
+By default, a new CLI session is stored at
+`<agent-dir>/sessions/<encoded-cwd>/<timestamp>_<session-id>.jsonl`. `--session <path>`,
+`--session-dir <dir>`, and the global `sessionDir` setting still override the default location.
+Existing files directly under `sessions/` remain discoverable in `/resume` without migration.
 
 Automation can select a stable project-scoped identity and display name at startup:
 
@@ -799,6 +815,10 @@ project and its ancestors using Pi-compatible precedence.
 ├── models.json
 ├── settings.json
 ├── trust.json
+├── workspaces.json
+├── schemas/
+│   ├── settings.schema.json
+│   └── workspaces.schema.json
 ├── SYSTEM.md
 ├── APPEND_SYSTEM.md
 ├── skills/
@@ -838,8 +858,9 @@ still respect project overrides. Saving reloads the current session; other open 
 their current capabilities. If reload fails, the selection stays saved and the current session
 remains active; fix the reported configuration error and run `/reload` to retry.
 
-You can also set `features` in `<agent-dir>/settings.json` (normally `~/.pi/agent/settings.json`) or the
-trusted project's `.pi/settings.json`:
+You can also set `features` in `<agent-dir>/settings.json` (normally `~/.pi/agent/settings.json`), the
+trusted project's `.pi/settings.json` (ordinary sessions), or a workspace preset's inline `settings`
+object in `<agent-dir>/workspaces.json` (active workspace presets skip `<cwd>/.pi/settings.json` and merge `Global < Workspace`):
 
 ```json
 {

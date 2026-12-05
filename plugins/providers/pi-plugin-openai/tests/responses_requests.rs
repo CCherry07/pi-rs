@@ -63,6 +63,9 @@ fn request(provider: &str, base_url: &str) -> ProviderRequest {
         headers: BTreeMap::new(),
         sampling_params: BTreeMap::new(),
         session_id: Some("session-123".into()),
+        service_tier: None,
+        thinking_display: None,
+        metadata_user_id: None,
     }
 }
 
@@ -75,7 +78,7 @@ async fn capture(key: &str, request: ProviderRequest) -> (BTreeMap<String, Strin
         transport.clone(),
     )
     .unwrap();
-    let context = ProviderCallContext::without_plugins("/", provider.id(), request.model.clone());
+    let context = ProviderCallContext::without_plugins(provider.id(), request.model.clone());
     let (_, signal) = AbortHandle::new();
     let _stream = provider.stream(request, context, signal).await.unwrap();
     let (url, headers, body) = transport.0.lock().unwrap().take().unwrap();
@@ -157,7 +160,7 @@ async fn request_cache_override_disables_completions_cache_and_affinity() {
         pi_plugin::CacheRetention::Long,
     ] {
         req.cache_retention = Some(retention);
-        let context = ProviderCallContext::without_plugins("/", provider.id(), req.model.clone());
+        let context = ProviderCallContext::without_plugins(provider.id(), req.model.clone());
         let _stream = provider
             .stream(req.clone(), context, AbortHandle::new().1)
             .await
@@ -226,7 +229,6 @@ async fn chatgpt_policy_precedes_explicit_sampling_and_provider_hooks() {
     .unwrap();
     let context = ProviderCallContext::new(
         1,
-        "/",
         "openai".into(),
         request.model.clone(),
         Arc::new(pi_plugin::ProviderPluginDriver::new(vec![Arc::new(PayloadHook)]).unwrap()),

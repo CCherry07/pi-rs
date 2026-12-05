@@ -76,7 +76,7 @@ fn main() -> BenchResult {
                 |fixture| -> BenchResult<_> {
                     Ok(fixture.store.fork(
                         fixture.directory.path().join("fork.jsonl"),
-                        SessionHeader::new("fork", fixture.directory.path()),
+                        SessionHeader::new("fork"),
                         &ForkOptions::Branch {
                             entry_id: Some(format!("message-{}", kept - 1)),
                             position: Some(ForkPosition::At),
@@ -190,7 +190,7 @@ fn main() -> BenchResult {
         let parent = target.path.parent().unwrap();
         std::fs::create_dir_all(parent)?;
         for index in 0..count {
-            let header = SessionHeader::new(format!("known-{index}"), directory.path());
+            let header = SessionHeader::new(format!("known-{index}"));
             let mut file = File::create(parent.join(format!("renamed-{index}.jsonl")))?;
             serde_json::to_writer(&mut file, &header)?;
             file.write_all(b"\n")?;
@@ -297,7 +297,7 @@ impl Seed {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("session.jsonl");
         let mut file = File::create(&path)?;
-        let mut header = SessionHeader::new("session-io", directory.path());
+        let mut header = SessionHeader::new("session-io");
         header.created_at = TIMESTAMP_MS;
         serde_json::to_writer(&mut file, &header)?;
         file.write_all(b"\n")?;
@@ -375,13 +375,10 @@ fn options() -> AgentSessionOptions {
     })
 }
 
-fn runtime(cwd: &Path) -> BenchResult<PiRuntime> {
+fn runtime(_cwd: &Path) -> BenchResult<PiRuntime> {
     let mut builder = PiRuntime::builder()
-        .agent_options(AgentOptions {
-            cwd: cwd.into(),
-            ..Default::default()
-        })
-        .provider_plugin(ScriptedProviderPlugin::scripted([
+        .agent_options(AgentOptions::default())
+        .provider(ScriptedProviderPlugin::scripted([
             ScriptedTurn::Text("warmup".into()),
             ScriptedTurn::Text("complete".into()),
         ]));

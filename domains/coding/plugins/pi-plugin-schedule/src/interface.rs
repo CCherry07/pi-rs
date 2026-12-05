@@ -6,6 +6,7 @@ use pi_plugin::{
     Command, CommandContext, CommandError, CommandOutcome, CommandSpec, IsolatedSessionOptions,
     NoticeLevel, SessionExecutionOrigin, Tool, ToolContext, ToolError, ToolUpdateSink,
 };
+use pi_workspace::CodingContextExt;
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 
@@ -233,14 +234,14 @@ impl Tool for ScheduleTool {
         } else {
             IsolatedSessionOptions::default()
         };
-        let result = manage(
-            self.options.clone(),
-            request,
-            selections,
-            context.workspace().spec().clone(),
-        )
-        .await
-        .map_err(|error| ToolError::Execution(error.to_string()))?;
+        let workspace = context
+            .require_workspace()
+            .map_err(|error| ToolError::Execution(error.to_string()))?
+            .spec()
+            .clone();
+        let result = manage(self.options.clone(), request, selections, workspace)
+            .await
+            .map_err(|error| ToolError::Execution(error.to_string()))?;
         let mut output =
             ToolResult::text(serde_json::to_string_pretty(&result).unwrap_or_default());
         output.details = Some(
@@ -298,14 +299,14 @@ impl Command for ScheduleCommand {
         } else {
             IsolatedSessionOptions::default()
         };
-        let result = manage(
-            self.options.clone(),
-            request,
-            selections,
-            context.workspace().spec().clone(),
-        )
-        .await
-        .map_err(|error| CommandError::Execution(error.to_string()))?;
+        let workspace = context
+            .require_workspace()
+            .map_err(|error| CommandError::Execution(error.to_string()))?
+            .spec()
+            .clone();
+        let result = manage(self.options.clone(), request, selections, workspace)
+            .await
+            .map_err(|error| CommandError::Execution(error.to_string()))?;
         context.ui.notify(
             NoticeLevel::Info,
             serde_json::to_string_pretty(&result).unwrap_or_default(),
@@ -359,7 +360,7 @@ async fn manage(
     options: ScheduleOptions,
     request: Request,
     selections: IsolatedSessionOptions,
-    workspace: pi_core::WorkspaceSpec,
+    workspace: pi_workspace::WorkspaceSpec,
 ) -> Result<Value> {
     tokio::task::spawn_blocking(move || {
         let store = options.store(request.scope)?;

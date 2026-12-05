@@ -90,7 +90,6 @@ impl SessionContextAccess for PiPluginContext {
 
         Ok(SessionSnapshot::new(
             document.header.id.clone(),
-            document.header.cwd.clone(),
             directory,
             file,
             document.name.clone(),
@@ -106,24 +105,17 @@ impl SessionContextAccess for PiPluginContext {
         ))
     }
 
-    fn cwd(&self) -> Result<PathBuf, PluginContextError> {
-        Ok(self.session()?.runtime().cwd().to_path_buf())
-    }
-
-    fn is_project_trusted(&self) -> Result<bool, PluginContextError> {
-        let session = self.session()?;
-        Ok(self
-            .binding
-            .project_trust(session.store().id())
-            .unwrap_or(self.project_trusted))
-    }
-
     fn is_idle(&self) -> Result<bool, PluginContextError> {
         Ok(self.session()?.is_idle())
     }
 
     fn has_pending_messages(&self) -> Result<bool, PluginContextError> {
         Ok(self.session()?.has_pending_messages())
+    }
+
+    fn pending_messages(&self) -> Result<(Vec<String>, Vec<String>), PluginContextError> {
+        let queue = self.session()?.snapshot().queue;
+        Ok((queue.steering, queue.follow_up))
     }
 
     fn context_usage(&self) -> Result<Option<pi_plugin::ContextUsage>, PluginContextError> {
@@ -141,14 +133,13 @@ impl SessionContextAccess for PiPluginContext {
         require_command(scope, "getSystemPromptOptions")?;
         let session = self.session()?;
         let runtime = session.runtime();
-        runtime
-            .prompt_options()
-            .map(Ok)
-            .unwrap_or_else(|| value(json!({ "cwd": runtime.cwd() })))
-    }
-
-    fn session_cwd(&self) -> Result<PathBuf, PluginContextError> {
-        self.cwd()
+        runtime.prompt_options().map(Ok).unwrap_or_else(|| {
+            if let Some(cwd) = session.store().header().wire_field("cwd") {
+                value(json!({ "cwd": cwd }))
+            } else {
+                value(json!({}))
+            }
+        })
     }
 
     fn render_system_prompt(&self, options: Arc<RawValue>) -> Result<String, PluginContextError> {
@@ -290,6 +281,10 @@ impl SessionContextAccess for PiPluginContext {
 
     fn all_tools(&self) -> Result<Vec<pi_core::ToolSpec>, PluginContextError> {
         Ok(self.session()?.runtime().tool_specs())
+    }
+
+    fn all_tool_infos(&self) -> Result<Vec<pi_plugin::ToolInfo>, PluginContextError> {
+        Ok(self.session()?.runtime().tool_infos())
     }
 
     fn commands(&self) -> Result<Vec<pi_plugin::CommandSpec>, PluginContextError> {
@@ -569,6 +564,32 @@ impl SessionContextAccess for PiPluginContext {
         self.pi_session()?.abort_isolated_session(&id)
     }
 
+    fn subscribe_isolated_session_progress(
+        &self,
+        _scope: PluginContextScope,
+        id: IsolatedSessionId,
+    ) -> Result<pi_plugin::IsolatedSessionProgressSubscription, PluginContextError> {
+        self.pi_session()?.subscribe_isolated_session_progress(&id)
+    }
+
+    fn publish_activity(
+        &self,
+        _scope: PluginContextScope,
+        activity: pi_plugin::ActivitySnapshot,
+    ) -> Result<(), PluginContextError> {
+        self.session()?.publish_activity(activity);
+        Ok(())
+    }
+
+    fn clear_activity(
+        &self,
+        _scope: PluginContextScope,
+        id: pi_plugin::ActivityId,
+    ) -> Result<(), PluginContextError> {
+        self.session()?.clear_activity(id);
+        Ok(())
+    }
+
     async fn new_session(
         &self,
         scope: PluginContextScope,
@@ -576,22 +597,10 @@ impl SessionContextAccess for PiPluginContext {
     ) -> Result<PluginContextReplacement, PluginContextError> {
         require_command(scope, "newSession")?;
         let pi_session = self.pi_session()?;
-        let current = pi_session.current();
-        let directory = current
-            .store()
-            .path()
-            .parent()
-            .unwrap_or_else(|| std::path::Path::new("."));
-        let path = directory.join(format!("{}.jsonl", uuid::Uuid::now_v7()));
-        let replacement = match options.parent_session {
-            Some(parent) => {
-                pi_session
-                    .new_session_with_parent(current.runtime().cwd(), path, parent)
-                    .await
-            }
-            None => pi_session.new_session(current.runtime().cwd(), path).await,
-        }
-        .map_err(context_failed)?;
+        let replacement = pi_session
+            .new_session(options)
+            .await
+            .map_err(context_failed)?;
         Self::replacement(pi_session, scope, replacement)
     }
 

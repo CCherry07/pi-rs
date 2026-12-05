@@ -117,11 +117,10 @@ impl SessionGenerationFactory for GatedGenerationFactory {
             .generation_overlay
             .apply_to(PiRuntime::builder())
             .plugin(GatedLifecyclePlugin(self.0.clone()))
-            .provider_plugin(ScriptedProviderPlugin::scripted([]))
+            .provider(ScriptedProviderPlugin::scripted([]))
             .agent_options(AgentOptions {
                 provider_id: ProviderId::new("scripted"),
                 model_id: ModelId::new("test"),
-                cwd: request.cwd,
                 ..AgentOptions::default()
             })
             .build()?;
@@ -168,11 +167,10 @@ fn test_manager_with_turns(turns: impl IntoIterator<Item = ScriptedTurn>) -> Mul
             let runtime = request
                 .generation_overlay
                 .apply_to(PiRuntime::builder())
-                .provider_plugin(ScriptedProviderPlugin::scripted(turns))
+                .provider(ScriptedProviderPlugin::scripted(turns))
                 .agent_options(AgentOptions {
                     provider_id: ProviderId::new("scripted"),
                     model_id: ModelId::new("test"),
-                    cwd: request.cwd,
                     ..AgentOptions::default()
                 })
                 .build()?;
@@ -190,7 +188,7 @@ async fn in_memory_session_stays_in_memory_after_response_reload_fork_and_new_se
     let path = directory.path().join("history/session.jsonl");
     let manager = test_manager_with_turns([ScriptedTurn::Text("answer".into())]);
     let session = manager
-        .create_session(CreateSessionOptions::new(directory.path(), &path).without_persistence())
+        .create_session(CreateSessionOptions::jsonl(&path).without_persistence())
         .await
         .unwrap();
 
@@ -238,7 +236,7 @@ async fn in_memory_session_stays_in_memory_after_response_reload_fork_and_new_se
     );
 
     session
-        .new_session(directory.path(), directory.path().join("new/session.jsonl"))
+        .new_session(pi_plugin::NewSessionOptions::default())
         .await
         .unwrap();
     assert!(!session.current().history().is_persistent());
@@ -269,9 +267,9 @@ async fn in_memory_session_does_not_read_or_write_its_existing_identity_path() {
     let manager = test_manager_with_turns([ScriptedTurn::Text("answer".into())]);
     let session = manager
         .create_session(
-            CreateSessionOptions::new(directory.path(), &path)
+            CreateSessionOptions::jsonl(&path)
                 .without_persistence()
-                .with_session_id("requested-id"),
+                .session_id("requested-id".to_string()),
         )
         .await
         .unwrap();
@@ -352,7 +350,7 @@ async fn pathless_ephemeral_and_custom_backend_sessions_coexist_without_filesyst
     let recorded = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let lines_for_factory = Arc::clone(&recorded);
     let custom = manager
-        .create_session(CreateSessionOptions::with_backend(move || {
+        .create_session(CreateSessionOptions::backend(move || {
             Ok(RecordingBackend {
                 materialized: false,
                 lines: Arc::clone(&lines_for_factory),
@@ -383,15 +381,13 @@ async fn cancelling_launch_before_readiness_stops_the_unclaimed_child() {
     let directory = tempfile::tempdir().unwrap();
     let manager = test_manager_with_turns([ScriptedTurn::WaitForAbort]);
     let owner = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
+        .create_session(pi_session::CreateSessionOptions::jsonl(
             directory.path().join("owner.jsonl"),
         ))
         .await
         .unwrap();
     let child = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
+        .create_session(pi_session::CreateSessionOptions::jsonl(
             directory.path().join("child.jsonl"),
         ))
         .await
@@ -425,10 +421,7 @@ async fn fresh_isolated_session_runs_without_replacing_its_owner() {
     let manager = test_manager_with_turns([text_turn_with_usage("isolated answer", 37)]);
     let owner_path = directory.path().join("primary.jsonl");
     let owner = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
-            &owner_path,
-        ))
+        .create_session(pi_session::CreateSessionOptions::jsonl(&owner_path))
         .await
         .unwrap();
     let owner_id = owner.id();
@@ -519,8 +512,7 @@ async fn isolated_session_reuses_identity_across_turns_and_reports_usage_deltas(
         text_turn_with_usage("follow-up answer", 7),
     ]);
     let owner = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
+        .create_session(pi_session::CreateSessionOptions::jsonl(
             directory.path().join("primary.jsonl"),
         ))
         .await
@@ -599,8 +591,7 @@ async fn isolated_initial_state_is_applied_without_mutating_the_owner() {
     let directory = tempfile::tempdir().unwrap();
     let manager = test_manager_with_turns([ScriptedTurn::WaitForAbort]);
     let owner = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
+        .create_session(pi_session::CreateSessionOptions::jsonl(
             directory.path().join("primary.jsonl"),
         ))
         .await
@@ -655,8 +646,7 @@ async fn fork_context_rejects_an_unsaved_parent_before_creating_a_child() {
     let directory = tempfile::tempdir().unwrap();
     let manager = test_manager();
     let owner = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
+        .create_session(pi_session::CreateSessionOptions::jsonl(
             directory.path().join("unsaved.jsonl"),
         ))
         .await
@@ -688,8 +678,7 @@ async fn fork_turn_limit_keeps_recent_complete_turns_and_rejects_invalid_combina
         ScriptedTurn::Text("child answer".into()),
     ]);
     let owner = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
+        .create_session(pi_session::CreateSessionOptions::jsonl(
             directory.path().join("parent.jsonl"),
         ))
         .await
@@ -764,8 +753,7 @@ async fn fork_point_excludes_later_compaction_and_rejects_invalid_sources() {
     let directory = tempfile::tempdir().unwrap();
     let manager = test_manager_with_turns([ScriptedTurn::Text("answer".into())]);
     let owner = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
+        .create_session(pi_session::CreateSessionOptions::jsonl(
             directory.path().join("parent.jsonl"),
         ))
         .await
@@ -873,8 +861,7 @@ async fn forked_context_survives_reload_without_importing_configuration_or_usage
     let directory = tempfile::tempdir().unwrap();
     let manager = test_manager_with_turns([ScriptedTurn::Text("answer".into())]);
     let owner = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
+        .create_session(pi_session::CreateSessionOptions::jsonl(
             directory.path().join("parent.jsonl"),
         ))
         .await
@@ -957,8 +944,7 @@ async fn isolated_tools_cannot_exceed_the_calling_session_ceiling() {
     let directory = tempfile::tempdir().unwrap();
     let manager = test_manager();
     let owner = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
+        .create_session(pi_session::CreateSessionOptions::jsonl(
             directory.path().join("primary.jsonl"),
         ))
         .await
@@ -989,8 +975,7 @@ async fn isolated_session_abort_finishes_with_an_aborted_outcome() {
     let directory = tempfile::tempdir().unwrap();
     let manager = test_manager_with_turns([ScriptedTurn::WaitForAbort]);
     let owner = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
+        .create_session(pi_session::CreateSessionOptions::jsonl(
             directory.path().join("primary.jsonl"),
         ))
         .await
@@ -1014,15 +999,13 @@ async fn isolated_control_is_owner_scoped_and_closed_owners_cannot_launch() {
     let directory = tempfile::tempdir().unwrap();
     let manager = test_manager_with_turns([ScriptedTurn::WaitForAbort]);
     let owner = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
+        .create_session(pi_session::CreateSessionOptions::jsonl(
             directory.path().join("primary.jsonl"),
         ))
         .await
         .unwrap();
     let other = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
+        .create_session(pi_session::CreateSessionOptions::jsonl(
             directory.path().join("other.jsonl"),
         ))
         .await
@@ -1036,7 +1019,10 @@ async fn isolated_control_is_owner_scoped_and_closed_owners_cannot_launch() {
 
     let observation = owner.observe_isolated_session(&isolated_id).unwrap();
     assert_eq!(observation.isolated_id(), &isolated_id);
-    assert_eq!(observation.cwd(), owner.cwd());
+    assert_eq!(
+        observation.env().metadata_entries().count(),
+        owner.current().catalog().env().metadata_entries().count()
+    );
     assert!(!observation.session_id().is_empty());
     assert!(observation.snapshot().agent.is_running);
     let subscription = observation.subscribe();
@@ -1078,8 +1064,7 @@ async fn closing_an_owner_closes_its_isolated_sessions() {
     let directory = tempfile::tempdir().unwrap();
     let manager = test_manager_with_turns([ScriptedTurn::WaitForAbort]);
     let owner = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
+        .create_session(pi_session::CreateSessionOptions::jsonl(
             directory.path().join("primary.jsonl"),
         ))
         .await
@@ -1109,15 +1094,13 @@ async fn manager_owns_multiple_sessions_and_closes_them() {
     let directory = tempfile::tempdir().unwrap();
     let manager = test_manager();
     let first = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
+        .create_session(pi_session::CreateSessionOptions::jsonl(
             directory.path().join("first.jsonl"),
         ))
         .await
         .unwrap();
     let second = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
+        .create_session(pi_session::CreateSessionOptions::jsonl(
             directory.path().join("second.jsonl"),
         ))
         .await
@@ -1140,8 +1123,7 @@ async fn manager_owns_multiple_sessions_and_closes_them() {
     assert!(manager.sessions().is_empty());
     assert!(matches!(
         manager
-            .create_session(pi_session::CreateSessionOptions::new(
-                directory.path(),
+            .create_session(pi_session::CreateSessionOptions::jsonl(
                 directory.path().join("third.jsonl")
             ))
             .await,
@@ -1154,8 +1136,7 @@ async fn weak_session_handle_does_not_keep_the_manager_or_session_alive() {
     let directory = tempfile::tempdir().unwrap();
     let manager = test_manager();
     let session = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
+        .create_session(pi_session::CreateSessionOptions::jsonl(
             directory.path().join("session.jsonl"),
         ))
         .await
@@ -1175,10 +1156,7 @@ async fn opening_an_active_path_reuses_its_handle() {
     let path = directory.path().join("session.jsonl");
     let manager = test_manager();
     let created = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
-            &path,
-        ))
+        .create_session(pi_session::CreateSessionOptions::jsonl(&path))
         .await
         .unwrap();
     created.current().store().materialize().unwrap();
@@ -1197,11 +1175,8 @@ async fn opening_an_active_path_reuses_its_handle() {
 async fn opening_a_preloaded_log_preserves_the_replayed_snapshot() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("session.jsonl");
-    let store = SessionStore::create(
-        &path,
-        crate::SessionHeader::new("preloaded-session", directory.path()),
-    )
-    .unwrap();
+    let store =
+        SessionStore::create(&path, crate::SessionHeader::new("preloaded-session")).unwrap();
     let entry_id = store
         .append_custom_entry(
             "preloaded",
@@ -1241,10 +1216,7 @@ async fn assert_cancelled_managed_replacement_finishes(phase: ReplacementPause) 
     let original_path = directory.path().join("original.jsonl");
     let replacement_path = directory.path().join("replacement.jsonl");
     let owner = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
-            &original_path,
-        ))
+        .create_session(pi_session::CreateSessionOptions::jsonl(&original_path))
         .await
         .unwrap();
     let original = owner.current();
@@ -1253,9 +1225,12 @@ async fn assert_cancelled_managed_replacement_finishes(phase: ReplacementPause) 
     gates.pause_at(phase);
     let replacement = tokio::spawn({
         let owner = owner.clone();
-        let cwd = directory.path().to_path_buf();
         let path = replacement_path.clone();
-        async move { owner.new_session(cwd, path).await }
+        async move {
+            owner
+                .replace_session(CreateSessionOptions::jsonl(path))
+                .await
+        }
     });
     tokio::time::timeout(std::time::Duration::from_secs(2), gates.entered.notified())
         .await
@@ -1267,11 +1242,10 @@ async fn assert_cancelled_managed_replacement_finishes(phase: ReplacementPause) 
 
     let mut contender = tokio::spawn({
         let manager = manager.clone();
-        let cwd = directory.path().to_path_buf();
         let path = replacement_path.clone();
         async move {
             manager
-                .create_session(pi_session::CreateSessionOptions::new(cwd, path))
+                .create_session(pi_session::CreateSessionOptions::jsonl(path))
                 .await
         }
     });
@@ -1313,8 +1287,7 @@ async fn close_cancels_activated_unpublished_replacement_without_publishing_cand
     let gates = ReplacementGates::default();
     let manager = MultiSessionManager::new(GatedGenerationFactory(gates.clone()));
     let owner = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
+        .create_session(pi_session::CreateSessionOptions::jsonl(
             directory.path().join("session.jsonl"),
         ))
         .await
@@ -1359,19 +1332,19 @@ async fn manager_gate_serializes_replacements_before_runtime_snapshot() {
     let original_path = directory.path().join("original.jsonl");
     let replacement_path = directory.path().join("replacement.jsonl");
     let owner = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
-            &original_path,
-        ))
+        .create_session(pi_session::CreateSessionOptions::jsonl(&original_path))
         .await
         .unwrap();
 
     gates.pause_at(ReplacementPause::Prepare);
     let first = tokio::spawn({
         let owner = owner.clone();
-        let cwd = directory.path().to_path_buf();
         let path = replacement_path.clone();
-        async move { owner.new_session(cwd, path).await }
+        async move {
+            owner
+                .replace_session(CreateSessionOptions::jsonl(path))
+                .await
+        }
     });
     tokio::time::timeout(std::time::Duration::from_secs(2), gates.entered.notified())
         .await
@@ -1424,11 +1397,10 @@ async fn cancelling_managed_acquisition_during_start_still_registers_it() {
 
     let acquisition = tokio::spawn({
         let manager = manager.clone();
-        let cwd = directory.path().to_path_buf();
         let path = path.clone();
         async move {
             manager
-                .create_session(pi_session::CreateSessionOptions::new(cwd, path))
+                .create_session(pi_session::CreateSessionOptions::jsonl(path))
                 .await
         }
     });
@@ -1447,11 +1419,10 @@ async fn cancelling_managed_acquisition_during_start_still_registers_it() {
 
     let mut contender = tokio::spawn({
         let manager = manager.clone();
-        let cwd = directory.path().to_path_buf();
         let path = path.clone();
         async move {
             manager
-                .create_session(pi_session::CreateSessionOptions::new(cwd, path))
+                .create_session(pi_session::CreateSessionOptions::jsonl(path))
                 .await
         }
     });
@@ -1494,8 +1465,7 @@ async fn assert_cancelled_isolated_acquisition_closes_unclaimed_child(phase: Rep
     let gates = ReplacementGates::default();
     let manager = MultiSessionManager::new(GatedGenerationFactory(gates.clone()));
     let owner = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
+        .create_session(pi_session::CreateSessionOptions::jsonl(
             directory.path().join("owner.jsonl"),
         ))
         .await
@@ -1564,8 +1534,7 @@ async fn owner_close_rewalks_tree_after_inflight_isolated_acquisition_registers(
     let gates = ReplacementGates::default();
     let manager = MultiSessionManager::new(GatedGenerationFactory(gates.clone()));
     let owner = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
+        .create_session(pi_session::CreateSessionOptions::jsonl(
             directory.path().join("owner.jsonl"),
         ))
         .await
@@ -1618,8 +1587,7 @@ async fn owner_close_rewalks_tree_after_inflight_isolated_acquisition_registers(
     assert!(owner.current().is_closed());
     assert!(manager.sessions().is_empty());
     let sibling = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
+        .create_session(pi_session::CreateSessionOptions::jsonl(
             directory.path().join("sibling.jsonl"),
         ))
         .await
@@ -1634,17 +1602,11 @@ async fn transition_rejects_a_path_owned_by_another_handle() {
     let second_path = directory.path().join("second.jsonl");
     let manager = test_manager();
     let first = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
-            &first_path,
-        ))
+        .create_session(pi_session::CreateSessionOptions::jsonl(&first_path))
         .await
         .unwrap();
     let _second = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
-            &second_path,
-        ))
+        .create_session(pi_session::CreateSessionOptions::jsonl(&second_path))
         .await
         .unwrap();
 

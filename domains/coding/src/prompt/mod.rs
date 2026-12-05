@@ -15,8 +15,9 @@ use pi::{
     PreparedSystemPrompt, PromptContext, PromptOutput, SystemPrompt, SystemPromptFactory,
     SystemPromptRenderer,
 };
-use pi_core::WorkspaceSnapshot;
+use pi_core::Environment;
 use pi_utils::path::slash_path;
+use pi_workspace::CodingContextExt;
 use serde_json::value::RawValue;
 
 use crate::raw_json::{encode_raw_json, parse_raw_json};
@@ -53,6 +54,7 @@ pub(crate) fn documentation_root() -> PathBuf {
 pub(crate) struct CodingSystemPrompt {
     options: BuildSystemPromptOptions,
     resources: Option<ResourceLoaderOptions>,
+    skills: Option<pi::skills::SkillLoaderOptions>,
 }
 
 impl CodingSystemPrompt {
@@ -60,11 +62,17 @@ impl CodingSystemPrompt {
         Self {
             options,
             resources: None,
+            skills: None,
         }
     }
 
     pub(crate) fn resources(mut self, resources: ResourceLoaderOptions) -> Self {
         self.resources = Some(resources);
+        self
+    }
+
+    pub(crate) fn skill_options(mut self, skills: Option<pi::skills::SkillLoaderOptions>) -> Self {
+        self.skills = skills;
         self
     }
 }
@@ -76,7 +84,8 @@ impl From<CodingSystemPrompt> for SystemPrompt {
 }
 
 impl SystemPromptFactory for CodingSystemPrompt {
-    fn prepare(&self, workspace: &WorkspaceSnapshot) -> Result<PreparedSystemPrompt, String> {
+    fn prepare(&self, env: &Environment) -> Result<PreparedSystemPrompt, String> {
+        let workspace = env.require_workspace().map_err(|error| error.to_string())?;
         let mut options = self.options.clone();
         options.cwd = workspace.cwd().to_path_buf();
         let documentation = documentation_root();
@@ -99,6 +108,16 @@ impl SystemPromptFactory for CodingSystemPrompt {
         } else {
             None
         };
+        if let Some(mut skill_options) = self.skills.clone() {
+            skill_options.cwd = workspace.cwd().to_path_buf();
+            let loaded = pi::skills::SkillsPlugin::load(skill_options);
+            options.skills = loaded
+                .skills()
+                .iter()
+                .filter(|skill| !skill.is_inline())
+                .map(pi::skills::SkillPromptEntry::from)
+                .collect();
+        }
         let contributions = options
             .context_files
             .iter()
@@ -125,7 +144,10 @@ struct CodingPromptRenderer(BuildSystemPromptOptions);
 impl SystemPromptRenderer for CodingPromptRenderer {
     fn render(&self, context: PromptContext<'_>) -> Result<PromptOutput, String> {
         let mut options = self.0.clone();
-        options.cwd = context.workspace.cwd().to_path_buf();
+        options.cwd = context
+            .env
+            .require_cwd()
+            .map_err(|error| error.to_string())?;
         options.selected_tools = context.selected_tools.to_vec();
         options.hidden_tools = context.hidden_tools.to_vec();
         options.tool_snippets.clear();

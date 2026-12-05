@@ -249,7 +249,7 @@ async fn quarantined_final_view_keeps_names_transport_and_original_pool_frozen()
         let (updates, _) = ToolUpdateSink::channel();
         let result = blocked_original
             .execute(
-                ToolContext::standalone(PathBuf::from("/tmp"), signal),
+                ToolContext::standalone(signal),
                 "call".into(),
                 raw(json!({})),
                 updates,
@@ -310,7 +310,7 @@ async fn from_connections_rejects_collisions_without_closing_retained_transports
     let (updates, _) = ToolUpdateSink::channel();
     let result = old.inner.tools[0]
         .execute(
-            ToolContext::standalone(PathBuf::from("/tmp"), signal),
+            ToolContext::standalone(signal),
             "call".into(),
             raw(json!({})),
             updates,

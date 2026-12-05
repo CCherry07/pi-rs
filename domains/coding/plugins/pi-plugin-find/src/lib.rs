@@ -2,11 +2,20 @@ use async_trait::async_trait;
 use globset::{GlobBuilder, GlobMatcher};
 use ignore::{WalkBuilder, WalkState};
 use pi_core::{PluginId, ToolCallId, ToolResult, ToolSpec};
-use pi_plugin::{Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
+use pi_plugin::{
+    Plugin, Presentation, RegisterContext, SemanticColor, Tool, ToolContext, ToolError,
+    ToolPresentationContext, ToolPresenter, ToolUpdateSink, ViewBlock, ViewLine, ViewSpan,
+    ViewStyle,
+};
+use pi_tool_support::presentation::{
+    DEFAULT_MAX_BYTES, FIND_COMPACT_PREVIEW_LINES, FIND_PREVIEW_LINES, arg_str, format_size,
+    preview_limit, push_preview_or_error, push_result_images, shorten_home_path,
+    tool_frame_for_ctx, tool_pattern_style, tool_title_span,
+};
 use pi_tool_support::with_prompt;
 use pi_tool_support::{
-    execution, json_value, optional_result_limit, raw_json, require_str, resolve_to_cwd, spec,
-    truncate_lines_by_bytes,
+    execution, json_value, optional_result_limit, raw_json, require_str, require_tool_cwd,
+    resolve_to_cwd, spec, truncate_lines_by_bytes,
 };
 use serde_json::{Map, Value, json, value::RawValue};
 use std::path::Path;
@@ -18,13 +27,108 @@ const MAX_OUTPUT_BYTES: usize = 50 * 1024;
 
 pub struct FindPlugin;
 pub struct FindTool;
+pub struct FindPresenter;
+
+impl ToolPresenter for FindPresenter {
+    fn matches_tool(&self, tool_name: &str) -> bool {
+        tool_name == "find"
+    }
+
+    fn present_tool(
+        &self,
+        ctx: &ToolPresentationContext<'_>,
+        _next: &dyn Fn() -> Option<Presentation>,
+    ) -> Option<Presentation> {
+        let mut header_spans = vec![tool_title_span("find"), ViewSpan::raw(" ")];
+        match arg_str(ctx.args, "pattern") {
+            Some(Err(())) => header_spans.push(ViewSpan::styled(
+                "[invalid arg]",
+                ViewStyle::semantic(SemanticColor::Error),
+            )),
+            Some(Ok(pattern)) => header_spans.push(ViewSpan::styled(pattern, tool_pattern_style())),
+            None => {}
+        }
+        let path_display = match arg_str(ctx.args, "path") {
+            Some(Err(())) => None,
+            Some(Ok(path)) if !path.is_empty() => Some(shorten_home_path(path)),
+            _ => Some(".".to_string()),
+        };
+        if let Some(path) = path_display {
+            header_spans.push(ViewSpan::styled(
+                format!(" in {path}"),
+                ViewStyle::semantic(SemanticColor::ToolOutput),
+            ));
+        } else {
+            header_spans.push(ViewSpan::styled(
+                " in ",
+                ViewStyle::semantic(SemanticColor::ToolOutput),
+            ));
+            header_spans.push(ViewSpan::styled(
+                "[invalid arg]",
+                ViewStyle::semantic(SemanticColor::Error),
+            ));
+        }
+        if let Some(limit) = ctx.args.get("limit").and_then(Value::as_u64) {
+            header_spans.push(ViewSpan::styled(
+                format!(" (limit {limit})"),
+                ViewStyle::semantic(SemanticColor::ToolOutput),
+            ));
+        }
+
+        let mut body = Vec::new();
+        let limit = preview_limit(
+            FIND_PREVIEW_LINES,
+            FIND_COMPACT_PREVIEW_LINES,
+            ctx.preferences.density,
+        );
+        push_preview_or_error(&mut body, ctx, limit);
+
+        if let Some(details) = ctx.details() {
+            let mut warnings = Vec::new();
+            if let Some(limit) = details.get("resultLimitReached").and_then(Value::as_u64) {
+                warnings.push(format!("{limit} results limit"));
+            }
+            if let Some(trunc) = details.get("truncation")
+                && trunc
+                    .get("truncated")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            {
+                let max_b = trunc
+                    .get("maxBytes")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(DEFAULT_MAX_BYTES);
+                warnings.push(format!("{} limit", format_size(max_b)));
+            }
+            if !warnings.is_empty() {
+                body.push(ViewBlock::Line(ViewLine::new(vec![ViewSpan::styled(
+                    format!("[Truncated: {}]", warnings.join(", ")),
+                    ViewStyle::semantic(SemanticColor::Warning),
+                )])));
+            }
+        }
+
+        push_result_images(&mut body, ctx.render_result);
+        Some(Presentation {
+            frame: tool_frame_for_ctx(ctx),
+            icon: None,
+            header: ViewLine::new(header_spans),
+            body,
+            footer: None,
+            collapsible: true,
+        })
+    }
+}
+
 #[pi_plugin::plugin]
 impl Plugin for FindPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("find-tool")
     }
     fn register(&self, c: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
-        c.register_tool(Arc::new(FindTool))
+        c.register_tool(Arc::new(FindTool))?;
+        c.register_tool_presenter(Arc::new(FindPresenter));
+        Ok(())
     }
 }
 #[async_trait]
@@ -55,8 +159,9 @@ impl Tool for FindTool {
         context.signal().check().map_err(|_| ToolError::Aborted)?;
         let pattern = require_str(&input, "pattern")?;
         let matcher = build_glob(pattern)?;
+        let cwd = require_tool_cwd(&context)?;
         let root = resolve_to_cwd(
-            context.cwd(),
+            &cwd,
             input.get("path").and_then(Value::as_str).unwrap_or("."),
         )?;
         let metadata = std::fs::metadata(&root)
@@ -272,7 +377,7 @@ mod tests {
         let (updates, _) = ToolUpdateSink::channel();
         FindTool
             .execute(
-                ToolContext::standalone(cwd.to_path_buf(), signal),
+                pi_tool_support::standalone_tool_context(cwd, signal),
                 ToolCallId::new("test"),
                 raw_json(input),
                 updates,
@@ -303,7 +408,7 @@ mod tests {
         let (updates, _) = ToolUpdateSink::channel();
         let result = FindTool
             .execute(
-                ToolContext::standalone(dir.path().to_path_buf(), signal),
+                pi_tool_support::standalone_tool_context(dir.path(), signal),
                 ToolCallId::new("1"),
                 raw_json(json!({"pattern":"*.txt"})),
                 updates,

@@ -68,7 +68,7 @@ async fn abort_during_compaction_notification_prevents_the_overflow_retry() {
     ]);
     let requests = provider.provider();
     let runtime = PiRuntime::builder()
-        .provider_plugin(provider)
+        .provider(provider)
         .plugin(BlockingCompactionNotification {
             entered: entered.clone(),
             release: release.clone(),

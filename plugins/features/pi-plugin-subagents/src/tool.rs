@@ -207,7 +207,7 @@ impl Tool for AgentTool {
     async fn execute(
         &self,
         context: ToolContext,
-        _tool_call_id: ToolCallId,
+        tool_call_id: ToolCallId,
         input: Arc<RawValue>,
         updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
@@ -215,7 +215,10 @@ impl Tool for AgentTool {
         let input: Value =
             parse_json(&input).map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
         match self.kind {
-            AgentToolKind::Spawn => self.spawn(context, parse(input)?, updates).await,
+            AgentToolKind::Spawn => {
+                self.spawn(context, tool_call_id, parse(input)?, updates)
+                    .await
+            }
             AgentToolKind::SendMessage => self.send(context, parse(input)?),
             AgentToolKind::FollowUp => self.follow_up(context, parse(input)?).await,
             AgentToolKind::Wait => self.wait(context, parse(input)?).await,
@@ -229,6 +232,7 @@ impl AgentTool {
     async fn spawn(
         &self,
         context: ToolContext,
+        tool_call_id: ToolCallId,
         input: SpawnInput,
         updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
@@ -254,6 +258,8 @@ impl AgentTool {
         self.runtime
             .set_task(ticket.id(), task)
             .map_err(|error| ToolError::Execution(error.to_string()))?;
+        self.runtime
+            .set_spawn_tool_call_id(ticket.id(), tool_call_id);
         let request =
             IsolatedSessionRequest::new(CustomMessageContent::Text(ticket.child_prompt(task)))
                 .options(options);

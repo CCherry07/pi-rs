@@ -21,10 +21,13 @@ async fn invalid_reload_keeps_previous_generation_and_acp_mode_skips_files() {
     let pi = pi_coding::Pi::builder(config.clone()).build().unwrap();
     let session = pi
         .sessions()
-        .create_session(pi_session::CreateSessionOptions::new(
-            &project,
-            agent.join("test.jsonl"),
-        ))
+        .create_session(
+            pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
+                pi_session::CreateSessionOptions::jsonl(agent.join("test.jsonl")),
+                &project,
+            )
+            .unwrap(),
+        )
         .await
         .unwrap();
     assert!(
@@ -50,10 +53,13 @@ async fn invalid_reload_keeps_previous_generation_and_acp_mode_skips_files() {
     let isolated = pi_coding::Pi::builder(config).build().unwrap();
     let acp = isolated
         .sessions()
-        .create_session(pi_session::CreateSessionOptions::new(
-            &project,
-            agent.join("acp.jsonl"),
-        ))
+        .create_session(
+            pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
+                pi_session::CreateSessionOptions::jsonl(agent.join("acp.jsonl")),
+                &project,
+            )
+            .unwrap(),
+        )
         .await
         .unwrap();
     assert!(
@@ -113,7 +119,13 @@ async fn local_value_helpers_run_once_per_open_not_unchanged_reload_metadata_or_
     let path = agent.join("draft.jsonl");
     let session = pi
         .sessions()
-        .create_session(pi_session::CreateSessionOptions::new(&project, &path))
+        .create_session(
+            pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
+                pi_session::CreateSessionOptions::jsonl(&path),
+                &project,
+            )
+            .unwrap(),
+        )
         .await
         .unwrap();
     // Command-produced Authorization remains static, not managed OAuth.
@@ -152,10 +164,13 @@ async fn local_value_helpers_run_once_per_open_not_unchanged_reload_metadata_or_
     let isolated = pi_coding::Pi::builder(config).build().unwrap();
     let acp = isolated
         .sessions()
-        .create_session(pi_session::CreateSessionOptions::new(
-            &project,
-            agent.join("acp.jsonl"),
-        ))
+        .create_session(
+            pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
+                pi_session::CreateSessionOptions::jsonl(agent.join("acp.jsonl")),
+                &project,
+            )
+            .unwrap(),
+        )
         .await
         .unwrap();
     assert!(

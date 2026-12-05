@@ -6,7 +6,6 @@ use pi_plugin::{
 };
 use serde::Serialize;
 use serde_json::value::RawValue;
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use tokio::sync::watch;
 
@@ -190,7 +189,6 @@ pub trait PluginUiBridge: Send + Sync {
 #[derive(Default)]
 struct PluginContextBindingState {
     sessions: Vec<WeakPiSession>,
-    project_trust_by_session_id: HashMap<String, bool>,
 }
 
 /// Stable outer-session capability shared by native and JavaScript generations.
@@ -262,23 +260,6 @@ impl PluginContextBinding {
         matched.or_else(|| (live.len() == 1).then(|| live.remove(0)))
     }
 
-    pub(super) fn register_project_trust(&self, session_id: String, trusted: bool) {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .project_trust_by_session_id
-            .insert(session_id, trusted);
-    }
-
-    pub(super) fn project_trust(&self, session_id: &str) -> Option<bool> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .project_trust_by_session_id
-            .get(session_id)
-            .copied()
-    }
-
     pub(super) fn request_shutdown(&self) {
         self.shutdown.send_replace(true);
     }
@@ -291,7 +272,6 @@ impl PluginContextBinding {
 /// and each session's `PiRuntime`. It is not a JavaScript protocol adapter.
 pub struct PiPluginContext {
     pub(super) mode: PresentationMode,
-    pub(super) project_trusted: bool,
     generation_session: RwLock<Option<Weak<AgentSession>>>,
     pub(super) binding: PluginContextBinding,
     pub(super) runtime: tokio::runtime::Handle,
@@ -306,14 +286,9 @@ pub struct PiPluginContext {
 }
 
 impl PiPluginContext {
-    pub fn new(
-        mode: PresentationMode,
-        project_trusted: bool,
-        binding: PluginContextBinding,
-    ) -> Self {
+    pub fn new(mode: PresentationMode, binding: PluginContextBinding) -> Self {
         Self {
             mode,
-            project_trusted,
             generation_session: RwLock::new(None),
             binding,
             runtime: tokio::runtime::Handle::current(),
@@ -357,8 +332,6 @@ impl PiPluginContext {
     }
 
     pub fn bind_generation_session(&self, session: Arc<AgentSession>) {
-        self.binding
-            .register_project_trust(session.store().id().to_owned(), self.project_trusted);
         *self
             .generation_session
             .write()

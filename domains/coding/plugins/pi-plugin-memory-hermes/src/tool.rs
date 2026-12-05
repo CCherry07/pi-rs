@@ -28,6 +28,7 @@ pub(crate) fn register(
             operation,
         }))?;
     }
+    context.register_tool_presenter(Arc::new(crate::presentation::HermesMemoryPresenter));
     Ok(())
 }
 
@@ -163,9 +164,8 @@ impl Tool for HermesMemoryTool {
                 "Hermes invocation state is unavailable. Start this execution with the matching Hermes plugin; recreate a review after reloading its generation.".into(),
             ));
         }
-        self.store
-            .bind_project(context.cwd())
-            .map_err(store_error)?;
+        let cwd = pi_tool_support::require_tool_cwd(&context)?;
+        self.store.bind_project(&cwd).map_err(store_error)?;
         let result = match self.operation {
             Operation::Memory => self.execute_memory(run.as_deref(), &input),
             Operation::SkillView => self.execute_skill_manage(&context, run.as_deref(), &json!({"action":"view","skill_id":input.get("skill_id").or_else(|| input.get("name")), "file_path":input.get("file_path")})),

@@ -3257,6 +3257,8 @@ dependencies = [
  "pi-plugin-openrouter",
  "pi-plugin-session-transfer",
  "pi-plugin-skills",
+ "pi-plugin-subagents",
+ "pi-plugin-tidy",
  "pi-plugin-xai",
  "pi-rpc",
  "pi-runtime",
@@ -3321,6 +3323,7 @@ dependencies = [
  "pi-plugin-read",
  "pi-plugin-schedule",
  "pi-plugin-session-transfer",
+ "pi-plugin-tidy",
  "pi-plugin-tool-search",
  "pi-plugin-workspace",
  "pi-plugin-write",
@@ -3331,6 +3334,7 @@ dependencies = [
  "pi-telemetry",
  "pi-test-support",
  "pi-utils",
+ "pi-workspace",
  "serde",
  "serde_json",
  "tempfile",
@@ -3837,6 +3841,7 @@ dependencies = [
  "pi-test-support",
  "pi-tool-support",
  "pi-utils",
+ "pi-workspace",
  "regex",
  "rusqlite",
  "same-file",
@@ -4002,6 +4007,7 @@ dependencies = [
  "pi-session",
  "pi-test-support",
  "pi-utils",
+ "pi-workspace",
  "serde",
  "serde_json",
  "tempfile",
@@ -4023,6 +4029,7 @@ dependencies = [
  "pi-session",
  "pi-test-support",
  "pi-utils",
+ "pi-workspace",
  "pulldown-cmark",
  "serde",
  "serde_json",
@@ -4068,12 +4075,25 @@ dependencies = [
  "pi-session",
  "pi-test-support",
  "pi-utils",
+ "pi-workspace",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
  "uuid",
+]
+
+[[package]]
+name = "pi-plugin-tidy"
+version = "2.0.0"
+dependencies = [
+ "async-trait",
+ "pi-core",
+ "pi-plugin",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -4117,6 +4137,7 @@ dependencies = [
  "pi-plugin-write",
  "pi-test-support",
  "pi-tool-support",
+ "pi-workspace",
  "serde",
  "serde_json",
  "tempfile",
@@ -4327,6 +4348,7 @@ version = "0.1.0"
 dependencies = [
  "pi-core",
  "pi-plugin",
+ "pi-workspace",
  "serde_json",
  "similar",
  "tempfile",
@@ -4342,6 +4364,18 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_yaml",
+]
+
+[[package]]
+name = "pi-workspace"
+version = "0.1.0"
+dependencies = [
+ "pi-core",
+ "pi-plugin",
+ "pi-session",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
 ]
 
 [[package]]

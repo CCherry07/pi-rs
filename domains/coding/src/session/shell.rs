@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use pi::session::SessionShellExecutor;
@@ -9,6 +9,7 @@ use pi_shell::{ShellError, ShellRequest, ShellResult};
 pub struct CodingShellExecutor {
     shell_path: Option<PathBuf>,
     command_prefix: Option<String>,
+    default_cwd: Option<PathBuf>,
 }
 
 impl CodingShellExecutor {
@@ -16,12 +17,22 @@ impl CodingShellExecutor {
         Self {
             shell_path,
             command_prefix,
+            default_cwd: None,
         }
+    }
+
+    pub fn with_default_cwd(mut self, cwd: impl Into<PathBuf>) -> Self {
+        self.default_cwd = Some(cwd.into());
+        self
     }
 }
 
 #[async_trait]
 impl SessionShellExecutor for CodingShellExecutor {
+    fn default_cwd(&self) -> Option<&Path> {
+        self.default_cwd.as_deref()
+    }
+
     async fn execute(&self, mut request: ShellRequest) -> Result<ShellResult, ShellError> {
         if let Some(prefix) = self
             .command_prefix
@@ -42,15 +53,16 @@ mod tests {
     use crate::test_support::{json_value, raw_json};
     use pi::runtime::{AgentOptions, PiRuntime};
     use pi::session::{AgentSession, InitialModelRequest, ShellExecutionOptions};
-    use pi_core::{ModelId, ProviderId, WorkspaceSpec};
+    use pi_core::{ModelId, ProviderId};
     use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
+    use pi_workspace::{WorkspaceSpec, standalone_tool_context, workspace_environment};
 
     use super::*;
 
     fn runtime(cwd: &std::path::Path, turns: impl IntoIterator<Item = ScriptedTurn>) -> PiRuntime {
         PiRuntime::builder()
-            .workspace(WorkspaceSpec::from_cwd(cwd))
-            .provider_plugin(ScriptedProviderPlugin::scripted(turns))
+            .env(workspace_environment(WorkspaceSpec::from_cwd(cwd)))
+            .provider(ScriptedProviderPlugin::scripted(turns))
             .agent_options(AgentOptions {
                 provider_id: ProviderId::new("scripted"),
                 model_id: ModelId::new("test"),
@@ -63,7 +75,7 @@ mod tests {
     #[tokio::test]
     async fn user_shell_sanitizes_streams_while_bash_tool_preserves_raw_output() {
         use pi_core::{AbortHandle, ContentBlock, ToolCallId};
-        use pi_plugin::{Tool, ToolContext, ToolUpdateSink};
+        use pi_plugin::{Tool, ToolUpdateSink};
         use std::sync::{Arc, Mutex};
 
         let directory = tempfile::tempdir().unwrap();
@@ -99,7 +111,7 @@ mod tests {
         let (updates, _) = ToolUpdateSink::channel();
         let tool_result = pi_plugin_bash::BashTool
             .execute(
-                ToolContext::standalone(directory.path().into(), signal),
+                standalone_tool_context(directory.path(), signal),
                 ToolCallId::new("raw-shell-tool"),
                 raw_json(&serde_json::json!({"command": command})),
                 updates,
@@ -129,7 +141,11 @@ mod tests {
         let session = AgentSession::create(
             runtime(directory.path(), [ScriptedTurn::Text("done".to_string())]),
             &path,
-            crate::host::settings::session_options(&settings, InitialModelRequest::default()),
+            crate::host::settings::session_options(
+                &settings,
+                InitialModelRequest::default(),
+                directory.path(),
+            ),
         )
         .await
         .unwrap();

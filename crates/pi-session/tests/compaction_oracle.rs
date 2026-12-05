@@ -118,11 +118,8 @@ fn compaction_replay_matches_legacy_system_snapshot_summary_and_retained_tail() 
 async fn live_compaction_captures_the_current_system_snapshot_at_its_committed_timestamp() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("session.jsonl");
-    let store = pi_session::SessionStore::create(
-        &path,
-        pi_session::SessionHeader::new("live", directory.path()),
-    )
-    .unwrap();
+    let store =
+        pi_session::SessionStore::create(&path, pi_session::SessionHeader::new("live")).unwrap();
     let fixture = corpus();
     for message in fixture["systemFold"]["messages"].as_array().unwrap() {
         store
@@ -136,9 +133,8 @@ async fn live_compaction_captures_the_current_system_snapshot_at_its_committed_t
         .unwrap();
     drop(store);
     let runtime = pi_runtime::PiRuntime::builder()
-        .provider_plugin(pi_test_support::ScriptedProviderPlugin::scripted([]))
+        .provider(pi_test_support::ScriptedProviderPlugin::scripted([]))
         .agent_options(pi_agent::AgentOptions {
-            cwd: directory.path().to_path_buf(),
             provider_id: "scripted".into(),
             model_id: "test".into(),
             ..Default::default()

@@ -141,7 +141,7 @@ proptest! {
     ) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("prop-session.jsonl");
-        let mut store = SessionStore::create(&path, SessionHeader::new("prop-session", dir.path())).unwrap();
+        let mut store = SessionStore::create(&path, SessionHeader::new("prop-session")).unwrap();
         let mut committed_leaves: Vec<String> = Vec::new();
         let mut turn_seq = 0usize;
 
@@ -257,7 +257,7 @@ proptest! {
 
         // Verify fork preserves valid pairing and unknown wire extensions.
         let fork_path = dir.path().join("forked.jsonl");
-        let mut fork_header = SessionHeader::new("forked-session", dir.path());
+        let mut fork_header = SessionHeader::new("forked-session");
         fork_header.parent_session_id = Some(store.id().to_string());
         let forked = store.fork(&fork_path, fork_header, &ForkOptions::default()).unwrap();
         let forked_ctx = forked.context().unwrap();
@@ -307,8 +307,8 @@ async fn crashed_mid_tool_batch_reduces_idempotently_and_never_leaves_dangling_t
             ScriptedTurn::Text("all done".into()),
         ]);
         let runtime = PiRuntime::builder()
-            .provider_plugin(plugin)
-            .provider_plugin(Catalog)
+            .provider(plugin)
+            .provider(Catalog)
             .plugin(pi_test_support::TestToolsPlugin::new())
             .build()
             .unwrap();
@@ -343,10 +343,10 @@ async fn crashed_mid_tool_batch_reduces_idempotently_and_never_leaves_dangling_t
 
         let build_runtime = || {
             PiRuntime::builder()
-                .provider_plugin(ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
+                .provider(ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
                     "resumed turn".into(),
                 )]))
-                .provider_plugin(Catalog)
+                .provider(Catalog)
                 .plugin(pi_test_support::TestToolsPlugin::new())
                 .build()
                 .unwrap()

@@ -315,10 +315,12 @@ impl AcpState {
             .join(format!("{}.jsonl", uuid::Uuid::now_v7()));
         let session = match self
             .manager
-            .create_session(pi_session::CreateSessionOptions {
-                generation_overlay: overlay,
-                ..pi_session::CreateSessionOptions::new(&cwd, path)
-            })
+            .create_session(
+                pi_session::CreateSessionOptions::jsonl(path)
+                    .wire_field("cwd", &cwd)
+                    .map_err(internal_error)?
+                    .overlay(overlay),
+            )
             .await
         {
             Ok(session) => session,
@@ -380,7 +382,8 @@ impl AcpState {
     ) -> agent_client_protocol::Result<Arc<ManagedSession>> {
         let cwd = canonical_session_cwd(&cwd)?;
         if let Some(active) = self.sessions.lock().await.get(session_id).cloned() {
-            if active.session.cwd() != cwd {
+            let active_cwd = header_cwd(&active.session.current().history().header());
+            if active_cwd.as_deref() != Some(cwd.as_path()) {
                 return Err(invalid_params(
                     "session cwd does not match the stored session",
                 ));
@@ -397,7 +400,8 @@ impl AcpState {
             .find_stored_session(session_id)
             .await?
             .ok_or_else(|| invalid_params(format!("unknown session: {session_id}")))?;
-        if comparable_path(&stored.header.cwd) != comparable_path(&cwd) {
+        if header_cwd(&stored.header).as_deref().map(comparable_path) != Some(comparable_path(&cwd))
+        {
             return Err(invalid_params(
                 "session cwd does not match the stored session",
             ));
@@ -462,7 +466,14 @@ impl AcpState {
         let mut sessions = sessions.into_values().collect::<Vec<_>>();
         sessions.sort_by_key(|stored| std::cmp::Reverse(stored.header.created_at));
         if let Some(cwd) = cwd {
-            sessions.retain(|stored| comparable_path(&stored.header.cwd) == comparable_path(&cwd));
+            let expected = comparable_path(&cwd);
+            sessions.retain(|stored| {
+                header_cwd(&stored.header)
+                    .as_deref()
+                    .map(comparable_path)
+                    .as_ref()
+                    == Some(&expected)
+            });
         }
         let next_offset = offset.saturating_add(LIST_PAGE_SIZE);
         let page = sessions
@@ -473,8 +484,11 @@ impl AcpState {
                 let title = active
                     .get(&stored.header.id)
                     .and_then(|managed| managed.session.current().snapshot().name);
-                acp::SessionInfo::new(stored.header.id.clone(), stored.header.cwd.clone())
-                    .title(title)
+                acp::SessionInfo::new(
+                    stored.header.id.clone(),
+                    header_cwd(&stored.header).unwrap_or_default(),
+                )
+                .title(title)
             })
             .collect::<Vec<_>>();
         let mut response = acp::ListSessionsResponse::new(page);
@@ -788,6 +802,10 @@ fn reject_additional_directories(paths: &[PathBuf]) -> agent_client_protocol::Re
             "additionalDirectories is not supported by this ACP endpoint",
         ))
     }
+}
+
+fn header_cwd(header: &SessionHeader) -> Option<PathBuf> {
+    header.wire_field_as::<PathBuf>("cwd").ok().flatten()
 }
 
 fn canonical_session_cwd(path: &Path) -> agent_client_protocol::Result<PathBuf> {
@@ -1254,11 +1272,10 @@ mod tests {
             async move {
                 let generation_overlay = request.generation_overlay;
                 let mut builder = PiRuntime::builder()
-                    .provider_plugin(ScriptedProviderPlugin::scripted([turn]))
+                    .provider(ScriptedProviderPlugin::scripted([turn]))
                     .agent_options(AgentOptions {
                         provider_id: ProviderId::new("scripted"),
                         model_id: ModelId::new("test"),
-                        cwd: request.cwd,
                         ..AgentOptions::default()
                     });
                 builder = generation_overlay.apply_to(builder);

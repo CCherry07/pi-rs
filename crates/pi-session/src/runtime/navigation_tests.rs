@@ -52,7 +52,7 @@ async fn tree_fixture(
             block,
         })
         // No third provider response: the before-tree hook must avoid that call.
-        .provider_plugin(ScriptedProviderPlugin::scripted([
+        .provider(ScriptedProviderPlugin::scripted([
             ScriptedTurn::Text("root".into()),
             ScriptedTurn::Text("branch".into()),
         ]))

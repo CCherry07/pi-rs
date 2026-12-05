@@ -140,7 +140,13 @@ fn normalize_id(
     };
     if !matches!(
         model.provider.as_str(),
-        "openai" | "openai-codex" | "opencode" | "opencode-go" | "github-copilot"
+        "openai"
+            | "openai-codex"
+            | "opencode"
+            | "opencode-go"
+            | "github-copilot"
+            | "azure"
+            | "azure-openai-responses"
     ) || !id.contains('|')
     {
         return normalize_part(id);
@@ -158,7 +164,7 @@ fn normalize_id(
     };
     format!("{}|{item}", normalize_part(call))
 }
-fn short_hash(value: &str) -> String {
+pub(super) fn short_hash(value: &str) -> String {
     let (mut a, mut b) = (0xdeadbeefu32, 0x41c6ce57u32);
     for c in value.encode_utf16() {
         a = (a ^ u32::from(c)).wrapping_mul(2654435761);
@@ -217,7 +223,7 @@ pub(super) fn project(message: &Message, model: Option<&ModelSpec>, position: us
                 }
                 ContentBlock::ToolCall(call)=>{
                     let mut parts=call.id.as_str().split('|');let id=parts.next().unwrap_or_default();
-                    let mut value=json!({"type":"function_call","call_id":id,"name":call.name,"arguments":call.arguments.to_string()});
+                    let mut value=json!({"type":"function_call","call_id":id,"name":call.name,"status":"completed","arguments":call.arguments.to_string()});
                     if let Some(item)=parts.next().filter(|id|(id.starts_with("fc_") || (model.is_some() && id.starts_with("ctc_"))) && !different_model){value["id"]=json!(item);}
                     if same && let Some(namespace)=&call.namespace{value["namespace"]=json!(namespace);}
                     Some(value)

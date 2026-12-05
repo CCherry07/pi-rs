@@ -11,7 +11,7 @@ use super::{
 struct PluginContextEpochInner {
     active: AtomicBool,
     access: Arc<dyn PluginContext>,
-    workspace: Option<crate::WorkspaceSnapshot>,
+    env: crate::Environment,
 }
 
 /// Generation-owned lifetime guard shared by native and JavaScript contexts.
@@ -22,24 +22,25 @@ pub struct PluginContextEpoch {
 
 impl PluginContextEpoch {
     pub fn new(access: Arc<dyn PluginContext>) -> Self {
-        Self::with_workspace(access, None)
+        Self::with_env(access, crate::Environment::empty())
     }
 
-    pub fn with_workspace(
-        access: Arc<dyn PluginContext>,
-        workspace: Option<crate::WorkspaceSnapshot>,
-    ) -> Self {
+    pub fn with_env(access: Arc<dyn PluginContext>, env: crate::Environment) -> Self {
         Self {
             inner: Arc::new(PluginContextEpochInner {
                 active: AtomicBool::new(true),
                 access,
-                workspace,
+                env,
             }),
         }
     }
 
     pub fn unavailable() -> Self {
         Self::new(Arc::new(UnavailablePluginContext))
+    }
+
+    pub fn env(&self) -> &crate::Environment {
+        &self.inner.env
     }
 
     pub fn handle(&self, scope: PluginContextScope) -> PluginContextHandle {
@@ -92,8 +93,8 @@ impl PluginContextHandle {
         self.access()
     }
 
-    pub fn workspace(&self) -> Option<&crate::WorkspaceSnapshot> {
-        self.epoch.inner.workspace.as_ref()
+    pub fn env(&self) -> &crate::Environment {
+        &self.epoch.inner.env
     }
 
     pub fn scope(&self) -> PluginContextScope {

@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use pi::core::{ModelId, ProviderId};
-use pi::plugin::{Plugin, PluginContext, PrepareContext, PrepareError};
+use pi::plugin::{Plugin, PluginContext, PrepareError};
 use pi::prompts::{
     PromptTemplateDiagnosticCode, PromptTemplateLoaderOptions, PromptTemplateSourceKind,
     PromptTemplatesPlugin,
@@ -34,10 +34,13 @@ use pi_plugin_powershell::PowerShellPlugin;
 use pi_plugin_read::ConfiguredReadPlugin;
 use pi_plugin_schedule::{ScheduleOptions, SchedulePlugin};
 use pi_plugin_session_transfer::SessionTransferPlugin;
+use pi_plugin_tidy::{TidyConfig, TidyConfigPatch, TidyPlugin, TidySettingsStore, TidyStyle};
 use pi_plugin_tool_search::ToolSearchPlugin;
 use pi_plugin_workspace::WorkspacePlugin;
 use pi_plugin_write::WritePlugin;
+use pi_workspace::{CodingHostContext, WorkspaceSpec, coding_environment, coding_prepare_context};
 
+use super::activation::ScopedBaseToolLease;
 use crate::host::FeaturesPlugin;
 use crate::host::settings::{
     GenerationSettings, initial_model_request, settings_queue_mode, settings_thinking_budgets,
@@ -48,21 +51,28 @@ use crate::{Config, Features, expand_tilde_path};
 
 const CODING_IMAGE_NORMALIZER_ID: &str = "coding-tool-result-image-normalizer";
 
+const DEFAULT_BASE_TOOLS: [&str; 4] = ["read", "bash", "edit", "write"];
+
+const OPTIONAL_BASE_TOOLS: [&str; 6] = [
+    "powershell",
+    "codemode",
+    "tool_search",
+    "grep",
+    "find",
+    "ls",
+];
+
 #[derive(Clone, Copy)]
-enum DefaultToolActivation {
-    Always,
-    Inactive,
+enum FeatureToolActivation {
     Hashline,
     Subagents,
     Memory,
     Schedule,
 }
 
-impl DefaultToolActivation {
+impl FeatureToolActivation {
     fn is_active(self, features: Features, memory_enabled: bool) -> bool {
         match self {
-            Self::Always => true,
-            Self::Inactive => false,
             Self::Hashline => features.hashline,
             Self::Subagents => features.subagents,
             Self::Memory => memory_enabled,
@@ -71,37 +81,40 @@ impl DefaultToolActivation {
     }
 }
 
-const BUILTIN_TOOLS: [(&str, DefaultToolActivation); 20] = [
-    ("read", DefaultToolActivation::Always),
-    ("bash", DefaultToolActivation::Always),
-    ("edit", DefaultToolActivation::Always),
-    ("write", DefaultToolActivation::Always),
-    ("powershell", DefaultToolActivation::Inactive),
-    ("codemode", DefaultToolActivation::Inactive),
-    ("tool_search", DefaultToolActivation::Inactive),
-    ("grep", DefaultToolActivation::Inactive),
-    ("find", DefaultToolActivation::Inactive),
-    ("ls", DefaultToolActivation::Inactive),
-    ("hashline_edit", DefaultToolActivation::Hashline),
-    ("spawn_agent", DefaultToolActivation::Subagents),
-    ("send_message", DefaultToolActivation::Subagents),
-    ("followup_task", DefaultToolActivation::Subagents),
-    ("wait_agent", DefaultToolActivation::Subagents),
-    ("interrupt_agent", DefaultToolActivation::Subagents),
-    ("list_agents", DefaultToolActivation::Subagents),
-    ("memory", DefaultToolActivation::Memory),
-    ("session_search", DefaultToolActivation::Memory),
-    ("schedule", DefaultToolActivation::Schedule),
+const FEATURE_DEFAULT_TOOLS: [(&str, FeatureToolActivation); 14] = [
+    ("hashline_edit", FeatureToolActivation::Hashline),
+    ("spawn_agent", FeatureToolActivation::Subagents),
+    ("send_message", FeatureToolActivation::Subagents),
+    ("followup_task", FeatureToolActivation::Subagents),
+    ("wait_agent", FeatureToolActivation::Subagents),
+    ("interrupt_agent", FeatureToolActivation::Subagents),
+    ("list_agents", FeatureToolActivation::Subagents),
+    ("memory", FeatureToolActivation::Memory),
+    ("memory_search", FeatureToolActivation::Memory),
+    ("session_search", FeatureToolActivation::Memory),
+    ("skill_view", FeatureToolActivation::Memory),
+    ("skills_list", FeatureToolActivation::Memory),
+    ("skill_manage", FeatureToolActivation::Memory),
+    ("schedule", FeatureToolActivation::Schedule),
 ];
 
-fn is_builtin_tool_name(name: &str) -> bool {
-    BUILTIN_TOOLS.iter().any(|(builtin, _)| *builtin == name)
+fn is_ordinary_builtin_tool(name: &str) -> bool {
+    DEFAULT_BASE_TOOLS.contains(&name) || OPTIONAL_BASE_TOOLS.contains(&name)
+}
+
+fn is_feature_tool_name(name: &str) -> bool {
+    FEATURE_DEFAULT_TOOLS.iter().any(|(tool, _)| *tool == name)
+}
+
+fn is_first_party_builtin_tool(name: &str) -> bool {
+    is_ordinary_builtin_tool(name) || is_feature_tool_name(name)
 }
 
 /// Borrowed, already-prepared components for unified runtime registration.
 /// Configuration, runtime capabilities and activation guards are deliberately separate.
 pub(super) struct GenerationComponents<'a> {
     pub features: FeaturesPlugin,
+    pub tidy_store: Arc<dyn TidySettingsStore>,
     pub workspace_plugin: WorkspacePlugin,
     pub native: &'a NativePlugins,
     pub javascript: Option<&'a JsPluginGeneration>,
@@ -120,10 +133,12 @@ pub(super) struct RuntimeBuildInput<'a> {
     pub dynamic_providers: Option<&'a DynamicProviderCandidate>,
     pub builtin_providers: BuiltinProviderSet,
     pub telemetry: pi_telemetry::TelemetryContext,
+    pub base_tool_lease: Option<ScopedBaseToolLease>,
 }
 
 pub(super) struct RuntimeBuildOutcome {
     pub runtime: PiRuntime,
+    pub resolved_base_tools: Option<Vec<String>>,
     pub initial_model_fallback_message: Option<String>,
     pub context_files: Vec<StartupResourceEntry>,
     pub skills: Vec<StartupResourceEntry>,
@@ -166,6 +181,7 @@ impl GenerationComponents<'_> {
             dynamic_providers,
             builtin_providers,
             telemetry,
+            base_tool_lease,
         } = input;
 
         let features = config.effective_features(&settings.values);
@@ -238,9 +254,9 @@ impl GenerationComponents<'_> {
             .subagents
             .then(|| Arc::new(SubagentSkillPromptProjector::new(self.subagents.clone())));
         let mut builder = if let Some(snapshot) = models_snapshot {
-            builder.provider_plugin_factory(move || snapshot.clone())
+            builder.provider_factory(move || snapshot.clone())
         } else {
-            builder.try_provider_plugin_factory({
+            builder.try_provider({
                 let model_options = model_options.clone();
                 let transport = Arc::clone(&transport);
                 move || {
@@ -344,13 +360,13 @@ impl GenerationComponents<'_> {
         let builder = match self.memory {
             Some(memory) => {
                 let plugin: Arc<dyn Plugin> = memory.clone();
-                builder.try_plugin_arc_factory(move || Ok::<_, String>(Arc::clone(&plugin)))
+                builder.try_plugin_arc(move || Ok::<_, String>(Arc::clone(&plugin)))
             }
             None => builder,
         };
         let mut builder = builder;
         if features.subagents {
-            builder = builder.try_plugin_factory({
+            builder = builder.try_plugin({
                 let subagents = self.subagents.clone();
                 let subagent_options = subagent_options.clone();
                 move || SubagentsPlugin::load(subagents.clone(), subagent_options.clone())
@@ -387,17 +403,24 @@ impl GenerationComponents<'_> {
         let mut builder = builder.map_runtime_builder(|inner| self.native.apply_runtime(inner));
         if let Some(plugin) = self.mcp {
             let plugin = Arc::clone(plugin);
-            builder = builder.try_plugin_arc_factory(move || Ok::<_, String>(Arc::clone(&plugin)));
+            builder = builder.try_plugin_arc(move || Ok::<_, String>(Arc::clone(&plugin)));
+        }
+        if features.tidy {
+            let tidy_config = tidy_config_from_settings(&settings.values.tidy);
+            let store = Arc::clone(&self.tidy_store);
+            builder = builder.plugin_factory(move || {
+                TidyPlugin::new(tidy_config.clone()).with_settings_store(Arc::clone(&store))
+            });
         }
         if let Some(js_generation) = self.javascript {
             for plugin in js_generation.plugins() {
-                builder = builder.try_plugin_arc_factory({
+                builder = builder.try_plugin_arc({
                     let plugin = Arc::clone(&plugin);
                     move || Ok::<_, String>(Arc::clone(&plugin))
                 });
             }
             for plugin in js_generation.provider_plugins() {
-                builder = builder.try_provider_plugin_arc_factory({
+                builder = builder.try_provider_arc({
                     let plugin = Arc::clone(&plugin);
                     move || Ok::<_, String>(Arc::clone(&plugin))
                 });
@@ -407,9 +430,16 @@ impl GenerationComponents<'_> {
         let workspace = config
             .workspace
             .clone()
-            .unwrap_or_else(|| pi::core::WorkspaceSpec::from_cwd(&config.cwd).snapshot());
+            .unwrap_or_else(|| WorkspaceSpec::from_cwd(&config.cwd).snapshot());
+        let mut env = coding_environment(
+            workspace,
+            Some(CodingHostContext::new(&config.agent_dir, project_trusted)),
+        );
+        if let Some(lease) = base_tool_lease {
+            env = env.with_extension(lease);
+        }
         builder = builder
-            .environment(workspace)
+            .env(env)
             .plugin(self.workspace_plugin.clone())
             // Tool images are product policy, and normalization must observe the final result
             // after native, MCP, JavaScript, session-overlay, and workspace hooks have run.
@@ -425,15 +455,7 @@ impl GenerationComponents<'_> {
         resources.project_trusted = project_trusted;
         resources.include_hermes_context = memory_enabled;
 
-        let active_tools = if config.disable_tools {
-            Vec::new()
-        } else {
-            BUILTIN_TOOLS
-                .into_iter()
-                .filter(|(_, activation)| activation.is_active(features, memory_enabled))
-                .map(|(name, _)| name.to_string())
-                .collect()
-        };
+        let active_tools = initial_configured_tools(config, settings, features, memory_enabled);
 
         let runtime = builder
             .thinking_level(settings_thinking_level(
@@ -452,11 +474,13 @@ impl GenerationComponents<'_> {
             .system_prompt(
                 CodingSystemPrompt::new(Default::default())
                     .resources(resources.clone())
+                    .skill_options(features.skills.then(|| skill_options.clone()))
                     .into(),
             )
             .build()?;
 
-        resolve_active_tools(&runtime, config, settings)?;
+        let resolved_base_tools =
+            resolve_active_tools(&runtime, config, settings, features, memory_enabled)?;
 
         let selection = initial_model_request(
             config.requested_provider.as_deref(),
@@ -497,6 +521,7 @@ impl GenerationComponents<'_> {
 
         Ok(RuntimeBuildOutcome {
             runtime,
+            resolved_base_tools,
             initial_model_fallback_message: selection.fallback_message,
             context_files,
             skills,
@@ -506,51 +531,148 @@ impl GenerationComponents<'_> {
     }
 }
 
+fn resolve_base_tool_selection(
+    settings: &GenerationSettings,
+    registered_tools: Option<&HashSet<String>>,
+) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let candidates: Box<dyn Iterator<Item = &str>> = match &settings.values.default_tools {
+        Some(configured) => Box::new(
+            configured
+                .iter()
+                .map(String::as_str)
+                .filter(|name| !is_feature_tool_name(name)),
+        ),
+        None => Box::new(DEFAULT_BASE_TOOLS.into_iter()),
+    };
+    candidates
+        .filter(|name| {
+            registered_tools.is_none_or(|registered| registered.contains(*name))
+                && seen.insert((*name).to_string())
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+fn append_enabled_feature_tools(
+    active_tools: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+    features: Features,
+    memory_enabled: bool,
+    registered_tools: Option<&HashSet<String>>,
+) {
+    for (name, activation) in FEATURE_DEFAULT_TOOLS {
+        if activation.is_active(features, memory_enabled)
+            && registered_tools.is_none_or(|registered| registered.contains(name))
+            && seen.insert(name.to_string())
+        {
+            active_tools.push(name.to_string());
+        }
+    }
+}
+
+fn is_known_registered_first_party_tool(
+    name: &str,
+    features: Features,
+    memory_enabled: bool,
+) -> bool {
+    is_ordinary_builtin_tool(name)
+        || FEATURE_DEFAULT_TOOLS.iter().any(|(tool, activation)| {
+            *tool == name && activation.is_active(features, memory_enabled)
+        })
+}
+
+fn initial_configured_tools(
+    config: &Config,
+    settings: &GenerationSettings,
+    features: Features,
+    memory_enabled: bool,
+) -> Vec<String> {
+    if config.disable_tools {
+        return Vec::new();
+    }
+    if let Some(selected) = &config.selected_tools {
+        let mut seen = HashSet::new();
+        return selected
+            .iter()
+            .filter(|name| {
+                is_known_registered_first_party_tool(name, features, memory_enabled)
+                    && seen.insert((*name).clone())
+            })
+            .cloned()
+            .collect();
+    }
+    let mut active_tools = resolve_base_tool_selection(settings, None)
+        .into_iter()
+        .filter(|name| is_ordinary_builtin_tool(name))
+        .collect::<Vec<_>>();
+    let mut seen = active_tools.iter().cloned().collect::<HashSet<_>>();
+    append_enabled_feature_tools(&mut active_tools, &mut seen, features, memory_enabled, None);
+    active_tools
+}
+
 fn resolve_active_tools(
     runtime: &PiRuntime,
     config: &Config,
     settings: &GenerationSettings,
-) -> Result<(), RuntimeError> {
+    features: Features,
+    memory_enabled: bool,
+) -> Result<Option<Vec<String>>, RuntimeError> {
     let registered_tools = runtime
         .tool_specs()
         .into_iter()
         .map(|spec| spec.name)
         .collect::<HashSet<_>>();
-    let mut active_tools = if config.disable_tools {
-        Vec::new()
+    let (active_tools, resolved_base_tools) = if config.disable_tools {
+        (Vec::new(), None)
     } else if let Some(selected) = &config.selected_tools {
-        selected.clone()
+        let mut seen = HashSet::new();
+        let explicit = selected
+            .iter()
+            .filter(|tool| registered_tools.contains(*tool) && seen.insert((*tool).clone()))
+            .cloned()
+            .collect();
+        (explicit, None)
     } else {
-        settings
-            .values
-            .default_tools
-            .as_ref()
-            .map_or_else(|| runtime.active_tools(), |configured| configured.clone())
-    };
-    active_tools.retain(|tool| registered_tools.contains(tool));
-    let mut seen = active_tools.iter().cloned().collect::<HashSet<_>>();
-    if !config.disable_tools && config.selected_tools.is_none() {
+        let base_tools = resolve_base_tool_selection(settings, Some(&registered_tools));
+        let mut active_tools = base_tools.clone();
+        let mut seen = active_tools.iter().cloned().collect::<HashSet<_>>();
+        append_enabled_feature_tools(
+            &mut active_tools,
+            &mut seen,
+            features,
+            memory_enabled,
+            Some(&registered_tools),
+        );
         for spec in runtime.default_tool_specs() {
-            if !is_builtin_tool_name(&spec.name) && seen.insert(spec.name.clone()) {
+            if !is_first_party_builtin_tool(&spec.name) && seen.insert(spec.name.clone()) {
                 active_tools.push(spec.name);
             }
         }
+        (active_tools, Some(base_tools))
+    };
+    if runtime.active_tools() != active_tools {
+        runtime.set_active_tools(active_tools)?;
     }
-    runtime.set_active_tools(active_tools)
+    Ok(resolved_base_tools)
 }
 
 /// Product extension activation policy; managed children retain their tool ceiling.
 pub(super) fn additional_active_tools(
     runtime: &PiRuntime,
     reload_registered_tools: Option<&[String]>,
+    reload_added_base_tools: &[String],
 ) -> Vec<String> {
+    if runtime.execution_origin() != pi_plugin::SessionExecutionOrigin::User {
+        return Vec::new();
+    }
     runtime
         .active_tools()
         .into_iter()
         .filter(|name| {
-            runtime.execution_origin() == pi_plugin::SessionExecutionOrigin::User
-                && (!is_builtin_tool_name(name)
-                    || reload_registered_tools.is_some_and(|previous| !previous.contains(name)))
+            !is_first_party_builtin_tool(name)
+                || reload_registered_tools.is_some_and(|previous| !previous.contains(name))
+                || reload_added_base_tools.contains(name)
         })
         .collect()
 }
@@ -568,8 +690,8 @@ pub(super) fn prepare_memory(
     let workspace = config
         .workspace
         .clone()
-        .unwrap_or_else(|| pi_core::WorkspaceSpec::from_cwd(&config.cwd).snapshot());
-    let context = PrepareContext::new(workspace, &config.agent_dir, project_trusted);
+        .unwrap_or_else(|| WorkspaceSpec::from_cwd(&config.cwd).snapshot());
+    let context = coding_prepare_context(workspace, &config.agent_dir, project_trusted);
     HermesMemoryPlugin::prepare(&context, Default::default())
         .map(|plugin| plugin.map(Arc::new))
         // Keep the product's existing memory diagnostics when adapting the
@@ -579,4 +701,87 @@ pub(super) fn prepare_memory(
                 message
             }
         })
+}
+
+pub(super) struct CodingTidyStore {
+    settings: pi_settings::SettingsManager,
+    context: pi_settings::SettingsContext,
+}
+
+impl CodingTidyStore {
+    pub(super) fn new(
+        settings: pi_settings::SettingsManager,
+        context: pi_settings::SettingsContext,
+    ) -> Self {
+        Self { settings, context }
+    }
+}
+
+impl TidySettingsStore for CodingTidyStore {
+    fn set_enabled(&self, enabled: bool) -> Result<String, String> {
+        let patch = pi_settings::FeatureSettingsPatch {
+            tidy: Some(enabled),
+            ..Default::default()
+        };
+        self.settings
+            .patch_features(&self.context, pi_settings::SettingsScope::Global, patch)
+            .map_err(|error| error.to_string())?;
+        Ok(self
+            .settings
+            .agent_dir()
+            .join("settings.json")
+            .display()
+            .to_string())
+    }
+
+    fn patch_config(&self, patch: TidyConfigPatch) -> Result<String, String> {
+        let settings_patch = pi_settings::TidySettingsPatch {
+            style: patch.style.map(|style| match style {
+                TidyStyle::Rounded => pi_settings::TidyStyleSetting::Rounded,
+                TidyStyle::Rail => pi_settings::TidyStyleSetting::Rail,
+            }),
+            icons: patch.icons,
+            group_tools: patch.group_tools,
+            always_show_tools: None,
+            highlight_bash: patch.highlight_bash,
+            bash_result_lines: patch.bash_result_lines,
+            write_preview_lines: patch.write_preview_lines,
+            render_markdown_read: patch.render_markdown_read,
+            show_duration: patch.show_duration,
+            frame_messages: patch.frame_messages,
+            clean_copy: patch.clean_copy,
+        };
+        self.settings
+            .patch_tidy(
+                &self.context,
+                pi_settings::SettingsScope::Global,
+                settings_patch,
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(self
+            .settings
+            .agent_dir()
+            .join("settings.json")
+            .display()
+            .to_string())
+    }
+}
+
+fn tidy_config_from_settings(settings: &pi_settings::TidySettings) -> TidyConfig {
+    TidyConfig {
+        style: match settings.style {
+            pi_settings::TidyStyleSetting::Rounded => TidyStyle::Rounded,
+            pi_settings::TidyStyleSetting::Rail => TidyStyle::Rail,
+        },
+        icons: settings.icons,
+        group_tools: settings.group_tools,
+        always_show_tools: settings.always_show_tools.clone(),
+        highlight_bash: settings.highlight_bash,
+        bash_result_lines: settings.bash_result_lines,
+        write_preview_lines: settings.write_preview_lines,
+        render_markdown_read: settings.render_markdown_read,
+        show_duration: settings.show_duration,
+        frame_messages: settings.frame_messages,
+        clean_copy: settings.clean_copy,
+    }
 }

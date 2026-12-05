@@ -295,7 +295,7 @@ impl SessionStore {
         let metadata = JsonlSessionMetadata {
             id: header.id.clone(),
             created_at: header.created_at,
-            cwd: header.cwd.clone(),
+            cwd: header.wire_field_as::<PathBuf>("cwd").ok().flatten(),
             path: path.clone(),
             modified_at,
             source_format: SESSION_SCHEMA_VERSION,
@@ -1922,7 +1922,6 @@ fn validate_ambiguous_optional_fields(
 }
 
 pub(crate) fn validate_header(header: &SessionHeader) -> Result<(), HistoryError> {
-    header.workspace()?;
     header.initial_active_tools()?;
     if header.version != SESSION_SCHEMA_VERSION {
         return Err(HistoryError::UnsupportedSchema(header.version));
@@ -2084,15 +2083,19 @@ mod tests {
     use crate::history::{EntryOrder, HeaderKind, SessionEntryType};
 
     fn header() -> SessionHeader {
-        SessionHeader {
+        let mut header = SessionHeader {
             kind: HeaderKind::Header,
             version: 4,
             id: "session".to_string(),
             created_at: 1,
-            cwd: "/project".into(),
             parent_session_id: None,
             metadata: None,
-        }
+            extra: std::collections::BTreeMap::new(),
+        };
+        header
+            .set_wire_field_value("cwd", Some(&"/project"))
+            .unwrap();
+        header
     }
 
     fn message_entry(message: Message) -> SessionEntry {
@@ -2539,13 +2542,22 @@ mod tests {
 
             let (store, document) = SessionStore::open(&path).unwrap();
 
-            assert_eq!(store.header(), expected);
-            assert_eq!(document.header, expected);
-            assert!(
-                serde_json::to_value(document.header)
+            assert_eq!(store.header().parent_session_id, expected.parent_session_id);
+            assert_eq!(
+                document.header.parent_session_id,
+                expected.parent_session_id
+            );
+            assert_eq!(
+                document
+                    .header
+                    .wire_field_as::<String>("legacyParentSessionPath")
                     .unwrap()
-                    .get("legacyParentSessionPath")
-                    .is_none()
+                    .as_deref(),
+                Some("/old/parent.jsonl")
+            );
+            assert_eq!(
+                serde_json::to_value(&document.header).unwrap()["legacyParentSessionPath"],
+                serde_json::json!("/old/parent.jsonl")
             );
         }
     }

@@ -111,12 +111,7 @@ async fn context_transforms_preserve_current_system_sections_without_exposing_th
         let driver = PluginDriver::new(generation.plugins()).unwrap();
         let (_, signal) = AbortHandle::new();
         let output = driver
-            .context(
-                &RunId::new("run"),
-                std::path::Path::new("."),
-                &signal,
-                original.clone(),
-            )
+            .context(&RunId::new("run"), &signal, original.clone())
             .await
             .unwrap();
         assert!(dispatcher.batches.lock().unwrap().iter().all(|batch| {
@@ -201,7 +196,6 @@ async fn dispatch(driver: &PluginDriver) -> Vec<Message> {
     driver
         .context(
             &RunId::new("run"),
-            std::path::Path::new("."),
             &signal,
             vec![Message::User(UserMessage::text("original", 1))],
         )

@@ -125,17 +125,13 @@ fn transcript_status_uses_one_dot_with_state_colors() {
         let card = tool_renderers::render_tool_card(tool_renderers::ToolRenderInput {
             name: &format!("tool-{index}"),
             args: &serde_json::json!({}),
-            fallback_detail: None,
             fallback_output: None,
             render_result: None,
-            edit_preview: None,
             state: &state,
             expanded: false,
             expand_key_hint: "ctrl+o",
-            cwd: ".",
             output_pad: 1,
             max_width: None,
-            elapsed_ms: None,
             theme: &dark,
         });
         assert_eq!(card.background, expected_bg);
@@ -1307,22 +1303,48 @@ fn interactive_shell_card_uses_dynamic_borders_without_background_and_read_docs_
     assert!(!rendered.contains("excluded from context"));
     assert!(rendered.ends_with("────"));
 
-    let docs_card = tool_renderers::render_tool_card(tool_renderers::ToolRenderInput {
-        name: "read",
-        args: &serde_json::json!({ "path": "docs/architecture.md" }),
-        fallback_detail: None,
-        fallback_output: Some("content"),
-        render_result: None,
-        edit_preview: None,
-        state: &ToolState::Succeeded,
-        expanded: false,
-        expand_key_hint: "ctrl+o",
-        cwd: "/repo",
-        output_pad: 1,
-        max_width: Some(80),
-        elapsed_ms: None,
-        theme: &theme,
-    });
+    let presenters = pi_coding::builtin_tool_presenters();
+    let call_id = ToolCallId::new("call-docs");
+    let args = serde_json::json!({ "path": "docs/architecture.md" });
+    let empty_activities = pi_plugin::EmptyActivityLookup;
+    let preferences = pi_plugin::PresentationPreferences::default();
+    let doc = presenters
+        .present_tool(&pi_plugin::ToolPresentationContext {
+            tool_call_id: &call_id,
+            tool_name: "read",
+            args: &args,
+            fallback_detail: None,
+            fallback_output: Some("content"),
+            render_result: None,
+            preview: None,
+            is_pending: false,
+            is_running: false,
+            is_error: false,
+            error_message: None,
+            duration_ms: None,
+            cwd: "/repo",
+            expanded: false,
+            expand_hint: "ctrl+o",
+            width: 80,
+            activities: &empty_activities,
+            preferences,
+        })
+        .expect("read presenter");
+    let docs_card = super::presentation::render_presentation(
+        &doc,
+        &super::presentation::PresentationRenderCtx {
+            pad: 1,
+            width: 80,
+            expand_hint: "ctrl+o",
+            code_indent: "  ",
+            hyperlinks: false,
+            mermaid_mode: pi_settings::MermaidModeSetting::Off,
+            show_images: false,
+            animation_frame: 0,
+            preferences,
+            theme: &theme,
+        },
+    );
     let docs_text = docs_card
         .lines
         .iter()
@@ -1368,7 +1390,11 @@ async fn app_new_defers_session_discovery_until_resume_and_scanner_handles_facts
     let previous_path = sessions.join("previous.jsonl");
     let previous = pi_session::SessionStore::create(
         &previous_path,
-        pi_session::SessionHeader::new("previous", &cwd),
+        pi_coding::SessionHeaderWorkspaceExt::with_cwd(
+            pi_session::SessionHeader::new("previous"),
+            &cwd,
+        )
+        .unwrap(),
     )
     .unwrap();
     previous
@@ -1410,11 +1436,13 @@ async fn app_new_defers_session_discovery_until_resume_and_scanner_handles_facts
     writeln!(file, "{{\"kind\":\"entry\",\"torn").unwrap();
 
     let runtime = pi_runtime::PiRuntime::builder()
-        .provider_plugin(pi_test_support::ScriptedProviderPlugin::scripted(
+        .env(pi_coding::workspace_environment(
+            pi_coding::WorkspaceSpec::from_cwd(&cwd),
+        ))
+        .provider(pi_test_support::ScriptedProviderPlugin::scripted(
             std::iter::empty::<pi_test_support::ScriptedTurn>(),
         ))
         .agent_options(pi_agent::AgentOptions {
-            cwd: cwd.clone(),
             ..pi_agent::AgentOptions::default()
         })
         .build()

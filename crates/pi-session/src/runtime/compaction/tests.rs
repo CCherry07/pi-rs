@@ -574,7 +574,7 @@ async fn incomplete_or_tool_call_summaries_are_rejected() {
         ),
     ] {
         let runtime = PiRuntime::builder()
-            .provider_plugin(ScriptedProviderPlugin::scripted([turn]))
+            .provider(ScriptedProviderPlugin::scripted([turn]))
             .agent_options(pi_agent::AgentOptions {
                 provider_id: ProviderId::new("scripted"),
                 model_id: ModelId::new("test"),

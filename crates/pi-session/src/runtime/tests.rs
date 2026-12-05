@@ -6,7 +6,7 @@ mod navigation_tests;
 #[path = "queue_tests.rs"]
 mod queue_tests;
 fn generic_system_prompt() -> SystemPrompt {
-    SystemPrompt::dynamic(|_: &pi_core::WorkspaceSnapshot| {
+    SystemPrompt::dynamic(|_: &pi_core::Environment| {
         Ok(pi_runtime::PreparedSystemPrompt::new(
             |_: pi_runtime::PromptContext<'_>| {
                 Ok(pi_runtime::PromptOutput::new(
@@ -35,7 +35,7 @@ use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 use super::compaction::prepare_compaction;
 use super::navigation::{branch_summary_input_messages, tree_preparation};
 use super::options::AutoRetrySettings;
-use super::shell_executor::SessionShellExecutor;
+use super::shell::SessionShellExecutor;
 use super::{AgentSession, PromptOutcome, SessionInput, ShellExecutionOptions};
 use crate::{
     ActiveToolsEntry, AgentMessage, CompactionEntry, CompactionSettings, CustomEntry,
@@ -206,11 +206,10 @@ fn scripted_runtime(turns: impl IntoIterator<Item = ScriptedTurn>) -> PiRuntime 
 
 fn scripted_runtime_in(
     turns: impl IntoIterator<Item = ScriptedTurn>,
-    cwd: &std::path::Path,
+    _cwd: &std::path::Path,
 ) -> PiRuntime {
     PiRuntime::builder()
-        .workspace(pi_core::WorkspaceSpec::from_cwd(cwd))
-        .provider_plugin(ScriptedProviderPlugin::scripted(turns))
+        .provider(ScriptedProviderPlugin::scripted(turns))
         .agent_options(AgentOptions {
             provider_id: ProviderId::new("scripted"),
             model_id: ModelId::new("test"),
@@ -227,11 +226,7 @@ async fn settled_open_restores_the_selected_context() {
     let path = directory.path().join("settled-session.jsonl");
     let runtime = scripted_runtime_in([], directory.path());
     let state = runtime.agent().state();
-    let store = SessionStore::create(
-        &path,
-        SessionHeader::new("settled-session", directory.path()),
-    )
-    .unwrap();
+    let store = SessionStore::create(&path, SessionHeader::new("settled-session")).unwrap();
     store
         .append_batch([
             SessionEntry::ModelChange(ModelChangeEntry {
@@ -296,7 +291,7 @@ async fn extension_messages_and_entries_update_live_and_resumed_session_state() 
         ScriptedProviderPlugin::scripted([ScriptedTurn::Text("done".to_string())]);
     let provider = provider_plugin.provider();
     let runtime = PiRuntime::builder()
-        .provider_plugin(provider_plugin)
+        .provider(provider_plugin)
         .agent_options(AgentOptions {
             provider_id: ProviderId::new("scripted"),
             model_id: ModelId::new("test"),
@@ -374,7 +369,7 @@ async fn extension_messages_and_entries_update_live_and_resumed_session_state() 
         ScriptedProviderPlugin::scripted([ScriptedTurn::Text("resumed".to_string())]);
     let resumed_provider = resumed_plugin.provider();
     let resumed_runtime = PiRuntime::builder()
-        .provider_plugin(resumed_plugin)
+        .provider(resumed_plugin)
         .build()
         .unwrap();
     let reopened = AgentSession::open(resumed_runtime, &path, Default::default())
@@ -396,7 +391,7 @@ async fn session_preserves_an_explicit_agent_message_converter() {
     let plugin = ScriptedProviderPlugin::scripted([ScriptedTurn::Text("done".to_string())]);
     let provider = plugin.provider();
     let runtime = PiRuntime::builder()
-        .provider_plugin(plugin)
+        .provider(plugin)
         .agent_options(AgentOptions {
             convert_to_llm: pi_agent::ConvertToLlm::new(|messages| async move {
                 messages
@@ -488,7 +483,7 @@ async fn summarized_tree_navigation_uses_a_standalone_provider_completion() {
     ]);
     let provider = plugin.provider();
     let runtime = PiRuntime::builder()
-        .provider_plugin(plugin)
+        .provider(plugin)
         .agent_options(AgentOptions {
             provider_id: ProviderId::new("scripted"),
             model_id: ModelId::new("test"),
@@ -592,7 +587,7 @@ fn tree_preparation_collects_only_the_abandoned_branch_in_chronological_order() 
     let directory = tempfile::tempdir().unwrap();
     let store = SessionStore::create(
         directory.path().join("session.jsonl"),
-        SessionHeader::new("session", directory.path()),
+        SessionHeader::new("session"),
     )
     .unwrap();
     let root = store
@@ -640,7 +635,7 @@ fn tree_preparation_collects_only_the_abandoned_branch_in_chronological_order() 
 
     let empty_log = SessionStore::create(
         directory.path().join("empty.jsonl"),
-        SessionHeader::new("empty", directory.path()),
+        SessionHeader::new("empty"),
     )
     .unwrap();
     empty_log.create_lane("target", None).unwrap();
@@ -721,7 +716,7 @@ async fn before_agent_start_custom_messages_follow_the_user_and_persist_as_custo
     let provider = scripted.provider();
     let runtime = PiRuntime::builder()
         .plugin(BeforeStartInjectionPlugin)
-        .provider_plugin(scripted)
+        .provider(scripted)
         .agent_options(AgentOptions {
             provider_id: ProviderId::new("scripted"),
             model_id: ModelId::new("test"),
@@ -782,7 +777,7 @@ async fn session_input_images_reach_the_provider_and_persist() {
     let scripted = ScriptedProviderPlugin::scripted([ScriptedTurn::Text("done".to_string())]);
     let provider = scripted.provider();
     let runtime = PiRuntime::builder()
-        .provider_plugin(scripted)
+        .provider(scripted)
         .agent_options(AgentOptions {
             provider_id: ProviderId::new("scripted"),
             model_id: ModelId::new("test"),
@@ -825,7 +820,7 @@ async fn message_end_replacements_are_the_messages_persisted_and_restored() {
     let path = directory.path().join("session.jsonl");
     let runtime = PiRuntime::builder()
         .plugin(PersistMessageEndReplacement)
-        .provider_plugin(ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
+        .provider(ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
             "provider assistant".to_string(),
         )]))
         .agent_options(AgentOptions {
@@ -873,7 +868,7 @@ async fn agent_settled_hooks_finish_before_the_product_event_and_isolate_failure
             entered: Arc::clone(&entered),
             release: Arc::clone(&release),
         })
-        .provider_plugin(ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
+        .provider(ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
             "done".to_string(),
         )]))
         .agent_options(AgentOptions {
@@ -970,7 +965,7 @@ impl Command for ExplicitCommand {
 fn explicit_command_runtime(calls: Arc<AtomicUsize>, turn: ScriptedTurn) -> PiRuntime {
     PiRuntime::builder()
         .plugin(ExplicitCommandPlugin(calls))
-        .provider_plugin(ScriptedProviderPlugin::scripted([turn]))
+        .provider(ScriptedProviderPlugin::scripted([turn]))
         .agent_options(AgentOptions {
             provider_id: ProviderId::new("scripted"),
             model_id: ModelId::new("test"),
@@ -1102,7 +1097,7 @@ async fn transformed_command_persists_model_text_and_original_display_text() {
     let path = directory.path().join("session.jsonl");
     let runtime = PiRuntime::builder()
         .plugin(ExpandingCommandPlugin)
-        .provider_plugin(ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
+        .provider(ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
             "done".to_string(),
         )]))
         .agent_options(AgentOptions {
@@ -1139,7 +1134,7 @@ async fn transformed_command_publishes_the_original_text_to_product_frontends() 
     let directory = tempfile::tempdir().unwrap();
     let runtime = PiRuntime::builder()
         .plugin(ExpandingCommandPlugin)
-        .provider_plugin(ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
+        .provider(ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
             "done".to_string(),
         )]))
         .agent_options(AgentOptions {
@@ -1190,7 +1185,7 @@ async fn queued_command_restores_the_original_text_after_process_recovery() {
     let path = directory.path().join("queued-command.jsonl");
     let runtime = PiRuntime::builder()
         .plugin(ExpandingCommandPlugin)
-        .provider_plugin(ScriptedProviderPlugin::scripted([
+        .provider(ScriptedProviderPlugin::scripted([
             ScriptedTurn::WaitForAbort,
         ]))
         .agent_options(AgentOptions {
@@ -1448,7 +1443,7 @@ async fn isolated_seed_is_deferred_and_does_not_bill_ancestor_responses() {
     let directory = tempfile::tempdir().unwrap();
     let runtime = |tokens| {
         PiRuntime::builder()
-            .provider_plugin(ScriptedProviderPlugin::scripted([text_turn_with_usage(
+            .provider(ScriptedProviderPlugin::scripted([text_turn_with_usage(
                 "answer", tokens,
             )]))
             .agent_options(AgentOptions {
@@ -1594,7 +1589,7 @@ async fn create_records_only_v4_configuration_and_messages() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("session.jsonl");
     let runtime = PiRuntime::builder()
-        .provider_plugin(ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
+        .provider(ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
             "done".to_string(),
         )]))
         .agent_options(AgentOptions {
@@ -1643,7 +1638,7 @@ async fn prompt_emits_typed_product_run_and_provider_request_spans() {
     let directory = tempfile::tempdir().unwrap();
     let sink = Arc::new(pi_telemetry::InMemoryTelemetrySink::default());
     let runtime = PiRuntime::builder()
-        .provider_plugin(ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
+        .provider(ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
             "done".to_string(),
         )]))
         .agent_options(AgentOptions {
@@ -1900,11 +1895,7 @@ async fn clearing_multiple_queue_items_is_durable_and_failed_clears_publish_no_u
 async fn open_reconciles_interrupted_run_from_reducer_without_replaying_side_effects() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("interrupted-session.jsonl");
-    let store = SessionStore::create(
-        &path,
-        SessionHeader::new("interrupted-session", directory.path()),
-    )
-    .unwrap();
+    let store = SessionStore::create(&path, SessionHeader::new("interrupted-session")).unwrap();
     let user = agent_message(Message::User(UserMessage::text("recover me", 1)));
     let initial = ProvisionedEntry {
         id: "initial-user".to_string(),
@@ -2020,13 +2011,12 @@ async fn open_and_checkout_restore_the_selected_v4_branch() {
     let path = directory.path().join("session.jsonl");
     let runtime = PiRuntime::builder()
         .plugin(TestToolsPlugin::new())
-        .provider_plugin(ScriptedProviderPlugin::scripted([
+        .provider(ScriptedProviderPlugin::scripted([
             ScriptedTurn::Text("first answer".to_string()),
             ScriptedTurn::Text("abandoned answer".to_string()),
         ]))
         .agent_options(AgentOptions {
             active_tools: vec!["echo".to_string()],
-            cwd: directory.path().to_path_buf(),
             ..AgentOptions::default()
         })
         .system_prompt(generic_system_prompt())
@@ -2072,10 +2062,9 @@ async fn open_and_checkout_restore_the_selected_v4_branch() {
     drop(session);
     let runtime = PiRuntime::builder()
         .plugin(TestToolsPlugin::new())
-        .provider_plugin(ScriptedProviderPlugin::scripted([]))
+        .provider(ScriptedProviderPlugin::scripted([]))
         .agent_options(AgentOptions {
             active_tools: vec!["echo".to_string()],
-            cwd: directory.path().to_path_buf(),
             ..AgentOptions::default()
         })
         .system_prompt(generic_system_prompt())
@@ -2095,7 +2084,7 @@ async fn open_and_checkout_restore_the_selected_v4_branch() {
 async fn compaction_uses_persisted_retained_tail() {
     let directory = tempfile::tempdir().unwrap();
     let runtime = PiRuntime::builder()
-        .provider_plugin(ScriptedProviderPlugin::scripted([]))
+        .provider(ScriptedProviderPlugin::scripted([]))
         .build()
         .unwrap();
     let session = AgentSession::create(
@@ -2135,7 +2124,7 @@ async fn compaction_uses_persisted_retained_tail() {
 async fn lifecycle_hooks_can_replace_compaction_and_cancel_tree_navigation() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("session.jsonl");
-    let builder = PiRuntime::builder().provider_plugin(ScriptedProviderPlugin::scripted([]));
+    let builder = PiRuntime::builder().provider(ScriptedProviderPlugin::scripted([]));
     let contexts = Arc::new(Mutex::new(Vec::new()));
     let events = Arc::new(Mutex::new(Vec::new()));
     let runtime = builder
@@ -2219,8 +2208,8 @@ async fn new_session_preserves_a_custom_model_outside_the_catalog() {
 
     let directory = tempfile::tempdir().unwrap();
     let runtime = PiRuntime::builder()
-        .provider_plugin(ScriptedProviderPlugin::scripted([]))
-        .provider_plugin(Catalog)
+        .provider(ScriptedProviderPlugin::scripted([]))
+        .provider(Catalog)
         .agent_options(AgentOptions {
             provider_id: ProviderId::new("scripted"),
             model_id: ModelId::new("unlisted"),
@@ -2267,8 +2256,8 @@ async fn active_context_window_tracks_catalog_model_switches() {
 
     let directory = tempfile::tempdir().unwrap();
     let runtime = PiRuntime::builder()
-        .provider_plugin(ScriptedProviderPlugin::scripted([]))
-        .provider_plugin(Catalog)
+        .provider(ScriptedProviderPlugin::scripted([]))
+        .provider(Catalog)
         .agent_options(AgentOptions {
             provider_id: ProviderId::new("scripted"),
             model_id: ModelId::new("small"),
@@ -2322,8 +2311,8 @@ async fn thinking_changes_and_model_switches_clamp_to_catalog_capabilities() {
 
     let directory = tempfile::tempdir().unwrap();
     let runtime = PiRuntime::builder()
-        .provider_plugin(ScriptedProviderPlugin::scripted([]))
-        .provider_plugin(Catalog)
+        .provider(ScriptedProviderPlugin::scripted([]))
+        .provider(Catalog)
         .agent_options(AgentOptions {
             provider_id: ProviderId::new("scripted"),
             model_id: ModelId::new("sparse"),
@@ -2374,7 +2363,7 @@ async fn manual_compaction_uses_an_isolated_tool_free_completion() {
     ]);
     let provider = provider_plugin.provider();
     let runtime = PiRuntime::builder()
-        .provider_plugin(provider_plugin)
+        .provider(provider_plugin)
         .agent_options(AgentOptions {
             provider_id: ProviderId::new("scripted"),
             model_id: ModelId::new("test"),
@@ -2442,8 +2431,8 @@ async fn manual_compaction_uses_active_model_reasoning_without_a_reserve_based_o
     ]);
     let provider = provider_plugin.provider();
     let runtime = PiRuntime::builder()
-        .provider_plugin(provider_plugin)
-        .provider_plugin(LimitedCatalog)
+        .provider(provider_plugin)
+        .provider(LimitedCatalog)
         .agent_options(AgentOptions {
             provider_id: ProviderId::new("scripted"),
             model_id: ModelId::new("limited"),
@@ -2482,7 +2471,7 @@ async fn threshold_compaction_runs_after_a_completed_turn() {
     ]);
     let provider = provider_plugin.provider();
     let runtime = PiRuntime::builder()
-        .provider_plugin(provider_plugin)
+        .provider(provider_plugin)
         .agent_options(AgentOptions {
             provider_id: ProviderId::new("scripted"),
             model_id: ModelId::new("test"),
@@ -2546,7 +2535,7 @@ async fn overflow_compaction_drops_the_failed_assistant_and_retries_once() {
             ends: Arc::clone(&agent_ends),
             settled: Arc::clone(&agent_settled),
         })
-        .provider_plugin(provider_plugin)
+        .provider(provider_plugin)
         .agent_options(AgentOptions {
             provider_id: ProviderId::new("scripted"),
             model_id: ModelId::new("test"),
@@ -2604,7 +2593,7 @@ async fn transient_provider_failure_retries_without_reprojecting_failed_assistan
     ]);
     let provider = provider_plugin.provider();
     let runtime = PiRuntime::builder()
-        .provider_plugin(provider_plugin)
+        .provider(provider_plugin)
         .agent_options(AgentOptions {
             provider_id: ProviderId::new("scripted"),
             model_id: ModelId::new("test"),
@@ -2706,7 +2695,7 @@ async fn assert_failure_is_not_retried(message: &str) {
         ScriptedProviderPlugin::scripted([ScriptedTurn::Error(message.to_string())]);
     let provider = provider_plugin.provider();
     let runtime = PiRuntime::builder()
-        .provider_plugin(provider_plugin)
+        .provider(provider_plugin)
         .agent_options(AgentOptions {
             provider_id: ProviderId::new("scripted"),
             model_id: ModelId::new("test"),
@@ -2756,7 +2745,7 @@ async fn abort_cancels_retry_backoff_without_starting_another_provider_call() {
     ]);
     let provider = provider_plugin.provider();
     let runtime = PiRuntime::builder()
-        .provider_plugin(provider_plugin)
+        .provider(provider_plugin)
         .agent_options(AgentOptions {
             provider_id: ProviderId::new("scripted"),
             model_id: ModelId::new("test"),
@@ -2819,7 +2808,7 @@ async fn manual_compaction_can_be_aborted_without_waiting_for_the_operation_gate
     ]);
     let provider = provider_plugin.provider();
     let runtime = PiRuntime::builder()
-        .provider_plugin(provider_plugin)
+        .provider(provider_plugin)
         .agent_options(AgentOptions {
             provider_id: ProviderId::new("scripted"),
             model_id: ModelId::new("test"),
@@ -2937,11 +2926,7 @@ async fn context_budget_uses_session_limits_and_clears_after_compaction_and_rest
 async fn reopened_aborted_assistant_is_kept_in_history_and_omitted_from_next_provider_request() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("aborted-reopen.jsonl");
-    let store = SessionStore::create(
-        &path,
-        SessionHeader::new("aborted-reopen", directory.path()),
-    )
-    .unwrap();
+    let store = SessionStore::create(&path, SessionHeader::new("aborted-reopen")).unwrap();
     store
         .append_session_record(SessionEntry::message(
             AgentMessage::from_message(Message::User(UserMessage::text("first question", 1)))
@@ -2979,9 +2964,8 @@ async fn reopened_aborted_assistant_is_kept_in_history_and_omitted_from_next_pro
         ScriptedProviderPlugin::scripted([ScriptedTurn::Text("recovered".to_string())]);
     let provider = provider_plugin.provider();
     let runtime = PiRuntime::builder()
-        .provider_plugin(provider_plugin)
+        .provider(provider_plugin)
         .agent_options(AgentOptions {
-            cwd: directory.path().to_path_buf(),
             provider_id: ProviderId::new("scripted"),
             model_id: ModelId::new("test"),
             ..AgentOptions::default()

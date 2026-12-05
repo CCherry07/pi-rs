@@ -32,6 +32,8 @@ pub struct RegistriesBuilder {
     model_catalog_replacements: HashSet<ProviderId>,
     typed_models: HashMap<(crate::ModelType, ProviderId, ModelId), (PluginId, crate::AnyModelSpec)>,
     typed_catalog_replacements: HashSet<(crate::ModelType, ProviderId)>,
+    tool_presenters: Vec<(PluginId, Arc<dyn crate::ToolPresenter>)>,
+    message_presenters: Vec<(PluginId, Arc<dyn crate::MessagePresenter>)>,
 }
 
 impl RegistriesBuilder {
@@ -84,6 +86,22 @@ impl RegistriesBuilder {
             },
         );
         Ok(())
+    }
+
+    pub fn register_tool_presenter(
+        &mut self,
+        owner: PluginId,
+        presenter: Arc<dyn crate::ToolPresenter>,
+    ) {
+        self.tool_presenters.push((owner, presenter));
+    }
+
+    pub fn register_message_presenter(
+        &mut self,
+        owner: PluginId,
+        presenter: Arc<dyn crate::MessagePresenter>,
+    ) {
+        self.message_presenters.push((owner, presenter));
     }
 
     pub(crate) fn register_provider(
@@ -259,6 +277,10 @@ impl RegistriesBuilder {
                 self.model_order,
                 self.typed_model_order,
             ),
+            presenters: Arc::new(crate::PresentationRegistry::from_registered(
+                self.tool_presenters,
+                self.message_presenters,
+            )),
         }
     }
 }
@@ -270,6 +292,7 @@ pub struct FrozenRegistries {
     commands: HashMap<String, RegisteredCommand>,
     command_order: Vec<String>,
     models: ModelRuntime,
+    presenters: Arc<crate::PresentationRegistry>,
 }
 
 impl FrozenRegistries {
@@ -296,6 +319,7 @@ impl FrozenRegistries {
             commands: HashMap::new(),
             command_order: Vec::new(),
             models: self.models.clone(),
+            presenters: Arc::clone(&self.presenters),
         })
     }
 
@@ -324,6 +348,7 @@ impl FrozenRegistries {
             commands: self.commands.clone(),
             command_order: self.command_order.clone(),
             models: self.models.clone(),
+            presenters: Arc::clone(&self.presenters),
         }
     }
 
@@ -355,7 +380,12 @@ impl FrozenRegistries {
             commands: HashMap::new(),
             command_order: Vec::new(),
             models: self.models.clone(),
+            presenters: Arc::clone(&self.presenters),
         }
+    }
+
+    pub fn presenters(&self) -> Arc<crate::PresentationRegistry> {
+        Arc::clone(&self.presenters)
     }
 
     pub fn command(&self, name: &str) -> Option<Arc<dyn Command>> {

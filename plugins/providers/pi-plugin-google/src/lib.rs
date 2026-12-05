@@ -11,7 +11,7 @@ pub use vertex::{
     GoogleVertexPlugin, google_vertex_models,
 };
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use async_stream::stream;
@@ -26,8 +26,8 @@ use pi_plugin::{
     ProviderRegisterContext, ProviderRequest, ProviderStream,
 };
 use pi_provider::{
-    HttpBodyStream, HttpTransport, ReqwestTransport, SseDecoder, TransportError, insert_header,
-    post_json_with_provider_hooks, read_error_response,
+    HttpBodyStream, HttpTransport, ReqwestTransport, SseDecoder, TransformTarget, TransportError,
+    insert_header, post_json_with_provider_hooks, read_error_response, transform_messages,
 };
 use pi_utils::time::unix_timestamp_ms as now_ms;
 use serde_json::{Value, json};
@@ -289,27 +289,38 @@ pub fn request_body(request: &ProviderRequest) -> Result<Value, ProviderError> {
         body["systemInstruction"] = json!({"parts": [{"text": system_prompt}]});
     }
     if !request.tools.is_empty() {
-        let id = request.model.as_str().to_ascii_lowercase();
-        let supports = id
-            .strip_prefix("gemini-live-")
-            .or_else(|| id.strip_prefix("gemini-"))
-            .and_then(|version| version.split(|c: char| !c.is_ascii_digit()).next())
-            .and_then(|version| version.parse::<u32>().ok())
-            .is_some_and(|major| major >= 3);
+        let supports = supports_google_strict_mode(request);
         let mut strict_used = false;
-        let declarations=request.tools.iter().map(|tool|{
-            let strict=pi_provider::resolve_json_schema_sampling(tool,supports).map_err(ProviderError::Protocol)?;
-            strict_used|=strict.is_some();
-            let mut parameters=strict.unwrap_or(serde_json::from_str(tool.parameters.get()).map_err(|error|ProviderError::Protocol(error.to_string()))?);
-            rewrite_const_as_enum(&mut parameters);
-            Ok(json!({"name":tool.name,"description":tool.description,"parametersJsonSchema":parameters}))
-        }).collect::<Result<Vec<_>,ProviderError>>()?;
-        body["tools"] = json!([{"functionDeclarations":declarations}]);
+        let declarations = request
+            .tools
+            .iter()
+            .map(|tool| {
+                let strict = pi_provider::resolve_json_schema_sampling(tool, supports)
+                    .map_err(ProviderError::Protocol)?;
+                strict_used |= strict.is_some();
+                let mut parameters = strict.unwrap_or(
+                    serde_json::from_str(tool.parameters.get())
+                        .map_err(|error| ProviderError::Protocol(error.to_string()))?,
+                );
+                rewrite_const_as_enum(&mut parameters);
+                Ok(json!({
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parametersJsonSchema": parameters
+                }))
+            })
+            .collect::<Result<Vec<_>, ProviderError>>()?;
+        body["tools"] = json!([{"functionDeclarations": declarations}]);
         if strict_used {
-            body["toolConfig"] = json!({"functionCallingConfig":{"mode":"VALIDATED"}});
+            body["toolConfig"] = json!({"functionCallingConfig": {"mode": "VALIDATED"}});
         }
     }
     let mut generation = serde_json::Map::new();
+    if let Some(temperature) = request.sampling_params.get("temperature") {
+        let value: Value = serde_json::from_str(temperature.get())
+            .map_err(|error| ProviderError::Protocol(error.to_string()))?;
+        generation.insert("temperature".to_string(), value);
+    }
     if let Some(max_tokens) = request.max_output_tokens {
         generation.insert("maxOutputTokens".to_string(), json!(max_tokens));
     }
@@ -338,7 +349,32 @@ fn project_messages(request: &ProviderRequest) -> Vec<Value> {
         .model_spec
         .as_ref()
         .is_some_and(|model| model.input.contains(&pi_core::ModelInput::Image));
-    for message in &request.messages {
+    let target_provider = request
+        .model_spec
+        .as_ref()
+        .map_or(GOOGLE_PROVIDER_ID, |model| model.provider.as_str());
+    let target_api = request
+        .model_spec
+        .as_ref()
+        .map_or(GOOGLE_GENERATIVE_AI_API, |model| model.api.as_str());
+    let target = TransformTarget::from_request(
+        target_provider,
+        target_api,
+        &request.model,
+        request.model_spec.as_ref(),
+    );
+    let transformed = transform_messages(
+        &request.messages,
+        target,
+        Some(|id: &str, _: &pi_core::AssistantMessage| {
+            if include_tool_call_id {
+                normalized_tool_id(id)
+            } else {
+                id.to_string()
+            }
+        }),
+    );
+    for message in &transformed {
         match message {
             Message::System(_) => {}
             Message::User(message) => {
@@ -514,50 +550,41 @@ fn project_messages(request: &ProviderRequest) -> Vec<Value> {
 
 fn google_thinking_config(request: &ProviderRequest) -> Value {
     let id = request.model.as_str().to_ascii_lowercase();
-    let enabled = request.thinking_level != ThinkingLevel::Off;
-    let is_gemini_3_pro = is_gemini_3_pro(&id);
-    let is_gemini_3_flash = is_gemini_3_flash(&id);
-    let is_gemma_4 = is_gemma_4(&id);
-    let uses_levels =
-        is_gemini_3_pro || is_gemini_3_flash || id.contains("gemini-flash-latest") || is_gemma_4;
+    let uses_levels = uses_google_thinking_level(&id);
+    let clamped = request
+        .model_spec
+        .as_ref()
+        .map_or(request.thinking_level, |model| {
+            model.clamp_thinking_level(request.thinking_level)
+        });
+    if request.thinking_level == ThinkingLevel::Off || clamped == ThinkingLevel::Off {
+        if !uses_levels {
+            return json!({"thinkingBudget": 0});
+        }
+        let fallback = request
+            .model_spec
+            .as_ref()
+            .map_or(ThinkingLevel::Off, |model| {
+                model.clamp_thinking_level(ThinkingLevel::Off)
+            });
+        if fallback == ThinkingLevel::Off {
+            return json!({"thinkingBudget": 0});
+        }
+        let resolved = resolve_google_thinking_level(request.model_spec.as_ref(), fallback);
+        return json!({"thinkingLevel": to_google_thinking_level(resolved)});
+    }
+    let resolved = resolve_google_thinking_level(request.model_spec.as_ref(), clamped);
     if uses_levels {
-        let level = if enabled {
-            let mapped = mapped_google_level(request);
-            if is_gemini_3_pro {
-                match mapped {
-                    "minimal" | "low" => "LOW",
-                    _ => "HIGH",
-                }
-            } else if is_gemma_4 {
-                match mapped {
-                    "minimal" | "low" => "MINIMAL",
-                    _ => "HIGH",
-                }
-            } else {
-                match mapped {
-                    "minimal" => "MINIMAL",
-                    "low" => "LOW",
-                    "medium" => "MEDIUM",
-                    _ => "HIGH",
-                }
-            }
-        } else if is_gemini_3_pro {
-            "LOW"
-        } else {
-            "MINIMAL"
-        };
-        json!({"includeThoughts": enabled, "thinkingLevel": level})
+        json!({
+            "includeThoughts": true,
+            "thinkingLevel": to_google_thinking_level(resolved)
+        })
     } else {
-        let budget = if enabled {
-            request
-                .thinking_budgets
-                .and_then(|budgets| budgets.for_level(request.thinking_level))
-                .and_then(|budget| i64::try_from(budget).ok())
-                .unwrap_or_else(|| google_thinking_budget(&id, request.thinking_level))
-        } else {
-            0
-        };
-        json!({"includeThoughts": enabled, "thinkingBudget": budget})
+        let budget = google_thinking_budget(&id, resolved, request.thinking_budgets);
+        json!({
+            "includeThoughts": true,
+            "thinkingBudget": budget
+        })
     }
 }
 
@@ -582,6 +609,11 @@ pub fn stream_response(
     signal: AbortSignal,
 ) -> ProviderStream {
     let api = api.into();
+    let provider_label = if api == GOOGLE_VERTEX_API {
+        "Google Vertex"
+    } else {
+        "Google"
+    };
     Box::pin(stream! {
         yield Ok(StreamEvent::Start {
             metadata: ResponseMetadata::new(
@@ -592,7 +624,7 @@ pub fn stream_response(
             ),
         });
         let mut decoder = SseDecoder::new();
-        let mut state = GoogleStreamState::new(&model);
+        let mut state = GoogleStreamState::new(&model, provider_label);
         loop {
             let next = tokio::select! {
                 _ = signal.wait() => { yield Err(ProviderError::Aborted); return; }
@@ -607,9 +639,7 @@ pub fn stream_response(
                     for event in decoded {
                         match state.consume(&event.data) {
                             Ok(events) => {
-                                let done = events.iter().any(|event| matches!(event, StreamEvent::Done { .. }));
                                 for event in events { yield Ok(event); }
-                                if done { return; }
                             }
                             Err(error) => { yield Err(error); return; }
                         }
@@ -641,27 +671,41 @@ struct GoogleStreamState {
     thinking_index: Option<usize>,
     next_index: usize,
     next_tool: usize,
+    seen_tool_ids: HashSet<String>,
+    saw_tool_call: bool,
     usage: Usage,
     reason: Option<StopReason>,
+    raw_stop_reason: Option<String>,
+    prompt_block_error: Option<String>,
+    received_chunks: usize,
     closed: bool,
     saw_finish_reason: bool,
+    saw_response_id: bool,
     signatures: HashMap<usize, String>,
     requested_model: String,
+    provider_label: &'static str,
 }
 
 impl GoogleStreamState {
-    fn new(model: &pi_core::ModelId) -> Self {
+    fn new(model: &pi_core::ModelId, provider_label: &'static str) -> Self {
         Self {
             text_index: None,
             thinking_index: None,
             next_index: 0,
             next_tool: 0,
+            seen_tool_ids: HashSet::new(),
+            saw_tool_call: false,
             usage: Usage::default(),
             reason: None,
+            raw_stop_reason: None,
+            prompt_block_error: None,
+            received_chunks: 0,
             closed: false,
             saw_finish_reason: false,
+            saw_response_id: false,
             signatures: HashMap::new(),
             requested_model: model.as_str().to_string(),
+            provider_label,
         }
     }
 
@@ -669,21 +713,41 @@ impl GoogleStreamState {
         let value: Value = serde_json::from_str(data).map_err(|error| {
             ProviderError::Protocol(format!("invalid Google SSE JSON: {error}"))
         })?;
+        self.received_chunks += 1;
         if let Some(message) = value.pointer("/error/message").and_then(Value::as_str) {
             return Err(ProviderError::Failure(message.to_string()));
         }
+        if self.prompt_block_error.is_none()
+            && let Some(feedback) = value.get("promptFeedback")
+            && feedback
+                .get("blockReason")
+                .and_then(Value::as_str)
+                .is_some()
+        {
+            self.prompt_block_error =
+                Some(format_prompt_block_error(self.provider_label, feedback));
+        }
         self.update_usage(value.get("usageMetadata"));
         let mut events = Vec::new();
+        let response_id = if !self.saw_response_id {
+            value
+                .get("responseId")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .map(|id| {
+                    self.saw_response_id = true;
+                    id.to_string()
+                })
+        } else {
+            None
+        };
         let response_patch = ResponseMetadataPatch {
             response_model: value
                 .get("modelVersion")
                 .and_then(Value::as_str)
                 .filter(|model| *model != self.requested_model.as_str())
                 .map(str::to_string),
-            response_id: value
-                .get("responseId")
-                .and_then(Value::as_str)
-                .map(str::to_string),
+            response_id,
             ..ResponseMetadataPatch::default()
         };
         if response_patch.response_model.is_some() || response_patch.response_id.is_some() {
@@ -729,7 +793,11 @@ impl GoogleStreamState {
                             index
                         })
                     };
-                    if let Some(signature) = part.get("thoughtSignature").and_then(Value::as_str) {
+                    if let Some(signature) = part
+                        .get("thoughtSignature")
+                        .and_then(Value::as_str)
+                        .filter(|sig| !sig.is_empty())
+                    {
                         self.signatures.insert(index, signature.to_string());
                     }
                     if !text.is_empty() {
@@ -748,19 +816,24 @@ impl GoogleStreamState {
                 }
                 if let Some(call) = part.get("functionCall") {
                     self.close_text(&mut events);
-                    let id = call
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                        .unwrap_or_else(|| {
-                            self.next_tool += 1;
-                            format!("google-tool-{}", self.next_tool)
-                        });
                     let name = call
                         .get("name")
                         .and_then(Value::as_str)
                         .unwrap_or_default()
                         .to_string();
+                    let provided = call
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty());
+                    let id = match provided {
+                        Some(id) if !self.seen_tool_ids.contains(id) => id.to_string(),
+                        _ => {
+                            self.next_tool += 1;
+                            format!("{name}_{}_{}", now_ms(), self.next_tool)
+                        }
+                    };
+                    self.seen_tool_ids.insert(id.clone());
+                    self.saw_tool_call = true;
                     let index = self.next_index;
                     self.next_index += 1;
                     events.push(StreamEvent::ToolCallStart {
@@ -781,9 +854,9 @@ impl GoogleStreamState {
                         thought_signature: part
                             .get("thoughtSignature")
                             .and_then(Value::as_str)
+                            .filter(|sig| !sig.is_empty())
                             .map(str::to_string),
                     });
-                    self.reason = Some(StopReason::ToolUse);
                 }
             }
         }
@@ -792,23 +865,17 @@ impl GoogleStreamState {
             .and_then(Value::as_str)
         {
             self.saw_finish_reason = true;
-            self.reason = Some(match reason {
-                "MAX_TOKENS" => StopReason::Length,
-                "STOP" if self.reason == Some(StopReason::ToolUse) => StopReason::ToolUse,
-                "STOP" => StopReason::Stop,
-                _ => StopReason::Error,
-            });
-            self.close_text(&mut events);
-            self.closed = true;
+            self.raw_stop_reason = Some(reason.to_string());
+            let mut mapped = map_google_stop_reason(reason);
+            if self.saw_tool_call && mapped == StopReason::Stop {
+                mapped = StopReason::ToolUse;
+            }
+            self.reason = Some(mapped);
             events.push(StreamEvent::Metadata {
                 patch: ResponseMetadataPatch {
                     raw_stop_reason: Some(reason.to_string()),
                     ..ResponseMetadataPatch::default()
                 },
-            });
-            events.push(StreamEvent::Done {
-                reason: self.reason.unwrap_or(StopReason::Stop),
-                usage: self.usage.clone(),
             });
         }
         Ok(events)
@@ -863,79 +930,178 @@ impl GoogleStreamState {
         if self.closed {
             return Ok(Vec::new());
         }
+        self.closed = true;
         if !self.saw_finish_reason {
-            return Err(ProviderError::Protocol(
-                "Google stream ended without a finish reason".to_string(),
-            ));
+            if let Some(block_error) = self.prompt_block_error.take() {
+                return Err(ProviderError::Failure(block_error));
+            }
+            let label = if self.received_chunks == 1 {
+                "chunk"
+            } else {
+                "chunks"
+            };
+            return Err(ProviderError::Protocol(format!(
+                "{} stream ended without a finish reason after receiving {} {}",
+                self.provider_label, self.received_chunks, label
+            )));
+        }
+        let reason = self.reason.unwrap_or(StopReason::Stop);
+        if matches!(reason, StopReason::Error | StopReason::Aborted) {
+            let message = self
+                .raw_stop_reason
+                .as_deref()
+                .map(|raw| format!("Provider stopped with: {raw}"))
+                .unwrap_or_else(|| "An unknown error occurred".to_string());
+            return Err(ProviderError::Failure(message));
         }
         let mut events = Vec::new();
         self.close_text(&mut events);
-        self.closed = true;
         events.push(StreamEvent::Done {
-            reason: self.reason.unwrap_or(StopReason::Stop),
+            reason,
             usage: self.usage.clone(),
         });
         Ok(events)
     }
 }
 
-fn is_gemini_3_pro(id: &str) -> bool {
-    is_gemini_3_kind(id, "pro")
-}
-
-fn is_gemini_3_flash(id: &str) -> bool {
-    is_gemini_3_kind(id, "flash")
-        || matches!(id, "gemini-flash-latest" | "gemini-flash-lite-latest")
-}
-
-fn is_gemini_3_kind(id: &str, kind: &str) -> bool {
-    let Some(rest) = id.strip_prefix("gemini-3") else {
-        return false;
-    };
-    let rest = if let Some(version) = rest.strip_prefix('.') {
-        version.trim_start_matches(|character: char| character.is_ascii_digit())
-    } else {
-        rest
-    };
-    rest.starts_with(&format!("-{kind}"))
-}
-
-fn is_gemma_4(id: &str) -> bool {
-    id.contains("gemma-4") || id.contains("gemma4")
-}
-
-fn mapped_google_level(request: &ProviderRequest) -> &str {
-    if matches!(
-        request.thinking_level,
-        ThinkingLevel::XHigh | ThinkingLevel::Max
-    ) {
-        return "high";
+fn map_google_stop_reason(reason: &str) -> StopReason {
+    match reason {
+        "STOP" => StopReason::Stop,
+        "MAX_TOKENS" | "CONTINUATION" => StopReason::Length,
+        _ => StopReason::Error,
     }
-    request
+}
+
+fn format_prompt_block_error(provider_label: &str, feedback: &Value) -> String {
+    let reason = feedback
+        .get("blockReason")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown reason");
+    let mut details = vec![format!("{provider_label} prompt blocked: {reason}")];
+    if let Some(msg) = feedback
+        .get("blockReasonMessage")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        details.push(msg.to_string());
+    }
+    if let Some(ratings) = feedback.get("safetyRatings").and_then(Value::as_array) {
+        let formatted: Vec<String> = ratings
+            .iter()
+            .filter_map(|rating| {
+                let category = rating.get("category").and_then(Value::as_str)?;
+                let prob = rating.get("probability").and_then(Value::as_str);
+                Some(match prob {
+                    Some(prob) if !prob.is_empty() => format!("{category} ({prob})"),
+                    _ => category.to_string(),
+                })
+            })
+            .collect();
+        if !formatted.is_empty() {
+            let plural = if formatted.len() == 1 { "" } else { "s" };
+            details.push(format!("Safety rating{plural}: {}", formatted.join(", ")));
+        }
+    }
+    details.join(". ")
+}
+
+fn supports_google_strict_mode(request: &ProviderRequest) -> bool {
+    if let Some(override_flag) = request
         .model_spec
         .as_ref()
-        .and_then(|model| {
-            model
-                .thinking_level_map
-                .get(request.thinking_level.as_str())
-        })
-        .and_then(|level| level.as_deref())
-        .unwrap_or_else(|| request.thinking_level.as_str())
+        .and_then(|model| model.compat.as_ref())
+        .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok())
+        .and_then(|compat| compat.get("supportsStrictMode").and_then(Value::as_bool))
+    {
+        return override_flag;
+    }
+    gemini_major_version(request.model.as_str()).is_some_and(|major| major >= 3)
 }
 
-fn google_thinking_budget(id: &str, level: ThinkingLevel) -> i64 {
-    let level = match level {
-        ThinkingLevel::XHigh | ThinkingLevel::Max => ThinkingLevel::High,
-        level => level,
-    };
+fn uses_google_thinking_level(lower_id: &str) -> bool {
+    is_gemini_3_pro_or_flash(lower_id)
+        || gemini_major_version(lower_id).is_some_and(|major| major >= 4)
+        || matches!(lower_id, "gemini-flash-latest" | "gemini-flash-lite-latest")
+        || is_gemma_4(lower_id)
+}
+
+fn is_gemini_3_pro_or_flash(lower_id: &str) -> bool {
+    let mut rest = lower_id;
+    while let Some(pos) = rest.find("gemini-3") {
+        let after = &rest[pos + "gemini-3".len()..];
+        let after_minor = if let Some(minor) = after.strip_prefix('.') {
+            let digits = minor.bytes().take_while(u8::is_ascii_digit).count();
+            if digits > 0 { &minor[digits..] } else { after }
+        } else {
+            after
+        };
+        if after_minor.starts_with("-pro") || after_minor.starts_with("-flash") {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
+fn is_gemma_4(lower_id: &str) -> bool {
+    lower_id.contains("gemma-4") || lower_id.contains("gemma4")
+}
+
+fn resolve_google_thinking_level(
+    model_spec: Option<&pi_core::ModelSpec>,
+    level: ThinkingLevel,
+) -> &'static str {
+    let mapped = model_spec
+        .and_then(|model| model.thinking_level_map.get(level.as_str()))
+        .and_then(|mapped| mapped.as_deref());
+    let resolved = mapped.unwrap_or_else(|| level.as_str());
+    match resolved.to_ascii_lowercase().as_str() {
+        "minimal" => "minimal",
+        "low" => "low",
+        "medium" => "medium",
+        "xhigh" => "xhigh",
+        _ => "high",
+    }
+}
+
+fn to_google_thinking_level(level: &str) -> &'static str {
     match level {
-        ThinkingLevel::Off => 0,
-        ThinkingLevel::Minimal if id.contains("2.5-flash-lite") => 512,
-        ThinkingLevel::Minimal if id.contains("2.5-pro") || id.contains("2.5-flash") => 128,
-        ThinkingLevel::Low if id.contains("2.5-") => 2_048,
-        ThinkingLevel::Medium if id.contains("2.5-") => 8_192,
-        ThinkingLevel::High if id.contains("2.5-pro") => 32_768,
-        ThinkingLevel::High if id.contains("2.5-flash") => 24_576,
+        "minimal" => "MINIMAL",
+        "low" => "LOW",
+        "medium" => "MEDIUM",
+        "xhigh" => "XHIGH",
+        _ => "HIGH",
+    }
+}
+
+fn google_thinking_budget(
+    lower_id: &str,
+    resolved_level: &str,
+    custom_budgets: Option<pi_core::ThinkingBudgets>,
+) -> i64 {
+    let budget_level = match resolved_level {
+        "minimal" => ThinkingLevel::Minimal,
+        "low" => ThinkingLevel::Low,
+        "medium" => ThinkingLevel::Medium,
+        _ => ThinkingLevel::High,
+    };
+    if let Some(custom) = custom_budgets
+        .and_then(|budgets| budgets.for_level(budget_level))
+        .and_then(|budget| i64::try_from(budget).ok())
+    {
+        return custom;
+    }
+    match budget_level {
+        ThinkingLevel::Minimal if lower_id.contains("2.5-flash-lite") => 512,
+        ThinkingLevel::Minimal
+            if lower_id.contains("2.5-pro") || lower_id.contains("2.5-flash") =>
+        {
+            128
+        }
+        ThinkingLevel::Low if lower_id.contains("2.5-") => 2_048,
+        ThinkingLevel::Medium if lower_id.contains("2.5-") => 8_192,
+        ThinkingLevel::High if lower_id.contains("2.5-pro") => 32_768,
+        ThinkingLevel::High if lower_id.contains("2.5-flash") => 24_576,
         _ => -1,
     }
 }
@@ -952,11 +1118,19 @@ fn supports_multimodal_function_response(id: &str) -> bool {
 
 fn gemini_major_version(id: &str) -> Option<u64> {
     let lower = id.to_ascii_lowercase();
-    lower
-        .strip_prefix("gemini-live-")
-        .or_else(|| lower.strip_prefix("gemini-"))
-        .and_then(|rest| rest.split(['-', '.']).next())
-        .and_then(|major| major.parse().ok())
+    let mut rest = lower.as_str();
+    while let Some(pos) = rest.find("gemini-") {
+        let after = &rest[pos + "gemini-".len()..];
+        let after = after.strip_prefix("live-").unwrap_or(after);
+        let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
+        if !digits.is_empty()
+            && let Ok(major) = digits.parse::<u64>()
+        {
+            return Some(major);
+        }
+        rest = after;
+    }
+    None
 }
 
 fn usable_google_signature(same_model: bool, signature: Option<&str>) -> Option<&str> {
@@ -964,9 +1138,9 @@ fn usable_google_signature(same_model: bool, signature: Option<&str>) -> Option<
         same_model
             && !signature.is_empty()
             && signature.len() % 4 == 0
-            && signature
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='))
+            && signature.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'_' | b'-' | b'=')
+            })
     })
 }
 
@@ -1147,6 +1321,9 @@ mod tests {
             headers: BTreeMap::new(),
             sampling_params: BTreeMap::new(),
             session_id: None,
+            service_tier: None,
+            thinking_display: None,
+            metadata_user_id: None,
         }
     }
 
@@ -1287,7 +1464,7 @@ mod tests {
 
     #[test]
     fn stream_state_preserves_response_identity_and_raw_finish_reason() {
-        let mut state = GoogleStreamState::new(&ModelId::new("requested-model"));
+        let mut state = GoogleStreamState::new(&ModelId::new("requested-model"), "Google");
         let events = state
             .consume(
                 r#"{"responseId":"response-1","modelVersion":"resolved-model","candidates":[{"finishReason":"MAX_TOKENS"}]}"#,
@@ -1303,6 +1480,111 @@ mod tests {
             event,
             StreamEvent::Metadata { patch }
                 if patch.raw_stop_reason.as_deref() == Some("MAX_TOKENS")
+        )));
+    }
+
+    #[tokio::test]
+    async fn google_conformance_thinking_signatures_trailing_usage_and_errors() {
+        // Gemini 4 & prefixed Gemini 3 + XHIGH + compat.supportsStrictMode + URL-safe base64
+        let mut model = ModelSpec::new(
+            "google",
+            "vendor-gemini-4-argon",
+            "Gemini 4",
+            GOOGLE_GENERATIVE_AI_API,
+        );
+        model.reasoning = true;
+        model
+            .thinking_level_map
+            .insert("xhigh".into(), Some("xhigh".into()));
+        let mut req = request();
+        req.model = model.id.clone();
+        req.model_spec = Some(model.clone());
+        req.thinking_level = ThinkingLevel::XHigh;
+        let body = request_body(&req).unwrap();
+        assert_eq!(
+            body["generationConfig"]["thinkingConfig"],
+            json!({"includeThoughts": true, "thinkingLevel": "XHIGH"})
+        );
+        // Disabled thinking omits includeThoughts
+        req.thinking_level = ThinkingLevel::Off;
+        let disabled = request_body(&req).unwrap();
+        assert_eq!(
+            disabled["generationConfig"]["thinkingConfig"],
+            json!({"thinkingBudget": 0})
+        );
+        // URL-safe base64 signature is accepted
+        assert_eq!(usable_google_signature(true, Some("ab-_")), Some("ab-_"));
+
+        // Trailing usage chunk AFTER finishReason is captured before Done!
+        let chunks = vec![
+            Ok(b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\",\"thoughtSignature\":\"ab-_\"}]},\"finishReason\":\"STOP\"}]}\n\n".to_vec()),
+            Ok(b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"\",\"thoughtSignature\":\"\"}]}}],\"usageMetadata\":{\"promptTokenCount\":12,\"cachedContentTokenCount\":4,\"candidatesTokenCount\":5,\"thoughtsTokenCount\":2,\"totalTokenCount\":19}}\n\n".to_vec()),
+        ];
+        let events = google_stream(
+            ProviderId::new("google"),
+            ModelId::new("gemini-4-argon"),
+            Box::pin(stream::iter(chunks)),
+            AbortHandle::new().1,
+        )
+        .collect::<Vec<_>>()
+        .await;
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            Ok(StreamEvent::TextEnd { text_signature: Some(sig), .. }) if sig == "ab-_"
+        )));
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            Ok(StreamEvent::Done { reason: StopReason::Stop, usage })
+                if usage.input == 8 && usage.cache_read == 4 && usage.output == 7
+        )));
+
+        // SAFETY finishReason surfaces an error at EOF
+        let safety = google_stream(
+            ProviderId::new("google"),
+            ModelId::new("gemini"),
+            Box::pin(stream::iter([Ok(
+                b"data: {\"candidates\":[{\"finishReason\":\"SAFETY\"}]}\n\n".to_vec(),
+            )])),
+            AbortHandle::new().1,
+        )
+        .collect::<Vec<_>>()
+        .await;
+        assert!(
+            safety
+                .iter()
+                .any(|ev| matches!(ev, Err(ProviderError::Failure(msg)) if msg.contains("SAFETY")))
+        );
+
+        // promptFeedback.blockReason surfaces an error when no finishReason arrives
+        let blocked = google_stream(
+            ProviderId::new("google"),
+            ModelId::new("gemini"),
+            Box::pin(stream::iter([Ok(
+                b"data: {\"promptFeedback\":{\"blockReason\":\"PROHIBITED_CONTENT\",\"blockReasonMessage\":\"policy\"}}\n\n".to_vec(),
+            )])),
+            AbortHandle::new().1,
+        )
+        .collect::<Vec<_>>()
+        .await;
+        assert!(blocked.iter().any(|ev| matches!(ev, Err(ProviderError::Failure(msg)) if msg.contains("PROHIBITED_CONTENT"))));
+
+        // CONTINUATION maps to StopReason::Length
+        let cont = google_stream(
+            ProviderId::new("google"),
+            ModelId::new("gemini"),
+            Box::pin(stream::iter([Ok(
+                b"data: {\"candidates\":[{\"finishReason\":\"CONTINUATION\"}]}\n\n".to_vec(),
+            )])),
+            AbortHandle::new().1,
+        )
+        .collect::<Vec<_>>()
+        .await;
+        assert!(cont.iter().any(|ev| matches!(
+            ev,
+            Ok(StreamEvent::Done {
+                reason: StopReason::Length,
+                ..
+            })
         )));
     }
 

@@ -79,7 +79,6 @@ impl SessionContextAccess for StaticAccess {
         .expect("fixture entry raw value is within the plugin depth bound");
         Ok(SessionSnapshot::new(
             "session-1".to_string(),
-            PathBuf::from("/workspace"),
             PathBuf::from("/sessions"),
             Some(PathBuf::from("/sessions/session-1.jsonl")),
             Some("demo".to_string()),
@@ -89,18 +88,6 @@ impl SessionContextAccess for StaticAccess {
             BTreeMap::from([("entry-1".to_string(), "checkpoint".to_string())]),
             parse_raw_value(br#"{"id":"session-1","future":true}"#).unwrap(),
         ))
-    }
-
-    fn cwd(&self) -> PluginContextResult<PathBuf> {
-        Ok(PathBuf::from("/workspace"))
-    }
-
-    fn session_cwd(&self) -> PluginContextResult<PathBuf> {
-        Ok(PathBuf::from("/workspace"))
-    }
-
-    fn is_project_trusted(&self) -> PluginContextResult<bool> {
-        Ok(true)
     }
 
     fn session_name(&self) -> PluginContextResult<Option<String>> {
@@ -276,12 +263,23 @@ impl SessionContextAccess for ReplacingAccess {
 async fn typed_context_calls_the_plugin_contract_without_json_round_trips() {
     let access = access();
     let trait_access: Arc<dyn PluginContext> = access.clone();
-    let epoch = PluginContextEpoch::new(trait_access);
+    let env = crate::Environment::builder()
+        .metadata("app.tenant", &"acme")
+        .unwrap()
+        .build();
+    let epoch = PluginContextEpoch::with_env(trait_access, env);
     let context = epoch.context();
 
     assert_eq!(context.ui.mode().unwrap(), PresentationMode::Tui);
-    assert_eq!(context.session.cwd().unwrap(), PathBuf::from("/workspace"));
-    assert!(context.session.is_project_trusted().unwrap());
+    assert_eq!(
+        context
+            .session
+            .env()
+            .metadata::<String>("app.tenant")
+            .unwrap()
+            .as_deref(),
+        Some("acme")
+    );
     assert_eq!(context.session.name().unwrap().as_deref(), Some("demo"));
     assert_eq!(context.session.entries().unwrap().len(), 1);
     let snapshot = context.session.snapshot().unwrap();

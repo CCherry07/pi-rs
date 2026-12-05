@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use pi_core::AbortSignal;
@@ -21,7 +22,7 @@ impl ConfigValueResolver {
     /// Pi treats commands as configured without running them during availability
     /// checks. Literal templates are available only while every variable is set.
     pub fn is_configured(&self, configured: &str) -> bool {
-        configured.starts_with('!') || resolve_template(configured).is_ok()
+        configured.starts_with('!') || resolve_template(configured, None).is_ok()
     }
 
     pub async fn resolve(
@@ -30,10 +31,21 @@ impl ConfigValueResolver {
         description: &str,
         signal: &AbortSignal,
     ) -> Result<String, ResolveError> {
+        self.resolve_with_env(configured, description, None, signal)
+            .await
+    }
+
+    pub async fn resolve_with_env(
+        &self,
+        configured: &str,
+        description: &str,
+        provider_env: Option<&BTreeMap<String, String>>,
+        signal: &AbortSignal,
+    ) -> Result<String, ResolveError> {
         if let Some(command) = configured.strip_prefix('!') {
             return self.resolve_command(command, description, signal).await;
         }
-        resolve_template(configured).map_err(|name| {
+        resolve_template(configured, provider_env).map_err(|name| {
             ResolveError::Failed(format!(
                 "failed to resolve {description} from environment variable {name}"
             ))
@@ -75,7 +87,10 @@ impl ConfigValueResolver {
     }
 }
 
-fn resolve_template(configured: &str) -> Result<String, String> {
+fn resolve_template(
+    configured: &str,
+    provider_env: Option<&BTreeMap<String, String>>,
+) -> Result<String, String> {
     let characters = configured.chars().collect::<Vec<_>>();
     let mut output = String::new();
     let mut index = 0;
@@ -106,7 +121,7 @@ fn resolve_template(configured: &str) -> Result<String, String> {
             let end = index + 2 + relative_end;
             let name = characters[index + 2..end].iter().collect::<String>();
             if valid_env_name(&name) {
-                output.push_str(&environment_value(&name)?);
+                output.push_str(&environment_value(&name, provider_env)?);
             } else {
                 output.extend(characters[index..=end].iter());
             }
@@ -121,7 +136,7 @@ fn resolve_template(configured: &str) -> Result<String, String> {
                 end += 1;
             }
             let name = characters[index + 1..end].iter().collect::<String>();
-            output.push_str(&environment_value(&name)?);
+            output.push_str(&environment_value(&name, provider_env)?);
             index = end;
             continue;
         }
@@ -139,8 +154,20 @@ fn valid_env_name(name: &str) -> bool {
         && characters.all(|character| character == '_' || character.is_ascii_alphanumeric())
 }
 
-fn environment_value(name: &str) -> Result<String, String> {
-    std::env::var(name).map_err(|_| name.to_string())
+fn environment_value(
+    name: &str,
+    provider_env: Option<&BTreeMap<String, String>>,
+) -> Result<String, String> {
+    if let Some(value) = provider_env
+        .and_then(|env| env.get(name))
+        .filter(|value| !value.is_empty())
+    {
+        return Ok(value.clone());
+    }
+    std::env::var(name)
+        .ok()
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| name.to_string())
 }
 
 #[cfg(test)]
@@ -215,12 +242,24 @@ mod tests {
     #[test]
     fn templates_support_pi_escapes_without_requiring_environment_mutation() {
         assert_eq!(
-            resolve_template("price=$$5 and $!literal"),
+            resolve_template("price=$$5 and $!literal", None),
             Ok("price=$5 and !literal".into())
         );
         assert_eq!(
-            resolve_template(concat!("$", "{not-valid}")),
+            resolve_template(concat!("$", "{not-valid}"), None),
             Ok(concat!("$", "{not-valid}").into())
+        );
+        let env = BTreeMap::from([
+            ("CUSTOM_TOKEN".to_string(), "tok-123".to_string()),
+            ("EMPTY_TOKEN".to_string(), String::new()),
+        ]);
+        assert_eq!(
+            resolve_template("Bearer ${CUSTOM_TOKEN}", Some(&env)),
+            Ok("Bearer tok-123".into())
+        );
+        assert_eq!(
+            resolve_template("Bearer $EMPTY_TOKEN", Some(&env)),
+            Err("EMPTY_TOKEN".into())
         );
     }
 }

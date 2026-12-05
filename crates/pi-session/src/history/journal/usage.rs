@@ -96,6 +96,7 @@ pub(super) fn aggregate_usage(
     let mut cache_write = i128::from(base.cache_write);
     let mut cache_write_1h = base.cache_write_1h.map(i128::from);
     let mut reasoning = base.reasoning.map(i128::from);
+    let mut image_output = base.image_output.map(i128::from);
     let mut cost = base.cost;
 
     for adjustment in records.iter().filter_map(|record| {
@@ -116,6 +117,10 @@ pub(super) fn aggregate_usage(
             let current = reasoning.get_or_insert(0);
             *current = current.saturating_add(i128::from(value));
         }
+        if let Some(value) = adjustment.image_output {
+            let current = image_output.get_or_insert(0);
+            *current = current.saturating_add(i128::from(value));
+        }
         cost.input += adjustment.cost.input;
         cost.output += adjustment.cost.output;
         cost.cache_read += adjustment.cost.cache_read;
@@ -134,6 +139,7 @@ pub(super) fn aggregate_usage(
         cache_write,
         cache_write_1h: cache_write_1h.map(nonnegative_u64),
         reasoning: reasoning.map(nonnegative_u64),
+        image_output: image_output.map(nonnegative_u64),
         total_tokens: input
             .saturating_add(output)
             .saturating_add(cache_read)
@@ -299,7 +305,7 @@ mod tests {
             })
         };
         let document = SessionDocument {
-            header: SessionHeader::new("usage", "."),
+            header: SessionHeader::new("usage"),
             entries: vec![Arc::new(crate::history::SessionRecord {
                 id: "assistant".to_string(),
                 seq: 1,

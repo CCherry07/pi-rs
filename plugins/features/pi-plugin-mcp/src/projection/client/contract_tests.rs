@@ -187,7 +187,7 @@ async fn request_timeout_cancels_the_remote_operation() {
     let result = tokio::time::timeout(
         Duration::from_secs(3),
         tool(server.clone(), "wait").execute(
-            ToolContext::standalone(PathBuf::from("/tmp"), signal),
+            ToolContext::standalone(signal),
             "timeout".into(),
             raw(json!({})),
             updates,
@@ -217,7 +217,7 @@ async fn matching_progress_extends_deadline_and_reaches_tool_updates() {
     let result = tokio::time::timeout(
         Duration::from_secs(3),
         tool(server.clone(), "progress").execute(
-            ToolContext::standalone(PathBuf::from("/tmp"), signal),
+            ToolContext::standalone(signal),
             "progress".into(),
             raw(json!({})),
             updates,
@@ -258,7 +258,7 @@ async fn another_requests_progress_neither_extends_timeout_nor_updates_the_tool(
     let result = tokio::time::timeout(
         Duration::from_secs(3),
         tool(server.clone(), "unrelated-progress").execute(
-            ToolContext::standalone(PathBuf::from("/tmp"), signal),
+            ToolContext::standalone(signal),
             "unrelated".into(),
             raw(json!({})),
             updates,
@@ -290,7 +290,7 @@ async fn server_receives_the_session_root_during_a_tool_request() {
     let (updates, _) = ToolUpdateSink::channel();
     let result = tool(server.clone(), "roots")
         .execute(
-            ToolContext::standalone(PathBuf::from("/some-other-cwd"), signal),
+            ToolContext::standalone(signal),
             "roots".into(),
             raw(json!({})),
             updates,

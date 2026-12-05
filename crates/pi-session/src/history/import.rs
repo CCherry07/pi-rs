@@ -322,7 +322,9 @@ mod tests {
     use super::*;
 
     fn create_source(path: &Path, cwd: &Path, id: &str) {
-        SessionStore::create(path, SessionHeader::new(id, cwd)).unwrap();
+        let mut header = SessionHeader::new(id);
+        header.set_wire_field_value("cwd", Some(&cwd)).unwrap();
+        SessionStore::create(path, header).unwrap();
     }
 
     #[cfg(unix)]

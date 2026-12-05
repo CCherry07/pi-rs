@@ -175,20 +175,17 @@ impl SessionGenerationFactory for SoakFactory {
         request: SessionGenerationRequest,
     ) -> Result<PreparedSessionGeneration, SessionError> {
         self.generations_built.fetch_add(1, Ordering::SeqCst);
-        let cwd = request.cwd;
         let runtime = request
             .generation_overlay
             .apply_to(PiRuntime::builder())
-            .workspace(request.workspace)
-            .provider_plugin(ScriptedProviderPlugin::scripted(
+            .provider(ScriptedProviderPlugin::scripted(
                 self.build_turns(self.turns_per_generation),
             ))
-            .provider_plugin(SoakCatalog)
+            .provider(SoakCatalog)
             .plugin(SoakPlugin {
                 compactions: Arc::clone(&self.compactions),
             })
             .agent_options(AgentOptions {
-                cwd,
                 provider_id: "scripted".into(),
                 model_id: "test".into(),
                 active_tools: vec!["chaos_echo".into()],
@@ -283,7 +280,7 @@ async fn long_running_session_with_tool_panics_compactions_and_reloads_does_not_
     });
 
     let session = manager
-        .create_session(CreateSessionOptions::new(dir.path(), &session_path))
+        .create_session(CreateSessionOptions::jsonl(&session_path))
         .await
         .unwrap();
 

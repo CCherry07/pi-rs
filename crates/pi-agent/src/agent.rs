@@ -112,7 +112,6 @@ pub struct AgentOptions {
     /// Maximum tool-producing model turns per submission; None runs until completion or abort.
     pub max_tool_iterations: Option<usize>,
     pub max_parallel_tools: usize,
-    pub cwd: std::path::PathBuf,
     pub steering_mode: QueueMode,
     pub follow_up_mode: QueueMode,
     pub turn_control: Arc<dyn AgentTurnControl>,
@@ -136,7 +135,6 @@ impl Default for AgentOptions {
             tool_execution: ToolExecutionMode::Parallel,
             max_tool_iterations: Some(50),
             max_parallel_tools: 8,
-            cwd: std::path::PathBuf::from("."),
             steering_mode: QueueMode::OneAtATime,
             follow_up_mode: QueueMode::OneAtATime,
             turn_control: Arc::new(NoopAgentTurnControl),
@@ -1129,7 +1127,6 @@ impl Agent {
                 .plugins()
                 .before_agent_start(
                     &run_id,
-                    &self.inner.config.cwd,
                     &abort_signal,
                     BeforeAgentStartEvent {
                         system_prompt: prompt_state.as_ref().map_or_else(
@@ -1210,7 +1207,6 @@ impl Agent {
             tool_execution: self.inner.config.tool_execution,
             max_tool_iterations: self.inner.config.max_tool_iterations,
             max_parallel_tools: self.inner.config.max_parallel_tools,
-            cwd: self.inner.config.cwd.clone(),
             session_id: self.session_id(),
         };
         *self
@@ -1306,7 +1302,6 @@ impl Agent {
             Arc::clone(&self.inner.listeners),
             plugins,
             run_id,
-            self.inner.config.cwd.clone(),
             self.active_turn_control(),
             Arc::clone(self.runtime().registries()),
         ))

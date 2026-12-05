@@ -48,6 +48,7 @@ pub struct GitHubCopilotStoredCredential<'a> {
 pub struct GitHubCopilotStoredMetadata {
     enterprise_domain: Option<String>,
     available_model_ids: Option<Vec<String>>,
+    available_classifier_model_ids: Option<Vec<String>>,
 }
 
 impl GitHubCopilotStoredMetadata {
@@ -60,16 +61,21 @@ impl GitHubCopilotStoredMetadata {
             .and_then(|value| serde_json::from_str::<String>(value.get()).ok());
         // An empty OAuth catalog excludes every model; absent or malformed data
         // leaves the catalog unfiltered, as does any API-key credential.
-        let available_model_ids = oauth
-            .then(|| {
-                fields
-                    .get("availableModelIds")
-                    .and_then(|value| serde_json::from_str::<Vec<String>>(value.get()).ok())
-            })
-            .flatten();
+        let parse_ids = |key: &str| {
+            oauth
+                .then(|| {
+                    fields
+                        .get(key)
+                        .and_then(|value| serde_json::from_str::<Vec<String>>(value.get()).ok())
+                })
+                .flatten()
+        };
+        let available_model_ids = parse_ids("availableModelIds");
+        let available_classifier_model_ids = parse_ids("availableClassifierModelIds");
         Self {
             enterprise_domain,
             available_model_ids,
+            available_classifier_model_ids,
         }
     }
 
@@ -96,6 +102,12 @@ impl GitHubCopilotPlugin {
             self.provider,
             source,
             move |value| {
+                let metadata = value.map(|credential| {
+                    GitHubCopilotStoredMetadata::from_extensions(
+                        credential.kind == pi_provider::CredentialKind::OAuth,
+                        &credential.metadata,
+                    )
+                });
                 Ok(Arc::new(
                     GitHubCopilotProvider::with_transport(
                         value.map(|value| value.secret.clone()),
@@ -104,14 +116,17 @@ impl GitHubCopilotPlugin {
                             .and_then(|value| serde_json::from_str(value.get()).ok()),
                         Arc::clone(&transport),
                     )?
-                    .with_available_model_ids(value.and_then(|credential| {
-                        GitHubCopilotStoredMetadata::from_extensions(
-                            credential.kind == pi_provider::CredentialKind::OAuth,
-                            &credential.metadata,
-                        )
-                        .available_model_ids
-                        .map(|ids| ids.into_iter().collect())
-                    })),
+                    .with_available_model_ids(
+                        metadata
+                            .as_ref()
+                            .and_then(|m| m.available_model_ids.clone())
+                            .map(|ids| ids.into_iter().collect()),
+                    )
+                    .with_available_classifier_model_ids(
+                        metadata
+                            .and_then(|m| m.available_classifier_model_ids)
+                            .map(|ids| ids.into_iter().collect()),
+                    ),
                 ))
             },
         ));
@@ -208,6 +223,7 @@ impl ProviderPlugin for GitHubCopilotPlugin {
 
 pub struct GitHubCopilotProvider {
     available_model_ids: Option<BTreeSet<String>>,
+    available_classifier_model_ids: Option<BTreeSet<String>>,
     token: Option<String>,
     enterprise_domain: Option<String>,
     transport: Arc<dyn HttpTransport>,
@@ -242,6 +258,7 @@ impl GitHubCopilotProvider {
             .flatten();
         Ok(Self {
             available_model_ids: None,
+            available_classifier_model_ids: None,
             token,
             enterprise_domain,
             transport,
@@ -250,6 +267,11 @@ impl GitHubCopilotProvider {
 
     fn with_available_model_ids(mut self, ids: Option<BTreeSet<String>>) -> Self {
         self.available_model_ids = ids;
+        self
+    }
+
+    fn with_available_classifier_model_ids(mut self, ids: Option<BTreeSet<String>>) -> Self {
+        self.available_classifier_model_ids = ids;
         self
     }
 
@@ -283,12 +305,18 @@ impl Provider for GitHubCopilotProvider {
     }
 
     fn model_availability(&self, model: &pi_core::AnyModelSpec) -> ProviderAvailability {
-        if model.model_type() == pi_core::ModelType::Chat
-            && self
+        let disallowed = match model.model_type() {
+            pi_core::ModelType::Chat => self
                 .available_model_ids
                 .as_ref()
-                .is_some_and(|ids| !ids.contains(model.id().as_str()))
-        {
+                .is_some_and(|ids| !ids.contains(model.id().as_str())),
+            pi_core::ModelType::Classifier => self
+                .available_classifier_model_ids
+                .as_ref()
+                .is_some_and(|ids| !ids.contains(model.id().as_str())),
+            pi_core::ModelType::Image => false,
+        };
+        if disallowed {
             ProviderAvailability::MissingCredentials
         } else {
             self.availability()
@@ -321,7 +349,17 @@ impl Provider for GitHubCopilotProvider {
                     request.model
                 ))
             })?;
-        let base_url = self.base_url(token);
+        // Preserve custom baseUrl overrides (e.g. from models.json); only substitute token/enterprise
+        // endpoint when the model uses no baseUrl or the built-in default Copilot URL.
+        let base_url = match model.base_url.as_deref() {
+            Some(custom)
+                if !custom.trim().is_empty()
+                    && custom.trim_end_matches('/') != COPILOT_BASE_URL =>
+            {
+                custom.to_string()
+            }
+            _ => self.base_url(token),
+        };
         model.base_url = Some(base_url.clone());
         let api = model.api.clone();
         request.model_spec = Some(model);
@@ -386,6 +424,7 @@ fn apply_copilot_headers(request: &mut ProviderRequest, token: &str) {
             .any(|block| matches!(block, ContentBlock::Image(_))),
         Message::System(_) | Message::Assistant(_) => false,
     });
+    let mut headers = BTreeMap::new();
     for (name, value) in [
         ("Authorization", format!("Bearer {token}")),
         ("User-Agent", "GitHubCopilotChat/0.35.0".to_string()),
@@ -395,11 +434,16 @@ fn apply_copilot_headers(request: &mut ProviderRequest, token: &str) {
         ("X-Initiator", initiator.to_string()),
         ("Openai-Intent", "conversation-edits".to_string()),
     ] {
-        insert_header(&mut request.headers, name, value);
+        insert_header(&mut headers, name, value);
     }
     if has_images {
-        insert_header(&mut request.headers, "Copilot-Vision-Request", "true");
+        insert_header(&mut headers, "Copilot-Vision-Request", "true");
     }
+    // Caller / models.json headers take precedence over Copilot defaults.
+    for (name, value) in std::mem::take(&mut request.headers) {
+        insert_header(&mut headers, name, value);
+    }
+    request.headers = headers;
 }
 
 fn base_url_from_token(token: &str) -> Option<String> {
@@ -593,13 +637,15 @@ mod tests {
             headers: BTreeMap::new(),
             sampling_params: BTreeMap::new(),
             session_id: None,
+            service_tier: None,
+            thinking_display: None,
+            metadata_user_id: None,
         };
         let (_, signal) = AbortHandle::new();
         let events = provider
             .stream(
                 request,
                 ProviderCallContext::without_plugins(
-                    ".",
                     ProviderId::new(GITHUB_COPILOT_PROVIDER_ID),
                     ModelId::new("gemini-3.8-flash"),
                 ),
@@ -616,5 +662,57 @@ mod tests {
         assert_eq!(capture.headers["Openai-Intent"], "conversation-edits");
         assert!(capture.headers["Authorization"].starts_with("Bearer tid=1"));
         assert_eq!(capture.body["model"], "gemini-3.8-flash");
+    }
+
+    #[tokio::test]
+    async fn custom_base_url_and_caller_headers_take_precedence() {
+        let capture = Arc::new(Mutex::new(Capture::default()));
+        let provider = GitHubCopilotProvider::with_transport(
+            Some("tid=1;proxy-ep=proxy.individual.githubcopilot.com;exp=1".to_string()),
+            None,
+            Arc::new(CapturingTransport(Arc::clone(&capture))),
+        )
+        .unwrap();
+        let mut model = github_copilot_models()
+            .into_iter()
+            .find(|model| model.id.as_str() == "gemini-3.8-flash")
+            .unwrap();
+        model.base_url = Some("https://copilot-proxy.example/v1".into());
+        let request = ProviderRequest {
+            model: ModelId::new("gemini-3.8-flash"),
+            model_spec: Some(model),
+            system_prompt: String::new(),
+            messages: Vec::new(),
+            tools: Vec::new(),
+            thinking_level: ThinkingLevel::Off,
+            thinking_budgets: None,
+            max_output_tokens: Some(100),
+            cache_retention: None,
+            headers: BTreeMap::from([("User-Agent".into(), "custom-agent/1.0".into())]),
+            sampling_params: BTreeMap::new(),
+            session_id: None,
+            service_tier: None,
+            thinking_display: None,
+            metadata_user_id: None,
+        };
+        let _ = provider
+            .stream(
+                request,
+                ProviderCallContext::without_plugins(
+                    ProviderId::new(GITHUB_COPILOT_PROVIDER_ID),
+                    ModelId::new("gemini-3.8-flash"),
+                ),
+                AbortHandle::new().1,
+            )
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
+        let capture = capture.lock().unwrap();
+        assert_eq!(
+            capture.url,
+            "https://copilot-proxy.example/v1/chat/completions"
+        );
+        assert_eq!(capture.headers["User-Agent"], "custom-agent/1.0");
     }
 }

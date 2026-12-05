@@ -1064,7 +1064,7 @@ mod tests {
     #[test]
     fn shared_document_refresh_reuses_previous_entry_payloads() {
         let mut state = SessionState::default();
-        let header = SessionHeader::new("snapshot", "/project");
+        let header = SessionHeader::new("snapshot");
         state
             .apply_mutation(SessionMutation::Entry {
                 lane: Some(MAIN_LANE.to_string()),

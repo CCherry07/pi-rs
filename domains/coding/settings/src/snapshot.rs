@@ -7,9 +7,11 @@ use crate::{DefaultProjectTrust, SettingsDiagnostic, SettingsValues};
 pub struct SettingsSnapshot {
     pub(crate) global: SettingsValues,
     pub(crate) project: SettingsValues,
+    pub(crate) workspace: SettingsValues,
     pub(crate) effective: SettingsValues,
     pub(crate) raw_global: Map<String, Value>,
     pub(crate) raw_project: Map<String, Value>,
+    pub(crate) raw_workspace: Map<String, Value>,
     pub(crate) raw_effective: Map<String, Value>,
     pub(crate) diagnostics: Vec<SettingsDiagnostic>,
     pub(crate) project_trusted: bool,
@@ -24,6 +26,10 @@ impl SettingsSnapshot {
         &self.project
     }
 
+    pub fn workspace(&self) -> &SettingsValues {
+        &self.workspace
+    }
+
     pub fn effective(&self) -> &SettingsValues {
         &self.effective
     }
@@ -34,6 +40,10 @@ impl SettingsSnapshot {
 
     pub fn raw_project(&self) -> &Map<String, Value> {
         &self.raw_project
+    }
+
+    pub fn raw_workspace(&self) -> &Map<String, Value> {
+        &self.raw_workspace
     }
 
     pub fn raw_effective(&self) -> &Map<String, Value> {
@@ -48,8 +58,9 @@ impl SettingsSnapshot {
         self.project_trusted
     }
 
-    /// Project settings never influence the default trust policy.
+    /// Project settings never influence the default trust policy; user-owned
+    /// global or workspace-preset settings may configure it.
     pub fn default_project_trust(&self) -> DefaultProjectTrust {
-        self.global.default_project_trust
+        self.effective.default_project_trust
     }
 }

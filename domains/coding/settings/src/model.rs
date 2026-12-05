@@ -2,22 +2,40 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::{CompactionSettingError, CompactionTokenSettings};
 
-/// One settings file's product scope.
+/// One settings document's product scope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SettingsScope {
     Global,
     Project,
+    Workspace,
 }
 
-/// The cwd and trust decision used to build one immutable settings snapshot.
+/// Declarative inline `settings` overlay from an active entry in `<agent_dir>/workspaces.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceSettingsOverlay {
+    pub path: PathBuf,
+    pub settings: Map<String, Value>,
+}
+
+impl WorkspaceSettingsOverlay {
+    pub fn new(path: impl Into<PathBuf>, settings: Map<String, Value>) -> Self {
+        Self {
+            path: path.into(),
+            settings,
+        }
+    }
+}
+
+/// The cwd, trust decision, and optional workspace-preset overlay used to build one immutable settings snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingsContext {
     pub cwd: PathBuf,
     pub project_trusted: bool,
+    pub workspace_overlay: Option<WorkspaceSettingsOverlay>,
 }
 
 impl SettingsContext {
@@ -25,7 +43,25 @@ impl SettingsContext {
         Self {
             cwd: cwd.into(),
             project_trusted,
+            workspace_overlay: None,
         }
+    }
+
+    pub fn with_workspace_overlay(
+        mut self,
+        path: impl Into<PathBuf>,
+        settings: Map<String, Value>,
+    ) -> Self {
+        self.workspace_overlay = Some(WorkspaceSettingsOverlay::new(path, settings));
+        self
+    }
+
+    pub fn with_optional_workspace_overlay(
+        mut self,
+        overlay: Option<WorkspaceSettingsOverlay>,
+    ) -> Self {
+        self.workspace_overlay = overlay;
+        self
     }
 }
 
@@ -394,6 +430,54 @@ impl DoubleEscapeActionSetting {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PresentationDensitySetting {
+    #[default]
+    Comfortable,
+    Compact,
+}
+
+impl PresentationDensitySetting {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Comfortable => "comfortable",
+            Self::Compact => "compact",
+        }
+    }
+
+    pub(crate) fn parse_setting(value: &str) -> Option<Self> {
+        match value {
+            "comfortable" => Some(Self::Comfortable),
+            "compact" => Some(Self::Compact),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PresentationIconSetSetting {
+    #[default]
+    Unicode,
+    Ascii,
+}
+
+impl PresentationIconSetSetting {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unicode => "unicode",
+            Self::Ascii => "ascii",
+        }
+    }
+
+    pub(crate) fn parse_setting(value: &str) -> Option<Self> {
+        match value {
+            "unicode" => Some(Self::Unicode),
+            "ascii" => Some(Self::Ascii),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MarkdownSettings {
     pub code_block_indent: String,
@@ -506,6 +590,7 @@ pub struct FeatureSettings {
     pub skills: bool,
     pub prompt_templates: bool,
     pub session_transfer: bool,
+    pub tidy: bool,
 }
 
 impl Default for FeatureSettings {
@@ -518,6 +603,7 @@ impl Default for FeatureSettings {
             skills: true,
             prompt_templates: true,
             session_transfer: true,
+            tidy: false,
         }
     }
 }
@@ -540,6 +626,100 @@ pub struct FeatureSettingsPatch {
     pub prompt_templates: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_transfer: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tidy: Option<bool>,
+}
+
+/// Visual chrome style for the built-in tidy presentation plugin.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TidyStyleSetting {
+    #[default]
+    Rounded,
+    Rail,
+}
+
+impl TidyStyleSetting {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Rounded => "rounded",
+            Self::Rail => "rail",
+        }
+    }
+
+    pub(crate) fn parse_setting(value: &str) -> Option<Self> {
+        match value {
+            "rounded" => Some(Self::Rounded),
+            "rail" => Some(Self::Rail),
+            _ => None,
+        }
+    }
+}
+
+/// Configuration for the built-in tidy presentation plugin (`settings.json` -> `"tidy"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TidySettings {
+    pub style: TidyStyleSetting,
+    pub icons: bool,
+    pub group_tools: bool,
+    pub always_show_tools: Vec<String>,
+    pub highlight_bash: bool,
+    pub bash_result_lines: usize,
+    pub write_preview_lines: usize,
+    pub render_markdown_read: bool,
+    pub show_duration: bool,
+    pub frame_messages: bool,
+    pub clean_copy: bool,
+}
+
+impl Default for TidySettings {
+    fn default() -> Self {
+        Self {
+            style: TidyStyleSetting::Rounded,
+            icons: true,
+            group_tools: true,
+            always_show_tools: vec![
+                "edit".to_string(),
+                "hashline_edit".to_string(),
+                "spawn_agent".to_string(),
+            ],
+            highlight_bash: true,
+            bash_result_lines: 3,
+            write_preview_lines: 6,
+            render_markdown_read: true,
+            show_duration: true,
+            frame_messages: true,
+            clean_copy: true,
+        }
+    }
+}
+
+/// Sparse patch written to `"tidy"` in `settings.json`; omitted fields stay untouched.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TidySettingsPatch {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub style: Option<TidyStyleSetting>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icons: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_tools: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub always_show_tools: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub highlight_bash: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bash_result_lines: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub write_preview_lines: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub render_markdown_read: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub show_duration: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frame_messages: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clean_copy: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -569,6 +749,7 @@ impl Default for CodemodeSettings {
 pub struct SettingsValues {
     pub codemode: CodemodeSettings,
     pub features: FeatureSettings,
+    pub tidy: TidySettings,
     pub default_provider: Option<String>,
     pub default_model: Option<String>,
     pub default_thinking_level: Option<ThinkingLevelSetting>,
@@ -594,6 +775,8 @@ pub struct SettingsValues {
     pub hide_thinking_block: bool,
     pub external_editor: Option<String>,
     pub output_pad: u8,
+    pub presentation_density: PresentationDensitySetting,
+    pub presentation_icon_set: PresentationIconSetSetting,
     pub editor_padding_x: u8,
     pub autocomplete_max_visible: u8,
     pub quiet_startup: QuietStartupSetting,
@@ -622,6 +805,7 @@ impl Default for SettingsValues {
         Self {
             features: FeatureSettings::default(),
             codemode: CodemodeSettings::default(),
+            tidy: TidySettings::default(),
             default_provider: None,
             default_model: None,
             default_thinking_level: None,
@@ -646,6 +830,8 @@ impl Default for SettingsValues {
             hide_thinking_block: false,
             external_editor: None,
             output_pad: 1,
+            presentation_density: PresentationDensitySetting::Comfortable,
+            presentation_icon_set: PresentationIconSetSetting::Unicode,
             editor_padding_x: 0,
             autocomplete_max_visible: 5,
             quiet_startup: QuietStartupSetting::Off,
@@ -696,6 +882,8 @@ pub enum UiSettingUpdate {
     Theme(Option<String>),
     HideThinkingBlock(bool),
     OutputPad(u8),
+    PresentationDensity(PresentationDensitySetting),
+    PresentationIconSet(PresentationIconSetSetting),
     EditorPaddingX(u8),
     AutocompleteMaxVisible(u8),
     QuietStartup(QuietStartupSetting),

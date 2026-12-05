@@ -370,12 +370,15 @@ impl AzureOpenAiResponsesProvider {
     }
 
     fn headers(&self, request: &ProviderRequest) -> BTreeMap<String, String> {
-        let mut headers = self.config.headers.clone();
+        let mut headers = BTreeMap::new();
         insert_header(&mut headers, "Accept", "text/event-stream");
         insert_header(&mut headers, "Content-Type", "application/json");
         insert_header(&mut headers, "User-Agent", "pi-rs");
         if let Some(api_key) = &self.config.api_key {
             insert_header(&mut headers, "api-key", api_key);
+        }
+        for (name, value) in &self.config.headers {
+            insert_header(&mut headers, name, value);
         }
         for (name, value) in &request.headers {
             insert_header(&mut headers, name, value);
@@ -384,12 +387,19 @@ impl AzureOpenAiResponsesProvider {
     }
 
     fn endpoint(&self, request: &ProviderRequest) -> Result<String, ProviderError> {
-        let base_url = request
-            .model_spec
-            .as_ref()
-            .and_then(|model| model.base_url.as_deref())
+        // Explicit / environment Azure endpoint configuration takes precedence over catalog defaults.
+        let base_url = self
+            .config
+            .base_url
+            .as_deref()
             .filter(|value| !value.trim().is_empty())
-            .or(self.config.base_url.as_deref())
+            .or_else(|| {
+                request
+                    .model_spec
+                    .as_ref()
+                    .and_then(|model| model.base_url.as_deref())
+                    .filter(|value| !value.trim().is_empty())
+            })
             .ok_or_else(|| {
                 ProviderError::Failure(
                     "Azure OpenAI base URL is required; set AZURE_OPENAI_BASE_URL or AZURE_OPENAI_RESOURCE_NAME"
@@ -473,7 +483,9 @@ impl Provider for AzureOpenAiResponsesProvider {
             wire_request.model = deployment.clone().into();
         }
         let grammar = responses::grammar_properties(&wire_request)?;
-        let body = responses::request_body(&wire_request)?;
+        let body = responses::azure_request_body(&wire_request)?;
+        let model_spec = wire_request.model_spec.clone();
+        let service_tier = wire_request.service_tier.clone();
         let payload =
             raw_payload_adapter::build_request(serde_json::to_vec(&body).map_err(|error| {
                 ProviderError::Failure(format!("failed to encode Azure OpenAI request: {error}"))
@@ -505,13 +517,16 @@ impl Provider for AzureOpenAiResponsesProvider {
                 response.content_type.as_deref().unwrap_or("<missing>")
             )));
         }
-        Ok(responses::stream_with_grammar(
+        Ok(responses::stream_with_options(
             self.config.provider_id.clone(),
             original_model,
             AZURE_OPENAI_RESPONSES_API,
             response.body,
             signal,
             grammar,
+            model_spec,
+            service_tier,
+            false,
         ))
     }
 }
@@ -553,13 +568,16 @@ fn azure_responses_endpoint(base_url: &str, api_version: &str) -> Result<String,
     .iter()
     .any(|suffix| host.ends_with(suffix));
     let normalized_path = path.trim_matches('/');
-    let base_path =
+    let (base_path, query) =
         if azure_host && matches!(normalized_path, "" | "openai" | "openai/v1/responses") {
-            "openai/v1".to_string()
+            ("openai/v1".to_string(), None)
         } else if normalized_path.ends_with("/responses") {
-            normalized_path.trim_end_matches("/responses").to_string()
+            (
+                normalized_path.trim_end_matches("/responses").to_string(),
+                query,
+            )
         } else {
-            normalized_path.to_string()
+            (normalized_path.to_string(), query)
         };
     let path = if base_path.is_empty() {
         "responses".to_string()
@@ -799,13 +817,15 @@ mod tests {
             headers: BTreeMap::new(),
             sampling_params: BTreeMap::new(),
             session_id: Some("session-1".to_string()),
+            service_tier: None,
+            thinking_display: None,
+            metadata_user_id: None,
         };
         let (_, signal) = AbortHandle::new();
         let events = provider
             .stream(
                 request,
                 ProviderCallContext::without_plugins(
-                    ".",
                     ProviderId::new(AZURE_PROVIDER_ID),
                     ModelId::new("gpt-5"),
                 ),
@@ -857,12 +877,15 @@ mod tests {
             headers: BTreeMap::new(),
             sampling_params: BTreeMap::new(),
             session_id: None,
+            service_tier: None,
+            thinking_display: None,
+            metadata_user_id: None,
         };
         let (_, signal) = AbortHandle::new();
         let mut stream = provider
             .stream(
                 request,
-                ProviderCallContext::without_plugins("/", "azure".into(), "catalog-model".into()),
+                ProviderCallContext::without_plugins("azure".into(), "catalog-model".into()),
                 signal,
             )
             .await
@@ -878,5 +901,64 @@ mod tests {
         );
         assert_eq!(capture.body["model"], "deployment");
         assert_eq!(capture.headers["api-key"], "fixture");
+    }
+
+    #[test]
+    fn azure_responses_defaults_strict_mode_and_omits_prompt_cache_retention() {
+        let mut spec = ModelSpec::new(
+            AZURE_PROVIDER_ID,
+            "gpt-5",
+            "GPT-5",
+            AZURE_OPENAI_RESPONSES_API,
+        );
+        spec.reasoning = true;
+        let tool = pi_core::ToolSpec {
+            name: "read".into(),
+            label: "Read".into(),
+            description: "Read file".into(),
+            parameters: pi_core::json::parse_raw_value(
+                br#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}"#,
+            )
+            .unwrap(),
+            output_schema: None,
+            constrained_sampling: Some(pi_core::ConstrainedSampling::JsonSchema {
+                strict: pi_core::ToolSchemaStrict::Prefer,
+            }),
+            execution_mode: pi_core::ToolExecutionMode::Parallel,
+            prompt_snippet: None,
+            prompt_guidelines: vec![],
+        };
+        let req = ProviderRequest {
+            model: ModelId::new("gpt-5"),
+            model_spec: Some(spec),
+            system_prompt: String::new(),
+            messages: vec![],
+            tools: vec![tool],
+            thinking_level: ThinkingLevel::Off,
+            thinking_budgets: None,
+            max_output_tokens: Some(100),
+            cache_retention: Some(pi_plugin::CacheRetention::Long),
+            headers: BTreeMap::new(),
+            sampling_params: BTreeMap::new(),
+            session_id: Some("sess-1".into()),
+            service_tier: None,
+            thinking_display: None,
+            metadata_user_id: None,
+        };
+        let body = responses::azure_request_body(&req).unwrap();
+        assert_eq!(body["tools"][0]["strict"], true);
+        assert!(body.get("prompt_cache_retention").is_none());
+        assert!(body.get("prompt_cache_options").is_none());
+        assert_eq!(body["prompt_cache_key"], "sess-1");
+
+        // Azure /openai/v1/responses clears stale query string before appending api-version
+        assert_eq!(
+            azure_responses_endpoint(
+                "https://demo.openai.azure.com/openai/v1/responses?stale=1",
+                "v1"
+            )
+            .unwrap(),
+            "https://demo.openai.azure.com/openai/v1/responses?api-version=v1"
+        );
     }
 }

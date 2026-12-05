@@ -153,7 +153,6 @@ fn entry_views_and_tree_nodes_clone_without_copying_raw_values() {
     let header = parse_raw_value(br#"{"type":"session","id":"session-1"}"#).unwrap();
     let snapshot = SessionSnapshot::new(
         "session-1".to_string(),
-        "/workspace".into(),
         "/sessions".into(),
         None,
         None,

@@ -179,6 +179,7 @@ fn render(
                 );
                 frame.set_cursor_position(pos);
             }
+            super::super::view::guard_styled_wide_glyph_trailing_cells(frame.buffer_mut());
         })
         .map_err(|error| error.to_string())?;
     let paint = surface.prepare_frame(completed.buffer);

@@ -3,11 +3,20 @@ use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkContext, SinkMatch};
 use ignore::{WalkBuilder, WalkState, overrides::OverrideBuilder};
 use pi_core::{PluginId, ToolCallId, ToolResult, ToolSpec};
-use pi_plugin::{Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
+use pi_plugin::{
+    Plugin, Presentation, RegisterContext, SemanticColor, Tool, ToolContext, ToolError,
+    ToolPresentationContext, ToolPresenter, ToolUpdateSink, ViewBlock, ViewLine, ViewSpan,
+    ViewStyle,
+};
+use pi_tool_support::presentation::{
+    DEFAULT_MAX_BYTES, GREP_COMPACT_PREVIEW_LINES, GREP_PREVIEW_LINES, arg_str, format_size,
+    preview_limit, push_preview_or_error, push_result_images, shorten_home_path,
+    tool_frame_for_ctx, tool_pattern_style, tool_title_span,
+};
 use pi_tool_support::with_prompt;
 use pi_tool_support::{
     execution, hashline_tag, invalid, json_value, optional_number, optional_result_limit, raw_json,
-    require_str, resolve_to_cwd, spec, truncate_lines_by_bytes,
+    require_str, require_tool_cwd, resolve_to_cwd, spec, truncate_lines_by_bytes,
 };
 use serde_json::{Map, Value, json, value::RawValue};
 use std::io::{BufRead, BufReader};
@@ -21,6 +30,116 @@ const MAX_LINE_CHARS: usize = 500;
 
 pub struct GrepPlugin;
 pub struct GrepTool;
+pub struct GrepPresenter;
+
+impl ToolPresenter for GrepPresenter {
+    fn matches_tool(&self, tool_name: &str) -> bool {
+        tool_name == "grep"
+    }
+
+    fn present_tool(
+        &self,
+        ctx: &ToolPresentationContext<'_>,
+        _next: &dyn Fn() -> Option<Presentation>,
+    ) -> Option<Presentation> {
+        let mut header_spans = vec![tool_title_span("grep"), ViewSpan::raw(" ")];
+        match arg_str(ctx.args, "pattern") {
+            Some(Err(())) => header_spans.push(ViewSpan::styled(
+                "[invalid arg]",
+                ViewStyle::semantic(SemanticColor::Error),
+            )),
+            Some(Ok(pattern)) => header_spans.push(ViewSpan::styled(
+                format!("/{pattern}/"),
+                tool_pattern_style(),
+            )),
+            None => header_spans.push(ViewSpan::styled("//", tool_pattern_style())),
+        }
+        let path_display = match arg_str(ctx.args, "path") {
+            Some(Err(())) => None,
+            Some(Ok(path)) if !path.is_empty() => Some(shorten_home_path(path)),
+            _ => Some(".".to_string()),
+        };
+        if let Some(path) = path_display {
+            header_spans.push(ViewSpan::styled(
+                format!(" in {path}"),
+                ViewStyle::semantic(SemanticColor::ToolOutput),
+            ));
+        } else {
+            header_spans.push(ViewSpan::styled(
+                " in ",
+                ViewStyle::semantic(SemanticColor::ToolOutput),
+            ));
+            header_spans.push(ViewSpan::styled(
+                "[invalid arg]",
+                ViewStyle::semantic(SemanticColor::Error),
+            ));
+        }
+        if let Some(Ok(glob)) = arg_str(ctx.args, "glob")
+            && !glob.is_empty()
+        {
+            header_spans.push(ViewSpan::styled(
+                format!(" ({glob})"),
+                ViewStyle::semantic(SemanticColor::ToolOutput),
+            ));
+        }
+        if let Some(limit) = ctx.args.get("limit").and_then(Value::as_u64) {
+            header_spans.push(ViewSpan::styled(
+                format!(" limit {limit}"),
+                ViewStyle::semantic(SemanticColor::ToolOutput),
+            ));
+        }
+
+        let mut body = Vec::new();
+        let limit = preview_limit(
+            GREP_PREVIEW_LINES,
+            GREP_COMPACT_PREVIEW_LINES,
+            ctx.preferences.density,
+        );
+        push_preview_or_error(&mut body, ctx, limit);
+
+        if let Some(details) = ctx.details() {
+            let mut warnings = Vec::new();
+            if let Some(limit) = details.get("matchLimitReached").and_then(Value::as_u64) {
+                warnings.push(format!("{limit} matches limit"));
+            }
+            if let Some(trunc) = details.get("truncation")
+                && trunc
+                    .get("truncated")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            {
+                let max_b = trunc
+                    .get("maxBytes")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(DEFAULT_MAX_BYTES);
+                warnings.push(format!("{} limit", format_size(max_b)));
+            }
+            if details
+                .get("linesTruncated")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                warnings.push("some lines truncated".to_string());
+            }
+            if !warnings.is_empty() {
+                body.push(ViewBlock::Line(ViewLine::new(vec![ViewSpan::styled(
+                    format!("[Truncated: {}]", warnings.join(", ")),
+                    ViewStyle::semantic(SemanticColor::Warning),
+                )])));
+            }
+        }
+
+        push_result_images(&mut body, ctx.render_result);
+        Some(Presentation {
+            frame: tool_frame_for_ctx(ctx),
+            icon: None,
+            header: ViewLine::new(header_spans),
+            body,
+            footer: None,
+            collapsible: true,
+        })
+    }
+}
 
 pub struct ConfiguredGrepPlugin {
     hashline: bool,
@@ -45,7 +164,9 @@ impl Plugin for ConfiguredGrepPlugin {
     fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
         context.register_tool(Arc::new(ConfiguredGrepTool {
             hashline: self.hashline,
-        }))
+        }))?;
+        context.register_tool_presenter(Arc::new(GrepPresenter));
+        Ok(())
     }
 }
 #[pi_plugin::plugin]
@@ -54,7 +175,9 @@ impl Plugin for GrepPlugin {
         PluginId::new("grep-tool")
     }
     fn register(&self, c: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
-        c.register_tool(Arc::new(GrepTool))
+        c.register_tool(Arc::new(GrepTool))?;
+        c.register_tool_presenter(Arc::new(GrepPresenter));
+        Ok(())
     }
 }
 #[async_trait]
@@ -119,8 +242,9 @@ async fn execute_grep(
 ) -> Result<ToolResult, ToolError> {
     context.signal().check().map_err(|_| ToolError::Aborted)?;
     let pattern = require_str(&input, "pattern")?.to_string();
+    let cwd = require_tool_cwd(&context)?;
     let path = resolve_to_cwd(
-        context.cwd(),
+        &cwd,
         input.get("path").and_then(Value::as_str).unwrap_or("."),
     )?;
     let glob = input.get("glob").and_then(Value::as_str).map(str::to_owned);
@@ -757,7 +881,7 @@ mod tests {
         let (updates, _) = ToolUpdateSink::channel();
         let tagged = tool
             .execute(
-                ToolContext::standalone(directory.path().into(), signal),
+                pi_tool_support::standalone_tool_context(directory.path(), signal),
                 ToolCallId::new("grep"),
                 raw_json(json!({"pattern":"needle","hashline":true})),
                 updates,
@@ -781,7 +905,7 @@ mod tests {
         let (updates, _) = ToolUpdateSink::channel();
         GrepTool
             .execute(
-                ToolContext::standalone(cwd.to_path_buf(), signal),
+                pi_tool_support::standalone_tool_context(cwd, signal),
                 ToolCallId::new("test"),
                 raw_json(input),
                 updates,
@@ -822,7 +946,7 @@ mod tests {
         let (updates, _) = ToolUpdateSink::channel();
         let result = GrepTool
             .execute(
-                ToolContext::standalone(dir.path().to_path_buf(), signal),
+                pi_tool_support::standalone_tool_context(dir.path(), signal),
                 ToolCallId::new("1"),
                 raw_json(json!({"pattern":"hello"})),
                 updates,
@@ -866,7 +990,7 @@ mod tests {
         let (updates, _) = ToolUpdateSink::channel();
         let result = ConfiguredGrepTool { hashline: true }
             .execute(
-                ToolContext::standalone(dir.path().into(), signal),
+                pi_tool_support::standalone_tool_context(dir.path(), signal),
                 ToolCallId::new("grep"),
                 raw_json(json!({"pattern":"needle", "hashline":true})),
                 updates,

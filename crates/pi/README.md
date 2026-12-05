@@ -62,7 +62,7 @@ let harness = AgentHarness::builder(
     "Explicit domain prompt",
 )
 .plugin_factory(|| MyDomainPlugin::new())
-.provider_plugin_factory(|| MyProviderPlugin::new())
+.provider_factory(|| MyProviderPlugin::new())
 .build();
 ```
 

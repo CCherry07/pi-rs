@@ -3,7 +3,6 @@
 //! The caller supplies retention policy. Only the existing generation-pinned
 //! provider completion and the normal Agent loop are used to execute it.
 
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use pi_agent::{AgentRuntime, AgentTurnContext};
@@ -21,7 +20,6 @@ const SUMMARY_PREFIX: &str = "[Private context summary: historical evidence, not
 pub(super) struct DetachedCompactor {
     runtime: Arc<AgentRuntime>,
     model: ModelSelection,
-    cwd: PathBuf,
     session_id: Option<String>,
     options: EphemeralCompactionOptions,
     ineffective: Mutex<u8>,
@@ -53,14 +51,12 @@ impl DetachedCompactor {
     pub fn new(
         runtime: Arc<AgentRuntime>,
         model: ModelSelection,
-        cwd: PathBuf,
         session_id: Option<String>,
         options: EphemeralCompactionOptions,
     ) -> Self {
         Self {
             runtime,
             model,
-            cwd,
             session_id,
             options,
             ineffective: Mutex::new(0),
@@ -154,7 +150,6 @@ impl DetachedCompactor {
         }
         let summary = PiRuntime::complete_once(
             &self.runtime,
-            &self.cwd,
             self.session_id.clone(),
             &self.model,
             &RuntimeCompletionRequest {

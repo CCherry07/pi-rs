@@ -81,18 +81,16 @@ impl Plugin for CheckpointPlugin {
 impl SessionGenerationFactory for CheckpointFactory {
     async fn prepare_generation(
         &self,
-        request: SessionGenerationRequest,
+        _request: SessionGenerationRequest,
     ) -> Result<PreparedSessionGeneration, SessionError> {
         let access = Arc::new(PiPluginContext::new(
             PresentationMode::Print,
-            true,
             PluginContextBinding::new(),
         ));
         let runtime = PiRuntime::builder()
             .plugin(CheckpointPlugin(self.clone()))
-            .provider_plugin(ScriptedProviderPlugin::scripted([]))
+            .provider(ScriptedProviderPlugin::scripted([]))
             .agent_options(AgentOptions {
-                cwd: request.cwd,
                 provider_id: ProviderId::new("scripted"),
                 model_id: ModelId::new("test"),
                 ..AgentOptions::default()
@@ -107,20 +105,19 @@ impl SessionGenerationFactory for CheckpointFactory {
 
 async fn fixture_session(
     manager: &MultiSessionManager,
-    cwd: &Path,
+    _cwd: &Path,
     path: &Path,
     materialized: bool,
 ) -> PiSession {
     if materialized {
-        let log =
-            SessionStore::create(path, SessionHeader::new("checkpoint-session", cwd)).unwrap();
+        let log = SessionStore::create(path, SessionHeader::new("checkpoint-session")).unwrap();
         manager
             .open_session(pi_session::SessionSource::Store(log), Default::default())
             .await
             .unwrap()
     } else {
         manager
-            .create_session(pi_session::CreateSessionOptions::new(cwd, path))
+            .create_session(pi_session::CreateSessionOptions::jsonl(path))
             .await
             .unwrap()
     }
@@ -210,8 +207,7 @@ async fn cancelled_shutdown_retires_the_plugin_context_after_its_final_write() {
         ..CheckpointFactory::default()
     });
     let owner = manager
-        .create_session(pi_session::CreateSessionOptions::new(
-            directory.path(),
+        .create_session(pi_session::CreateSessionOptions::jsonl(
             directory.path().join("session.jsonl"),
         ))
         .await

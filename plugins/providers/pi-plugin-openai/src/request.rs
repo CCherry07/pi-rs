@@ -1,9 +1,19 @@
 use std::collections::{BTreeMap, HashSet};
 
-use pi_core::{ContentBlock, Message, ModelSpec, ThinkingLevel, ToolSpec};
+use pi_core::{
+    ContentBlock, Environment, Message, ModelSpec, SystemMessage, ThinkingLevel, ToolDeclaration,
+    ToolSpec,
+};
 use pi_plugin::{CacheRetention, ProviderRequest};
+use pi_provider::{
+    TransformTarget, clamp_prompt_cache_key, resolve_cache_retention, resolve_sampling_params,
+    transform_messages,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
+
+use crate::completions_reasoning::{CompletionsThinkingSignature, resolve_reasoning_replay};
+use crate::responses::PromptCacheKeyMode;
 
 pub(crate) mod raw_payload_adapter {
     use std::sync::Arc;
@@ -28,6 +38,8 @@ pub struct OpenAiCompletionsCompat {
     pub max_tokens_field: Option<MaxTokensField>,
     pub requires_tool_result_name: Option<bool>,
     pub requires_assistant_after_tool_result: Option<bool>,
+    pub requires_non_null_assistant_content: Option<bool>,
+    pub requires_tools_with_tool_history: Option<bool>,
     pub requires_thinking_as_text: Option<bool>,
     pub requires_reasoning_content_on_assistant_messages: Option<bool>,
     pub thinking_format: Option<ThinkingFormat>,
@@ -46,6 +58,10 @@ pub struct OpenAiCompletionsCompat {
     pub deferred_tools_mode: Option<DeferredToolsMode>,
     pub session_affinity_format: Option<SessionAffinityFormat>,
     pub supports_long_cache_retention: Option<bool>,
+    pub prompt_cache_key_mode: Option<PromptCacheKeyMode>,
+    pub vllm_priority: Option<i64>,
+    pub supports_mid_convo_system_messages: Option<bool>,
+    pub supports_mid_convo_tool_additions: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
@@ -121,6 +137,8 @@ pub(crate) struct ResolvedOpenAiCompletionsCompat {
     max_tokens_field: MaxTokensField,
     requires_tool_result_name: bool,
     requires_assistant_after_tool_result: bool,
+    requires_non_null_assistant_content: bool,
+    requires_tools_with_tool_history: bool,
     requires_thinking_as_text: bool,
     requires_reasoning_content_on_assistant_messages: bool,
     thinking_format: ThinkingFormat,
@@ -138,6 +156,10 @@ pub(crate) struct ResolvedOpenAiCompletionsCompat {
     deferred_tools_mode: Option<DeferredToolsMode>,
     session_affinity_format: SessionAffinityFormat,
     supports_long_cache_retention: bool,
+    prompt_cache_key_mode: PromptCacheKeyMode,
+    vllm_priority: Option<i64>,
+    supports_mid_convo_system_messages: bool,
+    supports_mid_convo_tool_additions: bool,
 }
 
 impl ResolvedOpenAiCompletionsCompat {
@@ -172,15 +194,23 @@ impl ResolvedOpenAiCompletionsCompat {
             requires_assistant_after_tool_result: configured
                 .requires_assistant_after_tool_result
                 .unwrap_or(detected.requires_assistant_after_tool_result),
+            requires_non_null_assistant_content: configured
+                .requires_non_null_assistant_content
+                .unwrap_or(detected.requires_non_null_assistant_content),
+            requires_tools_with_tool_history: configured
+                .requires_tools_with_tool_history
+                .unwrap_or(detected.requires_tools_with_tool_history),
             requires_thinking_as_text: configured
                 .requires_thinking_as_text
                 .unwrap_or(detected.requires_thinking_as_text),
             requires_reasoning_content_on_assistant_messages: configured
                 .requires_reasoning_content_on_assistant_messages
                 .unwrap_or(detected.requires_reasoning_content_on_assistant_messages),
-            thinking_format: configured
-                .thinking_format
-                .unwrap_or(detected.thinking_format),
+            thinking_format: match configured.thinking_format {
+                Some(ThinkingFormat::AntLing) => ThinkingFormat::Deepseek,
+                Some(format) => format,
+                None => detected.thinking_format,
+            },
             chat_template_kwargs: configured
                 .chat_template_kwargs
                 .unwrap_or(detected.chat_template_kwargs),
@@ -227,35 +257,40 @@ impl ResolvedOpenAiCompletionsCompat {
             supports_long_cache_retention: configured
                 .supports_long_cache_retention
                 .unwrap_or(detected.supports_long_cache_retention),
+            prompt_cache_key_mode: configured
+                .prompt_cache_key_mode
+                .unwrap_or(detected.prompt_cache_key_mode),
+            vllm_priority: configured.vllm_priority.or(detected.vllm_priority),
+            supports_mid_convo_system_messages: configured
+                .supports_mid_convo_system_messages
+                .unwrap_or(detected.supports_mid_convo_system_messages),
+            supports_mid_convo_tool_additions: configured
+                .supports_mid_convo_tool_additions
+                .unwrap_or(detected.supports_mid_convo_tool_additions),
         }
     }
 }
 
+#[cfg(test)]
 pub(crate) fn request_body(request: &ProviderRequest) -> Result<Value, pi_plugin::ProviderError> {
+    request_body_with_env(request, None)
+}
+
+pub(crate) fn request_body_with_env(
+    request: &ProviderRequest,
+    env: Option<&Environment>,
+) -> Result<Value, pi_plugin::ProviderError> {
     let compat = ResolvedOpenAiCompletionsCompat::for_request(request);
-    let mut messages = messages(request, &compat)?;
-    let deferred_tool_names = if compat.deferred_tools_mode == Some(DeferredToolsMode::Kimi) {
-        request
-            .messages
-            .iter()
-            .filter_map(|message| match message {
-                Message::ToolResult(message) => message.added_tool_names.as_ref(),
-                _ => None,
-            })
-            .flatten()
-            .cloned()
-            .collect::<HashSet<_>>()
-    } else {
-        HashSet::new()
-    };
-    let mut tools = request
-        .tools
+    let retention = resolve_cache_retention(request.cache_retention, env);
+    let (mut messages, top_level_tools) = build_messages_and_tools(request, &compat)?;
+    let mut tools = top_level_tools
         .iter()
-        .filter(|tool| !deferred_tool_names.contains(&tool.name))
         .map(|tool| tool_value(tool, &compat))
         .collect::<Result<Vec<_>, _>>()?;
     let mut body = json!({
-        "model":request.model.as_str(), "messages":messages, "stream":true
+        "model": request.model.as_str(),
+        "messages": messages,
+        "stream": true
     });
     if compat.supports_usage_in_streaming {
         body["stream_options"] = json!({"include_usage": true});
@@ -268,7 +303,7 @@ pub(crate) fn request_body(request: &ProviderRequest) -> Result<Value, pi_plugin
         if compat.zai_tool_stream {
             body["tool_stream"] = Value::Bool(true);
         }
-    } else if has_tool_history(&request.messages) {
+    } else if compat.requires_tools_with_tool_history && has_tool_history(&request.messages) {
         // Anthropic-compatible proxies can require a tools field while
         // replaying tool calls even when no tools are currently active.
         body["tools"] = Value::Array(Vec::new());
@@ -278,6 +313,9 @@ pub(crate) fn request_body(request: &ProviderRequest) -> Result<Value, pi_plugin
             MaxTokensField::MaxCompletionTokens => "max_completion_tokens",
             MaxTokensField::MaxTokens => "max_tokens",
         }] = Value::from(max_output_tokens);
+    }
+    if let Some(priority) = compat.vllm_priority {
+        body["priority"] = Value::from(priority);
     }
     let thinking_budget = thinking_budget(request);
     apply_thinking(request, &compat, thinking_budget, &mut body);
@@ -300,52 +338,66 @@ pub(crate) fn request_body(request: &ProviderRequest) -> Result<Value, pi_plugin
         }
     }
     if compat.cache_control_format == Some(CacheControlFormat::Anthropic)
-        && cache_retention(request) != CacheRetention::None
+        && retention != CacheRetention::None
     {
-        let cache_control = if cache_retention(request) == CacheRetention::Long
-            && compat.supports_long_cache_retention
-        {
-            json!({"type": "ephemeral", "ttl": "1h"})
-        } else {
-            json!({"type": "ephemeral"})
-        };
+        let cache_control =
+            if retention == CacheRetention::Long && compat.supports_long_cache_retention {
+                json!({"type": "ephemeral", "ttl": "1h"})
+            } else {
+                json!({"type": "ephemeral"})
+            };
         apply_anthropic_cache_control(&mut messages, &mut tools, &cache_control);
         body["messages"] = Value::Array(messages);
         if !tools.is_empty() {
             body["tools"] = Value::Array(tools);
         }
     }
-    match cache_retention(request) {
-        CacheRetention::None => {}
-        CacheRetention::Short => {
-            let is_openai = request
-                .model_spec
-                .as_ref()
-                .and_then(|model| model.base_url.as_deref())
-                .is_some_and(|base_url| base_url.contains("api.openai.com"));
-            if is_openai && let Some(session_id) = &request.session_id {
-                body["prompt_cache_key"] = Value::String(session_id.clone());
-            }
+    let is_openai_host = request
+        .model_spec
+        .as_ref()
+        .and_then(|model| model.base_url.as_deref())
+        .is_some_and(|base_url| base_url.contains("api.openai.com"));
+    let supports_prompt_cache_key = match compat.prompt_cache_key_mode {
+        PromptCacheKeyMode::Enabled => true,
+        PromptCacheKeyMode::Disabled => false,
+        PromptCacheKeyMode::Auto => {
+            is_openai_host
+                || (retention == CacheRetention::Long && compat.supports_long_cache_retention)
         }
-        CacheRetention::Long if compat.supports_long_cache_retention => {
-            if let Some(session_id) = &request.session_id {
-                body["prompt_cache_key"] = Value::String(session_id.clone());
-            }
-            body["prompt_cache_retention"] = Value::String("24h".to_string());
-        }
-        CacheRetention::Long => {}
+    };
+    if retention != CacheRetention::None
+        && supports_prompt_cache_key
+        && let Some(session_id) = &request.session_id
+    {
+        body["prompt_cache_key"] = Value::String(clamp_prompt_cache_key(session_id));
     }
-    // models.json samplingParams are deliberately last so configured keys win.
+    if retention == CacheRetention::Long && compat.supports_long_cache_retention {
+        body["prompt_cache_retention"] = Value::String("24h".to_string());
+    }
+    // Model + request samplingParams are deliberately last so configured keys win.
+    let resolved_sampling = resolve_sampling_params(
+        request.model_spec.as_ref(),
+        request.thinking_level,
+        &request.sampling_params,
+    );
     if let Value::Object(body) = &mut body {
-        for (name, value) in &request.sampling_params {
-            body.insert(name.clone(), raw_value(value)?);
+        for (name, value) in resolved_sampling {
+            body.insert(name, raw_value(&value)?);
         }
     }
     Ok(body)
 }
 
+#[cfg(test)]
 pub(crate) fn affinity_headers(request: &ProviderRequest) -> BTreeMap<String, String> {
-    if cache_retention(request) == CacheRetention::None {
+    affinity_headers_with_env(request, None)
+}
+
+pub(crate) fn affinity_headers_with_env(
+    request: &ProviderRequest,
+    env: Option<&Environment>,
+) -> BTreeMap<String, String> {
+    if resolve_cache_retention(request.cache_retention, env) == CacheRetention::None {
         return BTreeMap::new();
     }
     let compat = ResolvedOpenAiCompletionsCompat::for_request(request);
@@ -372,30 +424,262 @@ pub(crate) fn affinity_headers(request: &ProviderRequest) -> BTreeMap<String, St
     }
 }
 
-fn messages(
+fn tool_spec_from_declaration(decl: &ToolDeclaration) -> ToolSpec {
+    ToolSpec {
+        name: decl.name.clone(),
+        label: decl.name.clone(),
+        description: decl.description.clone(),
+        parameters: decl.parameters.clone(),
+        output_schema: None,
+        constrained_sampling: decl.constrained_sampling.clone(),
+        execution_mode: pi_core::ToolExecutionMode::Sequential,
+        prompt_snippet: None,
+        prompt_guidelines: Vec::new(),
+    }
+}
+
+fn short_hash(value: &str) -> String {
+    let (mut a, mut b) = (0xdeadbeefu32, 0x41c6ce57u32);
+    for c in value.encode_utf16() {
+        a = (a ^ u32::from(c)).wrapping_mul(2654435761);
+        b = (b ^ u32::from(c)).wrapping_mul(1597334677);
+    }
+    a = (a ^ (a >> 16)).wrapping_mul(2246822507) ^ (b ^ (b >> 13)).wrapping_mul(3266489909);
+    b = (b ^ (b >> 16)).wrapping_mul(2246822507) ^ (a ^ (a >> 13)).wrapping_mul(3266489909);
+    fn base36(mut n: u32) -> String {
+        let mut v = Vec::new();
+        loop {
+            v.push(char::from_digit(n % 36, 36).unwrap());
+            n /= 36;
+            if n == 0 {
+                break;
+            }
+        }
+        v.into_iter().rev().collect()
+    }
+    format!("{}{}", base36(b), base36(a))
+}
+
+fn normalize_completions_tool_call_id(id: &str, provider: &str) -> String {
+    if let Some((call_raw, item_raw)) = id.split_once('|') {
+        let sanitize = |s: &str| -> String {
+            s.chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect()
+        };
+        let call_id = sanitize(call_raw);
+        let item_id = sanitize(item_raw);
+        let combined = if item_id.is_empty() {
+            call_id.clone()
+        } else {
+            format!("{call_id}_{item_id}")
+        };
+        if combined.len() <= 40 {
+            return combined;
+        }
+        let hash = short_hash(id);
+        let hash8 = &hash[..hash.len().min(8)];
+        let prefix_len = 40usize.saturating_sub(hash8.len() + 1).max(1);
+        let prefix: String = call_id.chars().take(prefix_len).collect();
+        return format!("{prefix}_{hash8}");
+    }
+    if provider == "openai" && id.len() > 40 {
+        return id.chars().take(40).collect();
+    }
+    id.to_string()
+}
+
+fn find_last_non_additive_system_change(systems: &[&SystemMessage]) -> Option<usize> {
+    let mut declared: HashSet<&str> = HashSet::new();
+    let mut last = None;
+    for (index, system) in systems.iter().enumerate() {
+        if system
+            .tools_removed
+            .as_ref()
+            .is_some_and(|removed| !removed.is_empty())
+        {
+            last = Some(index);
+        }
+        for tool in system.tools_added.iter().flatten() {
+            if !declared.insert(tool.name.as_str()) {
+                last = Some(index);
+            }
+        }
+    }
+    last
+}
+
+fn build_messages_and_tools(
     request: &ProviderRequest,
     compat: &ResolvedOpenAiCompletionsCompat,
-) -> Result<Vec<Value>, pi_plugin::ProviderError> {
+) -> Result<(Vec<Value>, Vec<ToolSpec>), pi_plugin::ProviderError> {
+    let provider_name = request
+        .model_spec
+        .as_ref()
+        .map_or("openai", |spec| spec.provider.as_str());
+    let target = TransformTarget::from_request(
+        provider_name,
+        "openai-completions",
+        &request.model,
+        request.model_spec.as_ref(),
+    );
+    let transformed = transform_messages(
+        &request.messages,
+        target,
+        Some(|id: &str, _: &pi_core::AssistantMessage| {
+            normalize_completions_tool_call_id(id, target.provider)
+        }),
+    );
+
+    let legacy_deferred_tool_names = if compat.deferred_tools_mode == Some(DeferredToolsMode::Kimi)
+    {
+        request
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::ToolResult(message) => message.added_tool_names.as_ref(),
+                _ => None,
+            })
+            .flatten()
+            .cloned()
+            .collect::<HashSet<_>>()
+    } else {
+        HashSet::new()
+    };
+
+    let has_system_tool_deltas = transformed.iter().any(|message| {
+        matches!(
+            message,
+            Message::System(system)
+                if system.tools_added.as_ref().is_some_and(|v| !v.is_empty())
+                    || system.tools_removed.as_ref().is_some_and(|v| !v.is_empty())
+        )
+    });
+    let supports_mid_tool_additions =
+        compat.supports_mid_convo_system_messages && compat.supports_mid_convo_tool_additions;
+    let system_messages: Vec<&SystemMessage> = transformed
+        .iter()
+        .filter_map(|message| match message {
+            Message::System(system) => Some(system),
+            _ => None,
+        })
+        .collect();
+    let leading_system = matches!(transformed.first(), Some(Message::System(_)));
+
+    let (top_level_tools, folded_system_messages) = if has_system_tool_deltas {
+        if supports_mid_tool_additions {
+            let folded = std::cmp::max(
+                usize::from(leading_system),
+                find_last_non_additive_system_change(&system_messages).map_or(0, |index| index + 1),
+            );
+            let mut current: Vec<ToolSpec> = Vec::new();
+            for system in system_messages.iter().take(folded) {
+                for removed in system.tools_removed.iter().flatten() {
+                    current.retain(|tool| tool.name != removed.name);
+                }
+                for added in system.tools_added.iter().flatten() {
+                    if let Some(existing) = current.iter_mut().find(|tool| tool.name == added.name)
+                    {
+                        *existing = tool_spec_from_declaration(added);
+                    } else {
+                        current.push(tool_spec_from_declaration(added));
+                    }
+                }
+            }
+            (current, folded)
+        } else {
+            let current = SystemMessage::current_tools(&transformed)
+                .into_iter()
+                .map(|decl| tool_spec_from_declaration(&decl))
+                .collect::<Vec<_>>();
+            (current, system_messages.len())
+        }
+    } else {
+        let filtered = request
+            .tools
+            .iter()
+            .filter(|tool| !legacy_deferred_tool_names.contains(&tool.name))
+            .cloned()
+            .collect::<Vec<_>>();
+        (filtered, system_messages.len())
+    };
+
     let mut messages = Vec::new();
     let mut pending_tool_images = Vec::new();
     let mut last_was_tool_result = false;
-    let system_prompt = pi_core::SystemMessage::fold(&request.system_prompt, &request.messages);
-    if !system_prompt.is_empty() {
-        let role = if request
-            .model_spec
-            .as_ref()
-            .is_some_and(|model| model.reasoning)
-            && compat.supports_developer_role
-        {
-            "developer"
-        } else {
-            "system"
-        };
-        messages.push(json!({"role": role, "content": system_prompt}));
+    let instruction_role = if request
+        .model_spec
+        .as_ref()
+        .is_some_and(|model| model.reasoning)
+        && compat.supports_developer_role
+    {
+        "developer"
+    } else {
+        "system"
+    };
+
+    let leading_system_prompt = if compat.supports_mid_convo_system_messages {
+        request.system_prompt.clone()
+    } else {
+        pi_core::SystemMessage::fold(&request.system_prompt, &request.messages)
+    };
+    if !leading_system_prompt.is_empty() {
+        messages.push(json!({"role": instruction_role, "content": leading_system_prompt}));
     }
-    for message in &request.messages {
-        // Instructions were folded above; they must not split a tool batch.
-        if matches!(message, Message::System(_)) {
+
+    let mut system_index = 0usize;
+    for (position, message) in transformed.iter().enumerate() {
+        if let Message::System(system) = message {
+            let current_sys_idx = system_index;
+            system_index += 1;
+            if !compat.supports_mid_convo_system_messages {
+                // Instructions were folded above; they must not split a tool batch.
+                continue;
+            }
+            let had_tool_images = !pending_tool_images.is_empty();
+            flush_tool_images(
+                &mut messages,
+                &mut pending_tool_images,
+                compat.requires_assistant_after_tool_result,
+            );
+            if had_tool_images {
+                last_was_tool_result = false;
+            }
+            if supports_mid_tool_additions
+                && current_sys_idx >= folded_system_messages
+                && let Some(added) = system.tools_added.as_ref().filter(|v| !v.is_empty())
+            {
+                let tools_json = added
+                    .iter()
+                    .map(|decl| tool_value(&tool_spec_from_declaration(decl), compat))
+                    .collect::<Result<Vec<_>, _>>()?;
+                if !tools_json.is_empty() {
+                    messages.push(json!({"role": "system", "tools": tools_json}));
+                }
+            }
+            let text = if position == 0 && request.system_prompt.is_empty() {
+                system.render()
+            } else {
+                let mut parts = vec![system.instruction_text()];
+                parts.extend(system.sections.iter().map(|(name, value)| match value {
+                    Some(text) => format!("Updated system prompt section \"{name}\":\n\n{text}"),
+                    None => format!("Removed system prompt section \"{name}\"."),
+                }));
+                parts
+                    .into_iter()
+                    .filter(|part| !part.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n\n")
+            };
+            if !text.is_empty() {
+                messages.push(json!({"role": instruction_role, "content": text}));
+            }
             continue;
         }
         if !matches!(message, Message::ToolResult(_)) {
@@ -451,7 +735,9 @@ fn messages(
                     value["name"] = Value::String(message.tool_name.clone());
                 }
                 messages.push(value);
-                pending_tool_images.extend(message.content.iter().filter_map(image_part));
+                if target.supports_images {
+                    pending_tool_images.extend(message.content.iter().filter_map(image_part));
+                }
                 if compat.deferred_tools_mode == Some(DeferredToolsMode::Kimi)
                     && let Some(names) = &message.added_tool_names
                 {
@@ -474,7 +760,7 @@ fn messages(
         &mut pending_tool_images,
         compat.requires_assistant_after_tool_result,
     );
-    Ok(messages)
+    Ok((messages, top_level_tools))
 }
 
 fn assistant_message(
@@ -496,38 +782,53 @@ fn assistant_message(
         })
         .collect::<Vec<_>>()
         .join("");
-    let thinking = message
+    let all_thinking: Vec<&pi_core::ThinkingContent> = message
         .content
         .iter()
         .filter_map(|block| match block {
-            ContentBlock::Thinking(thinking) if !thinking.thinking.trim().is_empty() => {
-                Some(thinking)
-            }
+            ContentBlock::Thinking(thinking) => Some(thinking),
             _ => None,
         })
-        .collect::<Vec<_>>();
-    let calls = message.content.iter().filter_map(|block| match block {
-        ContentBlock::ToolCall(call) => Some((|| {
-            if let Some(property) = grammar.get(&call.name) {
-                let arguments = raw_value(&call.arguments)?;
-                let input = arguments.get(property).and_then(Value::as_str).ok_or_else(|| pi_plugin::ProviderError::Protocol(format!("Grammar tool call \"{}\" requires argument \"{property}\" to be a string.", call.name)))?;
-                Ok(json!({"id":call.id.as_str(),"type":"custom","custom":{"name":call.name,"input":input}}))
-            } else {
-                Ok(json!({"id":call.id.as_str(),"type":"function","function":{"name":call.name,"arguments":call.arguments.to_string()}}))
-            }
-        })()),
-        _ => None,
+        .collect();
+    let non_empty_thinking: Vec<&pi_core::ThinkingContent> = all_thinking
+        .iter()
+        .copied()
+        .filter(|thinking| !thinking.thinking.trim().is_empty())
+        .collect();
+    let tool_call_blocks: Vec<&pi_core::ToolCall> = message
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::ToolCall(call) => Some(call),
+            _ => None,
+        })
+        .collect();
+    let reasoning_replay = resolve_reasoning_replay(&all_thinking, &tool_call_blocks);
+    let calls = tool_call_blocks.iter().map(|call| {
+        if let Some(property) = grammar.get(&call.name) {
+            let arguments = raw_value(&call.arguments)?;
+            let input = arguments.get(property).and_then(Value::as_str).ok_or_else(|| pi_plugin::ProviderError::Protocol(format!("Grammar tool call \"{}\" requires argument \"{property}\" to be a string.", call.name)))?;
+            Ok(json!({"id":call.id.as_str(),"type":"custom","custom":{"name":call.name,"input":input}}))
+        } else {
+            Ok(json!({"id":call.id.as_str(),"type":"function","function":{"name":call.name,"arguments":call.arguments.to_string()}}))
+        }
     }).collect::<Result<Vec<_>, pi_plugin::ProviderError>>()?;
     let mut value = json!({
         "role": "assistant",
-        "content": if compat.requires_assistant_after_tool_result {
+        "content": if compat.requires_assistant_after_tool_result
+            || compat.requires_non_null_assistant_content
+        {
             Value::String(String::new())
         } else {
             Value::Null
         }
     });
-    if compat.requires_thinking_as_text && !thinking.is_empty() {
-        let thinking = thinking
+    let provider_id = request
+        .model_spec
+        .as_ref()
+        .map_or("", |model| model.provider.as_str());
+    if compat.requires_thinking_as_text && !non_empty_thinking.is_empty() {
+        let thinking = non_empty_thinking
             .iter()
             .map(|block| block.thinking.as_str())
             .collect::<Vec<_>>()
@@ -541,23 +842,41 @@ fn assistant_message(
         if !text.is_empty() {
             value["content"] = Value::String(text);
         }
-        if let Some(block) = thinking.first()
-            && let Some(signature) = block
-                .thinking_signature
-                .as_ref()
-                .filter(|signature| !signature.is_empty())
-        {
-            value[signature] = Value::String(
-                thinking
-                    .iter()
-                    .map(|block| block.thinking.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            );
+        if !non_empty_thinking.is_empty() {
+            let replay_field = match &reasoning_replay {
+                Some(CompletionsThinkingSignature::Field(field)) => Some(field.as_str()),
+                Some(CompletionsThinkingSignature::Opaque {
+                    field: Some(field), ..
+                }) => Some(field.as_str()),
+                _ => None,
+            };
+            if let Some(field) = replay_field {
+                let wire_field = if provider_id == "opencode-go" && field == "reasoning" {
+                    "reasoning_content"
+                } else {
+                    field
+                };
+                value[wire_field] = Value::String(
+                    non_empty_thinking
+                        .iter()
+                        .map(|block| block.thinking.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                );
+            }
         }
     }
     if !calls.is_empty() {
         value["tool_calls"] = Value::Array(calls);
+    }
+    match reasoning_replay {
+        Some(CompletionsThinkingSignature::Details(details)) => {
+            value["reasoning_details"] = Value::Array(details);
+        }
+        Some(CompletionsThinkingSignature::Opaque { opaque, .. }) => {
+            value["reasoning_opaque"] = Value::String(opaque);
+        }
+        _ => {}
     }
     if compat.requires_reasoning_content_on_assistant_messages
         && request
@@ -677,16 +996,18 @@ fn apply_thinking(
         ThinkingFormat::Zai => {
             body["thinking"] = if enabled {
                 json!({"type": "enabled", "clear_thinking": false})
-            } else if model.thinking_level_map.get("off") != Some(&None) {
-                json!({"type": "disabled"})
             } else {
-                Value::Null
+                json!({"type": "disabled"})
             };
-            add_reasoning_effort(body, mapped, enabled, compat);
+            if enabled {
+                add_reasoning_effort(body, mapped, compat);
+            }
         }
         ThinkingFormat::Qwen => {
             body["enable_thinking"] = Value::Bool(enabled);
-            add_reasoning_effort(body, mapped, enabled, compat);
+            if enabled {
+                add_reasoning_effort(body, mapped, compat);
+            }
         }
         ThinkingFormat::QwenChatTemplate => {
             body["chat_template_kwargs"] = json!({
@@ -713,15 +1034,17 @@ fn apply_thinking(
             ) {
                 body["chat_template_args"] = Value::Object(values);
             }
-            add_reasoning_effort(body, mapped, enabled, compat);
+            add_reasoning_effort(body, mapped, compat);
         }
-        ThinkingFormat::Deepseek => {
+        ThinkingFormat::Deepseek | ThinkingFormat::AntLing => {
             if enabled {
                 body["thinking"] = json!({"type": "enabled"});
             } else if model.thinking_level_map.get("off") != Some(&None) {
                 body["thinking"] = json!({"type": "disabled"});
             }
-            add_reasoning_effort(body, mapped, enabled, compat);
+            if enabled {
+                add_reasoning_effort(body, mapped, compat);
+            }
         }
         ThinkingFormat::Openrouter => {
             if let Some(effort) = mapped {
@@ -730,18 +1053,11 @@ fn apply_thinking(
                 body["reasoning"] = json!({"effort": "none"});
             }
         }
-        ThinkingFormat::AntLing => {
-            if enabled
-                && let Some(Some(effort)) = model
-                    .thinking_level_map
-                    .get(request.thinking_level.as_str())
-            {
-                body["reasoning"] = json!({"effort": effort});
-            }
-        }
         ThinkingFormat::Together => {
             body["reasoning"] = json!({"enabled": enabled});
-            add_reasoning_effort(body, mapped, enabled, compat);
+            if enabled {
+                add_reasoning_effort(body, mapped, compat);
+            }
         }
         ThinkingFormat::StringThinking => {
             if let Some(effort) = mapped {
@@ -750,18 +1066,16 @@ fn apply_thinking(
                 body["thinking"] = Value::String("none".to_string());
             }
         }
-        ThinkingFormat::Openai => add_reasoning_effort(body, mapped, enabled, compat),
+        ThinkingFormat::Openai => add_reasoning_effort(body, mapped, compat),
     }
 }
 
 fn add_reasoning_effort(
     body: &mut Value,
     effort: Option<String>,
-    enabled: bool,
     compat: &ResolvedOpenAiCompletionsCompat,
 ) {
     if compat.supports_reasoning_effort
-        && (enabled || effort.is_some())
         && let Some(effort) = effort
     {
         body["reasoning_effort"] = Value::String(effort);
@@ -864,16 +1178,6 @@ fn has_tool_history(messages: &[Message]) -> bool {
     })
 }
 
-fn cache_retention(request: &ProviderRequest) -> CacheRetention {
-    request.cache_retention.unwrap_or_else(|| {
-        match std::env::var("PI_CACHE_RETENTION").as_deref() {
-            Ok("none") => CacheRetention::None,
-            Ok("long") => CacheRetention::Long,
-            _ => CacheRetention::Short,
-        }
-    })
-}
-
 fn apply_anthropic_cache_control(
     messages: &mut [Value],
     tools: &mut [Value],
@@ -890,19 +1194,20 @@ fn apply_anthropic_cache_control(
     if let Some(tool) = tools.last_mut() {
         tool["cache_control"] = cache_control.clone();
     }
-    if let Some(message) = messages.iter_mut().rev().find(|message| {
-        matches!(
+    for message in messages.iter_mut().rev() {
+        if matches!(
             message.get("role").and_then(Value::as_str),
             Some("user" | "assistant" | "tool")
-        )
-    }) {
-        add_cache_control_to_content(message, cache_control);
+        ) && add_cache_control_to_content(message, cache_control)
+        {
+            break;
+        }
     }
 }
 
-fn add_cache_control_to_content(message: &mut Value, cache_control: &Value) {
+fn add_cache_control_to_content(message: &mut Value, cache_control: &Value) -> bool {
     let Some(content) = message.get_mut("content") else {
-        return;
+        return false;
     };
     if let Some(text) = content.as_str().filter(|text| !text.is_empty()) {
         *content = json!([{
@@ -910,7 +1215,7 @@ fn add_cache_control_to_content(message: &mut Value, cache_control: &Value) {
             "text": text,
             "cache_control": cache_control
         }]);
-        return;
+        return true;
     }
     if let Some(parts) = content.as_array_mut()
         && let Some(text) = parts
@@ -919,7 +1224,9 @@ fn add_cache_control_to_content(message: &mut Value, cache_control: &Value) {
             .find(|part| part.get("type").and_then(Value::as_str) == Some("text"))
     {
         text["cache_control"] = cache_control.clone();
+        return true;
     }
+    false
 }
 
 fn detect_compat(model: Option<&ModelSpec>) -> ResolvedOpenAiCompletionsCompat {
@@ -969,11 +1276,11 @@ fn detect_compat(model: Option<&ModelSpec>) -> ResolvedOpenAiCompletionsCompat {
         || is_ant_ling
         || is_zai;
     let is_grok = provider == "xai" || base_url.contains("api.x.ai");
-    let developer_on_openrouter =
-        is_openrouter && (id.starts_with("anthropic/") || id.starts_with("openai/"));
+    // Only OpenAI's own API defaults to the developer role (#10741).
+    let is_openai = provider == "openai" || base_url.contains("api.openai.com");
     ResolvedOpenAiCompletionsCompat {
         supports_store: !is_non_standard,
-        supports_developer_role: developer_on_openrouter || (!is_non_standard && !is_openrouter),
+        supports_developer_role: is_openai,
         supports_reasoning_effort: !(is_grok
             || is_zai
             || is_moonshot
@@ -990,16 +1297,16 @@ fn detect_compat(model: Option<&ModelSpec>) -> ResolvedOpenAiCompletionsCompat {
         },
         requires_tool_result_name: false,
         requires_assistant_after_tool_result: false,
+        requires_non_null_assistant_content: false,
+        requires_tools_with_tool_history: false,
         requires_thinking_as_text: false,
         requires_reasoning_content_on_assistant_messages: is_deepseek,
-        thinking_format: if is_deepseek {
+        thinking_format: if is_deepseek || is_ant_ling {
             ThinkingFormat::Deepseek
         } else if is_zai {
             ThinkingFormat::Zai
         } else if is_together {
             ThinkingFormat::Together
-        } else if is_ant_ling {
-            ThinkingFormat::AntLing
         } else if is_openrouter {
             ThinkingFormat::Openrouter
         } else {
@@ -1016,7 +1323,7 @@ fn detect_compat(model: Option<&ModelSpec>) -> ResolvedOpenAiCompletionsCompat {
         thinking_token_budget_field: None,
         supports_open_ai_grammar_tools: false,
         supports_strict_mode: false,
-        send_session_affinity_headers: false,
+        send_session_affinity_headers: is_openrouter,
         deferred_tools_mode: None,
         session_affinity_format: if is_openrouter {
             SessionAffinityFormat::Openrouter
@@ -1028,6 +1335,10 @@ fn detect_compat(model: Option<&ModelSpec>) -> ResolvedOpenAiCompletionsCompat {
             || is_cloudflare_gateway
             || is_nvidia
             || is_ant_ling),
+        prompt_cache_key_mode: PromptCacheKeyMode::Auto,
+        vllm_priority: None,
+        supports_mid_convo_system_messages: false,
+        supports_mid_convo_tool_additions: false,
     }
 }
 
@@ -1109,6 +1420,9 @@ mod tests {
                 ],
                 timestamp_ms: 0,
             })],
+            service_tier: None,
+            thinking_display: None,
+            metadata_user_id: None,
         };
         let body = request_body(&request).unwrap();
         assert_eq!(body["max_completion_tokens"], 123);
@@ -1162,6 +1476,9 @@ mod tests {
                     timestamp_ms: 0,
                 })),
             ],
+            service_tier: None,
+            thinking_display: None,
+            metadata_user_id: None,
         };
         let body = request_body(&request).unwrap();
         assert_eq!(body["messages"][0]["role"], "tool");
@@ -1235,6 +1552,9 @@ mod tests {
             headers: BTreeMap::new(),
             sampling_params: BTreeMap::new(),
             session_id: Some("session-1".to_string()),
+            service_tier: None,
+            thinking_display: None,
+            metadata_user_id: None,
         };
         let body = request_body(&request).unwrap();
         let headers = affinity_headers(&request);
@@ -1293,6 +1613,9 @@ mod tests {
             headers: BTreeMap::new(),
             sampling_params: BTreeMap::new(),
             session_id: None,
+            service_tier: None,
+            thinking_display: None,
+            metadata_user_id: None,
         };
         let body = request_body(&request).unwrap();
 
@@ -1300,5 +1623,170 @@ mod tests {
         assert_eq!(body["chat_template_kwargs"]["effort"], "medium");
         assert_eq!(body["chat_template_kwargs"]["budget"], 3_072);
         assert_eq!(body["chat_template_kwargs"]["literal"], 7);
+    }
+
+    #[test]
+    fn completions_compat_defaults_developer_role_to_openai_and_fixes_ant_ling_zai_and_openrouter()
+    {
+        let mut custom = ModelSpec::new("ollama", "qwen3", "Qwen3", "openai-completions");
+        custom.base_url = Some("http://localhost:11434/v1".into());
+        custom.reasoning = true;
+        let custom_compat = detect_compat(Some(&custom));
+        assert!(!custom_compat.supports_developer_role);
+        assert!(!custom_compat.requires_tools_with_tool_history);
+        assert!(!custom_compat.send_session_affinity_headers);
+
+        let mut openai = ModelSpec::new("openai", "o3", "o3", "openai-completions");
+        openai.base_url = Some("https://api.openai.com/v1".into());
+        openai.reasoning = true;
+        assert!(detect_compat(Some(&openai)).supports_developer_role);
+
+        let mut openrouter = ModelSpec::new(
+            "openrouter",
+            "anthropic/claude-sonnet-4",
+            "Claude",
+            "openai-completions",
+        );
+        openrouter.base_url = Some("https://openrouter.ai/api/v1".into());
+        let or_compat = detect_compat(Some(&openrouter));
+        assert!(or_compat.send_session_affinity_headers);
+        assert_eq!(
+            or_compat.session_affinity_format,
+            SessionAffinityFormat::Openrouter
+        );
+
+        let mut zai = ModelSpec::new("zai", "glm-5", "GLM-5", "openai-completions");
+        zai.reasoning = true;
+        zai.thinking_level_map.insert("off".into(), None);
+        let zai_req = ProviderRequest {
+            model: zai.id.clone(),
+            model_spec: Some(zai),
+            system_prompt: String::new(),
+            messages: vec![],
+            tools: vec![],
+            thinking_level: ThinkingLevel::Off,
+            thinking_budgets: None,
+            max_output_tokens: None,
+            cache_retention: None,
+            headers: BTreeMap::new(),
+            sampling_params: BTreeMap::new(),
+            session_id: None,
+            service_tier: None,
+            thinking_display: None,
+            metadata_user_id: None,
+        };
+        let zai_body = request_body(&zai_req).unwrap();
+        assert_eq!(zai_body["thinking"], json!({"type": "disabled"}));
+
+        let mut ant = ModelSpec::new("ant-ling", "ling-1", "Ling", "openai-completions");
+        ant.reasoning = true;
+        let ant_req = ProviderRequest {
+            model: ant.id.clone(),
+            model_spec: Some(ant),
+            system_prompt: String::new(),
+            messages: vec![],
+            tools: vec![],
+            thinking_level: ThinkingLevel::High,
+            thinking_budgets: None,
+            max_output_tokens: None,
+            cache_retention: None,
+            headers: BTreeMap::new(),
+            sampling_params: BTreeMap::new(),
+            session_id: None,
+            service_tier: None,
+            thinking_display: None,
+            metadata_user_id: None,
+        };
+        let ant_body = request_body(&ant_req).unwrap();
+        assert_eq!(ant_body["thinking"], json!({"type": "enabled"}));
+    }
+
+    #[test]
+    fn completions_transforms_foreign_tool_ids_and_replays_three_reasoning_signature_kinds() {
+        let mut model = ModelSpec::new("openrouter", "deepseek/r1", "R1", "openai-completions");
+        model.base_url = Some("https://openrouter.ai/api/v1".into());
+        model.reasoning = true;
+
+        let foreign: Message = serde_json::from_value(json!({
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "foreign", "thinkingSignature": "arbitrary_bad_key"},
+                {"type": "toolCall", "id": format!("call_abc|fc_{}", "x".repeat(80)), "name": "read", "arguments": {}}
+            ],
+            "provider": "openai",
+            "api": "openai-responses",
+            "model": "gpt-6.2-sol",
+            "usage": Usage::default(),
+            "stopReason": "toolUse",
+            "timestamp": 1
+        }))
+        .unwrap();
+        let details_sig =
+            json!([{"type": "reasoning.encrypted", "data": "enc_blob", "id": "r1"}]).to_string();
+        let same_details: Message = serde_json::from_value(json!({
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "step", "thinkingSignature": details_sig},
+                {"type": "text", "text": "done"}
+            ],
+            "provider": "openrouter",
+            "api": "openai-completions",
+            "model": "deepseek/r1",
+            "usage": Usage::default(),
+            "stopReason": "stop",
+            "timestamp": 3
+        }))
+        .unwrap();
+        let same_bad_sig: Message = serde_json::from_value(json!({
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "step", "thinkingSignature": "not_an_allowed_field"},
+                {"type": "text", "text": "ok"}
+            ],
+            "provider": "openrouter",
+            "api": "openai-completions",
+            "model": "deepseek/r1",
+            "usage": Usage::default(),
+            "stopReason": "stop",
+            "timestamp": 4
+        }))
+        .unwrap();
+
+        let req = ProviderRequest {
+            model: model.id.clone(),
+            model_spec: Some(model),
+            system_prompt: String::new(),
+            messages: vec![
+                Message::User(UserMessage::text("go", 0)),
+                foreign,
+                Message::User(UserMessage::text("next", 2)),
+                same_details,
+                same_bad_sig,
+            ],
+            tools: vec![],
+            thinking_level: ThinkingLevel::Off,
+            thinking_budgets: None,
+            max_output_tokens: None,
+            cache_retention: None,
+            headers: BTreeMap::new(),
+            sampling_params: BTreeMap::new(),
+            session_id: None,
+            service_tier: None,
+            thinking_display: None,
+            metadata_user_id: None,
+        };
+        let body = request_body(&req).unwrap();
+        // requiresToolsWithToolHistory defaults false, so no empty tools array is emitted.
+        assert!(body.get("tools").is_none());
+        let msgs = body["messages"].as_array().unwrap();
+        // Foreign tool call ID normalized to <= 40 chars without '|', and synthetic tool result added.
+        let tc_id = msgs[1]["tool_calls"][0]["id"].as_str().unwrap();
+        assert!(tc_id.len() <= 40 && !tc_id.contains('|'));
+        assert_eq!(msgs[2]["role"], "tool");
+        assert_eq!(msgs[2]["tool_call_id"], tc_id);
+        // reasoning_details replayed cleanly as array
+        assert_eq!(msgs[4]["reasoning_details"][0]["data"], "enc_blob");
+        // Unvalidated signature string is NOT injected as an arbitrary JSON key
+        assert!(msgs[5].get("not_an_allowed_field").is_none());
     }
 }

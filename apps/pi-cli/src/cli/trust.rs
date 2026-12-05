@@ -59,7 +59,7 @@ pub(crate) async fn resolve_project_trust_with_js_host(
     js_host: Option<&dyn JsPluginHost>,
 ) -> Result<ResolvedProjectTrust, String> {
     let default_trust = settings
-        .load(&SettingsContext::new(&config.cwd, false))
+        .load(&config.settings_context(false))
         .default_project_trust();
     let (project_trust, trust_requests) = ProjectTrustService::new(
         &config.agent_dir,
@@ -75,9 +75,10 @@ pub(crate) async fn resolve_project_trust_with_js_host(
             .map_err(|error| error.to_string())?
         && let Some(host) = js_host
     {
-        let js_packages = JsPackageManager::with_settings(
+        let js_packages = JsPackageManager::with_settings_context(
             config.javascript_resolve_request(false),
             settings.clone(),
+            config.settings_context(false),
         );
         if js_packages.requires_javascript_host() {
             let js_resolution = js_packages

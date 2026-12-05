@@ -20,7 +20,7 @@ fn memory_file(root: &Path, name: &str) -> PathBuf {
 fn registered_memory_tool(plugin: Arc<HermesMemoryPlugin>) -> Arc<dyn pi_plugin::Tool> {
     let runtime = pi_runtime::PiRuntime::builder()
         .plugin_arc(plugin)
-        .provider_plugin(ScriptedProviderPlugin::scripted([]))
+        .provider(ScriptedProviderPlugin::scripted([]))
         .build()
         .unwrap();
     runtime
@@ -37,7 +37,7 @@ async fn execute_memory_tool(
     input: serde_json::Value,
 ) -> pi_core::ToolResult {
     tool.execute(
-        ToolContext::standalone(root.to_path_buf(), AbortHandle::new().1),
+        pi_workspace::standalone_tool_context(root, AbortHandle::new().1),
         ToolCallId::new("memory-conformance"),
         raw_json(&input),
         ToolUpdateSink::channel().0,

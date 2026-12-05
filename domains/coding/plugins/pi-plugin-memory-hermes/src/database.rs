@@ -746,7 +746,14 @@ impl Database {
         if is_ephemeral_hermes_session(file) {
             return Ok(0);
         }
-        let project = project_from_cwd(snapshot.cwd());
+        let header = parse_json::<serde_json::Value>(snapshot.raw_header()).ok();
+        let cwd = header
+            .as_ref()
+            .and_then(|header| header.get("cwd"))
+            .and_then(serde_json::Value::as_str)
+            .map(PathBuf::from)
+            .unwrap_or_default();
+        let project = project_from_cwd(&cwd);
         let rows = snapshot
             .entries()
             .iter()
@@ -764,7 +771,6 @@ impl Database {
                 )
             })
             .collect::<Vec<_>>();
-        let header = parse_json::<serde_json::Value>(snapshot.raw_header()).ok();
         let started_at = header
             .as_ref()
             .and_then(|header| header.get("createdAt"))
@@ -774,7 +780,7 @@ impl Database {
             SessionIndexInput {
                 session_id: snapshot.id(),
                 project: &project,
-                cwd: snapshot.cwd(),
+                cwd: &cwd,
                 started_at: &started_at,
                 ended_at: None,
                 messages: &rows,

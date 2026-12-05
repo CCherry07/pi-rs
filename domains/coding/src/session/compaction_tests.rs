@@ -377,8 +377,15 @@ async fn current_oracle_live_summary_requests_match_initial_split_and_incrementa
             .unwrap();
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("session.jsonl");
-        let store =
-            SessionStore::create(&path, SessionHeader::new("oracle", directory.path())).unwrap();
+        let store = SessionStore::create(
+            &path,
+            crate::SessionHeaderWorkspaceExt::with_cwd(
+                SessionHeader::new("oracle"),
+                directory.path(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
         let records: Vec<SharedSessionRecord> = from_json_value(&case["rustEntries"]);
         for record in records {
             let mut record =
@@ -404,9 +411,11 @@ async fn current_oracle_live_summary_requests_match_initial_split_and_incrementa
         );
         let provider = plugin.provider();
         let runtime = pi_runtime::PiRuntime::builder()
-            .provider_plugin(plugin)
+            .env(crate::workspace_environment(
+                crate::WorkspaceSpec::from_cwd(directory.path()),
+            ))
+            .provider(plugin)
             .agent_options(AgentOptions {
-                cwd: directory.path().to_path_buf(),
                 provider_id: ProviderId::new("scripted"),
                 model_id: ModelId::new("test"),
                 ..AgentOptions::default()
@@ -453,8 +462,15 @@ async fn branch_metadata_includes_first_over_budget_tool_call_but_not_its_prompt
 
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("session.jsonl");
-    let store =
-        SessionStore::create(&path, SessionHeader::new("branch-budget", directory.path())).unwrap();
+    let store = SessionStore::create(
+        &path,
+        crate::SessionHeaderWorkspaceExt::with_cwd(
+            SessionHeader::new("branch-budget"),
+            directory.path(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
     let root = store
         .append_message(Message::User(pi_core::UserMessage::text("root", 0)))
         .unwrap();
@@ -477,9 +493,11 @@ async fn branch_metadata_includes_first_over_budget_tool_call_but_not_its_prompt
     let plugin = ScriptedProviderPlugin::scripted([ScriptedTurn::Text("branch summary".into())]);
     let provider = plugin.provider();
     let runtime = pi_runtime::PiRuntime::builder()
-        .provider_plugin(plugin)
+        .env(crate::workspace_environment(
+            crate::WorkspaceSpec::from_cwd(directory.path()),
+        ))
+        .provider(plugin)
         .agent_options(AgentOptions {
-            cwd: directory.path().to_path_buf(),
             provider_id: ProviderId::new("scripted"),
             model_id: ModelId::new("test"),
             ..AgentOptions::default()
@@ -530,9 +548,9 @@ async fn branch_metadata_includes_first_over_budget_tool_call_but_not_its_prompt
 
 #[tokio::test]
 async fn coding_branch_summary_uses_file_tracking_and_the_legacy_wrapper() {
+    use crate::{WorkspaceSpec, workspace_environment};
     use pi::runtime::AgentOptions;
     use pi::runtime::PiRuntime;
-    use pi_core::WorkspaceSpec;
     use pi_session::{AgentSession, AgentSessionOptions};
     use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 
@@ -550,8 +568,10 @@ async fn coding_branch_summary_uses_file_tracking_and_the_legacy_wrapper() {
     ]);
     let provider = plugin.provider();
     let runtime = PiRuntime::builder()
-        .workspace(WorkspaceSpec::from_cwd(directory.path()))
-        .provider_plugin(plugin)
+        .env(workspace_environment(WorkspaceSpec::from_cwd(
+            directory.path(),
+        )))
+        .provider(plugin)
         .plugin(pi_plugin_read::ReadPlugin)
         .agent_options(AgentOptions {
             provider_id: ProviderId::new("scripted"),
@@ -605,9 +625,9 @@ async fn coding_branch_summary_uses_file_tracking_and_the_legacy_wrapper() {
 
 #[tokio::test]
 async fn coding_session_configuration_preserves_file_metadata_in_compaction() {
+    use crate::{WorkspaceSpec, workspace_environment};
     use pi::runtime::AgentOptions;
     use pi::runtime::PiRuntime;
-    use pi_core::WorkspaceSpec;
     use pi_session::{AgentSession, InitialModelRequest};
     use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 
@@ -624,8 +644,10 @@ async fn coding_session_configuration_preserves_file_metadata_in_compaction() {
     ]);
     let provider = provider_plugin.provider();
     let runtime = PiRuntime::builder()
-        .workspace(WorkspaceSpec::from_cwd(directory.path()))
-        .provider_plugin(provider_plugin)
+        .env(workspace_environment(WorkspaceSpec::from_cwd(
+            directory.path(),
+        )))
+        .provider(provider_plugin)
         .plugin(pi_plugin_read::ReadPlugin)
         .agent_options(AgentOptions {
             provider_id: ProviderId::new("scripted"),
@@ -641,7 +663,11 @@ async fn coding_session_configuration_preserves_file_metadata_in_compaction() {
         },
         ..pi_settings::SettingsValues::default()
     };
-    let options = crate::host::settings::session_options(&settings, InitialModelRequest::default());
+    let options = crate::host::settings::session_options(
+        &settings,
+        InitialModelRequest::default(),
+        directory.path(),
+    );
     let session = AgentSession::create(runtime, directory.path().join("session.jsonl"), options)
         .await
         .unwrap();

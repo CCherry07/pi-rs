@@ -31,16 +31,15 @@ struct Lifecycle(Arc<Fixture>);
 impl SessionGenerationFactory for Factory {
     async fn prepare_generation(
         &self,
-        request: SessionGenerationRequest,
+        _request: SessionGenerationRequest,
     ) -> Result<PreparedSessionGeneration, SessionError> {
         if self.0.fail.load(Ordering::Acquire) {
             return Err(SessionError::Runtime("preparation failed".into()));
         }
         let runtime = PiRuntime::builder()
-            .provider_plugin(ScriptedProviderPlugin::scripted([]))
+            .provider(ScriptedProviderPlugin::scripted([]))
             .plugin(Lifecycle(Arc::clone(&self.0)))
             .agent_options(AgentOptions {
-                cwd: request.cwd,
                 ..AgentOptions::default()
             })
             .build()?;
@@ -94,8 +93,7 @@ async fn replacements_coalesce_and_never_relabel_old_generation_events() {
     let directory = tempfile::tempdir().unwrap();
     let manager = MultiSessionManager::new(Factory(Arc::default()));
     let handle = manager
-        .create_session(CreateSessionOptions::new(
-            directory.path(),
+        .create_session(CreateSessionOptions::jsonl(
             directory.path().join("first.jsonl"),
         ))
         .await
@@ -134,7 +132,9 @@ async fn replacements_coalesce_and_never_relabel_old_generation_events() {
     );
 
     handle
-        .new_session(directory.path(), directory.path().join("second.jsonl"))
+        .replace_session(CreateSessionOptions::jsonl(
+            directory.path().join("second.jsonl"),
+        ))
         .await
         .unwrap();
     assert!(matches!(
@@ -155,8 +155,7 @@ async fn failed_and_cancelled_replacements_keep_the_current_epoch_and_stream() {
     let fixture = Arc::new(Fixture::default());
     let manager = MultiSessionManager::new(Factory(Arc::clone(&fixture)));
     let handle = manager
-        .create_session(CreateSessionOptions::new(
-            directory.path(),
+        .create_session(CreateSessionOptions::jsonl(
             directory.path().join("first.jsonl"),
         ))
         .await
@@ -169,7 +168,9 @@ async fn failed_and_cancelled_replacements_keep_the_current_epoch_and_stream() {
     fixture.cancel.store(true, Ordering::Release);
     assert_eq!(
         handle
-            .new_session(directory.path(), directory.path().join("cancelled.jsonl"))
+            .replace_session(CreateSessionOptions::jsonl(
+                directory.path().join("cancelled.jsonl"),
+            ))
             .await
             .unwrap(),
         AgentSessionReplacement::Cancelled
@@ -193,8 +194,7 @@ async fn retired_generation_during_reload_is_not_final_closure() {
     let fixture = Arc::new(Fixture::default());
     let manager = MultiSessionManager::new(Factory(Arc::clone(&fixture)));
     let handle = manager
-        .create_session(CreateSessionOptions::new(
-            directory.path(),
+        .create_session(CreateSessionOptions::jsonl(
             directory.path().join("session.jsonl"),
         ))
         .await
@@ -231,8 +231,7 @@ async fn lag_resets_state_and_then_resumes_after_the_snapshot_revision() {
     let directory = tempfile::tempdir().unwrap();
     let manager = MultiSessionManager::new(Factory(Arc::default()));
     let handle = manager
-        .create_session(CreateSessionOptions::new(
-            directory.path(),
+        .create_session(CreateSessionOptions::jsonl(
             directory.path().join("session.jsonl"),
         ))
         .await
@@ -281,8 +280,7 @@ async fn close_drains_final_events_and_terminates_even_when_handles_are_retained
     let directory = tempfile::tempdir().unwrap();
     let manager = MultiSessionManager::new(Factory(Arc::default()));
     let handle = manager
-        .create_session(CreateSessionOptions::new(
-            directory.path(),
+        .create_session(CreateSessionOptions::jsonl(
             directory.path().join("session.jsonl"),
         ))
         .await

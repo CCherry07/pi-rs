@@ -67,12 +67,7 @@ fn main() -> BenchResult {
                     model_id: ModelId::new("test"),
                 };
                 let patch = executor
-                    .block_on(driver.before_agent_start(
-                        &run_id,
-                        &fixture.options.cwd,
-                        &signal,
-                        event,
-                    ))
+                    .block_on(driver.before_agent_start(&run_id, &signal, event))
                     .map_err(|error| error.to_string())?;
                 let prompt = patch.system_prompt.as_deref().ok_or_else(|| {
                     "skills plugin did not contribute a system prompt".to_string()

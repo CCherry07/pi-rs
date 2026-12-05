@@ -52,6 +52,7 @@ pi-plugin-anthropic.workspace = true
 pi-plugin-openrouter.workspace = true
 pi-plugin-copilot.workspace = true
 pi-plugin-session-transfer.workspace = true
+pi-plugin-tidy.workspace = true
 ratatui = { version = "0.30.2", features = ["unstable-rendered-line-info"] }
 ratatui-textarea = { version = "0.9.2", default-features = false }
 regex = "1"
@@ -76,5 +77,6 @@ rustix = { version = "1", features = ["fs", "termios", "process"] }
 axum = "0.8"
 pi-bench = { path = "../../crates/pi-bench" }
 pi-plugin-skills.workspace = true
+pi-plugin-subagents.workspace = true
 reqwest = { version = "0.13.2", default-features = false, features = ["json"] }
 pi-test-support.workspace = true

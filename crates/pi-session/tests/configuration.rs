@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use pi_agent::AgentOptions;
 use pi_core::{
-    ModelId, ModelSpec, PluginId, ProviderId, ResponseMetadata, StopReason, StreamEvent,
-    ThinkingLevel, Usage, WorkspaceSnapshot,
+    Environment, ModelId, ModelSpec, PluginId, ProviderId, ResponseMetadata, StopReason,
+    StreamEvent, ThinkingLevel, Usage,
 };
 use pi_plugin::{ProviderPlugin, ProviderRegisterContext};
 use pi_runtime::{
@@ -36,19 +36,18 @@ impl ProviderPlugin for ConfigurationCatalog {
     }
 }
 
-fn runtime_builder(cwd: &Path, provider: ScriptedProviderPlugin) -> PiRuntimeBuilder {
+fn runtime_builder(_cwd: &Path, provider: ScriptedProviderPlugin) -> PiRuntimeBuilder {
     PiRuntime::builder()
-        .provider_plugin(provider)
-        .provider_plugin(ConfigurationCatalog)
+        .provider(provider)
+        .provider(ConfigurationCatalog)
         .plugin(TestToolsPlugin::new())
         .agent_options(AgentOptions {
-            cwd: cwd.to_path_buf(),
             model_id: ModelId::new("reasoning"),
             thinking_level: ThinkingLevel::High,
             active_tools: vec!["echo".into()],
             ..AgentOptions::default()
         })
-        .system_prompt(SystemPrompt::dynamic(|_: &WorkspaceSnapshot| {
+        .system_prompt(SystemPrompt::dynamic(|_: &Environment| {
             Ok(PreparedSystemPrompt::new(|context: PromptContext<'_>| {
                 let tools = context
                     .active_tools
@@ -76,8 +75,8 @@ fn options() -> AgentSessionOptions {
     })
 }
 
-fn saved_log(path: &Path, cwd: &Path, id: &str) {
-    let log = SessionStore::create(path, SessionHeader::new(id, cwd)).unwrap();
+fn saved_log(path: &Path, _cwd: &Path, id: &str) {
+    let log = SessionStore::create(path, SessionHeader::new(id)).unwrap();
     log.append_batch([
         SessionEntry::ModelChange(ModelChangeEntry {
             provider: ProviderId::new("scripted"),
@@ -322,14 +321,10 @@ async fn model_and_thinking_commit_in_order_with_immediate_snapshot_reload_and_r
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("session.jsonl");
     saved_log(&path, directory.path(), "configuration-reload");
-    let manager = MultiSessionManager::new(|request: SessionGenerationRequest| async move {
-        let runtime = runtime_builder(
-            request.workspace.cwd(),
-            ScriptedProviderPlugin::scripted([]),
-        )
-        .workspace(request.workspace)
-        .build()
-        .unwrap();
+    let manager = MultiSessionManager::new(|_request: SessionGenerationRequest| async move {
+        let runtime = runtime_builder(Path::new("."), ScriptedProviderPlugin::scripted([]))
+            .build()
+            .unwrap();
         Ok(PreparedSessionGeneration::new(runtime, options()))
     });
     let managed = manager

@@ -1,6 +1,5 @@
 mod oauth;
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -9,26 +8,8 @@ use pi_plugin::{
     Provider, ProviderAvailability, ProviderCallContext, ProviderError, ProviderPlugin,
     ProviderRegisterContext, ProviderRequest, ProviderStream,
 };
-use pi_plugin_openai::responses::{
-    request_body as responses_request_body, stream_with_grammar as responses_stream,
-};
-use pi_provider::{
-    HttpTransport, ReqwestTransport, TransportError, insert_header, post_json_with_provider_hooks,
-    read_error_response,
-};
-use serde_json::{Value, json};
-
-mod raw_payload_adapter {
-    use std::sync::Arc;
-
-    use pi_core::json::parse_raw_value;
-    use pi_plugin::ProviderError;
-    use serde_json::value::RawValue;
-
-    pub(super) fn build_request(encoded: Vec<u8>) -> Result<Arc<RawValue>, ProviderError> {
-        parse_raw_value(&encoded).map_err(|error| ProviderError::Protocol(error.to_string()))
-    }
-}
+use pi_plugin_openai::{OpenAiCompatibleConfig, OpenAiResponsesCompatibleProvider};
+use pi_provider::{HttpTransport, ReqwestTransport};
 
 pub use oauth::{
     DeviceAuthorization, OAuthCredential, poll_device_authorization, refresh,
@@ -36,7 +17,6 @@ pub use oauth::{
 };
 
 const PROVIDER_ID: &str = "xai";
-const API_NAME: &str = "openai-responses";
 const BASE_URL: &str = "https://api.x.ai/v1";
 
 /// Built-in xAI Responses provider and current Pi-compatible Grok catalog.
@@ -122,29 +102,6 @@ impl XAiProvider {
     pub fn with_transport(api_key: Option<String>, transport: Arc<dyn HttpTransport>) -> Self {
         Self { api_key, transport }
     }
-
-    fn headers(
-        &self,
-        request: &ProviderRequest,
-    ) -> Result<BTreeMap<String, String>, ProviderError> {
-        let key = self
-            .api_key
-            .as_deref()
-            .ok_or_else(|| ProviderError::Failure("xAI requires XAI_API_KEY".to_string()))?;
-        if key.contains(['\r', '\n']) {
-            return Err(ProviderError::Failure("invalid xAI API key".to_string()));
-        }
-        let mut headers = BTreeMap::from([
-            ("Accept".to_string(), "text/event-stream".to_string()),
-            ("Content-Type".to_string(), "application/json".to_string()),
-            ("Authorization".to_string(), format!("Bearer {key}")),
-            ("User-Agent".to_string(), "pi-rs".to_string()),
-        ]);
-        for (name, value) in &request.headers {
-            insert_header(&mut headers, name, value);
-        }
-        Ok(headers)
-    }
 }
 
 #[async_trait]
@@ -167,73 +124,24 @@ impl Provider for XAiProvider {
         context: ProviderCallContext,
         signal: AbortSignal,
     ) -> Result<ProviderStream, ProviderError> {
-        let headers = self.headers(&request)?;
-        let grammar = pi_plugin_openai::responses::grammar_properties(&request)?;
-        let body = xai_request_body(&request)?;
-        let payload =
-            raw_payload_adapter::build_request(serde_json::to_vec(&body).map_err(|error| {
-                ProviderError::Failure(format!("failed to encode xAI request: {error}"))
-            })?)?;
-        let payload = context.before_provider_request(&signal, payload).await?;
-        let endpoint = request
+        let key = self
+            .api_key
+            .as_deref()
+            .ok_or_else(|| ProviderError::Failure("xAI requires XAI_API_KEY".to_string()))?;
+        if key.contains(['\r', '\n']) {
+            return Err(ProviderError::Failure("invalid xAI API key".to_string()));
+        }
+        let base_url = request
             .model_spec
             .as_ref()
             .and_then(|model| model.base_url.as_deref())
-            .map(responses_endpoint)
-            .unwrap_or_else(|| format!("{BASE_URL}/responses"));
-        let response = post_json_with_provider_hooks(
-            self.transport.as_ref(),
-            &context,
-            &endpoint,
-            headers,
-            &payload,
-            signal.clone(),
-        )
-        .await
-        .map_err(map_transport_error)?;
-        if !(200..300).contains(&response.status) {
-            let message = read_error_response(response)
-                .await
-                .map_err(map_transport_error)?;
-            return Err(ProviderError::Failure(message));
-        }
-        if response
-            .content_type
-            .as_deref()
-            .is_some_and(|value| !value.to_ascii_lowercase().contains("text/event-stream"))
-        {
-            return Err(ProviderError::Protocol(format!(
-                "unexpected Content-Type {:?}; expected text/event-stream",
-                response.content_type.as_deref().unwrap_or("<missing>")
-            )));
-        }
-
-        Ok(responses_stream(
-            ProviderId::new(PROVIDER_ID),
-            request.model,
-            API_NAME,
-            response.body,
-            signal,
-            grammar,
-        ))
-    }
-}
-
-fn xai_request_body(request: &ProviderRequest) -> Result<Value, ProviderError> {
-    let mut payload = responses_request_body(request)?;
-    payload["include"] = json!(["reasoning.encrypted_content"]);
-    if payload.get("tools").is_some() {
-        payload["parallel_tool_calls"] = Value::Bool(true);
-    }
-    Ok(payload)
-}
-
-fn responses_endpoint(base: &str) -> String {
-    let base = base.trim_end_matches('/');
-    if base.ends_with("/responses") {
-        base.to_string()
-    } else {
-        format!("{base}/responses")
+            .unwrap_or(BASE_URL);
+        let config = OpenAiCompatibleConfig::new(base_url, key)
+            .provider_id(PROVIDER_ID)
+            .header("User-Agent", "pi-rs");
+        let delegate =
+            OpenAiResponsesCompatibleProvider::with_transport(config, Arc::clone(&self.transport))?;
+        delegate.stream(request, context, signal).await
     }
 }
 
@@ -247,14 +155,49 @@ fn env(name: &str) -> Option<String> {
         .filter(|value| !value.trim().is_empty())
 }
 
-fn map_transport_error(error: TransportError) -> ProviderError {
-    error.into_provider_error()
-}
-
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    use pi_core::{AbortHandle, Message, ModelId, ThinkingLevel, UserMessage};
+    use pi_provider::{HttpResponse, TransportError};
+    use serde_json::Value;
+
     use super::*;
-    use pi_core::{Message, ModelId, ThinkingLevel, UserMessage};
+
+    #[derive(Default)]
+    struct Capture {
+        url: String,
+        headers: BTreeMap<String, String>,
+        body: Option<Value>,
+    }
+
+    #[derive(Default)]
+    struct CapturingTransport(Mutex<Capture>);
+
+    #[async_trait]
+    impl HttpTransport for CapturingTransport {
+        async fn post_json(
+            &self,
+            url: &str,
+            headers: &BTreeMap<String, String>,
+            body: &Arc<serde_json::value::RawValue>,
+            _: AbortSignal,
+        ) -> Result<HttpResponse, TransportError> {
+            *self.0.lock().unwrap() = Capture {
+                url: url.to_string(),
+                headers: headers.clone(),
+                body: Some(serde_json::from_slice(body.get().as_bytes()).unwrap()),
+            };
+            Ok(HttpResponse {
+                status: 200,
+                content_type: Some("text/event-stream".to_string()),
+                headers: Vec::new(),
+                body: Box::pin(futures::stream::empty()),
+            })
+        }
+    }
 
     #[test]
     fn current_catalog_has_pi_reasoning_levels_and_limits() {
@@ -269,8 +212,10 @@ mod tests {
         assert_eq!(grok.thinking_level_map["off"], None);
     }
 
-    #[test]
-    fn payload_uses_xai_responses_shape() {
+    #[tokio::test]
+    async fn payload_uses_xai_responses_shape() {
+        let transport = Arc::new(CapturingTransport::default());
+        let provider = XAiProvider::with_transport(Some("xai-key".into()), transport.clone());
         let request = ProviderRequest {
             model: ModelId::new("grok-4.6"),
             model_spec: xai_models()
@@ -285,12 +230,27 @@ mod tests {
             cache_retention: None,
             headers: BTreeMap::new(),
             sampling_params: BTreeMap::new(),
-            session_id: None,
+            session_id: Some("xai-sess".into()),
+            service_tier: None,
+            thinking_display: None,
+            metadata_user_id: None,
         };
-        let payload = xai_request_body(&request).unwrap();
+        let _ = provider
+            .stream(
+                request,
+                ProviderCallContext::without_plugins("xai".into(), "grok-4.6".into()),
+                AbortHandle::new().1,
+            )
+            .await
+            .unwrap();
+        let captured = transport.0.lock().unwrap();
+        let payload = captured.body.as_ref().unwrap();
+        assert_eq!(captured.url, "https://api.x.ai/v1/responses");
+        assert_eq!(captured.headers["Authorization"], "Bearer xai-key");
         assert_eq!(payload["input"][0]["role"], "developer");
         assert_eq!(payload["reasoning"]["effort"], "xhigh");
         assert_eq!(payload["include"][0], "reasoning.encrypted_content");
         assert_eq!(payload["max_output_tokens"], 16);
+        assert!(payload.get("parallel_tool_calls").is_none());
     }
 }

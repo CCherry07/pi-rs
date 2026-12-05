@@ -1,22 +1,25 @@
 use std::collections::HashMap;
 use std::future::{Future, poll_fn};
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
+use std::time::Instant;
 
-use pi_agent::AgentLoopStop;
+use pi_agent::{AgentLoopStop, AgentStateSnapshot};
 use pi_core::{
-    AbortHandle, AbortSignal, CustomMessageContent, CustomMessageInput, Message, Usage, UsageCost,
-    UserMessage,
+    AbortHandle, AbortSignal, AgentEvent, ContentBlock, CustomMessageContent, CustomMessageInput,
+    Message, StreamEvent, ToolCallId, Usage, UsageCost, UserMessage,
 };
 use pi_plugin::{
     IsolatedFollowUpReceipt, IsolatedMessageDelivery, IsolatedMessageReceipt, IsolatedSessionId,
-    IsolatedSessionOutcome, IsolatedSessionTurnId,
+    IsolatedSessionOutcome, IsolatedSessionProgressEvent, IsolatedSessionProgressSnapshot,
+    IsolatedSessionProgressSubscription, IsolatedSessionTurnId, IsolatedToolProgressStatus,
+    IsolatedToolProgressStep,
 };
-use tokio::sync::watch;
+use tokio::sync::{broadcast::error::RecvError, mpsc, watch};
 
+use super::WeakPiSession;
 use crate::{
-    AgentSessionSnapshot, AgentSessionSubscription, PiSession, QueueKind, SessionError,
-    aggregate_document_usage, current_session_context_tokens, now_ms,
+    AgentSessionEvent, AgentSessionSnapshot, AgentSessionSubscription, PiSession, QueueKind,
+    SessionError, aggregate_document_usage, current_session_context_tokens, now_ms,
 };
 
 type IsolatedResult = Result<IsolatedSessionOutcome, String>;
@@ -48,8 +51,8 @@ impl IsolatedSessionObservation {
         self.session.id()
     }
 
-    pub fn cwd(&self) -> PathBuf {
-        self.session.cwd()
+    pub fn env(&self) -> pi_core::Environment {
+        self.session.current().runtime().env().clone()
     }
 
     pub fn snapshot(&self) -> AgentSessionSnapshot {
@@ -202,6 +205,21 @@ impl Drop for LaunchGuard {
     }
 }
 
+pub(crate) struct PendingIsolatedLaunch {
+    id: IsolatedSessionId,
+    admitted: watch::Receiver<bool>,
+    readiness: watch::Receiver<Option<IsolatedResult>>,
+    launch_guard: LaunchGuard,
+}
+
+impl PendingIsolatedLaunch {
+    pub(crate) async fn wait_until_live(mut self) -> IsolatedSessionId {
+        wait_until_turn_admitted(&mut self.admitted, &mut self.readiness).await;
+        self.launch_guard.0.take();
+        self.id
+    }
+}
+
 impl Default for IsolatedSessionRegistry {
     fn default() -> Self {
         Self {
@@ -211,12 +229,12 @@ impl Default for IsolatedSessionRegistry {
 }
 
 impl IsolatedSessionRegistry {
-    pub(crate) async fn launch(
+    pub(crate) fn begin_launch(
         &self,
         owner_registration_id: String,
         session: PiSession,
         input: CustomMessageContent,
-    ) -> IsolatedSessionId {
+    ) -> PendingIsolatedLaunch {
         let id = IsolatedSessionId::new(session.registration_id().to_owned());
         let initial_turn_id = IsolatedSessionTurnId::new(id.as_str());
         let run = Arc::new(IsolatedSessionRun {
@@ -230,8 +248,8 @@ impl IsolatedSessionRegistry {
             .insert(id.clone(), Arc::clone(&run));
 
         let (launch_abort, launch_signal) = AbortHandle::new();
-        let mut launch_guard = LaunchGuard(Some(launch_abort));
-        let readiness = {
+        let launch_guard = LaunchGuard(Some(launch_abort));
+        let (admitted, readiness) = {
             let mut state = run
                 .turns
                 .lock()
@@ -244,12 +262,24 @@ impl IsolatedSessionRegistry {
                 Some(launch_signal),
             )
         };
-        let session = run.session.current();
-        while !session.accepts_live_messages() && readiness.borrow().is_none() {
-            tokio::task::yield_now().await;
+        PendingIsolatedLaunch {
+            id,
+            admitted,
+            readiness,
+            launch_guard,
         }
-        launch_guard.0.take();
-        id
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn launch(
+        &self,
+        owner_registration_id: String,
+        session: PiSession,
+        input: CustomMessageContent,
+    ) -> IsolatedSessionId {
+        self.begin_launch(owner_registration_id, session, input)
+            .wait_until_live()
+            .await
     }
 
     /// Attaches a persisted, idle child to the live owner without starting a
@@ -353,7 +383,7 @@ impl IsolatedSessionRegistry {
     ) -> Result<IsolatedFollowUpReceipt, String> {
         let run = self.owned_session(owner_registration_id, id)?;
         let message = user_message(content);
-        let (turn_id, readiness) = loop {
+        let (turn_id, mut admitted, mut readiness) = loop {
             let active = run
                 .turns
                 .lock()
@@ -387,13 +417,11 @@ impl IsolatedSessionRegistry {
             let turn_id = IsolatedSessionTurnId::new(uuid::Uuid::now_v7().to_string());
             let mut messages = std::mem::take(&mut state.mailbox);
             messages.push(clone_message(&message)?);
-            let readiness = start_turn_locked(&run, &mut state, turn_id.clone(), messages, None);
-            break (turn_id, readiness);
+            let (admitted, readiness) =
+                start_turn_locked(&run, &mut state, turn_id.clone(), messages, None);
+            break (turn_id, admitted, readiness);
         };
-        let session = run.session.current();
-        while !session.accepts_live_messages() && readiness.borrow().is_none() {
-            tokio::task::yield_now().await;
-        }
+        wait_until_turn_admitted(&mut admitted, &mut readiness).await;
         Ok(IsolatedFollowUpReceipt {
             turn_id,
             started: true,
@@ -560,14 +588,26 @@ fn start_turn_locked(
     turn_id: IsolatedSessionTurnId,
     input: Vec<Message>,
     launch_signal: Option<AbortSignal>,
-) -> watch::Receiver<Option<IsolatedResult>> {
+) -> (
+    watch::Receiver<bool>,
+    watch::Receiver<Option<IsolatedResult>>,
+) {
     debug_assert!(state.active.is_none());
+    let (admitted_sender, admitted) = watch::channel(false);
     let (result_sender, result) = watch::channel(None);
     let (abort, abort_signal) = AbortHandle::new();
-    let session = run.session.current();
-    let session_id = run.session.id();
+    let session = run.session.clone();
+    let session_id = session.id();
     let prompt = OwnedTask(tokio::spawn(async move {
-        run_prompt(session, session_id, input, launch_signal, abort_signal).await
+        run_prompt(
+            session,
+            session_id,
+            input,
+            admitted_sender,
+            launch_signal,
+            abort_signal,
+        )
+        .await
     }));
     let weak = Arc::downgrade(run);
     let completed_turn = turn_id.clone();
@@ -593,7 +633,7 @@ fn start_turn_locked(
             task: tokio::sync::Mutex::new(Some(task)),
         }),
     );
-    result
+    (admitted, result)
 }
 
 fn clear_active_turn(run: &Weak<IsolatedSessionRun>, turn_id: &IsolatedSessionTurnId) {
@@ -618,22 +658,47 @@ async fn drain_runs(runs: Vec<Arc<IsolatedSessionRun>>) {
     }
 }
 
+async fn wait_until_turn_admitted(
+    admitted: &mut watch::Receiver<bool>,
+    readiness: &mut watch::Receiver<Option<IsolatedResult>>,
+) {
+    while !*admitted.borrow_and_update() && readiness.borrow().is_none() {
+        tokio::select! {
+            biased;
+            result = readiness.changed() => {
+                if result.is_err() || readiness.borrow().is_some() {
+                    return;
+                }
+            }
+            result = admitted.changed() => {
+                if result.is_err() || *admitted.borrow() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
 async fn run_prompt(
-    session: Arc<crate::AgentSession>,
+    session: PiSession,
     session_id: String,
     input: Vec<Message>,
+    admitted: watch::Sender<bool>,
     launch_signal: Option<AbortSignal>,
     abort_signal: AbortSignal,
 ) -> IsolatedResult {
     if launch_signal.as_ref().is_some_and(AbortSignal::is_aborted) {
         return Err("isolated session launch was cancelled".to_string());
     }
-    let before = session
+    let initial = session.current();
+    let before = initial
         .store()
         .shared_document()
         .map(|document| aggregate_document_usage(&document))
         .map_err(|error| error.to_string())?;
-    let mut prompt = std::pin::pin!(session.run_messages(input));
+    let mut prompt = std::pin::pin!(initial.run_messages_with_receipt(input, move || {
+        admitted.send_replace(true);
+    }));
     let (result, launch_cancelled) = if let Some(launch_signal) = launch_signal {
         tokio::select! {
             biased;
@@ -659,6 +724,7 @@ async fn run_prompt(
     }
     let outcome = result.map_err(|error| error.to_string())?;
     let after = session
+        .current()
         .store()
         .shared_document()
         .map(|document| aggregate_document_usage(&document))
@@ -691,6 +757,7 @@ fn usage_delta(after: &Usage, before: &Usage) -> Usage {
         cache_write: after.cache_write.saturating_sub(before.cache_write),
         cache_write_1h: optional_delta(after.cache_write_1h, before.cache_write_1h),
         reasoning: optional_delta(after.reasoning, before.reasoning),
+        image_output: optional_delta(after.image_output, before.image_output),
         total_tokens: after.total_tokens.saturating_sub(before.total_tokens),
         cost: UsageCost {
             total_from_provider: None,
@@ -704,7 +771,7 @@ fn usage_delta(after: &Usage, before: &Usage) -> Usage {
 }
 
 async fn finish_cancelled_prompt<F: Future>(
-    session: &crate::AgentSession,
+    session: &PiSession,
     mut prompt: std::pin::Pin<&mut F>,
 ) -> F::Output {
     poll_fn(|context| {
@@ -714,4 +781,294 @@ async fn finish_cancelled_prompt<F: Future>(
         result
     })
     .await
+}
+
+const MAX_SNAPSHOT_PROGRESS_STEPS: usize = 32;
+
+pub(crate) fn spawn_progress_subscription(
+    parent: WeakPiSession,
+    observation: IsolatedSessionObservation,
+    isolated_id: IsolatedSessionId,
+) -> IsolatedSessionProgressSubscription {
+    // Capture initial snapshot & broadcast receiver BEFORE spawning so the
+    // background bridge task holds zero strong references to either the parent
+    // or child `PiSession` / `AgentSession` (preventing shutdown/drop cycles).
+    let initial_sub = observation.subscribe();
+    let mut initial_snapshot = progress_snapshot_from_agent(&initial_sub.snapshot.agent);
+    if let Some(usage) = observation.usage_snapshot() {
+        initial_snapshot.total_tokens = initial_snapshot
+            .total_tokens
+            .max(usage_total_tokens(&usage.usage));
+    }
+    let mut events = initial_sub.events;
+    drop(observation);
+
+    let (sender, receiver) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let mut tool_started_at: HashMap<ToolCallId, Instant> = HashMap::new();
+        let mut cumulative_tokens = initial_snapshot.total_tokens;
+        let mut next_snapshot = Some(initial_snapshot);
+
+        loop {
+            if let Some(mut snapshot) = next_snapshot.take() {
+                cumulative_tokens = cumulative_tokens.max(snapshot.total_tokens);
+                snapshot.total_tokens = cumulative_tokens;
+                if sender
+                    .send(IsolatedSessionProgressEvent::Snapshot(snapshot))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+
+            loop {
+                tokio::select! {
+                    biased;
+                    () = sender.closed() => return,
+                    received = events.recv() => match received {
+                        Ok(revisioned) => match revisioned.event {
+                            AgentSessionEvent::Agent(agent_event) => match *agent_event {
+                                AgentEvent::AgentStart => {
+                                    if sender.send(IsolatedSessionProgressEvent::AgentStarted).is_err() {
+                                        return;
+                                    }
+                                }
+                                AgentEvent::ToolExecutionStart {
+                                    tool_call_id,
+                                    tool_name,
+                                    args,
+                                } => {
+                                    tool_started_at.insert(tool_call_id.clone(), Instant::now());
+                                    if sender
+                                        .send(IsolatedSessionProgressEvent::ToolStarted {
+                                            call_id: tool_call_id,
+                                            tool_name,
+                                            args,
+                                        })
+                                        .is_err()
+                                    {
+                                        return;
+                                    }
+                                }
+                                AgentEvent::ToolExecutionEnd {
+                                    tool_call_id,
+                                    tool_name,
+                                    is_error,
+                                    ..
+                                } => {
+                                    let duration_ms = tool_started_at
+                                        .remove(&tool_call_id)
+                                        .map(|started| started.elapsed().as_secs_f64() * 1_000.0);
+                                    if sender
+                                        .send(IsolatedSessionProgressEvent::ToolFinished {
+                                            call_id: tool_call_id,
+                                            tool_name,
+                                            is_error,
+                                            duration_ms,
+                                        })
+                                        .is_err()
+                                    {
+                                        return;
+                                    }
+                                }
+                                AgentEvent::MessageUpdate { update, .. } => {
+                                    if let StreamEvent::TextDelta { delta, .. } = update.as_ref()
+                                        && !delta.is_empty()
+                                        && sender
+                                            .send(IsolatedSessionProgressEvent::TextDelta {
+                                                delta: delta.clone(),
+                                            })
+                                            .is_err()
+                                    {
+                                        return;
+                                    }
+                                }
+                                AgentEvent::MessageEnd {
+                                    message: Message::Assistant(assistant),
+                                } => {
+                                    let delta = usage_total_tokens(&assistant.usage);
+                                    if delta > 0 {
+                                        cumulative_tokens = cumulative_tokens.saturating_add(delta);
+                                        if sender
+                                            .send(IsolatedSessionProgressEvent::TokensUpdated {
+                                                total_tokens: cumulative_tokens,
+                                            })
+                                            .is_err()
+                                        {
+                                            return;
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            },
+                            AgentSessionEvent::UsageRecorded { usage } => {
+                                let delta = usage_total_tokens(&usage);
+                                if delta > 0 {
+                                    cumulative_tokens = cumulative_tokens.saturating_add(delta);
+                                    if sender
+                                        .send(IsolatedSessionProgressEvent::TokensUpdated {
+                                            total_tokens: cumulative_tokens,
+                                        })
+                                        .is_err()
+                                    {
+                                        return;
+                                    }
+                                }
+                            }
+                            AgentSessionEvent::AgentSettled { .. } => {
+                                if let Some(parent_session) = parent.upgrade()
+                                    && let Ok(obs) =
+                                        parent_session.observe_isolated_session(&isolated_id)
+                                    && let Some(usage) = obs.usage_snapshot()
+                                {
+                                    cumulative_tokens =
+                                        cumulative_tokens.max(usage_total_tokens(&usage.usage));
+                                    let _ = sender.send(IsolatedSessionProgressEvent::TokensUpdated {
+                                        total_tokens: cumulative_tokens,
+                                    });
+                                }
+                                if sender.send(IsolatedSessionProgressEvent::Settled).is_err() {
+                                    return;
+                                }
+                            }
+                            _ => {}
+                        },
+                        Err(RecvError::Lagged(_)) => {
+                            let Some(parent_session) = parent.upgrade() else {
+                                let _ = sender.send(IsolatedSessionProgressEvent::Closed);
+                                return;
+                            };
+                            let Ok(obs) = parent_session.observe_isolated_session(&isolated_id)
+                            else {
+                                let _ = sender.send(IsolatedSessionProgressEvent::Closed);
+                                return;
+                            };
+                            let sub = obs.subscribe();
+                            let mut snap = progress_snapshot_from_agent(&sub.snapshot.agent);
+                            if let Some(usage) = obs.usage_snapshot() {
+                                snap.total_tokens =
+                                    snap.total_tokens.max(usage_total_tokens(&usage.usage));
+                            }
+                            events = sub.events;
+                            next_snapshot = Some(snap);
+                            break;
+                        }
+                        Err(RecvError::Closed) => {
+                            if let Some(parent_session) = parent.upgrade()
+                                && let Ok(obs) =
+                                    parent_session.observe_isolated_session(&isolated_id)
+                            {
+                                let sub = obs.subscribe();
+                                if sub.snapshot.agent.is_running {
+                                    let mut snap =
+                                        progress_snapshot_from_agent(&sub.snapshot.agent);
+                                    if let Some(usage) = obs.usage_snapshot() {
+                                        snap.total_tokens = snap
+                                            .total_tokens
+                                            .max(usage_total_tokens(&usage.usage));
+                                    }
+                                    events = sub.events;
+                                    next_snapshot = Some(snap);
+                                    break;
+                                }
+                            }
+                            let _ = sender.send(IsolatedSessionProgressEvent::Closed);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    });
+    IsolatedSessionProgressSubscription::from_receiver(receiver)
+}
+
+fn progress_snapshot_from_agent(agent: &AgentStateSnapshot) -> IsolatedSessionProgressSnapshot {
+    let mut call_meta: HashMap<ToolCallId, (String, Arc<serde_json::value::RawValue>)> =
+        HashMap::new();
+    let mut completed_steps: Vec<IsolatedToolProgressStep> = Vec::new();
+    let mut total_tokens = 0u64;
+
+    for message in agent.messages.iter() {
+        match message {
+            Message::Assistant(assistant) => {
+                total_tokens = total_tokens.saturating_add(usage_total_tokens(&assistant.usage));
+                for call in assistant.tool_calls() {
+                    call_meta.insert(call.id, (call.name, call.arguments));
+                }
+            }
+            Message::ToolResult(result) => {
+                let args = call_meta
+                    .get(&result.tool_call_id)
+                    .map(|(_, args)| Arc::clone(args));
+                if completed_steps.len() >= MAX_SNAPSHOT_PROGRESS_STEPS {
+                    completed_steps.remove(0);
+                }
+                completed_steps.push(IsolatedToolProgressStep {
+                    call_id: result.tool_call_id.clone(),
+                    tool_name: result.tool_name.clone(),
+                    args,
+                    status: if result.is_error {
+                        IsolatedToolProgressStatus::Failed
+                    } else {
+                        IsolatedToolProgressStatus::Succeeded
+                    },
+                    duration_ms: result.duration_ms.map(|ms| ms as f64),
+                });
+            }
+            _ => {}
+        }
+    }
+
+    let active_tool = agent.pending_tool_calls.iter().next().map(|id| {
+        let (tool_name, args) = call_meta
+            .get(id)
+            .map(|(name, args)| (name.clone(), Some(Arc::clone(args))))
+            .unwrap_or_else(|| ("tool".to_string(), None));
+        IsolatedToolProgressStep {
+            call_id: id.clone(),
+            tool_name,
+            args,
+            status: IsolatedToolProgressStatus::Running,
+            duration_ms: None,
+        }
+    });
+
+    let streaming_preview = agent
+        .streaming_message
+        .as_ref()
+        .and_then(|stream| stream.snapshot())
+        .and_then(|msg| {
+            let text = msg
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    ContentBlock::Text(text) => Some(text.text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            let trimmed = text.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        });
+
+    IsolatedSessionProgressSnapshot {
+        is_running: agent.is_running,
+        completed_steps,
+        active_tool,
+        streaming_preview,
+        total_tokens,
+    }
+}
+
+fn usage_total_tokens(usage: &Usage) -> u64 {
+    if usage.total_tokens > 0 {
+        usage.total_tokens
+    } else {
+        usage
+            .input
+            .saturating_add(usage.output)
+            .saturating_add(usage.cache_read)
+            .saturating_add(usage.cache_write)
+    }
 }
