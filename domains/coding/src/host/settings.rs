@@ -20,6 +20,20 @@ use pi_settings::{
 
 use crate::{Config, expand_tilde_path};
 
+/// Scoped resource plain paths and `+`/`-`/`!` override patterns (shared by `settings.skills` and `settings.prompts`).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ScopedResourceSettings {
+    pub project_base: PathBuf,
+    pub project_plain_paths: Vec<PathBuf>,
+    pub project_patterns: Vec<String>,
+    pub user_base: PathBuf,
+    pub user_plain_paths: Vec<PathBuf>,
+    pub user_patterns: Vec<String>,
+    pub workspace_base: PathBuf,
+    pub workspace_plain_paths: Vec<PathBuf>,
+    pub workspace_patterns: Vec<String>,
+}
+
 /// Generation-local settings, scoped resource paths, and diagnostics derived from
 /// a [`SettingsSnapshot`] without mutating the caller's host [`Config`].
 #[derive(Debug, Clone, Default)]
@@ -27,7 +41,14 @@ pub(crate) struct GenerationSettings {
     pub values: SettingsValues,
     pub raw_effective: serde_json::Map<String, serde_json::Value>,
     pub skill_paths: Vec<PathBuf>,
+    pub skill_settings: ScopedResourceSettings,
+    pub js_skill_resources: Vec<pi_js_package_manager::ResolvedSkillResource>,
+    pub extension_skill_paths: Vec<PathBuf>,
     pub prompt_paths: Vec<PathBuf>,
+    pub prompt_settings: ScopedResourceSettings,
+    pub js_prompt_resources: Vec<pi_js_package_manager::ResolvedPromptResource>,
+    pub extension_prompt_paths: Vec<PathBuf>,
+    pub theme_paths: Vec<PathBuf>,
     pub diagnostics: Vec<ResourceDiagnostic>,
 }
 
@@ -65,16 +86,101 @@ impl GenerationSettings {
                 .iter()
                 .map(|path| setting_path(path, &config.cwd)),
         );
+        let project_base = config.cwd.join(".pi");
+        let user_base = config.agent_dir.clone();
+        let workspace_base = config.cwd.clone();
+        let (skill_project_plain, skill_project_patterns) =
+            pi::skills::split_patterns(&settings.project().skills);
+        let (skill_user_plain, skill_user_patterns) =
+            pi::skills::split_patterns(&settings.global().skills);
+        let (skill_workspace_plain, skill_workspace_patterns) =
+            pi::skills::split_patterns(&settings.workspace().skills);
+        let skill_settings = ScopedResourceSettings {
+            project_plain_paths: skill_project_plain
+                .iter()
+                .map(|path| setting_path(path, &project_base))
+                .collect(),
+            project_patterns: skill_project_patterns
+                .iter()
+                .map(|pattern| expand_pattern_tilde(pattern))
+                .collect(),
+            project_base: project_base.clone(),
+            user_plain_paths: skill_user_plain
+                .iter()
+                .map(|path| setting_path(path, &user_base))
+                .collect(),
+            user_patterns: skill_user_patterns
+                .iter()
+                .map(|pattern| expand_pattern_tilde(pattern))
+                .collect(),
+            user_base: user_base.clone(),
+            workspace_plain_paths: skill_workspace_plain
+                .iter()
+                .map(|path| setting_path(path, &workspace_base))
+                .collect(),
+            workspace_patterns: skill_workspace_patterns
+                .iter()
+                .map(|pattern| expand_pattern_tilde(pattern))
+                .collect(),
+            workspace_base: workspace_base.clone(),
+        };
         let mut prompt_paths = scoped_setting_paths(
             &settings.global().prompts,
-            &config.agent_dir,
+            &user_base,
             &settings.project().prompts,
-            &config.cwd.join(".pi"),
+            &project_base,
         );
         prompt_paths.extend(
             settings
                 .workspace()
                 .prompts
+                .iter()
+                .map(|path| setting_path(path, &workspace_base)),
+        );
+        let (project_plain, project_patterns) =
+            pi::prompts::split_patterns(&settings.project().prompts);
+        let (user_plain, user_patterns) = pi::prompts::split_patterns(&settings.global().prompts);
+        let (workspace_plain, workspace_patterns) =
+            pi::prompts::split_patterns(&settings.workspace().prompts);
+        let prompt_settings = ScopedResourceSettings {
+            project_plain_paths: project_plain
+                .iter()
+                .map(|path| setting_path(path, &project_base))
+                .collect(),
+            project_patterns: project_patterns
+                .iter()
+                .map(|pattern| expand_pattern_tilde(pattern))
+                .collect(),
+            project_base,
+            user_plain_paths: user_plain
+                .iter()
+                .map(|path| setting_path(path, &user_base))
+                .collect(),
+            user_patterns: user_patterns
+                .iter()
+                .map(|pattern| expand_pattern_tilde(pattern))
+                .collect(),
+            user_base,
+            workspace_plain_paths: workspace_plain
+                .iter()
+                .map(|path| setting_path(path, &workspace_base))
+                .collect(),
+            workspace_patterns: workspace_patterns
+                .iter()
+                .map(|pattern| expand_pattern_tilde(pattern))
+                .collect(),
+            workspace_base,
+        };
+        let mut theme_paths = scoped_setting_paths(
+            &settings.global().themes,
+            &config.agent_dir,
+            &settings.project().themes,
+            &config.cwd.join(".pi"),
+        );
+        theme_paths.extend(
+            settings
+                .workspace()
+                .themes
                 .iter()
                 .map(|path| setting_path(path, &config.cwd)),
         );
@@ -82,7 +188,14 @@ impl GenerationSettings {
             values,
             raw_effective,
             skill_paths,
+            skill_settings,
+            js_skill_resources: Vec::new(),
+            extension_skill_paths: Vec::new(),
             prompt_paths,
+            prompt_settings,
+            js_prompt_resources: Vec::new(),
+            extension_prompt_paths: Vec::new(),
+            theme_paths,
             diagnostics,
         }
     }
@@ -212,6 +325,17 @@ pub(crate) fn setting_path(path: &str, base: &Path) -> PathBuf {
     } else {
         base.join(path)
     }
+}
+
+fn expand_pattern_tilde(pattern: &str) -> String {
+    if let Some(first) = pattern.chars().next()
+        && matches!(first, '!' | '+' | '-')
+    {
+        let rest = &pattern[first.len_utf8()..];
+        let expanded = expand_tilde_path(rest);
+        return format!("{first}{}", expanded.to_string_lossy());
+    }
+    expand_tilde_path(pattern).to_string_lossy().into_owned()
 }
 
 pub(crate) fn provider_transport_config(settings: &SettingsValues) -> ReqwestTransportConfig {

@@ -41,7 +41,7 @@ retirement drops the registry and every callback it references.
 | Provider | `after_provider_response` | Active after an HTTP response arrives and before its body stream is consumed; status and response headers are observable. |
 | Session | `session_start`, `model_select`, `thinking_level_select`, `user_bash`, `session_info_changed`, `session_before_switch`, `session_before_fork`, `session_before_compact`, `session_compact`, `session_compact_failed`, `session_shutdown`, `session_before_tree`, `session_tree` | Active through the session plugin lifecycle (`user_bash` streams output via `operations` to the host shell/TUI). |
 | Product | `project_trust` | Active on startup via pre-trust evaluation of non-project extensions before store/interactive prompting; supports `{ trusted: "yes" \| "no" \| "undecided", remember? }`, unsubscribe, and error isolation. |
-| Product | `resources_discover` | Active on `startup` and `reload`; merges discovered `skillPaths` and `promptPaths` relative to the extension file directory. `themePaths` remains recognized/inactive with a diagnostic because custom JSON theme files are unsupported. |
+| Product | `resources_discover` | Active on `startup` and `reload`; merges discovered `skillPaths`, `promptPaths`, and `themePaths` relative to the extension file directory and exposes discovered themes to both Rust `/theme` and JS `ctx.ui.getAllThemes()` / `getTheme()` / `setTheme()`. |
 
 Supported callbacks run in extension load order, then subscription order within each extension.
 A rejected callback, malformed patch, or invalid
@@ -123,10 +123,10 @@ the upstream terminal loop or install the Coding Agent npm runtime. Node 22.19+ 
 | Widgets/header/footer/status | Semantic nodes and persistent Pi component factories; widgets also accept string arrays. Replacement/clearing/retirement disposes components. Footer factories receive Git branch subscriptions, extension statuses and available provider count. |
 | Input/shortcuts | Rust handles semantic control input and registered shortcuts. Focused Custom nodes receive reconstructed keyboard/paste events, with component-local listeners and focus in JS. Terminal control and global interception remain unavailable. |
 | Mouse callbacks | Mounted Pi components and widget/header/footer factories receive `handleMouse`: press, release, move, drag, click and vertical wheel, with nested targets, capture, focus and render results. Rust owns hit testing, clipping, gestures and global focus. Transcript-only renderers remain noninteractive. |
-| Themes | Shared built-in light/dark/system palettes; Pi formatting and editor/selection/Markdown theme helpers use terminal palette colors. `getSettingsListTheme` supplies the theme contract for upstream `SettingsList` components. Complete upstream themes, JSON discovery/watchers and custom keybinding files remain unsupported. |
+| Themes | Shared built-in `system`/`dark`/`light` palettes plus custom JSON theme discovery from `<agent-dir>/themes`, trusted `<cwd>/.pi/themes`, configured `themes` settings, and `resources_discover.themePaths`. `ctx.ui.theme`, `getAllThemes()`, `getTheme(name)`, and `setTheme(name \| theme)` are active in interactive mode alongside `getSettingsListTheme`, `getEditorTheme`, `getSelectListTheme`, and `getMarkdownTheme`. |
 | Transcript renderers | Message, entry and tool callbacks return nodes or Pi components; Markdown transformers return text. Tool metadata retains arguments, details, shared state, separate call/result `lastComponent`, output padding, image policy and duration. |
 | System operations | Rust-owned title, progress/program status, clipboard, suspend and external editor. Image data is decoded/encoded by Rust for Kitty/iTerm; Link becomes a clipped terminal hyperlink. |
-| Editor/working state | Read/replace/paste composer text, tool expansion, working message/visibility, hidden-thinking labels, and custom editor components via `ctx.ui.setEditorComponent` / `getEditorComponent` (with `CustomEditor`, `keyText`, slash/file autocomplete, app-action routing, embedded working status indicators, and editor-slot dialog stacking). |
+| Editor/working state | Read/replace/paste composer text, tool expansion, working message/visibility/custom spinner frames via `ctx.ui.setWorkingIndicator`, hidden-thinking labels, `ctx.ui.addAutocompleteProvider`, and custom editor components via `ctx.ui.setEditorComponent` / `getEditorComponent` (with `CustomEditor`, `ExtensionSelectorComponent`, `ExtensionInputComponent`, `ExtensionEditorComponent`, `keyText`, slash/file autocomplete, app-action routing, embedded working status indicators, and editor-slot dialog stacking). |
 
 Stable node IDs preserve Rust editing state across description changes. Semantic controls edit
 locally; Pi components process their internal state in JS. Removed/replaced nodes cannot receive queued events; retained nodes keep valid queued
@@ -140,9 +140,9 @@ disconnect release pending dialogs. Startup, reload and ordinary notifications u
 channel and are emitted once. RPC leaves arbitrary custom terminal components, component widgets,
 headers and footers inactive, matching legacy Pi's RPC behavior.
 
-This adapter is a compatibility subset. Complete theme configuration, JSON theme discovery/watchers,
-upstream TypeScript internal class monkey-patches (`InteractiveMode`, `TuiAltScreen`),
-and arbitrary terminal operations are not supported (inert `ModelSelectorComponent` /
+This adapter is a compatibility subset. Upstream TypeScript internal class monkey-patches
+(`ToolExecutionComponent`, `InteractiveMode`, `TuiAltScreen`), global raw terminal input hijacking
+(`onTerminalInput`), and arbitrary terminal operations are not supported (inert `ModelSelectorComponent` /
 `SettingsSelectorComponent` compatibility stubs and a native-backed `AgentSession` shim exposing
 `getContextUsage`, `getAvailableThinkingLevels`, `thinkingLevel`, `setThinkingLevel`,
 `getSteeringMessages`, and `getFollowUpMessages` are exported for extensions that observe or adjust
@@ -204,6 +204,19 @@ take precedence over package-root aliases so resolution cannot produce paths suc
 `build/index.mjs/value`.
 
 Module resolution coverage does not imply that every runtime export from the upstream JavaScript
-Agent, provider, or TUI implementations exists in pi-rs. The compatibility module exposes the
-runtime-neutral helpers documented by this matrix; type-only imports disappear during transpilation,
+Agent, provider, or TUI implementations exists in pi-rs. The compatibility module (`packages/pi/src/compat-api.ts`)
+exposes runtime-neutral Pi extension helpers — including truncation and file-mutation helpers
+(`DEFAULT_MAX_LINES`, `DEFAULT_MAX_BYTES`, `truncateHead`, `truncateTail`, `truncateLine`, `formatSize`,
+`formatReadLineRange`, `withFileMutationQueue`), diff/highlighting/frontmatter helpers
+(`generateDiffString`, `generateUnifiedPatch`, `renderDiff`, `getLanguageFromPath`, `highlightCode`,
+`parseFrontmatter`, `stripFrontmatter`), message/compaction/AI helpers (`convertToLlm`,
+`serializeConversation`, `estimateTokens`, `calculateContextTokens`, `getLastAssistantUsage`,
+`shouldCompact`, `formatSkillsForPrompt`, `parseSkillBlock`, `uuidv7`, `contentText`, `calculateCost`,
+`EventStream`, `AssistantMessageEventStream`, `createAssistantMessageEventStream`), UI/system helpers
+(`DynamicBorder`, `BorderedLoader`, `truncateToVisualLines`, `VisualLinePreview`, `copyToClipboard`,
+`readClipboardText`, `detectSupportedImageMimeTypeFromFile`, `getShellConfig`, `getPowerShellConfig`,
+`expandPath`, `resolveToCwd`, `resolveReadPath`), and pluggable built-in coding tool factories
+(`createReadTool`, `createWriteTool`, `createEditTool`, `createBashTool`, `createPowerShellTool`,
+`createLsTool`, `createFindTool`, `createGrepTool`, their `create*ToolDefinition` variants,
+`createCodingTools`, `createReadOnlyTools`). Type-only imports disappear during transpilation,
 and unsupported runtime capabilities remain explicit product gaps.

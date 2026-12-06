@@ -14,8 +14,10 @@ use super::{
     scope::{self, Target},
 };
 use crate::{
-    config::HermesMemoryConfig, execution::HermesRuns, parse_json,
-    review_plugin::HermesReviewPlugin,
+    config::HermesMemoryConfig,
+    parse_json,
+    review::{execution::HermesRuns, review_plugin::HermesReviewPlugin},
+    skills::SkillLibraryStore,
 };
 
 #[derive(Debug, Clone)]
@@ -155,7 +157,7 @@ pub(super) fn local(
 
 pub(crate) fn register(
     context: &mut RegisterContext<'_>,
-    store: Arc<crate::store::HermesMemoryStore>,
+    store: Arc<SkillLibraryStore>,
     config: HermesMemoryConfig,
     runs: Arc<HermesRuns>,
 ) -> pi_plugin::Result<()> {
@@ -167,7 +169,7 @@ pub(crate) fn register(
 }
 
 struct CuratorCommand {
-    store: Arc<crate::store::HermesMemoryStore>,
+    store: Arc<SkillLibraryStore>,
     config: HermesMemoryConfig,
     runs: Arc<HermesRuns>,
 }
@@ -290,7 +292,7 @@ async fn run(
     if !candidates.is_empty() && !signal.is_aborted() {
         let prompt = format!(
             "{}\n\nBound scope: {}\nCreate scope: {}\nEligible skills: {}\nMode: {}",
-            include_str!("../prompts/curator.md"),
+            include_str!("prompt.md"),
             target.key,
             target.scope.as_str(),
             json(
@@ -306,7 +308,7 @@ async fn run(
                 "Apply supported improvements through skill_manage."
             }
         );
-        let mut request = crate::transport::request(
+        let mut request = crate::review::transport::request(
             config,
             runs.clone(),
             parts.session.active_tools().map_err(|e| e.to_string())?,
@@ -369,7 +371,7 @@ async fn run(
         };
         match outcome {
             Ok(outcome) => {
-                let errors = crate::transport::finish_review_as(
+                let errors = crate::review::transport::finish_review_as(
                     &parts.session,
                     &parts.ui,
                     config,
@@ -397,7 +399,7 @@ async fn run(
                         })
                         .unwrap_or_default()
                 } else {
-                    crate::transport::action_summary_with_mode(
+                    crate::review::transport::action_summary_with_mode(
                         &outcome.messages,
                         crate::config::MemoryNotificationMode::Verbose,
                     )

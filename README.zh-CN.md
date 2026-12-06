@@ -47,7 +47,9 @@ Pi 清晰的产品理念、克制的核心设计与 extension-first 架构，正
 - **图片输入**：TUI、print、JSON 模式启动时支持 `@file` 图片附件，TUI 支持 `Ctrl+V`
   粘贴本机剪贴板图片；图片校验、缩放和格式转换由共享模块处理。
 - **Skills 与 prompt templates**：自动发现全局和项目 Skills、注册 `/skill:<name>`，并从
-  Markdown prompt template 注册 slash command，在每次 agent run 生成系统 prompt
+  Markdown prompt template 注册 slash command（支持 `--prompt-template <PATH>`、`--no-prompt-templates` /
+  `-np`、`settings.prompts` 的 `+`/`-`/`!` 过滤以及 TUI `[p]`/`[u]`/`[t]` 补全来源标签），在每次
+  agent run 生成系统 prompt
   contribution。
 - **Hermes 记忆与 Curator**：持久化用户事实、后台学习，以及全局和可信项目 Skills 的
   分 Scope 维护，包含托管权限检查、归档、备份和回滚。
@@ -296,7 +298,7 @@ project/
 ├── AGENTS.md            # 项目上下文；不受 Trust gating
 ├── CLAUDE.md            # 项目上下文；不受 Trust gating
 ├── .agents/skills/      # 从 cwd 向 git root 搜索
-├── .hermes/skills/      # 可信 Git 根目录下的记忆插件 Skills
+├── .hermes/skills/      # 可信 Git 根目录下的 Hermes 记忆插件 Skills（启用 memory 时自动发现）
 └── .pi/
     ├── settings.json    # 项目 extensions 与 packages
     ├── schedule/        # 可信 cwd 下的项目定时 Prompt
@@ -340,9 +342,14 @@ project/
 ## 记忆与 Skill 整理
 
 Hermes 是默认记忆 Provider。`<agent-dir>/pi-hermes-memory/` 下的 `MEMORY.md` 和
-`USER.md` 保存持久化事实和用户偏好，每个会话启动时读取冻结的 prompt 快照。写入成功后
-立即持久化，但不会替换当前会话的快照。`memory` 工具面向全局记忆或用户笔记，不写入
-项目专属记忆文件。后台 review 可以保存已验证的经验，也可通过 `/refine [focus]`
+`USER.md` 保存持久化事实和用户偏好，同时支持全局 `SOUL.md`（按 `soulPath` →
+`<agent-dir>/SOUL.md` → `<global-dir>/SOUL.md` 顺序发现，不扫描项目目录）与可选
+`STANDING.md`，每个会话启动时读取冻结的 prompt 快照。写入成功后立即持久化，但不会替换当前
+会话的快照。默认启用 `backgroundDeleteGate`，后台 review 的 `replace`/`remove` 变更会暂存
+等待 `/memory [pending|approve|reject|status]` 审批，而纯 `add` 直接落盘（设置
+`writeApproval: true` 可对所有写入启用审批）。`session_search` 支持 Browse、Discovery
+（FTS5 含工具参数/结果与谱系去重）、Read 与 Scroll 四种检索形态，并支持通过 `externalProvider`
+可选挂载外部 HTTP 记忆服务。后台 review 可以保存已验证的经验，也可通过 `/refine [focus]`
 显式触发。这些是受 Hermes 启发的 pi-rs 产品能力，不属于 Pi 内置行为的兼容性承诺。
 
 可复用流程仍保留 Skill Scope。`skill_manage` 可以把通用流程写到全局 Hermes Skill
@@ -469,6 +476,7 @@ Agent 状态。Manager 会选择准确的 host target、保留声明顺序、校
 /help                       显示命令
 /quit                       退出
 /skill:<name> [task]        显式调用已发现 Skill
+/memory [subcommand]       查看/审批待确认的记忆变更与记忆系统状态
 /refine [focus]            回顾对话并提炼可复用经验（Hermes）
 /curator [arguments]       检查和维护不同 Scope 的 Hermes Skills
 /schedule [action]         管理持久化定时 Prompt

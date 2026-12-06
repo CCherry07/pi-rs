@@ -1,6 +1,7 @@
 //! Plugin-owned construction and compatibility with the existing `memory.json` profile.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -10,20 +11,43 @@ use pi_workspace::CodingContextExt;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::store::HermesMemoryStore;
-use crate::{HermesMemoryPlugin, config::HermesMemoryConfig, execution::HermesRuns};
+use crate::core_memory::CoreMemoryStore;
+use crate::index::SearchIndex;
+use crate::providers::{ExternalMemoryProvider, MemoryCoordinator};
+use crate::review::{ReviewScheduler, execution::HermesRuns};
+use crate::skills::SkillLibraryStore;
+use crate::{HermesMemoryPlugin, config::HermesMemoryConfig, sync_markdown_memories};
 
 const PROVIDER_ID: &str = "hermes";
 const MAX_CONFIG_BYTES: usize = 256 * 1024;
 
 /// User configuration overrides. Hermes reads its own profile when an override is
 /// absent; `PrepareContext` supplies host environment and resolved project trust.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct HermesMemoryOptions {
     /// Overrides configured historical-session roots, beyond `<agent_dir>/sessions`.
     /// Relative paths resolve from the agent directory. `Some([])` clears extra roots.
     pub session_roots: Option<Vec<PathBuf>>,
+    /// Optional programmatically injected external memory provider (takes precedence
+    /// over JSON `externalProvider` HTTP configuration).
+    #[serde(skip)]
+    pub external_provider: Option<Arc<dyn ExternalMemoryProvider>>,
+}
+
+impl fmt::Debug for HermesMemoryOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HermesMemoryOptions")
+            .field("session_roots", &self.session_roots)
+            .field(
+                "external_provider",
+                &self
+                    .external_provider
+                    .as_ref()
+                    .map(|provider| provider.id()),
+            )
+            .finish()
+    }
 }
 
 pub(super) fn prepare(
@@ -51,12 +75,37 @@ pub(super) fn prepare(
     let provider_document =
         HermesMemoryConfig::load_document(&agent_dir, document.providers.get(PROVIDER_ID));
     let config = HermesMemoryConfig::from_document(&agent_dir, provider_document.as_ref());
+    let external_provider = options.external_provider.clone();
     let session_roots = session_roots(&agent_dir, options, provider_document.as_ref())?;
-    let store = HermesMemoryStore::load(
+    let coordinator = MemoryCoordinator::from_options_and_config(
+        external_provider,
+        config.external_provider.as_ref(),
+    )
+    .map_err(|error| {
+        PrepareError::initialization(format!(
+            "memory provider {PROVIDER_ID} failed to initialize external provider: {error}"
+        ))
+    })?;
+    let core_memory = CoreMemoryStore::load(&agent_dir, config.clone()).map_err(|error| {
+        PrepareError::initialization(format!(
+            "memory provider {PROVIDER_ID} failed to initialize: {error}"
+        ))
+    })?;
+    let index = SearchIndex::new(core_memory.global_dir().join("sessions.db"), session_roots)
+        .map_err(|error| {
+            PrepareError::initialization(format!(
+                "memory provider {PROVIDER_ID} failed to initialize: {error}"
+            ))
+        })?;
+    sync_markdown_memories(&core_memory, &index).map_err(|error| {
+        PrepareError::initialization(format!(
+            "memory provider {PROVIDER_ID} failed to initialize: {error}"
+        ))
+    })?;
+    let skills = SkillLibraryStore::load(
         &agent_dir,
+        core_memory.global_dir(),
         &cwd,
-        config.clone(),
-        session_roots,
         context.project_trusted(),
     )
     .map_err(|error| {
@@ -65,13 +114,17 @@ pub(super) fn prepare(
         ))
     })?;
     Ok(Some(HermesMemoryPlugin {
-        store: Arc::new(store),
+        core_memory: Arc::new(core_memory),
+        index: Arc::new(index),
+        skills: Arc::new(skills),
+        coordinator: Arc::new(coordinator),
+        review: Arc::new(ReviewScheduler::default()),
         config,
         runs: Arc::new(HermesRuns::default()),
         foreground_runs: Mutex::new(Default::default()),
-        activity: Arc::new(Mutex::new(Default::default())),
         live_index: Mutex::new(None),
         backfill: Mutex::new(None),
+        external_sync: Mutex::new(None),
         config_warning_emitted: AtomicBool::new(false),
         curator_worker: Mutex::new(None),
     }))

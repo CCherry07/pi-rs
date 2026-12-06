@@ -796,6 +796,258 @@ async fn app_reads_skill_commands_from_the_active_runtime_generation() {
 }
 
 #[test]
+fn slash_command_autocomplete_prefixes_non_builtin_source_tags_like_legacy_pi() {
+    let mut app = demo_app();
+    let specs = vec![
+        CommandSpec {
+            name: "proj".to_string(),
+            description: "Project review".to_string(),
+            argument_hint: Some("<file>".to_string()),
+        },
+        CommandSpec {
+            name: "user-cmd".to_string(),
+            description: "User helper".to_string(),
+            argument_hint: None,
+        },
+        CommandSpec {
+            name: "cli-cmd".to_string(),
+            description: String::new(),
+            argument_hint: None,
+        },
+        CommandSpec {
+            name: "pkg-npm".to_string(),
+            description: "From npm".to_string(),
+            argument_hint: None,
+        },
+        CommandSpec {
+            name: "pkg-git".to_string(),
+            description: "From git".to_string(),
+            argument_hint: None,
+        },
+        CommandSpec {
+            name: "features".to_string(),
+            description: "Built-in plugin command".to_string(),
+            argument_hint: None,
+        },
+    ];
+    let catalog = vec![
+        pi_plugin::CommandCatalogEntry {
+            spec: specs[0].clone(),
+            metadata: pi_plugin::CommandMetadata {
+                source: pi_plugin::CommandSource::Prompt,
+                source_info: pi_plugin::CommandSourceInfo {
+                    path: "/repo/.pi/prompts/proj.md".to_string(),
+                    source: "auto".to_string(),
+                    scope: pi_plugin::CommandSourceScope::Project,
+                    origin: pi_plugin::CommandSourceOrigin::TopLevel,
+                    base_dir: Some("/repo/.pi".to_string()),
+                    changelog_path: None,
+                },
+            },
+        },
+        pi_plugin::CommandCatalogEntry {
+            spec: specs[1].clone(),
+            metadata: pi_plugin::CommandMetadata {
+                source: pi_plugin::CommandSource::Prompt,
+                source_info: pi_plugin::CommandSourceInfo {
+                    path: "/home/.pi/agent/prompts/user-cmd.md".to_string(),
+                    source: "auto".to_string(),
+                    scope: pi_plugin::CommandSourceScope::User,
+                    origin: pi_plugin::CommandSourceOrigin::TopLevel,
+                    base_dir: Some("/home/.pi/agent".to_string()),
+                    changelog_path: None,
+                },
+            },
+        },
+        pi_plugin::CommandCatalogEntry {
+            spec: specs[2].clone(),
+            metadata: pi_plugin::CommandMetadata {
+                source: pi_plugin::CommandSource::Prompt,
+                source_info: pi_plugin::CommandSourceInfo {
+                    path: "/tmp/cli-cmd.md".to_string(),
+                    source: "cli".to_string(),
+                    scope: pi_plugin::CommandSourceScope::Temporary,
+                    origin: pi_plugin::CommandSourceOrigin::TopLevel,
+                    base_dir: Some("/tmp".to_string()),
+                    changelog_path: None,
+                },
+            },
+        },
+        pi_plugin::CommandCatalogEntry {
+            spec: specs[3].clone(),
+            metadata: pi_plugin::CommandMetadata {
+                source: pi_plugin::CommandSource::Prompt,
+                source_info: pi_plugin::CommandSourceInfo {
+                    path: "/pkg/prompts/pkg-npm.md".to_string(),
+                    source: "npm:@acme/prompts".to_string(),
+                    scope: pi_plugin::CommandSourceScope::User,
+                    origin: pi_plugin::CommandSourceOrigin::Package,
+                    base_dir: Some("/pkg".to_string()),
+                    changelog_path: None,
+                },
+            },
+        },
+        pi_plugin::CommandCatalogEntry {
+            spec: specs[4].clone(),
+            metadata: pi_plugin::CommandMetadata {
+                source: pi_plugin::CommandSource::Prompt,
+                source_info: pi_plugin::CommandSourceInfo {
+                    path: "/git/prompts/pkg-git.md".to_string(),
+                    source: "git:github.com/acme/prompts@v1".to_string(),
+                    scope: pi_plugin::CommandSourceScope::Project,
+                    origin: pi_plugin::CommandSourceOrigin::Package,
+                    base_dir: Some("/git".to_string()),
+                    changelog_path: None,
+                },
+            },
+        },
+        pi_plugin::CommandCatalogEntry {
+            spec: specs[5].clone(),
+            metadata: pi_plugin::CommandMetadata {
+                source: pi_plugin::CommandSource::Extension,
+                source_info: pi_plugin::CommandSourceInfo {
+                    path: "builtin:features".to_string(),
+                    source: "builtin".to_string(),
+                    scope: pi_plugin::CommandSourceScope::Temporary,
+                    origin: pi_plugin::CommandSourceOrigin::TopLevel,
+                    base_dir: None,
+                    changelog_path: None,
+                },
+            },
+        },
+    ];
+    app.command_specs = specs;
+    app.command_catalog = catalog;
+    app.input.set_text("/");
+
+    let suggestions = suggestions_for_app(&app);
+    let desc = |invocation: &str| {
+        suggestions
+            .iter()
+            .find(|s| s.invocation == invocation)
+            .unwrap()
+            .description
+            .clone()
+    };
+
+    // Built-in TUI commands and built-in Rust plugin commands stay untagged.
+    assert_eq!(desc("/new"), "new session");
+    assert_eq!(desc("/features"), "Built-in plugin command");
+    // Non-builtin commands show [p], [u], [t], [u:npm:...], [p:git:...].
+    assert_eq!(desc("/proj"), "[p] Project review");
+    assert_eq!(desc("/user-cmd"), "[u] User helper");
+    assert_eq!(desc("/cli-cmd"), "[t]");
+    assert_eq!(desc("/pkg-npm"), "[u:npm:@acme/prompts] From npm");
+    assert_eq!(
+        desc("/pkg-git"),
+        "[p:git:github.com/acme/prompts@v1] From git"
+    );
+
+    // Rendering /proj shows both the [p] source tag and completes with argument-hint trailing space.
+    app.input.set_text("/proj");
+    let screen = render_app(&app, 100, 20);
+    assert!(screen.contains("/proj"));
+    assert!(screen.contains("[p] Project review"));
+    assert!(complete_selected_command(&mut app));
+    assert_eq!(app.input.text(), "/proj ");
+}
+
+#[test]
+fn enable_skill_commands_setting_only_toggles_interactive_autocomplete_visibility() {
+    let mut app = demo_app();
+    let skill_spec = CommandSpec {
+        name: "skill:code-review".to_string(),
+        description: "Review code".to_string(),
+        argument_hint: Some("[task]".to_string()),
+    };
+    let ext_skill_spec = CommandSpec {
+        name: "skill:ext-owned".to_string(),
+        description: "Extension command with skill prefix".to_string(),
+        argument_hint: None,
+    };
+    let prompt_spec = CommandSpec {
+        name: "check".to_string(),
+        description: "Prompt template".to_string(),
+        argument_hint: None,
+    };
+    app.command_specs = vec![
+        skill_spec.clone(),
+        ext_skill_spec.clone(),
+        prompt_spec.clone(),
+    ];
+    app.command_catalog = vec![
+        pi_plugin::CommandCatalogEntry {
+            spec: skill_spec,
+            metadata: pi_plugin::CommandMetadata {
+                source: pi_plugin::CommandSource::Skill,
+                source_info: pi_plugin::CommandSourceInfo {
+                    path: "/project/.pi/skills/code-review/SKILL.md".to_string(),
+                    source: "local".to_string(),
+                    scope: pi_plugin::CommandSourceScope::Project,
+                    origin: pi_plugin::CommandSourceOrigin::TopLevel,
+                    base_dir: Some("/project/.pi/skills".to_string()),
+                    changelog_path: None,
+                },
+            },
+        },
+        pi_plugin::CommandCatalogEntry {
+            spec: ext_skill_spec,
+            metadata: pi_plugin::CommandMetadata {
+                source: pi_plugin::CommandSource::Extension,
+                source_info: pi_plugin::CommandSourceInfo {
+                    path: "/project/.pi/extensions/ext.ts".to_string(),
+                    source: "local".to_string(),
+                    scope: pi_plugin::CommandSourceScope::Project,
+                    origin: pi_plugin::CommandSourceOrigin::TopLevel,
+                    base_dir: None,
+                    changelog_path: None,
+                },
+            },
+        },
+        pi_plugin::CommandCatalogEntry {
+            spec: prompt_spec,
+            metadata: pi_plugin::CommandMetadata {
+                source: pi_plugin::CommandSource::Prompt,
+                source_info: pi_plugin::CommandSourceInfo {
+                    path: "/project/.pi/prompts/check.md".to_string(),
+                    source: "local".to_string(),
+                    scope: pi_plugin::CommandSourceScope::Project,
+                    origin: pi_plugin::CommandSourceOrigin::TopLevel,
+                    base_dir: Some("/project/.pi/prompts".to_string()),
+                    changelog_path: None,
+                },
+            },
+        },
+    ];
+
+    app.input.set_text("/skill:");
+    app.ui_settings.enable_skill_commands = true;
+    let enabled_names: Vec<String> = suggestions_for_app(&app)
+        .into_iter()
+        .map(|s| s.invocation)
+        .collect();
+    assert_eq!(
+        enabled_names,
+        vec!["/skill:code-review", "/skill:ext-owned"]
+    );
+
+    // Toggling off hides CommandSource::Skill immediately while keeping Extension commands visible.
+    app.ui_settings.enable_skill_commands = false;
+    let disabled_names: Vec<String> = suggestions_for_app(&app)
+        .into_iter()
+        .map(|s| s.invocation)
+        .collect();
+    assert_eq!(disabled_names, vec!["/skill:ext-owned"]);
+
+    app.input.set_text("/check");
+    assert!(
+        suggestions_for_app(&app)
+            .iter()
+            .any(|s| s.invocation == "/check")
+    );
+}
+
+#[test]
 fn live_usage_counts_entries_and_detached_adjustments_once() {
     let mut app = demo_app();
     app.session_tokens = 0;

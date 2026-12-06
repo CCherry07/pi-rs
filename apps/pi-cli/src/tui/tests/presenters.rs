@@ -1305,3 +1305,114 @@ fn tidy_tool_group_folds_consecutive_tools_keeps_edits_and_errors_and_toggles_on
         super::layout_cache::cached_transcript_layout(&app, 90, 0, TerminalAppearance::Dark);
     assert_eq!(refolded.blocks.len(), 3);
 }
+
+#[test]
+fn tidy_tool_group_holds_then_smoothly_collapses_and_animates_incremental_tools() {
+    use std::time::{Duration, Instant};
+
+    let mut app = demo_app();
+    app.ui_settings.tidy_enabled = true;
+    app.ui_settings.tidy.group_tools = true;
+    let tool = |id: &str, name: &str, out: &str| TranscriptItem::Tool {
+        id: ToolCallId::new(id),
+        name: name.to_string(),
+        detail: Some(id.to_string()),
+        input: Some(format!(r#"{{"path":"{id}.rs"}}"#)),
+        output: Some(out.to_string()),
+        render_result: Some(json!({
+            "content": [{ "type": "text", "text": out }],
+            "durationMs": 120.0
+        })),
+        state: ToolState::Succeeded,
+    };
+    app.transcript = vec![
+        tool("s-1", "read", "line 1\nline 2\nline 3\nline 4"),
+        tool("s-2", "grep", "match 1\nmatch 2\nmatch 3\nmatch 4"),
+    ];
+
+    let t0 = Instant::now();
+    app.schedule_tidy_tool_group_fold(&ToolCallId::new("s-2"), t0);
+    assert!(app.ui_timer_deadline().is_some());
+
+    // During the 750ms hold window, both completed tools stay fully visible so the user can read them.
+    let hold_layout =
+        super::layout_cache::cached_transcript_layout(&app, 90, 0, TerminalAppearance::Dark);
+    assert_eq!(hold_layout.blocks.len(), 2);
+    let hold_height = hold_layout.line_count;
+
+    // After the hold expires, every single frame of the smooth ease-out collapse is strictly
+    // monotonically non-increasing (zero upward reverse bounce when the header appears).
+    let t_collapse_start = t0 + super::state::TOOL_GROUP_HOLD_DURATION;
+    assert!(app.expire_ui_timers(t_collapse_start));
+    let mut prev_height = hold_height;
+    let mut saw_intermediate = false;
+    let mut cursor = t_collapse_start;
+    while let Some(next_tick) = app.ui_timer_deadline() {
+        let frame_layout =
+            super::layout_cache::cached_transcript_layout(&app, 90, 0, TerminalAppearance::Dark);
+        assert!(
+            frame_layout.line_count <= prev_height,
+            "collapse must never bounce upward: prev={prev_height}, cur={}",
+            frame_layout.line_count
+        );
+        if frame_layout.line_count < hold_height && frame_layout.blocks.len() == 2 {
+            saw_intermediate = true;
+        }
+        prev_height = frame_layout.line_count;
+        cursor = next_tick;
+        assert!(app.expire_ui_timers(cursor));
+    }
+    assert_eq!(app.ui_timer_deadline(), None);
+    let t_done = cursor;
+    let folded_layout =
+        super::layout_cache::cached_transcript_layout(&app, 90, 0, TerminalAppearance::Dark);
+    assert_eq!(folded_layout.blocks.len(), 1);
+    let folded_height = folded_layout.line_count;
+    assert!(folded_height <= prev_height);
+    assert!(
+        saw_intermediate && folded_height < hold_height,
+        "expected intermediate accordion frames during collapse: hold={hold_height}, folded={folded_height}"
+    );
+    assert!(join_lines(&folded_layout.blocks[0].lines).contains("▸ 2 tools"));
+
+    // When a 3rd tool finishes later, the already-folded 2-tool group stays folded while only tool #3 holds & glides in.
+    app.transcript
+        .push(tool("s-3", "read", "third 1\nthird 2\nthird 3"));
+    let t_third = t_done + Duration::from_secs(1);
+    app.schedule_tidy_tool_group_fold(&ToolCallId::new("s-3"), t_third);
+    let inc_hold =
+        super::layout_cache::cached_transcript_layout(&app, 90, 0, TerminalAppearance::Dark);
+    assert_eq!(
+        inc_hold.blocks.len(),
+        2,
+        "already-folded prefix (▸ 2 tools) + newly completed s-3"
+    );
+    assert!(join_lines(&inc_hold.blocks[0].lines).contains("▸ 2 tools"));
+
+    // After tool #3 holds and rolls up, the header cleanly becomes ▸ 3 tools.
+    let t_third_collapse = t_third + super::state::TOOL_GROUP_HOLD_DURATION;
+    assert!(app.expire_ui_timers(t_third_collapse));
+    assert!(app.expire_ui_timers(t_third_collapse + super::state::TOOL_GROUP_COLLAPSE_DURATION));
+    let final_folded =
+        super::layout_cache::cached_transcript_layout(&app, 90, 0, TerminalAppearance::Dark);
+    assert_eq!(final_folded.blocks.len(), 1);
+    assert!(join_lines(&final_folded.blocks[0].lines).contains("▸ 3 tools"));
+
+    // Animated click expands smoothly and reverses cleanly if clicked mid-flight.
+    let t_click = t_third_collapse + Duration::from_secs(1);
+    app.toggle_tool_group_animated("s-1", t_click);
+    assert!(app.expire_ui_timers(t_click + Duration::from_millis(80)));
+    let mid_expand =
+        super::layout_cache::cached_transcript_layout(&app, 90, 0, TerminalAppearance::Dark);
+    assert_eq!(mid_expand.blocks.len(), 2);
+    assert!(mid_expand.line_count > final_folded.line_count);
+
+    // Clicking mid-expand smoothly reverses back to folded without jumping.
+    let t_reverse = t_click + Duration::from_millis(80);
+    app.toggle_tool_group_animated("s-1", t_reverse);
+    assert!(app.expire_ui_timers(t_reverse + super::state::TOOL_GROUP_CLICK_COLLAPSE_DURATION));
+    let reversed_folded =
+        super::layout_cache::cached_transcript_layout(&app, 90, 0, TerminalAppearance::Dark);
+    assert_eq!(reversed_folded.blocks.len(), 1);
+    assert_eq!(app.ui_timer_deadline(), None);
+}

@@ -570,6 +570,43 @@ async fn command_catalog_preserves_resource_kind_and_file_provenance() {
 }
 
 #[tokio::test]
+async fn get_commands_exposes_cross_source_extension_and_prompt_with_source_info() {
+    let directory = tempfile::tempdir().unwrap();
+    let prompt_root = directory.path().join(".pi/prompts");
+    std::fs::create_dir_all(&prompt_root).unwrap();
+    // `alpha` collides by name with CatalogCommands' Extension command `alpha`.
+    std::fs::write(
+        prompt_root.join("alpha.md"),
+        "---\ndescription: Alpha prompt template\n---\nAlpha $1",
+    )
+    .unwrap();
+
+    let manager = make_manager(models(&["a"]), ModelSwitchPolicy::default(), Arc::default());
+    let session = create(&manager, directory.path()).await;
+    let result = success(&session, json!({"type":"get_commands"})).await;
+    let commands = result["commands"].as_array().unwrap();
+
+    let alpha_entries: Vec<&Value> = commands
+        .iter()
+        .filter(|command| command["name"] == "alpha")
+        .collect();
+    assert_eq!(alpha_entries.len(), 2);
+    assert_eq!(alpha_entries[0]["source"], "extension");
+    assert_eq!(alpha_entries[1]["source"], "prompt");
+    assert_eq!(
+        alpha_entries[1]["sourceInfo"],
+        json!({
+            "path": prompt_root.join("alpha.md"),
+            "source": "local",
+            "scope": "project",
+            "origin": "top-level",
+            "baseDir": prompt_root,
+        })
+    );
+    manager.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn session_metadata_has_stable_entry_identity_and_label_timestamp() {
     let directory = tempfile::tempdir().unwrap();
     let manager = make_manager(models(&["a"]), ModelSwitchPolicy::default(), Arc::default());

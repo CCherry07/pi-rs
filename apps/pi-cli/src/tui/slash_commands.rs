@@ -5,7 +5,9 @@ use std::time::Instant;
 
 use pi_agent::AgentLoopStop;
 use pi_core::{ContextBudget, ContextCategory, ModelId, ModelSpec, ProviderId};
-use pi_plugin::CommandSpec;
+use pi_plugin::{
+    CommandCatalogEntry, CommandSource, CommandSourceInfo, CommandSourceScope, CommandSpec,
+};
 use pi_session::{
     AgentSession, ForkPosition, PiSession, PromptOutcome, SessionInput, ShellExecutionOptions,
     aggregate_document_usage,
@@ -187,6 +189,23 @@ pub(in crate::tui) fn command_suggestions(
     input: &str,
     command_specs: &[CommandSpec],
 ) -> Vec<CommandSuggestion> {
+    command_suggestions_with_catalog(input, command_specs, &[])
+}
+
+pub(in crate::tui) fn command_suggestions_with_catalog(
+    input: &str,
+    command_specs: &[CommandSpec],
+    command_catalog: &[CommandCatalogEntry],
+) -> Vec<CommandSuggestion> {
+    command_suggestions_with_options(input, command_specs, command_catalog, true)
+}
+
+pub(in crate::tui) fn command_suggestions_with_options(
+    input: &str,
+    command_specs: &[CommandSpec],
+    command_catalog: &[CommandCatalogEntry],
+    include_skill_commands: bool,
+) -> Vec<CommandSuggestion> {
     let Some(prefix) = command_query(input) else {
         return Vec::new();
     };
@@ -210,15 +229,131 @@ pub(in crate::tui) fn command_suggestions(
         {
             continue;
         }
+        let winning = winning_catalog_entry(command_catalog, &spec.name);
+        if !include_skill_commands
+            && winning.map_or_else(
+                || spec.name.starts_with("skill:"),
+                |entry| entry.metadata.source == CommandSource::Skill,
+            )
+        {
+            continue;
+        }
+        let source_info = winning.map(|entry| &entry.metadata.source_info);
         suggestions.push(CommandSuggestion {
             invocation,
             label: None,
-            description: spec.description.clone(),
+            description: prefix_autocomplete_description(&spec.description, source_info),
             argument_hint: spec.argument_hint.clone(),
             apply_on_enter: false,
         });
     }
     suggestions
+}
+
+fn winning_catalog_entry<'a>(
+    catalog: &'a [CommandCatalogEntry],
+    name: &str,
+) -> Option<&'a CommandCatalogEntry> {
+    let rank = |source: CommandSource| match source {
+        CommandSource::Extension => 0u8,
+        CommandSource::Skill => 1u8,
+        CommandSource::Prompt => 2u8,
+    };
+    catalog
+        .iter()
+        .filter(|entry| entry.spec.name == name)
+        .min_by_key(|entry| rank(entry.metadata.source))
+}
+
+pub(in crate::tui) fn autocomplete_source_tag(source_info: &CommandSourceInfo) -> Option<String> {
+    // Built-in extension commands are untagged, matching legacy/pi interactive-mode.ts.
+    if source_info.source == "builtin" {
+        return None;
+    }
+
+    let scope_prefix = match source_info.scope {
+        CommandSourceScope::User => "u",
+        CommandSourceScope::Project => "p",
+        CommandSourceScope::Temporary => "t",
+    };
+    let source = source_info.source.trim();
+    if matches!(source, "" | "auto" | "local" | "cli" | "inline") {
+        return Some(scope_prefix.to_string());
+    }
+    if source.starts_with("npm:") {
+        return Some(format!("{scope_prefix}:{source}"));
+    }
+    if let Some(git_tag) = parse_git_source_tag(source) {
+        return Some(format!("{scope_prefix}:git:{git_tag}"));
+    }
+    Some(scope_prefix.to_string())
+}
+
+fn parse_git_source_tag(source: &str) -> Option<String> {
+    let trimmed = source.trim();
+    let has_git_prefix = trimmed.starts_with("git:");
+    let raw = if has_git_prefix {
+        trimmed["git:".len()..].trim()
+    } else {
+        trimmed
+    };
+    let has_protocol = raw.starts_with("https://")
+        || raw.starts_with("http://")
+        || raw.starts_with("ssh://")
+        || raw.starts_with("git://");
+    if !has_git_prefix && !has_protocol {
+        return None;
+    }
+
+    let without_proto = raw
+        .strip_prefix("https://")
+        .or_else(|| raw.strip_prefix("http://"))
+        .or_else(|| raw.strip_prefix("ssh://"))
+        .or_else(|| raw.strip_prefix("git://"))
+        .unwrap_or(raw);
+    let without_proto = without_proto.strip_prefix("git@").unwrap_or(without_proto);
+
+    let (repo_part, git_ref) = if let Some((repo, r)) = without_proto.split_once('#') {
+        (repo, (!r.is_empty()).then_some(r))
+    } else if let Some((repo, r)) = without_proto.rsplit_once('@')
+        && repo.contains('/')
+        && !r.contains('/')
+        && !r.is_empty()
+    {
+        (repo, Some(r))
+    } else {
+        (without_proto, None)
+    };
+
+    let normalized = if let Some((host, path)) = repo_part.split_once(':')
+        && !host.contains('/')
+    {
+        format!("{host}/{path}")
+    } else {
+        repo_part.to_string()
+    };
+    let normalized = normalized.trim_end_matches('/').trim_end_matches(".git");
+    if !normalized.contains('/') {
+        return None;
+    }
+    Some(match git_ref {
+        Some(git_ref) => format!("{normalized}@{git_ref}"),
+        None => normalized.to_string(),
+    })
+}
+
+fn prefix_autocomplete_description(
+    description: &str,
+    source_info: Option<&CommandSourceInfo>,
+) -> String {
+    let Some(tag) = source_info.and_then(autocomplete_source_tag) else {
+        return description.to_string();
+    };
+    if description.is_empty() {
+        format!("[{tag}]")
+    } else {
+        format!("[{tag}] {description}")
+    }
 }
 
 pub(in crate::tui) fn builtin_help_text(command_specs: &[CommandSpec]) -> String {
@@ -578,7 +713,12 @@ pub(in crate::tui) fn suggestions_for_app(app: &App) -> Vec<CommandSuggestion> {
     if !arguments.is_empty() {
         return arguments;
     }
-    command_suggestions(&input, &app.command_specs)
+    command_suggestions_with_options(
+        &input,
+        &app.command_specs,
+        &app.command_catalog,
+        app.ui_settings.enable_skill_commands,
+    )
 }
 
 pub(in crate::tui) fn argument_suggestions(app: &App, input: &str) -> Vec<CommandSuggestion> {

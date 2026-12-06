@@ -38,6 +38,137 @@ use super::{extensions, footer, keybindings, settings_view, theme};
 use crate::commands::auth::{self, AuthProviderInfo};
 use crate::modes::assistant_text;
 
+pub(in crate::tui) const TOOL_GROUP_HOLD_DURATION: Duration = Duration::from_millis(750);
+pub(in crate::tui) const TOOL_GROUP_COLLAPSE_DURATION: Duration = Duration::from_millis(280);
+pub(in crate::tui) const TOOL_GROUP_CLICK_COLLAPSE_DURATION: Duration = Duration::from_millis(220);
+pub(in crate::tui) const TOOL_GROUP_EXPAND_DURATION: Duration = Duration::from_millis(200);
+pub(in crate::tui) const TOOL_GROUP_ANIMATION_STEP: Duration = Duration::from_millis(20);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) enum ToolGroupTransitionKind {
+    HoldingToFold,
+    Collapsing,
+    Expanding,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) struct ToolGroupTransition {
+    pub(in crate::tui) kind: ToolGroupTransitionKind,
+    pub(in crate::tui) started_at: Instant,
+    pub(in crate::tui) duration: Duration,
+    pub(in crate::tui) next_tick_at: Instant,
+    pub(in crate::tui) start_permille: u16,
+    pub(in crate::tui) target_permille: u16,
+    pub(in crate::tui) visible_permille: u16,
+    pub(in crate::tui) settled_prefix: usize,
+    pub(in crate::tui) run_len: usize,
+    /// True when the group header was already on screen before collapsing (click-to-fold or
+    /// incremental trailing fold); false when collapsing a brand-new unheaded group so frame 1
+    /// deducts the newly inserted header height and stays strictly monotonic.
+    pub(in crate::tui) from_headed: bool,
+}
+
+impl ToolGroupTransition {
+    pub(in crate::tui) fn holding(now: Instant, settled_prefix: usize, run_len: usize) -> Self {
+        Self {
+            kind: ToolGroupTransitionKind::HoldingToFold,
+            started_at: now,
+            duration: TOOL_GROUP_HOLD_DURATION,
+            next_tick_at: now + TOOL_GROUP_HOLD_DURATION,
+            start_permille: 1000,
+            target_permille: 1000,
+            visible_permille: 1000,
+            settled_prefix,
+            run_len,
+            from_headed: settled_prefix >= 2,
+        }
+    }
+
+    pub(in crate::tui) fn collapsing(
+        now: Instant,
+        from_permille: u16,
+        duration: Duration,
+        settled_prefix: usize,
+        run_len: usize,
+        from_headed: bool,
+    ) -> Self {
+        let scaled_ms = ((duration.as_millis() as u64) * u64::from(from_permille)).div_ceil(1000);
+        let effective =
+            Duration::from_millis(scaled_ms.max(TOOL_GROUP_ANIMATION_STEP.as_millis() as u64));
+        Self {
+            kind: ToolGroupTransitionKind::Collapsing,
+            started_at: now,
+            duration: effective,
+            next_tick_at: (now + TOOL_GROUP_ANIMATION_STEP).min(now + effective),
+            start_permille: from_permille,
+            target_permille: 0,
+            visible_permille: from_permille,
+            settled_prefix,
+            run_len,
+            from_headed,
+        }
+    }
+
+    pub(in crate::tui) fn expanding(now: Instant, from_permille: u16, run_len: usize) -> Self {
+        let remaining = 1000u16.saturating_sub(from_permille);
+        let scaled_ms =
+            ((TOOL_GROUP_EXPAND_DURATION.as_millis() as u64) * u64::from(remaining)).div_ceil(1000);
+        let effective =
+            Duration::from_millis(scaled_ms.max(TOOL_GROUP_ANIMATION_STEP.as_millis() as u64));
+        Self {
+            kind: ToolGroupTransitionKind::Expanding,
+            started_at: now,
+            duration: effective,
+            next_tick_at: (now + TOOL_GROUP_ANIMATION_STEP).min(now + effective),
+            start_permille: from_permille,
+            target_permille: 1000,
+            visible_permille: from_permille,
+            settled_prefix: 0,
+            run_len,
+            from_headed: true,
+        }
+    }
+
+    /// Advance the transition to `now`. Returns `true` while still active, `false` when complete.
+    fn advance(&mut self, now: Instant) -> bool {
+        if now < self.next_tick_at {
+            return true;
+        }
+        match self.kind {
+            ToolGroupTransitionKind::HoldingToFold => {
+                *self = Self::collapsing(
+                    now,
+                    1000,
+                    TOOL_GROUP_COLLAPSE_DURATION,
+                    self.settled_prefix,
+                    self.run_len,
+                    self.from_headed,
+                );
+                true
+            }
+            ToolGroupTransitionKind::Collapsing | ToolGroupTransitionKind::Expanding => {
+                let elapsed = now.saturating_duration_since(self.started_at);
+                if elapsed >= self.duration || self.duration.is_zero() {
+                    self.visible_permille = self.target_permille;
+                    return false;
+                }
+                let t = (elapsed.as_secs_f64() / self.duration.as_secs_f64()).clamp(0.0, 1.0);
+                // Ease-out quadratic: brisk start, gentle settle into final height.
+                let eased = 1.0 - (1.0 - t).powi(2);
+                let start = f64::from(self.start_permille);
+                let target = f64::from(self.target_permille);
+                let value = (start + (target - start) * eased)
+                    .round()
+                    .clamp(0.0, 1000.0) as u16;
+                self.visible_permille = value;
+                self.next_tick_at =
+                    (now + TOOL_GROUP_ANIMATION_STEP).min(self.started_at + self.duration);
+                true
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(in crate::tui) struct InputHistory {
     pub(in crate::tui) entries: Vec<String>,
@@ -301,6 +432,7 @@ pub(in crate::tui) struct App {
     pub(in crate::tui) status: String,
     pub(in crate::tui) queue: QueueSnapshot,
     pub(in crate::tui) command_specs: Vec<CommandSpec>,
+    pub(in crate::tui) command_catalog: Vec<pi_plugin::CommandCatalogEntry>,
     pub(in crate::tui) command_completions: Vec<pi_plugin::CommandCompletions>,
     pub(in crate::tui) model_specs: Vec<ModelSpec>,
     pub(in crate::tui) registered_plugins: RegisteredPluginInventory,
@@ -338,6 +470,9 @@ pub(in crate::tui) struct App {
     pub(in crate::tui) hide_thinking_block: bool,
     pub(in crate::tui) item_expanded_overrides: HashMap<usize, bool>,
     pub(in crate::tui) expanded_tool_groups: std::collections::HashSet<String>,
+    pub(in crate::tui) tool_group_transitions: HashMap<String, ToolGroupTransition>,
+    pub(in crate::tui) settled_tool_group_counts: HashMap<String, usize>,
+    pub(in crate::tui) tool_group_transition_revision: u64,
     pub(in crate::tui) overrides_revision: u64,
     pub(in crate::tui) tool_edit_previews: HashMap<ToolCallId, ToolEditPreviewEntry>,
     pub(in crate::tui) pending_edit_preview_jobs: Vec<EditPreviewJob>,
@@ -492,6 +627,7 @@ impl App {
             status: status.to_string(),
             queue: snapshot.queue.clone(),
             command_specs: session.catalog().command_specs(),
+            command_catalog: session.catalog().command_catalog(),
             command_completions: session.catalog().command_completions(),
             model_specs: session.catalog().available_models(),
             registered_plugins,
@@ -529,6 +665,9 @@ impl App {
             hide_thinking_block: false,
             item_expanded_overrides: HashMap::new(),
             expanded_tool_groups: std::collections::HashSet::new(),
+            tool_group_transitions: HashMap::new(),
+            settled_tool_group_counts: HashMap::new(),
+            tool_group_transition_revision: 0,
             overrides_revision: 0,
             tool_edit_previews: HashMap::new(),
             pending_edit_preview_jobs: Vec::new(),
@@ -668,6 +807,11 @@ impl App {
         {
             earliest = Some(earliest.map_or(until, |current| current.min(until)));
         }
+        for transition in self.tool_group_transitions.values() {
+            earliest = Some(earliest.map_or(transition.next_tick_at, |current| {
+                current.min(transition.next_tick_at)
+            }));
+        }
         earliest
     }
 
@@ -683,6 +827,37 @@ impl App {
         }
         if self.scrollbar_interaction.expire(now) {
             changed = true;
+        }
+        if self.advance_tool_group_transitions(now) {
+            changed = true;
+        }
+        changed
+    }
+
+    pub(in crate::tui) fn advance_tool_group_transitions(&mut self, now: Instant) -> bool {
+        if self.tool_group_transitions.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        let mut finished: Vec<(String, ToolGroupTransition)> = Vec::new();
+        for (key, transition) in &mut self.tool_group_transitions {
+            if now >= transition.next_tick_at {
+                changed = true;
+                if !transition.advance(now) {
+                    finished.push((key.clone(), *transition));
+                }
+            }
+        }
+        for (key, transition) in finished {
+            self.tool_group_transitions.remove(&key);
+            if transition.kind == ToolGroupTransitionKind::Collapsing {
+                self.settled_tool_group_counts
+                    .insert(key, transition.run_len);
+            }
+        }
+        if changed {
+            self.tool_group_transition_revision =
+                self.tool_group_transition_revision.wrapping_add(1);
         }
         changed
     }
@@ -827,11 +1002,156 @@ impl App {
             .unwrap_or(self.tools_expanded)
     }
 
+    #[cfg(test)]
     pub(crate) fn toggle_tool_group(&mut self, group_key: &str) {
+        self.tool_group_transitions.remove(group_key);
         if !self.expanded_tool_groups.remove(group_key) {
             self.expanded_tool_groups.insert(group_key.to_string());
         }
         self.overrides_revision = self.overrides_revision.wrapping_add(1);
+        self.tool_group_transition_revision = self.tool_group_transition_revision.wrapping_add(1);
+    }
+
+    pub(in crate::tui) fn toggle_tool_group_animated(&mut self, group_key: &str, now: Instant) {
+        let previous = self.tool_group_transitions.remove(group_key);
+        let run_len = self
+            .tidy_foldable_run_len_for_key(group_key)
+            .or_else(|| previous.map(|t| t.run_len))
+            .unwrap_or(2);
+        let currently_expanded = self.expanded_tool_groups.contains(group_key);
+        if currently_expanded {
+            self.expanded_tool_groups.remove(group_key);
+            let from_permille = previous.map(|t| t.visible_permille).unwrap_or(1000).max(1);
+            self.tool_group_transitions.insert(
+                group_key.to_string(),
+                ToolGroupTransition::collapsing(
+                    now,
+                    from_permille,
+                    TOOL_GROUP_CLICK_COLLAPSE_DURATION,
+                    0,
+                    run_len,
+                    true,
+                ),
+            );
+        } else {
+            self.expanded_tool_groups.insert(group_key.to_string());
+            let from_permille = previous
+                .filter(|t| t.settled_prefix == 0)
+                .map(|t| t.visible_permille)
+                .unwrap_or(0)
+                .min(999);
+            self.tool_group_transitions.insert(
+                group_key.to_string(),
+                ToolGroupTransition::expanding(now, from_permille, run_len),
+            );
+        }
+        self.tool_group_transition_revision = self.tool_group_transition_revision.wrapping_add(1);
+    }
+
+    fn is_tidy_foldable_at(&self, index: usize) -> bool {
+        let Some(TranscriptItem::Tool {
+            id, name, state, ..
+        }) = self.transcript.get(index)
+        else {
+            return false;
+        };
+        if !matches!(state, ToolState::Succeeded) {
+            return false;
+        }
+        if self
+            .extension_surface
+            .transcript_presentation(index)
+            .is_some()
+            || self.extension_surface.transcript_lines(index).is_some()
+        {
+            return false;
+        }
+        if self.item_expanded_overrides.get(&index).copied() == Some(true) {
+            return false;
+        }
+        if self
+            .ui_settings
+            .tidy
+            .always_show_tools
+            .iter()
+            .any(|keep| keep == name)
+        {
+            return false;
+        }
+        if pi_plugin::ActivityLookup::by_tool_call(&self.activities, id)
+            .is_some_and(|act| act.status.is_in_flight())
+        {
+            return false;
+        }
+        true
+    }
+
+    fn tidy_foldable_run_len_for_key(&self, group_key: &str) -> Option<usize> {
+        let start = self.transcript.iter().position(
+            |item| matches!(item, TranscriptItem::Tool { id, .. } if id.as_str() == group_key),
+        )?;
+        if !self.is_tidy_foldable_at(start) {
+            return None;
+        }
+        let mut end = start + 1;
+        while end < self.transcript.len() && self.is_tidy_foldable_at(end) {
+            end += 1;
+        }
+        Some(end - start)
+    }
+
+    pub(in crate::tui) fn schedule_tidy_tool_group_fold(
+        &mut self,
+        tool_call_id: &ToolCallId,
+        now: Instant,
+    ) {
+        if !self.ui_settings.tidy_enabled
+            || !self.ui_settings.tidy.group_tools
+            || self.tools_expanded
+        {
+            return;
+        }
+        let Some(pos) = self.transcript.iter().rposition(
+            |item| matches!(item, TranscriptItem::Tool { id, .. } if id == tool_call_id),
+        ) else {
+            return;
+        };
+        if !self.is_tidy_foldable_at(pos) {
+            return;
+        }
+        let mut start = pos;
+        while start > 0 && self.is_tidy_foldable_at(start - 1) {
+            start -= 1;
+        }
+        let mut end = pos + 1;
+        while end < self.transcript.len() && self.is_tidy_foldable_at(end) {
+            end += 1;
+        }
+        let run_len = end - start;
+        if run_len < 2 {
+            return;
+        }
+        let group_key = match &self.transcript[start] {
+            TranscriptItem::Tool { id, .. } => id.as_str().to_string(),
+            _ => return,
+        };
+        if self.expanded_tool_groups.contains(&group_key) {
+            return;
+        }
+        let settled_prefix = if let Some(existing) = self.tool_group_transitions.get(&group_key) {
+            existing.settled_prefix.min(run_len.saturating_sub(1))
+        } else if let Some(&settled) = self.settled_tool_group_counts.get(&group_key) {
+            settled.min(run_len.saturating_sub(1))
+        } else if run_len >= 3 {
+            run_len - 1
+        } else {
+            0
+        };
+        self.tool_group_transitions.insert(
+            group_key,
+            ToolGroupTransition::holding(now, settled_prefix, run_len),
+        );
+        self.tool_group_transition_revision = self.tool_group_transition_revision.wrapping_add(1);
     }
 
     pub(crate) fn thinking_hidden(&self, index: usize) -> bool {
@@ -1069,6 +1389,9 @@ impl App {
         self.transcript.clear();
         self.item_expanded_overrides.clear();
         self.expanded_tool_groups.clear();
+        self.tool_group_transitions.clear();
+        self.settled_tool_group_counts.clear();
+        self.tool_group_transition_revision = self.tool_group_transition_revision.wrapping_add(1);
         self.tool_edit_previews.clear();
         self.pending_edit_preview_jobs.clear();
         self.overrides_revision = self.overrides_revision.wrapping_add(1);
@@ -1515,6 +1838,9 @@ impl App {
                 if matches!(tool_name.as_str(), "bash" | "powershell") {
                     self.git_branch = footer::detect_git_branch(Path::new(&self.cwd));
                 }
+                if !is_error {
+                    self.schedule_tidy_tool_group_fold(&tool_call_id, Instant::now());
+                }
                 self.status = if is_error {
                     format!("{tool_name} failed")
                 } else {
@@ -1629,6 +1955,11 @@ pub(in crate::tui) fn app_for_session(
         project_trusted,
         workspace_preset.as_deref(),
     );
+    for discovered_theme in session.runtime_inventory().theme_paths() {
+        if !app.ui_settings.extra_themes.contains(discovered_theme) {
+            app.ui_settings.extra_themes.push(discovered_theme.clone());
+        }
+    }
     if !session
         .catalog()
         .plugin_order()

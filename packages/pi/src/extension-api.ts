@@ -54,11 +54,11 @@ export type PiExtensionUI = Pick<ExtensionUI,
   | "select" | "confirm" | "input" | "editor" | "multiSelect" | "custom" | "mount" | "notify"
   | "hostOperation"
   | "setWidget" | "setHeader" | "setFooter" | "setStatus" | "setTitle"
-  | "setEditorComponent" | "getEditorComponent"
-  | "setTheme" | "setProgress" | "setProgramStatus"
+  | "setEditorComponent" | "getEditorComponent" | "addAutocompleteProvider"
+  | "theme" | "getAllThemes" | "getTheme" | "setTheme" | "setProgress" | "setProgramStatus"
   | "setEditorText" | "getEditorText" | "pasteToEditor"
   | "getToolsExpanded" | "setToolsExpanded"
-  | "setWorkingMessage" | "setWorkingVisible" | "setHiddenThinkingLabel"
+  | "setWorkingMessage" | "setWorkingVisible" | "setWorkingIndicator" | "setHiddenThinkingLabel"
 >;
 
 

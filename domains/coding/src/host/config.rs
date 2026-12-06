@@ -38,8 +38,14 @@ pub struct Config {
     pub selected_tools: Option<Vec<String>>,
     /// Skip startup operations that may access the network.
     pub offline: bool,
-    /// Explicit skill files/directories, retained independently of discovered settings on reload.
+    /// Explicit skill files/directories (`--skill`), retained independently of discovered settings on reload.
     pub explicit_skill_paths: Vec<PathBuf>,
+    /// Whether to automatically discover default, settings, configured-package, and Hermes skills (`--no-skills` / `-ns`).
+    pub discover_skills: bool,
+    /// Explicit prompt template files/directories (`--prompt-template`), retained independently of discovered settings on reload.
+    pub explicit_prompt_paths: Vec<PathBuf>,
+    /// Whether to automatically discover default, settings, and configured-package prompt templates (`--no-prompt-templates` / `-np`).
+    pub discover_prompt_templates: bool,
     /// Selected named preset in `<agent_dir>/workspaces.json` (`--workspace <name>`).
     pub workspace_preset: Option<String>,
     /// Additional workspace root directories supplied explicitly (`--add-dir <dir>`).
@@ -89,6 +95,9 @@ impl Config {
             selected_tools: None,
             offline: false,
             explicit_skill_paths: Vec::new(),
+            discover_skills: true,
+            explicit_prompt_paths: Vec::new(),
+            discover_prompt_templates: true,
             workspace_preset: None,
             additional_dirs: Vec::new(),
             load_workspace_config: true,
@@ -141,6 +150,15 @@ impl Config {
     pub fn set_skill_paths(&mut self, paths: impl IntoIterator<Item = String>) {
         let cwd = pi_utils::path::absolute_from_current_dir(&self.cwd);
         self.explicit_skill_paths = paths
+            .into_iter()
+            .map(|path| cwd.join(expand_tilde_path(&path)))
+            .collect();
+    }
+
+    /// Resolve startup prompt template paths once so later sessions keep the same explicit resources.
+    pub fn set_prompt_paths(&mut self, paths: impl IntoIterator<Item = String>) {
+        let cwd = pi_utils::path::absolute_from_current_dir(&self.cwd);
+        self.explicit_prompt_paths = paths
             .into_iter()
             .map(|path| cwd.join(expand_tilde_path(&path)))
             .collect();

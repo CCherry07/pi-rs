@@ -446,6 +446,11 @@ impl SessionGenerationFactory for ProductSessionFactory {
             .base_tool_scopes
             .candidate(runtime_scope, resolved_base_tools);
         let reload_added_base_tools = base_tool_candidate.added_on_reload(reloading);
+        let theme_paths = settings
+            .theme_paths
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>();
         let mut session_options = session_options(
             &settings.values,
             initial_model_request(
@@ -468,6 +473,7 @@ impl SessionGenerationFactory for ProductSessionFactory {
                 .with_context_files(context_files)
                 .with_skills(skills)
                 .with_prompts(prompts)
+                .with_theme_paths(theme_paths)
                 .with_diagnostics(diagnostics),
         );
         session_options.header_wire_fields.insert(
@@ -538,8 +544,17 @@ impl ProductSessionFactory {
             .skill_paths
             .extend(js_resolution.skill_paths.iter().cloned());
         settings
+            .js_skill_resources
+            .extend(js_resolution.skill_resources.iter().cloned());
+        settings
             .prompt_paths
             .extend(js_resolution.prompt_paths.iter().cloned());
+        settings
+            .js_prompt_resources
+            .extend(js_resolution.prompt_resources.iter().cloned());
+        settings
+            .theme_paths
+            .extend(js_resolution.theme_paths.iter().cloned());
 
         // Extension-owned MCP registrations are generation contributions, so JavaScript loading
         // must finish before the candidate MCP inventory is prepared. Runtime mutations are replayed
@@ -622,10 +637,31 @@ impl ProductSessionFactory {
                 .iter()
                 .map(PathBuf::from),
         );
+        settings.extension_skill_paths.extend(
+            manifest
+                .discovered_resources
+                .skill_paths
+                .iter()
+                .map(PathBuf::from),
+        );
         settings.prompt_paths.extend(
             manifest
                 .discovered_resources
                 .prompt_paths
+                .iter()
+                .map(PathBuf::from),
+        );
+        settings.extension_prompt_paths.extend(
+            manifest
+                .discovered_resources
+                .prompt_paths
+                .iter()
+                .map(PathBuf::from),
+        );
+        settings.theme_paths.extend(
+            manifest
+                .discovered_resources
+                .theme_paths
                 .iter()
                 .map(PathBuf::from),
         );

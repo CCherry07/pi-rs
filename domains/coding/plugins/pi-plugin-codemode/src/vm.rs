@@ -318,13 +318,7 @@ fn execute_inner(input: &VmInput) -> Result<Outcome, String> {
             serde_json::to_string(&store).unwrap(),
         ))?;
         let run: Function = api.get("run")?;
-        let mut options = EvalOptions::default();
-        options.strict = false;
-        options.filename = Some("codemode.js".into());
-        let script: Function = ctx.eval_with_options(
-            format!("(async (tools, console) => {{{}\n}})", input.source.code),
-            options,
-        )?;
+        let script = compile_script(&ctx, &input.source.code)?;
         run.call::<_, ()>((script,))?;
         Ok::<_, rquickjs::Error>(rquickjs::Persistent::save(&ctx, api))
     });
@@ -398,6 +392,24 @@ fn execute_inner(input: &VmInput) -> Result<Outcome, String> {
             }
         }
     }
+}
+
+fn compile_script<'js>(ctx: &Ctx<'js>, code: &str) -> rquickjs::Result<Function<'js>> {
+    let wrapped = format!("(async (tools, console) => {{{code}\n}})");
+    if !wrapped.contains('\0') {
+        let mut options = EvalOptions::default();
+        options.strict = false;
+        options.filename = Some("codemode.js".into());
+        return ctx.eval_with_options(wrapped, options);
+    }
+    // `rquickjs::Ctx::eval_with_options` converts source text through `CString::new`,
+    // rejecting interior NUL bytes even though QuickJS's `JS_Eval` accepts explicit
+    // lengths (matching `quickjs-wasi` in Pi). Indirect `globalThis.eval` routes the
+    // source through `JS_NewStringLen` -> `JS_ToCStringLen` -> `JS_EvalInternal`,
+    // preserving interior NUL bytes and sloppy global evaluation without unsafe FFI.
+    let eval: Function<'js> = ctx.globals().get("eval")?;
+    let source = rquickjs::String::from_str(ctx.clone(), &wrapped)?;
+    eval.call((source,))
 }
 
 fn describe_error(ctx: &Ctx<'_>, error: rquickjs::Error) -> String {

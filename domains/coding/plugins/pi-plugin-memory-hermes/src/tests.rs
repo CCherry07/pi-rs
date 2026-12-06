@@ -1,5 +1,6 @@
 use super::*;
-use crate::store::{FailureOptions, MemoryTarget};
+use crate::core_memory::FailureOptions;
+use crate::model::MemoryTarget;
 use pi_core::{
     Message, ResponseMetadata, StopReason, StreamEvent, ToolCall, ToolCallId, Usage, UsageCost,
 };
@@ -17,16 +18,23 @@ mod preparation;
 mod review_policy;
 
 fn plugin(root: &Path, config: HermesMemoryConfig) -> Arc<HermesMemoryPlugin> {
-    let store = HermesMemoryStore::load(root.join("agent"), root, config.clone(), Vec::new(), true)
-        .unwrap();
+    let agent_dir = root.join("agent");
+    let core_memory = CoreMemoryStore::load(&agent_dir, config.clone()).unwrap();
+    let index = SearchIndex::new(core_memory.global_dir().join("sessions.db"), Vec::new()).unwrap();
+    sync_markdown_memories(&core_memory, &index).unwrap();
+    let skills = SkillLibraryStore::load(&agent_dir, core_memory.global_dir(), root, true).unwrap();
     Arc::new(HermesMemoryPlugin {
-        store: Arc::new(store),
+        core_memory: Arc::new(core_memory),
+        index: Arc::new(index),
+        skills: Arc::new(skills),
+        coordinator: Arc::new(crate::providers::MemoryCoordinator::default()),
+        review: Arc::new(ReviewScheduler::default()),
         config,
         runs: Arc::new(HermesRuns::default()),
         foreground_runs: Mutex::new(HashMap::new()),
-        activity: Arc::new(Mutex::new(HashMap::new())),
         live_index: Mutex::new(None),
         backfill: Mutex::new(None),
+        external_sync: Mutex::new(None),
         config_warning_emitted: AtomicBool::new(false),
         curator_worker: Mutex::new(None),
     })
@@ -39,8 +47,8 @@ fn project_skills_are_repo_local_and_require_project_trust() {
     let agent_dir = root.path().join("agent");
     std::fs::create_dir_all(repo.join(".git")).unwrap();
     let config = HermesMemoryConfig::default();
-    let trusted =
-        HermesMemoryStore::load(&agent_dir, &repo, config.clone(), Vec::new(), true).unwrap();
+    let global_dir = config.global_dir(&agent_dir);
+    let trusted = SkillLibraryStore::load(&agent_dir, &global_dir, &repo, true).unwrap();
     let skill = trusted
         .create_skill(crate::skills::SkillCreate {
             scope: crate::skills::SkillScope::Project,
@@ -56,7 +64,7 @@ fn project_skills_are_repo_local_and_require_project_trust() {
             .join(".hermes/skills/release-repository/SKILL.md")
     );
 
-    let untrusted = HermesMemoryStore::load(&agent_dir, &repo, config, Vec::new(), false).unwrap();
+    let untrusted = SkillLibraryStore::load(&agent_dir, &global_dir, &repo, false).unwrap();
     let error = untrusted
         .create_skill(crate::skills::SkillCreate {
             scope: crate::skills::SkillScope::Project,
@@ -80,15 +88,10 @@ fn switching_between_same_named_checkouts_rebinds_project_skills() {
     for repo in [&first, &second] {
         std::fs::create_dir_all(repo.join(".git")).unwrap();
     }
-    let store = HermesMemoryStore::load(
-        root.path().join("agent"),
-        &first,
-        HermesMemoryConfig::default(),
-        Vec::new(),
-        true,
-    )
-    .unwrap();
-    store.bind_project(&second).unwrap();
+    let agent_dir = root.path().join("agent");
+    let global_dir = HermesMemoryConfig::default().global_dir(&agent_dir);
+    let store = SkillLibraryStore::load(&agent_dir, &global_dir, &first, true).unwrap();
+    store.bind_project(&second);
     assert_eq!(
         store
             .skill_root(crate::skills::SkillScope::Project)
@@ -276,11 +279,10 @@ async fn settled(plugin: &HermesMemoryPlugin) {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let done = plugin
-                .activity
-                .lock()
-                .unwrap()
-                .values()
-                .all(|s| s.running.as_ref().is_none_or(|r| r.finished.is_aborted()));
+                .review
+                .running_handles()
+                .into_iter()
+                .all(|finished| finished.is_aborted());
             if done {
                 return;
             }
@@ -364,7 +366,7 @@ async fn automatic_review_compacts_long_history_and_only_adds_parent_usage_accou
     assert!(compacted.contains("Private context summary"));
     assert!(compacted.contains("Verify with cargo test."));
     assert_eq!(
-        plugin.store.entries(MemoryTarget::Memory).unwrap(),
+        plugin.core_memory.entries(MemoryTarget::Memory).unwrap(),
         vec!["Validate Rust changes with cargo test."]
     );
     assert_eq!(session.snapshot().agent.messages, parent_messages);
@@ -463,7 +465,7 @@ async fn consolidation_failure_cap_spans_tool_iterations_and_resets_for_a_new_re
     assert!(terminal.get("guidance").is_none());
     assert!(
         plugin
-            .store
+            .core_memory
             .entries(MemoryTarget::Memory)
             .unwrap()
             .is_empty()
@@ -500,7 +502,7 @@ async fn subagents_receive_read_only_memory_context_without_autonomous_reviews()
         },
     );
     plugin
-        .store
+        .core_memory
         .add(
             MemoryTarget::User,
             "Prefer verified results.",
@@ -548,7 +550,7 @@ async fn subagents_receive_read_only_memory_context_without_autonomous_reviews()
     );
     assert!(
         plugin
-            .store
+            .core_memory
             .entries(MemoryTarget::Memory)
             .unwrap()
             .is_empty()
@@ -628,7 +630,7 @@ async fn memory_failure_budget_is_shared_across_targets_but_not_between_invocati
     session.prompt("Finish and remember.").await.unwrap();
     assert!(
         plugin
-            .store
+            .core_memory
             .entries(MemoryTarget::Memory)
             .unwrap()
             .is_empty(),
@@ -673,7 +675,7 @@ async fn memory_failure_budget_is_shared_across_targets_but_not_between_invocati
     assert_eq!(provider.requests().len(), 11);
     assert!(
         plugin
-            .store
+            .core_memory
             .entries(MemoryTarget::Memory)
             .unwrap()
             .is_empty()
@@ -698,7 +700,7 @@ async fn background_review_preserves_context_reads_and_writes_skills_without_ses
         },
     );
     plugin
-        .store
+        .core_memory
         .add(
             MemoryTarget::User,
             "Prefers concise replies",
@@ -742,8 +744,15 @@ async fn background_review_preserves_context_reads_and_writes_skills_without_ses
             .iter()
             .any(|m| matches!(m, Message::ToolResult(r) if r.tool_name == "read"))
     );
-    assert_eq!(plugin.store.entries(MemoryTarget::User).unwrap().len(), 2);
-    assert_eq!(plugin.store.list_skills().unwrap().len(), 1);
+    assert_eq!(
+        plugin
+            .core_memory
+            .entries(MemoryTarget::User)
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(plugin.skills.list_skills().unwrap().len(), 1);
     assert!(!root.path().join("must-not-exist.txt").exists());
     assert!(
         requests[6]
@@ -855,7 +864,7 @@ async fn manual_refine_bypasses_automatic_gate_records_usage_and_reports_verbose
     let document = session.history().load().unwrap();
     assert_eq!(document.entries, parent_entries);
     assert_eq!(
-        plugin.store.entries(MemoryTarget::Memory).unwrap(),
+        plugin.core_memory.entries(MemoryTarget::Memory).unwrap(),
         ["User prefers terse replies"]
     );
     let recorded = document
@@ -947,7 +956,7 @@ async fn bare_manual_refine_runs_with_reviews_disabled_and_honors_notifications_
             .contains("explicitly requested")
     );
     assert_eq!(
-        plugin.store.entries(MemoryTarget::Memory).unwrap(),
+        plugin.core_memory.entries(MemoryTarget::Memory).unwrap(),
         ["Run the focused tests first."]
     );
     let notices = std::iter::from_fn(|| subscription.events.try_recv().ok())
@@ -1042,7 +1051,7 @@ async fn manual_refine_records_completed_usage_when_a_later_review_call_fails() 
     assert!((usage.cost.total - 0.17).abs() < f64::EPSILON);
     assert_eq!(details["apiCalls"], 2);
     assert_eq!(
-        plugin.store.entries(MemoryTarget::Memory).unwrap(),
+        plugin.core_memory.entries(MemoryTarget::Memory).unwrap(),
         ["Keep verified review receipts."]
     );
     let notices = std::iter::from_fn(|| subscription.events.try_recv().ok())
@@ -1223,9 +1232,11 @@ async fn missing_or_mismatched_review_plugins_cannot_silently_bypass_mutation_ru
         request.plugins = if missing {
             Vec::new()
         } else {
-            vec![Arc::new(crate::review_plugin::HermesReviewPlugin::new(
-                Arc::new(HermesRuns::default()),
-            ))]
+            vec![Arc::new(
+                crate::review::review_plugin::HermesReviewPlugin::new(Arc::new(
+                    HermesRuns::default(),
+                )),
+            )]
         };
         let outcome = runtime
             .run_ephemeral(request, AbortHandle::new().1)
@@ -1243,12 +1254,12 @@ async fn missing_or_mismatched_review_plugins_cannot_silently_bypass_mutation_ru
         assert!(receipts.iter().all(|receipt| receipt.is_error));
         assert!(
             plugin
-                .store
+                .core_memory
                 .entries(MemoryTarget::Memory)
                 .unwrap()
                 .is_empty()
         );
-        assert!(plugin.store.list_skills().unwrap().is_empty());
+        assert!(plugin.skills.list_skills().unwrap().is_empty());
         assert_eq!(plugin.runs.len(), 0);
     }
 }
@@ -1264,7 +1275,7 @@ async fn review_state_is_released_on_every_exit_path_and_does_not_authorize_the_
             vec![create(), ScriptedTurn::Text("done".into())],
         )
         .await;
-        let skill = plugin.store.list_skills().unwrap().remove(0);
+        let skill = plugin.skills.list_skills().unwrap().remove(0);
         assert_eq!(plugin.runs.len(), 0);
         let terminal = match mode {
             "complete" => ScriptedTurn::Text("done".into()),
@@ -1389,7 +1400,7 @@ async fn overlapping_reviews_share_storage_but_not_failure_counts_or_read_witnes
         vec![create(), ScriptedTurn::Text("done".into())],
     )
     .await;
-    let skill = plugin.store.list_skills().unwrap().remove(0);
+    let skill = plugin.skills.list_skills().unwrap().remove(0);
     let (first, provider) = fork_runtime(
         root.path(),
         plugin.clone(),
@@ -1446,7 +1457,7 @@ async fn overlapping_reviews_share_storage_but_not_failure_counts_or_read_witnes
     );
     assert!(!receipts[5].is_error);
     assert_eq!(
-        plugin.store.entries(MemoryTarget::Memory).unwrap(),
+        plugin.core_memory.entries(MemoryTarget::Memory).unwrap(),
         ["Shared durable note."]
     );
     assert_eq!(
@@ -1474,7 +1485,7 @@ async fn autonomous_skill_updates_require_ownership_and_a_fresh_read() {
     )
     .await;
     assert_eq!(result.status, EphemeralSessionStatus::Completed);
-    let skill = plugin.store.list_skills().unwrap().remove(0);
+    let skill = plugin.skills.list_skills().unwrap().remove(0);
     assert!(skill.path.with_file_name("curator.json").exists());
     let patch = || {
         call(
@@ -1510,7 +1521,7 @@ async fn autonomous_skill_updates_require_ownership_and_a_fresh_read() {
             .contains("cargo test")
     );
     let unowned = plugin
-        .store
+        .skills
         .create_skill(crate::skills::SkillCreate {
             scope: crate::skills::SkillScope::Global,
             name: "user-owned".into(),
@@ -1581,9 +1592,12 @@ async fn unified_memory_batches_are_atomic_and_overflow_stays_in_current_agent()
             .await
             .is_error
     );
-    let before = plugin.store.entries(MemoryTarget::Memory).unwrap();
+    let before = plugin.core_memory.entries(MemoryTarget::Memory).unwrap();
     assert!(execute(json!({"operations":[{"action":"remove","old_text":"prefers"},{"action":"add","content":"x".repeat(100)}]})).await.is_error);
-    assert_eq!(before, plugin.store.entries(MemoryTarget::Memory).unwrap());
+    assert_eq!(
+        before,
+        plugin.core_memory.entries(MemoryTarget::Memory).unwrap()
+    );
     let failed = execute(json!({"action":"add","content":"x".repeat(100)})).await;
     assert!(failed.is_error);
     assert!(
@@ -1605,7 +1619,7 @@ async fn frozen_memory_changes_only_for_a_new_session_snapshot() {
         },
     );
     plugin
-        .store
+        .core_memory
         .add(
             MemoryTarget::User,
             "Original preference",
@@ -1623,7 +1637,7 @@ async fn frozen_memory_changes_only_for_a_new_session_snapshot() {
     .await;
     session.prompt("one").await.unwrap();
     plugin
-        .store
+        .core_memory
         .add(
             MemoryTarget::User,
             "New preference",
@@ -1640,11 +1654,11 @@ async fn frozen_memory_changes_only_for_a_new_session_snapshot() {
             .system_prompt
             .contains("New preference")
     );
-    plugin.store.start_session(root.path()).unwrap();
+    plugin.core_memory.start_session().unwrap();
     assert!(
         plugin
-            .store
-            .legacy_global_context()
+            .core_memory
+            .rendered_context()
             .contains("New preference")
     );
 }
@@ -1670,14 +1684,14 @@ async fn foreground_skills_require_adoption_and_pins_protect_managed_skills() {
         .await
         .unwrap();
     settled(&plugin).await;
-    let skill = plugin.store.list_skills().unwrap().remove(0);
+    let skill = plugin.skills.list_skills().unwrap().remove(0);
     assert!(
         std::fs::read_to_string(&skill.path)
             .unwrap()
             .contains("cargo check")
     );
     let curator = crate::curator::Curator::new(
-        plugin.store.global_skill_root(),
+        plugin.skills.global_skill_root(),
         crate::curator::Config::default(),
     );
     curator.adopt(&skill.name).unwrap();
@@ -1724,7 +1738,7 @@ fn memory_budget_counts_unicode_characters_and_replacement_uses_a_unique_substri
     );
     assert!(
         plugin
-            .store
+            .core_memory
             .add(
                 MemoryTarget::Memory,
                 "😀😀😀😀😀",
@@ -1735,17 +1749,20 @@ fn memory_budget_counts_unicode_characters_and_replacement_uses_a_unique_substri
     );
     assert!(
         plugin
-            .store
+            .core_memory
             .replace(MemoryTarget::Memory, "😀", "甲\n乙")
             .unwrap()
             .success
     );
     assert!(
         plugin
-            .store
+            .core_memory
             .replace(MemoryTarget::Memory, "甲", "丙")
             .unwrap()
             .success
     );
-    assert_eq!(plugin.store.entries(MemoryTarget::Memory).unwrap(), ["丙"]);
+    assert_eq!(
+        plugin.core_memory.entries(MemoryTarget::Memory).unwrap(),
+        ["丙"]
+    );
 }

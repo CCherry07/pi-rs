@@ -139,13 +139,15 @@ test("completion descriptors and supported theme actions retain their native sem
   host.mount({ id: "value", type: "editor", completions });
   await tick();
   assert.deepEqual(app.frames.at(-1)!.regions[0]!.root, { id: "value", type: "editor", initialValue: "", placeholder: "", height: 6, completions });
-  host.setTheme("dark");
+  assert.deepEqual(host.setTheme("dark"), { success: true });
   assert.deepEqual(app.actions.at(-1), {
     type: "uiCommand",
     owner: host.owner,
     command: { channel: "product", command: { type: "theme", name: "dark" } },
   });
-  assert.throws(() => Reflect.apply(host.setTheme, host, ["unknown"]), /Unknown UI theme/);
+  const badTheme = host.setTheme("unknown");
+  assert.equal(badTheme.success, false);
+  assert.match(badTheme.error ?? "", /Unknown UI theme/);
   host.retire();
 });
 
@@ -424,4 +426,108 @@ test("unsupported RPC surfaces leave semantic dialogs and notifications availabl
   ]);
   assert.equal(app.calls.length, 1);
   app.ui.retire();
+});
+
+test("setWorkingIndicator customizes static, hidden, and reset working indicator states", async () => {
+  const host = new ExtensionUI();
+  const app = frontend();
+  host.bind(app.client);
+  app.refresh({ isRunning: true });
+
+  host.setWorkingMessage("Thinking hard...");
+  host.setWorkingIndicator({ frames: ["●"] });
+  await tick();
+  const staticWorking = app.frames.at(-1)?.regions.find(r => r.id === "_working");
+  assert.ok(staticWorking);
+  assert.equal(staticWorking.root.type, "custom");
+  if (staticWorking.root.type === "custom") {
+    assert.deepEqual(staticWorking.root.lines, ["● Thinking hard..."]);
+  }
+
+  host.setWorkingIndicator({ frames: [] });
+  await tick();
+  const hiddenWorking = app.frames.at(-1)?.regions.find(r => r.id === "_working");
+  assert.ok(hiddenWorking);
+  assert.deepEqual(hiddenWorking.root, { id: "working", type: "text", text: "Thinking hard...", tone: "muted" });
+
+  host.setWorkingIndicator(undefined);
+  await tick();
+  const defaultWorking = app.frames.at(-1)?.regions.find(r => r.id === "_working");
+  assert.ok(defaultWorking);
+  assert.deepEqual(defaultWorking.root, { id: "working", type: "progress", text: "Thinking hard..." });
+  host.retire();
+});
+
+test("getAllThemes, getTheme, setTheme, and addAutocompleteProvider work in interactive UI", async () => {
+  const { mkdtempSync, mkdirSync, rmSync, writeFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { CustomEditor } = await import("../src/custom-editor.js");
+
+  const dir = mkdtempSync(join(tmpdir(), "pi-ui-theme-ac-"));
+  try {
+    const themeDir = join(dir, "themes");
+    mkdirSync(themeDir, { recursive: true });
+    const themeFile = join(themeDir, "ocean-glow.json");
+    writeFileSync(
+      themeFile,
+      JSON.stringify({
+        name: "ocean-glow",
+        vars: { glow: "#12abef" },
+        colors: { accent: "glow", border: "#445566" },
+      }),
+    );
+
+    const host = new ExtensionUI({ agentDir: dir, cwd: dir, projectTrusted: true });
+    const app = frontend();
+    host.bind(app.client);
+
+    const all = host.getAllThemes();
+    assert.ok(all.some(t => t.name === "dark" && t.path === undefined));
+    assert.ok(all.some(t => t.name === "ocean-glow" && t.path === themeFile));
+
+    const loaded = host.getTheme("ocean-glow");
+    assert.ok(loaded);
+    assert.equal(loaded.name, "ocean-glow");
+    assert.ok(loaded.fg("accent", "hi").includes("18;171;239"));
+
+    assert.deepEqual(host.setTheme("ocean-glow"), { success: true });
+    assert.equal(host.theme.name, "ocean-glow");
+    assert.deepEqual(app.actions.at(-1), {
+      type: "uiCommand",
+      owner: host.owner,
+      command: { channel: "product", command: { type: "theme", name: "ocean-glow" } },
+    });
+
+    const appliedProviders: unknown[] = [];
+    host.addAutocompleteProvider(base => ({
+      getSuggestions(lines, cursorLine, cursorCol, options) {
+        return base.getSuggestions(lines, cursorLine, cursorCol, options);
+      },
+      applyCompletion(lines, cursorLine, cursorCol, item, prefix) {
+        return base.applyCompletion(lines, cursorLine, cursorCol, item, prefix);
+      },
+    }));
+    host.setEditorComponent((tui, theme, kb) => {
+      const editor = new CustomEditor(tui as never, theme, kb);
+      const origSet = editor.setAutocompleteProvider.bind(editor);
+      editor.setAutocompleteProvider = provider => {
+        appliedProviders.push(provider);
+        origSet(provider);
+      };
+      return editor;
+    });
+    assert.equal(appliedProviders.length, 1);
+
+    host.addAutocompleteProvider(base => ({
+      getSuggestions: (lines, cursorLine, cursorCol, options) =>
+        base.getSuggestions(lines, cursorLine, cursorCol, options),
+      applyCompletion: (lines, cursorLine, cursorCol, item, prefix) =>
+        base.applyCompletion(lines, cursorLine, cursorCol, item, prefix),
+    }));
+    assert.equal(appliedProviders.length, 2, "addAutocompleteProvider should immediately update mounted editor");
+    host.retire();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

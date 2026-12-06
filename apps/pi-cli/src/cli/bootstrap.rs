@@ -119,7 +119,10 @@ pub(crate) fn resolve_app_config(cli: &Cli) -> Result<AppConfig, String> {
         || std::env::var("PI_OFFLINE").is_ok_and(|value| {
             value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("yes")
         });
+    config.discover_skills = !cli.no_skills;
     config.set_skill_paths(cli.skills.iter().cloned());
+    config.discover_prompt_templates = !cli.no_prompt_templates;
+    config.set_prompt_paths(cli.prompt_templates.iter().cloned());
     Ok(config)
 }
 
@@ -684,6 +687,68 @@ mod tests {
         assert_eq!(
             impl_id_cfg.session_path.parent(),
             Some(agent_dir.join("sessions/--workspace-impl--").as_path())
+        );
+    }
+
+    #[test]
+    fn prompt_template_cli_flags_wire_into_app_config() {
+        let root = tempfile::tempdir().unwrap();
+        let root_canonical = fs::canonicalize(root.path()).unwrap();
+        let agent_dir = root_canonical.join("agent");
+        let project_dir = root_canonical.join("project");
+        fs::create_dir_all(&agent_dir).unwrap();
+        fs::create_dir_all(&project_dir).unwrap();
+
+        let parsed = cli(&[
+            "--agent-dir",
+            agent_dir.to_str().unwrap(),
+            "--cwd",
+            project_dir.to_str().unwrap(),
+            "-np",
+            "--prompt-template",
+            "prompts/custom.md",
+            "--prompt-template",
+            "extra-prompts",
+        ]);
+        let config = resolve_app_config(&parsed).unwrap();
+        assert!(!config.discover_prompt_templates);
+        assert_eq!(
+            config.explicit_prompt_paths,
+            vec![
+                project_dir.join("prompts/custom.md"),
+                project_dir.join("extra-prompts"),
+            ]
+        );
+    }
+
+    #[test]
+    fn skill_cli_flags_wire_into_app_config() {
+        let root = tempfile::tempdir().unwrap();
+        let root_canonical = fs::canonicalize(root.path()).unwrap();
+        let agent_dir = root_canonical.join("agent");
+        let project_dir = root_canonical.join("project");
+        fs::create_dir_all(&agent_dir).unwrap();
+        fs::create_dir_all(&project_dir).unwrap();
+
+        let parsed = cli(&[
+            "--agent-dir",
+            agent_dir.to_str().unwrap(),
+            "--cwd",
+            project_dir.to_str().unwrap(),
+            "-ns",
+            "--skill",
+            "skills/custom/SKILL.md",
+            "--skill",
+            "extra-skills",
+        ]);
+        let config = resolve_app_config(&parsed).unwrap();
+        assert!(!config.discover_skills);
+        assert_eq!(
+            config.explicit_skill_paths,
+            vec![
+                project_dir.join("skills/custom/SKILL.md"),
+                project_dir.join("extra-skills"),
+            ]
         );
     }
 }

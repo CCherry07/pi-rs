@@ -7,7 +7,7 @@ use pi_plugin::{
     ToolResultPatch,
 };
 
-use crate::execution::{HermesRunLease, HermesRunState, HermesRuns};
+use super::execution::{HermesRunKind, HermesRunLease, HermesRunState, HermesRuns};
 use crate::parse_json;
 
 pub(crate) struct HermesReviewPlugin {
@@ -19,11 +19,10 @@ pub(crate) struct HermesReviewPlugin {
 impl HermesReviewPlugin {
     pub(crate) fn for_curator(
         runs: Arc<HermesRuns>,
-        target: crate::curator::scope::Target,
+        target: crate::skills::curator::scope::Target,
         dry_run: bool,
     ) -> Self {
-        let mut state =
-            HermesRunState::with_kind(crate::execution::HermesRunKind::Curator { dry_run });
+        let mut state = HermesRunState::with_kind(HermesRunKind::Curator { dry_run });
         state.curator_target = Some(target);
         Self {
             runs,
@@ -33,10 +32,10 @@ impl HermesReviewPlugin {
     }
 
     pub(crate) fn new(runs: Arc<HermesRuns>) -> Self {
-        Self::with_kind(runs, crate::execution::HermesRunKind::Review)
+        Self::with_kind(runs, HermesRunKind::Review)
     }
 
-    pub(crate) fn with_kind(runs: Arc<HermesRuns>, kind: crate::execution::HermesRunKind) -> Self {
+    pub(crate) fn with_kind(runs: Arc<HermesRuns>, kind: HermesRunKind) -> Self {
         Self {
             runs,
             state: Arc::new(HermesRunState::with_kind(kind)),

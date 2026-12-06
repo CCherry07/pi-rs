@@ -119,6 +119,30 @@ pub struct EphemeralCompactionOptions {
     pub retained_tail_messages: usize,
     pub retained_tail_tokens: u64,
     pub max_summary_tokens: u64,
+    /// Optional caller-supplied summarization instructions overriding the
+    /// runtime's default factual handoff prompt (e.g. structured section template).
+    pub summary_instructions: Option<String>,
+    /// Consecutive ineffective or failed compaction attempts before stopping
+    /// further summary calls in this ephemeral run (default: 2).
+    pub max_ineffective_attempts: u8,
+    /// When true, summary API or incomplete-summary errors retain the original
+    /// uncompacted context and continue the ephemeral run instead of failing it.
+    pub fail_open_on_summary_error: bool,
+}
+
+impl Default for EphemeralCompactionOptions {
+    fn default() -> Self {
+        Self {
+            threshold_tokens: 64_000,
+            retained_head_messages: 2,
+            retained_tail_messages: 8,
+            retained_tail_tokens: 10_000,
+            max_summary_tokens: 4_000,
+            summary_instructions: None,
+            max_ineffective_attempts: 2,
+            fail_open_on_summary_error: false,
+        }
+    }
 }
 
 /// One bounded, in-memory tool loop using the calling generation's providers.

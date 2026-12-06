@@ -4,11 +4,12 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use ratatui::style::Color;
+use ratatui::style::{Color, Modifier};
 use ratatui::text::Line;
 use ratatui::widgets::{Paragraph, Wrap};
 
 use super::App;
+use super::state::ToolGroupTransitionKind;
 use super::terminal::TerminalAppearance;
 use super::transcript::{ToolState, TranscriptItem};
 use super::view::{
@@ -164,6 +165,7 @@ pub(in crate::tui) struct TranscriptLayoutEntry {
     show_startup_header: bool,
     show_working_placeholder: bool,
     working_activity_stamp: u64,
+    tool_group_transition_revision: u64,
     items: Vec<CachedTranscriptItemRender>,
     working_block: Option<CachedTranscriptBlock>,
     pub(in crate::tui) layout: Arc<CachedTranscriptLayout>,
@@ -514,6 +516,79 @@ fn render_tool_group_block(
     }
 }
 
+fn render_transitioning_children_block(
+    entries: &[CachedTranscriptItemRender],
+    visible_permille: u16,
+    deduct_lines: usize,
+    width: u16,
+) -> Option<CachedTranscriptBlock> {
+    if visible_permille == 0 {
+        return None;
+    }
+    let mut combined_lines: Vec<Line<'static>> = Vec::new();
+    let mut combined_links: Vec<crate::markdown::RenderedLink> = Vec::new();
+    let mut combined_images: Vec<crate::markdown::RenderedImage> = Vec::new();
+
+    for entry in entries {
+        let Some(block) = &entry.block else {
+            continue;
+        };
+        if !combined_lines.is_empty() {
+            combined_lines.push(Line::default());
+        }
+        let line_offset = combined_lines.len();
+        combined_lines.extend(block.lines.iter().cloned());
+        for link in block.links.iter() {
+            let mut shifted = link.clone();
+            shifted.line = shifted.line.saturating_add(line_offset);
+            combined_links.push(shifted);
+        }
+        for image in block.images.iter() {
+            let mut shifted = image.clone();
+            shifted.line = shifted.line.saturating_add(line_offset);
+            combined_images.push(shifted);
+        }
+    }
+
+    let total_lines = combined_lines.len();
+    let max_budget = total_lines.saturating_sub(deduct_lines);
+    if max_budget == 0 {
+        return None;
+    }
+    let keep_lines = if visible_permille >= 1000 {
+        max_budget
+    } else {
+        (((max_budget as u64) * u64::from(visible_permille)).div_ceil(1000) as usize)
+            .clamp(1, max_budget)
+    };
+    combined_lines.truncate(keep_lines);
+    if keep_lines < total_lines
+        && let Some(edge) = combined_lines.last_mut()
+    {
+        for span in &mut edge.spans {
+            span.style = span.style.add_modifier(Modifier::DIM);
+        }
+    }
+    combined_links.retain(|link| link.line < keep_lines);
+    combined_images.retain(|image| image.line < keep_lines);
+
+    let (height, background_spans) =
+        measure_wrapped_lines_and_backgrounds(&combined_lines, width.max(1));
+    Some(CachedTranscriptBlock {
+        transcript_index: None,
+        extension_index: None,
+        tool_group_key: None,
+        lines: Arc::new(combined_lines),
+        links: Arc::new(combined_links),
+        images: Arc::new(combined_images),
+        is_prompt_boundary: false,
+        working: false,
+        start: 0,
+        height,
+        background_spans: Arc::new(background_spans),
+    })
+}
+
 fn assemble_transcript_layout(
     app: &App,
     width: u16,
@@ -556,11 +631,91 @@ fn assemble_transcript_layout(
                 j += 1;
             }
             if j - i >= 2 {
-                let run: Vec<&CachedTranscriptItemRender> = items[i..j].iter().collect();
+                let run_len = j - i;
                 let group_key = match &items[i].source {
                     TranscriptItem::Tool { id, .. } => id.as_str().to_string(),
                     _ => i.to_string(),
                 };
+                if let Some(transition) = app.tool_group_transitions.get(&group_key).copied() {
+                    match transition.kind {
+                        ToolGroupTransitionKind::HoldingToFold => {
+                            let settled = transition.settled_prefix.min(run_len.saturating_sub(1));
+                            if settled >= 2 {
+                                let settled_run: Vec<&CachedTranscriptItemRender> =
+                                    items[i..i + settled].iter().collect();
+                                let summary_block = render_tool_group_block(
+                                    app,
+                                    &settled_run,
+                                    group_key,
+                                    false,
+                                    width,
+                                    appearance,
+                                );
+                                push_positioned(&mut blocks, &mut next_start, &summary_block);
+                            }
+                            let visible_start = if settled >= 2 { i + settled } else { i };
+                            for entry in &items[visible_start..j] {
+                                if let Some(block) = &entry.block {
+                                    push_positioned(&mut blocks, &mut next_start, block);
+                                }
+                            }
+                        }
+                        ToolGroupTransitionKind::Collapsing => {
+                            let settled = transition.settled_prefix.min(run_len.saturating_sub(1));
+                            let header_run: Vec<&CachedTranscriptItemRender> = if settled >= 2 {
+                                items[i..i + settled].iter().collect()
+                            } else {
+                                items[i..j].iter().collect()
+                            };
+                            let header_expanded = settled < 2 && transition.visible_permille > 0;
+                            let summary_block = render_tool_group_block(
+                                app,
+                                &header_run,
+                                group_key,
+                                header_expanded,
+                                width,
+                                appearance,
+                            );
+                            let header_height = summary_block.height;
+                            push_positioned(&mut blocks, &mut next_start, &summary_block);
+                            let anim_start = if settled >= 2 { i + settled } else { i };
+                            // Deduct the newly inserted header + gap when transitioning from an
+                            // unheaded hold state so frame 1 never bounces upward before shrinking.
+                            let deduct_lines = if !transition.from_headed && settled < 2 {
+                                header_height.saturating_add(1)
+                            } else {
+                                0
+                            };
+                            if let Some(slice_block) = render_transitioning_children_block(
+                                &items[anim_start..j],
+                                transition.visible_permille,
+                                deduct_lines,
+                                width,
+                            ) {
+                                push_positioned(&mut blocks, &mut next_start, &slice_block);
+                            }
+                        }
+                        ToolGroupTransitionKind::Expanding => {
+                            let run: Vec<&CachedTranscriptItemRender> =
+                                items[i..j].iter().collect();
+                            let summary_block = render_tool_group_block(
+                                app, &run, group_key, true, width, appearance,
+                            );
+                            push_positioned(&mut blocks, &mut next_start, &summary_block);
+                            if let Some(slice_block) = render_transitioning_children_block(
+                                &items[i..j],
+                                transition.visible_permille,
+                                0,
+                                width,
+                            ) {
+                                push_positioned(&mut blocks, &mut next_start, &slice_block);
+                            }
+                        }
+                    }
+                    i = j;
+                    continue;
+                }
+                let run: Vec<&CachedTranscriptItemRender> = items[i..j].iter().collect();
                 let expanded = app.expanded_tool_groups.contains(&group_key);
                 let summary_block =
                     render_tool_group_block(app, &run, group_key, expanded, width, appearance);
@@ -644,6 +799,7 @@ pub(in crate::tui) fn cached_transcript_layout(
             if entry.show_startup_header == show_startup_header
                 && entry.show_working_placeholder == show_working_placeholder
                 && entry.working_activity_stamp == working_activity_stamp
+                && entry.tool_group_transition_revision == app.tool_group_transition_revision
                 && entry.layout.startup_height == startup_height
                 && entry.items.len() == app.transcript.len()
                 && entry
@@ -721,6 +877,7 @@ pub(in crate::tui) fn cached_transcript_layout(
             entry.show_startup_header = show_startup_header;
             entry.show_working_placeholder = show_working_placeholder;
             entry.working_activity_stamp = working_activity_stamp;
+            entry.tool_group_transition_revision = app.tool_group_transition_revision;
             entry.layout = assemble_transcript_layout(
                 app,
                 width,
@@ -788,6 +945,7 @@ pub(in crate::tui) fn cached_transcript_layout(
         show_startup_header,
         show_working_placeholder,
         working_activity_stamp,
+        tool_group_transition_revision: app.tool_group_transition_revision,
         items,
         working_block,
         layout: Arc::clone(&layout),

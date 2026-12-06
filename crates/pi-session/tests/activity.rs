@@ -644,3 +644,175 @@ async fn abort_during_preparation_does_not_start_a_provider_run() {
             .is_empty()
     );
 }
+
+struct CrossSourceCommandPlugin {
+    ext_invocations: Arc<AtomicUsize>,
+    rewrite_trigger: bool,
+}
+
+struct TestSourceCommand {
+    name: &'static str,
+    source: pi_plugin::CommandSource,
+    outcome: pi_plugin::CommandOutcome,
+    invocations: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl pi_plugin::Command for TestSourceCommand {
+    fn spec(&self) -> pi_plugin::CommandSpec {
+        pi_plugin::CommandSpec {
+            name: self.name.to_string(),
+            description: format!("{:?} {}", self.source, self.name),
+            argument_hint: None,
+        }
+    }
+
+    fn metadata(&self) -> Option<pi_plugin::CommandMetadata> {
+        Some(pi_plugin::CommandMetadata {
+            source: self.source,
+            source_info: pi_plugin::CommandSourceInfo {
+                path: format!("/{}", self.name),
+                source: "local".to_string(),
+                scope: pi_plugin::CommandSourceScope::User,
+                origin: pi_plugin::CommandSourceOrigin::TopLevel,
+                base_dir: None,
+                changelog_path: None,
+            },
+        })
+    }
+
+    async fn execute(
+        &self,
+        _context: pi_plugin::CommandContext,
+        arguments: String,
+    ) -> Result<pi_plugin::CommandOutcome, pi_plugin::CommandError> {
+        self.invocations.fetch_add(1, Ordering::SeqCst);
+        Ok(match &self.outcome {
+            pi_plugin::CommandOutcome::Handled => pi_plugin::CommandOutcome::Handled,
+            pi_plugin::CommandOutcome::TransformInput(prefix) => {
+                pi_plugin::CommandOutcome::TransformInput(format!("{prefix}:{arguments}"))
+            }
+        })
+    }
+}
+
+#[pi_plugin::plugin]
+impl Plugin for CrossSourceCommandPlugin {
+    fn id(&self) -> PluginId {
+        PluginId::new("cross-source-commands")
+    }
+
+    fn register(&self, context: &mut pi_plugin::RegisterContext<'_>) -> pi_plugin::Result<()> {
+        // Register Prompt BEFORE Extension under the same name to verify order independence.
+        context.register_command(Arc::new(TestSourceCommand {
+            name: "review",
+            source: pi_plugin::CommandSource::Prompt,
+            outcome: pi_plugin::CommandOutcome::TransformInput("prompt-review".into()),
+            invocations: Arc::new(AtomicUsize::new(0)),
+        }))?;
+        context.register_command(Arc::new(TestSourceCommand {
+            name: "review",
+            source: pi_plugin::CommandSource::Extension,
+            outcome: pi_plugin::CommandOutcome::Handled,
+            invocations: Arc::clone(&self.ext_invocations),
+        }))?;
+        context.register_command(Arc::new(TestSourceCommand {
+            name: "brief",
+            source: pi_plugin::CommandSource::Prompt,
+            outcome: pi_plugin::CommandOutcome::TransformInput("expanded-brief".into()),
+            invocations: Arc::new(AtomicUsize::new(0)),
+        }))?;
+        Ok(())
+    }
+
+    async fn input(
+        &self,
+        _context: InputContext,
+        event: InputEvent,
+    ) -> Result<InputPatch, PluginError> {
+        if self.rewrite_trigger && event.text == "rewrite-me" {
+            return Ok(InputPatch::Transform {
+                text: "/brief topic".to_string(),
+                images: event.images,
+            });
+        }
+        Ok(InputPatch::Continue)
+    }
+}
+
+#[tokio::test]
+async fn cross_source_extension_and_prompt_commands_follow_pi_precedence() {
+    let directory = tempfile::tempdir().unwrap();
+    let ext_invocations = Arc::new(AtomicUsize::new(0));
+    let provider = ScriptedProviderPlugin::scripted([
+        ScriptedTurn::Text("first".into()),
+        ScriptedTurn::Text("second".into()),
+    ]);
+    let requests = provider.provider();
+    let (_manager, session) = session(
+        &directory.path().join("session.jsonl"),
+        provider,
+        CrossSourceCommandPlugin {
+            ext_invocations: Arc::clone(&ext_invocations),
+            rewrite_trigger: true,
+        },
+    )
+    .await;
+
+    // 1. Both Extension and Prompt commands are present in catalog.
+    let catalog = session.catalog().command_catalog();
+    assert!(catalog.iter().any(
+        |e| e.spec.name == "review" && e.metadata.source == pi_plugin::CommandSource::Extension
+    ));
+    assert!(
+        catalog
+            .iter()
+            .any(|e| e.spec.name == "review"
+                && e.metadata.source == pi_plugin::CommandSource::Prompt)
+    );
+
+    // 2. prompt("/review") hits Extension command and does not invoke provider or prompt template.
+    assert!(matches!(
+        session.prompt("/review").await.unwrap(),
+        PromptOutcome::Handled
+    ));
+    assert_eq!(ext_invocations.load(Ordering::SeqCst), 1);
+    assert!(requests.requests().is_empty());
+
+    // 3. queue_user_input("/review") rejects queueing because an Extension command shares the name.
+    let err = session
+        .queue_user_input("/review", pi_plugin::InputStreamingBehavior::Steer)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("cannot be queued"));
+
+    // 4. Input hook transforming text into "/brief topic" expands the Prompt template afterwards.
+    session.prompt("rewrite-me").await.unwrap();
+    let first_user = requests.requests()[0]
+        .messages
+        .iter()
+        .find_map(|m| match m {
+            Message::User(u) => Some(
+                u.content
+                    .iter()
+                    .filter_map(|b| match b {
+                        pi_core::ContentBlock::Text(t) => Some(t.text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join(""),
+            ),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(first_user, "expanded-brief:topic");
+
+    // 5. Pure Prompt template can be queued via queue_user_input and expands before queueing.
+    let queued = session
+        .queue_user_input("/brief queued", pi_plugin::InputStreamingBehavior::FollowUp)
+        .await
+        .unwrap();
+    assert!(matches!(queued, PromptOutcome::Queued { .. }));
+    let snapshot = session.clear_queue().unwrap();
+    assert_eq!(snapshot.follow_up, vec!["expanded-brief:queued"]);
+}

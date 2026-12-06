@@ -438,6 +438,7 @@ fn compaction_request() -> EphemeralSessionRequest {
         retained_tail_messages: 1,
         retained_tail_tokens: 200,
         max_summary_tokens: 2_000,
+        ..pi_plugin::EphemeralCompactionOptions::default()
     });
     input
 }
@@ -975,4 +976,47 @@ async fn registered_auth_adapter_and_request_time_credentials_are_reused() {
         );
     }
     assert_eq!(provider.inner.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn fail_open_compaction_retains_context_and_uses_custom_summary_instructions() {
+    let scripted = ScriptedProviderPlugin::scripted([
+        review_tool_call(),
+        ScriptedTurn::Error("transient summary outage".into()),
+        ScriptedTurn::Text("Review still completed without compaction.".into()),
+    ]);
+    let provider = scripted.provider();
+    let history = long_history();
+    let runtime = PiRuntime::builder()
+        .provider(scripted)
+        .agent_options(AgentOptions {
+            messages: history.clone(),
+            system_prompt: "Base instructions".into(),
+            ..AgentOptions::default()
+        })
+        .build()
+        .unwrap();
+    let mut input = compaction_request();
+    if let Some(opts) = input.compaction.as_mut() {
+        opts.summary_instructions = Some("Custom template:\n## Goal\n## Progress".to_string());
+        opts.fail_open_on_summary_error = true;
+        opts.max_ineffective_attempts = 1;
+    }
+
+    let outcome = runtime
+        .run_ephemeral(input, AbortHandle::new().1)
+        .await
+        .unwrap();
+    assert_eq!(outcome.status, EphemeralSessionStatus::Completed);
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 3);
+    // Second request is the summary call using our custom instructions
+    assert_eq!(
+        requests[1].system_prompt,
+        "Custom template:\n## Goal\n## Progress"
+    );
+    // Third request retained full uncompacted history after fail-open error
+    assert!(requests[2].messages.len() > history.len());
+    assert_balanced(&requests[2].messages);
+    assert_eq!(outcome.api_calls, 3);
 }

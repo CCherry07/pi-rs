@@ -1,7 +1,8 @@
 //! Autonomous skill writes have provenance and read-before-write checks.
-use crate::curator::metadata::{self, Metadata};
-use crate::execution::HermesRunKind;
-use crate::{execution::ReviewObservations, parse_json, raw_json, store::HermesMemoryStore};
+use super::curator::metadata::{self, Metadata};
+use super::{SkillDocument, SkillLibraryStore, SkillScope, validate_curated_document};
+use crate::review::execution::{HermesRunKind, ReviewObservations};
+use crate::{parse_json, raw_json};
 use pi_core::ToolResult;
 use pi_plugin::{ToolContext, ToolError};
 use pi_utils::frontmatter::{FrontmatterStatus, parse_frontmatter};
@@ -40,11 +41,11 @@ struct ImportedSkillFrontmatter {
 }
 
 fn resolve_skill(
-    store: &HermesMemoryStore,
-    target: Option<&crate::curator::scope::Target>,
+    store: &SkillLibraryStore,
+    target: Option<&super::curator::scope::Target>,
     id: &str,
-) -> Option<crate::skills::SkillDocument> {
-    let matches_scope = |d: &crate::skills::SkillDocument| {
+) -> Option<SkillDocument> {
+    let matches_scope = |d: &SkillDocument| {
         target.is_none_or(|t| {
             d.scope == t.scope && d.path.parent().and_then(Path::parent) == Some(t.root.as_path())
         })
@@ -60,10 +61,10 @@ fn resolve_skill(
 
 pub(crate) fn execute(
     context: &ToolContext,
-    store: &HermesMemoryStore,
+    store: &SkillLibraryStore,
     review: Option<&ReviewObservations>,
     kind: HermesRunKind,
-    target: Option<&crate::curator::scope::Target>,
+    target: Option<&super::curator::scope::Target>,
     input: &Value,
     normal: impl FnOnce(&Value) -> Result<ToolResult, ToolError>,
 ) -> Result<ToolResult, ToolError> {
@@ -93,9 +94,9 @@ pub(crate) fn execute(
     let document = resolve();
     let scope = document.as_ref().map(|d| d.scope).unwrap_or_else(|| {
         if input.get("scope").and_then(Value::as_str) == Some("project") {
-            crate::skills::SkillScope::Project
+            SkillScope::Project
         } else {
-            target.map_or(crate::skills::SkillScope::Global, |t| t.scope)
+            target.map_or(SkillScope::Global, |t| t.scope)
         }
     });
     if let Some(target) = target {
@@ -218,10 +219,10 @@ pub(crate) fn execute(
 
 fn execute_inner(
     context: &ToolContext,
-    store: &HermesMemoryStore,
+    store: &SkillLibraryStore,
     review: Option<&ReviewObservations>,
     kind: HermesRunKind,
-    target: Option<&crate::curator::scope::Target>,
+    target: Option<&super::curator::scope::Target>,
     input: &Value,
     normal: impl FnOnce(&Value) -> Result<ToolResult, ToolError>,
 ) -> Result<ToolResult, ToolError> {
@@ -312,7 +313,7 @@ fn execute_inner(
                     return Ok(error("Use edit or patch for SKILL.md."));
                 }
                 let content = input.get("content").and_then(Value::as_str).unwrap_or("");
-                crate::content_scanner::scan_content(content).map_err(ToolError::Execution)?;
+                crate::security::scan_content(content).map_err(ToolError::Execution)?;
                 fs::create_dir_all(target.parent().expect("validated skill target")).map_err(io)?;
                 atomic(&target, content.as_bytes())?;
                 return Ok(changed("Skill supporting file written"));
@@ -331,9 +332,9 @@ fn execute_inner(
                     return Ok(error("old_string must match exactly once."));
                 }
                 let updated = content.replacen(old, new, 1);
-                crate::content_scanner::scan_content(&updated).map_err(ToolError::Execution)?;
+                crate::security::scan_content(&updated).map_err(ToolError::Execution)?;
                 if target == document.path {
-                    crate::skills::validate_curated_document(&document.name, &updated)
+                    validate_curated_document(&document.name, &updated)
                         .map_err(ToolError::Execution)?;
                 }
                 atomic(&target, updated.as_bytes())?;
@@ -390,7 +391,7 @@ fn execute_inner(
                     .skill_root(document.scope)
                     .map_err(|e| ToolError::Execution(e.to_string()))?;
                 let _store_lock = metadata::lock(&root, ".skill-store.lock", true).map_err(io)?;
-                let curator = crate::curator::Curator::new(root, crate::curator::Config::default());
+                let curator = super::curator::Curator::new(root, super::curator::Config::default());
                 let archive_id = curator
                     .archive_locked(&document.name, "consolidation", Some(absorbed))
                     .map_err(io)?;
@@ -490,7 +491,7 @@ fn supporting_target(path: &Path, input: &Value) -> Result<std::path::PathBuf, T
 fn has_read(
     context: &ToolContext,
     review: &ReviewObservations,
-    document: &crate::skills::SkillDocument,
+    document: &SkillDocument,
     target: &Path,
 ) -> bool {
     review.has_read(|name, args| {

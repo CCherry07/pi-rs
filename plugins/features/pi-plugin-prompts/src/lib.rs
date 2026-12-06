@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+mod patterns;
+
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -12,7 +14,83 @@ use pi_plugin::{
 use pi_utils::{frontmatter::parse_frontmatter, path::absolute_from_current_dir as absolute};
 use serde::{Deserialize, Serialize};
 
+pub use patterns::{has_glob_pattern, is_override_pattern, is_pattern, split_patterns};
+use patterns::{is_enabled_by_overrides, is_enabled_by_patterns, normalize_lexical};
+
 const CONFIG_DIR_NAME: &str = ".pi";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptOverridePatterns {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_base: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub project_patterns: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_base: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub user_patterns: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptPathEntry {
+    pub path: PathBuf,
+    pub kind: PromptTemplateSourceKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_info: Option<pi_plugin::CommandSourceInfo>,
+    #[serde(default)]
+    pub report_missing: bool,
+    #[serde(default)]
+    pub recursive: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub patterns: Vec<String>,
+    #[serde(default)]
+    pub overrides_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern_base_dir: Option<PathBuf>,
+}
+
+impl PromptPathEntry {
+    pub fn new(path: impl Into<PathBuf>, kind: PromptTemplateSourceKind) -> Self {
+        Self {
+            path: path.into(),
+            kind,
+            source_info: None,
+            report_missing: false,
+            recursive: false,
+            patterns: Vec::new(),
+            overrides_only: false,
+            pattern_base_dir: None,
+        }
+    }
+
+    pub fn with_source_info(mut self, source_info: pi_plugin::CommandSourceInfo) -> Self {
+        self.source_info = Some(source_info);
+        self
+    }
+
+    pub fn report_missing(mut self, report_missing: bool) -> Self {
+        self.report_missing = report_missing;
+        self
+    }
+
+    pub fn recursive(mut self, recursive: bool) -> Self {
+        self.recursive = recursive;
+        self
+    }
+
+    pub fn with_patterns(mut self, patterns: Vec<String>, base_dir: impl Into<PathBuf>) -> Self {
+        self.patterns = patterns;
+        self.pattern_base_dir = Some(base_dir.into());
+        self
+    }
+
+    pub fn overrides_only(mut self, overrides_only: bool) -> Self {
+        self.overrides_only = overrides_only;
+        self
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -20,6 +98,10 @@ pub struct PromptTemplateLoaderOptions {
     pub cwd: PathBuf,
     pub agent_dir: PathBuf,
     pub additional_paths: Vec<PathBuf>,
+    #[serde(default)]
+    pub sourced_paths: Vec<PromptPathEntry>,
+    #[serde(default)]
+    pub default_override_patterns: PromptOverridePatterns,
     pub include_defaults: bool,
     #[serde(default = "default_project_trusted")]
     pub project_trusted: bool,
@@ -35,6 +117,8 @@ impl PromptTemplateLoaderOptions {
             cwd: cwd.into(),
             agent_dir: agent_dir.into(),
             additional_paths: Vec::new(),
+            sourced_paths: Vec::new(),
+            default_override_patterns: PromptOverridePatterns::default(),
             include_defaults: true,
             project_trusted: true,
         }
@@ -65,6 +149,8 @@ pub struct PromptTemplate {
     pub content: String,
     pub file_path: PathBuf,
     pub source: PromptTemplateSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_info: Option<pi_plugin::CommandSourceInfo>,
 }
 
 impl PromptTemplate {
@@ -84,6 +170,7 @@ impl PromptTemplate {
                 kind: PromptTemplateSourceKind::Additional,
                 root: PathBuf::new(),
             },
+            source_info: None,
         }
     }
 
@@ -91,11 +178,17 @@ impl PromptTemplate {
         self.argument_hint = Some(argument_hint.into());
         self
     }
+
+    pub fn with_source_info(mut self, source_info: pi_plugin::CommandSourceInfo) -> Self {
+        self.source_info = Some(source_info);
+        self
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PromptTemplateDiagnosticCode {
+    MissingPath,
     FileInfoFailed,
     ListFailed,
     ReadFailed,
@@ -110,6 +203,8 @@ pub struct PromptTemplateDiagnostic {
     pub message: String,
     pub path: PathBuf,
     pub source: PromptTemplateSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub winner_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -182,38 +277,75 @@ impl PromptTemplatesPlugin {
     }
 
     pub fn load(options: PromptTemplateLoaderOptions) -> Self {
-        let cwd = absolute(&options.cwd);
-        let agent_dir = absolute(&options.agent_dir);
-        let mut roots = Vec::new();
+        let cwd = normalize_lexical(&absolute(&options.cwd));
+        let agent_dir = normalize_lexical(&absolute(&options.agent_dir));
+        let mut entries = Vec::new();
         if options.include_defaults {
             if options.project_trusted {
-                roots.push((
-                    cwd.join(CONFIG_DIR_NAME).join("prompts"),
-                    PromptTemplateSourceKind::Project,
-                ));
+                let project_base = options
+                    .default_override_patterns
+                    .project_base
+                    .clone()
+                    .unwrap_or_else(|| cwd.join(CONFIG_DIR_NAME));
+                entries.push(
+                    PromptPathEntry::new(
+                        cwd.join(CONFIG_DIR_NAME).join("prompts"),
+                        PromptTemplateSourceKind::Project,
+                    )
+                    .with_patterns(
+                        options.default_override_patterns.project_patterns.clone(),
+                        project_base,
+                    )
+                    .overrides_only(true),
+                );
             }
-            roots.push((agent_dir.join("prompts"), PromptTemplateSourceKind::User));
+            let user_base = options
+                .default_override_patterns
+                .user_base
+                .clone()
+                .unwrap_or_else(|| agent_dir.clone());
+            entries.push(
+                PromptPathEntry::new(agent_dir.join("prompts"), PromptTemplateSourceKind::User)
+                    .with_patterns(
+                        options.default_override_patterns.user_patterns.clone(),
+                        user_base,
+                    )
+                    .overrides_only(true),
+            );
         }
-        roots.extend(options.additional_paths.into_iter().map(|path| {
-            let path = if path.is_absolute() {
-                path
-            } else {
-                cwd.join(path)
-            };
-            (path, PromptTemplateSourceKind::Additional)
+        entries.extend(options.sourced_paths.into_iter().map(|mut entry| {
+            entry.path = resolve_against_cwd(&entry.path, &cwd);
+            if let Some(base) = &entry.pattern_base_dir {
+                entry.pattern_base_dir = Some(resolve_against_cwd(base, &cwd));
+            }
+            entry
+        }));
+        entries.extend(options.additional_paths.into_iter().map(|path| {
+            PromptPathEntry::new(
+                resolve_against_cwd(&path, &cwd),
+                PromptTemplateSourceKind::Additional,
+            )
         }));
 
         let mut templates = Vec::new();
         let mut diagnostics = Vec::new();
         let mut names = HashMap::<String, PathBuf>::new();
-        for (root, kind) in roots {
+        let mut loaded_paths = HashSet::<PathBuf>::new();
+        let mut disabled_auto_paths = HashSet::<PathBuf>::new();
+
+        for entry in entries {
             let source = PromptTemplateSource {
-                kind,
-                root: absolute(&root),
+                kind: entry.kind,
+                root: normalize_lexical(&absolute(&entry.path)),
             };
-            let (loaded, mut loaded_diagnostics) = load_path(&root, &source);
+            let (loaded, mut loaded_diagnostics) =
+                load_entry(&entry, &source, &loaded_paths, &mut disabled_auto_paths);
             diagnostics.append(&mut loaded_diagnostics);
             for template in loaded {
+                let path_key = normalize_lexical(&template.file_path);
+                if !loaded_paths.insert(path_key) {
+                    continue;
+                }
                 if let Some(winner) = names.get(&template.name) {
                     diagnostics.push(PromptTemplateDiagnostic {
                         code: PromptTemplateDiagnosticCode::Collision,
@@ -224,6 +356,7 @@ impl PromptTemplatesPlugin {
                         ),
                         path: template.file_path,
                         source: template.source,
+                        winner_path: Some(winner.clone()),
                     });
                 } else {
                     names.insert(template.name.clone(), template.file_path.clone());
@@ -268,6 +401,12 @@ impl Command for PromptTemplateCommand {
     }
 
     fn metadata(&self) -> Option<pi_plugin::CommandMetadata> {
+        if let Some(source_info) = &self.template.source_info {
+            return Some(pi_plugin::CommandMetadata {
+                source: pi_plugin::CommandSource::Prompt,
+                source_info: source_info.clone(),
+            });
+        }
         let source = &self.template.source;
         let is_inline = self.template.file_path.as_os_str().is_empty();
         Some(pi_plugin::CommandMetadata {
@@ -287,15 +426,8 @@ impl Command for PromptTemplateCommand {
                     }
                 },
                 origin: pi_plugin::CommandSourceOrigin::TopLevel,
-                base_dir: (!source.root.as_os_str().is_empty()).then(|| {
-                    if source.root.is_file() {
-                        source.root.parent().unwrap_or(&source.root)
-                    } else {
-                        &source.root
-                    }
-                    .to_string_lossy()
-                    .into_owned()
-                }),
+                base_dir: (!source.root.as_os_str().is_empty())
+                    .then(|| base_dir_for_root(&source.root)),
                 changelog_path: None,
             },
         })
@@ -331,13 +463,56 @@ impl Plugin for PromptTemplatesPlugin {
     }
 }
 
+fn resolve_against_cwd(path: &Path, cwd: &Path) -> PathBuf {
+    let resolved = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cwd.join(path)
+    };
+    normalize_lexical(&resolved)
+}
+
+fn base_dir_for_root(root: &Path) -> String {
+    if root.is_file() {
+        root.parent().unwrap_or(root)
+    } else {
+        root
+    }
+    .to_string_lossy()
+    .into_owned()
+}
+
 fn load_path(
     path: &Path,
     source: &PromptTemplateSource,
 ) -> (Vec<PromptTemplate>, Vec<PromptTemplateDiagnostic>) {
+    let entry = PromptPathEntry::new(path, source.kind);
+    let loaded_paths = HashSet::new();
+    let mut disabled_auto_paths = HashSet::new();
+    load_entry(&entry, source, &loaded_paths, &mut disabled_auto_paths)
+}
+
+fn load_entry(
+    entry: &PromptPathEntry,
+    source: &PromptTemplateSource,
+    loaded_paths: &HashSet<PathBuf>,
+    disabled_auto_paths: &mut HashSet<PathBuf>,
+) -> (Vec<PromptTemplate>, Vec<PromptTemplateDiagnostic>) {
+    let path = &entry.path;
     let metadata = match std::fs::metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if entry.report_missing {
+                return (
+                    Vec::new(),
+                    vec![diagnostic(
+                        PromptTemplateDiagnosticCode::MissingPath,
+                        "Prompt template path does not exist".to_string(),
+                        path,
+                        source,
+                    )],
+                );
+            }
             return (Vec::new(), Vec::new());
         }
         Err(error) => {
@@ -352,35 +527,86 @@ fn load_path(
             );
         }
     };
+
+    let mut candidates = Vec::new();
+    let mut diagnostics = Vec::new();
     if metadata.is_file() {
         if path.extension().is_none_or(|extension| extension != "md") {
             return (Vec::new(), Vec::new());
         }
-        return match load_template(path, source) {
-            Ok(template) => (vec![template], Vec::new()),
-            Err(diagnostic) => (Vec::new(), vec![diagnostic]),
-        };
-    }
-    if !metadata.is_dir() {
+        candidates.push(normalize_lexical(&absolute(path)));
+    } else if metadata.is_dir() {
+        if entry.recursive {
+            let mut visited_dirs = HashSet::new();
+            collect_markdown_files_recursive(
+                path,
+                source,
+                &mut visited_dirs,
+                &mut candidates,
+                &mut diagnostics,
+            );
+        } else {
+            collect_markdown_files_flat(path, source, &mut candidates, &mut diagnostics);
+        }
+    } else {
         return (Vec::new(), Vec::new());
     }
-    let mut entries = match std::fs::read_dir(path) {
+
+    let default_base = if metadata.is_file() {
+        path.parent().unwrap_or(path)
+    } else {
+        path.as_path()
+    };
+    let pattern_base = entry.pattern_base_dir.as_deref().unwrap_or(default_base);
+
+    let mut templates = Vec::new();
+    for candidate in candidates {
+        if entry.overrides_only && disabled_auto_paths.contains(&candidate) {
+            continue;
+        }
+        if !entry.patterns.is_empty() {
+            let enabled = if entry.overrides_only {
+                is_enabled_by_overrides(&candidate, &entry.patterns, pattern_base)
+            } else {
+                is_enabled_by_patterns(&candidate, &entry.patterns, pattern_base)
+            };
+            if !enabled {
+                if !entry.overrides_only {
+                    disabled_auto_paths.insert(candidate);
+                }
+                continue;
+            }
+        }
+        if loaded_paths.contains(&candidate) {
+            continue;
+        }
+        match load_template_with_source_info(&candidate, source, entry.source_info.as_ref()) {
+            Ok(template) => templates.push(template),
+            Err(diagnostic) => diagnostics.push(diagnostic),
+        }
+    }
+    (templates, diagnostics)
+}
+
+fn collect_markdown_files_flat(
+    dir: &Path,
+    source: &PromptTemplateSource,
+    candidates: &mut Vec<PathBuf>,
+    diagnostics: &mut Vec<PromptTemplateDiagnostic>,
+) {
+    let mut entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries.filter_map(Result::ok).collect::<Vec<_>>(),
         Err(error) => {
-            return (
-                Vec::new(),
-                vec![diagnostic(
-                    PromptTemplateDiagnosticCode::ListFailed,
-                    error.to_string(),
-                    path,
-                    source,
-                )],
-            );
+            diagnostics.push(diagnostic(
+                PromptTemplateDiagnosticCode::ListFailed,
+                error.to_string(),
+                dir,
+                source,
+            ));
+            return;
         }
     };
     entries.sort_by_key(std::fs::DirEntry::file_name);
-    let mut templates = Vec::new();
-    let mut diagnostics = Vec::new();
     for entry in entries {
         let visible_path = entry.path();
         if visible_path
@@ -390,17 +616,77 @@ fn load_path(
         {
             continue;
         }
-        match load_template(&visible_path, source) {
-            Ok(template) => templates.push(template),
-            Err(diagnostic) => diagnostics.push(diagnostic),
-        }
+        candidates.push(normalize_lexical(&absolute(&visible_path)));
     }
-    (templates, diagnostics)
 }
 
+fn collect_markdown_files_recursive(
+    dir: &Path,
+    source: &PromptTemplateSource,
+    visited_dirs: &mut HashSet<PathBuf>,
+    candidates: &mut Vec<PathBuf>,
+    diagnostics: &mut Vec<PromptTemplateDiagnostic>,
+) {
+    let canonical =
+        std::fs::canonicalize(dir).unwrap_or_else(|_| normalize_lexical(&absolute(dir)));
+    if !visited_dirs.insert(canonical) {
+        return;
+    }
+    let mut entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries.filter_map(Result::ok).collect::<Vec<_>>(),
+        Err(error) => {
+            diagnostics.push(diagnostic(
+                PromptTemplateDiagnosticCode::ListFailed,
+                error.to_string(),
+                dir,
+                source,
+            ));
+            return;
+        }
+    };
+    entries.sort_by_key(std::fs::DirEntry::file_name);
+    for entry in entries {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if name.starts_with('.') || name == "node_modules" {
+            continue;
+        }
+        let visible_path = entry.path();
+        let Ok(metadata) = std::fs::metadata(&visible_path) else {
+            continue;
+        };
+        if metadata.is_dir() {
+            collect_markdown_files_recursive(
+                &visible_path,
+                source,
+                visited_dirs,
+                candidates,
+                diagnostics,
+            );
+        } else if metadata.is_file()
+            && visible_path
+                .extension()
+                .is_some_and(|extension| extension == "md")
+        {
+            candidates.push(normalize_lexical(&absolute(&visible_path)));
+        }
+    }
+}
+
+#[cfg(test)]
 fn load_template(
     path: &Path,
     source: &PromptTemplateSource,
+) -> Result<PromptTemplate, PromptTemplateDiagnostic> {
+    load_template_with_source_info(path, source, None)
+}
+
+fn load_template_with_source_info(
+    path: &Path,
+    source: &PromptTemplateSource,
+    source_info_template: Option<&pi_plugin::CommandSourceInfo>,
 ) -> Result<PromptTemplate, PromptTemplateDiagnostic> {
     let raw = std::fs::read_to_string(path).map_err(|error| {
         diagnostic(
@@ -439,13 +725,23 @@ fn load_template(
         .strip_suffix(".md")
         .unwrap_or("prompt")
         .to_string();
+    let file_path = normalize_lexical(&absolute(path));
+    let source_info = source_info_template.map(|info| {
+        let mut info = info.clone();
+        info.path = file_path.to_string_lossy().into_owned();
+        if info.base_dir.is_none() && !source.root.as_os_str().is_empty() {
+            info.base_dir = Some(base_dir_for_root(&source.root));
+        }
+        info
+    });
     Ok(PromptTemplate {
         name,
         description,
         argument_hint,
         content,
-        file_path: absolute(path),
+        file_path,
         source: source.clone(),
+        source_info,
     })
 }
 
@@ -508,8 +804,9 @@ fn diagnostic(
     PromptTemplateDiagnostic {
         code,
         message,
-        path: absolute(path),
+        path: normalize_lexical(&absolute(path)),
         source: source.clone(),
+        winner_path: None,
     }
 }
 
@@ -686,6 +983,8 @@ mod tests {
             cwd: root.to_path_buf(),
             agent_dir: root.join("agent"),
             additional_paths: Vec::new(),
+            sourced_paths: Vec::new(),
+            default_override_patterns: PromptOverridePatterns::default(),
             include_defaults: false,
             project_trusted: true,
         }
@@ -972,6 +1271,7 @@ mod tests {
                 kind: PromptTemplateSourceKind::User,
                 root: "/prompts".into(),
             },
+            source_info: None,
         };
         let runtime = pi_runtime::PiRuntime::builder()
             .provider(ScriptedProviderPlugin::scripted([]))
@@ -1000,6 +1300,7 @@ mod tests {
                 kind: PromptTemplateSourceKind::User,
                 root: "/prompts".into(),
             },
+            source_info: None,
         };
         let runtime = pi_runtime::PiRuntime::builder()
             .provider(ScriptedProviderPlugin::scripted([]))
@@ -1022,5 +1323,192 @@ mod tests {
             .find(|spec| spec.name == "review")
             .unwrap();
         assert_eq!(spec.argument_hint.as_deref(), Some("<file> [focus]"));
+    }
+
+    #[test]
+    fn missing_path_reports_only_when_requested_and_collision_records_winner() {
+        let root = tempfile::tempdir().unwrap();
+        let dir_a = root.path().join("a");
+        let dir_b = root.path().join("b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let winner = dir_a.join("dup.md");
+        let loser = dir_b.join("dup.md");
+        std::fs::write(&winner, "Winner body").unwrap();
+        std::fs::write(&loser, "Loser body").unwrap();
+        let missing_reported = root.path().join("missing-cli.md");
+        let missing_silent = root.path().join("missing-silent.md");
+
+        let mut opts = options(root.path());
+        opts.sourced_paths = vec![
+            PromptPathEntry::new(&dir_a, PromptTemplateSourceKind::Project),
+            PromptPathEntry::new(&dir_b, PromptTemplateSourceKind::User),
+            PromptPathEntry::new(&missing_reported, PromptTemplateSourceKind::Additional)
+                .report_missing(true),
+            PromptPathEntry::new(&missing_silent, PromptTemplateSourceKind::Additional)
+                .report_missing(false),
+        ];
+
+        let plugin = PromptTemplatesPlugin::load(opts);
+        assert_eq!(plugin.templates().len(), 1);
+        assert_eq!(plugin.templates()[0].file_path, winner);
+
+        assert_eq!(plugin.diagnostics().len(), 2);
+        let collision = plugin
+            .diagnostics()
+            .iter()
+            .find(|d| d.code == PromptTemplateDiagnosticCode::Collision)
+            .unwrap();
+        assert_eq!(collision.path, loser);
+        assert_eq!(collision.winner_path.as_deref(), Some(winner.as_path()));
+
+        let missing = plugin
+            .diagnostics()
+            .iter()
+            .find(|d| d.code == PromptTemplateDiagnosticCode::MissingPath)
+            .unwrap();
+        assert_eq!(missing.path, missing_reported);
+        assert_eq!(missing.message, "Prompt template path does not exist");
+        assert_eq!(missing.winner_path, None);
+    }
+
+    #[tokio::test]
+    async fn sourced_entries_propagate_command_source_info_to_runtime_catalog() {
+        let root = tempfile::tempdir().unwrap();
+        let pkg_dir = root.path().join("pkg/prompts");
+        let cli_file = root.path().join("cli.md");
+        std::fs::create_dir_all(&pkg_dir).unwrap();
+        let pkg_file = pkg_dir.join("release.md");
+        std::fs::write(&pkg_file, "---\ndescription: Release flow\n---\nShip $1").unwrap();
+        std::fs::write(&cli_file, "---\ndescription: CLI prompt\n---\nRun $1").unwrap();
+
+        let mut opts = options(root.path());
+        opts.sourced_paths = vec![
+            PromptPathEntry::new(&pkg_file, PromptTemplateSourceKind::User).with_source_info(
+                pi_plugin::CommandSourceInfo {
+                    path: String::new(),
+                    source: "npm:@acme/prompts".to_string(),
+                    scope: pi_plugin::CommandSourceScope::User,
+                    origin: pi_plugin::CommandSourceOrigin::Package,
+                    base_dir: Some(root.path().join("pkg").to_string_lossy().into_owned()),
+                    changelog_path: None,
+                },
+            ),
+            PromptPathEntry::new(&cli_file, PromptTemplateSourceKind::Additional).with_source_info(
+                pi_plugin::CommandSourceInfo {
+                    path: String::new(),
+                    source: "cli".to_string(),
+                    scope: pi_plugin::CommandSourceScope::Temporary,
+                    origin: pi_plugin::CommandSourceOrigin::TopLevel,
+                    base_dir: None,
+                    changelog_path: None,
+                },
+            ),
+        ];
+
+        let runtime = pi_runtime::PiRuntime::builder()
+            .provider(ScriptedProviderPlugin::scripted([]))
+            .plugin(PromptTemplatesPlugin::load(opts))
+            .build()
+            .unwrap();
+
+        let catalog = runtime.command_catalog();
+        let release = catalog.iter().find(|e| e.spec.name == "release").unwrap();
+        assert_eq!(release.metadata.source, pi_plugin::CommandSource::Prompt);
+        assert_eq!(release.metadata.source_info.source, "npm:@acme/prompts");
+        assert_eq!(
+            release.metadata.source_info.scope,
+            pi_plugin::CommandSourceScope::User
+        );
+        assert_eq!(
+            release.metadata.source_info.origin,
+            pi_plugin::CommandSourceOrigin::Package
+        );
+        assert_eq!(
+            release.metadata.source_info.path,
+            pkg_file.to_string_lossy()
+        );
+        assert_eq!(
+            release.metadata.source_info.base_dir.as_deref(),
+            Some(root.path().join("pkg").to_string_lossy().as_ref())
+        );
+
+        let cli = catalog.iter().find(|e| e.spec.name == "cli").unwrap();
+        assert_eq!(cli.metadata.source_info.source, "cli");
+        assert_eq!(
+            cli.metadata.source_info.scope,
+            pi_plugin::CommandSourceScope::Temporary
+        );
+        assert_eq!(
+            cli.metadata.source_info.origin,
+            pi_plugin::CommandSourceOrigin::TopLevel
+        );
+        assert_eq!(cli.metadata.source_info.path, cli_file.to_string_lossy());
+        assert_eq!(
+            cli.metadata.source_info.base_dir.as_deref(),
+            Some(root.path().to_string_lossy().as_ref())
+        );
+    }
+
+    #[test]
+    fn override_patterns_filter_default_and_recursive_settings_entries_without_self_collision() {
+        let root = tempfile::tempdir().unwrap();
+        let project_pi = root.path().join(".pi");
+        let project_prompts = project_pi.join("prompts");
+        let nested_dir = project_pi.join("extra/nested");
+        let user_dir = root.path().join("agent");
+        let user_prompts = user_dir.join("prompts");
+        std::fs::create_dir_all(&project_prompts).unwrap();
+        std::fs::create_dir_all(&nested_dir).unwrap();
+        std::fs::create_dir_all(&user_prompts).unwrap();
+
+        std::fs::write(project_prompts.join("keep.md"), "Keep").unwrap();
+        std::fs::write(project_prompts.join("drop.md"), "Drop").unwrap();
+        std::fs::write(project_prompts.join("force_drop.md"), "Force drop").unwrap();
+        std::fs::write(nested_dir.join("deep.md"), "Deep nested").unwrap();
+        std::fs::write(nested_dir.join("skip.md"), "Skip nested").unwrap();
+        std::fs::write(user_prompts.join("global_keep.md"), "Global keep").unwrap();
+        std::fs::write(user_prompts.join("global_skip.md"), "Global skip").unwrap();
+
+        // Project settings: exclude all prompts/*.md, re-include keep & force_drop, then force-exclude force_drop;
+        // plus recursive extra/ excluding skip.md by basename.
+        let project_patterns = vec![
+            "!prompts/*.md".to_string(),
+            "+prompts/keep.md".to_string(),
+            "+prompts/force_drop.md".to_string(),
+            "-prompts/force_drop.md".to_string(),
+            "!skip.md".to_string(),
+        ];
+        let user_patterns = vec!["-prompts/global_skip.md".to_string()];
+
+        let mut opts = PromptTemplateLoaderOptions::new(root.path(), &user_dir);
+        opts.default_override_patterns = PromptOverridePatterns {
+            project_base: Some(project_pi.clone()),
+            project_patterns: project_patterns.clone(),
+            user_base: Some(user_dir.clone()),
+            user_patterns,
+        };
+        opts.sourced_paths = vec![
+            // Also list `prompts` explicitly as in settings.prompts: should not self-collide with auto-discovery.
+            PromptPathEntry::new(&project_prompts, PromptTemplateSourceKind::Project)
+                .recursive(true)
+                .with_patterns(project_patterns.clone(), &project_pi),
+            PromptPathEntry::new(project_pi.join("extra"), PromptTemplateSourceKind::Project)
+                .recursive(true)
+                .with_patterns(project_patterns, &project_pi),
+        ];
+
+        let plugin = PromptTemplatesPlugin::load(opts);
+        assert!(
+            plugin.diagnostics().is_empty(),
+            "unexpected diagnostics: {:?}",
+            plugin.diagnostics()
+        );
+        let names: Vec<&str> = plugin
+            .templates()
+            .iter()
+            .map(|template| template.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["keep", "global_keep", "deep"]);
     }
 }

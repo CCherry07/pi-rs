@@ -5,15 +5,17 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use pi::core::{ModelId, ProviderId};
-use pi::plugin::{Plugin, PluginContext, PrepareError};
+use pi::plugin::{
+    CommandSourceInfo, CommandSourceOrigin, CommandSourceScope, Plugin, PluginContext, PrepareError,
+};
 use pi::prompts::{
-    PromptTemplateDiagnosticCode, PromptTemplateLoaderOptions, PromptTemplateSourceKind,
-    PromptTemplatesPlugin,
+    PromptPathEntry, PromptTemplateDiagnosticCode, PromptTemplateLoaderOptions,
+    PromptTemplateSourceKind, PromptTemplatesPlugin,
 };
 use pi::providers::catalog::{BuiltinProviderSet, DynamicProviderCandidate, ProviderCatalogConfig};
 use pi::runtime::{CompletionRetryPolicy, PiRuntime, RuntimeError};
 use pi::session::{SessionGenerationOverlay, StartupResourceDiagnostic, StartupResourceEntry};
-use pi::skills::{SkillDiagnosticKind, SkillsPlugin};
+use pi::skills::{SkillDiagnostic, SkillsPlugin};
 use pi::subagents::{
     SubagentLoaderOptions, SubagentRuntime, SubagentSkillPromptProjector, SubagentsPlugin,
 };
@@ -196,12 +198,8 @@ impl GenerationComponents<'_> {
                 managed_skill_roots(&config.agent_dir, &config.cwd, project_trusted),
             ));
         }
-        let mut prompt_template_options =
-            PromptTemplateLoaderOptions::new(&config.cwd, &config.agent_dir);
-        prompt_template_options.project_trusted = project_trusted;
-        prompt_template_options
-            .additional_paths
-            .extend(settings.prompt_paths.iter().cloned());
+        let prompt_template_options =
+            build_prompt_template_loader_options(config, settings, project_trusted);
         let mut subagent_options = SubagentLoaderOptions::new(&config.cwd, &config.agent_dir);
         subagent_options.project_trusted = project_trusted;
 
@@ -276,15 +274,36 @@ impl GenerationComponents<'_> {
                     let entries = plugin
                         .templates()
                         .iter()
-                        .map(|template| StartupResourceEntry {
-                            scope: match template.source.kind {
-                                PromptTemplateSourceKind::Project => "project".to_string(),
-                                PromptTemplateSourceKind::User => "user".to_string(),
-                                PromptTemplateSourceKind::Additional => "path".to_string(),
-                            },
-                            source: None,
-                            name: format!("/{}", template.name),
-                            path: template.file_path.display().to_string(),
+                        .map(|template| {
+                            let (scope, source) = match &template.source_info {
+                                Some(info) => {
+                                    let scope = match info.scope {
+                                        CommandSourceScope::Project => "project",
+                                        CommandSourceScope::User => "user",
+                                        CommandSourceScope::Temporary => "path",
+                                    }
+                                    .to_string();
+                                    let source = match info.source.as_str() {
+                                        "auto" | "local" | "inline" => None,
+                                        other => Some(other.to_string()),
+                                    };
+                                    (scope, source)
+                                }
+                                None => (
+                                    match template.source.kind {
+                                        PromptTemplateSourceKind::Project => "project".to_string(),
+                                        PromptTemplateSourceKind::User => "user".to_string(),
+                                        PromptTemplateSourceKind::Additional => "path".to_string(),
+                                    },
+                                    None,
+                                ),
+                            };
+                            StartupResourceEntry {
+                                scope,
+                                source,
+                                name: format!("/{}", template.name),
+                                path: template.file_path.display().to_string(),
+                            }
                         })
                         .collect();
                     let diagnostics = plugin
@@ -297,7 +316,10 @@ impl GenerationComponents<'_> {
                                 "Prompt warnings".to_string()
                             },
                             message: diag.message.clone(),
-                            winner: None,
+                            winner: diag
+                                .winner_path
+                                .as_ref()
+                                .map(|path| path.display().to_string()),
                             loser: Some(diag.path.display().to_string()),
                         })
                         .collect();
@@ -316,8 +338,6 @@ impl GenerationComponents<'_> {
                 let skill_options = skill_options.clone();
                 let skill_activity_observer = skill_activity_observer.clone();
                 let captured_skills = Arc::clone(&captured_skills);
-                let cwd = config.cwd.clone();
-                let agent_dir = config.agent_dir.clone();
                 move || {
                     let plugin = match &skill_prompt_projector {
                         Some(projector) => SkillsPlugin::load_with_prompt_projector(
@@ -329,26 +349,30 @@ impl GenerationComponents<'_> {
                     let entries = plugin
                         .skills()
                         .iter()
-                        .map(|skill| StartupResourceEntry {
-                            scope: infer_resource_scope(&skill.file_path, &cwd, &agent_dir),
-                            source: None,
-                            name: skill.name.clone(),
-                            path: skill.file_path.display().to_string(),
+                        .map(|skill| {
+                            let info = plugin.source_info(skill);
+                            let scope = match info.scope {
+                                CommandSourceScope::Project => "project",
+                                CommandSourceScope::User => "user",
+                                CommandSourceScope::Temporary => "path",
+                            }
+                            .to_string();
+                            let source = match info.source.as_str() {
+                                "auto" | "local" | "inline" | "cli" => None,
+                                other => Some(other.to_string()),
+                            };
+                            StartupResourceEntry {
+                                scope,
+                                source,
+                                name: skill.name.clone(),
+                                path: skill.file_path.display().to_string(),
+                            }
                         })
                         .collect();
                     let diagnostics = plugin
                         .diagnostics()
                         .iter()
-                        .map(|diag| StartupResourceDiagnostic {
-                            category: if diag.kind == SkillDiagnosticKind::Collision {
-                                "Skill conflicts".to_string()
-                            } else {
-                                "Skill warnings".to_string()
-                            },
-                            message: diag.message.clone(),
-                            winner: None,
-                            loser: Some(diag.path.display().to_string()),
-                        })
+                        .map(skill_startup_diagnostic)
                         .collect();
                     if let Ok(mut guard) = captured_skills.lock() {
                         *guard = (entries, diagnostics);
@@ -784,4 +808,205 @@ fn tidy_config_from_settings(settings: &pi_settings::TidySettings) -> TidyConfig
         frame_messages: settings.frame_messages,
         clean_copy: settings.clean_copy,
     }
+}
+
+fn build_prompt_template_loader_options(
+    config: &Config,
+    settings: &GenerationSettings,
+    project_trusted: bool,
+) -> PromptTemplateLoaderOptions {
+    let mut options = PromptTemplateLoaderOptions::new(&config.cwd, &config.agent_dir);
+    options.include_defaults = false;
+    options.project_trusted = project_trusted;
+
+    // 1. Explicit CLI `-e` package prompts survive `--no-prompt-templates`.
+    for resource in settings
+        .js_prompt_resources
+        .iter()
+        .filter(|resource| resource.explicit_cli)
+    {
+        options.sourced_paths.push(package_prompt_entry(resource));
+    }
+
+    // 2. Automatic discovery, settings.prompts, and configured packages.
+    if config.discover_prompt_templates {
+        let scoped = &settings.prompt_settings;
+        let workspace_base_str = scoped.workspace_base.to_string_lossy().into_owned();
+        for path in &scoped.workspace_plain_paths {
+            options.sourced_paths.push(
+                PromptPathEntry::new(path, PromptTemplateSourceKind::Project)
+                    .recursive(true)
+                    .with_patterns(scoped.workspace_patterns.clone(), &scoped.workspace_base)
+                    .with_source_info(CommandSourceInfo {
+                        path: String::new(),
+                        source: "local".to_string(),
+                        scope: CommandSourceScope::Project,
+                        origin: CommandSourceOrigin::TopLevel,
+                        base_dir: Some(workspace_base_str.clone()),
+                        changelog_path: None,
+                    }),
+            );
+        }
+
+        let project_base_str = scoped.project_base.to_string_lossy().into_owned();
+        for path in &scoped.project_plain_paths {
+            options.sourced_paths.push(
+                PromptPathEntry::new(path, PromptTemplateSourceKind::Project)
+                    .recursive(true)
+                    .with_patterns(scoped.project_patterns.clone(), &scoped.project_base)
+                    .with_source_info(CommandSourceInfo {
+                        path: String::new(),
+                        source: "local".to_string(),
+                        scope: CommandSourceScope::Project,
+                        origin: CommandSourceOrigin::TopLevel,
+                        base_dir: Some(project_base_str.clone()),
+                        changelog_path: None,
+                    }),
+            );
+        }
+
+        if project_trusted {
+            options.sourced_paths.push(
+                PromptPathEntry::new(
+                    config.cwd.join(".pi").join("prompts"),
+                    PromptTemplateSourceKind::Project,
+                )
+                .with_patterns(scoped.project_patterns.clone(), &scoped.project_base)
+                .overrides_only(true)
+                .with_source_info(CommandSourceInfo {
+                    path: String::new(),
+                    source: "auto".to_string(),
+                    scope: CommandSourceScope::Project,
+                    origin: CommandSourceOrigin::TopLevel,
+                    base_dir: Some(project_base_str),
+                    changelog_path: None,
+                }),
+            );
+        }
+
+        let user_base_str = scoped.user_base.to_string_lossy().into_owned();
+        for path in &scoped.user_plain_paths {
+            options.sourced_paths.push(
+                PromptPathEntry::new(path, PromptTemplateSourceKind::User)
+                    .recursive(true)
+                    .with_patterns(scoped.user_patterns.clone(), &scoped.user_base)
+                    .with_source_info(CommandSourceInfo {
+                        path: String::new(),
+                        source: "local".to_string(),
+                        scope: CommandSourceScope::User,
+                        origin: CommandSourceOrigin::TopLevel,
+                        base_dir: Some(user_base_str.clone()),
+                        changelog_path: None,
+                    }),
+            );
+        }
+
+        options.sourced_paths.push(
+            PromptPathEntry::new(
+                config.agent_dir.join("prompts"),
+                PromptTemplateSourceKind::User,
+            )
+            .with_patterns(scoped.user_patterns.clone(), &scoped.user_base)
+            .overrides_only(true)
+            .with_source_info(CommandSourceInfo {
+                path: String::new(),
+                source: "auto".to_string(),
+                scope: CommandSourceScope::User,
+                origin: CommandSourceOrigin::TopLevel,
+                base_dir: Some(user_base_str),
+                changelog_path: None,
+            }),
+        );
+
+        for resource in settings
+            .js_prompt_resources
+            .iter()
+            .filter(|resource| !resource.explicit_cli)
+        {
+            options.sourced_paths.push(package_prompt_entry(resource));
+        }
+    }
+
+    // 3. Extension `resources_discover` prompts survive `--no-prompt-templates`.
+    for path in &settings.extension_prompt_paths {
+        options.sourced_paths.push(
+            PromptPathEntry::new(path, PromptTemplateSourceKind::Additional).with_source_info(
+                CommandSourceInfo {
+                    path: String::new(),
+                    source: "local".to_string(),
+                    scope: CommandSourceScope::Temporary,
+                    origin: CommandSourceOrigin::TopLevel,
+                    base_dir: None,
+                    changelog_path: None,
+                },
+            ),
+        );
+    }
+
+    // 4. Explicit CLI `--prompt-template` paths survive `--no-prompt-templates` and report missing paths.
+    for path in &config.explicit_prompt_paths {
+        options.sourced_paths.push(
+            PromptPathEntry::new(path, PromptTemplateSourceKind::Additional)
+                .report_missing(true)
+                .with_source_info(CommandSourceInfo {
+                    path: String::new(),
+                    source: "cli".to_string(),
+                    scope: CommandSourceScope::Temporary,
+                    origin: CommandSourceOrigin::TopLevel,
+                    base_dir: None,
+                    changelog_path: None,
+                }),
+        );
+    }
+
+    options
+}
+
+pub(super) fn skill_startup_diagnostic(diag: &SkillDiagnostic) -> StartupResourceDiagnostic {
+    if let Some(collision) = &diag.collision {
+        StartupResourceDiagnostic {
+            category: "Skill warnings".to_string(),
+            message: format!("\"{}\" collision:", collision.name),
+            winner: Some(collision.winner_path.display().to_string()),
+            loser: Some(diag.path.display().to_string()),
+        }
+    } else {
+        StartupResourceDiagnostic {
+            category: "Skill warnings".to_string(),
+            message: diag.message.clone(),
+            winner: None,
+            loser: Some(diag.path.display().to_string()),
+        }
+    }
+}
+
+fn package_prompt_entry(
+    resource: &pi_js_package_manager::ResolvedPromptResource,
+) -> PromptPathEntry {
+    let (kind, scope) = match resource.scope {
+        pi_js_package_manager::ResolvedResourceScope::Workspace
+        | pi_js_package_manager::ResolvedResourceScope::Project => (
+            PromptTemplateSourceKind::Project,
+            CommandSourceScope::Project,
+        ),
+        pi_js_package_manager::ResolvedResourceScope::User => {
+            (PromptTemplateSourceKind::User, CommandSourceScope::User)
+        }
+        pi_js_package_manager::ResolvedResourceScope::Temporary => (
+            PromptTemplateSourceKind::Additional,
+            CommandSourceScope::Temporary,
+        ),
+    };
+    let origin = match resource.origin {
+        pi_js_package_manager::ResolvedResourceOrigin::Package => CommandSourceOrigin::Package,
+        pi_js_package_manager::ResolvedResourceOrigin::TopLevel => CommandSourceOrigin::TopLevel,
+    };
+    PromptPathEntry::new(&resource.path, kind).with_source_info(CommandSourceInfo {
+        path: String::new(),
+        source: resource.source.clone(),
+        scope,
+        origin,
+        base_dir: Some(resource.base_dir.to_string_lossy().into_owned()),
+        changelog_path: None,
+    })
 }

@@ -272,6 +272,7 @@ pub struct SessionRuntimeInventory {
     context_files: Vec<StartupResourceEntry>,
     skills: Vec<StartupResourceEntry>,
     prompts: Vec<StartupResourceEntry>,
+    theme_paths: Vec<String>,
     diagnostics: Vec<StartupResourceDiagnostic>,
 }
 
@@ -286,6 +287,7 @@ impl SessionRuntimeInventory {
             context_files: Vec::new(),
             skills: Vec::new(),
             prompts: Vec::new(),
+            theme_paths: Vec::new(),
             diagnostics: Vec::new(),
         }
     }
@@ -305,6 +307,11 @@ impl SessionRuntimeInventory {
 
     pub fn with_prompts(mut self, prompts: impl IntoIterator<Item = StartupResourceEntry>) -> Self {
         self.prompts = prompts.into_iter().collect();
+        self
+    }
+
+    pub fn with_theme_paths(mut self, theme_paths: impl IntoIterator<Item = String>) -> Self {
+        self.theme_paths = theme_paths.into_iter().collect();
         self
     }
 
@@ -334,6 +341,10 @@ impl SessionRuntimeInventory {
 
     pub fn prompts(&self) -> &[StartupResourceEntry] {
         &self.prompts
+    }
+
+    pub fn theme_paths(&self) -> &[String] {
+        &self.theme_paths
     }
 
     pub fn diagnostics(&self) -> &[StartupResourceDiagnostic] {

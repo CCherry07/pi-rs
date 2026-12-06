@@ -1234,10 +1234,19 @@ export class ExtensionHost {
     const runtime = new ExtensionRuntime(request.cwd, () => {
       this.#requireGeneration(generationId)
     })
+    const configuredThemePaths = Array.isArray(request.settings['themes'])
+      ? request.settings['themes'].filter((entry): entry is string => typeof entry === 'string')
+      : []
+    const configuredThemeName = typeof request.settings['theme'] === 'string'
+      ? request.settings['theme']
+      : undefined
     const state: GenerationState = {
       ui: new ExtensionUI({
         agentDir: request.agentDir,
         cwd: request.cwd,
+        projectTrusted: request.projectTrusted,
+        extraThemePaths: configuredThemePaths,
+        themeName: configuredThemeName,
         outputPad: request.outputPad,
         showImages: request.showImages,
       }),
@@ -1383,14 +1392,8 @@ export class ExtensionHost {
           controller.abort()
         }
       }
-      if (discoveredThemePaths.length > 0 && !diagnostics.some(d => d.feature === 'resources_discover.themePaths')) {
-        diagnostics.push({
-          pluginId: state.resourcesDiscoverHooks[0]?.pluginId ?? 'js:0',
-          path: discoveredThemePaths[0]!,
-          feature: 'resources_discover.themePaths',
-          status: 'inactive',
-          message: 'resources_discover.themePaths is recognized but custom JSON theme files are inactive in the pi-rs JavaScript host',
-        })
+      if (discoveredThemePaths.length > 0) {
+        state.ui.setExtraThemePaths(discoveredThemePaths)
       }
 
       let storedAuth: Record<string, unknown> = {}

@@ -12,7 +12,7 @@ use serde::Deserialize;
 use tempfile::NamedTempFile;
 use thiserror::Error;
 
-use crate::content_scanner::scan_content;
+use crate::security::scan_content;
 
 const MIGRATION_SENTINEL: &str = ".skills-migrated-to-extension-storage";
 const SIMILAR_NAME_THRESHOLD: f64 = 0.7;

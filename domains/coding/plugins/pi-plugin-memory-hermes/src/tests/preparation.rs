@@ -60,6 +60,7 @@ fn factory_preserves_profile_defaults_precedence_and_session_roots() {
             &context(root.path()),
             HermesMemoryOptions {
                 session_roots: Some(vec![root.path().join("isolated")]),
+                ..HermesMemoryOptions::default()
             },
         )
         .unwrap()
@@ -72,7 +73,7 @@ fn factory_preserves_profile_defaults_precedence_and_session_roots() {
         crate::config::DEFAULT_MEMORY_CHAR_LIMIT
     );
     assert_eq!(
-        plugin.store.database().session_roots(),
+        plugin.index.session_roots(),
         &[agent.join("sessions"), root.path().join("isolated")]
     );
     assert!(!agent.join("memory.json").exists());
@@ -120,7 +121,7 @@ fn user_session_roots_are_plugin_owned_and_explicit_options_override_the_profile
             .unwrap()
     };
     assert_eq!(
-        prepare(Default::default()).store.database().session_roots(),
+        prepare(Default::default()).index.session_roots(),
         &[agent.join("sessions"), agent.join("archive"), external]
     );
 
@@ -130,17 +131,17 @@ fn user_session_roots_are_plugin_owned_and_explicit_options_override_the_profile
     )
     .unwrap();
     assert_eq!(
-        prepare(Default::default()).store.database().session_roots(),
+        prepare(Default::default()).index.session_roots(),
         &[agent.join("sessions"), agent.join("dedicated")]
     );
     let options = serde_json::from_value(json!({"sessionRoots":["explicit"]})).unwrap();
     assert_eq!(
-        prepare(options).store.database().session_roots(),
+        prepare(options).index.session_roots(),
         &[agent.join("sessions"), agent.join("explicit")]
     );
     let options = serde_json::from_value(json!({"sessionRoots":[]})).unwrap();
     assert_eq!(
-        prepare(options).store.database().session_roots(),
+        prepare(options).index.session_roots(),
         &[agent.join("sessions")]
     );
 
@@ -209,13 +210,13 @@ fn factory_uses_workspace_cwd_and_explicit_project_trust() {
     let untrusted = HermesMemoryPlugin::prepare(&context(false), Default::default())
         .unwrap()
         .unwrap();
-    assert!(untrusted.store.create_skill(create()).is_err());
+    assert!(untrusted.skills.create_skill(create()).is_err());
     assert!(!project.join(".hermes").exists());
 
     let trusted = HermesMemoryPlugin::prepare(&context(true), Default::default())
         .unwrap()
         .unwrap();
-    let skill = trusted.store.create_skill(create()).unwrap();
+    let skill = trusted.skills.create_skill(create()).unwrap();
     assert_eq!(
         skill.path,
         std::fs::canonicalize(project)

@@ -92,12 +92,13 @@ impl DetachedCompactor {
         } else {
             self.estimate_context(&turn.context)
         };
+        let max_ineffective = self.options.max_ineffective_attempts.max(1);
         if pressure < self.options.threshold_tokens
             || *self
                 .ineffective
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                >= 2
+                >= max_ineffective
         {
             return Ok(unchanged());
         }
@@ -105,6 +106,13 @@ impl DetachedCompactor {
         let Some((head_end, tail_start)) = cut_points(messages, &self.options) else {
             return Ok(unchanged());
         };
+        let summary_instructions = self
+            .options
+            .summary_instructions
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .unwrap_or(SUMMARY_INSTRUCTIONS);
         let removed = &messages[head_end..tail_start];
         let summary_tokens = removed
             .iter()
@@ -125,7 +133,7 @@ impl DetachedCompactor {
             .map_or(40_000, |m| m.context_window.saturating_sub(summary_tokens))
             .min(40_000);
         let max_chars = available_input
-            .saturating_sub(estimate_text(SUMMARY_INSTRUCTIONS) + 256)
+            .saturating_sub(estimate_text(summary_instructions) + 256)
             .saturating_mul(4)
             .min(160_000) as usize;
         if max_chars < 256 {
@@ -140,7 +148,7 @@ impl DetachedCompactor {
             .join("\n\n");
         let transcript = bound_text(&transcript, max_chars);
         let prompt = format!("Target at most {summary_tokens} tokens. Transcript:\n{transcript}");
-        let estimated_input = estimate_text(SUMMARY_INSTRUCTIONS)
+        let estimated_input = estimate_text(summary_instructions)
             .saturating_add(estimate_text(&prompt))
             .saturating_add(32);
         if remaining_input_tokens.is_some_and(|remaining| estimated_input >= remaining) {
@@ -148,12 +156,12 @@ impl DetachedCompactor {
                 "aggregate input-token budget cannot cover detached context compaction",
             ));
         }
-        let summary = PiRuntime::complete_once(
+        let summary = match PiRuntime::complete_once(
             &self.runtime,
             self.session_id.clone(),
             &self.model,
             &RuntimeCompletionRequest {
-                system_prompt: SUMMARY_INSTRUCTIONS.into(),
+                system_prompt: summary_instructions.into(),
                 messages: vec![Message::User(UserMessage::text(prompt, 0))],
                 model: Some(self.model.clone()),
                 thinking_level: ThinkingLevel::Off,
@@ -162,14 +170,31 @@ impl DetachedCompactor {
                 cache_retention: None,
                 routing_session_id: None,
             },
-            signal,
+            signal.clone(),
         )
         .await
-        .map_err(|error| CompactionError {
-            message: format!("detached context compaction failed: {error}"),
-            usage: Box::default(),
-            api_calls: 1,
-        })?;
+        {
+            Ok(summary) => summary,
+            Err(error) => {
+                if self.options.fail_open_on_summary_error && !signal.is_aborted() {
+                    let mut ineffective = self
+                        .ineffective
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    *ineffective = ineffective.saturating_add(1);
+                    return Ok(Compaction {
+                        context: None,
+                        usage: Usage::default(),
+                        api_calls: 1,
+                    });
+                }
+                return Err(CompactionError {
+                    message: format!("detached context compaction failed: {error}"),
+                    usage: Box::default(),
+                    api_calls: 1,
+                });
+            }
+        };
         let summary_usage = summary.usage.clone();
         let summary_text = text_content(&summary.content);
         if summary.error_message.is_some()
@@ -180,6 +205,21 @@ impl DetachedCompactor {
             || !summary.tool_calls().is_empty()
             || summary_text.trim().is_empty()
         {
+            if self.options.fail_open_on_summary_error
+                && summary.stop_reason != StopReason::Aborted
+                && !signal.is_aborted()
+            {
+                let mut ineffective = self
+                    .ineffective
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *ineffective = ineffective.saturating_add(1);
+                return Ok(Compaction {
+                    context: None,
+                    usage: summary_usage,
+                    api_calls: 1,
+                });
+            }
             return Err(CompactionError {
                 message: "detached context compaction returned an incomplete summary; original context retained".into(),
                 usage: Box::new(summary_usage),
@@ -333,22 +373,25 @@ fn text_content(blocks: &[ContentBlock]) -> String {
 }
 
 fn serialize_message(message: &Message) -> String {
-    let (role, blocks) = match message {
+    let (role, blocks, text_limit) = match message {
         Message::System(m) => return format!("SYSTEM: {}", bound_text(&m.render(), 6_000)),
-        Message::User(m) => ("USER".to_string(), &m.content),
-        Message::Assistant(m) => ("ASSISTANT".to_string(), &m.content),
+        Message::User(m) => ("USER".to_string(), &m.content, 6_000),
+        Message::Assistant(m) => ("ASSISTANT".to_string(), &m.content, 6_000),
         Message::ToolResult(m) => (
             format!("TOOL {} ({})", m.tool_name, m.tool_call_id),
             &m.content,
+            4_000,
         ),
         Message::Custom(m) => match &m.content {
             CustomMessageContent::Text(text) => {
                 return format!("CONTEXT {}: {}", m.custom_type, bound_text(text, 6_000));
             }
-            CustomMessageContent::Blocks(blocks) => (format!("CONTEXT {}", m.custom_type), blocks),
+            CustomMessageContent::Blocks(blocks) => {
+                (format!("CONTEXT {}", m.custom_type), blocks, 6_000)
+            }
         },
     };
-    let mut parts = vec![bound_text(&text_content(blocks), 6_000)];
+    let mut parts = vec![bound_text(&text_content(blocks), text_limit)];
     for block in blocks {
         match block {
             ContentBlock::ToolCall(call) => parts.push(format!(

@@ -15,7 +15,7 @@ use thiserror::Error;
 
 use crate::config::char_len as js_len;
 use crate::config::{STANDING_MAX_CHARS, STANDING_MAX_ENTRIES};
-use crate::content_scanner::scan_content;
+use crate::security::{scan_content, scan_content_findings};
 
 #[derive(Debug, Error)]
 pub(crate) enum StandingError {
@@ -143,6 +143,32 @@ impl StandingInstructions {
 
     pub(crate) fn render(&self) -> StandingRender {
         let instructions = self.list();
+        self.render_entries(&instructions)
+    }
+
+    pub(crate) fn render_for_prompt(&self) -> StandingRender {
+        let instructions = self
+            .list()
+            .into_iter()
+            .map(|entry| {
+                if entry.starts_with("[BLOCKED:") {
+                    return entry;
+                }
+                let findings = scan_content_findings(&entry);
+                if findings.is_empty() {
+                    entry
+                } else {
+                    format!(
+                        "[BLOCKED: STANDING.md entry contained threat pattern(s): {}. Removed from system prompt.]",
+                        findings.join(", ")
+                    )
+                }
+            })
+            .collect::<Vec<_>>();
+        self.render_entries(&instructions)
+    }
+
+    fn render_entries(&self, instructions: &[String]) -> StandingRender {
         if instructions.is_empty() {
             return StandingRender {
                 block: String::new(),
@@ -152,7 +178,7 @@ impl StandingInstructions {
         }
         let mut injected = Vec::new();
         let mut used = 0;
-        for instruction in &instructions {
+        for instruction in instructions {
             let cost = js_len(instruction) + 1;
             if injected.len() >= STANDING_MAX_ENTRIES || used + cost > STANDING_MAX_CHARS {
                 break;

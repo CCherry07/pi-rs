@@ -1030,3 +1030,87 @@ fn raw_store_values_survive_selected_branch_reload_and_disk_resume() {
     let reopened_side = store::transaction::replay_transactions(&reopen()).unwrap();
     assert_eq!(reopened_side["deep"].get().as_bytes(), side_raw.as_bytes());
 }
+
+#[tokio::test]
+async fn executes_source_containing_interior_nul_bytes_like_pi() {
+    // Matches the real session pattern: literal U+0000 inside String.raw used as a
+    // placeholder to dodge JS `${...}` template interpolation.
+    let raw_placeholder = script(
+        "return String.raw`printf '%s' \"\0\"`.replace('\\u0000', '${PI_AGENT_DIR:-<default>}');",
+    )
+    .await;
+    assert!(!raw_placeholder.is_error, "{}", text_of(&raw_placeholder));
+    assert!(
+        text_of(&raw_placeholder).contains("printf '%s' \"${PI_AGENT_DIR:-<default>}\""),
+        "{}",
+        text_of(&raw_placeholder)
+    );
+
+    // Literal NUL in template literals, quoted strings, comments, multibyte UTF-8,
+    // output, store/load, and sloppy wrapper semantics must all behave like Pi.
+    let rich = script(
+        "// comment \0 ignored\n\
+         globalLeak = 7;\n\
+         const pair = `你好\0世界`;\n\
+         store('nul', 'a\0b');\n\
+         text(pair);\n\
+         return [pair.length, load('nul'), this === globalThis, typeof arguments, globalThis.globalLeak];",
+    )
+    .await;
+    assert!(!rich.is_error, "{}", text_of(&rich));
+    let rich_text = text_of(&rich);
+    assert!(rich_text.contains("你好\0世界"), "{rich_text}");
+    assert!(
+        rich_text.contains(r#"[5,"a\u0000b",true,"undefined",7]"#),
+        "{rich_text}"
+    );
+
+    // Parameter redeclaration and invalid NUL tokens must surface as JS SyntaxError,
+    // not as a host "Script sandbox failed" error.
+    let redeclare = script("// \0\nconst tools = {}; return 1;").await;
+    assert!(redeclare.is_error);
+    let redeclare_text = text_of(&redeclare);
+    assert!(
+        redeclare_text.contains("SyntaxError") && !redeclare_text.contains("Script sandbox failed"),
+        "{redeclare_text}"
+    );
+
+    let syntax = script("const x = \0 1;").await;
+    assert!(syntax.is_error);
+    let syntax_text = text_of(&syntax);
+    assert!(
+        syntax_text.contains("SyntaxError") && !syntax_text.contains("Script sandbox failed"),
+        "{syntax_text}"
+    );
+
+    // Line numbers remain intact on the NUL-preserving path.
+    let runtime_err = script("const s = String.raw`a\0b`;\nthrow new Error('boom');").await;
+    assert!(runtime_err.is_error);
+    let runtime_err_text = text_of(&runtime_err);
+    assert!(
+        runtime_err_text.contains("Error: boom") && runtime_err_text.contains(":2:"),
+        "{runtime_err_text}"
+    );
+}
+
+#[tokio::test]
+async fn passes_interior_nul_bytes_across_nested_tool_calls() {
+    let executor = Arc::new(FakeExecutor {
+        barrier: None,
+        started: AtomicUsize::new(0),
+        cancelled: Arc::new(AtomicBool::new(false)),
+    });
+    let (_abort, signal) = AbortHandle::new();
+    let context = fake_context(signal, executor);
+    let result = codemode_tool()
+        .execute(
+            context,
+            ToolCallId::new("nul-nested"),
+            super::raw(&json!({"code": "return await tools.read({value: \"a\0b\"});"})),
+            ToolUpdateSink::channel().0,
+        )
+        .await
+        .unwrap();
+    assert!(!result.is_error, "{}", text_of(&result));
+    assert!(text_of(&result).contains("a\0b"), "{}", text_of(&result));
+}

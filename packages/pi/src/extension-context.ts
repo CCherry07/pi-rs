@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { AgentSession } from './compat-api.js'
+import { AgentSession, theme as defaultCompatTheme } from './compat-api.js'
 import type { ExtensionUI } from './extension-ui.js'
 
 import type {
@@ -110,14 +110,19 @@ function createInactiveExtensionUI(
     setStatus: noOp,
     setWorkingMessage: noOp,
     setWorkingVisible: noOp,
+    setWorkingIndicator: noOp,
     setHiddenThinkingLabel: noOp,
     setWidget: noOp,
     setFooter: noOp,
     setHeader: noOp,
     setEditorComponent: noOp,
     getEditorComponent: () => undefined,
+    addAutocompleteProvider: noOp,
     setTitle: noOp,
-    setTheme: noOp,
+    theme: defaultCompatTheme,
+    getAllThemes: () => [],
+    getTheme: () => undefined,
+    setTheme: () => ({ success: false, error: 'Theme switching is unavailable without UI' }),
     setProgress: noOp,
     setProgramStatus: noOp,
     pasteToEditor: noOp,

@@ -583,17 +583,12 @@ impl PiRuntime {
         let Some((name, arguments)) = parse_command(input) else {
             return Ok(None);
         };
-        let Some(command) = runtime.registries().command(name) else {
+        let Some(command) = (match source {
+            Some(source) => runtime.registries().command_for_source(source, name),
+            None => runtime.registries().command(name),
+        }) else {
             return Ok(None);
         };
-        if source.is_some_and(|source| {
-            command
-                .metadata()
-                .map_or(CommandSource::Extension, |metadata| metadata.source)
-                != source
-        }) {
-            return Ok(None);
-        }
         let (_, signal) = AbortHandle::new();
         let context =
             CommandContext::with_plugin_context(signal, runtime.plugins().command_context_parts());

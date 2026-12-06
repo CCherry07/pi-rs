@@ -1031,6 +1031,56 @@ fn empty_state_uses_borderless_pi_logo_and_resource_sections() {
 }
 
 #[test]
+fn startup_skill_warning_shows_active_and_skipped_paths() {
+    let mut app = demo_app();
+    app.transcript.clear();
+    app.show_startup_header = true;
+    app.registered_plugins = RegisteredPluginInventory {
+        diagnostics: vec![
+            pi_session::StartupResourceDiagnostic {
+                category: "Skill warnings".to_string(),
+                message: "\"shared\" collision:".to_string(),
+                winner: Some("/a/shared/SKILL.md".to_string()),
+                loser: Some("/b/shared/SKILL.md".to_string()),
+            },
+            pi_session::StartupResourceDiagnostic {
+                category: "Skill warnings".to_string(),
+                message: "description is required".to_string(),
+                winner: None,
+                loser: Some("/c/broken/SKILL.md".to_string()),
+            },
+            pi_session::StartupResourceDiagnostic {
+                category: "Prompt conflicts".to_string(),
+                message: "name \"dup\" collision; winner: /p/dup.md".to_string(),
+                winner: Some("/p/dup.md".to_string()),
+                loser: Some("/u/dup.md".to_string()),
+            },
+        ],
+        ..RegisteredPluginInventory::default()
+    };
+    app.input.clear();
+    app.queue = QueueSnapshot::default();
+
+    let screen = render_app(&app, 120, 40);
+    assert_eq!(screen.matches("[Skill warnings]").count(), 1, "{screen}");
+    assert!(!screen.contains("[Skill conflicts]"), "{screen}");
+    let active_pos = screen
+        .find("✓ /a/shared/SKILL.md")
+        .expect("expected active skill path");
+    let skipped_pos = screen
+        .find("✗ /b/shared/SKILL.md (skipped)")
+        .expect("expected skipped skill path");
+    assert!(active_pos < skipped_pos, "{screen}");
+    assert!(
+        screen.contains("description is required (/c/broken/SKILL.md)"),
+        "{screen}"
+    );
+    assert!(screen.contains("[Prompt conflicts]"), "{screen}");
+    assert!(screen.contains("✗ /u/dup.md"), "{screen}");
+    assert!(!screen.contains("/u/dup.md (skipped)"), "{screen}");
+}
+
+#[test]
 fn registered_plugin_inventory_uses_resolved_js_identities_and_configured_native_plugins() {
     let runtime_inventory = SessionRuntimeInventory::new(
         [

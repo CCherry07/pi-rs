@@ -397,7 +397,19 @@ New product sessions default to `medium`; selectors show only levels supported b
 and an explicitly requested unsupported level clamps upward first, then downward.
 
 Plugin-provided commands are added to the same command palette as built-in commands and skills.
-Submitting a slash command does not show `Working...` while it opens a selector or changes settings.
+Non-builtin slash commands (prompt templates, skills, and external extensions) display Pi-style
+source tags (`[p]`, `[u]`, `[t]`, `[u:npm:...]`, `[p:git:...]`) ahead of their descriptions, while
+built-in TUI and built-in Rust plugin commands remain untagged. Skills support repeatable
+`--skill <PATH>` and `--no-skills` (`-ns`) CLI options (retaining explicit `--skill`, `-e` package,
+and extension-discovered skills when automatic discovery is disabled), `+`/`-`/`!` override patterns
+in `settings.json`'s `skills` array, `.gitignore`/`.ignore`/`.fdignore` filtering, and
+`enableSkillCommands` to toggle interactive autocomplete visibility without disabling manual
+`/skill:<name>` expansion. Prompt templates also support
+repeatable `--prompt-template <PATH>` and `--no-prompt-templates` (`-np`) CLI options (retaining
+explicit `--prompt-template`, `-e` package, and extension-discovered prompts when automatic
+discovery is disabled) as well as `+`/`-`/`!` override patterns in `settings.json`'s `prompts`
+array. Submitting a slash command does not show `Working...` while it opens a selector or changes
+settings.
 If the command starts an agent turn, including skill or prompt-template expansion, runtime events
 start the normal working indicator. Ordinary prompts keep immediate submission feedback.
 
@@ -728,12 +740,15 @@ live in hidden `.backups`, `.archive` and `.reports` directories under the globa
 they are not automatically deleted. Rollback takes a safeguard snapshot and refuses newer
 external edits or pins. Use `/reload` after maintenance to rebuild the immutable skill catalog.
 
-Useful retained Pi commands include `/memory-insights`, `/memory-preview-context`,
-`/memory-consolidate`, `/memory-skills`, `/memory-index-sessions`, and
+Useful retained Pi commands include `/memory [pending|approve|reject|status]`, `/memory-insights`,
+`/memory-preview-context`, `/memory-consolidate`, `/memory-skills`, `/memory-index-sessions`, and
 `/memory-sync-markdown`. `/refine [focus]` runs the same memory/skill review immediately; an
 optional focus is prioritized in its private request. It bypasses automatic review intervals and
 `reviewEnabled`, still allows only one review at a time, and is cancelled by a new foreground
-request. `memory_search` and `session_search` retain searchable existing data. Legacy project
+request. `memory_search` and 4-shape `session_search` (Browse, Discovery with lineage dedup and
+tool calls/results, Read, Scroll) retain searchable existing data. Global `SOUL.md` (resolved from
+`soulPath`, `<agent-dir>/SOUL.md`, or `<global-dir>/SOUL.md`) and optional `STANDING.md` are
+sanitized and frozen per session alongside `MEMORY.md` and `USER.md`. Legacy project
 memory files remain indexed read-only so an upgrade does not discard them; new memory writes only
 target the profile-scoped `MEMORY.md` and `USER.md`. Failure notes and optional standing
 instructions remain Rust product extensions, not Hermes Agent's exact CLI. Correction regexes no
@@ -773,7 +788,15 @@ Hermes settings live in `<agent-dir>/hermes-memory-config.json`; if absent, the
   "reviewMaxInputTokens": 600000,
   "memoryNotifications": "on",
   "flushOnCompact": false,
-  "flushOnShutdown": false
+  "flushOnShutdown": false,
+  "writeApproval": false,
+  "backgroundDeleteGate": true,
+  "compaction": {
+    "protectFirst": 2,
+    "protectLast": 8,
+    "maxIneffectiveAttempts": 2,
+    "failOpen": true
+  }
 }
 ```
 
@@ -842,8 +865,9 @@ decision or CLI flag decides otherwise. Use `--approve` / `-a` or `--no-approve`
 run-local override.
 
 `AGENTS.override.md`, `AGENTS.md`, and `CLAUDE.md` context discovery is independent of
-project trust. Enabling memory also permits the optional `HERMES.md` context source. Trusted repositories may provide `.hermes/skills` and `.agents/skills`; skills
-under `~/.agents/skills` are also supported.
+project trust. Enabling memory also permits the optional `HERMES.md` context source and discovers
+trusted repository `.hermes/skills` (owned by the Hermes memory plugin). Trusted repositories may
+also provide `.agents/skills`; skills under `~/.agents/skills` are always supported.
 
 ## Runtime feature switches
 

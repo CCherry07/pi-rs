@@ -1329,3 +1329,33 @@ fn cli_tool_flags_bound_active_tools_even_when_features_and_plugin_tools_are_ena
     assert!(no_tools_built.resolved_base_tools.is_none());
     assert!(no_tools_built.runtime.active_tools().is_empty());
 }
+
+#[test]
+fn projects_skill_collision_as_startup_warning() {
+    let collision_diag = pi::skills::SkillDiagnostic {
+        kind: pi::skills::SkillDiagnosticKind::Collision,
+        message: "name \"shared\" collision; winner: /winner/SKILL.md".to_string(),
+        path: std::path::PathBuf::from("/loser/SKILL.md"),
+        collision: Some(pi::skills::SkillCollision {
+            name: "shared".to_string(),
+            winner_path: std::path::PathBuf::from("/winner/SKILL.md"),
+        }),
+    };
+    let projected = crate::generation::composition::skill_startup_diagnostic(&collision_diag);
+    assert_eq!(projected.category, "Skill warnings");
+    assert_eq!(projected.message, "\"shared\" collision:");
+    assert_eq!(projected.winner.as_deref(), Some("/winner/SKILL.md"));
+    assert_eq!(projected.loser.as_deref(), Some("/loser/SKILL.md"));
+
+    let warning_diag = pi::skills::SkillDiagnostic {
+        kind: pi::skills::SkillDiagnosticKind::Warning,
+        message: "description is required".to_string(),
+        path: std::path::PathBuf::from("/broken/SKILL.md"),
+        collision: None,
+    };
+    let projected_warning = crate::generation::composition::skill_startup_diagnostic(&warning_diag);
+    assert_eq!(projected_warning.category, "Skill warnings");
+    assert_eq!(projected_warning.message, "description is required");
+    assert_eq!(projected_warning.winner, None);
+    assert_eq!(projected_warning.loser.as_deref(), Some("/broken/SKILL.md"));
+}

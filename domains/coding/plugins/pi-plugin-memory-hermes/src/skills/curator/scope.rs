@@ -19,7 +19,7 @@ impl Target {
             root: global,
         }];
         if trusted {
-            let project = crate::project::detect_project(cwd);
+            let project = crate::skills::project::detect_project(cwd);
             if let (Some(name), Some(root)) = (project.name, project.root) {
                 targets.push(Self {
                     key: format!("project:{name}"),

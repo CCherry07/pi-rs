@@ -1,7 +1,7 @@
 //! File-backed skill management, separate from immutable runtime generations.
 //! Browsing never invokes skill activity observers. Mutations require a freshly
 //! discovered path, refuse symlinks, and never fall back to permanent deletion.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -56,28 +56,33 @@ impl SkillLibrary {
 
     pub fn list(&self) -> Vec<ManagedSkill> {
         let catalog = SkillCatalog::load(&self.options);
-        let roots = skill_roots(
-            &absolute(&self.options.cwd),
-            &absolute(&self.options.agent_dir),
-            &self.options.additional_paths,
-            self.options.include_defaults,
-            self.options.project_trusted,
-        );
+        let roots = skill_roots(&self.options);
+        let mut diagnostics_by_path: HashMap<PathBuf, Vec<String>> = HashMap::new();
+        for diagnostic in catalog.diagnostics() {
+            diagnostics_by_path
+                .entry(absolute(&diagnostic.path))
+                .or_default()
+                .push(diagnostic.message.clone());
+        }
         let mut paths = HashSet::new();
         catalog
             .skills()
             .iter()
-            .map(|skill| (skill.file_path.clone(), None))
+            .map(|skill| skill.file_path.clone())
             .chain(
-                catalog.diagnostics().iter().map(|diagnostic| {
-                    (absolute(&diagnostic.path), Some(diagnostic.message.clone()))
-                }),
+                catalog
+                    .diagnostics()
+                    .iter()
+                    .map(|diagnostic| absolute(&diagnostic.path)),
             )
-            .filter(|(path, _)| paths.insert(path.clone()))
-            .map(|(path, diagnostic)| {
+            .filter(|path| paths.insert(path.clone()))
+            .map(|path| {
+                let diagnostic = diagnostics_by_path
+                    .get(&path)
+                    .map(|messages| messages.join("; "));
                 let parsed = read_content(&path)
                     .ok()
-                    .and_then(|raw| parse_skill_document(&path, &raw, true).ok().flatten());
+                    .and_then(|raw| parse_skill_document(&path, &raw, true).skill);
                 let parent = path.parent().unwrap_or(&path);
                 // A configured root itself, or an ancestor of another root, is
                 // a library rather than a removable package directory.
@@ -279,7 +284,17 @@ fn validate_document(path: &Path, content: &str) -> Result<crate::SkillInfo, Str
     if content.len() as u64 > DOCUMENT_LIMIT {
         return Err("Skill document exceeds 2 MiB".into());
     }
-    let skill = parse_skill_document(path, content, true)?.ok_or("Missing skill metadata")?;
+    let parsed = parse_skill_document(path, content, true);
+    let skill = match parsed.skill {
+        Some(skill) => skill,
+        None => {
+            return Err(parsed
+                .warnings
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| "Missing skill metadata".into()));
+        }
+    };
     if skill.name.trim().is_empty() {
         return Err("Skill name must not be empty".into());
     }
@@ -451,6 +466,25 @@ mod tests {
         let doc = library.read(&path).unwrap();
         assert!(doc.skill.diagnostic.is_some());
         library.save(&path, &doc.revision, RAW).unwrap();
+
+        // Loaded skills with non-fatal name/description warnings still surface diagnostics in list().
+        let warned = library
+            .create(
+                "warned",
+                "---\nname: Bad_Name\ndescription: Valid description\n---\nHello\n",
+            )
+            .unwrap();
+        let row = library
+            .list()
+            .into_iter()
+            .find(|entry| entry.path == warned)
+            .unwrap();
+        assert_eq!(row.name, "Bad_Name");
+        assert!(
+            row.diagnostic
+                .as_deref()
+                .is_some_and(|message| message.contains("invalid characters"))
+        );
     }
     #[test]
     fn configured_library_root_and_standalone_documents_never_delete_the_library() {

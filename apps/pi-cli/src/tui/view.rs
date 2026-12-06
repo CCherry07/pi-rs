@@ -1053,10 +1053,15 @@ fn startup_header_lines(app: &App, width: usize, theme: &theme::Theme) -> Vec<Li
                         Span::styled("✓ ", success),
                         Span::styled(compact_path(winner), dim),
                     ]));
+                    let loser_label = if category == "Skill warnings" {
+                        format!("{} (skipped)", compact_path(loser))
+                    } else {
+                        compact_path(loser)
+                    };
                     block.push(Line::from(vec![
                         Span::raw("    "),
                         Span::styled("✗ ", warning),
-                        Span::styled(compact_path(loser), dim),
+                        Span::styled(loser_label, dim),
                     ]));
                 } else {
                     let suffix = diag

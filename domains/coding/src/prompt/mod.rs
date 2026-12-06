@@ -115,7 +115,7 @@ impl SystemPromptFactory for CodingSystemPrompt {
                 .skills()
                 .iter()
                 .filter(|skill| !skill.is_inline())
-                .map(pi::skills::SkillPromptEntry::from)
+                .map(|skill| loaded.prompt_entry(skill))
                 .collect();
         }
         let contributions = options

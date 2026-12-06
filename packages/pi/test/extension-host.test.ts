@@ -2286,6 +2286,7 @@ test('activates resources_discover hook with relative resolution, unsubscribe, e
     pi.on("resources_discover", (event: any) => ({
       skillPaths: ["./skills-rel", "/abs/skills"],
       promptPaths: [\`./prompts-\${event.reason}\`],
+      themePaths: ["./themes-rel"],
     }));
   }`)
   await writeFile(extB, `export default (pi: any) => {
@@ -2313,7 +2314,7 @@ test('activates resources_discover hook with relative resolution, unsubscribe, e
   assert.deepEqual(startupManifest.discoveredResources, {
     skillPaths: [join(nested, 'skills-rel'), '/abs/skills', join(nested, 'extra-skills')],
     promptPaths: [join(nested, 'prompts-startup')],
-    themePaths: [],
+    themePaths: [join(nested, 'themes-rel')],
   })
   assert.deepEqual(
     startupManifest.diagnostics.map(diagnostic => ({
@@ -2341,7 +2342,7 @@ test('activates resources_discover hook with relative resolution, unsubscribe, e
   assert.deepEqual(reloadManifest.discoveredResources, {
     skillPaths: [join(nested, 'skills-rel'), '/abs/skills'],
     promptPaths: [join(nested, 'prompts-reload')],
-    themePaths: [],
+    themePaths: [join(nested, 'themes-rel')],
   })
   assert.deepEqual(reloadManifest.diagnostics, [])
 })

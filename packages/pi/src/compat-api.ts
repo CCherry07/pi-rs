@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 
 import { type TUnsafe, Type } from "typebox";
 
-function packageVersion(): string {
+function resolvePackageRoot(): { dir: string; version: string } {
   let directory = dirname(fileURLToPath(import.meta.url));
   for (;;) {
     const parent = dirname(directory);
@@ -15,20 +15,34 @@ function packageVersion(): string {
         version?: unknown;
       };
       if (manifest.name === "@pi-rs/cli" && typeof manifest.version === "string") {
-        return manifest.version;
+        return { dir: directory, version: manifest.version };
       }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
-    if (parent === directory) return "0.0.0";
+    if (parent === directory) return { dir: directory, version: "0.0.0" };
     directory = parent;
   }
 }
 
+const PACKAGE_INFO = resolvePackageRoot();
+
 /** Runtime exports commonly imported by Pi extensions. Type-only imports are
  * erased by jiti; this shim contains only runtime-neutral helpers. */
 export const CONFIG_DIR_NAME = ".pi";
-export const VERSION = packageVersion();
+export const VERSION = PACKAGE_INFO.version;
+export function getPackageDir(): string {
+  return PACKAGE_INFO.dir;
+}
+export function getReadmePath(): string {
+  return join(PACKAGE_INFO.dir, "README.md");
+}
+export function getDocsPath(): string {
+  return join(PACKAGE_INFO.dir, "docs");
+}
+export function getExamplesPath(): string {
+  return join(PACKAGE_INFO.dir, "examples");
+}
 export { getAgentDir } from "./extension-ui-paths.js";
 export { Type };
 
@@ -82,6 +96,19 @@ export function isFindToolResult(event: { toolName?: string } | null | undefined
 export function isLsToolResult(event: { toolName?: string } | null | undefined): boolean {
   return event?.toolName === "ls";
 }
+
+export function isPowerShellToolResult(event: { toolName?: string } | null | undefined): boolean {
+  return event?.toolName === "powershell";
+}
+
+export * from "./compat/truncate.js";
+export * from "./compat/diff-and-text.js";
+export * from "./compat/messages-and-ai.js";
+export * from "./compat/ui-and-system.js";
+export * from "./compat/extension-components.js";
+export * from "./compat/themes.js";
+export * from "./compat/tools.js";
+export type { AutocompleteProviderFactory, WorkingIndicatorOptions } from "./extension-ui.js";
 
 export type {
   UiNode, UiTone, UiInteraction, UiComponentEvent, UiMultiSelectAction, UiMultiSelectOption,

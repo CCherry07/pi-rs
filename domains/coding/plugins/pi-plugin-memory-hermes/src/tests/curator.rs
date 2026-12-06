@@ -24,7 +24,7 @@ fn setup(
         },
     );
     let skill = plugin
-        .store
+        .skills
         .create_skill(SkillCreate {
             scope: SkillScope::Global,
             name: "cargo-validation".into(),
@@ -33,7 +33,7 @@ fn setup(
         })
         .unwrap();
     let curator = Curator::new(
-        plugin.store.global_skill_root(),
+        plugin.skills.global_skill_root(),
         plugin.config.curator.clone(),
     );
     curator.adopt(&skill.name).unwrap();
@@ -164,7 +164,7 @@ async fn curator_rejects_project_access_and_preserves_uncopied_supporting_files(
     fs::write(skill.path.with_file_name("asset.bin"), [0, 255, 128]).unwrap();
     curator.adopt(&skill.name).unwrap();
     let project = plugin
-        .store
+        .skills
         .create_skill(SkillCreate {
             scope: SkillScope::Project,
             name: "project-only".into(),
@@ -173,7 +173,7 @@ async fn curator_rejects_project_access_and_preserves_uncopied_supporting_files(
         })
         .unwrap();
     let target = plugin
-        .store
+        .skills
         .create_skill(SkillCreate {
             scope: SkillScope::Global,
             name: "destination".into(),
@@ -216,7 +216,7 @@ async fn project_curator_reads_writes_and_rolls_back_only_its_bound_scope() {
     fs::create_dir(root.path().join(".git")).unwrap();
     let (plugin, global, global_skill) = setup(root.path());
     let project_skill = plugin
-        .store
+        .skills
         .create_skill(SkillCreate {
             scope: SkillScope::Project,
             name: global_skill.name.clone(),
@@ -310,7 +310,7 @@ async fn project_consolidation_resolves_the_destination_in_its_own_scope() {
     for name in ["source", global_destination.name.as_str()] {
         documents.push(
             plugin
-                .store
+                .skills
                 .create_skill(SkillCreate {
                     scope: SkillScope::Project,
                     name: name.into(),
@@ -377,7 +377,7 @@ async fn automatic_worker_maintains_project_when_global_is_paused() {
         },
     );
     let skill = plugin
-        .store
+        .skills
         .create_skill(SkillCreate {
             scope: SkillScope::Project,
             name: "old-project-workflow".into(),
@@ -399,7 +399,7 @@ async fn automatic_worker_maintains_project_when_global_is_paused() {
             state.last_activity_at = Some(0);
         })
         .unwrap();
-    let global = Curator::new(plugin.store.global_skill_root(), Config::default());
+    let global = Curator::new(plugin.skills.global_skill_root(), Config::default());
     global.update_state(|state| state.paused = true).unwrap();
     let (_manager, session, provider) = session(root.path(), plugin, vec![]).await;
     tokio::time::timeout(std::time::Duration::from_secs(45), async {

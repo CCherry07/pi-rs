@@ -1173,11 +1173,12 @@ async fn resources_discover_paths_load_skills_and_prompts_on_startup_and_reload(
         pi_settings::DefaultProjectTrust::Ask,
     )
     .unwrap();
+    let discovered_theme = project.join("ext-themes/ocean.json");
     let host = Arc::new(RecordingJsHost::default());
     *host.discovered_resources.lock().unwrap() = pi_js_plugin::JsDiscoveredResources {
         skill_paths: vec![discovered_skills.display().to_string()],
         prompt_paths: vec![discovered_prompts.display().to_string()],
-        theme_paths: Vec::new(),
+        theme_paths: vec![discovered_theme.display().to_string()],
     };
     let factory =
         ProductSessionFactory::new(config.clone(), trust, SettingsManager::new(&agent_dir))
@@ -1204,6 +1205,13 @@ async fn resources_discover_paths_load_skills_and_prompts_on_startup_and_reload(
         .collect::<Vec<_>>();
     assert!(commands.iter().any(|name| name == "skill:discovered-skill"));
     assert!(commands.iter().any(|name| name == "discovered-prompt"));
+    assert!(
+        session
+            .current()
+            .runtime_inventory()
+            .theme_paths()
+            .contains(&discovered_theme.display().to_string())
+    );
 
     session.reload().await.unwrap();
     {
@@ -1570,4 +1578,591 @@ async fn isolated_subagent_sessions_do_not_inherit_tui_presentation_or_ui_bridge
     }
 
     manager.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn prompt_template_discovery_overrides_cli_flags_and_cross_source_coexistence() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let agent_dir = root.join("agent");
+    let project = root.join("project");
+    let project_prompts = project.join(".pi/prompts");
+    let user_prompts = agent_dir.join("prompts");
+    let explicit_file = root.join("cli-only.md");
+    let missing_file = root.join("missing-cli.md");
+    let discovered_dir = project.join("ext-prompts");
+    let explicit_pkg = root.join("explicit-pkg");
+    let configured_pkg = root.join("configured-pkg");
+
+    std::fs::create_dir_all(&project_prompts).unwrap();
+    std::fs::create_dir_all(&user_prompts).unwrap();
+    std::fs::create_dir_all(&discovered_dir).unwrap();
+    std::fs::create_dir_all(explicit_pkg.join("prompts")).unwrap();
+    std::fs::create_dir_all(configured_pkg.join("prompts")).unwrap();
+
+    // Project prompts: keep, drop, dup, and a prompt colliding by name with built-in `/features` command.
+    std::fs::write(project_prompts.join("keep.md"), "Project keep").unwrap();
+    std::fs::write(project_prompts.join("drop.md"), "Project drop").unwrap();
+    std::fs::write(project_prompts.join("dup.md"), "Project winner").unwrap();
+    std::fs::write(
+        project_prompts.join("features.md"),
+        "User prompt named features",
+    )
+    .unwrap();
+
+    // User prompts: global and colliding dup.
+    std::fs::write(user_prompts.join("global.md"), "User global").unwrap();
+    std::fs::write(user_prompts.join("dup.md"), "User loser").unwrap();
+
+    // Explicit CLI prompt file + extension-discovered prompt + JS package prompts.
+    std::fs::write(&explicit_file, "CLI explicit prompt").unwrap();
+    std::fs::write(discovered_dir.join("ext_disc.md"), "Discovered prompt").unwrap();
+    std::fs::write(
+        explicit_pkg.join("package.json"),
+        r#"{"pi":{"prompts":["prompts"]}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        explicit_pkg.join("prompts/cli_pkg.md"),
+        "CLI package prompt",
+    )
+    .unwrap();
+    std::fs::write(
+        configured_pkg.join("package.json"),
+        r#"{"pi":{"prompts":["prompts"]}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        configured_pkg.join("prompts/cfg_pkg.md"),
+        "Configured package prompt",
+    )
+    .unwrap();
+
+    // Project settings exclude drop.md; user settings configure configured_pkg.
+    std::fs::write(
+        project.join(".pi/settings.json"),
+        serde_json::json!({ "prompts": ["-prompts/drop.md"] }).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        agent_dir.join("settings.json"),
+        serde_json::json!({ "packages": [configured_pkg.to_string_lossy()] }).to_string(),
+    )
+    .unwrap();
+
+    let (trust, _) = ProjectTrustService::new(
+        &agent_dir,
+        Some(true),
+        false,
+        pi_settings::DefaultProjectTrust::Ask,
+    )
+    .unwrap();
+    let host = Arc::new(RecordingJsHost::default());
+    *host.discovered_resources.lock().unwrap() = pi_js_plugin::JsDiscoveredResources {
+        skill_paths: Vec::new(),
+        prompt_paths: vec![discovered_dir.display().to_string()],
+        theme_paths: Vec::new(),
+    };
+
+    // Case 1: discover_prompt_templates = true (default):
+    // - Project/user defaults + overrides + configured pkg + explicit pkg + extension discover + CLI explicit.
+    // - Project `tidy.md` coexists cleanly with built-in `/tidy` extension command.
+    // - `dup.md` reports structured winner/loser in StartupResourceDiagnostic.
+    // - `missing_file` reports MissingPath diagnostic.
+    let mut cfg = app_config(&agent_dir, None);
+    cfg.cwd = project.clone();
+    cfg.session_path = agent_dir.join("prompts-enabled.jsonl");
+    cfg.trust_override = Some(true);
+    cfg.offline = true;
+    cfg.extensions = vec![explicit_pkg.to_string_lossy().into_owned()];
+    cfg.set_prompt_paths([
+        explicit_file.to_string_lossy().into_owned(),
+        missing_file.to_string_lossy().into_owned(),
+    ]);
+
+    let factory =
+        ProductSessionFactory::new(cfg.clone(), trust.clone(), SettingsManager::new(&agent_dir))
+            .with_plugin_context(PresentationMode::Tui, PluginContextBinding::new())
+            .with_js_plugin_host(host.clone());
+    let manager = MultiSessionManager::new(factory);
+    let session = manager
+        .create_session(
+            crate::CreateSessionOptionsWorkspaceExt::with_cwd(
+                pi_session::CreateSessionOptions::jsonl(&cfg.session_path),
+                &project,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let catalog = session.current().catalog().command_catalog();
+    let prompt_names: Vec<&str> = catalog
+        .iter()
+        .filter(|entry| entry.metadata.source == pi_plugin::CommandSource::Prompt)
+        .map(|entry| entry.spec.name.as_str())
+        .collect();
+    assert!(prompt_names.contains(&"keep"));
+    assert!(!prompt_names.contains(&"drop"));
+    assert!(prompt_names.contains(&"dup"));
+    assert!(prompt_names.contains(&"features"));
+    assert!(prompt_names.contains(&"global"));
+    assert!(prompt_names.contains(&"cli_pkg"));
+    assert!(prompt_names.contains(&"cfg_pkg"));
+    assert!(prompt_names.contains(&"ext_disc"));
+    assert!(prompt_names.contains(&"cli-only"));
+
+    // Cross-source coexistence: both Extension(/features) and Prompt(/features) exist in catalog.
+    assert!(catalog.iter().any(|entry| {
+        entry.spec.name == "features"
+            && entry.metadata.source == pi_plugin::CommandSource::Extension
+    }));
+
+    // Verify sourceInfo on CLI prompt and package prompt.
+    let cli_entry = catalog
+        .iter()
+        .find(|entry| entry.spec.name == "cli-only")
+        .unwrap();
+    assert_eq!(cli_entry.metadata.source_info.source, "cli");
+    assert_eq!(
+        cli_entry.metadata.source_info.scope,
+        pi_plugin::CommandSourceScope::Temporary
+    );
+    let pkg_entry = catalog
+        .iter()
+        .find(|entry| entry.spec.name == "cfg_pkg")
+        .unwrap();
+    assert_eq!(
+        pkg_entry.metadata.source_info.origin,
+        pi_plugin::CommandSourceOrigin::Package
+    );
+    assert_eq!(
+        pkg_entry.metadata.source_info.scope,
+        pi_plugin::CommandSourceScope::User
+    );
+
+    // Verify StartupResourceDiagnostic winner/loser for collision + MissingPath for missing CLI path.
+    let current = session.current();
+    let inventory = current.runtime_inventory();
+    let conflict = inventory
+        .diagnostics()
+        .iter()
+        .find(|diag| diag.category == "Prompt conflicts")
+        .unwrap();
+    assert_eq!(
+        conflict.winner.as_deref(),
+        Some(project_prompts.join("dup.md").to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        conflict.loser.as_deref(),
+        Some(user_prompts.join("dup.md").to_string_lossy().as_ref())
+    );
+    let missing_diag = inventory
+        .diagnostics()
+        .iter()
+        .find(|diag| diag.message == "Prompt template path does not exist")
+        .unwrap();
+    assert_eq!(
+        missing_diag.loser.as_deref(),
+        Some(missing_file.to_string_lossy().as_ref())
+    );
+    manager.shutdown().await.unwrap();
+
+    // Case 2: discover_prompt_templates = false (`--no-prompt-templates` / `-np`):
+    // - Skips project/user default dirs, settings.prompts, and configured packages.
+    // - Retains explicit CLI `--prompt-template`, `-e` explicit package prompts, and extension `resources_discover`,
+    //   and retains them across `/reload`.
+    let mut np_cfg = cfg.clone();
+    np_cfg.session_path = agent_dir.join("prompts-disabled.jsonl");
+    np_cfg.discover_prompt_templates = false;
+    np_cfg.set_prompt_paths([explicit_file.to_string_lossy().into_owned()]);
+
+    let np_factory =
+        ProductSessionFactory::new(np_cfg.clone(), trust, SettingsManager::new(&agent_dir))
+            .with_plugin_context(PresentationMode::Tui, PluginContextBinding::new())
+            .with_js_plugin_host(host);
+    let np_manager = MultiSessionManager::new(np_factory);
+    let np_session = np_manager
+        .create_session(
+            crate::CreateSessionOptionsWorkspaceExt::with_cwd(
+                pi_session::CreateSessionOptions::jsonl(&np_cfg.session_path),
+                &project,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    for phase in ["initial", "reloaded"] {
+        if phase == "reloaded" {
+            np_session.reload().await.unwrap();
+        }
+        let names: Vec<String> = np_session
+            .current()
+            .catalog()
+            .command_catalog()
+            .into_iter()
+            .filter(|entry| entry.metadata.source == pi_plugin::CommandSource::Prompt)
+            .map(|entry| entry.spec.name)
+            .collect();
+        assert_eq!(
+            names,
+            vec!["cli_pkg", "ext_disc", "cli-only"],
+            "phase: {phase}"
+        );
+    }
+
+    np_manager.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn skills_precedence_overrides_no_skills_and_enable_skill_commands_match_legacy_pi() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let agent_dir = root.join("agent");
+    let repo = root.join("repo");
+    let project = repo.join("packages/app");
+    let explicit_pkg = root.join("explicit-skill-pkg");
+    let configured_pkg = root.join("configured-skill-pkg");
+    let discovered_dir = root.join("extension-discovered-skills");
+    let cli_skill_dir = root.join("cli-skills");
+    let missing_skill = root.join("missing-skill.md");
+
+    let write_skill = |dir: &std::path::Path, name: &str, desc: &str, body: &str| {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: {desc}\n---\n{body}\n"),
+        )
+        .unwrap();
+    };
+
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::create_dir_all(project.join(".pi")).unwrap();
+    std::fs::create_dir_all(&agent_dir).unwrap();
+
+    // 1. Project settings.skills beats project auto (.pi/skills) and user settings.skills.
+    write_skill(
+        &project.join(".pi/custom-project-skills/settings-win"),
+        "settings-win",
+        "From project settings.skills",
+        "project-settings-body",
+    );
+    write_skill(
+        &project.join(".pi/skills/settings-win"),
+        "settings-win",
+        "From project auto",
+        "project-auto-body",
+    );
+    write_skill(
+        &agent_dir.join("custom-user-skills/settings-win"),
+        "settings-win",
+        "From user settings.skills",
+        "user-settings-body",
+    );
+    write_skill(
+        &agent_dir.join("custom-user-skills/user-cfg-only"),
+        "user-cfg-only",
+        "From user settings.skills",
+        "user-cfg-body",
+    );
+
+    // 2. Project auto (.pi/skills) with `-skills/drop` exclusion + ancestor `.agents/skills`.
+    write_skill(
+        &project.join(".pi/skills/keep"),
+        "keep",
+        "Kept project auto skill",
+        "keep-body",
+    );
+    write_skill(
+        &project.join(".pi/skills/drop"),
+        "drop",
+        "Excluded by -skills/drop",
+        "drop-body",
+    );
+    write_skill(
+        &repo.join(".agents/skills/ancestor-agent"),
+        "ancestor-agent",
+        "From repo root .agents/skills",
+        "ancestor-body",
+    );
+
+    // 3. User auto (`<agentDir>/skills`) beats configured package (#2781) and CLI `--skill`.
+    write_skill(
+        &agent_dir.join("skills/user-wins-pkg"),
+        "user-wins-pkg",
+        "User auto overrides package and CLI",
+        "user-auto-body",
+    );
+    write_skill(
+        &configured_pkg.join("skills/user-wins-pkg"),
+        "user-wins-pkg",
+        "Package loser",
+        "pkg-loser-body",
+    );
+    write_skill(
+        &configured_pkg.join("skills/cfg-pkg"),
+        "cfg-pkg",
+        "Configured package skill",
+        "cfg-pkg-body",
+    );
+    std::fs::write(
+        configured_pkg.join("package.json"),
+        r#"{"pi":{"skills":["skills"]}}"#,
+    )
+    .unwrap();
+
+    // 4. Explicit `-e` package skill beats everything and survives `--no-skills`.
+    write_skill(
+        &explicit_pkg.join("skills/cli-pkg"),
+        "cli-pkg",
+        "Explicit -e package skill",
+        "cli-pkg-body",
+    );
+    std::fs::write(
+        explicit_pkg.join("package.json"),
+        r#"{"pi":{"skills":["skills"]}}"#,
+    )
+    .unwrap();
+
+    // 5. Direct CLI `--skill` loses to user auto on collision, wins for unique name, survives `--no-skills`.
+    write_skill(
+        &cli_skill_dir.join("user-wins-pkg"),
+        "user-wins-pkg",
+        "CLI fallback loser",
+        "cli-loser-body",
+    );
+    write_skill(
+        &cli_skill_dir.join("cli-only"),
+        "cli-only",
+        "Unique CLI fallback skill",
+        "cli-only-body",
+    );
+
+    // 6. Extension `resources_discover` skill survives `--no-skills`.
+    write_skill(
+        &discovered_dir.join("ext-disc"),
+        "ext-disc",
+        "Discovered by extension",
+        "ext-disc-body",
+    );
+
+    // Settings: enableSkillCommands = false, project & user settings.skills + configured package.
+    std::fs::write(
+        agent_dir.join("settings.json"),
+        serde_json::json!({
+            "enableSkillCommands": false,
+            "skills": ["custom-user-skills"],
+            "packages": [configured_pkg.to_string_lossy()],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        project.join(".pi/settings.json"),
+        serde_json::json!({
+            "skills": ["custom-project-skills", "-skills/drop"],
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let (trust, _) = ProjectTrustService::new(
+        &agent_dir,
+        Some(true),
+        false,
+        pi_settings::DefaultProjectTrust::Ask,
+    )
+    .unwrap();
+    let host = Arc::new(RecordingJsHost::default());
+    *host.discovered_resources.lock().unwrap() = pi_js_plugin::JsDiscoveredResources {
+        skill_paths: vec![discovered_dir.display().to_string()],
+        prompt_paths: Vec::new(),
+        theme_paths: Vec::new(),
+    };
+
+    // Case 1: discover_skills = true (default).
+    let mut cfg = app_config(&agent_dir, None);
+    cfg.cwd = project.clone();
+    cfg.session_path = agent_dir.join("skills-enabled.jsonl");
+    cfg.trust_override = Some(true);
+    cfg.offline = true;
+    cfg.extensions = vec![explicit_pkg.to_string_lossy().into_owned()];
+    cfg.set_skill_paths([
+        cli_skill_dir.to_string_lossy().into_owned(),
+        missing_skill.to_string_lossy().into_owned(),
+    ]);
+
+    let factory =
+        ProductSessionFactory::new(cfg.clone(), trust.clone(), SettingsManager::new(&agent_dir))
+            .with_plugin_context(PresentationMode::Tui, PluginContextBinding::new())
+            .with_js_plugin_host(host.clone());
+    let manager = MultiSessionManager::new(factory);
+    let session = manager
+        .create_session(
+            crate::CreateSessionOptionsWorkspaceExt::with_cwd(
+                pi_session::CreateSessionOptions::jsonl(&cfg.session_path),
+                &project,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    // Even with `enableSkillCommands: false`, Skill commands remain registered for manual expansion & RPC.
+    let catalog = session.current().catalog().command_catalog();
+    let skill_entries: std::collections::HashMap<String, _> = catalog
+        .iter()
+        .filter(|entry| entry.metadata.source == pi_plugin::CommandSource::Skill)
+        .map(|entry| (entry.spec.name.clone(), entry.clone()))
+        .collect();
+    assert!(skill_entries.contains_key("skill:keep"));
+    assert!(!skill_entries.contains_key("skill:drop"));
+    assert!(skill_entries.contains_key("skill:ancestor-agent"));
+    assert!(skill_entries.contains_key("skill:user-cfg-only"));
+    assert!(skill_entries.contains_key("skill:cfg-pkg"));
+    assert!(skill_entries.contains_key("skill:cli-pkg"));
+    assert!(skill_entries.contains_key("skill:cli-only"));
+    assert!(skill_entries.contains_key("skill:ext-disc"));
+
+    // Verify winners & provenance.
+    let settings_win = &skill_entries["skill:settings-win"];
+    assert_eq!(
+        settings_win.metadata.source_info.path,
+        project
+            .join(".pi/custom-project-skills/settings-win/SKILL.md")
+            .to_string_lossy()
+    );
+    assert_eq!(
+        settings_win.metadata.source_info.scope,
+        pi_plugin::CommandSourceScope::Project
+    );
+
+    let user_wins = &skill_entries["skill:user-wins-pkg"];
+    assert_eq!(
+        user_wins.metadata.source_info.path,
+        agent_dir
+            .join("skills/user-wins-pkg/SKILL.md")
+            .to_string_lossy()
+    );
+    assert_eq!(
+        user_wins.metadata.source_info.scope,
+        pi_plugin::CommandSourceScope::User
+    );
+
+    let cfg_pkg_entry = &skill_entries["skill:cfg-pkg"];
+    assert_eq!(
+        cfg_pkg_entry.metadata.source_info.origin,
+        pi_plugin::CommandSourceOrigin::Package
+    );
+    assert_eq!(
+        cfg_pkg_entry.metadata.source_info.scope,
+        pi_plugin::CommandSourceScope::User
+    );
+
+    let cli_only_entry = &skill_entries["skill:cli-only"];
+    assert_eq!(cli_only_entry.metadata.source_info.source, "cli");
+    assert_eq!(
+        cli_only_entry.metadata.source_info.scope,
+        pi_plugin::CommandSourceScope::Temporary
+    );
+
+    // Verify StartupResourceEntry scopes and structured `[Skill warnings]` diagnostics.
+    let current = session.current();
+    let inventory = current.runtime_inventory();
+    let ancestor_inv = inventory
+        .skills()
+        .iter()
+        .find(|entry| entry.name == "ancestor-agent")
+        .unwrap();
+    assert_eq!(ancestor_inv.scope, "project");
+    let pkg_inv = inventory
+        .skills()
+        .iter()
+        .find(|entry| entry.name == "cfg-pkg")
+        .unwrap();
+    assert_eq!(pkg_inv.scope, "user");
+    assert_eq!(
+        pkg_inv.source.as_deref(),
+        Some(configured_pkg.to_string_lossy().as_ref())
+    );
+
+    let skill_warnings: Vec<_> = inventory
+        .diagnostics()
+        .iter()
+        .filter(|diag| diag.category == "Skill warnings")
+        .collect();
+    assert!(skill_warnings.iter().any(|diag| {
+        diag.message == "\"user-wins-pkg\" collision:"
+            && diag.winner.as_deref()
+                == Some(
+                    agent_dir
+                        .join("skills/user-wins-pkg/SKILL.md")
+                        .to_string_lossy()
+                        .as_ref(),
+                )
+            && diag.loser.as_deref()
+                == Some(
+                    configured_pkg
+                        .join("skills/user-wins-pkg/SKILL.md")
+                        .to_string_lossy()
+                        .as_ref(),
+                )
+    }));
+    assert!(skill_warnings.iter().any(|diag| {
+        diag.message == "skill path does not exist"
+            && diag.winner.is_none()
+            && diag.loser.as_deref() == Some(missing_skill.to_string_lossy().as_ref())
+    }));
+    manager.shutdown().await.unwrap();
+
+    // Case 2: discover_skills = false (`--no-skills` / `-ns`):
+    // Skips defaults, settings.skills, and configured packages; retains `-e` package, `--skill`, and `resources_discover`.
+    let mut ns_cfg = cfg.clone();
+    ns_cfg.session_path = agent_dir.join("skills-disabled.jsonl");
+    ns_cfg.discover_skills = false;
+    ns_cfg.set_skill_paths([cli_skill_dir.to_string_lossy().into_owned()]);
+
+    let ns_factory =
+        ProductSessionFactory::new(ns_cfg.clone(), trust, SettingsManager::new(&agent_dir))
+            .with_plugin_context(PresentationMode::Tui, PluginContextBinding::new())
+            .with_js_plugin_host(host);
+    let ns_manager = MultiSessionManager::new(ns_factory);
+    let ns_session = ns_manager
+        .create_session(
+            crate::CreateSessionOptionsWorkspaceExt::with_cwd(
+                pi_session::CreateSessionOptions::jsonl(&ns_cfg.session_path),
+                &project,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    for phase in ["initial", "reloaded"] {
+        if phase == "reloaded" {
+            ns_session.reload().await.unwrap();
+        }
+        let mut names: Vec<String> = ns_session
+            .current()
+            .catalog()
+            .command_catalog()
+            .into_iter()
+            .filter(|entry| entry.metadata.source == pi_plugin::CommandSource::Skill)
+            .map(|entry| entry.spec.name)
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                "skill:cli-only",
+                "skill:cli-pkg",
+                "skill:ext-disc",
+                "skill:user-wins-pkg",
+            ],
+            "phase: {phase}"
+        );
+    }
+
+    ns_manager.shutdown().await.unwrap();
 }

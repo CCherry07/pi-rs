@@ -3,16 +3,19 @@ import {
   CombinedAutocompleteProvider,
   setKeybindings,
   truncateToWidth,
+  type AutocompleteProvider,
   type EditorComponent,
   type EditorTheme,
   type KeybindingsManager,
   type SlashCommand,
 } from "@earendil-works/pi-tui";
+import { discoverThemes, resolveThemeByName, type ThemeDiscoveryOptions, type ThemeInfo } from "./compat/themes.js";
 import { createAppKeybindings, type WorkingStatusIndicator } from "./custom-editor.js";
 import { getAgentDir, withAgentDir } from "./extension-ui-paths.js";
 import { ExtensionTranscript } from "./extension-ui-transcript.js";
 import {
   PiComponentAdapter,
+  PiTheme,
   customLayout,
   getEditorTheme,
   piTheme,
@@ -20,7 +23,6 @@ import {
   type CustomFactory,
   type CustomTui,
   type PiComponent,
-  type PiTheme,
 } from "./pi-component-adapter.js";
 import { ExtensionFooter, type FooterDataProvider } from "./extension-footer.js";
 import {
@@ -96,7 +98,15 @@ function rpcDialogTimeout(timeout: number): number {
   // Match Node timers before crossing the integer native boundary, including fractional/overflow inputs.
   return timeout >= 1 && timeout <= 2_147_483_647 ? Math.trunc(timeout) : 1;
 }
-export type UiTheme = "light" | "dark" | "system";
+export type UiTheme = "light" | "dark" | "system" | (string & {});
+export interface WorkingIndicatorOptions {
+  /** Animation frames. Use an empty array to hide the indicator entirely. Custom frames are rendered verbatim. */
+  frames?: string[];
+  /** Frame interval in milliseconds for animated indicators. */
+  intervalMs?: number;
+}
+/** Wrap the current autocomplete provider with additional behavior. */
+export type AutocompleteProviderFactory = (current: AutocompleteProvider) => AutocompleteProvider;
 export type SlotFactory = (tui: CustomTui, theme: PiTheme) => PiComponent;
 export type FooterFactory = (tui: CustomTui, theme: PiTheme, data: FooterDataProvider) => PiComponent;
 export type CustomEditorComponent = EditorComponent & {
@@ -146,7 +156,15 @@ function nodeIdentities(root: UiNode, previous?: NodeIdentities): NodeIdentities
   visit(root);
   return nodes;
 }
-interface ExtensionUIOptions { agentDir?: string; cwd?: string; outputPad?: 0 | 1; showImages?: boolean }
+interface ExtensionUIOptions {
+  agentDir?: string;
+  cwd?: string;
+  projectTrusted?: boolean;
+  extraThemePaths?: readonly string[];
+  themeName?: string;
+  outputPad?: 0 | 1;
+  showImages?: boolean;
+}
 /** Generation-owned mounts and transport. Rust owns regions; Pi components own their local state. */
 export class ExtensionUI {
   readonly owner = randomUUID();
@@ -159,6 +177,10 @@ export class ExtensionUI {
   readonly #hostRequests = new Map<number, { resolve(value: string | undefined): void; reject(error: Error): void }>();
   readonly #agentDir: string;
   readonly #cwd: string;
+  readonly #projectTrusted: boolean;
+  #extraThemePaths: string[];
+  #activeTheme: PiTheme;
+  readonly #autocompleteWrappers: AutocompleteProviderFactory[] = [];
   #native?: NativeExtensionContext;
   #running = false;
   #retired = false;
@@ -170,6 +192,9 @@ export class ExtensionUI {
   #workingConfigured = false;
   #workingVisible = true;
   #workingMessage = "Working...";
+  #workingIndicator?: WorkingIndicatorOptions;
+  #workingRowFrameIndex = 0;
+  #workingRowTimer?: ReturnType<typeof setInterval>;
   #snapshot: UiSnapshot = uiSnapshotSchema.parse({ columns: 80, rows: 24, editorText: "", toolsExpanded: false });
   #keybindings?: KeybindingsManager;
   #editorFactory?: EditorFactory;
@@ -189,11 +214,47 @@ export class ExtensionUI {
   constructor(options: ExtensionUIOptions = {}) {
     this.#agentDir = options.agentDir ?? getAgentDir();
     this.#cwd = options.cwd ?? process.cwd();
+    this.#projectTrusted = options.projectTrusted ?? false;
+    this.#extraThemePaths = [...(options.extraThemePaths ?? [])];
+    this.#activeTheme =
+      (options.themeName ? resolveThemeByName(options.themeName, this.#themeDiscoveryOptions()) : undefined)
+      ?? piTheme;
     this.transcript = new ExtensionTranscript(() => this.#wake(), options.outputPad ?? 1, options.showImages ?? true);
   }
   run<T>(callback: () => T): T { return withAgentDir(this.#agentDir, callback); }
   get nativeContext() { return this.#native; }
-  get theme() { return piTheme; }
+  get theme(): PiTheme { return this.#activeTheme; }
+  setExtraThemePaths(paths: readonly string[]) {
+    const seen = new Set(this.#extraThemePaths);
+    for (const candidate of paths) {
+      if (candidate && !seen.has(candidate)) {
+        seen.add(candidate);
+        this.#extraThemePaths.push(candidate);
+      }
+    }
+  }
+  #themeDiscoveryOptions(): ThemeDiscoveryOptions {
+    return {
+      agentDir: this.#agentDir,
+      cwd: this.#cwd,
+      projectTrusted: this.#projectTrusted,
+      extraThemePaths: this.#extraThemePaths,
+    };
+  }
+  #workingFrames(): readonly string[] {
+    return this.#workingIndicator?.frames ?? WORKING_SPINNER_FRAMES;
+  }
+  #workingIntervalMs(): number {
+    const raw = this.#workingIndicator?.intervalMs ?? WORKING_SPINNER_INTERVAL_MS;
+    return Number.isFinite(raw) && raw > 0 ? Math.max(16, Math.round(raw)) : WORKING_SPINNER_INTERVAL_MS;
+  }
+  #buildAutocompleteProvider(): AutocompleteProvider {
+    let provider: AutocompleteProvider = new CombinedAutocompleteProvider(this.#slashCommands(), this.#cwd);
+    for (const wrapper of this.#autocompleteWrappers) {
+      provider = wrapper(provider);
+    }
+    return provider;
+  }
   #getKeybindings(): KeybindingsManager {
     if (!this.#keybindings) {
       this.#keybindings = createAppKeybindings(this.#agentDir);
@@ -302,7 +363,33 @@ export class ExtensionUI {
       regions.push({ id: "_statuses", placement: "footer", root: { id: "statuses", type: "text", text: sorted, tone: "muted" } });
     }
     if (this.#workingConfigured && this.#workingVisible && snapshot.isRunning && !editorSlot?.component.embedWorkingStatus) {
-      regions.push({ id: "_working", placement: "aboveEditor", root: { id: "working", type: "progress", text: this.#workingMessage } });
+      if (this.#workingIndicator !== undefined) {
+        const frames = this.#workingFrames();
+        if (frames.length === 0) {
+          regions.push({
+            id: "_working",
+            placement: "aboveEditor",
+            root: { id: "working", type: "text", text: this.#workingMessage, tone: "muted" },
+          });
+        } else {
+          const frame = frames[this.#workingRowFrameIndex % frames.length] ?? "";
+          regions.push({
+            id: "_working",
+            placement: "aboveEditor",
+            root: {
+              id: "working",
+              type: "custom",
+              lines: [`${frame} ${this.#workingMessage}`],
+              interactive: false,
+              mouse: false,
+              instanceId: "working-indicator",
+              keyRelease: false,
+            },
+          });
+        }
+      } else {
+        regions.push({ id: "_working", placement: "aboveEditor", root: { id: "working", type: "progress", text: this.#workingMessage } });
+      }
     }
     const document = {
       regions,
@@ -352,7 +439,38 @@ export class ExtensionUI {
       this.#report(error);
     }
   }
+  #syncWorkingRowTimer(isRunning: boolean) {
+    const needsRowTimer =
+      isRunning
+      && this.#workingConfigured
+      && this.#workingVisible
+      && this.#workingIndicator !== undefined
+      && this.#workingFrames().length > 1
+      && !this.#editorSlot?.component.embedWorkingStatus;
+    if (needsRowTimer && !this.#workingRowTimer) {
+      const interval = this.#workingIntervalMs();
+      this.#workingRowTimer = setInterval(() => {
+        const frames = this.#workingFrames();
+        if (this.#retired || !this.#snapshot.isRunning || frames.length <= 1) {
+          this.#stopWorkingRowTimer();
+          return;
+        }
+        this.#workingRowFrameIndex = (this.#workingRowFrameIndex + 1) % frames.length;
+        this.#changed();
+      }, interval);
+      this.#workingRowTimer.unref?.();
+    } else if (!needsRowTimer && this.#workingRowTimer) {
+      this.#stopWorkingRowTimer();
+    }
+  }
+  #stopWorkingRowTimer() {
+    if (this.#workingRowTimer) {
+      clearInterval(this.#workingRowTimer);
+      this.#workingRowTimer = undefined;
+    }
+  }
   #syncEditorWorkingIndicator(isRunning: boolean) {
+    this.#syncWorkingRowTimer(isRunning);
     const slot = this.#editorSlot;
     if (!slot || slot.component.embedWorkingStatus !== true || typeof slot.component.setWorkingStatusIndicator !== "function") {
       return;
@@ -364,26 +482,35 @@ export class ExtensionUI {
       const indicator: WorkingStatusIndicator = {
         kind: "working",
         renderInBorder: (width: number) => {
-          const frame = WORKING_SPINNER_FRAMES[slot.workingFrameIndex % WORKING_SPINNER_FRAMES.length]!;
+          const frames = this.#workingFrames();
+          if (frames.length === 0) return truncateToWidth(this.#workingMessage, Math.max(1, width), "");
+          const frame = frames[slot.workingFrameIndex % frames.length] ?? "";
           return truncateToWidth(`${frame} ${this.#workingMessage}`, Math.max(1, width), "");
         },
-        renderSpinnerInBorder: () => WORKING_SPINNER_FRAMES[slot.workingFrameIndex % WORKING_SPINNER_FRAMES.length]!,
+        renderSpinnerInBorder: () => {
+          const frames = this.#workingFrames();
+          if (frames.length === 0) return "";
+          return frames[slot.workingFrameIndex % frames.length] ?? "";
+        },
       };
       try {
         this.run(() => slot.component.setWorkingStatusIndicator?.(indicator));
       } catch (error) {
         this.#report(error);
       }
-      slot.workingTimer = setInterval(() => {
-        if (this.#retired || this.#editorSlot !== slot || !slot.workingActive) {
-          clearInterval(slot.workingTimer);
-          slot.workingTimer = undefined;
-          return;
-        }
-        slot.workingFrameIndex = (slot.workingFrameIndex + 1) % WORKING_SPINNER_FRAMES.length;
-        this.#changed();
-      }, WORKING_SPINNER_INTERVAL_MS);
-      slot.workingTimer.unref?.();
+      if (this.#workingFrames().length > 1) {
+        slot.workingTimer = setInterval(() => {
+          const frames = this.#workingFrames();
+          if (this.#retired || this.#editorSlot !== slot || !slot.workingActive || frames.length <= 1) {
+            clearInterval(slot.workingTimer);
+            slot.workingTimer = undefined;
+            return;
+          }
+          slot.workingFrameIndex = (slot.workingFrameIndex + 1) % frames.length;
+          this.#changed();
+        }, this.#workingIntervalMs());
+        slot.workingTimer.unref?.();
+      }
       this.#dirty = true;
     } else if (!shouldShow && slot.workingActive) {
       slot.workingActive = false;
@@ -863,7 +990,7 @@ export class ExtensionUI {
       };
 
       if (typeof editor.setAutocompleteProvider === "function") {
-        const provider = new CombinedAutocompleteProvider(this.#slashCommands(), this.#cwd);
+        const provider = this.#buildAutocompleteProvider();
         this.run(() => editor.setAutocompleteProvider?.(provider));
       }
 
@@ -1025,10 +1152,63 @@ export class ExtensionUI {
     if (this.#isRpc()) { this.#rpcNotification({ type: "notify", message: String(message), level }); return; }
     this.#native?.notify(JSON.stringify({ type: "uiNotify", message: String(message), level: level ?? "info" }));
   }
-  setTheme(name: UiTheme) {
+  getAllThemes(): ThemeInfo[] {
     this.#assertActive();
-    if (name !== "light" && name !== "dark" && name !== "system") throw new Error(`Unknown UI theme: ${name}`);
+    if (this.#isRpc()) return [];
+    return discoverThemes(this.#themeDiscoveryOptions());
+  }
+  getTheme(name: string): PiTheme | undefined {
+    this.#assertActive();
+    if (this.#isRpc()) return undefined;
+    return resolveThemeByName(name, this.#themeDiscoveryOptions());
+  }
+  setTheme(themeOrName: UiTheme | PiTheme): { success: boolean; error?: string } {
+    this.#assertActive();
+    if (this.#isRpc()) return { success: false, error: "Theme switching not supported in RPC mode" };
+    if (themeOrName instanceof PiTheme) {
+      this.#activeTheme = themeOrName;
+      if (this.#components.size > 0 || this.#editorSlot) this.#changed();
+      if (themeOrName.name) {
+        this.#command({ channel: "product", command: { type: "theme", name: themeOrName.name } });
+      }
+      return { success: true };
+    }
+    const name = typeof themeOrName === "string" ? themeOrName.trim() : "";
+    if (!name) return { success: false, error: `Unknown UI theme: ${String(themeOrName)}` };
+    const options = this.#themeDiscoveryOptions();
+    let resolved: PiTheme | undefined;
+    if (name.includes("/")) {
+      const [darkPart, lightPart, ...rest] = name.split("/");
+      if (rest.length === 0 && darkPart && lightPart) {
+        const darkTheme = resolveThemeByName(darkPart, options);
+        const lightTheme = resolveThemeByName(lightPart, options);
+        if (darkTheme && lightTheme) resolved = darkTheme;
+      }
+    } else {
+      resolved = resolveThemeByName(name, options);
+    }
+    if (!resolved) {
+      return { success: false, error: `Unknown UI theme: ${themeOrName}` };
+    }
+    this.#activeTheme = resolved;
+    if (this.#components.size > 0 || this.#editorSlot) this.#changed();
     this.#command({ channel: "product", command: { type: "theme", name } });
+    return { success: true };
+  }
+  addAutocompleteProvider(factory: AutocompleteProviderFactory) {
+    this.#assertActive();
+    if (this.#isRpc()) return;
+    this.#autocompleteWrappers.push(factory);
+    const slot = this.#editorSlot;
+    if (slot && typeof slot.component.setAutocompleteProvider === "function") {
+      try {
+        const provider = this.#buildAutocompleteProvider();
+        this.run(() => slot.component.setAutocompleteProvider?.(provider));
+        this.#changed();
+      } catch (error) {
+        this.#report(error);
+      }
+    }
   }
   setProgress(active: boolean) { this.#assertActive(); this.#command({ channel: "product", command: { type: "progress", active } }); }
   setProgramStatus(status: { state: "working" | "error" | "success" | "clear"; text?: string; progress?: number }) {
@@ -1082,6 +1262,27 @@ export class ExtensionUI {
   setToolsExpanded(expanded: boolean) { this.#assertActive(); this.#command({ channel: "product", command: { type: "toolsExpanded", expanded } }); }
   setWorkingMessage(message = "Working...") { this.#workingConfigured = true; this.#workingMessage = message; this.#syncEditorWorkingIndicator(this.#snapshot.isRunning); this.#changed(); }
   setWorkingVisible(visible: boolean) { this.#workingConfigured = true; this.#workingVisible = visible; this.#syncEditorWorkingIndicator(this.#snapshot.isRunning); this.#changed(); }
+  setWorkingIndicator(options?: WorkingIndicatorOptions) {
+    this.#assertActive();
+    if (this.#isRpc()) return;
+    this.#workingIndicator = options === undefined
+      ? undefined
+      : {
+          ...(options.frames !== undefined ? { frames: [...options.frames] } : {}),
+          ...(options.intervalMs !== undefined ? { intervalMs: options.intervalMs } : {}),
+        };
+    this.#workingConfigured = true;
+    this.#workingRowFrameIndex = 0;
+    this.#stopWorkingRowTimer();
+    const slot = this.#editorSlot;
+    if (slot?.workingTimer) {
+      clearInterval(slot.workingTimer);
+      slot.workingTimer = undefined;
+      slot.workingActive = false;
+    }
+    this.#syncEditorWorkingIndicator(this.#snapshot.isRunning);
+    this.#changed();
+  }
   setHiddenThinkingLabel(label?: string) { this.transcript.setHiddenThinkingLabel(label); }
   hostOperation(operation: UiHostOperation): Promise<string | undefined> {
     this.#assertActive();
@@ -1103,6 +1304,8 @@ export class ExtensionUI {
     for (const request of this.#hostRequests.values()) request.reject(new Error("Extension UI generation retired"));
     this.#hostRequests.clear();
     for (const id of [...this.#regions.keys()]) this.#remove(id);
+    this.#stopWorkingRowTimer();
+    this.#autocompleteWrappers.length = 0;
     this.#editorFactory = undefined;
     this.#clearEditorSlot();
     this.#components.clear();

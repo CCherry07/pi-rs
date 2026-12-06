@@ -450,6 +450,9 @@ pub(super) fn set_tools_expanded(app: &mut App, expanded: bool) {
     app.tools_expanded = expanded;
     app.item_expanded_overrides.clear();
     app.expanded_tool_groups.clear();
+    app.tool_group_transitions.clear();
+    app.settled_tool_group_counts.clear();
+    app.tool_group_transition_revision = app.tool_group_transition_revision.wrapping_add(1);
     app.overrides_revision = app.overrides_revision.wrapping_add(1);
 }
 
@@ -1112,7 +1115,7 @@ fn handle_transcript_click(app: &mut App, column: u16, row: u16) {
             return;
         }
         if let Some(group_key) = block.tool_group_key.clone() {
-            app.toggle_tool_group(&group_key);
+            app.toggle_tool_group_animated(&group_key, Instant::now());
             return;
         }
         if let Some(index) = block.transcript_index {

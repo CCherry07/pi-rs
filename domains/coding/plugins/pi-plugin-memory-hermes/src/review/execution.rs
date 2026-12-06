@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, Weak};
 use pi_core::RunId;
 use serde_json::Value;
 
-use crate::consolidation::ConsolidationBudget;
+use crate::core_memory::consolidation::ConsolidationBudget;
 
 /// The generation's shared tools use this weak directory to find the state
 /// owned by the foreground plugin or an invocation-private review plugin.
@@ -50,7 +50,7 @@ impl HermesRuns {
 #[derive(Default)]
 pub(crate) struct HermesRunState {
     pub(crate) kind: HermesRunKind,
-    pub(crate) curator_target: Option<crate::curator::scope::Target>,
+    pub(crate) curator_target: Option<crate::skills::curator::scope::Target>,
     pub(crate) consolidation: ConsolidationBudget,
     pub(crate) review: Option<ReviewObservations>,
 }
@@ -134,7 +134,7 @@ impl Drop for HermesRunLease {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::MemoryResult;
+    use crate::core_memory::MemoryResult;
     use serde_json::json;
 
     #[test]

@@ -121,6 +121,17 @@ fn present_memory(ctx: &ToolPresentationContext<'_>) -> Presentation {
             ViewStyle::semantic(SemanticColor::Dim),
         ),
     ]);
+    if ctx
+        .details()
+        .and_then(|d| d.get("staged"))
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        header.push(ViewSpan::styled(
+            format!("{sep}staged"),
+            ViewStyle::semantic(SemanticColor::Warning).bold(),
+        ));
+    }
     if let Some(usage) = ctx
         .details()
         .and_then(|d| d.get("usage"))
@@ -266,21 +277,46 @@ fn present_memory_search(ctx: &ToolPresentationContext<'_>) -> Presentation {
 
 fn present_session_search(ctx: &ToolPresentationContext<'_>) -> Presentation {
     let sep = sep(ctx);
-    let query_summary = ctx
+    let session_id = ctx
+        .args
+        .get("session_id")
+        .or_else(|| ctx.args.get("sessionId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let around_message_id = ctx
+        .args
+        .get("around_message_id")
+        .or_else(|| ctx.args.get("aroundMessageId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let query_summary = if let (Some(session), Some(anchor)) = (session_id, around_message_id) {
+        format!(
+            "scroll {}@{}",
+            truncate_chars(session, 16),
+            truncate_chars(anchor, 16)
+        )
+    } else if let Some(session) = session_id {
+        format!("read {}", truncate_chars(session, 24))
+    } else if let Some(q) = ctx
         .args
         .get("query")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|q| format!("\"{q}\""))
-        .or_else(|| {
-            ctx.args
-                .get("markdown")
-                .and_then(Value::as_str)
-                .and_then(|md| md.lines().find(|l| !l.trim().is_empty()))
-                .map(|line| truncate_chars(line.trim(), 56))
-        })
-        .unwrap_or_else(|| "anchors".to_string());
+    {
+        format!("\"{q}\"")
+    } else if let Some(line) = ctx
+        .args
+        .get("markdown")
+        .and_then(Value::as_str)
+        .and_then(|md| md.lines().find(|l| !l.trim().is_empty()))
+    {
+        truncate_chars(line.trim(), 56)
+    } else {
+        "browse".to_string()
+    };
 
     let mut header = ViewLine::new(vec![
         ViewSpan::styled("session search", ViewStyle::semantic(SemanticColor::Muted)),
@@ -290,9 +326,27 @@ fn present_session_search(ctx: &ToolPresentationContext<'_>) -> Presentation {
             ViewStyle::slot("memory.accent", SemanticColor::Accent).bold(),
         ),
     ]);
-    if let Some(role) = ctx.args.get("role").and_then(Value::as_str) {
+    if let Some(role) = ctx
+        .args
+        .get("role_filter")
+        .or_else(|| ctx.args.get("roleFilter"))
+        .or_else(|| ctx.args.get("role"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
         header.push(ViewSpan::styled(
             format!("{sep}role:{role}"),
+            ViewStyle::semantic(SemanticColor::Dim),
+        ));
+    }
+    if let Some(source) = ctx
+        .args
+        .get("source")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        header.push(ViewSpan::styled(
+            format!("{sep}source:{source}"),
             ViewStyle::semantic(SemanticColor::Dim),
         ));
     }

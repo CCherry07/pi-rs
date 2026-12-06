@@ -146,7 +146,9 @@ impl SettingRowKind {
             Self::ShowImages => "Render inline images in supported terminals",
             Self::AutoResizeImages => "Fit attached images within 2000x2000",
             Self::BlockImages => "Omit image blocks before provider submission",
-            Self::SkillCommands => "Register /skill:<name> slash commands",
+            Self::SkillCommands => {
+                "Show /skill:<name> commands in autocomplete (manual /skill:<name> still works)"
+            }
             Self::DefaultProjectTrust => "Global trust policy for unseen project folders",
         }
     }

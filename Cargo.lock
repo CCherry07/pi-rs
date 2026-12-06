@@ -3843,6 +3843,7 @@ dependencies = [
  "pi-utils",
  "pi-workspace",
  "regex",
+ "reqwest 0.12.28",
  "rusqlite",
  "same-file",
  "serde",
@@ -4043,6 +4044,7 @@ name = "pi-plugin-skills"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "ignore",
  "pi-core",
  "pi-plugin",
  "pi-runtime",

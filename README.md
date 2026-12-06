@@ -51,7 +51,9 @@ behavior, and being explicit whenever the Rust product diverges.
 - **Image input**: attach images with startup `@file` in TUI, print, or JSON mode; paste local
   clipboard images with `Ctrl+V`. Shared image handling validates, resizes, and converts formats.
 - **Skills and prompt templates**: global and project discovery, `/skill:<name>` commands, Markdown
-  prompt-template slash commands, and generation-time system prompt contributions.
+  prompt-template slash commands (`--prompt-template <PATH>`, `--no-prompt-templates` / `-np`,
+  `settings.prompts` `+`/`-`/`!` overrides, and `[p]`/`[u]`/`[t]` TUI autocomplete source tags),
+  and generation-time system prompt contributions.
 - **Hermes memory and Curator**: persistent user facts, background learning, and scoped maintenance
   of global and trusted-project skills, with ownership checks, archives, backups, and rollback.
 - **Scheduled prompts**: persistent one-shot, interval, and cron jobs through `schedule` and
@@ -408,7 +410,7 @@ project/
 ├── AGENTS.md            # Project context; not gated by trust
 ├── CLAUDE.md            # Project context; not gated by trust
 ├── .agents/skills/      # Discovered from cwd toward the Git root
-├── .hermes/skills/      # Memory-plugin skills at the trusted Git root
+├── .hermes/skills/      # Hermes memory-plugin skills at the trusted Git root (active when memory is enabled)
 └── .pi/
     ├── settings.json    # Project extensions and packages
     ├── schedule/        # Trusted cwd-local scheduled prompts
@@ -456,9 +458,14 @@ See [feature configuration](apps/pi-cli/README.md#runtime-feature-switches) for 
 ## Memory and skill curation
 
 Hermes is the default memory provider. `MEMORY.md` and `USER.md` under
-`<agent-dir>/pi-hermes-memory/` store durable facts and preferences; each session receives a frozen
-prompt snapshot. Successful writes persist immediately but do not replace that session's snapshot.
-The `memory` tool targets global memory or user notes, not project-specific memory files.
+`<agent-dir>/pi-hermes-memory/` store durable facts and preferences, alongside optional global
+`SOUL.md` (`soulPath` → `<agent-dir>/SOUL.md` → `<global-dir>/SOUL.md`) and `STANDING.md`; each
+session receives a frozen prompt snapshot. Successful writes persist immediately but do not replace
+that session's snapshot. By default, `backgroundDeleteGate` is enabled so background review
+`replace`/`remove` mutations stage for approval under `/memory [pending|approve|reject|status]`
+while pure `add` commits directly (`writeApproval: true` stages all writes). `session_search`
+supports Browse, Discovery (FTS5 with lineage dedup and tool args/results), Read, and Scroll modes,
+and an optional HTTP `externalProvider` can be paired alongside built-in memory.
 Background reviews can save verified learning, and `/refine [focus]` starts a review explicitly.
 These are pi-rs product features inspired by Hermes, not built-in Pi compatibility guarantees.
 
@@ -600,6 +607,7 @@ Built-in commands include:
 /help                       Show commands
 /quit                       Exit
 /skill:<name> [task]        Invoke a discovered skill explicitly
+/memory [subcommand]       Review pending memory approvals or inspect memory status
 /refine [focus]            Review the conversation for reusable learning (Hermes)
 /curator [arguments]       Inspect and maintain scoped Hermes skill libraries
 /schedule [action]         Manage persistent scheduled prompts

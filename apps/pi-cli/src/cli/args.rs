@@ -148,6 +148,18 @@ pub(crate) struct Cli {
     #[arg(long = "skill", value_name = "PATH")]
     pub(crate) skills: Vec<String>,
 
+    /// Disable automatic skill discovery and loading.
+    #[arg(long)]
+    pub(crate) no_skills: bool,
+
+    /// Load prompt templates from a Markdown file or directory. May be repeated.
+    #[arg(long = "prompt-template", value_name = "PATH")]
+    pub(crate) prompt_templates: Vec<String>,
+
+    /// Disable automatic prompt template discovery and loading.
+    #[arg(long)]
+    pub(crate) no_prompt_templates: bool,
+
     /// Trust project-local settings and resources without prompting.
     #[arg(short = 'a', long, conflicts_with = "no_approve", global = true)]
     pub(crate) approve: bool,
@@ -453,6 +465,10 @@ fn normalize_pi_arg(argument: OsString) -> OsString {
         OsString::from("--no-approve")
     } else if argument == "-ne" {
         OsString::from("--no-extensions")
+    } else if argument == "-np" {
+        OsString::from("--no-prompt-templates")
+    } else if argument == "-ns" {
+        OsString::from("--no-skills")
     } else if argument == "-nt" {
         OsString::from("--no-tools")
     } else {
@@ -1249,5 +1265,65 @@ mod tests {
             assert!(cli.no_extensions);
             assert!(cli.no_approve);
         }
+    }
+
+    #[test]
+    fn prompt_template_flags_and_np_alias_parse_and_survive_extension_flag_splitting() {
+        let input = [
+            "--mode",
+            "rpc",
+            "-np",
+            "--prompt-template",
+            "install",
+            "--prompt-template=templates with spaces/review.md",
+            "--fixture-enabled",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let (arguments, values) = split_extension_flags(input);
+        assert_eq!(
+            values,
+            BTreeMap::from([("fixture-enabled".into(), json!(true))])
+        );
+        let cli = Cli::try_parse_pi_from(arguments).unwrap();
+        assert!(cli.no_prompt_templates);
+        assert_eq!(
+            cli.prompt_templates,
+            ["install", "templates with spaces/review.md"]
+        );
+        assert!(cli.prompt.is_empty());
+
+        let long_flag = Cli::try_parse_pi_from(vec!["--no-prompt-templates".into()]).unwrap();
+        assert!(long_flag.no_prompt_templates);
+        assert!(Cli::try_parse_pi_from(vec!["--prompt-template".into()]).is_err());
+    }
+
+    #[test]
+    fn skill_flags_and_ns_alias_parse_and_survive_extension_flag_splitting() {
+        let input = [
+            "--mode",
+            "rpc",
+            "-ns",
+            "--skill",
+            "install",
+            "--skill=library with spaces/SKILL.md",
+            "--fixture-enabled",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let (arguments, values) = split_extension_flags(input);
+        assert_eq!(
+            values,
+            BTreeMap::from([("fixture-enabled".into(), json!(true))])
+        );
+        let cli = Cli::try_parse_pi_from(arguments).unwrap();
+        assert!(cli.no_skills);
+        assert_eq!(cli.skills, ["install", "library with spaces/SKILL.md"]);
+        assert!(cli.prompt.is_empty());
+
+        let long_flag = Cli::try_parse_pi_from(vec!["--no-skills".into()]).unwrap();
+        assert!(long_flag.no_skills);
     }
 }

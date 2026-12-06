@@ -1,5 +1,7 @@
 //! Bounded pre-compaction/session-close preservation through the same Agent fork.
-use crate::{config::HermesMemoryConfig, execution::HermesRuns};
+use super::execution::HermesRuns;
+use super::transport;
+use crate::config::HermesMemoryConfig;
 use pi_core::{AbortHandle, AbortSignal};
 use pi_plugin::SessionSnapshot;
 use pi_session::SessionPluginContext;
@@ -19,9 +21,9 @@ pub(crate) async fn flush_if_due(
     }
     let prompt = format!(
         "The conversation is about to lose context. Preserve its durable learning now.\n\n{}",
-        crate::transport::review_prompt(true, true)
+        transport::review_prompt(true, true)
     );
-    let errors = match crate::transport::run_review(
+    let errors = match transport::run_review(
         &context.session,
         &context.models,
         config,
@@ -32,9 +34,7 @@ pub(crate) async fn flush_if_due(
     )
     .await
     {
-        Ok(outcome) => {
-            crate::transport::finish_review(&context.session, &context.ui, config, &outcome)
-        }
+        Ok(outcome) => transport::finish_review(&context.session, &context.ui, config, &outcome),
         Err(error) => vec![error],
     };
     for error in errors {

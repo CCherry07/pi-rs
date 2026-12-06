@@ -8,6 +8,18 @@ use crate::{
     PluginId, Provider, ProviderId, ProviderPlugin, ProviderPluginDriver, Result, Tool,
 };
 
+const COMMAND_SOURCE_PRIORITY: [crate::CommandSource; 3] = [
+    crate::CommandSource::Extension,
+    crate::CommandSource::Skill,
+    crate::CommandSource::Prompt,
+];
+
+fn command_source(command: &dyn Command) -> crate::CommandSource {
+    command
+        .metadata()
+        .map_or(crate::CommandSource::Extension, |metadata| metadata.source)
+}
+
 #[derive(Clone)]
 struct RegisteredCommand {
     owner: PluginId,
@@ -23,8 +35,8 @@ pub struct RegistriesBuilder {
     model_order: Vec<(ProviderId, ModelId)>,
     typed_model_order: Vec<(crate::ModelType, ProviderId, ModelId)>,
     tool_discovery: HashMap<String, crate::ToolDiscovery>,
-    commands: HashMap<String, RegisteredCommand>,
-    command_order: Vec<String>,
+    commands: HashMap<(crate::CommandSource, String), RegisteredCommand>,
+    command_order: Vec<(crate::CommandSource, String)>,
     providers: HashMap<ProviderId, (PluginId, Arc<dyn Provider>)>,
     provider_overrides: HashSet<ProviderId>,
     models: HashMap<(ProviderId, ModelId), (PluginId, ModelSpec)>,
@@ -65,7 +77,11 @@ impl RegistriesBuilder {
         self.register_command_with_completions(owner, command, Vec::new())
     }
 
-    /// Freezes completion data with the command; duplicate registration changes neither.
+    /// Freezes completion data with the command; duplicate registration within
+    /// the same [`CommandSource`] changes neither. Distinct command sources
+    /// (for example `Extension` vs `Prompt`) may coexist under the same name
+    /// and are resolved deterministically by source priority (`Extension` >
+    /// `Skill` > `Prompt`).
     pub fn register_command_with_completions(
         &mut self,
         owner: PluginId,
@@ -73,12 +89,14 @@ impl RegistriesBuilder {
         completions: Vec<crate::UiCompletion>,
     ) -> Result<()> {
         let name = command.spec().name;
-        if self.commands.contains_key(&name) {
+        let source = command_source(command.as_ref());
+        let key = (source, name.clone());
+        if self.commands.contains_key(&key) {
             return Err(CoreError::DuplicateCommand(name));
         }
-        self.command_order.push(name.clone());
+        self.command_order.push(key.clone());
         self.commands.insert(
-            name,
+            key,
             RegisteredCommand {
                 owner,
                 command,
@@ -289,8 +307,8 @@ pub struct FrozenRegistries {
     tools: HashMap<String, (PluginId, Arc<dyn Tool>)>,
     tool_order: Vec<String>,
     tool_discovery: HashMap<String, crate::ToolDiscovery>,
-    commands: HashMap<String, RegisteredCommand>,
-    command_order: Vec<String>,
+    commands: HashMap<(crate::CommandSource, String), RegisteredCommand>,
+    command_order: Vec<(crate::CommandSource, String)>,
     models: ModelRuntime,
     presenters: Arc<crate::PresentationRegistry>,
 }
@@ -388,17 +406,39 @@ impl FrozenRegistries {
         Arc::clone(&self.presenters)
     }
 
-    pub fn command(&self, name: &str) -> Option<Arc<dyn Command>> {
+    /// Looks up a command registered under an exact [`CommandSource`].
+    pub fn command_for_source(
+        &self,
+        source: crate::CommandSource,
+        name: &str,
+    ) -> Option<Arc<dyn Command>> {
         self.commands
-            .get(name)
+            .get(&(source, name.to_string()))
             .map(|entry| Arc::clone(&entry.command))
     }
 
+    /// Looks up a command by name using Pi's source priority (`Extension` > `Skill` > `Prompt`).
+    pub fn command(&self, name: &str) -> Option<Arc<dyn Command>> {
+        self.command_entry(name)
+            .map(|entry| Arc::clone(&entry.command))
+    }
+
+    fn command_entry(&self, name: &str) -> Option<&RegisteredCommand> {
+        COMMAND_SOURCE_PRIORITY
+            .iter()
+            .find_map(|source| self.commands.get(&(*source, name.to_string())))
+    }
+
+    /// Unique command specs sorted by name, resolving cross-source collisions
+    /// by Pi's source priority (`Extension` > `Skill` > `Prompt`).
     pub fn command_specs(&self) -> Vec<crate::CommandSpec> {
-        let mut specs = self
-            .commands
-            .values()
-            .map(|entry| entry.command.spec())
+        let mut names = HashSet::new();
+        for (_, name) in &self.command_order {
+            names.insert(name.as_str());
+        }
+        let mut specs = names
+            .into_iter()
+            .filter_map(|name| self.command_entry(name).map(|entry| entry.command.spec()))
             .collect::<Vec<_>>();
         specs.sort_by(|left, right| left.name.cmp(&right.name));
         specs
@@ -406,13 +446,20 @@ impl FrozenRegistries {
 
     /// Returns detached metadata snapshots in command and candidate registration order.
     pub fn command_completions(&self) -> Vec<crate::CommandCompletions> {
+        let mut emitted = HashSet::new();
         self.command_order
             .iter()
-            .filter_map(|name| {
-                let entry = self.commands.get(name)?;
-                (!entry.completions.is_empty()).then(|| crate::CommandCompletions {
+            .filter_map(|(source, name)| {
+                let winner = self.command_entry(name)?;
+                if command_source(winner.command.as_ref()) != *source {
+                    return None;
+                }
+                if !emitted.insert(name.as_str()) {
+                    return None;
+                }
+                (!winner.completions.is_empty()).then(|| crate::CommandCompletions {
                     name: name.clone(),
-                    items: entry.completions.to_vec(),
+                    items: winner.completions.to_vec(),
                 })
             })
             .collect()
@@ -421,7 +468,7 @@ impl FrozenRegistries {
     pub fn command_catalog(&self) -> Vec<crate::CommandCatalogEntry> {
         self.command_order
             .iter()
-            .filter_map(|name| self.commands.get(name))
+            .filter_map(|key| self.commands.get(key))
             .map(|entry| crate::CommandCatalogEntry {
                 spec: entry.command.spec(),
                 metadata: entry
@@ -626,7 +673,17 @@ impl FrozenRegistries {
     }
 
     pub fn command_owner(&self, name: &str) -> Option<&PluginId> {
-        self.commands.get(name).map(|entry| &entry.owner)
+        self.command_entry(name).map(|entry| &entry.owner)
+    }
+
+    pub fn command_owner_for_source(
+        &self,
+        source: crate::CommandSource,
+        name: &str,
+    ) -> Option<&PluginId> {
+        self.commands
+            .get(&(source, name.to_string()))
+            .map(|entry| &entry.owner)
     }
 
     pub fn provider_owner(&self, id: &ProviderId) -> Option<&PluginId> {
@@ -635,5 +692,114 @@ impl FrozenRegistries {
 
     pub fn model_owner(&self, provider: &ProviderId, id: &ModelId) -> Option<&PluginId> {
         self.models.model_owner(provider, id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        CommandContext, CommandError, CommandMetadata, CommandOutcome, CommandSource,
+        CommandSourceInfo, CommandSourceOrigin, CommandSourceScope, CommandSpec,
+    };
+    use async_trait::async_trait;
+
+    struct StubCommand {
+        name: &'static str,
+        description: &'static str,
+        source: CommandSource,
+    }
+
+    #[async_trait]
+    impl Command for StubCommand {
+        fn spec(&self) -> CommandSpec {
+            CommandSpec {
+                name: self.name.to_string(),
+                description: self.description.to_string(),
+                argument_hint: None,
+            }
+        }
+
+        fn metadata(&self) -> Option<CommandMetadata> {
+            Some(CommandMetadata {
+                source: self.source,
+                source_info: CommandSourceInfo {
+                    path: format!("/{}", self.name),
+                    source: "local".to_string(),
+                    scope: CommandSourceScope::User,
+                    origin: CommandSourceOrigin::TopLevel,
+                    base_dir: None,
+                    changelog_path: None,
+                },
+            })
+        }
+
+        async fn execute(
+            &self,
+            _context: CommandContext,
+            _arguments: String,
+        ) -> std::result::Result<CommandOutcome, CommandError> {
+            Ok(CommandOutcome::TransformInput(self.description.to_string()))
+        }
+    }
+
+    #[test]
+    fn commands_allow_cross_source_coexistence_and_reject_same_source_duplicates() {
+        let mut builder = RegistriesBuilder::new();
+        builder
+            .register_command(
+                PluginId::new("prompt-templates"),
+                Arc::new(StubCommand {
+                    name: "review",
+                    description: "prompt review",
+                    source: CommandSource::Prompt,
+                }),
+            )
+            .expect("register prompt command");
+        builder
+            .register_command(
+                PluginId::new("ext-a"),
+                Arc::new(StubCommand {
+                    name: "review",
+                    description: "extension review",
+                    source: CommandSource::Extension,
+                }),
+            )
+            .expect("cross-source extension command may coexist with prompt");
+
+        let duplicate = builder.register_command(
+            PluginId::new("ext-b"),
+            Arc::new(StubCommand {
+                name: "review",
+                description: "duplicate extension review",
+                source: CommandSource::Extension,
+            }),
+        );
+        assert!(matches!(duplicate, Err(CoreError::DuplicateCommand(name)) if name == "review"));
+
+        let frozen = builder.freeze();
+        assert_eq!(
+            frozen.command("review").unwrap().spec().description,
+            "extension review"
+        );
+        assert_eq!(
+            frozen
+                .command_for_source(CommandSource::Prompt, "review")
+                .unwrap()
+                .spec()
+                .description,
+            "prompt review"
+        );
+        assert_eq!(
+            frozen.command_owner("review"),
+            Some(&PluginId::new("ext-a"))
+        );
+        assert_eq!(
+            frozen.command_owner_for_source(CommandSource::Prompt, "review"),
+            Some(&PluginId::new("prompt-templates"))
+        );
+        assert_eq!(frozen.command_catalog().len(), 2);
+        assert_eq!(frozen.command_specs().len(), 1);
+        assert_eq!(frozen.command_specs()[0].description, "extension review");
     }
 }

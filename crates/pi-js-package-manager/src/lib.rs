@@ -35,20 +35,60 @@ pub struct ResolveRequest {
     pub offline: bool,
 }
 
+/// Scope of a resolved package resource.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolvedResourceScope {
+    Workspace,
+    Project,
+    User,
+    Temporary,
+}
+
+/// Origin of a resolved package resource.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolvedResourceOrigin {
+    Package,
+    TopLevel,
+}
+
+/// One resolved skill file along with its package provenance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedSkillResource {
+    pub path: PathBuf,
+    pub source: String,
+    pub scope: ResolvedResourceScope,
+    pub origin: ResolvedResourceOrigin,
+    pub base_dir: PathBuf,
+    pub explicit_cli: bool,
+}
+
+/// One resolved prompt template file along with its package provenance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedPromptResource {
+    pub path: PathBuf,
+    pub source: String,
+    pub scope: ResolvedResourceScope,
+    pub origin: ResolvedResourceOrigin,
+    pub base_dir: PathBuf,
+    pub explicit_cli: bool,
+}
+
 /// A fully resolved, ordered JavaScript extension load list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resolution {
     pub extension_paths: Vec<PathBuf>,
     pub extension_identities: Vec<ResolvedExtensionIdentity>,
     pub skill_paths: Vec<PathBuf>,
+    pub skill_resources: Vec<ResolvedSkillResource>,
     pub prompt_paths: Vec<PathBuf>,
+    pub prompt_resources: Vec<ResolvedPromptResource>,
     pub theme_paths: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, Default)]
 struct ResolvedPackageResources {
-    skills: Vec<PathBuf>,
-    prompts: Vec<PathBuf>,
+    skills: Vec<ResolvedSkillResource>,
+    prompts: Vec<ResolvedPromptResource>,
     themes: Vec<PathBuf>,
 }
 
@@ -234,6 +274,14 @@ impl PackageManager {
     /// Reads skill resources from already installed configured packages only.
     /// Settings browsing must not install packages or execute lifecycle scripts.
     pub fn installed_skill_paths(&self) -> Vec<PathBuf> {
+        self.installed_skill_resources()
+            .into_iter()
+            .map(|entry| entry.path)
+            .collect()
+    }
+
+    /// Reads skill resources with package provenance from already installed configured packages only.
+    pub fn installed_skill_resources(&self) -> Vec<ResolvedSkillResource> {
         let sources = self.configured_packages();
         let mut resources = ResolvedPackageResources::default();
         let mut extensions = Vec::new();
@@ -254,7 +302,7 @@ impl PackageManager {
                 );
             }
         }
-        dedupe_paths(resources.skills)
+        dedupe_skill_resources(resources.skills)
     }
 
     /// Resolves explicit CLI sources first, then all configured sources in Pi precedence.
@@ -276,6 +324,12 @@ impl PackageManager {
             .filter(|identity| seen_identities.insert(identity.clone()))
             .collect();
         let extension_paths = extensions.into_iter().map(|entry| entry.path).collect();
+        for skill in &mut explicit_resources.skills {
+            skill.explicit_cli = true;
+        }
+        for prompt in &mut explicit_resources.prompts {
+            prompt.explicit_cli = true;
+        }
         explicit_resources
             .skills
             .extend(configured_resources.skills);
@@ -285,11 +339,23 @@ impl PackageManager {
         explicit_resources
             .themes
             .extend(configured_resources.themes);
+        let skill_resources = dedupe_skill_resources(explicit_resources.skills);
+        let skill_paths = skill_resources
+            .iter()
+            .map(|entry| entry.path.clone())
+            .collect();
+        let prompt_resources = dedupe_prompt_resources(explicit_resources.prompts);
+        let prompt_paths = prompt_resources
+            .iter()
+            .map(|entry| entry.path.clone())
+            .collect();
         Ok(Resolution {
             extension_paths,
             extension_identities,
-            skill_paths: dedupe_paths(explicit_resources.skills),
-            prompt_paths: dedupe_paths(explicit_resources.prompts),
+            skill_paths,
+            skill_resources,
+            prompt_paths,
+            prompt_resources,
             theme_paths: dedupe_paths(explicit_resources.themes),
         })
     }
@@ -1713,10 +1779,30 @@ impl ExtensionMetadata {
     }
 }
 
+impl From<SourceScope> for ResolvedResourceScope {
+    fn from(scope: SourceScope) -> Self {
+        match scope {
+            SourceScope::Workspace => Self::Workspace,
+            SourceScope::Project => Self::Project,
+            SourceScope::User => Self::User,
+            SourceScope::Temporary => Self::Temporary,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExtensionOrigin {
     Package,
     TopLevel,
+}
+
+impl From<ExtensionOrigin> for ResolvedResourceOrigin {
+    fn from(origin: ExtensionOrigin) -> Self {
+        match origin {
+            ExtensionOrigin::Package => Self::Package,
+            ExtensionOrigin::TopLevel => Self::TopLevel,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1982,13 +2068,32 @@ fn collect_package_contents(
     filter: Option<&PackageFilter>,
     metadata: ExtensionMetadata,
 ) -> bool {
+    let resource_metadata = metadata.clone();
     let recognized = collect_package_extensions(package_root, extensions, filter, metadata);
     let skills = collect_package_resource_paths(package_root, ResourceKind::Skill, filter);
     let prompts = collect_package_resource_paths(package_root, ResourceKind::Prompt, filter);
     let themes = collect_package_resource_paths(package_root, ResourceKind::Theme, filter);
     let has_resources = !skills.is_empty() || !prompts.is_empty() || !themes.is_empty();
-    resources.skills.extend(skills);
-    resources.prompts.extend(prompts);
+    resources
+        .skills
+        .extend(skills.into_iter().map(|path| ResolvedSkillResource {
+            path,
+            source: resource_metadata.source.clone(),
+            scope: resource_metadata.scope.into(),
+            origin: resource_metadata.origin.into(),
+            base_dir: package_root.to_path_buf(),
+            explicit_cli: false,
+        }));
+    resources
+        .prompts
+        .extend(prompts.into_iter().map(|path| ResolvedPromptResource {
+            path,
+            source: resource_metadata.source.clone(),
+            scope: resource_metadata.scope.into(),
+            origin: resource_metadata.origin.into(),
+            base_dir: package_root.to_path_buf(),
+            explicit_cli: false,
+        }));
     resources.themes.extend(themes);
     recognized || has_resources || read_pi_manifest(package_root).is_some()
 }
@@ -2125,38 +2230,71 @@ fn collect_resource_files(path: &Path, kind: ResourceKind) -> Vec<PathBuf> {
         return Vec::new();
     }
     let root = path.to_path_buf();
+    let mut ignore_stack = Vec::new();
     let mut output = Vec::new();
-    collect_resource_directory(path, &root, kind, &mut output);
+    collect_resource_directory(path, &root, kind, &mut ignore_stack, &mut output);
     output
+}
+
+fn is_ignored_by_stack(stack: &[Gitignore], path: &Path, is_dir: bool) -> bool {
+    for matcher in stack.iter().rev() {
+        match matcher.matched(path, is_dir) {
+            ignore::Match::Ignore(_) => return true,
+            ignore::Match::Whitelist(_) => return false,
+            ignore::Match::None => {}
+        }
+    }
+    false
 }
 
 fn collect_resource_directory(
     directory: &Path,
     root: &Path,
     kind: ResourceKind,
+    ignore_stack: &mut Vec<Gitignore>,
     output: &mut Vec<PathBuf>,
 ) {
+    let pushed_ignore = if let Some(matcher) = build_ignore_matcher(directory) {
+        ignore_stack.push(matcher);
+        true
+    } else {
+        false
+    };
     let mut entries = match fs::read_dir(directory) {
         Ok(entries) => entries.filter_map(Result::ok).collect::<Vec<_>>(),
-        Err(_) => return,
+        Err(_) => {
+            if pushed_ignore {
+                ignore_stack.pop();
+            }
+            return;
+        }
     };
     entries.sort_by_key(fs::DirEntry::file_name);
     if matches!(kind, ResourceKind::Skill) {
         let declared = directory.join("SKILL.md");
-        if declared.is_file() {
+        if declared.is_file() && !is_ignored_by_stack(ignore_stack, &declared, false) {
             output.push(declared);
+            if pushed_ignore {
+                ignore_stack.pop();
+            }
             return;
         }
     }
     for entry in entries {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if name.starts_with('.') || name == "node_modules" {
+        if name.starts_with('.')
+            || name == "node_modules"
+            || (matches!(kind, ResourceKind::Skill) && name == "SKILL.md")
+        {
             continue;
         }
         let path = entry.path();
         if path.is_dir() {
-            collect_resource_directory(&path, root, kind, output);
+            if is_ignored_by_stack(ignore_stack, &path, true) {
+                continue;
+            }
+            collect_resource_directory(&path, root, kind, ignore_stack, output);
         } else if path.extension().is_some_and(|extension| {
             extension
                 == if matches!(kind, ResourceKind::Theme) {
@@ -2166,9 +2304,13 @@ fn collect_resource_directory(
                 }
         }) && (matches!(kind, ResourceKind::Prompt | ResourceKind::Theme)
             || directory == root)
+            && !is_ignored_by_stack(ignore_stack, &path, false)
         {
             output.push(path);
         }
+    }
+    if pushed_ignore {
+        ignore_stack.pop();
     }
 }
 
@@ -2259,6 +2401,22 @@ fn dedupe_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     paths
         .into_iter()
         .filter(|path| seen.insert(canonical_or_original(path)))
+        .collect()
+}
+
+fn dedupe_skill_resources(resources: Vec<ResolvedSkillResource>) -> Vec<ResolvedSkillResource> {
+    let mut seen = HashSet::new();
+    resources
+        .into_iter()
+        .filter(|entry| seen.insert(canonical_or_original(&entry.path)))
+        .collect()
+}
+
+fn dedupe_prompt_resources(resources: Vec<ResolvedPromptResource>) -> Vec<ResolvedPromptResource> {
+    let mut seen = HashSet::new();
+    resources
+        .into_iter()
+        .filter(|entry| seen.insert(canonical_or_original(&entry.path)))
         .collect()
 }
 
@@ -2852,6 +3010,140 @@ mod path_tests {
         });
         assert!(!manager.installed_skill_paths().is_empty());
         assert!(!agent.join("npm").exists());
+    }
+
+    #[tokio::test]
+    async fn resolve_tracks_prompt_resource_provenance_and_explicit_cli_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = dir.path().join("agent");
+        let explicit_pkg = dir.path().join("explicit-pkg");
+        let configured_pkg = dir.path().join("configured-pkg");
+        std::fs::create_dir_all(&agent).unwrap();
+        std::fs::create_dir_all(explicit_pkg.join("prompts")).unwrap();
+        std::fs::create_dir_all(configured_pkg.join("prompts")).unwrap();
+        std::fs::write(
+            explicit_pkg.join("package.json"),
+            r#"{"pi":{"prompts":["prompts"]}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            configured_pkg.join("package.json"),
+            r#"{"pi":{"prompts":["prompts"]}}"#,
+        )
+        .unwrap();
+        let explicit_prompt = explicit_pkg.join("prompts/cli_one.md");
+        let configured_prompt = configured_pkg.join("prompts/cfg_one.md");
+        std::fs::write(&explicit_prompt, "CLI package prompt").unwrap();
+        std::fs::write(&configured_prompt, "Configured package prompt").unwrap();
+        std::fs::write(
+            agent.join("settings.json"),
+            serde_json::json!({ "packages": [configured_pkg.to_string_lossy()] }).to_string(),
+        )
+        .unwrap();
+
+        let manager = super::PackageManager::new(super::ResolveRequest {
+            cwd: dir.path().into(),
+            agent_dir: agent,
+            project_trusted: true,
+            explicit_sources: vec![explicit_pkg.to_string_lossy().into_owned()],
+            discover_extensions: true,
+            offline: true,
+        });
+        let resolution = manager.resolve().await.unwrap();
+
+        assert_eq!(resolution.prompt_resources.len(), 2);
+        assert_eq!(resolution.prompt_paths.len(), 2);
+
+        let first = &resolution.prompt_resources[0];
+        assert_eq!(first.path, explicit_prompt);
+        assert!(first.explicit_cli);
+        assert_eq!(first.scope, super::ResolvedResourceScope::Temporary);
+        assert_eq!(first.origin, super::ResolvedResourceOrigin::Package);
+        assert_eq!(first.base_dir, explicit_pkg);
+
+        let second = &resolution.prompt_resources[1];
+        assert_eq!(second.path, configured_prompt);
+        assert!(!second.explicit_cli);
+        assert_eq!(second.scope, super::ResolvedResourceScope::User);
+        assert_eq!(second.origin, super::ResolvedResourceOrigin::Package);
+        assert_eq!(second.base_dir, configured_pkg);
+    }
+
+    #[tokio::test]
+    async fn resolve_tracks_skill_resource_provenance_explicit_cli_and_ignore_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = dir.path().join("agent");
+        let explicit_pkg = dir.path().join("explicit-skill-pkg");
+        let configured_pkg = dir.path().join("configured-skill-pkg");
+        std::fs::create_dir_all(&agent).unwrap();
+        std::fs::create_dir_all(explicit_pkg.join("skills/cli-skill")).unwrap();
+        std::fs::create_dir_all(configured_pkg.join("skills/cfg-skill")).unwrap();
+        std::fs::create_dir_all(configured_pkg.join("skills/ignored-skill")).unwrap();
+        std::fs::write(
+            explicit_pkg.join("package.json"),
+            r#"{"pi":{"skills":["skills"]}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            configured_pkg.join("package.json"),
+            r#"{"pi":{"skills":["skills"]}}"#,
+        )
+        .unwrap();
+        std::fs::write(configured_pkg.join("skills/.gitignore"), "ignored-skill/\n").unwrap();
+        let explicit_skill = explicit_pkg.join("skills/cli-skill/SKILL.md");
+        let configured_skill = configured_pkg.join("skills/cfg-skill/SKILL.md");
+        std::fs::write(
+            &explicit_skill,
+            "---\nname: cli-skill\ndescription: CLI package skill\n---\nbody",
+        )
+        .unwrap();
+        std::fs::write(
+            &configured_skill,
+            "---\nname: cfg-skill\ndescription: Configured package skill\n---\nbody",
+        )
+        .unwrap();
+        std::fs::write(
+            configured_pkg.join("skills/ignored-skill/SKILL.md"),
+            "---\nname: ignored-skill\ndescription: Should be ignored\n---\nbody",
+        )
+        .unwrap();
+        std::fs::write(
+            agent.join("settings.json"),
+            serde_json::json!({ "packages": [configured_pkg.to_string_lossy()] }).to_string(),
+        )
+        .unwrap();
+
+        let manager = super::PackageManager::new(super::ResolveRequest {
+            cwd: dir.path().into(),
+            agent_dir: agent,
+            project_trusted: true,
+            explicit_sources: vec![explicit_pkg.to_string_lossy().into_owned()],
+            discover_extensions: true,
+            offline: true,
+        });
+        let resolution = manager.resolve().await.unwrap();
+
+        assert_eq!(resolution.skill_resources.len(), 2);
+        assert_eq!(resolution.skill_paths.len(), 2);
+
+        let first = &resolution.skill_resources[0];
+        assert_eq!(first.path, explicit_skill);
+        assert!(first.explicit_cli);
+        assert_eq!(first.scope, super::ResolvedResourceScope::Temporary);
+        assert_eq!(first.origin, super::ResolvedResourceOrigin::Package);
+        assert_eq!(first.base_dir, explicit_pkg);
+
+        let second = &resolution.skill_resources[1];
+        assert_eq!(second.path, configured_skill);
+        assert!(!second.explicit_cli);
+        assert_eq!(second.scope, super::ResolvedResourceScope::User);
+        assert_eq!(second.origin, super::ResolvedResourceOrigin::Package);
+        assert_eq!(second.base_dir, configured_pkg);
+
+        let installed = manager.installed_skill_resources();
+        assert_eq!(installed.len(), 1);
+        assert_eq!(installed[0].path, configured_skill);
+        assert_eq!(installed[0].origin, super::ResolvedResourceOrigin::Package);
     }
 
     #[test]

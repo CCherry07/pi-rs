@@ -1,8 +1,9 @@
 //! Explicit user-requested consolidation. Overflow never spawns another Agent.
 use crate::{
     config::HermesMemoryConfig,
-    execution::HermesRuns,
-    store::{HermesMemoryStore, MemoryResult, MemoryTarget},
+    core_memory::{CoreMemoryStore, MemoryResult},
+    model::MemoryTarget,
+    review::execution::HermesRuns,
 };
 use pi_core::AbortHandle;
 use pi_plugin::{CommandContext, EphemeralSessionStatus};
@@ -48,7 +49,7 @@ impl ConsolidationBudget {
 
 pub(crate) async fn with_command_context(
     context: &CommandContext,
-    store: Arc<HermesMemoryStore>,
+    store: Arc<CoreMemoryStore>,
     runs: Arc<HermesRuns>,
     target: MemoryTarget,
 ) -> ConsolidationResult {
@@ -59,7 +60,7 @@ pub(crate) async fn with_command_context(
         let before = store.entries(target).map_err(|e| e.to_string())?.join("\n§\n");
         let config: &HermesMemoryConfig = store.config();
         let prompt = format!("The user requested consolidation of target '{}'. Use memory to merge overlapping entries and remove stale notes. Preserve useful facts. Current entries:\n{before}", target.as_str());
-        let mut request = crate::transport::request(config, runs, context.session.active_tools().map_err(|e| e.to_string())?, &prompt,
+        let mut request = crate::review::transport::request(config, runs, context.session.active_tools().map_err(|e| e.to_string())?, &prompt,
             context.models.all().map_err(|e| e.to_string())?, context.models.current().map_err(|e| e.to_string())?, Duration::from_millis(config.consolidation_timeout_ms))?;
         request.origin = "memory_consolidation".into();
         request.tools.retain(|name| name == "memory");

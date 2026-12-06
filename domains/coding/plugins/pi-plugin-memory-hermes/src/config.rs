@@ -3,9 +3,11 @@
 //! Runtime configuration uses Pi JSON naming; behavioral defaults follow
 //! NousResearch/hermes-agent e629c900a87622ddcc31f67a4b4a756b239fbaf0.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use pi_core::ThinkingLevel;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 pub(crate) const ENTRY_DELIMITER: &str = "\n§\n";
@@ -13,6 +15,7 @@ pub(crate) const MEMORY_FILE: &str = "MEMORY.md";
 pub(crate) const USER_FILE: &str = "USER.md";
 pub(crate) const FAILURE_FILE: &str = "failures.md";
 pub(crate) const STANDING_FILE: &str = "STANDING.md";
+pub(crate) const SOUL_FILE: &str = "SOUL.md";
 pub(crate) const DEFAULT_PROJECTS_MEMORY_DIR: &str = "projects-memory";
 pub(crate) const DEFAULT_MEMORY_CHAR_LIMIT: usize = 2_200;
 pub(crate) const DEFAULT_USER_CHAR_LIMIT: usize = 1_375;
@@ -20,6 +23,8 @@ pub(crate) const DEFAULT_PROJECT_CHAR_LIMIT: usize = 5_000;
 pub(crate) const DEFAULT_NUDGE_INTERVAL: u64 = 10;
 pub(crate) const DEFAULT_FLUSH_MIN_TURNS: u64 = 6;
 pub(crate) const DEFAULT_CONSOLIDATION_TIMEOUT_MS: u64 = 180_000;
+pub(crate) const DEFAULT_EXTERNAL_PREFETCH_TIMEOUT_MS: u64 = 8_000;
+pub(crate) const DEFAULT_EXTERNAL_SYNC_TIMEOUT_MS: u64 = 10_000;
 pub(crate) const DEFAULT_FAILURE_INJECTION_MAX_AGE_DAYS: i64 = 7;
 pub(crate) const DEFAULT_FAILURE_INJECTION_MAX_ENTRIES: usize = 5;
 pub(crate) const STANDING_MAX_ENTRIES: usize = 20;
@@ -63,6 +68,61 @@ pub(crate) enum MemoryNotificationMode {
     Verbose,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ExternalToolConfig {
+    pub(crate) name: String,
+    #[serde(default)]
+    pub(crate) label: Option<String>,
+    pub(crate) description: String,
+    #[serde(default = "default_external_tool_parameters")]
+    pub(crate) parameters: Value,
+}
+
+fn default_external_tool_parameters() -> Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {}
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExternalProviderConfig {
+    pub(crate) id: String,
+    pub(crate) base_url: String,
+    pub(crate) api_key_env: Option<String>,
+    pub(crate) prefetch_timeout_ms: u64,
+    pub(crate) sync_timeout_ms: u64,
+    pub(crate) allow_subagent_prefetch: bool,
+    pub(crate) headers: BTreeMap<String, String>,
+    pub(crate) tools: Vec<ExternalToolConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CompactionConfig {
+    pub(crate) threshold_ratio: Option<u8>,
+    pub(crate) protect_first: usize,
+    pub(crate) protect_last: usize,
+    pub(crate) tail_token_budget: Option<u64>,
+    pub(crate) summary_max_tokens: Option<u64>,
+    pub(crate) max_ineffective_attempts: u8,
+    pub(crate) fail_open: bool,
+}
+
+impl Default for CompactionConfig {
+    fn default() -> Self {
+        Self {
+            threshold_ratio: None,
+            protect_first: 2,
+            protect_last: 8,
+            tail_token_budget: None,
+            summary_max_tokens: None,
+            max_ineffective_attempts: 2,
+            fail_open: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct HermesMemoryConfig {
     pub(crate) curator: crate::curator::Config,
@@ -89,6 +149,11 @@ pub(crate) struct HermesMemoryConfig {
     pub(crate) failure_injection_max_entries: usize,
     pub(crate) consolidation_timeout_ms: u64,
     pub(crate) standing_instructions_enabled: bool,
+    pub(crate) write_approval: bool,
+    pub(crate) background_delete_gate: bool,
+    pub(crate) soul_path: Option<PathBuf>,
+    pub(crate) compaction: CompactionConfig,
+    pub(crate) external_provider: Option<ExternalProviderConfig>,
 }
 
 impl Default for HermesMemoryConfig {
@@ -118,6 +183,11 @@ impl Default for HermesMemoryConfig {
             failure_injection_max_entries: DEFAULT_FAILURE_INJECTION_MAX_ENTRIES,
             consolidation_timeout_ms: DEFAULT_CONSOLIDATION_TIMEOUT_MS,
             standing_instructions_enabled: false,
+            write_approval: false,
+            background_delete_gate: true,
+            soul_path: None,
+            compaction: CompactionConfig::default(),
+            external_provider: None,
         }
     }
 }
@@ -216,6 +286,12 @@ impl HermesMemoryConfig {
             "standingInstructionsEnabled",
             &mut config.standing_instructions_enabled,
         );
+        set_bool(object, "writeApproval", &mut config.write_approval);
+        set_bool(
+            object,
+            "backgroundDeleteGate",
+            &mut config.background_delete_gate,
+        );
         if let Some(memory_dir) = owned_string(object, "memoryDir", true) {
             config.memory_dir = normalize_memory_dir(&memory_dir);
         }
@@ -233,6 +309,15 @@ impl HermesMemoryConfig {
         config.llm_model_override = owned_string(object, "llmModelOverride", true);
         config.llm_thinking_override =
             string(object, "llmThinkingOverride").and_then(parse_thinking);
+        if let Some(soul_path) = owned_string(object, "soulPath", true) {
+            config.soul_path = normalize_memory_dir(&soul_path);
+        }
+        if let Some(compaction) = object.get("compaction").and_then(Value::as_object) {
+            parse_compaction_config(compaction, &mut config.compaction);
+        }
+        if let Some(ext) = object.get("externalProvider").and_then(Value::as_object) {
+            config.external_provider = parse_external_provider(ext);
+        }
         config
     }
 
@@ -265,6 +350,97 @@ impl HermesMemoryConfig {
             )
         })
     }
+}
+
+fn parse_compaction_config(object: &Map<String, Value>, target: &mut CompactionConfig) {
+    if let Some(ratio) = object
+        .get("thresholdRatio")
+        .and_then(Value::as_u64)
+        .filter(|value| (10..=95).contains(value))
+    {
+        target.threshold_ratio = Some(ratio as u8);
+    }
+    set_usize(object, "protectFirst", &mut target.protect_first);
+    set_usize(object, "protectLast", &mut target.protect_last);
+    if let Some(budget) = object
+        .get("tailTokenBudget")
+        .and_then(Value::as_u64)
+        .filter(|value| *value > 0)
+    {
+        target.tail_token_budget = Some(budget);
+    }
+    if let Some(max_tokens) = object
+        .get("summaryMaxTokens")
+        .and_then(Value::as_u64)
+        .filter(|value| *value > 0)
+    {
+        target.summary_max_tokens = Some(max_tokens);
+    }
+    if let Some(attempts) = object
+        .get("maxIneffectiveAttempts")
+        .and_then(Value::as_u64)
+        .filter(|value| (1..=10).contains(value))
+    {
+        target.max_ineffective_attempts = attempts as u8;
+    }
+    set_bool(object, "failOpen", &mut target.fail_open);
+}
+
+fn parse_external_provider(object: &Map<String, Value>) -> Option<ExternalProviderConfig> {
+    let kind = string(object, "kind").unwrap_or("http");
+    if !kind.eq_ignore_ascii_case("http") {
+        return None;
+    }
+    let base_url = owned_string(object, "baseUrl", true)?;
+    let id = owned_string(object, "id", true).unwrap_or_else(|| "external-http".to_string());
+    let api_key_env = owned_string(object, "apiKeyEnv", true);
+    let mut prefetch_timeout_ms = DEFAULT_EXTERNAL_PREFETCH_TIMEOUT_MS;
+    set_u64(object, "prefetchTimeoutMs", &mut prefetch_timeout_ms);
+    if prefetch_timeout_ms == 0 {
+        prefetch_timeout_ms = DEFAULT_EXTERNAL_PREFETCH_TIMEOUT_MS;
+    }
+    let mut sync_timeout_ms = DEFAULT_EXTERNAL_SYNC_TIMEOUT_MS;
+    set_u64(object, "syncTimeoutMs", &mut sync_timeout_ms);
+    if sync_timeout_ms == 0 {
+        sync_timeout_ms = DEFAULT_EXTERNAL_SYNC_TIMEOUT_MS;
+    }
+    let mut allow_subagent_prefetch = false;
+    set_bool(
+        object,
+        "allowSubagentPrefetch",
+        &mut allow_subagent_prefetch,
+    );
+    let mut headers = BTreeMap::new();
+    if let Some(map) = object.get("headers").and_then(Value::as_object) {
+        for (key, value) in map {
+            if let Some(value) = value.as_str()
+                && !key.trim().is_empty()
+            {
+                headers.insert(key.trim().to_string(), value.to_string());
+            }
+        }
+    }
+    let tools = object
+        .get("tools")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| serde_json::from_value::<ExternalToolConfig>(item.clone()).ok())
+                .filter(|tool| !tool.name.trim().is_empty() && !tool.description.trim().is_empty())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    Some(ExternalProviderConfig {
+        id,
+        base_url,
+        api_key_env,
+        prefetch_timeout_ms,
+        sync_timeout_ms,
+        allow_subagent_prefetch,
+        headers,
+        tools,
+    })
 }
 
 fn string<'a>(object: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
@@ -390,6 +566,8 @@ mod tests {
         assert_eq!(config.skill_nudge_interval, 10);
         assert_eq!(config.consolidation_timeout_ms, 180_000);
         assert_eq!(config.memory_notifications, MemoryNotificationMode::On);
+        assert!(!config.write_approval);
+        assert!(config.background_delete_gate);
     }
 
     #[test]

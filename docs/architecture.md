@@ -768,8 +768,7 @@ active. Neither the ceiling nor the resolved selection is serialized into sessio
 in live registries; disabling a feature does not delete its persisted data. Providers, core tools,
 explicit native/JS/MCP plugins, general context resources, and read-only skill-file management remain
 independent. This is deliberate pi-rs composition policy, not Cargo dependency pruning or a plugin
-security boundary. In particular disabling skills/templates removes their built-in plugin, unlike
-legacy Pi's `noSkills`/`noPromptTemplates` automatic-discovery suppression, which retains explicit paths.
+security boundary. In particular disabling `features.skills` or `features.promptTemplates` removes the built-in plugin completely, whereas `--no-skills` (`-ns`) and `--no-prompt-templates` (`-np`) match legacy Pi's automatic-discovery suppression by skipping default directories, `settings.skills`/`settings.prompts`, configured packages (and Hermes managed skill roots), while retaining explicit `--skill`/`--prompt-template`, `-e` package, and extension `resources_discover` resources.
 Coding's factory-backed `FeaturesPlugin` always registers `/features [global|project]`, even when
 every optional feature is disabled. The command selects a settings scope and edits allowed flags
 through ordinary native `UiComponent` / `Select` nodes; the TUI owns rendering and keyboard state.
@@ -2088,7 +2087,8 @@ interactive selector. Non-interactive `ask` resolves to untrusted.
 Trust-requiring resources are the current cwd's `.pi/settings.json`, `mcp.json`, `extensions`, `plugins`,
 `plugins.json`, `plugins.lock`, `skills`, `prompts`, `themes`, `SYSTEM.md`, and
 `APPEND_SYSTEM.md`, plus `.agents/skills` found from cwd toward
-the repository root and `.hermes/skills` at
+the repository root and Hermes's `.hermes/skills` probe
+(`pi_plugin_memory_hermes::has_trust_requiring_project_skills`) at
 the repository root. The user-level `~/.agents/skills` root is always trusted. The current runtime
 uses the decision to gate project `.pi` prompt files, project skill roots, project JavaScript
 settings/packages/extensions, and native plugin manifests. The Rust JavaScript PackageManager is
@@ -2117,32 +2117,69 @@ valid, whether malformed input is fatal, or how a value is used; those policies 
 product modules. This constraint keeps `pi-utils` from becoming a miscellaneous dependency sink or
 making YAML decoding a cost for consumers that do not parse frontmatter.
 
-`SkillsPlugin` is an example of the intended deep-plugin seam: it owns skill root configuration,
-discovery, frontmatter field policy, collision policy, catalog formatting, `/skill:name` command
-registration/expansion, and its generation-local diagnostics. Default discovery also owns the
-always-trusted user `~/.agents/skills` root. It follows explicit/managed roots in the existing
-first-root-wins product order and is omitted with other defaults when `include_defaults` is false;
-the SDK only supplies configured and cross-plugin roots. The generic sourced loader keeps the
-caller's source value attached to both successful skills and diagnostics. A direct root document
-that does not declare valid skill metadata is silently ignored, while a declared `SKILL.md` remains
-diagnostic on invalid metadata. Each registered `SkillCommand` owns its metadata and execution, so
-command discovery, duplicate validation, and dispatch share one source of truth. Generic resource
-loading and prompt assembly contain no skill-specific policy. The plugin contributes its catalog
-through `before_agent_start`, which makes a separate `PromptContributor` trait unnecessary.
+`SkillsPlugin` is an example of the intended deep-plugin seam: it stays domain-neutral and owns
+skill root configuration, discovery, `.gitignore`/`.ignore`/`.fdignore` filtering, Pi vs `.agents`
+markdown discovery rules, Agent Skills frontmatter validation (warn-and-load on spec `name` and
+`description > 1024` Unicode character violations; skip on missing description or YAML syntax error
+for `SKILL.md`), `+`/`-`/`!` override patterns (matching both `SKILL.md` and its parent directory),
+deterministic first-wins collision policy with structured `SkillCollision` metadata, catalog
+formatting, `/skill:name` command registration/expansion, per-skill `CommandSourceInfo` provenance,
+and generation-local diagnostics. Default discovery owns `.pi/skills`, ancestor `.agents/skills`,
+`<agent-dir>/skills`, and the always-trusted user `~/.agents/skills` root (omitted when
+`include_defaults` is false). Domain plugins contribute scoped roots without polluting
+`pi-plugin-skills` through generic `project_additional_paths` (trust-gated, resolved after
+`.pi/skills` with `Project` scope) and `user_additional_paths` (resolved after `<agent-dir>/skills`
+with `User` scope); `pi-plugin-memory-hermes` owns `.hermes/skills` and global Hermes skill root
+discovery (`discover_managed_skill_roots`) and injects them through `domains/coding` only when
+Hermes memory is enabled and automatic skill discovery is active. Ordered `SkillPrecedenceTier`
+entries align full Coding resolution with legacy Pi: explicit `-e` package skills, workspace/project
+`settings.skills`, trusted project auto roots (`.pi/skills`, `project_additional_paths`, ancestor
+`.agents/skills`), user `settings.skills`, user auto roots (`<agent-dir>/skills`,
+`user_additional_paths`, `~/.agents/skills`), configured JS packages, generic `additional_paths`,
+direct CLI `--skill` fallback paths (reporting missing or non-Markdown paths), and extension
+`resources_discover` paths. The generic sourced loader keeps the caller's source value attached to
+both successful skills and diagnostics (including structured collision metadata). A direct root
+document that does not declare valid skill metadata is silently ignored, while a declared `SKILL.md`
+remains diagnostic on invalid metadata. Each registered `SkillCommand` owns its metadata and
+execution, so command discovery, duplicate validation, and dispatch share one source of truth; in
+Coding sessions `enableSkillCommands` hides `CommandSource::Skill` entries from interactive TUI
+autocomplete only, keeping manual `/skill:<name>` expansion and RPC `get_commands` active (matching
+legacy Pi). Startup collision and warning diagnostics project into one `[Skill warnings]` section
+with `✓ <active>` and `✗ <skipped> (skipped)` paths. Generic resource loading and prompt assembly
+contain no skill-specific policy. The plugin contributes its catalog through `before_agent_start`,
+which makes a separate `PromptContributor` trait unnecessary.
 
-The CLI accepts repeatable `--skill <path>` inputs for Markdown files and skill directories.
-Coding configuration resolves these explicit paths from the startup cwd (including `~` expansion)
-and retains them separately from settings and package discovery, so settings refresh and session
-replacement preserve the requested skills. The Node adapter keeps `--skill` in native CLI arguments;
-`SkillsPlugin` handles discovery and command expansion through its existing additional-root seam.
+The CLI accepts repeatable `--skill <path>` inputs for Markdown files and skill directories as well
+as `--no-skills` / `-ns` to suppress automatic discovery while retaining explicit `--skill`, `-e`
+package, and extension `resources_discover` skills. Coding configuration resolves explicit paths
+from the startup cwd (including `~` expansion) and retains them separately from settings and package
+discovery, so settings refresh and session replacement preserve the requested skills. The Node
+adapter keeps `--skill` and `--no-skills`/`-ns` in native CLI arguments; `SkillsPlugin` evaluates
+direct `--skill` paths in its trailing `CliFallback` tier after enabled resources.
 
-`PromptTemplatesPlugin` owns the parallel prompt-template seam. It discovers trusted project,
-user, and explicit Markdown sources non-recursively; preserves visible symlink names and caller
-provenance; owns prompt-template frontmatter field policy and deterministic first-name-wins
-collision policy; and
-registers one slash command per template. Its argument parser and expansion own Pi's quoted tokens,
-`$N`, `$@`, `$ARGUMENTS`, `${@:N}`, and `${@:N:L}` forms. The CLI only supplies trusted roots and
-registers the plugin factory in each generation.
+`PromptTemplatesPlugin` owns the parallel prompt-template seam. It loads trusted project, user,
+`settings.prompts` (supporting recursive directory discovery and `+`/`-`/`!` override patterns),
+JS-package (with `explicit_cli` split and package provenance), extension `resources_discover`, and
+explicit `--prompt-template <path>` Markdown sources (`report_missing = true`, emitting
+`PromptTemplateDiagnosticCode::MissingPath`); preserves visible symlink names and structured
+`CommandSourceInfo` provenance; owns prompt-template frontmatter field policy and deterministic
+first-name-wins collision diagnostics (with structured `winner_path`); and registers one slash
+command per template. Its argument parser and expansion own Pi's quoted tokens, `$N`, `$@`,
+`$ARGUMENTS`, `${target:-default}`, `${@:N}`, and `${@:N:L}` forms. The CLI exposes repeatable
+`--prompt-template <path>` and `--no-prompt-templates` / `-np`, while Coding resolves explicit paths
+once from startup cwd and registers the plugin factory in each generation.
+
+Command registration in `pi-plugin::Registries` keys command identities by `(CommandSource, name)`:
+duplicate names within the same `CommandSource` still fail generation construction with
+`CoreError::DuplicateCommand`, while cross-source commands (`Extension`, `Skill`, `Prompt`) coexist
+so user prompt templates never block startup or `/reload` by colliding with built-in or extension
+commands. Unqualified lookup, `command_specs()`, and `command_completions()` resolve collisions
+deterministically in Pi's `Extension > Skill > Prompt` order, `execute_command_in_generation`
+targets `command_for_source` when a specific `CommandSource` is requested (for example after an
+`input` hook rewrite), `command_catalog()` retains all `(source, name)` entries for RPC
+`get_commands` and TUI autocomplete, and the TUI prefixes non-builtin slash command descriptions
+with Pi-style `[u]` / `[p]` / `[t]` / `[u:npm:...]` / `[p:git:...]` source tags while keeping
+built-in TUI and built-in Rust plugin commands untagged.
 
 ## MCP configuration and generation ownership
 
@@ -3744,7 +3781,11 @@ It no longer uses the Pi-Hermes extension's policy-only prompt, correction regex
 direct-completion/CLI review protocol.
 
 Global `MEMORY.md` and `USER.md` remain canonical under
-`<agent-dir>/pi-hermes-memory/`. Their contents are frozen at session start and appended to the
+`<agent-dir>/pi-hermes-memory/`, accompanied by optional `STANDING.md` (when
+`standingInstructionsEnabled: true`) and global `SOUL.md` persona context (resolved in order:
+`soulPath` → `<agent-dir>/SOUL.md` → `<global-dir>/SOUL.md`, never scanned from project
+directories, and appended via `before_agent_start` ahead of memory blocks without overriding
+`SYSTEM.md`). Their contents are frozen at session start and appended to the
 effective prompt; writes update files but not that session's frozen prompt. The unified `memory`
 tool supports add/replace/remove and atomic operation batches, targeting memory (default) or user.
 It never selects a project target from cwd: repository-owned instructions belong in `HERMES.md` or
@@ -3758,8 +3799,46 @@ return only `success: false`, `done: true`, and a stop-retrying message. This is
 response, not an Agent-loop termination. A successful write (including duplicate/no-op success)
 resets the counter; a new foreground or detached invocation starts at zero. Ordinary standalone
 validation, ambiguous standalone matches, and content-safety failures do not consume this budget.
+
+Hermes's fail-closed write governance is implemented inside `core_memory/approval.rs`:
+`backgroundDeleteGate` defaults to `true` (background reviews may commit pure `add` directly, while
+background `replace`, `remove`, or atomic batches containing `replace`/`remove` stage to atomic
+`0600` JSON files under `<global-dir>/pending/memory/`), and `writeApproval` defaults to `false`
+(when enabled, all memory mutations stage regardless of origin). Mutations are dry-run validated
+and threat-scanned before staging so invalid or poisoned writes fail immediately without entering
+the queue; staged entries return `staged: true, done: true` without consuming consolidation retry
+budget. `/memory [pending | approve <id|all> | reject <id|all> | status]` manages the queue,
+re-scanning content and checking target-file fingerprint drift before committing.
+
+Internally, `pi-plugin-memory-hermes` is organized as an acyclic set of deep domain modules behind
+a thin plugin facade (`lib.rs`, `preparation.rs`): `security/` (pure content scanner and prompt
+sanitization), `core_memory/` (Tier 1 Markdown store, `STANDING.md`, `SOUL.md`, `ApprovalQueue`,
+consolidation), `index/` (Tier 2 derived SQLite schema v5 engine, memory mirror, 4-shape session
+search, raw anchor search), `skills/` (skill library, project scoping, read guards, Curator),
+`providers/` (`ExternalMemoryProvider` port, `MemoryCoordinator`, `HttpMemoryProvider`), `review/`
+(scheduler, detached transport, invocation leases), and thin `tools/` and `commands/` adapters.
 Per-file locks, conflict checks, atomic replacement, content scanning, and the derived SQLite FTS
 index remain in the store.
+
+Tier 2 session search uses SQLite schema v5 (`sessions` with `source`, `parent_session_id`, and
+`title`; `messages` with monotonic `seq`, `role IN ('user','assistant','system','tool')`,
+`tool_name`, `tool_call_id`, and bounded `tool_args`; `message_fts` `trigram-v2` indexing
+`content`, `tool_calls`, and `tool_args`, upgraded idempotently from v4). In default (`Legacy`)
+mode, `session_search` exposes Hermes's four retrieval shapes: **Browse** (no query/session_id),
+**Discovery** (FTS5 + short-CJK LIKE fallback with `parent_session_id` lineage deduplication),
+**Read** (`session_id` exact/`@session:`/prefix with pagination and comma-separated `role_filter`),
+and **Scroll** (`session_id` + `around_message_id` or `seq` with `window` and `prev_anchor`/`next_anchor`
+cursors). Opt-in `anchors` mode remains preserved independently.
+
+An optional external memory provider (`ExternalMemoryProvider` port) may be paired alongside the
+always-on built-in memory store through `MemoryCoordinator` — either programmatically via
+`HermesMemoryOptions::external_provider` or via JSON `externalProvider` (`kind: "http"`,
+`HttpMemoryProvider` with request-time `apiKeyEnv` expansion). All external hooks (`initialize`,
+frozen `system_prompt_block`, per-turn `prefetch`, async `sync_turn`, `on_pre_compress`,
+`on_session_end`/`shutdown`) are bounded (default 8s prefetch / 10s sync) and fail-open, run every
+returned text block through `security::sanitize_prompt_text`, register declared static tools during
+`Plugin::register()`, and skip subagent prefetch unless `allowSubagentPrefetch: true`. This lives
+entirely inside `pi-plugin-memory-hermes` without introducing a fourth Pi plugin lifecycle.
 
 Memory writes and session-start snapshots use Hermes's strict threat-pattern set from the pinned
 revision. Scanning is bounded to 65,536 Unicode characters, checks invisible/bidirectional
@@ -3870,12 +3949,19 @@ not an alternative review transport, and there is no subprocess fallback.
 Long review contexts use detached, in-place LLM compaction after the first provider response and
 its complete tool-result group, preserving the initial cache replay. The plugin supplies Hermes's
 default model-window profile: 75% of effective input capacity below a 512,000-token window, 50%
-otherwise, with the 64,000-token floor capped at 85% of effective capacity when binding. The
+otherwise, with the 64,000-token floor capped at 85% of effective capacity when binding, along with
+configurable `compaction` tuning (`thresholdRatio`, `protectFirst`, `protectLast`,
+`tailTokenBudget`, `summaryMaxTokens`, `maxIneffectiveAttempts`, `failOpen`) and Hermes's structured
+five-section summary template (`Goal`, `Constraints & Preferences`, `Progress`, `Key Decisions`,
+`Remaining / Open Items`) passed through `EphemeralCompactionOptions::summary_instructions`. The
 runtime retains the protected prefix, a token-bounded recent tail with complete tool groups, and
 the newest user request verbatim. Summary calls contain no executable tools, image data, or
-reasoning traces. Transcript estimates and output caps use model limits; actual input/cache usage is
-charged to the review's existing budget. Invalid, empty, or truncated summaries stop only that
-review without replacing its context. Two ineffective summaries disable further compaction.
+reasoning traces, and bound oversized tool results in the summary transcript. Transcript estimates
+and output caps use model limits; actual input/cache usage is charged to the review's existing
+budget. When `fail_open_on_summary_error` is enabled (Hermes default), invalid, empty, truncated,
+or failed summary calls retain the original context and count against `max_ineffective_attempts`
+(default 2) instead of aborting the review; when disabled (runtime default), they stop only that
+review without committing a partial summary.
 No private session database, compaction entry, rotation, or lifecycle hook participates. The
 summary call contributes only to the parent review's aggregate usage adjustment. If model-window
 metadata is unavailable, compaction stays off and the review retains its iteration/input/time bounds.
@@ -3991,11 +4077,11 @@ memory-write handoff, an unchanged parent message tree, and one parent usage adj
 identity, no parent hooks or registration, fail-closed validation, concurrent review isolation,
 fresh read witnesses, and state release across completion/error/cancel/timeout/drop/reload.
 Provider-request regressions check the learning rules and action priority in all three automatic
-review modes. They verify policy delivery, not a scripted provider's ability to learn. Prompt
-wording, JSON configuration, Pi-native skill metadata/catalogs, and filesystem conflict protection
-remain Rust adaptations. The compressor
-implements the default window/retention profile and detached lifecycle, not every upstream
-compressor tuning option or recovery heuristic. This is not byte-for-byte or complete Hermes parity.
+review modes. They verify policy delivery, not a scripted provider's ability to learn. Prompt wording, JSON configuration, Pi-native skill metadata/catalogs, and filesystem conflict
+protection remain Rust adaptations. This aligns Hermes's core memory semantics (Tier 1 frozen
+snapshots + `SOUL.md`/`STANDING.md`, write-approval/delete-gate staging, Tier 2 4-shape SQLite
+session search, multi-provider coordination, and fail-open structured context compaction) while
+preserving Pi's generation, trust, and runtime invariants.
 
 Hermes is the first-party memory plugin registered by `pi-coding`. It implements the ordinary
 `Plugin` Interface, including `Options` and `prepare`; there is no memory-specific factory, marker trait,
@@ -4003,7 +4089,9 @@ prepared-provider wrapper or loader crate. Its construction is synchronous; back
 starts through Session hooks and is cleaned up on shutdown. Embedders can register it through
 `PiRuntimeBuilder::prepare_plugin::<HermesMemoryPlugin>` without a memory-specific host.
 
-`HermesMemoryOptions` contains optional user overrides for additional historical-session scan roots.
+`HermesMemoryOptions` contains optional user overrides for additional historical-session scan roots
+and an optional programmatic `external_provider: Option<Arc<dyn ExternalMemoryProvider>>` injection
+point (skipped by serde).
 Coding passes default options; it no longer derives scan roots from configured or active session
 paths. Hermes reads `sessionRoots` from `memory.json`'s `providers.hermes` object or the existing
 `hermes-memory-config.json` document. Explicit options override the selected document, and an

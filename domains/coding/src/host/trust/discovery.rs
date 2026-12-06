@@ -26,12 +26,14 @@ pub(super) fn has_trust_requiring_project_resources(cwd: &Path) -> Result<bool, 
         return Ok(true);
     }
 
+    // Conservative trust probe: prompt whenever `.hermes/skills` exists at the Git root,
+    // independent of whether Hermes memory is currently enabled in user settings.
+    if pi_plugin_memory_hermes::has_trust_requiring_project_skills(&cwd) {
+        return Ok(true);
+    }
     let git_root = cwd
         .ancestors()
         .find(|ancestor| ancestor.join(".git").exists());
-    if git_root.is_some_and(|root| root.join(".hermes/skills").exists()) {
-        return Ok(true);
-    }
     for ancestor in cwd.ancestors() {
         if ancestor.join(".pi/agents").exists() {
             return Ok(true);
