@@ -34,7 +34,7 @@ use super::chrome::{
     ACTION_NESTED_FOLD_ROW, ACTION_NOTICE_ROW, ACTION_QUOTE_CHIP, ACTION_SKILL_TOGGLE,
     ACTION_TURN_HEADER, FRAME_PADDING_Y, GAP_PART, GAP_RUN, TidyFrameOptions, clip_spans_to_width,
     close_bottom_rail_corner, decode_copy_chip_payload, hover_band_line, hovered_copy_chip_id,
-    is_blank_line, is_spot_hovered, join_box_corners, line_width, make_copy_chip_spot, make_spot,
+    is_blank_line, is_spot_hovered, join_box_corners, make_copy_chip_spot, make_spot,
     message_header_spans, render_tidy_frame_lines, spans_width, trim_blank_line_edges,
     wrap_plain_lines,
 };
@@ -1574,26 +1574,6 @@ fn render_final_reply_block(
     let chip_hovered = hovered_chip.as_deref() == Some(reply_chip_id.as_str());
     let chip_copied = copied_chip.as_deref() == Some(reply_chip_id.as_str());
 
-    // Identify un-nested code-block open/close rule rows before wrapping in the frame.
-    let code_rule_rows: Vec<usize> = if is_closed_frame && !ascii && cfg.code_blocks {
-        body_lines
-            .iter()
-            .enumerate()
-            .filter(|(_, line)| {
-                line_width(line) == inner_w
-                    && line
-                        .spans
-                        .first()
-                        .is_some_and(|s| s.content.starts_with('─'))
-                    && line.spans.last().is_some_and(|s| s.content.ends_with('─'))
-                    && line.spans.first().is_some_and(|s| s.style == border_style)
-            })
-            .map(|(idx, _)| idx)
-            .collect()
-    } else {
-        Vec::new()
-    };
-
     let mut opts = TidyFrameOptions::new(frame_style, available, pad, border_style);
     opts.lead = lead;
     opts.title_spans = title_spans;
@@ -1606,16 +1586,11 @@ fn render_final_reply_block(
 
     let (mut frame_lines, mut spots) = render_tidy_frame_lines(body_lines, &opts, theme);
     let body_row_offset = 1 + opts.padding_y;
+    let body_row_end = frame_lines.len().saturating_sub(1 + opts.padding_y);
     let body_col_offset = pad + 2;
 
-    for body_row in code_rule_rows {
-        let line_idx = body_row_offset + body_row;
-        if let Some(line) = frame_lines.get_mut(line_idx) {
-            join_code_rule_to_frame(line, border_style);
-        }
-    }
-
-    // Splice blockquote copy chips and shift remaining spots into framed coordinates.
+    // Place blockquote copy chips (inside the quote line for closed frames so the outer frame wall
+    // stays unbroken, or in the open left gutter for rail style) and shift remaining spots.
     for spot in rendered.spots {
         if spot.line < leading_blank {
             continue;
@@ -1638,13 +1613,33 @@ fn render_final_reply_block(
                 } else {
                     theme.fg(ThemeToken::Muted)
                 };
-                if let Some(line) = frame_lines.get_mut(line_idx)
-                    && splice_frame_quote_chip(line, is_closed_frame, glyph, chip_style)
+                if is_closed_frame {
+                    if let Some((target_line, col_start, col_end)) = place_closed_frame_quote_chip(
+                        &mut frame_lines,
+                        line_idx,
+                        body_row_end,
+                        inner_w,
+                        body_col_offset,
+                        ascii,
+                        glyph,
+                        chip_style,
+                    ) {
+                        spots.push(make_copy_chip_spot(
+                            target_line,
+                            col_start,
+                            col_end,
+                            &q_chip_id,
+                            &q_text,
+                        ));
+                    }
+                } else if let Some(line) = frame_lines.get_mut(line_idx)
+                    && splice_rail_quote_chip(line, glyph, chip_style)
                 {
+                    let chip_w = UnicodeWidthStr::width(glyph);
                     spots.push(make_copy_chip_spot(
                         line_idx,
                         pad + 1,
-                        pad + 2,
+                        pad + 1 + chip_w,
                         &q_chip_id,
                         &q_text,
                     ));
@@ -1684,50 +1679,122 @@ fn render_final_reply_block(
     })
 }
 
-fn join_code_rule_to_frame(line: &mut Line<'static>, border_style: Style) {
-    for idx in 0..line.spans.len() {
-        if line.spans[idx].content == "│" {
-            line.spans[idx] = Span::styled("├", border_style);
-            if let Some(next) = line.spans.get_mut(idx + 1)
-                && next.content == " "
-            {
-                *next = Span::styled("─", border_style);
-            }
-            break;
-        }
-    }
-    for idx in (0..line.spans.len()).rev() {
-        if line.spans[idx].content == "│" {
-            line.spans[idx] = Span::styled("┤", border_style);
-            if idx > 0 && line.spans[idx - 1].content == " " {
-                line.spans[idx - 1] = Span::styled("─", border_style);
+fn split_closed_frame_row(
+    line: &Line<'static>,
+    side_str: &str,
+) -> Option<(Vec<Span<'static>>, Vec<Span<'static>>, Vec<Span<'static>>)> {
+    let left_idx = (0..line.spans.len().saturating_sub(1))
+        .find(|&i| line.spans[i].content == side_str && line.spans[i + 1].content == " ")?;
+    let right_idx = (left_idx + 3..line.spans.len())
+        .rev()
+        .find(|&i| line.spans[i].content == side_str && line.spans[i - 1].content == " ")?;
+    let left = line.spans[..=left_idx + 1].to_vec();
+    let middle = line.spans[(left_idx + 2)..(right_idx - 1)].to_vec();
+    let right = line.spans[(right_idx - 1)..].to_vec();
+    Some((left, middle, right))
+}
+
+fn trim_trailing_space_spans(spans: &mut Vec<Span<'static>>) {
+    while let Some(last) = spans.last_mut() {
+        let trimmed = last.content.trim_end_matches(' ');
+        if trimmed.is_empty() {
+            spans.pop();
+        } else {
+            if trimmed.len() != last.content.len() {
+                last.content = trimmed.to_string().into();
             }
             break;
         }
     }
 }
 
-fn splice_frame_quote_chip(
-    line: &mut Line<'static>,
-    is_closed_frame: bool,
+fn is_closed_frame_quote_row(line: &Line<'static>, side_str: &str) -> bool {
+    let Some((_, middle, _)) = split_closed_frame_row(line, side_str) else {
+        return false;
+    };
+    middle
+        .iter()
+        .find(|s| !s.content.is_empty())
+        .is_some_and(|s| s.content.starts_with('│'))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn place_closed_frame_quote_chip(
+    frame_lines: &mut [Line<'static>],
+    quote_start: usize,
+    body_end: usize,
+    content_w: usize,
+    body_col_offset: usize,
+    ascii: bool,
     glyph: &str,
     chip_style: Style,
-) -> bool {
-    if is_closed_frame {
-        for idx in 0..line.spans.len().saturating_sub(1) {
-            if line.spans[idx].content == "│" && line.spans[idx + 1].content == " " {
-                line.spans[idx + 1] = Span::styled(glyph.to_string(), chip_style);
-                return true;
+) -> Option<(usize, usize, usize)> {
+    if quote_start >= body_end || quote_start >= frame_lines.len() {
+        return None;
+    }
+    let side_str = if ascii { "|" } else { "│" };
+    let chip_w = UnicodeWidthStr::width(glyph);
+    let needed = 1 + chip_w;
+    if chip_w == 0 || content_w < needed + 3 {
+        return None;
+    }
+
+    let limit = body_end.min(frame_lines.len());
+    let mut quote_end = quote_start + 1;
+    while quote_end < limit && is_closed_frame_quote_row(&frame_lines[quote_end], side_str) {
+        quote_end += 1;
+    }
+
+    let try_place_on = |line: &mut Line<'static>, allow_clip: bool| -> Option<(usize, usize)> {
+        let (left, mut body, right) = split_closed_frame_row(line, side_str)?;
+        trim_trailing_space_spans(&mut body);
+        let mut used_w = spans_width(&body);
+        if used_w + needed > content_w {
+            if !allow_clip {
+                return None;
+            }
+            body = clip_spans_to_width(body, content_w - needed, ascii);
+            trim_trailing_space_spans(&mut body);
+            used_w = spans_width(&body);
+            if used_w + needed > content_w {
+                return None;
             }
         }
-    } else {
-        for idx in 0..line.spans.len() {
-            if line.spans[idx].content == "  " {
-                line.spans[idx] = Span::raw(" ");
-                line.spans
-                    .insert(idx + 1, Span::styled(glyph.to_string(), chip_style));
-                return true;
-            }
+        let col_start = body_col_offset + used_w + 1;
+        let col_end = col_start + chip_w;
+        let fill = content_w.saturating_sub(used_w + needed);
+        let mut spans = Vec::with_capacity(left.len() + body.len() + right.len() + 3);
+        spans.extend(left);
+        spans.extend(body);
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(glyph.to_string(), chip_style));
+        if fill > 0 {
+            spans.push(Span::raw(" ".repeat(fill)));
+        }
+        spans.extend(right);
+        *line = Line::from(spans);
+        Some((col_start, col_end))
+    };
+
+    if let Some((col_start, col_end)) = try_place_on(&mut frame_lines[quote_start], false) {
+        return Some((quote_start, col_start, col_end));
+    }
+    for row in ((quote_start + 1)..quote_end).rev() {
+        if let Some((col_start, col_end)) = try_place_on(&mut frame_lines[row], false) {
+            return Some((row, col_start, col_end));
+        }
+    }
+    try_place_on(&mut frame_lines[quote_start], true)
+        .map(|(col_start, col_end)| (quote_start, col_start, col_end))
+}
+
+fn splice_rail_quote_chip(line: &mut Line<'static>, glyph: &str, chip_style: Style) -> bool {
+    for idx in 0..line.spans.len() {
+        if line.spans[idx].content == "  " {
+            line.spans[idx] = Span::raw(" ");
+            line.spans
+                .insert(idx + 1, Span::styled(glyph.to_string(), chip_style));
+            return true;
         }
     }
     false
@@ -1966,6 +2033,7 @@ impl TidyTranscriptMiddleware {
             ThemeToken::Text,
             ThemeToken::Accent,
             ThemeToken::Border,
+            ThemeToken::BorderMuted,
             ThemeToken::Muted,
             ThemeToken::Dim,
             ThemeToken::UserMessageText,

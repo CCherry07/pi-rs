@@ -258,6 +258,84 @@ fn is_rule_only(line: &str) -> bool {
     !cells.is_empty() && cells.chars().all(|ch| ch == '─')
 }
 
+/// Matches minimal left-bracket code-block headers emitted by tidy:
+/// - `╭─ <lang> <chip>` or `╭─ <chip>` (Unicode -> bar `'│'`, close `"╰─"`)
+/// - `+- <lang> <chip>` or `+- <chip>` (ASCII -> bar `'|'`, close `"+-"`)
+fn bracket_code_open(trimmed: &str) -> Option<(char, &'static str)> {
+    let (rest, bar_ch, close_cap) = if let Some(rest) = trimmed.strip_prefix("╭─ ") {
+        (rest, '│', "╰─")
+    } else {
+        let rest = trimmed.strip_prefix("+- ")?;
+        (rest, '|', "+-")
+    };
+    if CHIP_LABELS.contains(&rest) {
+        return Some((bar_ch, close_cap));
+    }
+    let (lang, chip) = rest.split_once(' ')?;
+    if lang.is_empty()
+        || lang.contains('─')
+        || lang.chars().any(char::is_whitespace)
+        || !CHIP_LABELS.contains(&chip)
+    {
+        return None;
+    }
+    Some((bar_ch, close_cap))
+}
+
+/// Returns `(trimmed_content, screen_col)` of the first non-hang token inside a row, unwrapping an
+/// enclosing closed rounded frame when present.
+fn row_bracket_candidate(raw: &str, frame: Option<(usize, usize)>) -> (&str, usize) {
+    if let Some((left, inset)) = frame {
+        let framed = slice_from_col(raw, left).trim_end();
+        if let Some(inner) = framed
+            .strip_prefix(USER_RAIL_GLYPH)
+            .and_then(|s| s.strip_suffix(USER_RAIL_GLYPH))
+        {
+            let body = if inset == 1 {
+                inner.strip_prefix(' ').unwrap_or(inner)
+            } else {
+                inner
+            };
+            let (hang_bytes, hang_cols) = hang_prefix(body);
+            return (body[hang_bytes..].trim_end(), left + 1 + inset + hang_cols);
+        }
+    }
+    let (hang_bytes, hang_cols) = hang_prefix(raw);
+    (raw[hang_bytes..].trim_end(), hang_cols)
+}
+
+/// Strips the vertical bar (`│ ` or `│`, or ASCII `| ` / `|`) from a body row of a left-bracket
+/// code block, updating `left_trim` when the bar sits at the row's leading edge.
+fn strip_code_bracket_bar(mut entry: CleanedRow, bar_col: usize, bar_ch: char) -> CleanedRow {
+    if bar_col < entry.left_trim {
+        return entry;
+    }
+    let rel_col = bar_col - entry.left_trim;
+    let bar_w = UnicodeWidthChar::width(bar_ch).unwrap_or(1);
+    let prefix = slice_by_col(&entry.text, 0, rel_col);
+    let rest = slice_from_col(&entry.text, rel_col);
+    let Some(after_bar) = rest.strip_prefix(bar_ch) else {
+        return entry;
+    };
+    let (stripped, bar_cols) = if let Some(after_space) = after_bar.strip_prefix(' ') {
+        (after_space, bar_w + 1)
+    } else if after_bar.trim_end().is_empty() {
+        ("", bar_w)
+    } else {
+        (after_bar, bar_w)
+    };
+    if prefix.chars().all(|c| c == ' ') {
+        entry.text = stripped.to_string();
+        entry.left_trim = bar_col + bar_cols;
+    } else {
+        let mut combined = String::with_capacity(prefix.len() + stripped.len());
+        combined.push_str(&prefix);
+        combined.push_str(stripped);
+        entry.text = combined;
+    }
+    entry
+}
+
 fn is_pua_icon(ch: char) -> bool {
     matches!(ch as u32, 0xE000..=0xF8FF | 0xF0000..=0xFFFFF)
 }
@@ -337,8 +415,9 @@ fn edge_label(edge: &str) -> Option<(String, usize)> {
     Some((text.to_string(), visible_width(lead) + visible_width(icons)))
 }
 
-/// Strip a blockquote copy chip (`^(?:󰆒|) ?│`) in front of `│`, keeping the gutter.
-fn without_quote_chip(entry: CleanedRow) -> CleanedRow {
+/// Strip a blockquote copy chip either in front of `│` (`^(?:󰆒|) ?│`, rail/unframed)
+/// or trailing at the end of a blockquote row (`^│.* (?:󰆒|)$`, closed frame).
+fn without_quote_chip(mut entry: CleanedRow) -> CleanedRow {
     for chip in [COPY_CHIP, COPIED_CHIP] {
         if let Some(after_chip) = entry.text.strip_prefix(chip) {
             if after_chip.starts_with('│') {
@@ -354,6 +433,17 @@ fn without_quote_chip(entry: CleanedRow) -> CleanedRow {
                     text: after_space.to_string(),
                     left_trim: entry.left_trim + visible_width(chip) + 1,
                 };
+            }
+        }
+    }
+    if entry.text.starts_with('│') {
+        let trimmed = entry.text.trim_end();
+        for chip in [COPY_CHIP, COPIED_CHIP] {
+            if let Some(before_chip) = trimmed.strip_suffix(chip)
+                && let Some(before_space) = before_chip.strip_suffix(' ')
+            {
+                entry.text = before_space.to_string();
+                return entry;
             }
         }
     }
@@ -422,8 +512,38 @@ pub fn clean_transcript_rows(
         }
     }
 
-    // Pass 2: Code-block opening and closing rules.
+    // Pass 2: Code-block headers, footers, and left-bracket bars.
+    let mut code_bracket_bars = HashMap::<usize, (usize, char)>::new();
     for row in 0..plain.len() {
+        if dropped.contains(&row) {
+            continue;
+        }
+        let frame_ctx = frame_rows.get(&row).copied();
+        let (candidate, bar_col) = row_bracket_candidate(&plain[row], frame_ctx);
+        if let Some((bar_ch, close_cap)) = bracket_code_open(candidate) {
+            let mut matched_close = None;
+            for (below, below_raw) in plain.iter().enumerate().skip(row + 1) {
+                if frame_rows.get(&below).copied() != frame_ctx {
+                    break;
+                }
+                let (below_candidate, below_col) = row_bracket_candidate(below_raw, frame_ctx);
+                if below_col == bar_col && below_candidate == close_cap {
+                    matched_close = Some(below);
+                    break;
+                }
+                if !slice_from_col(below_raw, bar_col).starts_with(bar_ch) {
+                    break;
+                }
+            }
+            if let Some(close_row) = matched_close {
+                dropped.insert(row);
+                dropped.insert(close_row);
+                for mid in (row + 1)..close_row {
+                    code_bracket_bars.insert(mid, (bar_col, bar_ch));
+                }
+                continue;
+            }
+        }
         if !is_open_rule(&plain[row]) {
             continue;
         }
@@ -510,28 +630,45 @@ pub fn clean_transcript_rows(
                 } else {
                     inner
                 };
-                rows.push(Some(without_quote_chip(CleanedRow {
+                let entry = CleanedRow {
                     text: body.to_string(),
                     left_trim: left + 1 + inset,
-                })));
+                };
+                let entry = if let Some(&(bar_col, bar_ch)) = code_bracket_bars.get(&row) {
+                    strip_code_bracket_bar(entry, bar_col, bar_ch)
+                } else {
+                    without_quote_chip(entry)
+                };
+                rows.push(Some(entry));
                 changed = true;
                 continue;
             }
         }
         if let Some(&cut) = rail_rows.get(&row) {
             let body = slice_from_col(text, cut).to_string();
-            rows.push(Some(without_quote_chip(CleanedRow {
+            let entry = CleanedRow {
                 text: body,
                 left_trim: cut,
-            })));
+            };
+            let entry = if let Some(&(bar_col, bar_ch)) = code_bracket_bars.get(&row) {
+                strip_code_bracket_bar(entry, bar_col, bar_ch)
+            } else {
+                without_quote_chip(entry)
+            };
+            rows.push(Some(entry));
             changed = true;
             continue;
         }
-        let plain_row = without_quote_chip(CleanedRow {
+        let base_row = CleanedRow {
             text: text.clone(),
             left_trim: 0,
-        });
-        if plain_row.text != *text {
+        };
+        let plain_row = if let Some(&(bar_col, bar_ch)) = code_bracket_bars.get(&row) {
+            strip_code_bracket_bar(base_row, bar_col, bar_ch)
+        } else {
+            without_quote_chip(base_row)
+        };
+        if plain_row.text != *text || plain_row.left_trim != 0 {
             changed = true;
         }
         rows.push(Some(plain_row));
@@ -671,6 +808,49 @@ mod tests {
         ];
         let cleaned = clean_selected_rows(&buf, 0, 0, 3, 20).unwrap();
         assert_eq!(cleaned, "  let x = 1;\n│ quoted text");
+    }
+
+    #[test]
+    fn strips_left_bracket_code_block_and_trailing_quote_chip_in_closed_frame() {
+        let top = "╭─ \u{f06a9} claude-sonnet-4 14:02 \u{f0192} ────────╮";
+        let top_w = visible_width(top);
+        let bot = format!("╰{}╯", "─".repeat(top_w - 2));
+        let row = |body: &str| {
+            let fill = top_w - 4 - visible_width(body);
+            format!("│ {body}{} │", " ".repeat(fill))
+        };
+        let buf = [
+            top.to_string(),
+            row("intro"),
+            row(&format!("╭─ rust {}", COPY_CHIP)),
+            row("│ let x = 1;"),
+            row("│"),
+            row("│ let y = 2;"),
+            row("╰─"),
+            row(&format!("│ quoted text {}", COPY_CHIP)),
+            bot,
+        ];
+        let refs: Vec<&str> = buf.iter().map(String::as_str).collect();
+
+        let all = clean_selected_rows(&refs, 0, 0, 8, top_w).unwrap();
+        assert_eq!(all, "intro\nlet x = 1;\n\nlet y = 2;\n│ quoted text");
+
+        // Partial drag strictly inside the code block still strips outer frame + inner `│ `.
+        // Row 3: `│ │ let x = 1;` -> `x = 1;` starts at col 8 (`│ `=2, `│ `=2, `let `=4).
+        let partial = clean_selected_rows(&refs, 3, 8, 5, 16).unwrap();
+        assert_eq!(partial, "x = 1;\n\nlet y = 2;");
+    }
+
+    #[test]
+    fn strips_standalone_left_bracket_code_block() {
+        let buf = [
+            format!("  ╭─ json {}", COPY_CHIP),
+            "  │ \"ok\": true".to_string(),
+            "  ╰─".to_string(),
+        ];
+        let refs: Vec<&str> = buf.iter().map(String::as_str).collect();
+        let all = clean_selected_rows(&refs, 0, 0, 2, 20).unwrap();
+        assert_eq!(all, "\"ok\": true");
     }
 
     #[test]

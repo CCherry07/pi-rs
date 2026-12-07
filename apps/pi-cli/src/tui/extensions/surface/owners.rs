@@ -106,13 +106,17 @@ impl SurfaceOwners {
             region: region.into(),
         }
     }
-    fn locate(&self, target: &FocusTarget) -> Option<(usize, usize)> {
+    fn find_target(&self, target: &FocusTarget) -> Option<(usize, usize)> {
         let index = self.position(&target.owner)?;
         let region = self.owners[index]
             .frame
             .regions
             .iter()
             .position(|region| region.id == target.region)?;
+        Some((index, region))
+    }
+    fn locate(&self, target: &FocusTarget) -> Option<(usize, usize)> {
+        let (index, region) = self.find_target(target)?;
         self.region_visible(index, &self.owners[index].frame.regions[region])
             .then_some((index, region))
     }
@@ -122,6 +126,7 @@ impl SurfaceOwners {
         };
         if self.focused.as_ref() != Some(&target) {
             self.focus_revision = self.focus_revision.wrapping_add(1);
+            self.focus_history.retain(|entry| entry != &target);
             if let Some(previous) = self.focused.replace(target.clone()) {
                 self.focus_history.retain(|entry| entry != &previous);
                 self.focus_history.push(previous);
@@ -144,11 +149,25 @@ impl SurfaceOwners {
             self.focus_revision = self.focus_revision.wrapping_add(1);
         }
         self.focused = None;
-        while let Some(previous) = self.focus_history.pop() {
-            if self.locate(&previous).is_some() && !self.released.contains(&previous) {
-                self.activate(previous);
-                return;
-            }
+        let owners = &self.owners;
+        self.focus_history.retain(|entry| {
+            owners.iter().any(|owner| {
+                owner.frame.owner == entry.owner
+                    && owner
+                        .frame
+                        .regions
+                        .iter()
+                        .any(|region| region.id == entry.region)
+            })
+        });
+        if let Some(pos) = self
+            .focus_history
+            .iter()
+            .rposition(|entry| self.locate(entry).is_some() && !self.released.contains(entry))
+        {
+            let previous = self.focus_history.remove(pos);
+            self.activate(previous);
+            return;
         }
         for (index, region_index) in self.overlay_order().into_iter().rev() {
             let region = &self.owners[index].frame.regions[region_index];
@@ -161,6 +180,23 @@ impl SurfaceOwners {
             {
                 self.activate(target);
                 return;
+            }
+        }
+        for (index, owner) in self.owners.iter().enumerate().rev() {
+            for region in owner.frame.regions.iter().rev() {
+                if region.placement == UiRegionPlacement::Editor
+                    && self.region_visible(index, region)
+                    && owner
+                        .regions
+                        .iter()
+                        .any(|state| state.id == region.id && state.tree.borrow().interactive())
+                {
+                    let target = self.target(index, &region.id);
+                    if !self.released.contains(&target) {
+                        self.activate(target);
+                        return;
+                    }
+                }
             }
         }
     }
@@ -305,6 +341,13 @@ impl SurfaceOwners {
                 return changed;
             }
         }
+        let previous_focused_was_overlay = self
+            .focused
+            .as_ref()
+            .and_then(|target| self.find_target(target))
+            .is_some_and(|(o, r)| {
+                self.owners[o].frame.regions[r].placement == UiRegionPlacement::Overlay
+            });
         let entry = &mut self.owners[index];
         let previous_visible: HashSet<_> = entry
             .frame
@@ -375,49 +418,68 @@ impl SurfaceOwners {
         if let Some(old) = entry.pending.replace(response) {
             let _ = old.send(UiSurfaceEvent::Closed);
         }
-        if self
+        let lost_focus = self
             .focused
             .as_ref()
-            .is_some_and(|target| self.locate(target).is_none())
-        {
-            self.restore_focus();
+            .is_some_and(|target| self.locate(target).is_none());
+        if lost_focus && let Some(previous) = self.focused.take() {
+            self.focus_revision = self.focus_revision.wrapping_add(1);
+            if self.find_target(&previous).is_some() && !self.released.contains(&previous) {
+                self.focus_history.retain(|entry| entry != &previous);
+                self.focus_history.push(previous);
+            }
         }
-        let new_focus = self.owners[index]
-            .frame
-            .regions
-            .iter()
-            .rev()
-            .find(|region| {
-                !previous_visible.contains(&region.id)
-                    && self.region_visible(index, region)
-                    && if region.placement == UiRegionPlacement::Overlay {
-                        !region
-                            .overlay
-                            .as_ref()
-                            .is_some_and(|options| options.non_capturing)
-                    } else if region.placement == UiRegionPlacement::Editor {
-                        let focused_is_overlay = self
-                            .focused
-                            .as_ref()
-                            .and_then(|target| self.locate(target))
-                            .is_some_and(|(o, r)| {
-                                self.owners[o].frame.regions[r].placement
-                                    == UiRegionPlacement::Overlay
-                            });
-                        !focused_is_overlay
-                            && self.owners[index].regions.iter().any(|state| {
-                                state.id == region.id && state.tree.borrow().interactive()
-                            })
-                    } else {
-                        self.focused.is_none()
-                            && self.owners[index].regions.iter().any(|state| {
-                                state.id == region.id && state.tree.borrow().interactive()
-                            })
-                    }
-            })
-            .map(|region| self.target(index, &region.id));
-        if let Some(target) = new_focus {
-            self.activate(target);
+        let find_new_focus = |owners: &Self, allow_editor: bool, allow_other: bool| {
+            owners.owners[index]
+                .frame
+                .regions
+                .iter()
+                .rev()
+                .find(|region| {
+                    !previous_visible.contains(&region.id)
+                        && owners.region_visible(index, region)
+                        && if region.placement == UiRegionPlacement::Overlay {
+                            !region
+                                .overlay
+                                .as_ref()
+                                .is_some_and(|options| options.non_capturing)
+                        } else if region.placement == UiRegionPlacement::Editor {
+                            allow_editor
+                                && owners.owners[index].regions.iter().any(|state| {
+                                    state.id == region.id && state.tree.borrow().interactive()
+                                })
+                        } else {
+                            allow_other
+                                && owners.owners[index].regions.iter().any(|state| {
+                                    state.id == region.id && state.tree.borrow().interactive()
+                                })
+                        }
+                })
+                .map(|region| owners.target(index, &region.id))
+        };
+        if lost_focus {
+            if let Some(target) = find_new_focus(self, !previous_focused_was_overlay, false) {
+                self.activate(target);
+            } else {
+                self.restore_focus();
+                if self.focused.is_none()
+                    && let Some(target) = find_new_focus(self, true, true)
+                {
+                    self.activate(target);
+                }
+            }
+        } else {
+            let focused_is_overlay = self
+                .focused
+                .as_ref()
+                .and_then(|target| self.locate(target))
+                .is_some_and(|(o, r)| {
+                    self.owners[o].frame.regions[r].placement == UiRegionPlacement::Overlay
+                });
+            if let Some(target) = find_new_focus(self, !focused_is_overlay, self.focused.is_none())
+            {
+                self.activate(target);
+            }
         }
         if let Some((region_id, node_id)) = requested_focus {
             let owner = self.owners[index].frame.owner.clone();

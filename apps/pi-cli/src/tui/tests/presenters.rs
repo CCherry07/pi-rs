@@ -2082,7 +2082,8 @@ fn pointer_shape_adapts_across_expandable_cards_links_pills_scrollbar_and_expand
     let mut terminal = Terminal::new(TestBackend::new(80, 18)).unwrap();
     // Scroll to top so tool card, assistant thinking, and link are all visible AND jump pill appears.
     terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
-    app.scroll_from_bottom = app.last_transcript_max_scroll.get().expect("max scroll");
+    let max_scroll = app.transcript_scroll_max().expect("max scroll");
+    app.scroll_transcript_to(0, max_scroll, false);
     let completed = terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
     let surface = ScreenTextSurface::capture(completed.buffer);
     let area = app.last_transcript_area.get();
@@ -2276,7 +2277,7 @@ fn pointer_shape_adapts_across_expandable_cards_links_pills_scrollbar_and_expand
         )
         .unwrap();
     app.tui_registry = Arc::new(builder.freeze());
-    app.scroll_from_bottom = 0;
+    app.scroll_transcript_to_end();
     let completed = terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
     let surface = ScreenTextSurface::capture(completed.buffer);
     let area = app.last_transcript_area.get();
@@ -2294,4 +2295,756 @@ fn pointer_shape_adapts_across_expandable_cards_links_pills_scrollbar_and_expand
     assert_eq!(effective_pointer_shape(&app), PointerShape::Pointer);
     terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
     assert_eq!(terminal.backend().buffer()[(area.x, area.y)].symbol(), "▼");
+}
+
+#[test]
+fn tui_region_footer_hover_click_run_command_error_row_and_editor_hint_work() {
+    use pi_plugin::PluginId;
+    use pi_plugin::ratatui::{
+        TuiCursor, TuiEditorHint, TuiEffect, TuiHost, TuiLayoutEnv, TuiMouseButton, TuiMouseEvent,
+        TuiMouseEventKind, TuiPlugin, TuiRegionPlacement, TuiRegionWidget, TuiRegisterContext,
+        TuiRegistryBuilder,
+    };
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct ClickableFooter {
+        enabled: Arc<AtomicBool>,
+    }
+
+    impl TuiRegionWidget for ClickableFooter {
+        fn id(&self) -> &str {
+            "test-pill-footer"
+        }
+
+        fn placement(&self) -> TuiRegionPlacement {
+            TuiRegionPlacement::Footer
+        }
+
+        fn desired_height(&self, _width: u16, _env: &TuiLayoutEnv<'_>, _host: &dyn TuiHost) -> u16 {
+            u16::from(self.enabled.load(Ordering::Relaxed))
+        }
+
+        fn render(
+            &self,
+            area: Rect,
+            buf: &mut Buffer,
+            env: &TuiLayoutEnv<'_>,
+            _host: &dyn TuiHost,
+        ) {
+            let label = format!(" [MODEL:{}] [CMD] ", env.active_model);
+            buf.set_string(area.x, area.y, label, ratatui::style::Style::default());
+        }
+
+        fn hover_cursor(
+            &self,
+            local_x: u16,
+            local_y: u16,
+            _area: Rect,
+            _env: &TuiLayoutEnv<'_>,
+            _host: &dyn TuiHost,
+        ) -> TuiCursor {
+            if local_y == 0 && (1..18).contains(&local_x) {
+                TuiCursor::Pointer
+            } else {
+                TuiCursor::Default
+            }
+        }
+
+        fn handle_mouse(
+            &self,
+            mouse: TuiMouseEvent,
+            _area: Rect,
+            _env: &TuiLayoutEnv<'_>,
+            _host: &dyn TuiHost,
+        ) -> TuiEffect {
+            if mouse.kind == TuiMouseEventKind::Press && mouse.button == TuiMouseButton::Left {
+                if (1..18).contains(&mouse.x) {
+                    return TuiEffect::RunCommand("/model".to_string());
+                }
+                if (19..25).contains(&mouse.x) {
+                    return TuiEffect::RunCommand("/starline context".to_string());
+                }
+            }
+            TuiEffect::None
+        }
+    }
+
+    struct DemoHint;
+    impl TuiEditorHint for DemoHint {
+        fn id(&self) -> &str {
+            "demo-hint"
+        }
+
+        fn hint(&self, _env: &TuiLayoutEnv<'_>, _host: &dyn TuiHost) -> Option<String> {
+            Some("starline ready".to_string())
+        }
+    }
+
+    struct DemoPlugin(Arc<AtomicBool>);
+    impl TuiPlugin for DemoPlugin {
+        fn register_tui(&self, ctx: &mut TuiRegisterContext<'_>) -> pi_plugin::Result<()> {
+            ctx.register_tui_region(Arc::new(ClickableFooter {
+                enabled: Arc::clone(&self.0),
+            }));
+            ctx.register_editor_hint(Arc::new(DemoHint));
+            Ok(())
+        }
+    }
+
+    let enabled = Arc::new(AtomicBool::new(true));
+    let mut builder = TuiRegistryBuilder::new();
+    builder
+        .register_plugin(
+            PluginId::new("test.clickable-footer"),
+            &DemoPlugin(Arc::clone(&enabled)),
+            pi_plugin::ratatui::TuiOverlayLauncher::unavailable(),
+        )
+        .unwrap();
+
+    let mut app = demo_app();
+    app.tui_registry = Arc::new(builder.freeze());
+    app.input.set_text("keep my draft");
+
+    let palette = UiPalette::from_background(Some(RgbColor::new(18, 18, 24)));
+    let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+    let completed = terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
+    let surface = ScreenTextSurface::capture(completed.buffer);
+    let rendered = surface.plain_rows().join("\n");
+    assert!(
+        rendered.contains("[MODEL:gpt-5.6-sol]"),
+        "custom footer should render model from TuiLayoutEnv:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("starline ready"),
+        "registered TuiEditorHint should appear on composer top border:\n{rendered}"
+    );
+
+    let footer_row = 19u16;
+    let mut clipboard = RecordingClipboard::default();
+
+    // Hovering over the pill sets Pointer cursor; moving past it resets to Default.
+    handle_mouse_event(
+        MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: 4,
+            row: footer_row,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut app,
+        &surface,
+        &mut clipboard,
+    );
+    assert_eq!(effective_pointer_shape(&app), PointerShape::Pointer);
+
+    handle_mouse_event(
+        MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: 40,
+            row: footer_row,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut app,
+        &surface,
+        &mut clipboard,
+    );
+    assert_eq!(effective_pointer_shape(&app), PointerShape::Default);
+
+    // Clicking [CMD] and [MODEL:...] queue RunCommand without touching the composer draft.
+    handle_mouse_event(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 21,
+            row: footer_row,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut app,
+        &surface,
+        &mut clipboard,
+    );
+    handle_mouse_event(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 5,
+            row: footer_row,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut app,
+        &surface,
+        &mut clipboard,
+    );
+    assert_eq!(
+        app.pending_tui_commands,
+        vec!["/starline context".to_string(), "/model".to_string()]
+    );
+    assert_eq!(app.input.text(), "keep my draft");
+
+    // Host renders transient error status below a custom footer region so errors stay visible.
+    app.status = "Provider error: rate limited".to_string();
+    let with_err = render_app(&app, 80, 20);
+    assert!(with_err.contains("[MODEL:gpt-5.6-sol]"), "{with_err}");
+    assert!(
+        with_err.contains("Provider error: rate limited"),
+        "{with_err}"
+    );
+    app.status = "Ready".to_string();
+
+    // When desired_height() returns 0, the host falls back to the stock Pi footer.
+    enabled.store(false, Ordering::Relaxed);
+    let fallback = render_app(&app, 80, 20);
+    assert!(
+        !fallback.contains("[MODEL:gpt-5.6-sol]"),
+        "disabled TuiRegionWidget must not render:\n{fallback}"
+    );
+    assert!(
+        fallback.contains("gpt-5.6-sol"),
+        "stock Pi footer should take over when footer region returns height 0:\n{fallback}"
+    );
+}
+
+#[tokio::test]
+async fn tui_popover_overlay_renders_above_anchor_and_dismisses_on_outside_click() {
+    use pi_core::AbortHandle;
+    use pi_plugin::ratatui::{
+        TuiHost, TuiKeyCode, TuiKeyEvent, TuiMouseEvent, TuiOverlay, TuiOverlayPlacement,
+        TuiOverlayUpdate,
+    };
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+    use ratatui::style::Style;
+
+    struct DemoPopover {
+        clicks: usize,
+    }
+
+    impl TuiOverlay for DemoPopover {
+        type Output = usize;
+
+        fn title(&self) -> &str {
+            "Demo Popover"
+        }
+
+        fn desired_height(&self, _width: u16, max_height: u16) -> u16 {
+            4u16.min(max_height)
+        }
+
+        fn placement(&self) -> TuiOverlayPlacement {
+            TuiOverlayPlacement::Popover {
+                anchor_x: 10,
+                anchor_y: 19,
+                max_width: 24,
+                max_height: 4,
+                dismiss_on_outside_click: true,
+            }
+        }
+
+        fn render(&self, area: Rect, buf: &mut Buffer, _host: &dyn TuiHost) {
+            buf.set_string(
+                area.x,
+                area.y,
+                format!("POPOVER clicks={}", self.clicks),
+                Style::default(),
+            );
+        }
+
+        fn handle_key(&mut self, key: TuiKeyEvent) -> TuiOverlayUpdate<Self::Output> {
+            match key.code {
+                TuiKeyCode::Esc => TuiOverlayUpdate::Cancel,
+                TuiKeyCode::Enter => TuiOverlayUpdate::Complete(self.clicks),
+                _ => TuiOverlayUpdate::Ignored,
+            }
+        }
+
+        fn handle_mouse(
+            &mut self,
+            mouse: TuiMouseEvent,
+            _area: Rect,
+        ) -> TuiOverlayUpdate<Self::Output> {
+            if mouse.kind == pi_plugin::ratatui::TuiMouseEventKind::Press {
+                self.clicks += 1;
+                TuiOverlayUpdate::Handled
+            } else {
+                TuiOverlayUpdate::Ignored
+            }
+        }
+    }
+
+    let (launcher, mut overlay_rx) = super::ratatui_host::tui_overlay_channel();
+    let (_abort, signal) = AbortHandle::new();
+    let handle = tokio::spawn({
+        let launcher = launcher.clone();
+        async move {
+            launcher
+                .run_overlay(DemoPopover { clicks: 0 }, signal)
+                .await
+        }
+    });
+
+    let req = overlay_rx.recv().await.expect("popover request received");
+    let mut app = demo_app();
+    app.input.set_text("composer visible");
+    // Popover does NOT push BottomPaneView::PluginOverlay.
+    app.plugin_overlay = Some(req.overlay);
+    app.plugin_overlay_signal = Some(req.signal);
+    assert!(app.active_bottom_view().is_none());
+    assert!(app.has_active_plugin_popover());
+
+    let palette = UiPalette::from_background(Some(RgbColor::new(18, 18, 24)));
+    let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+    let completed = terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
+    let surface = ScreenTextSurface::capture(completed.buffer);
+    let rendered = surface.plain_rows().join("\n");
+    assert!(rendered.contains("POPOVER clicks=0"), "{rendered}");
+    assert!(
+        rendered.contains("gpt-5.6-sol"),
+        "footer must remain visible behind popover:\n{rendered}"
+    );
+    let pop_area = app.last_plugin_popover_area.get();
+    assert!(!pop_area.is_empty());
+    assert_eq!(
+        pop_area.bottom(),
+        19,
+        "popover should sit above anchor_y=19"
+    );
+
+    let mut clipboard = RecordingClipboard::default();
+    // Clicking inside the popover increments its click counter and keeps it open.
+    handle_mouse_event(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: pop_area.x + 2,
+            row: pop_area.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut app,
+        &surface,
+        &mut clipboard,
+    );
+    assert!(app.has_active_plugin_popover());
+    let rendered_after = render_app(&app, 80, 20);
+    assert!(
+        rendered_after.contains("POPOVER clicks=1"),
+        "{rendered_after}"
+    );
+
+    // Clicking outside the popover dismisses/cancels it.
+    handle_mouse_event(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 70,
+            row: 2,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut app,
+        &surface,
+        &mut clipboard,
+    );
+    assert!(!app.has_active_plugin_popover());
+    assert_eq!(handle.await.unwrap().unwrap(), None);
+}
+
+#[tokio::test]
+async fn bottom_pane_plugin_overlay_receives_mouse_and_popover_abort_closes_on_effect() {
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    use pi_core::AbortHandle;
+    use pi_plugin::ratatui::layout::Rect;
+    use pi_plugin::ratatui::{
+        TuiEffect, TuiHost, TuiKeyEvent, TuiMouseEvent, TuiMouseEventKind, TuiOverlay,
+        TuiOverlayPlacement, TuiOverlayUpdate,
+    };
+
+    struct ClickableBottomOverlay {
+        hovered: bool,
+    }
+
+    impl TuiOverlay for ClickableBottomOverlay {
+        type Output = &'static str;
+
+        fn title(&self) -> &str {
+            "Clickable Bottom"
+        }
+
+        fn desired_height(&self, _width: u16, max_height: u16) -> u16 {
+            4u16.min(max_height)
+        }
+
+        fn render(&self, area: Rect, buf: &mut ratatui::buffer::Buffer, _host: &dyn TuiHost) {
+            if !area.is_empty() {
+                buf.set_string(
+                    area.x,
+                    area.y,
+                    format!("BOTTOM hovered={}", self.hovered),
+                    ratatui::style::Style::default(),
+                );
+            }
+        }
+
+        fn handle_key(&mut self, _key: TuiKeyEvent) -> TuiOverlayUpdate<Self::Output> {
+            TuiOverlayUpdate::Ignored
+        }
+
+        fn handle_mouse(
+            &mut self,
+            mouse: TuiMouseEvent,
+            _area: Rect,
+        ) -> TuiOverlayUpdate<Self::Output> {
+            match mouse.kind {
+                TuiMouseEventKind::Move => {
+                    self.hovered = true;
+                    TuiOverlayUpdate::Handled
+                }
+                TuiMouseEventKind::Press => TuiOverlayUpdate::Complete("clicked"),
+                _ => TuiOverlayUpdate::Ignored,
+            }
+        }
+    }
+
+    let (launcher, mut overlay_rx) = super::ratatui_host::tui_overlay_channel();
+    let (_abort, signal) = AbortHandle::new();
+    let handle = tokio::spawn({
+        let launcher = launcher.clone();
+        async move {
+            launcher
+                .run_overlay(ClickableBottomOverlay { hovered: false }, signal)
+                .await
+        }
+    });
+    let req = overlay_rx.recv().await.expect("bottom overlay received");
+    let mut app = demo_app();
+    app.plugin_overlay = Some(req.overlay);
+    app.plugin_overlay_signal = Some(req.signal);
+    app.push_bottom_view(super::bottom_pane::BottomPaneView::PluginOverlay);
+
+    let palette = UiPalette::from_background(Some(RgbColor::new(18, 18, 24)));
+    let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+    let completed = terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
+    let surface = ScreenTextSurface::capture(completed.buffer);
+    let area = app.last_plugin_bottom_pane_area.get();
+    assert!(!area.is_empty());
+
+    let mut clipboard = RecordingClipboard::default();
+    handle_mouse_event(
+        MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: area.x + 2,
+            row: area.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut app,
+        &surface,
+        &mut clipboard,
+    );
+    assert_eq!(
+        super::controller::effective_pointer_shape(&app),
+        super::terminal::PointerShape::Pointer
+    );
+    assert!(render_app(&app, 80, 20).contains("BOTTOM hovered=true"));
+
+    handle_mouse_event(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: area.x + 2,
+            row: area.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut app,
+        &surface,
+        &mut clipboard,
+    );
+    assert!(app.active_bottom_view().is_none());
+    assert_eq!(handle.await.unwrap().unwrap(), Some("clicked"));
+
+    // Popover returning Effect(RunCommand) while aborting its handle closes immediately.
+    struct ActionPopover {
+        abort: Option<AbortHandle>,
+    }
+
+    impl TuiOverlay for ActionPopover {
+        type Output = ();
+
+        fn title(&self) -> &str {
+            "Picker"
+        }
+
+        fn placement(&self) -> TuiOverlayPlacement {
+            TuiOverlayPlacement::Popover {
+                anchor_x: 4,
+                anchor_y: 19,
+                max_width: 30,
+                max_height: 4,
+                dismiss_on_outside_click: true,
+            }
+        }
+
+        fn desired_height(&self, _width: u16, max_height: u16) -> u16 {
+            4u16.min(max_height)
+        }
+
+        fn render(&self, area: Rect, buf: &mut ratatui::buffer::Buffer, _host: &dyn TuiHost) {
+            if !area.is_empty() {
+                buf.set_string(area.x, area.y, "PICKER", ratatui::style::Style::default());
+            }
+        }
+
+        fn handle_key(&mut self, _key: TuiKeyEvent) -> TuiOverlayUpdate<Self::Output> {
+            TuiOverlayUpdate::Ignored
+        }
+
+        fn handle_mouse(
+            &mut self,
+            mouse: TuiMouseEvent,
+            _area: Rect,
+        ) -> TuiOverlayUpdate<Self::Output> {
+            if mouse.kind == TuiMouseEventKind::Press {
+                if let Some(abort) = self.abort.take() {
+                    abort.abort();
+                }
+                TuiOverlayUpdate::Effect(TuiEffect::RunCommand("/thinking medium".to_string()))
+            } else {
+                TuiOverlayUpdate::Ignored
+            }
+        }
+    }
+
+    let (pop_abort, pop_signal) = AbortHandle::new();
+    let pop_handle = tokio::spawn({
+        let launcher = launcher.clone();
+        async move {
+            launcher
+                .run_overlay(
+                    ActionPopover {
+                        abort: Some(pop_abort),
+                    },
+                    pop_signal,
+                )
+                .await
+        }
+    });
+    let pop_req = overlay_rx.recv().await.expect("popover received");
+    app.plugin_overlay = Some(pop_req.overlay);
+    app.plugin_overlay_signal = Some(pop_req.signal);
+    let completed2 = terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
+    let surface2 = ScreenTextSurface::capture(completed2.buffer);
+    let pop_area = app.last_plugin_popover_area.get();
+    assert!(!pop_area.is_empty());
+
+    handle_mouse_event(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: pop_area.x + 1,
+            row: pop_area.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut app,
+        &surface2,
+        &mut clipboard,
+    );
+    assert!(!app.has_active_plugin_popover());
+    assert_eq!(
+        app.pending_tui_commands,
+        vec!["/thinking medium".to_string()]
+    );
+    let _ = pop_handle.await;
+}
+
+#[tokio::test]
+async fn popover_close_and_outside_dismiss_do_not_click_through_to_transcript_on_mouse_up() {
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    use pi_core::AbortHandle;
+    use pi_plugin::ratatui::layout::Rect;
+    use pi_plugin::ratatui::{
+        TuiHost, TuiKeyEvent, TuiMouseEvent, TuiMouseEventKind, TuiOverlay, TuiOverlayPlacement,
+        TuiOverlayUpdate,
+    };
+
+    struct ClosingPopover;
+
+    impl TuiOverlay for ClosingPopover {
+        type Output = ();
+
+        fn title(&self) -> &str {
+            "CloseOnClick"
+        }
+
+        fn placement(&self) -> TuiOverlayPlacement {
+            TuiOverlayPlacement::Popover {
+                anchor_x: 2,
+                anchor_y: 12,
+                max_width: 24,
+                max_height: 4,
+                dismiss_on_outside_click: true,
+            }
+        }
+
+        fn desired_height(&self, _width: u16, max_height: u16) -> u16 {
+            4u16.min(max_height)
+        }
+
+        fn render(&self, area: Rect, buf: &mut ratatui::buffer::Buffer, _host: &dyn TuiHost) {
+            if !area.is_empty() {
+                buf.set_string(area.x, area.y, "POP", ratatui::style::Style::default());
+            }
+        }
+
+        fn handle_key(&mut self, _key: TuiKeyEvent) -> TuiOverlayUpdate<Self::Output> {
+            TuiOverlayUpdate::Ignored
+        }
+
+        fn handle_mouse(
+            &mut self,
+            mouse: TuiMouseEvent,
+            _area: Rect,
+        ) -> TuiOverlayUpdate<Self::Output> {
+            if mouse.kind == TuiMouseEventKind::Press {
+                TuiOverlayUpdate::Complete(())
+            } else {
+                TuiOverlayUpdate::Ignored
+            }
+        }
+    }
+
+    let mut app = demo_app();
+    app.transcript = vec![TranscriptItem::Tool {
+        id: "call-behind-popover".into(),
+        name: "bash".to_string(),
+        detail: Some("echo hi".to_string()),
+        input: Some(r#"{"command":"echo hi"}"#.to_string()),
+        output: Some(
+            "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10".to_string(),
+        ),
+        render_result: None,
+        state: ToolState::Succeeded,
+    }];
+
+    let palette = UiPalette::from_background(Some(RgbColor::new(18, 18, 24)));
+    let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+    let (launcher, mut overlay_rx) = super::ratatui_host::tui_overlay_channel();
+    let mut clipboard = RecordingClipboard::default();
+
+    // First draw without popover to locate the collapsible tool row in the transcript.
+    let base_completed = terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
+    let base_surface = ScreenTextSurface::capture(base_completed.buffer);
+    let tool_row = base_surface
+        .plain_rows()
+        .iter()
+        .position(|line| line.contains("echo hi"))
+        .expect("tool row rendered") as u16;
+    assert!(!app.item_expanded(0));
+
+    // 1. Open popover overlapping the transcript, click inside to close it, then release mouse.
+    let (_abort1, sig1) = AbortHandle::new();
+    let h1 = tokio::spawn({
+        let launcher = launcher.clone();
+        async move { launcher.run_overlay(ClosingPopover, sig1).await }
+    });
+    let req1 = overlay_rx.recv().await.expect("popover 1");
+    app.plugin_overlay = Some(req1.overlay);
+    app.plugin_overlay_signal = Some(req1.signal);
+    let c1 = terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
+    let s1 = ScreenTextSurface::capture(c1.buffer);
+    let pop_area = app.last_plugin_popover_area.get();
+    assert!(!pop_area.is_empty());
+
+    let click_col = pop_area.x + 1;
+    let click_row = pop_area.y;
+    handle_mouse_event(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: click_col,
+            row: click_row,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut app,
+        &s1,
+        &mut clipboard,
+    );
+    assert!(!app.has_active_plugin_popover());
+    // Releasing the mouse button over the tool row must NOT click through to the transcript.
+    handle_mouse_event(
+        MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: 4,
+            row: tool_row,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut app,
+        &s1,
+        &mut clipboard,
+    );
+    assert!(
+        !app.item_expanded(0),
+        "Up(Left) after popover-closing Down(Left) must not toggle transcript behind popover"
+    );
+    let _ = h1.await;
+
+    // 2. Outside-click dismissal directly on the tool row must dismiss without toggling it.
+    let (_abort2, sig2) = AbortHandle::new();
+    let h2 = tokio::spawn({
+        let launcher = launcher.clone();
+        async move { launcher.run_overlay(ClosingPopover, sig2).await }
+    });
+    let req2 = overlay_rx.recv().await.expect("popover 2");
+    app.plugin_overlay = Some(req2.overlay);
+    app.plugin_overlay_signal = Some(req2.signal);
+    let c2 = terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
+    let s2 = ScreenTextSurface::capture(c2.buffer);
+    let outside_col = 40;
+    handle_mouse_event(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: outside_col,
+            row: tool_row,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut app,
+        &s2,
+        &mut clipboard,
+    );
+    assert!(!app.has_active_plugin_popover());
+    assert!(app.screen_selection.is_none());
+    handle_mouse_event(
+        MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: outside_col,
+            row: tool_row,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut app,
+        &s2,
+        &mut clipboard,
+    );
+    assert!(
+        !app.item_expanded(0),
+        "outside-click dismissal must not click through to transcript"
+    );
+    let _ = h2.await;
+
+    // 3. A subsequent normal click on the tool row works normally.
+    handle_mouse_event(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 4,
+            row: tool_row,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut app,
+        &base_surface,
+        &mut clipboard,
+    );
+    handle_mouse_event(
+        MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: 4,
+            row: tool_row,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut app,
+        &base_surface,
+        &mut clipboard,
+    );
+    assert!(
+        app.item_expanded(0),
+        "normal click after popover dismissal must still toggle transcript"
+    );
 }

@@ -751,15 +751,145 @@ fn tidy_turns_fold_persist_open_rail_and_frame_final_reply_with_transforms() {
     )));
 
     let host = MockHost::new(Arc::clone(&reg), entries);
-    let folded_text = layout_text(&host.run_layout());
+    let layout = host.run_layout();
+    let folded_text = layout_text(&layout);
     assert!(folded_text.contains("▸ took 5s"), "{folded_text}");
     assert!(folded_text.contains("● #ff00aa"), "{folded_text}");
     assert!(folded_text.contains("claude-sonnet-4"), "{folded_text}");
     assert!(folded_text.contains("100 tok/s"), "{folded_text}");
-    assert!(folded_text.contains("rs "), "{folded_text}");
-    // Code block rule joins cleanly onto closed frame side walls.
-    assert!(folded_text.contains("├─"), "{folded_text}");
-    assert!(folded_text.contains("─┤"), "{folded_text}");
+    assert!(
+        folded_text.contains(&format!("╭─ rs {}", crate::icons::COPY_CHIP)),
+        "{folded_text}"
+    );
+    assert!(folded_text.contains("│ let x = 1;"), "{folded_text}");
+    assert!(folded_text.contains("╰─"), "{folded_text}");
+    // Code blocks stay detached inside the closed reply frame (never welded into outer borders).
+    assert!(!folded_text.contains("├─"), "{folded_text}");
+    assert!(!folded_text.contains("─┤"), "{folded_text}");
+    // Blockquote copy chip stays off the outer left border and sits cleanly after the quote text.
+    assert!(
+        !folded_text.contains(&format!("│{}", crate::icons::COPY_CHIP)),
+        "{folded_text}"
+    );
+    assert!(
+        folded_text.contains(&format!("│ Quoted line {}", crate::icons::COPY_CHIP)),
+        "{folded_text}"
+    );
+
+    // Every line in the closed reply frame keeps equal outer width, unbroken `│ ... │` side walls,
+    // muted inner code-block brackets, and accurately positioned copy-chip spots.
+    let reply_block = layout.blocks.last().expect("final reply block");
+    let frame_widths: Vec<usize> = reply_block
+        .lines
+        .iter()
+        .map(crate::tui::chrome::line_width)
+        .collect();
+    assert!(
+        frame_widths.iter().all(|&w| w == frame_widths[0]),
+        "all closed-frame rows must share the same outer width: {frame_widths:?}\n{folded_text}"
+    );
+    for line in reply_block
+        .lines
+        .iter()
+        .skip(1)
+        .take(reply_block.lines.len().saturating_sub(2))
+    {
+        let plain: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        let trimmed = plain.trim();
+        assert!(
+            trimmed.starts_with("│ ") && trimmed.ends_with(" │"),
+            "interior frame row must keep unbroken `│ ... │` walls: {plain:?}"
+        );
+    }
+    let muted_border = host.theme().fg(pi_plugin::ratatui::ThemeToken::BorderMuted);
+    assert!(
+        reply_block.lines.iter().any(|line| {
+            line.spans
+                .iter()
+                .any(|s| s.content == "╭─" && s.style == muted_border)
+        }),
+        "code block bracket must use BorderMuted"
+    );
+    let copy_spots: Vec<_> = reply_block
+        .spots
+        .iter()
+        .filter(|s| s.action_id == ACTION_COPY_CHIP)
+        .collect();
+    assert_eq!(
+        copy_spots.len(),
+        3,
+        "expected reply header + quote + code block copy chips: {copy_spots:?}"
+    );
+    for spot in copy_spots {
+        let plain: String = reply_block.lines[spot.line]
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        let mut col = 0usize;
+        let mut found = String::new();
+        for ch in plain.chars() {
+            let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+            if col >= spot.col_start && col < spot.col_end {
+                found.push(ch);
+            }
+            col += w;
+        }
+        assert_eq!(
+            found,
+            crate::icons::COPY_CHIP,
+            "copy spot col range {:?}..{:?} must land on chip glyph in {plain:?}",
+            spot.col_start,
+            spot.col_end
+        );
+    }
+}
+
+#[test]
+fn tidy_closed_frame_wrapped_blockquote_chip_falls_back_to_last_line_with_room() {
+    let (_plugin, reg) = build_tidy_registry(TidyConfig {
+        style: TidyStyle::Frame,
+        collapse_turns: TidyCollapseTurns::Off,
+        ..TidyConfig::default()
+    });
+    let entries = vec![TranscriptEntry {
+        index: 0,
+        kind: TranscriptEntryKind::Assistant {
+            text: "> alpha beta gamma delta epsilon\n> tail".into(),
+            thinking: String::new(),
+            segments: vec![TranscriptAssistantSegment::Text(
+                "> alpha beta gamma delta epsilon\n> tail".into(),
+            )],
+            streaming: false,
+            error: None,
+        },
+        meta: TranscriptEntryMeta::default(),
+    }];
+    // `width = 40`, `pad = 1` -> `available = 38`, `content_w = 34`.
+    // Line 0 is `"│ alpha beta gamma delta epsilon"` (32 chars + 2 = 34 -> 0 room left for chip).
+    // Line 1 is `"│ tail"` (6 chars -> plenty of room for ` ❐`).
+    let mut host = MockHost::new(Arc::clone(&reg), entries);
+    host.width = 40;
+    let layout = host.run_layout();
+    let reply_block = layout.blocks.last().expect("reply block");
+    let text = layout_text(&layout);
+    assert!(
+        text.contains(&format!("│ tail {}", crate::icons::COPY_CHIP)),
+        "expected chip on second quote line when first line is full:\n{text}"
+    );
+    assert!(
+        !text.contains(&format!("│{}", crate::icons::COPY_CHIP)),
+        "quote chip must never touch outer frame border:\n{text}"
+    );
+    let widths: Vec<usize> = reply_block
+        .lines
+        .iter()
+        .map(crate::tui::chrome::line_width)
+        .collect();
+    assert!(
+        widths.iter().all(|&w| w == widths[0]),
+        "all frame rows must stay aligned: {widths:?}\n{text}"
+    );
 }
 
 #[test]

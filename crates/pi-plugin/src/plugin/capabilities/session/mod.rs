@@ -159,6 +159,11 @@ macro_rules! impl_session_context {
                 self.handle.access()?.has_pending_messages()
             }
 
+            /// Returns queued `(steering, follow_up)` user messages currently pending in the session.
+            pub fn pending_messages(&self) -> PluginContextResult<(Vec<String>, Vec<String>)> {
+                self.handle.access()?.pending_messages()
+            }
+
             pub fn abort(&self) -> PluginContextResult<()> {
                 self.handle.access()?.abort()
             }
@@ -169,6 +174,11 @@ macro_rules! impl_session_context {
 
             pub fn context_usage(&self) -> PluginContextResult<Option<ContextUsage>> {
                 self.handle.access()?.context_usage()
+            }
+
+            /// Returns the latest model request's estimated context breakdown, if available.
+            pub fn context_budget(&self) -> PluginContextResult<Option<pi_core::ContextBudget>> {
+                self.handle.access()?.context_budget()
             }
 
             pub fn compact(&self, options: CompactOptions) -> PluginContextResult<()> {

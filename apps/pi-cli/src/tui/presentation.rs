@@ -734,6 +734,7 @@ fn render_block_with_prefix(
                     mermaid_mode: ctx.mermaid_mode,
                     allow_mermaid: true,
                     show_images: ctx.show_images,
+                    ascii_only: ctx.preferences.icon_set == PresentationIconSet::Ascii,
                     ..Default::default()
                 },
             );

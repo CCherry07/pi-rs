@@ -193,7 +193,7 @@ fn assert_feature_registrations(session: &AgentSession, features: &Features) {
             &["export", "import", "share"][..],
             features.session_transfer,
         ),
-        (&["tidy"][..], true),
+        (&["starline", "tidy"][..], true),
     ] {
         for name in names {
             assert_eq!(commands.contains(*name), enabled, "command {name}");
@@ -319,7 +319,7 @@ async fn no_features_remove_feature_plugins_tools_commands_and_skill_prompt() {
             .iter()
             .map(|spec| spec.name.as_str())
             .collect::<Vec<_>>(),
-        ["features", "tidy", "workspace"]
+        ["features", "starline", "tidy", "workspace"]
     );
     assert!(
         !projected_prompt(&session.current())

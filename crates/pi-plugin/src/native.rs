@@ -9,6 +9,8 @@ pub use serde_json::Value as PluginOptionsValue;
 
 /// Version of the trusted Rust-ABI plugin contract.
 ///
+/// ABI 44 exposes `SessionContext::context_budget()` and `SessionContext::pending_messages()`
+/// on the domain-neutral session capability surface.
 /// ABI 43 removes `PluginSettingsStore` from `PrepareContext`, `CommandContext`, and `CoreError`
 /// so `pi-plugin` stays free of host settings persistence concepts; plugins that persist settings
 /// inject their own optional store adapter at construction/host wiring time.
@@ -67,8 +69,14 @@ pub use serde_json::Value as PluginOptionsValue;
 /// tool argument preparation.
 /// Hosts must reject older artifacts before resolving their Rust-ABI
 /// constructors.
-pub const NATIVE_PLUGIN_ABI_VERSION: u32 = 43;
-pub const RATATUI_PLUGIN_ABI_VERSION: u32 = 1;
+pub const NATIVE_PLUGIN_ABI_VERSION: u32 = 44;
+/// Ratatui companion plugin ABI version.
+///
+/// ABI 2 adds interactive region pointer/lifecycle callbacks (`TuiRegionWidget::{hover_cursor,
+/// handle_mouse, on_tui_event}`), anchored popover overlays (`TuiOverlayPlacement`),
+/// `TuiEditorHint`, `TuiHost::extension_statuses`, and additional `TuiEffect` host actions
+/// (`OpenUrl`, `RunCommand`, `RequestRepaintAfterMs`).
+pub const RATATUI_PLUGIN_ABI_VERSION: u32 = 2;
 pub const BUILD_FINGERPRINT: &str = env!("PI_PLUGIN_BUILD_FINGERPRINT");
 /// Exact Ratatui ABI build fingerprint when `feature = "ratatui"` is enabled; empty otherwise.
 pub const RATATUI_BUILD_FINGERPRINT: &str = env!("PI_PLUGIN_RATATUI_FINGERPRINT");
@@ -174,7 +182,7 @@ pub struct NativePluginDescriptorV1 {
     pub id: NativeBytes,
     pub version: NativeBytes,
     pub build_fingerprint: NativeBytes,
-    /// Non-zero (`RATATUI_PLUGIN_ABI_VERSION`) when the library exports `pi_plugin_create_tui_v43`;
+    /// Non-zero (`RATATUI_PLUGIN_ABI_VERSION`) when the library exports `pi_plugin_create_tui_v44`;
     /// `0` for non-Ratatui plugins. Always present to keep descriptor layout identical across features.
     pub ratatui_abi_version: u32,
     /// Exact Ratatui ABI build fingerprint when `ratatui_abi_version != 0`; empty otherwise.
@@ -193,17 +201,17 @@ unsafe impl Sync for NativePluginDescriptorV1 {}
 pub type PluginDescriptorFnV1 = unsafe extern "C" fn() -> *const NativePluginDescriptorV1;
 pub type PluginOptionsSchemaFnV1 = unsafe fn() -> String;
 
-pub type PluginCreateV43 =
+pub type PluginCreateV44 =
     fn(&PrepareContext, &PluginOptionsValue) -> Result<Option<Arc<dyn Plugin>>, PrepareError>;
 
 #[cfg(feature = "ratatui")]
-pub type PluginCreateTuiV43 =
+pub type PluginCreateTuiV44 =
     fn(
         &PrepareContext,
         &PluginOptionsValue,
     ) -> Result<Option<(Arc<dyn Plugin>, Arc<dyn crate::ratatui::TuiPlugin>)>, PrepareError>;
 
-pub type ProviderPluginCreateV43 = fn(
+pub type ProviderPluginCreateV44 = fn(
     &PrepareContext,
     &PluginOptionsValue,
 ) -> Result<Option<Arc<dyn ProviderPlugin>>, PrepareError>;

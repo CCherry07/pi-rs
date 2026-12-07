@@ -32,7 +32,14 @@ fn fullscreen_modes_capture_mouse_without_translating_scroll_to_arrow_keys() {
     let mut enter = Vec::new();
     enter_fullscreen(&mut enter).unwrap();
     assert!(contains_bytes(&enter, b"\x1b[?1049h"));
+    assert!(contains_bytes(&enter, b"\x1b[?7l"));
     assert!(contains_bytes(&enter, b"\x1b[?1000h"));
+    assert!(contains_bytes(&enter, b"\x1b[?1006h"));
+    #[cfg(unix)]
+    assert!(
+        !contains_bytes(&enter, b"\x1b[?1015h"),
+        "avoid legacy URXVT mouse mode (?1015h) when SGR (?1006h) is active"
+    );
     assert!(
         !contains_bytes(&enter, b"\x1b[?1007h"),
         "alternate-scroll turns wheel gestures into arrow keys and conflicts with input history"
@@ -43,7 +50,9 @@ fn fullscreen_modes_capture_mouse_without_translating_scroll_to_arrow_keys() {
 
     let mut leave = Vec::new();
     leave_fullscreen(&mut leave).unwrap();
+    assert!(contains_bytes(&leave, b"\x1b[?7h"));
     assert!(contains_bytes(&leave, b"\x1b[?1000l"));
+    assert!(contains_bytes(&leave, b"\x1b[?1006l"));
     assert!(!contains_bytes(&leave, b"\x1b[?1007l"));
     assert!(contains_bytes(&leave, b"\x1b[?2004l"));
     assert!(contains_bytes(&leave, b"\x1b[<1u"));
@@ -108,16 +117,22 @@ fn active_terminal_mode_claims_once_for_panic_hook_or_drop() {
 fn mouse_wheel_scrolls_only_the_tui_transcript() {
     let mut app = demo_app();
     let surface = blank_surface(80, 24);
-    assert_eq!(app.scroll_from_bottom, 0);
+    assert_eq!(app.transcript_scroll_from_bottom(), 0);
 
     handle_mouse(mouse_event(MouseEventKind::ScrollUp), &mut app, &surface);
-    assert_eq!(app.scroll_from_bottom, MOUSE_SCROLL_LINES_PER_TICK);
+    assert_eq!(
+        app.transcript_scroll_from_bottom(),
+        MOUSE_SCROLL_LINES_PER_TICK
+    );
 
     handle_mouse(mouse_event(MouseEventKind::Moved), &mut app, &surface);
-    assert_eq!(app.scroll_from_bottom, MOUSE_SCROLL_LINES_PER_TICK);
+    assert_eq!(
+        app.transcript_scroll_from_bottom(),
+        MOUSE_SCROLL_LINES_PER_TICK
+    );
 
     handle_mouse(mouse_event(MouseEventKind::ScrollDown), &mut app, &surface);
-    assert_eq!(app.scroll_from_bottom, 0);
+    assert_eq!(app.transcript_scroll_from_bottom(), 0);
 }
 
 #[test]
@@ -141,35 +156,35 @@ fn scroll_input_normalizes_raw_terminal_event_density() {
 #[test]
 fn transcript_page_navigation_tracks_the_rendered_viewport_height() {
     let mut app = demo_app();
-    app.scroll_from_bottom = 5;
+    app.scroll_transcript_up(5);
 
     assert!(handle_transcript_navigation(
         KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE),
         &mut app,
         10,
     ));
-    assert_eq!(app.scroll_from_bottom, 11);
+    assert_eq!(app.transcript_scroll_from_bottom(), 11);
 
     assert!(handle_transcript_navigation(
         KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
         &mut app,
         10,
     ));
-    assert_eq!(app.scroll_from_bottom, 5);
+    assert_eq!(app.transcript_scroll_from_bottom(), 5);
 
     assert!(handle_transcript_navigation(
         KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE),
         &mut app,
         3,
     ));
-    assert_eq!(app.scroll_from_bottom, 6);
+    assert_eq!(app.transcript_scroll_from_bottom(), 6);
 
     assert!(handle_transcript_navigation(
         KeyEvent::new(KeyCode::End, KeyModifiers::CONTROL),
         &mut app,
         10,
     ));
-    assert_eq!(app.scroll_from_bottom, 0);
+    assert_eq!(app.transcript_scroll_from_bottom(), 0);
 }
 
 #[test]
@@ -514,7 +529,7 @@ fn transcript_scrollbar_thumb_reaches_bottom_with_the_viewport() {
             error: None,
         })
         .collect();
-    app.scroll_from_bottom = 0;
+    app.scroll_transcript_to_end();
     app.ui_settings.fullscreen_scrollbar = pi_settings::FullscreenScrollbarSetting::Always;
 
     let backend = TestBackend::new(40, 10);
@@ -551,7 +566,7 @@ fn jump_to_latest_pill_and_scrollbar_drag_control_scroll_position() {
         .collect();
     app.input.clear();
     app.queue = QueueSnapshot::default();
-    app.scroll_from_bottom = 12;
+    app.scroll_transcript_up(12);
     app.ui_settings.fullscreen_scrollbar = pi_settings::FullscreenScrollbarSetting::Always;
 
     let backend = TestBackend::new(60, 14);
@@ -590,7 +605,8 @@ fn jump_to_latest_pill_and_scrollbar_drag_control_scroll_position() {
         &mut app,
         &surface,
     );
-    assert_eq!(app.scroll_from_bottom, 0);
+    assert_eq!(app.transcript_scroll_from_bottom(), 0);
+    assert!(app.is_transcript_following_end());
 }
 
 #[test]
@@ -630,13 +646,13 @@ fn copy_shows_inverse_top_right_flash_toast_and_ctrl_up_jumps_prompts() {
             .contains(Modifier::REVERSED)
     );
 
-    assert_eq!(app.scroll_from_bottom, 0);
+    assert_eq!(app.transcript_scroll_from_bottom(), 0);
     assert!(handle_transcript_navigation(
         KeyEvent::new(KeyCode::Up, KeyModifiers::CONTROL),
         &mut app,
         8,
     ));
-    assert!(app.scroll_from_bottom > 0);
+    assert!(app.transcript_scroll_from_bottom() > 0);
 }
 
 #[test]
@@ -1356,4 +1372,79 @@ fn composer_ascii_skips_forced_cell_diff_while_cjk_deletion_still_clears_trailin
         terminal.backend().buffer()[(areas.composer.x + 10, inner_y)].diff_option,
         ratatui::buffer::CellDiffOption::None
     );
+}
+
+#[test]
+fn composer_paste_collapse_folds_arms_repaste_expand_and_expands_on_submit() {
+    let mut app = demo_app();
+    app.show_startup_header = false;
+    app.queue = QueueSnapshot::default();
+    app.input.clear();
+
+    // 1. Default threshold (11): 10 lines stay inline; 12 lines fold into `[paste #1 +12 lines]`.
+    let ten_lines = (1..=10)
+        .map(|i| format!("line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    paste_into_composer(&mut app, &ten_lines);
+    assert_eq!(app.input.text(), ten_lines);
+    assert!(app.input.paste_expand_hint().is_none());
+    app.input.clear();
+
+    let twelve_lines = (1..=12)
+        .map(|i| format!("row {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    paste_into_composer(&mut app, &twelve_lines);
+    assert_eq!(app.input.text(), "[paste #1 +12 lines]");
+    assert_eq!(
+        app.input.paste_expand_hint(),
+        Some(super::super::components::PASTE_EXPAND_HINT)
+    );
+    assert_eq!(app.input.expand_text(), twelve_lines);
+
+    // Top composer border renders the armed expand hint without overflowing.
+    let screen = render_app(&app, 80, 16);
+    assert!(screen.contains("[paste #1 +12 lines]"));
+    assert!(screen.contains("paste again to expand"));
+
+    // 2. Re-pasting the exact same content immediately expands in place and clears the hint.
+    paste_into_composer(&mut app, &twelve_lines);
+    assert_eq!(app.input.text(), twelve_lines);
+    assert_eq!(app.input.expand_text(), twelve_lines);
+    assert!(app.input.paste_expand_hint().is_none());
+
+    // 3. Lower custom threshold (`pasteCollapseLines = 3`) folds a 3-line paste, while single-line
+    //    file paths stay inline and single-line >1000-char pastes fold with char count.
+    app.input.clear();
+    app.ui_settings.paste_collapse_lines = 3;
+    paste_into_composer(&mut app, "/Users/demo/project/file.rs");
+    assert_eq!(app.input.text(), "/Users/demo/project/file.rs");
+    app.input.clear();
+
+    let three_lines = "alpha\nbeta\ngamma";
+    paste_into_composer(&mut app, three_lines);
+    assert_eq!(app.input.text(), "[paste #1 +3 lines]");
+    // Typing a key disarms the expand hint while keeping the paste stored for expansion.
+    app.input
+        .handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+    assert!(app.input.paste_expand_hint().is_none());
+    assert_eq!(app.input.expand_text(), format!("{three_lines} "));
+
+    // Single-line >1000 chars folds with char count and single-pass expansion avoids double-expansion.
+    let long_single = format!("[paste #1 +3 lines] {}", "x".repeat(1005));
+    paste_into_composer(&mut app, &long_single);
+    assert!(app.input.text().contains("[paste #2 "));
+    assert!(app.input.text().contains(" chars]"));
+    assert_eq!(
+        app.input.expand_text(),
+        format!("{three_lines} {long_single}")
+    );
+
+    // 4. Setting `pasteCollapseLines = 0` disables paste folding completely.
+    app.input.clear();
+    app.ui_settings.paste_collapse_lines = 0;
+    paste_into_composer(&mut app, &twelve_lines);
+    assert_eq!(app.input.text(), twelve_lines);
+    assert!(app.input.paste_expand_hint().is_none());
 }

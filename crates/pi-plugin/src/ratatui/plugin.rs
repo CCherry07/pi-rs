@@ -14,8 +14,8 @@ use super::{
     ErasedTuiOverlay, MarkdownContext, MarkdownMiddleware, MessageWidgetRenderer,
     NextMessageWidget, NextToolWidget, NextTranscriptLayout, RenderedView, ToolWidgetRenderer,
     TranscriptEntry, TranscriptLayout, TranscriptMiddleware, TuiCopyFilter, TuiCopyRange,
-    TuiEffect, TuiHost, TuiLayoutEnv, TuiLifecycleEvent, TuiOverlay, TuiRegionPlacement,
-    TuiRegionWidget, TuiSpot, TuiSpotEvent, erase_tui_overlay,
+    TuiEditorHint, TuiEffect, TuiHost, TuiLayoutEnv, TuiLifecycleEvent, TuiOverlay,
+    TuiRegionPlacement, TuiRegionWidget, TuiSpot, TuiSpotEvent, erase_tui_overlay,
 };
 
 /// Feature-independent extension slot key used to store [`TuiRegistry`] inside [`FrozenRegistries`].
@@ -184,6 +184,10 @@ impl<'a> TuiRegisterContext<'a> {
     pub fn register_tui_region(&mut self, region: Arc<dyn TuiRegionWidget>) {
         self.builder.regions.push((self.owner.clone(), region));
     }
+
+    pub fn register_editor_hint(&mut self, hint: Arc<dyn TuiEditorHint>) {
+        self.builder.editor_hints.push((self.owner.clone(), hint));
+    }
 }
 
 /// Mutable builder collecting TUI registrations while a generation is prepared.
@@ -195,6 +199,7 @@ pub struct TuiRegistryBuilder {
     markdown_middlewares: Vec<(PluginId, Arc<dyn MarkdownMiddleware>)>,
     copy_filters: Vec<(PluginId, Arc<dyn TuiCopyFilter>)>,
     regions: Vec<(PluginId, Arc<dyn TuiRegionWidget>)>,
+    editor_hints: Vec<(PluginId, Arc<dyn TuiEditorHint>)>,
 }
 
 impl TuiRegistryBuilder {
@@ -220,6 +225,7 @@ impl TuiRegistryBuilder {
             markdown_middlewares: self.markdown_middlewares.into(),
             copy_filters: self.copy_filters.into(),
             regions: self.regions.into(),
+            editor_hints: self.editor_hints.into(),
         }
     }
 
@@ -240,6 +246,7 @@ pub struct TuiRegistry {
     markdown_middlewares: Arc<[(PluginId, Arc<dyn MarkdownMiddleware>)]>,
     copy_filters: Arc<[(PluginId, Arc<dyn TuiCopyFilter>)]>,
     regions: Arc<[(PluginId, Arc<dyn TuiRegionWidget>)]>,
+    editor_hints: Arc<[(PluginId, Arc<dyn TuiEditorHint>)]>,
 }
 
 impl std::fmt::Debug for TuiRegistry {
@@ -252,6 +259,7 @@ impl std::fmt::Debug for TuiRegistry {
             .field("markdown_middlewares", &self.markdown_middlewares.len())
             .field("copy_filters", &self.copy_filters.len())
             .field("regions", &self.regions.len())
+            .field("editor_hints", &self.editor_hints.len())
             .finish()
     }
 }
@@ -264,6 +272,7 @@ impl TuiRegistry {
             && self.markdown_middlewares.is_empty()
             && self.copy_filters.is_empty()
             && self.regions.is_empty()
+            && self.editor_hints.is_empty()
     }
 
     pub fn has_transcript_middleware(&self) -> bool {
@@ -531,37 +540,55 @@ impl TuiRegistry {
         TuiEffect::batch(effects)
     }
 
-    /// Broadcasts a lifecycle event to every registered [`TranscriptMiddleware`] and drains any
-    /// resulting [`TuiEffect`]s.
+    /// Broadcasts a lifecycle event to every registered [`TranscriptMiddleware`] and
+    /// [`TuiRegionWidget`], draining any resulting [`TuiEffect`]s.
     pub fn dispatch_tui_event(&self, event: TuiLifecycleEvent<'_>, now_ms: i64) -> Vec<TuiEffect> {
+        let clone_event = || match &event {
+            TuiLifecycleEvent::Agent(e) => TuiLifecycleEvent::Agent(e),
+            TuiLifecycleEvent::AgentSettled { aborted, entries } => {
+                TuiLifecycleEvent::AgentSettled {
+                    aborted: *aborted,
+                    entries,
+                }
+            }
+            TuiLifecycleEvent::EntryAppended { entry, entries } => {
+                TuiLifecycleEvent::EntryAppended { entry, entries }
+            }
+            TuiLifecycleEvent::SessionLoaded {
+                session_entries,
+                entries,
+            } => TuiLifecycleEvent::SessionLoaded {
+                session_entries,
+                entries,
+            },
+            TuiLifecycleEvent::Reset(reason) => TuiLifecycleEvent::Reset(*reason),
+        };
         let mut effects = Vec::new();
         for (_, mw) in self.transcript_middlewares.iter() {
-            mw.on_tui_event(
-                match &event {
-                    TuiLifecycleEvent::Agent(e) => TuiLifecycleEvent::Agent(e),
-                    TuiLifecycleEvent::AgentSettled { aborted, entries } => {
-                        TuiLifecycleEvent::AgentSettled {
-                            aborted: *aborted,
-                            entries,
-                        }
-                    }
-                    TuiLifecycleEvent::EntryAppended { entry, entries } => {
-                        TuiLifecycleEvent::EntryAppended { entry, entries }
-                    }
-                    TuiLifecycleEvent::SessionLoaded {
-                        session_entries,
-                        entries,
-                    } => TuiLifecycleEvent::SessionLoaded {
-                        session_entries,
-                        entries,
-                    },
-                    TuiLifecycleEvent::Reset(reason) => TuiLifecycleEvent::Reset(*reason),
-                },
-                now_ms,
-            );
+            mw.on_tui_event(clone_event(), now_ms);
             effects.extend(mw.drain_effects());
         }
+        for (_, region) in self.regions.iter() {
+            region.on_tui_event(clone_event(), now_ms);
+        }
         effects
+    }
+
+    pub fn has_tui_event_listeners(&self) -> bool {
+        !self.transcript_middlewares.is_empty() || !self.regions.is_empty()
+    }
+
+    /// Collects non-empty top-border editor hints from all registered [`TuiEditorHint`] providers.
+    pub fn editor_hints(&self, env: &TuiLayoutEnv<'_>, host: &dyn TuiHost) -> Vec<String> {
+        self.editor_hints
+            .iter()
+            .filter_map(|(_, provider)| provider.hint(env, host))
+            .filter(|text| !text.trim().is_empty())
+            .collect()
+    }
+
+    pub fn has_editor_hints(&self) -> bool {
+        !self.editor_hints.is_empty()
     }
 
     /// Runs registered [`TuiCopyFilter`]s in registration order over copied screen text.

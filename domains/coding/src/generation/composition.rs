@@ -36,6 +36,7 @@ use pi_plugin_powershell::PowerShellPlugin;
 use pi_plugin_read::ConfiguredReadPlugin;
 use pi_plugin_schedule::{ScheduleOptions, SchedulePlugin};
 use pi_plugin_session_transfer::SessionTransferPlugin;
+use pi_plugin_starline::{StarlinePlugin, StarlineSettingsScopeInfo, StarlineSettingsStore};
 use pi_plugin_tidy::{TidyPlugin, TidySettingsScopeInfo, TidySettingsStore};
 use pi_plugin_tool_search::ToolSearchPlugin;
 use pi_plugin_workspace::WorkspacePlugin;
@@ -117,6 +118,7 @@ fn is_first_party_builtin_tool(name: &str) -> bool {
 pub(super) struct GenerationComponents<'a> {
     pub features: FeaturesPlugin,
     pub tidy_settings: Arc<dyn TidySettingsStore>,
+    pub starline_settings: Arc<dyn StarlineSettingsStore>,
     pub workspace_plugin: WorkspacePlugin,
     pub native: &'a NativePlugins,
     pub javascript: Option<&'a JsPluginGeneration>,
@@ -447,13 +449,18 @@ impl GenerationComponents<'_> {
             let plugin = Arc::clone(plugin);
             builder = builder.try_plugin_arc(move || Ok::<_, String>(Arc::clone(&plugin)));
         }
+        let js_claims_tidy = self.javascript.is_some_and(|js| js.has_command("tidy"));
         let tidy_store = Arc::clone(&self.tidy_settings);
         builder = builder.map_runtime_builder(move |inner| {
             let store = Arc::clone(&tidy_store);
             #[cfg(feature = "ratatui")]
             {
                 inner.prepare_tui_plugin_with(move |_| {
-                    let plugin = Arc::new(TidyPlugin::from_store(Arc::clone(&store))?);
+                    let plugin = TidyPlugin::from_store(Arc::clone(&store))?;
+                    if js_claims_tidy && !plugin.config().enabled {
+                        return Ok::<_, String>(None);
+                    }
+                    let plugin = Arc::new(plugin);
                     let core: Arc<dyn Plugin> = plugin.clone();
                     let tui: Arc<dyn pi::plugin::ratatui::TuiPlugin> = plugin;
                     Ok::<_, String>(Some((core, tui)))
@@ -463,6 +470,37 @@ impl GenerationComponents<'_> {
             {
                 inner.prepare_plugin_with(move |_| {
                     let plugin = TidyPlugin::from_store(Arc::clone(&store))?;
+                    if js_claims_tidy && !plugin.config().enabled {
+                        return Ok::<_, String>(None);
+                    }
+                    Ok::<_, String>(Some(Arc::new(plugin) as Arc<dyn Plugin>))
+                })
+            }
+        });
+        let js_claims_starline = self.javascript.is_some_and(|js| js.has_command("starline"));
+        let starline_store = Arc::clone(&self.starline_settings);
+        builder = builder.map_runtime_builder(move |inner| {
+            let store = Arc::clone(&starline_store);
+            #[cfg(feature = "ratatui")]
+            {
+                inner.prepare_tui_plugin_with(move |_| {
+                    let plugin = StarlinePlugin::from_store(Arc::clone(&store))?;
+                    if js_claims_starline && !plugin.config().enabled {
+                        return Ok::<_, String>(None);
+                    }
+                    let plugin = Arc::new(plugin);
+                    let core: Arc<dyn Plugin> = plugin.clone();
+                    let tui: Arc<dyn pi::plugin::ratatui::TuiPlugin> = plugin;
+                    Ok::<_, String>(Some((core, tui)))
+                })
+            }
+            #[cfg(not(feature = "ratatui"))]
+            {
+                inner.prepare_plugin_with(move |_| {
+                    let plugin = StarlinePlugin::from_store(Arc::clone(&store))?;
+                    if js_claims_starline && !plugin.config().enabled {
+                        return Ok::<_, String>(None);
+                    }
                     Ok::<_, String>(Some(Arc::new(plugin) as Arc<dyn Plugin>))
                 })
             }
@@ -900,6 +938,180 @@ impl TidySettingsStore for CodingTidySettingsStore {
                         &self.context,
                         pi_settings::SettingsScope::Project,
                         TIDY_SETTINGS_NAMESPACE,
+                        patch,
+                    )
+                    .map(|_| ())
+                    .map_err(|error| error.to_string())
+            }
+            "workspace" if self.context.workspace_overlay.is_some() => {
+                Err(WORKSPACE_PRESET_READ_ONLY_MESSAGE.to_string())
+            }
+            _ => Err(format!("unknown settings scope `{scope}`")),
+        }
+    }
+}
+
+const STARLINE_SETTINGS_NAMESPACE: &str = "starline";
+
+pub(super) struct CodingStarlineSettingsStore {
+    settings: pi_settings::SettingsManager,
+    context: pi_settings::SettingsContext,
+}
+
+impl CodingStarlineSettingsStore {
+    pub(super) fn new(
+        settings: pi_settings::SettingsManager,
+        context: pi_settings::SettingsContext,
+    ) -> Self {
+        Self { settings, context }
+    }
+
+    fn legacy_starline_json(&self) -> Option<serde_json::Value> {
+        let path = self.settings.global_path().parent()?.join("starline.json");
+        let raw = std::fs::read_to_string(path).ok()?;
+        let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
+        parsed.is_object().then_some(parsed)
+    }
+}
+
+fn merge_json_objects(
+    base: Option<serde_json::Value>,
+    overlay: Option<serde_json::Value>,
+) -> Option<serde_json::Value> {
+    match (base, overlay) {
+        (None, None) => None,
+        (Some(v), None) | (None, Some(v)) => Some(v),
+        (
+            Some(serde_json::Value::Object(mut base_map)),
+            Some(serde_json::Value::Object(ov_map)),
+        ) => {
+            for (k, v) in ov_map {
+                let next = match (base_map.remove(&k), v) {
+                    (Some(serde_json::Value::Object(b)), serde_json::Value::Object(o)) => {
+                        merge_json_objects(
+                            Some(serde_json::Value::Object(b)),
+                            Some(serde_json::Value::Object(o)),
+                        )
+                        .unwrap_or(serde_json::Value::Null)
+                    }
+                    (_, other) => other,
+                };
+                base_map.insert(k, next);
+            }
+            Some(serde_json::Value::Object(base_map))
+        }
+        (Some(_), Some(v)) => Some(v),
+    }
+}
+
+impl StarlineSettingsStore for CodingStarlineSettingsStore {
+    fn get_effective(&self) -> Result<Option<serde_json::Value>, String> {
+        let snapshot = self.settings.load(&self.context);
+        let configured = snapshot
+            .plugin_namespace(STARLINE_SETTINGS_NAMESPACE)
+            .cloned();
+        let legacy = self.legacy_starline_json();
+        Ok(merge_json_objects(legacy, configured))
+    }
+
+    fn patch_default(&self, patch: serde_json::Value) -> Result<(), String> {
+        self.settings
+            .patch_plugin_namespace(STARLINE_SETTINGS_NAMESPACE, patch)
+            .map_err(|error| error.to_string())
+    }
+
+    fn scopes(&self) -> Vec<StarlineSettingsScopeInfo> {
+        let global_location = display_global_settings_path(&self.settings.global_path());
+        let project_location = display_project_settings_path(
+            &self.context.cwd,
+            &self.settings.project_path(&self.context.cwd),
+        );
+        let project_scope = if self.context.workspace_overlay.is_some() {
+            StarlineSettingsScopeInfo::read_only(
+                "project",
+                "project",
+                WORKSPACE_PRESET_SKIPS_PROJECT_MESSAGE,
+            )
+            .with_location(project_location)
+        } else if !self.context.project_trusted {
+            StarlineSettingsScopeInfo::read_only(
+                "project",
+                "project",
+                PROJECT_TRUST_REQUIRED_MESSAGE,
+            )
+            .with_location(project_location)
+        } else {
+            StarlineSettingsScopeInfo::writable("project", "project")
+                .with_location(project_location)
+        };
+        let mut scopes = vec![
+            StarlineSettingsScopeInfo::writable("global", "global")
+                .with_location(global_location)
+                .with_default(true),
+            project_scope,
+        ];
+        if let Some(overlay) = &self.context.workspace_overlay {
+            scopes.push(
+                StarlineSettingsScopeInfo::read_only(
+                    "workspace",
+                    "workspace",
+                    WORKSPACE_PRESET_READ_ONLY_MESSAGE,
+                )
+                .with_location(display_global_settings_path(&overlay.path)),
+            );
+        }
+        scopes
+    }
+
+    fn get_in_scope(&self, scope: &str) -> Result<Option<serde_json::Value>, String> {
+        let snapshot = self.settings.load(&self.context);
+        match scope.trim().to_ascii_lowercase().as_str() {
+            "global" => Ok(snapshot
+                .plugin_namespace_in_scope(
+                    pi_settings::SettingsScope::Global,
+                    STARLINE_SETTINGS_NAMESPACE,
+                )
+                .cloned()),
+            "project" => Ok(snapshot
+                .plugin_namespace_in_scope(
+                    pi_settings::SettingsScope::Project,
+                    STARLINE_SETTINGS_NAMESPACE,
+                )
+                .cloned()),
+            "workspace" if self.context.workspace_overlay.is_some() => Ok(snapshot
+                .plugin_namespace_in_scope(
+                    pi_settings::SettingsScope::Workspace,
+                    STARLINE_SETTINGS_NAMESPACE,
+                )
+                .cloned()),
+            _ => Err(format!("unknown settings scope `{scope}`")),
+        }
+    }
+
+    fn patch_in_scope(&self, scope: &str, patch: serde_json::Value) -> Result<(), String> {
+        match scope.trim().to_ascii_lowercase().as_str() {
+            "global" => self
+                .settings
+                .patch_plugin_namespace_in_scope(
+                    &self.context,
+                    pi_settings::SettingsScope::Global,
+                    STARLINE_SETTINGS_NAMESPACE,
+                    patch,
+                )
+                .map(|_| ())
+                .map_err(|error| error.to_string()),
+            "project" => {
+                if self.context.workspace_overlay.is_some() {
+                    return Err(WORKSPACE_PRESET_SKIPS_PROJECT_MESSAGE.to_string());
+                }
+                if !self.context.project_trusted {
+                    return Err(PROJECT_TRUST_REQUIRED_MESSAGE.to_string());
+                }
+                self.settings
+                    .patch_plugin_namespace_in_scope(
+                        &self.context,
+                        pi_settings::SettingsScope::Project,
+                        STARLINE_SETTINGS_NAMESPACE,
                         patch,
                     )
                     .map(|_| ())

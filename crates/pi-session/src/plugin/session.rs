@@ -119,6 +119,10 @@ impl SessionContextAccess for PiPluginContext {
         self.session()?.context_usage().map_err(context_failed)
     }
 
+    fn context_budget(&self) -> Result<Option<pi_core::ContextBudget>, PluginContextError> {
+        Ok(self.session()?.context_budget())
+    }
+
     fn system_prompt(&self) -> Result<String, PluginContextError> {
         Ok(self.session()?.runtime().agent().effective_system_prompt())
     }

@@ -249,17 +249,17 @@ fn expand_export(
         PluginKind::Plugin => (
             quote!(::pi_plugin::native::NativePluginKind::Plugin as u32),
             quote!(::pi_plugin::Plugin),
-            Ident::new("pi_plugin_create_v43", proc_macro2::Span::call_site()),
-            quote!(::pi_plugin::native::PluginCreateV43),
+            Ident::new("pi_plugin_create_v44", proc_macro2::Span::call_site()),
+            quote!(::pi_plugin::native::PluginCreateV44),
         ),
         PluginKind::Provider => (
             quote!(::pi_plugin::native::NativePluginKind::Provider as u32),
             quote!(::pi_plugin::ProviderPlugin),
             Ident::new(
-                "pi_provider_plugin_create_v43",
+                "pi_provider_plugin_create_v44",
                 proc_macro2::Span::call_site(),
             ),
-            quote!(::pi_plugin::native::ProviderPluginCreateV43),
+            quote!(::pi_plugin::native::ProviderPluginCreateV44),
         ),
     };
 
@@ -294,7 +294,7 @@ fn expand_export(
             quote!(::pi_plugin::native::RATATUI_LAYOUT_HASH),
             quote! {
                 #[unsafe(no_mangle)]
-                pub fn pi_plugin_create_tui_v43(
+                pub fn pi_plugin_create_tui_v44(
                     context: &::pi_plugin::PrepareContext,
                     options: &::pi_plugin::native::PluginOptionsValue,
                 ) -> ::core::result::Result<
@@ -324,7 +324,7 @@ fn expand_export(
                     }
                 }
 
-                const _: ::pi_plugin::native::PluginCreateTuiV43 = pi_plugin_create_tui_v43;
+                const _: ::pi_plugin::native::PluginCreateTuiV44 = pi_plugin_create_tui_v44;
             },
         )
     } else {

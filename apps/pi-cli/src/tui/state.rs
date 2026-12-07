@@ -352,6 +352,270 @@ pub(in crate::tui) struct SuggestionsCacheEntry {
     pub(in crate::tui) suggestions: Arc<Vec<super::slash_commands::CommandSuggestion>>,
 }
 
+const CLICK_EXPAND_MIN_REVEAL_ROWS: usize = 6;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ClickExpandAnchor {
+    old_scroll: usize,
+    clicked_line: usize,
+    viewport_height: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TranscriptScrollAnchor {
+    /// Pinned to the bottom of the transcript (`scroll_top == max_scroll`).
+    FollowingEnd,
+    /// Pinned to a specific top row offset (`0..=max_scroll`).
+    Top {
+        row: usize,
+        /// Keep `FollowingEnd` disabled even when `row == max_scroll`
+        /// (matches legacy `ScrollView.followSuppressedAtEnd`).
+        suppress_follow_at_end: bool,
+    },
+    /// Scroll-up offset applied before the first layout measurement; resolved into
+    /// `Top` as soon as `max_scroll` is known.
+    PendingFromBottom(usize),
+}
+
+/// Fullscreen transcript scroll state matching Pi's `ScrollView` (`scrollTop` + `followingEnd`).
+///
+/// Once scrolled away from the bottom, the viewport stays anchored to its top row (`scroll_top`)
+/// so streaming appends or expanding/collapsing content below never shift earlier history into
+/// view. When `following_end` is true, layout growth tracks the new bottom automatically unless a
+/// click-triggered expansion would push the clicked row off the top of the viewport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) struct TranscriptScroll {
+    anchor: TranscriptScrollAnchor,
+    last_max_scroll: Option<usize>,
+    click_expand_anchor: Option<ClickExpandAnchor>,
+}
+
+impl TranscriptScroll {
+    pub(in crate::tui) const fn new() -> Self {
+        Self {
+            anchor: TranscriptScrollAnchor::FollowingEnd,
+            last_max_scroll: None,
+            click_expand_anchor: None,
+        }
+    }
+
+    pub(in crate::tui) const fn last_max_scroll(self) -> Option<usize> {
+        self.last_max_scroll
+    }
+
+    pub(in crate::tui) const fn is_following_end(self) -> bool {
+        matches!(self.anchor, TranscriptScrollAnchor::FollowingEnd)
+    }
+
+    pub(in crate::tui) fn clear_layout_bounds(&mut self) {
+        self.last_max_scroll = None;
+    }
+
+    pub(in crate::tui) fn resolve_scroll_top(self, max_scroll: usize) -> usize {
+        match self.anchor {
+            TranscriptScrollAnchor::FollowingEnd => max_scroll,
+            TranscriptScrollAnchor::Top { row, .. } => row.min(max_scroll),
+            TranscriptScrollAnchor::PendingFromBottom(from_bottom) => {
+                max_scroll.saturating_sub(from_bottom.min(max_scroll))
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::tui) fn offset_from_bottom(self) -> usize {
+        match (self.anchor, self.last_max_scroll) {
+            (TranscriptScrollAnchor::FollowingEnd, _) => 0,
+            (TranscriptScrollAnchor::PendingFromBottom(off), None) => off,
+            (TranscriptScrollAnchor::PendingFromBottom(off), Some(max)) => off.min(max),
+            (TranscriptScrollAnchor::Top { row, .. }, Some(max)) => {
+                max.saturating_sub(row.min(max))
+            }
+            (TranscriptScrollAnchor::Top { .. }, None) => 0,
+        }
+    }
+
+    pub(in crate::tui) fn sync_layout(&mut self, max_scroll: usize) -> usize {
+        self.last_max_scroll = Some(max_scroll);
+        let click_anchor = self.click_expand_anchor.take();
+        match self.anchor {
+            TranscriptScrollAnchor::FollowingEnd => {
+                if let Some(anchor) = click_anchor
+                    && max_scroll > anchor.clicked_line
+                {
+                    let min_top_for_reveal = anchor
+                        .clicked_line
+                        .saturating_add(CLICK_EXPAND_MIN_REVEAL_ROWS)
+                        .saturating_sub(anchor.viewport_height.saturating_sub(1));
+                    let row = anchor
+                        .old_scroll
+                        .max(min_top_for_reveal)
+                        .min(anchor.clicked_line)
+                        .min(max_scroll);
+                    self.anchor = if row >= max_scroll {
+                        TranscriptScrollAnchor::FollowingEnd
+                    } else {
+                        TranscriptScrollAnchor::Top {
+                            row,
+                            suppress_follow_at_end: false,
+                        }
+                    };
+                    return row;
+                }
+                max_scroll
+            }
+            TranscriptScrollAnchor::PendingFromBottom(from_bottom) => {
+                let row = max_scroll.saturating_sub(from_bottom.min(max_scroll));
+                if row >= max_scroll {
+                    self.anchor = TranscriptScrollAnchor::FollowingEnd;
+                } else {
+                    self.anchor = TranscriptScrollAnchor::Top {
+                        row,
+                        suppress_follow_at_end: false,
+                    };
+                }
+                row
+            }
+            TranscriptScrollAnchor::Top {
+                row,
+                mut suppress_follow_at_end,
+            } => {
+                let clamped = row.min(max_scroll);
+                if clamped < max_scroll {
+                    suppress_follow_at_end = false;
+                }
+                if clamped >= max_scroll && !suppress_follow_at_end {
+                    self.anchor = TranscriptScrollAnchor::FollowingEnd;
+                } else {
+                    self.anchor = TranscriptScrollAnchor::Top {
+                        row: clamped,
+                        suppress_follow_at_end,
+                    };
+                }
+                clamped
+            }
+        }
+    }
+
+    pub(in crate::tui) fn scroll_up(&mut self, lines: usize) -> bool {
+        self.click_expand_anchor = None;
+        if lines == 0 {
+            return false;
+        }
+        if let Some(max_scroll) = self.last_max_scroll {
+            let start = self.resolve_scroll_top(max_scroll);
+            let next = start.saturating_sub(lines);
+            let was_following = self.is_following_end();
+            let next_following = next >= max_scroll;
+            self.anchor = if next_following {
+                TranscriptScrollAnchor::FollowingEnd
+            } else {
+                TranscriptScrollAnchor::Top {
+                    row: next,
+                    suppress_follow_at_end: false,
+                }
+            };
+            next != start || next_following != was_following
+        } else {
+            let before = self.anchor;
+            self.anchor = match self.anchor {
+                TranscriptScrollAnchor::FollowingEnd => {
+                    TranscriptScrollAnchor::PendingFromBottom(lines)
+                }
+                TranscriptScrollAnchor::PendingFromBottom(off) => {
+                    TranscriptScrollAnchor::PendingFromBottom(off.saturating_add(lines))
+                }
+                TranscriptScrollAnchor::Top { row, .. } => TranscriptScrollAnchor::Top {
+                    row: row.saturating_sub(lines),
+                    suppress_follow_at_end: false,
+                },
+            };
+            self.anchor != before
+        }
+    }
+
+    pub(in crate::tui) fn scroll_down(&mut self, lines: usize) -> bool {
+        self.click_expand_anchor = None;
+        if lines == 0 {
+            return false;
+        }
+        if let Some(max_scroll) = self.last_max_scroll {
+            let start = self.resolve_scroll_top(max_scroll);
+            let next = start.saturating_add(lines).min(max_scroll);
+            let was_following = self.is_following_end();
+            let next_following = next >= max_scroll;
+            self.anchor = if next_following {
+                TranscriptScrollAnchor::FollowingEnd
+            } else {
+                TranscriptScrollAnchor::Top {
+                    row: next,
+                    suppress_follow_at_end: false,
+                }
+            };
+            next != start || next_following != was_following
+        } else {
+            let before = self.anchor;
+            self.anchor = match self.anchor {
+                TranscriptScrollAnchor::FollowingEnd => TranscriptScrollAnchor::FollowingEnd,
+                TranscriptScrollAnchor::PendingFromBottom(off) => {
+                    let next = off.saturating_sub(lines);
+                    if next == 0 {
+                        TranscriptScrollAnchor::FollowingEnd
+                    } else {
+                        TranscriptScrollAnchor::PendingFromBottom(next)
+                    }
+                }
+                TranscriptScrollAnchor::Top { row, .. } => TranscriptScrollAnchor::Top {
+                    row: row.saturating_add(lines),
+                    suppress_follow_at_end: false,
+                },
+            };
+            self.anchor != before
+        }
+    }
+
+    pub(in crate::tui) fn scroll_to(
+        &mut self,
+        target_top: usize,
+        max_scroll: usize,
+        disable_follow: bool,
+    ) -> bool {
+        self.click_expand_anchor = None;
+        self.last_max_scroll = Some(max_scroll);
+        let before = self.anchor;
+        let clamped = target_top.min(max_scroll);
+        let suppress = disable_follow && clamped >= max_scroll;
+        self.anchor = if !suppress && clamped >= max_scroll {
+            TranscriptScrollAnchor::FollowingEnd
+        } else {
+            TranscriptScrollAnchor::Top {
+                row: clamped,
+                suppress_follow_at_end: suppress,
+            }
+        };
+        self.anchor != before
+    }
+
+    pub(in crate::tui) fn scroll_to_end(&mut self) {
+        self.click_expand_anchor = None;
+        self.anchor = TranscriptScrollAnchor::FollowingEnd;
+    }
+
+    pub(in crate::tui) fn note_click_expand_anchor(
+        &mut self,
+        old_scroll: usize,
+        clicked_line: usize,
+        viewport_height: usize,
+    ) {
+        if self.is_following_end() {
+            self.click_expand_anchor = Some(ClickExpandAnchor {
+                old_scroll,
+                clicked_line,
+                viewport_height,
+            });
+        }
+    }
+}
+
 pub(in crate::tui) struct App {
     pub(in crate::tui) extension_surface: extensions::ExtensionSurface,
     pub(in crate::tui) transcript: Vec<TranscriptItem>,
@@ -416,7 +680,13 @@ pub(in crate::tui) struct App {
     pub(in crate::tui) hovered_pointer_shape: super::terminal::PointerShape,
     pub(in crate::tui) tui_ui_revision: u64,
     pub(in crate::tui) tui_next_repaint_at: Cell<Option<Instant>>,
+    pub(in crate::tui) tui_effect_repaint_at: Option<Instant>,
     pub(in crate::tui) pending_tui_effects: Vec<pi_plugin::ratatui::TuiEffect>,
+    pub(in crate::tui) pending_tui_commands: Vec<String>,
+    pub(in crate::tui) last_tui_region_areas:
+        RefCell<Vec<(pi_plugin::ratatui::TuiRegionPlacement, String, Rect)>>,
+    pub(in crate::tui) last_plugin_popover_area: Cell<Rect>,
+    pub(in crate::tui) last_plugin_bottom_pane_area: Cell<Rect>,
     pub(in crate::tui) activities: super::presentation::ActivityState,
     pub(in crate::tui) agent_dir: Option<PathBuf>,
     pub(in crate::tui) theme_override: Option<Arc<theme::Theme>>,
@@ -434,18 +704,18 @@ pub(in crate::tui) struct App {
     pub(in crate::tui) ui_settings: settings_view::UiSettingsState,
     pub(in crate::tui) scoped_models_picker: settings_view::ScopedModelsPicker,
     pub(in crate::tui) last_transcript_area: Cell<Rect>,
-    pub(in crate::tui) last_transcript_max_scroll: Cell<Option<usize>>,
     pub(in crate::tui) jump_to_latest_rect: Cell<Option<Rect>>,
     pub(in crate::tui) fullscreen: bool,
     pub(in crate::tui) scrollbar_interaction: super::components::scrollbar::ScrollbarInteraction,
     pub(in crate::tui) flash_toast: Option<(String, Instant)>,
     pub(in crate::tui) last_click: Option<LastClickState>,
+    pub(in crate::tui) suppress_next_left_mouse_up: bool,
     pub(in crate::tui) selection_auto_scroll: Option<(i8, Position)>,
     pub(in crate::tui) appearance: Cell<TerminalAppearance>,
     pub(in crate::tui) has_terminal_background: Cell<bool>,
     pub(in crate::tui) terminal_colors: Cell<super::system_theme::TerminalColors>,
     pub(in crate::tui) animation_frame: usize,
-    pub(in crate::tui) scroll_from_bottom: usize,
+    pub(in crate::tui) transcript_scroll: Cell<TranscriptScroll>,
     pub(in crate::tui) scroll_input: ScrollInputNormalizer,
     pub(in crate::tui) screen_selection: Option<ScreenSelection>,
     pub(in crate::tui) search: super::search::TranscriptSearchState,
@@ -476,7 +746,7 @@ impl App {
         {
             for record in &branch {
                 push_history_record_with_meta(&mut transcript, &mut transcript_meta, record);
-                if tui_registry.has_transcript_middleware()
+                if tui_registry.has_tui_event_listeners()
                     && let Some(view) = super::ratatui_host::session_record_to_entry_view(record)
                 {
                     loaded_session_views.push(view);
@@ -643,7 +913,12 @@ impl App {
             hovered_pointer_shape: super::terminal::PointerShape::Default,
             tui_ui_revision: 0,
             tui_next_repaint_at: Cell::new(None),
+            tui_effect_repaint_at: None,
             pending_tui_effects: Vec::new(),
+            pending_tui_commands: Vec::new(),
+            last_tui_region_areas: RefCell::new(Vec::new()),
+            last_plugin_popover_area: Cell::new(Rect::default()),
+            last_plugin_bottom_pane_area: Cell::new(Rect::default()),
             activities,
             agent_dir: None,
             theme_override: None,
@@ -665,18 +940,18 @@ impl App {
             ui_settings: settings_view::UiSettingsState::default(),
             scoped_models_picker: settings_view::ScopedModelsPicker::default(),
             last_transcript_area: Cell::new(Rect::default()),
-            last_transcript_max_scroll: Cell::new(None),
             jump_to_latest_rect: Cell::new(None),
             fullscreen: true,
             scrollbar_interaction: super::components::scrollbar::ScrollbarInteraction::default(),
             flash_toast: None,
             last_click: None,
+            suppress_next_left_mouse_up: false,
             selection_auto_scroll: None,
             appearance: Cell::new(TerminalAppearance::Dark),
             has_terminal_background: Cell::new(true),
             terminal_colors: Cell::new(super::system_theme::TerminalColors::default()),
             animation_frame: 0,
-            scroll_from_bottom: 0,
+            transcript_scroll: Cell::new(TranscriptScroll::new()),
             scroll_input: ScrollInputNormalizer::for_terminal(),
             screen_selection: None,
             search: super::search::TranscriptSearchState::default(),
@@ -688,7 +963,7 @@ impl App {
             epoch: 1,
             quit: false,
         };
-        if app.tui_registry.has_transcript_middleware() {
+        if app.tui_registry.has_tui_event_listeners() {
             let entries = super::ratatui_host::build_transcript_entries(&app);
             let now_ms = chrono::Utc::now().timestamp_millis();
             let effects = app.tui_registry.dispatch_tui_event(
@@ -745,7 +1020,7 @@ impl App {
                 next.input_history = std::mem::take(&mut self.input_history);
                 next.epoch = self.epoch;
                 next.animation_frame = self.animation_frame;
-                next.scroll_from_bottom = self.scroll_from_bottom;
+                next.transcript_scroll.set(self.transcript_scroll.get());
                 next.trust_prompt = self.trust_prompt.take();
                 next.status = "Caught up after UI lag".to_string();
             }
@@ -792,6 +1067,9 @@ impl App {
         if let Some(until) = self.tui_next_repaint_at.get() {
             earliest = Some(earliest.map_or(until, |current| current.min(until)));
         }
+        if let Some(until) = self.tui_effect_repaint_at {
+            earliest = Some(earliest.map_or(until, |current| current.min(until)));
+        }
         if let Some((_, until)) = &self.flash_toast {
             earliest = Some(earliest.map_or(*until, |current| current.min(*until)));
         }
@@ -812,6 +1090,13 @@ impl App {
             self.tui_ui_revision = self.tui_ui_revision.wrapping_add(1);
             changed = true;
         }
+        if let Some(until) = self.tui_effect_repaint_at
+            && now >= until
+        {
+            self.tui_effect_repaint_at = None;
+            self.tui_ui_revision = self.tui_ui_revision.wrapping_add(1);
+            changed = true;
+        }
         if self
             .flash_toast
             .as_ref()
@@ -824,6 +1109,30 @@ impl App {
             changed = true;
         }
         changed
+    }
+
+    pub(in crate::tui) fn has_active_plugin_popover(&self) -> bool {
+        self.plugin_overlay.as_ref().is_some_and(|overlay| {
+            matches!(
+                overlay.placement(),
+                pi_plugin::ratatui::TuiOverlayPlacement::Popover { .. }
+            )
+        })
+    }
+
+    pub(in crate::tui) fn close_plugin_popover(&mut self, cancel: bool) -> bool {
+        if !self.has_active_plugin_popover() {
+            return false;
+        }
+        if let Some(mut overlay) = self.plugin_overlay.take()
+            && cancel
+        {
+            overlay.cancel();
+        }
+        self.plugin_overlay_signal = None;
+        self.last_plugin_popover_area.set(Rect::default());
+        self.tui_ui_revision = self.tui_ui_revision.wrapping_add(1);
+        true
     }
 
     pub(crate) fn active_theme(&self, appearance: TerminalAppearance) -> Arc<theme::Theme> {
@@ -1270,7 +1579,7 @@ impl App {
         self.hovered_tui_spot = None;
         self.hovered_pointer_shape = super::terminal::PointerShape::Default;
         self.tui_next_repaint_at.set(None);
-        if self.tui_registry.has_transcript_middleware() {
+        if self.tui_registry.has_tui_event_listeners() {
             let effects = self.tui_registry.dispatch_tui_event(
                 pi_plugin::ratatui::TuiLifecycleEvent::Reset(
                     pi_plugin::ratatui::TuiResetReason::Clear,
@@ -1288,8 +1597,82 @@ impl App {
         self.awaiting_assistant = false;
         self.working_started_at = None;
         self.bash_line = None;
-        self.scroll_from_bottom = 0;
+        self.transcript_scroll.set(TranscriptScroll::new());
         self.screen_selection = None;
+    }
+
+    pub(in crate::tui) fn transcript_scroll_max(&self) -> Option<usize> {
+        self.transcript_scroll.get().last_max_scroll()
+    }
+
+    pub(in crate::tui) fn transcript_scroll_top(&self, max_scroll: usize) -> usize {
+        self.transcript_scroll.get().resolve_scroll_top(max_scroll)
+    }
+
+    pub(in crate::tui) fn sync_transcript_scroll(&self, max_scroll: usize) -> usize {
+        let mut scroll = self.transcript_scroll.get();
+        let top = scroll.sync_layout(max_scroll);
+        self.transcript_scroll.set(scroll);
+        top
+    }
+
+    pub(in crate::tui) fn clear_transcript_scroll_bounds(&self) {
+        let mut scroll = self.transcript_scroll.get();
+        scroll.clear_layout_bounds();
+        self.transcript_scroll.set(scroll);
+    }
+
+    pub(in crate::tui) fn scroll_transcript_up(&mut self, lines: usize) -> bool {
+        let mut scroll = self.transcript_scroll.get();
+        let changed = scroll.scroll_up(lines);
+        self.transcript_scroll.set(scroll);
+        changed
+    }
+
+    pub(in crate::tui) fn scroll_transcript_down(&mut self, lines: usize) -> bool {
+        let mut scroll = self.transcript_scroll.get();
+        let changed = scroll.scroll_down(lines);
+        self.transcript_scroll.set(scroll);
+        changed
+    }
+
+    pub(in crate::tui) fn scroll_transcript_to(
+        &mut self,
+        target_top: usize,
+        max_scroll: usize,
+        disable_follow: bool,
+    ) -> bool {
+        let mut scroll = self.transcript_scroll.get();
+        let changed = scroll.scroll_to(target_top, max_scroll, disable_follow);
+        self.transcript_scroll.set(scroll);
+        changed
+    }
+
+    pub(in crate::tui) fn scroll_transcript_to_end(&mut self) {
+        let mut scroll = self.transcript_scroll.get();
+        scroll.scroll_to_end();
+        self.transcript_scroll.set(scroll);
+    }
+
+    pub(in crate::tui) fn note_transcript_click_anchor(
+        &mut self,
+        old_scroll: usize,
+        clicked_line: usize,
+        viewport_height: usize,
+    ) {
+        let mut scroll = self.transcript_scroll.get();
+        scroll.note_click_expand_anchor(old_scroll, clicked_line, viewport_height);
+        self.transcript_scroll.set(scroll);
+    }
+
+    #[cfg(test)]
+    pub(in crate::tui) fn is_transcript_following_end(&self) -> bool {
+        self.transcript_scroll.get().is_following_end()
+    }
+
+    #[cfg(test)]
+    pub(in crate::tui) fn transcript_scroll_from_bottom(&self) -> usize {
+        self.transcript_scroll.get().offset_from_bottom()
     }
 
     pub(in crate::tui) fn active_bottom_view(&self) -> Option<BottomPaneView> {
@@ -1361,7 +1744,7 @@ impl App {
     pub(in crate::tui) fn apply_session_event(&mut self, event: AgentSessionEvent) {
         match event {
             AgentSessionEvent::Agent(event) => {
-                if self.tui_registry.has_transcript_middleware() {
+                if self.tui_registry.has_tui_event_listeners() {
                     let now_ms = chrono::Utc::now().timestamp_millis();
                     let effects = self.tui_registry.dispatch_tui_event(
                         pi_plugin::ratatui::TuiLifecycleEvent::Agent(event.as_ref()),
@@ -1373,7 +1756,7 @@ impl App {
             }
             AgentSessionEvent::AgentEnd { messages, .. } => {
                 let agent_event = AgentEvent::AgentEnd { messages };
-                if self.tui_registry.has_transcript_middleware() {
+                if self.tui_registry.has_tui_event_listeners() {
                     let now_ms = chrono::Utc::now().timestamp_millis();
                     let effects = self.tui_registry.dispatch_tui_event(
                         pi_plugin::ratatui::TuiLifecycleEvent::Agent(&agent_event),
@@ -1394,7 +1777,7 @@ impl App {
                     *streaming = false;
                 }
                 self.is_running = false;
-                if self.tui_registry.has_transcript_middleware() {
+                if self.tui_registry.has_tui_event_listeners() {
                     let entries = super::ratatui_host::build_transcript_entries(self);
                     let effects = self.tui_registry.dispatch_tui_event(
                         pi_plugin::ratatui::TuiLifecycleEvent::AgentSettled {
@@ -1509,7 +1892,7 @@ impl App {
                 self.session_tokens = self
                     .session_tokens
                     .saturating_add(session_entry_token_usage(&entry.entry));
-                if self.tui_registry.has_transcript_middleware()
+                if self.tui_registry.has_tui_event_listeners()
                     && let Some(view) = super::ratatui_host::session_record_to_entry_view(&entry)
                 {
                     let entries = super::ratatui_host::build_transcript_entries(self);

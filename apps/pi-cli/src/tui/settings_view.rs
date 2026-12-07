@@ -26,6 +26,7 @@ pub(crate) enum SettingRowKind {
     FullscreenCopyOnSelect,
     QuietStartup,
     EditorPaddingX,
+    PasteCollapseLines,
     OutputPad,
     PresentationDensity,
     PresentationIconSet,
@@ -56,6 +57,7 @@ impl SettingRowKind {
         Self::FullscreenCopyOnSelect,
         Self::QuietStartup,
         Self::EditorPaddingX,
+        Self::PasteCollapseLines,
         Self::OutputPad,
         Self::PresentationDensity,
         Self::PresentationIconSet,
@@ -86,6 +88,7 @@ impl SettingRowKind {
             Self::FullscreenCopyOnSelect => "Copy on select",
             Self::QuietStartup => "Quiet startup",
             Self::EditorPaddingX => "Editor padding",
+            Self::PasteCollapseLines => "Paste collapse lines",
             Self::OutputPad => "Output padding",
             Self::PresentationDensity => "Card density",
             Self::PresentationIconSet => "Card icons",
@@ -125,6 +128,9 @@ impl SettingRowKind {
             }
             Self::QuietStartup => "Suppress startup banner and/or loaded resource listing",
             Self::EditorPaddingX => "Horizontal padding inside the prompt editor (0-3)",
+            Self::PasteCollapseLines => {
+                "Collapse multiline pastes into placeholders at N lines (2-11, or off)"
+            }
             Self::OutputPad => "Horizontal padding inside transcript cards (0 or 1)",
             Self::PresentationDensity => {
                 "Transcript card spacing and preview limits (comfortable or compact)"
@@ -169,6 +175,7 @@ pub(crate) struct UiSettingsState {
     pub(crate) fullscreen_copy_on_select: bool,
     pub(crate) quiet_startup: QuietStartupSetting,
     pub(crate) editor_padding_x: u8,
+    pub(crate) paste_collapse_lines: u8,
     pub(crate) output_pad: u8,
     pub(crate) presentation_density: PresentationDensitySetting,
     pub(crate) presentation_icon_set: PresentationIconSetSetting,
@@ -206,6 +213,7 @@ impl Default for UiSettingsState {
             fullscreen_copy_on_select: defaults.fullscreen_copy_on_select,
             quiet_startup: defaults.quiet_startup,
             editor_padding_x: defaults.editor_padding_x,
+            paste_collapse_lines: defaults.paste_collapse_lines,
             output_pad: defaults.output_pad,
             presentation_density: defaults.presentation_density,
             presentation_icon_set: defaults.presentation_icon_set,
@@ -269,6 +277,7 @@ impl UiSettingsState {
             fullscreen_copy_on_select: eff.fullscreen_copy_on_select,
             quiet_startup: eff.quiet_startup,
             editor_padding_x: eff.editor_padding_x,
+            paste_collapse_lines: eff.paste_collapse_lines,
             output_pad: eff.output_pad,
             presentation_density: eff.presentation_density,
             presentation_icon_set: eff.presentation_icon_set,
@@ -333,6 +342,11 @@ impl UiSettingsState {
             SettingRowKind::FullscreenCopyOnSelect => on_off(self.fullscreen_copy_on_select),
             SettingRowKind::QuietStartup => self.quiet_startup.label().to_string(),
             SettingRowKind::EditorPaddingX => self.editor_padding_x.to_string(),
+            SettingRowKind::PasteCollapseLines => match self.paste_collapse_lines {
+                0 => "off".to_string(),
+                11 => "default (>10)".to_string(),
+                n => format!("{n} lines"),
+            },
             SettingRowKind::OutputPad => self.output_pad.to_string(),
             SettingRowKind::PresentationDensity => self.presentation_density.as_str().to_string(),
             SettingRowKind::PresentationIconSet => self.presentation_icon_set.as_str().to_string(),
@@ -431,6 +445,16 @@ impl UiSettingsState {
             SettingRowKind::EditorPaddingX => {
                 self.editor_padding_x = (self.editor_padding_x + 1) % 4;
                 UiSettingUpdate::EditorPaddingX(self.editor_padding_x)
+            }
+            SettingRowKind::PasteCollapseLines => {
+                self.paste_collapse_lines = match self.paste_collapse_lines {
+                    11 => 5,
+                    5 => 3,
+                    3 => 2,
+                    2 => 0,
+                    _ => 11,
+                };
+                UiSettingUpdate::PasteCollapseLines(self.paste_collapse_lines)
             }
             SettingRowKind::OutputPad => {
                 self.output_pad = if self.output_pad == 0 { 1 } else { 0 };

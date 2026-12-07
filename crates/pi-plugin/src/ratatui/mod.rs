@@ -16,10 +16,10 @@ mod theme;
 mod transcript;
 
 pub use interaction::{
-    ErasedOverlayUpdate, ErasedTuiOverlay, TuiCopyFilter, TuiCopyRange, TuiCursor, TuiEffect,
-    TuiHoverBand, TuiKeyCode, TuiKeyEvent, TuiKeyModifiers, TuiMouseButton, TuiMouseEvent,
-    TuiMouseEventKind, TuiOverlay, TuiOverlayUpdate, TuiRegionPlacement, TuiRegionWidget, TuiSpot,
-    TuiSpotEvent, TuiSpotKey, erase_tui_overlay,
+    ErasedOverlayUpdate, ErasedTuiOverlay, TuiCopyFilter, TuiCopyRange, TuiCursor, TuiEditorHint,
+    TuiEffect, TuiHoverBand, TuiKeyCode, TuiKeyEvent, TuiKeyModifiers, TuiMouseButton,
+    TuiMouseEvent, TuiMouseEventKind, TuiOverlay, TuiOverlayPlacement, TuiOverlayUpdate,
+    TuiRegionPlacement, TuiRegionWidget, TuiSpot, TuiSpotEvent, TuiSpotKey, erase_tui_overlay,
 };
 pub use markdown::{DiffRenderRequest, MarkdownContext, MarkdownMiddleware, MarkdownOpts};
 pub use plugin::{
@@ -46,11 +46,11 @@ pub mod prelude {
         RenderedBlock, RenderedView, StatefulWidget, ThemeBgToken, ThemeToken, ToolWidgetRenderer,
         TranscriptAssistantSegment, TranscriptEntry, TranscriptEntryKind, TranscriptEntryMeta,
         TranscriptLayout, TranscriptMiddleware, TranscriptShellState, TranscriptToolState,
-        TuiAppearance, TuiCopyFilter, TuiCopyRange, TuiCursor, TuiEffect, TuiHost, TuiHoverBand,
-        TuiKeyCode, TuiKeyEvent, TuiKeyModifiers, TuiLayoutEnv, TuiLifecycleEvent, TuiMouseButton,
-        TuiMouseEvent, TuiMouseEventKind, TuiOverlay, TuiOverlayLauncher, TuiOverlayUpdate,
-        TuiPlugin, TuiRegionPlacement, TuiRegionWidget, TuiRegisterContext, TuiResetReason,
-        TuiSpot, TuiSpotEvent, TuiSpotKey, TuiTheme, Widget,
+        TuiAppearance, TuiCopyFilter, TuiCopyRange, TuiCursor, TuiEditorHint, TuiEffect, TuiHost,
+        TuiHoverBand, TuiKeyCode, TuiKeyEvent, TuiKeyModifiers, TuiLayoutEnv, TuiLifecycleEvent,
+        TuiMouseButton, TuiMouseEvent, TuiMouseEventKind, TuiOverlay, TuiOverlayLauncher,
+        TuiOverlayPlacement, TuiOverlayUpdate, TuiPlugin, TuiRegionPlacement, TuiRegionWidget,
+        TuiRegisterContext, TuiResetReason, TuiSpot, TuiSpotEvent, TuiSpotKey, TuiTheme, Widget,
     };
     pub use ratatui_core::buffer::Buffer;
     pub use ratatui_core::layout::{Alignment, Constraint, Direction, Layout, Rect};
@@ -188,5 +188,108 @@ mod tests {
             )
             .await;
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn popover_placement_and_region_lifecycle_dispatch_work_across_sdk() {
+        struct PopoverOverlay;
+        impl TuiOverlay for PopoverOverlay {
+            type Output = ();
+            fn title(&self) -> &str {
+                "popover"
+            }
+            fn placement(&self) -> TuiOverlayPlacement {
+                TuiOverlayPlacement::Popover {
+                    anchor_x: 12,
+                    anchor_y: 22,
+                    max_width: 40,
+                    max_height: 8,
+                    dismiss_on_outside_click: true,
+                }
+            }
+            fn desired_height(&self, _width: u16, max_height: u16) -> u16 {
+                max_height.min(4)
+            }
+            fn render(&self, _area: layout::Rect, _buf: &mut buffer::Buffer, _host: &dyn TuiHost) {}
+            fn handle_key(&mut self, _key: TuiKeyEvent) -> TuiOverlayUpdate<()> {
+                TuiOverlayUpdate::Cancel
+            }
+        }
+
+        let (erased, _rx) = erase_tui_overlay(PopoverOverlay);
+        assert_eq!(
+            erased.placement(),
+            TuiOverlayPlacement::Popover {
+                anchor_x: 12,
+                anchor_y: 22,
+                max_width: 40,
+                max_height: 8,
+                dismiss_on_outside_click: true,
+            }
+        );
+
+        let saw_reset = Arc::new(AtomicBool::new(false));
+        struct StatusRegion(Arc<AtomicBool>);
+        impl TuiRegionWidget for StatusRegion {
+            fn id(&self) -> &str {
+                "status"
+            }
+            fn placement(&self) -> TuiRegionPlacement {
+                TuiRegionPlacement::Footer
+            }
+            fn desired_height(
+                &self,
+                _width: u16,
+                _env: &TuiLayoutEnv<'_>,
+                _host: &dyn TuiHost,
+            ) -> u16 {
+                1
+            }
+            fn render(
+                &self,
+                _area: layout::Rect,
+                _buf: &mut buffer::Buffer,
+                _env: &TuiLayoutEnv<'_>,
+                _host: &dyn TuiHost,
+            ) {
+            }
+            fn on_tui_event(&self, event: TuiLifecycleEvent<'_>, _now_ms: i64) {
+                if matches!(event, TuiLifecycleEvent::Reset(TuiResetReason::NewSession)) {
+                    self.0.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+        struct HintProvider;
+        impl TuiEditorHint for HintProvider {
+            fn id(&self) -> &str {
+                "hint"
+            }
+            fn hint(&self, _env: &TuiLayoutEnv<'_>, _host: &dyn TuiHost) -> Option<String> {
+                Some("ctrl+g editor".to_string())
+            }
+        }
+        struct TestPlugin(Arc<AtomicBool>);
+        impl TuiPlugin for TestPlugin {
+            fn register_tui(&self, ctx: &mut TuiRegisterContext<'_>) -> crate::Result<()> {
+                ctx.register_tui_region(Arc::new(StatusRegion(Arc::clone(&self.0))));
+                ctx.register_editor_hint(Arc::new(HintProvider));
+                Ok(())
+            }
+        }
+
+        let mut builder = TuiRegistryBuilder::new();
+        builder
+            .register_plugin(
+                PluginId::new("test-status"),
+                &TestPlugin(Arc::clone(&saw_reset)),
+                TuiOverlayLauncher::unavailable(),
+            )
+            .unwrap();
+        let registry = builder.freeze();
+        assert!(registry.has_tui_event_listeners());
+        assert!(registry.has_editor_hints());
+        let _ =
+            registry.dispatch_tui_event(TuiLifecycleEvent::Reset(TuiResetReason::NewSession), 0);
+        assert!(saw_reset.load(Ordering::SeqCst));
     }
 }

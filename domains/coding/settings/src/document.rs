@@ -152,6 +152,14 @@ pub(crate) fn decode_values(
         .unwrap_or_default(),
         editor_padding_x: optional_u64(document, "editorPaddingX", origin, diagnostics)
             .map_or(0, |value| value.min(3) as u8),
+        paste_collapse_lines: optional_u64(document, "pasteCollapseLines", origin, diagnostics)
+            .map_or(11, |value| {
+                if value == 0 {
+                    0
+                } else {
+                    value.clamp(2, 11) as u8
+                }
+            }),
         autocomplete_max_visible: optional_u64(
             document,
             "autocompleteMaxVisible",

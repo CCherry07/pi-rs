@@ -65,6 +65,10 @@ pub trait SessionContextAccess: Send + Sync {
         unbound()
     }
 
+    fn context_budget(&self) -> PluginContextResult<Option<pi_core::ContextBudget>> {
+        unbound()
+    }
+
     fn system_prompt(&self) -> PluginContextResult<String> {
         unbound()
     }

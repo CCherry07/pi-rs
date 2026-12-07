@@ -122,7 +122,9 @@ impl ExtensionSurface {
             }
             SurfaceRequest::Command(owner, UiCommand::Surface(UiSurfaceCommand::Close)) => {
                 self.retire(owner.clone());
-                self.refresh(snapshot);
+                let mut refreshed = snapshot.clone();
+                refreshed.regions = self.region_snapshots();
+                self.refresh(&refreshed);
                 SurfaceRequestOutcome {
                     effect: Some(Effect::ClearOwner { owner }),
                     visual_dirty: true,
@@ -1416,6 +1418,272 @@ mod tests {
                 )
                 .is_none(),
             "retired owners cannot request physical host operations"
+        );
+    }
+
+    #[test]
+    fn closing_cross_owner_editor_dialog_restores_focus_to_custom_editor() {
+        let custom_editor = |revision: u64| UiSurfaceFrame {
+            owner: "starline".into(),
+            revision,
+            regions: vec![UiRegion {
+                id: "editor".into(),
+                placement: UiRegionPlacement::Editor,
+                root: UiNode {
+                    id: "editor-content".into(),
+                    kind: UiNodeKind::Custom {
+                        lines: vec!["│ ".into()],
+                        interactive: true,
+                        mouse: true,
+                        instance_id: "starline-ed".into(),
+                        key_release: false,
+                        cursor: Some((0, 2)),
+                    },
+                },
+                overlay: None,
+            }],
+            ..Default::default()
+        };
+        let workspace_dialog = |owner: &str| UiSurfaceFrame {
+            owner: owner.into(),
+            revision: 1,
+            regions: vec![UiRegion {
+                id: "dialog".into(),
+                placement: UiRegionPlacement::Editor,
+                root: UiNode::new(
+                    "dialog",
+                    UiNodeKind::Panel {
+                        title: "Switch workspace".into(),
+                        child: Box::new(UiNode::new(
+                            "value",
+                            UiNodeKind::Select {
+                                options: vec!["alpha".into(), "beta".into()],
+                                initial_selected: 0,
+                            },
+                        )),
+                    },
+                ),
+                overlay: None,
+            }],
+            ..Default::default()
+        };
+
+        let snapshot = UiSurfaceSnapshot {
+            columns: 80,
+            rows: 24,
+            ..Default::default()
+        };
+        let mut surface = ExtensionSurface::default();
+        let _starline_rx = mount(&mut surface, custom_editor(1));
+        assert!(surface.has_focused_region());
+        assert!(
+            surface
+                .region_snapshots()
+                .iter()
+                .any(|region| region.owner == "starline"
+                    && region.region_id == "editor"
+                    && region.focused)
+        );
+
+        // Open `/workspace` selector from a distinct native-ui owner in the Editor slot.
+        let mut dialog_rx = mount(&mut surface, workspace_dialog("native-ui:workspace-1"));
+        assert!(
+            surface
+                .region_snapshots()
+                .iter()
+                .any(|region| region.owner == "native-ui:workspace-1"
+                    && region.region_id == "dialog"
+                    && region.focused)
+        );
+        assert!(
+            surface
+                .region_snapshots()
+                .iter()
+                .all(|region| region.owner != "starline" || !region.focused)
+        );
+
+        // Starline re-renders (e.g. unfocused cursor/status tick) while dialog is open.
+        let mut starline_rx = mount(&mut surface, custom_editor(2));
+        let _ = starline_rx.try_recv();
+
+        // Dismiss the workspace selector with Esc without choosing anything.
+        assert!(surface.input(key(KeyCode::Esc), &snapshot));
+        assert!(matches!(
+            dialog_rx.try_recv().unwrap(),
+            UiSurfaceEvent::Interaction {
+                region_id,
+                event: UiInteraction::Cancel,
+                ..
+            } if region_id == "dialog"
+        ));
+
+        // Native component drops its SurfaceLease and sends Close.
+        let mut stale_snapshot = snapshot.clone();
+        stale_snapshot.regions = surface.region_snapshots();
+        let outcome = surface.handle_request_tracked(
+            SurfaceRequest::Command(
+                "native-ui:workspace-1".into(),
+                UiCommand::Surface(UiSurfaceCommand::Close),
+            ),
+            &stale_snapshot,
+        );
+        assert!(matches!(
+            outcome.effect,
+            Some(Effect::ClearOwner { ref owner }) if owner == "native-ui:workspace-1"
+        ));
+
+        // Focus must immediately return to Starline's custom editor and its refresh must reflect it.
+        assert!(surface.has_focused_region());
+        assert!(
+            surface
+                .region_snapshots()
+                .iter()
+                .any(|region| region.owner == "starline"
+                    && region.region_id == "editor"
+                    && region.focused)
+        );
+        assert!(matches!(
+            starline_rx.try_recv().unwrap(),
+            UiSurfaceEvent::Refresh { ref snapshot }
+                if snapshot.regions.iter().any(|region| region.owner == "starline"
+                    && region.region_id == "editor"
+                    && region.focused)
+        ));
+
+        // Subsequent typing must route back into Starline's custom editor.
+        let mut starline_rx = mount(&mut surface, custom_editor(3));
+        let disposition = surface.input_packet(Some(key(KeyCode::Char('x'))), None, &snapshot);
+        assert_eq!(disposition, InputDisposition::Dispatched);
+        assert!(matches!(
+            starline_rx.try_recv().unwrap(),
+            UiSurfaceEvent::Interaction {
+                region_id,
+                event: UiInteraction::CustomInput { ref data },
+                ..
+            } if region_id == "editor" && data == "x"
+        ));
+
+        // Opening and cancelling a second time must keep restoring focus cleanly.
+        let _dialog2 = mount(&mut surface, workspace_dialog("native-ui:workspace-2"));
+        surface.retire("native-ui:workspace-2".into());
+        assert!(
+            surface
+                .region_snapshots()
+                .iter()
+                .any(|region| region.owner == "starline"
+                    && region.region_id == "editor"
+                    && region.focused)
+        );
+    }
+
+    #[test]
+    fn nested_editor_dialogs_and_overlay_retirement_restore_custom_editor_focus() {
+        let custom_editor = || UiSurfaceFrame {
+            owner: "starline".into(),
+            revision: 1,
+            regions: vec![UiRegion {
+                id: "editor".into(),
+                placement: UiRegionPlacement::Editor,
+                root: UiNode {
+                    id: "editor-content".into(),
+                    kind: UiNodeKind::Custom {
+                        lines: vec!["│ ".into()],
+                        interactive: true,
+                        mouse: false,
+                        instance_id: "ed-1".into(),
+                        key_release: false,
+                        cursor: None,
+                    },
+                },
+                overlay: None,
+            }],
+            ..Default::default()
+        };
+        let editor_dialog = |owner: &str| UiSurfaceFrame {
+            owner: owner.into(),
+            revision: 1,
+            regions: vec![UiRegion {
+                id: "dialog".into(),
+                placement: UiRegionPlacement::Editor,
+                root: UiNode::new(
+                    "value",
+                    UiNodeKind::Select {
+                        options: vec!["one".into(), "two".into()],
+                        initial_selected: 0,
+                    },
+                ),
+                overlay: None,
+            }],
+            ..Default::default()
+        };
+        let focused_owner = |surface: &ExtensionSurface| {
+            surface
+                .region_snapshots()
+                .into_iter()
+                .find(|region| region.focused)
+                .map(|region| (region.owner, region.region_id))
+        };
+
+        // 1. Nested Editor dialogs: starline -> dialog-1 -> dialog-2, unwind in reverse order.
+        let mut surface = ExtensionSurface::default();
+        let _starline = mount(&mut surface, custom_editor());
+        let _d1 = mount(&mut surface, editor_dialog("dialog-1"));
+        let _d2 = mount(&mut surface, editor_dialog("dialog-2"));
+        assert_eq!(
+            focused_owner(&surface),
+            Some(("dialog-2".into(), "dialog".into()))
+        );
+        surface.retire("dialog-2".into());
+        assert_eq!(
+            focused_owner(&surface),
+            Some(("dialog-1".into(), "dialog".into()))
+        );
+        surface.retire("dialog-1".into());
+        assert_eq!(
+            focused_owner(&surface),
+            Some(("starline".into(), "editor".into()))
+        );
+
+        // 2. Custom editor mounted while a capturing overlay is open receives focus once the
+        //    overlay retires.
+        let mut surface = ExtensionSurface::default();
+        let _overlay = mount(
+            &mut surface,
+            description("overlay-owner", 1, UiNodeKind::Button { text: "OK".into() }),
+        );
+        let _starline = mount(&mut surface, custom_editor());
+        assert_eq!(
+            focused_owner(&surface),
+            Some(("overlay-owner".into(), "dialog".into()))
+        );
+        surface.retire("overlay-owner".into());
+        assert_eq!(
+            focused_owner(&surface),
+            Some(("starline".into(), "editor".into()))
+        );
+
+        // 3. When focus moved from an earlier overlay to Starline's editor, opening a
+        //    cross-owner Editor dialog focuses the dialog instead of jumping back to the overlay.
+        let mut surface = ExtensionSurface::default();
+        let _overlay = mount(
+            &mut surface,
+            description("overlay-owner", 1, UiNodeKind::Button { text: "OK".into() }),
+        );
+        let _starline = mount(&mut surface, custom_editor());
+        assert!(surface.focus("starline", "editor", "editor-content"));
+        assert_eq!(
+            focused_owner(&surface),
+            Some(("starline".into(), "editor".into()))
+        );
+        let _dialog = mount(&mut surface, editor_dialog("native-ui:workspace"));
+        assert_eq!(
+            focused_owner(&surface),
+            Some(("native-ui:workspace".into(), "dialog".into()))
+        );
+        surface.retire("native-ui:workspace".into());
+        assert_eq!(
+            focused_owner(&surface),
+            Some(("starline".into(), "editor".into()))
         );
     }
 }

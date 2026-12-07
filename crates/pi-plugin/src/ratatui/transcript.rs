@@ -268,6 +268,11 @@ pub trait TuiHost {
 
     /// Renders a LaTeX math expression into Unicode preview lines (or styled raw lines when `render_math` is false).
     fn render_latex(&self, source: &str, render_math: bool, width: usize) -> Vec<Line<'static>>;
+
+    /// Optional status badges contributed by other UI extensions in the host (e.g. JS extensions).
+    fn extension_statuses(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
 }
 
 /// Reason for a host-level TUI reset event.

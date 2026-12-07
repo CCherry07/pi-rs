@@ -13,6 +13,7 @@ ratatui = [
   "pi-plugin-manager/ratatui",
   "pi-runtime/ratatui",
   "pi-plugin-tidy/ratatui",
+  "pi-plugin-starline/ratatui",
 ]
 
 [dependencies]
@@ -41,6 +42,7 @@ pi-plugin-powershell.workspace = true
 pi-plugin-read.workspace = true
 pi-plugin-schedule.workspace = true
 pi-plugin-session-transfer.workspace = true
+pi-plugin-starline.workspace = true
 pi-plugin-tidy.workspace = true
 pi-plugin-tool-search.workspace = true
 pi-plugin-workspace.workspace = true

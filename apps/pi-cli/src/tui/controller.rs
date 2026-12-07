@@ -31,12 +31,16 @@ use super::view::horizontal_gutter;
 use super::{keybindings, theme};
 
 pub(super) fn can_paste_to_composer(app: &App) -> bool {
-    app.trust_prompt.is_none() && app.active_bottom_view().is_none() && app.pending_auth.is_none()
+    app.trust_prompt.is_none()
+        && app.active_bottom_view().is_none()
+        && !app.has_active_plugin_popover()
+        && app.pending_auth.is_none()
 }
 
 pub(super) fn paste_into_composer(app: &mut App, text: &str) {
     app.screen_selection = None;
-    app.input.insert_str(text);
+    app.input
+        .paste_text(text, app.ui_settings.paste_collapse_lines);
     app.input_history.reset_navigation();
     app.command_palette.get_mut().reset();
     ensure_resume_choices_if_needed(app);
@@ -71,6 +75,9 @@ pub(super) fn handle_key<C: ClipboardWriter>(
         sender,
         ui.clipboard,
     ) {
+        return;
+    }
+    if handle_plugin_popover_key(key, app, session, session_handle, sender, ui.clipboard) {
         return;
     }
     if handle_trust_prompt_key(key, app, project_trust) {
@@ -178,7 +185,7 @@ pub(super) fn handle_key<C: ClipboardWriter>(
                     .collect::<Vec<_>>()
                     .join("\n\n");
                 if !restored.is_empty() {
-                    let input = [restored, app.input.take_text()]
+                    let input = [restored, app.input.take_expanded_text()]
                         .into_iter()
                         .filter(|text| !text.is_empty())
                         .collect::<Vec<_>>()
@@ -219,21 +226,17 @@ pub(super) fn handle_transcript_navigation(
         .max(1);
     match key.code {
         KeyCode::PageUp => {
-            let mut next = app.scroll_from_bottom.saturating_add(page_rows);
-            if let Some(max_scroll) = app.last_transcript_max_scroll.get() {
-                next = next.min(max_scroll);
-            }
-            app.scroll_from_bottom = next;
+            app.scroll_transcript_up(page_rows);
             app.scrollbar_interaction.mark_activity(Instant::now());
             true
         }
         KeyCode::PageDown => {
-            app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(page_rows);
+            app.scroll_transcript_down(page_rows);
             app.scrollbar_interaction.mark_activity(Instant::now());
             true
         }
         KeyCode::End if key.modifiers.contains(KeyModifiers::CONTROL) => {
-            app.scroll_from_bottom = 0;
+            app.scroll_transcript_to_end();
             app.scrollbar_interaction.mark_activity(Instant::now());
             true
         }
@@ -263,7 +266,7 @@ fn jump_prompt_boundary(app: &mut App, direction: i8) {
     if max_scroll == 0 {
         return;
     }
-    let current_scroll = max_scroll.saturating_sub(app.scroll_from_bottom.min(max_scroll));
+    let current_scroll = app.transcript_scroll_top(max_scroll);
     let boundaries: Vec<usize> = layout
         .blocks
         .iter()
@@ -288,7 +291,7 @@ fn jump_prompt_boundary(app: &mut App, direction: i8) {
             .unwrap_or(max_scroll)
     };
     let clamped = target_scroll.min(max_scroll);
-    app.scroll_from_bottom = max_scroll.saturating_sub(clamped);
+    app.scroll_transcript_to(clamped, max_scroll, false);
     app.scrollbar_interaction.mark_activity(Instant::now());
 }
 
@@ -320,7 +323,7 @@ fn scroll_transcript_to_row(app: &mut App, row: usize) {
     let viewport = usize::from(area.height);
     let max_scroll = layout.line_count.saturating_sub(viewport);
     let target_scroll = row.saturating_sub(viewport / 2).min(max_scroll);
-    app.scroll_from_bottom = max_scroll.saturating_sub(target_scroll);
+    app.scroll_transcript_to(target_scroll, max_scroll, true);
     app.scrollbar_interaction.mark_activity(Instant::now());
 }
 
@@ -445,7 +448,7 @@ pub(super) fn set_tools_expanded(app: &mut App, expanded: bool) {
     app.tools_expanded = expanded;
     app.item_expanded_overrides.clear();
     app.overrides_revision = app.overrides_revision.wrapping_add(1);
-    if app.tui_registry.has_transcript_middleware() {
+    if app.tui_registry.has_tui_event_listeners() {
         let effects = app.tui_registry.dispatch_tui_event(
             pi_plugin::ratatui::TuiLifecycleEvent::Reset(
                 pi_plugin::ratatui::TuiResetReason::ToolsExpandToggled(expanded),
@@ -554,14 +557,14 @@ pub(super) fn execute_app_action(
             true
         }
         A::ModelSelect => {
-            let draft = app.input.text();
+            let draft = app.input.clone();
             activate_bottom_view_for_command(app, "/model");
-            app.input.set_text(draft);
+            app.input = draft;
             true
         }
         A::ExternalEditor => {
             app.pending_host_op = Some(pi_plugin::UiHostOperation::ExternalEditor {
-                text: app.input.text(),
+                text: app.input.expand_text(),
                 command: None,
             });
             true
@@ -583,7 +586,7 @@ pub(super) fn execute_app_action(
                     .collect::<Vec<_>>()
                     .join("\n\n");
                 if !restored.is_empty() {
-                    let combined = [restored, app.input.take_text()]
+                    let combined = [restored, app.input.take_expanded_text()]
                         .into_iter()
                         .filter(|t| !t.is_empty())
                         .collect::<Vec<_>>()
@@ -597,25 +600,25 @@ pub(super) fn execute_app_action(
             true
         }
         A::SessionTree => {
-            let draft = app.input.text();
+            let draft = app.input.clone();
             activate_bottom_view_for_command(app, "/tree");
-            app.input.set_text(draft);
+            app.input = draft;
             true
         }
         A::SessionFork => {
-            let draft = app.input.text();
+            let draft = app.input.clone();
             activate_bottom_view_for_command(app, "/fork");
-            app.input.set_text(draft);
+            app.input = draft;
             true
         }
         A::SessionResume => {
-            let draft = app.input.text();
+            let draft = app.input.clone();
             activate_bottom_view_for_command(app, "/resume");
-            app.input.set_text(draft);
+            app.input = draft;
             true
         }
         A::SessionNew => {
-            let draft = app.input.text();
+            let draft = app.input.clone();
             app.input.set_text("/new");
             submit_editor(
                 app,
@@ -626,7 +629,7 @@ pub(super) fn execute_app_action(
                 clipboard,
                 EffectMode::Submit,
             );
-            app.input.set_text(draft);
+            app.input = draft;
             true
         }
         A::Interrupt | A::Clear | A::Exit | A::FollowUp | A::PasteImage => false,
@@ -824,7 +827,7 @@ pub(super) fn handle_vertical_navigation(code: KeyCode, app: &mut App) -> bool {
         KeyCode::Up if has_command_suggestions => move_command_selection(app, -1),
         KeyCode::Down if has_command_suggestions => move_command_selection(app, 1),
         KeyCode::Up if app.input.cursor_row() == 0 => {
-            let current = app.input.text();
+            let current = app.input.expand_text();
             if let Some(input) = app.input_history.older(&current) {
                 app.input.set_text(input);
                 app.command_palette.get_mut().reset();
@@ -858,6 +861,190 @@ fn handle_mouse_inner(
     surface: &ScreenTextSurface,
 ) -> (Option<String>, bool) {
     let now = Instant::now();
+    if app.has_active_plugin_popover() {
+        let area = app.last_plugin_popover_area.get();
+        let inside = !area.is_empty()
+            && mouse.column >= area.x
+            && mouse.column < area.right()
+            && mouse.row >= area.y
+            && mouse.row < area.bottom();
+        if inside {
+            match mouse.kind {
+                MouseEventKind::Down(MouseButton::Left) => {
+                    app.suppress_next_left_mouse_up = true;
+                }
+                MouseEventKind::Up(MouseButton::Left) => {
+                    app.suppress_next_left_mouse_up = false;
+                }
+                _ => {}
+            }
+            let mut dirty = false;
+            if let Some(mut overlay) = app.plugin_overlay.take()
+                && let Some(tui_mouse) = super::ratatui_host::to_tui_mouse_event(mouse, area)
+            {
+                let is_move = matches!(mouse.kind, MouseEventKind::Moved);
+                match overlay.handle_mouse(tui_mouse, area) {
+                    pi_plugin::ratatui::ErasedOverlayUpdate::Ignored => {
+                        app.plugin_overlay = Some(overlay);
+                        if is_move {
+                            app.hovered_pointer_shape = super::terminal::PointerShape::Default;
+                        }
+                    }
+                    pi_plugin::ratatui::ErasedOverlayUpdate::Handled => {
+                        app.plugin_overlay = Some(overlay);
+                        if is_move {
+                            app.hovered_pointer_shape = super::terminal::PointerShape::Pointer;
+                        }
+                        app.tui_ui_revision = app.tui_ui_revision.wrapping_add(1);
+                        dirty = true;
+                    }
+                    pi_plugin::ratatui::ErasedOverlayUpdate::Effect(effect) => {
+                        let aborted = app
+                            .plugin_overlay_signal
+                            .as_ref()
+                            .is_some_and(pi_core::AbortSignal::is_aborted);
+                        if aborted {
+                            drop(overlay);
+                            app.plugin_overlay_signal = None;
+                            app.last_plugin_popover_area
+                                .set(ratatui::layout::Rect::default());
+                            app.hovered_pointer_shape = super::terminal::PointerShape::Default;
+                        } else {
+                            app.plugin_overlay = Some(overlay);
+                        }
+                        if !effect.is_none() {
+                            app.pending_tui_effects.push(effect);
+                        }
+                        app.tui_ui_revision = app.tui_ui_revision.wrapping_add(1);
+                        dirty = true;
+                    }
+                    pi_plugin::ratatui::ErasedOverlayUpdate::Closed { effect } => {
+                        drop(overlay);
+                        app.plugin_overlay_signal = None;
+                        app.last_plugin_popover_area
+                            .set(ratatui::layout::Rect::default());
+                        app.hovered_pointer_shape = super::terminal::PointerShape::Default;
+                        if !effect.is_none() {
+                            app.pending_tui_effects.push(effect);
+                        }
+                        app.tui_ui_revision = app.tui_ui_revision.wrapping_add(1);
+                        dirty = true;
+                    }
+                }
+            }
+            return (None, dirty);
+        }
+        if matches!(mouse.kind, MouseEventKind::Down(_)) {
+            let dismiss = app.plugin_overlay.as_ref().is_some_and(|overlay| {
+                matches!(
+                    overlay.placement(),
+                    pi_plugin::ratatui::TuiOverlayPlacement::Popover {
+                        dismiss_on_outside_click: true,
+                        ..
+                    }
+                )
+            });
+            if dismiss {
+                app.close_plugin_popover(true);
+                if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+                    app.suppress_next_left_mouse_up = true;
+                }
+                if app.trust_prompt.is_none()
+                    && let Some(effect) = super::ratatui_host::dispatch_tui_region_mouse(app, mouse)
+                {
+                    app.screen_selection = None;
+                    app.pending_tui_effects.push(effect);
+                    app.tui_ui_revision = app.tui_ui_revision.wrapping_add(1);
+                }
+                return (None, true);
+            }
+        }
+    }
+    if app.active_bottom_view() == Some(BottomPaneView::PluginOverlay) {
+        let area = app.last_plugin_bottom_pane_area.get();
+        let inside = !area.is_empty()
+            && mouse.column >= area.x
+            && mouse.column < area.right()
+            && mouse.row >= area.y
+            && mouse.row < area.bottom();
+        if inside {
+            match mouse.kind {
+                MouseEventKind::Down(MouseButton::Left) => {
+                    app.suppress_next_left_mouse_up = true;
+                }
+                MouseEventKind::Up(MouseButton::Left) => {
+                    app.suppress_next_left_mouse_up = false;
+                }
+                _ => {}
+            }
+            let mut dirty = false;
+            if let Some(mut overlay) = app.plugin_overlay.take()
+                && let Some(tui_mouse) = super::ratatui_host::to_tui_mouse_event(mouse, area)
+            {
+                let is_move = matches!(mouse.kind, MouseEventKind::Moved);
+                match overlay.handle_mouse(tui_mouse, area) {
+                    pi_plugin::ratatui::ErasedOverlayUpdate::Ignored => {
+                        app.plugin_overlay = Some(overlay);
+                        if is_move {
+                            app.hovered_pointer_shape = super::terminal::PointerShape::Default;
+                        }
+                    }
+                    pi_plugin::ratatui::ErasedOverlayUpdate::Handled => {
+                        app.plugin_overlay = Some(overlay);
+                        if is_move {
+                            app.hovered_pointer_shape = super::terminal::PointerShape::Pointer;
+                        }
+                        app.tui_ui_revision = app.tui_ui_revision.wrapping_add(1);
+                        dirty = true;
+                    }
+                    pi_plugin::ratatui::ErasedOverlayUpdate::Effect(effect) => {
+                        let aborted = app
+                            .plugin_overlay_signal
+                            .as_ref()
+                            .is_some_and(pi_core::AbortSignal::is_aborted);
+                        if aborted {
+                            drop(overlay);
+                            app.plugin_overlay_signal = None;
+                            app.last_plugin_bottom_pane_area
+                                .set(ratatui::layout::Rect::default());
+                            app.pop_bottom_view();
+                            app.hovered_pointer_shape = super::terminal::PointerShape::Default;
+                        } else {
+                            app.plugin_overlay = Some(overlay);
+                        }
+                        if !effect.is_none() {
+                            app.pending_tui_effects.push(effect);
+                        }
+                        app.tui_ui_revision = app.tui_ui_revision.wrapping_add(1);
+                        dirty = true;
+                    }
+                    pi_plugin::ratatui::ErasedOverlayUpdate::Closed { effect } => {
+                        drop(overlay);
+                        app.plugin_overlay_signal = None;
+                        app.last_plugin_bottom_pane_area
+                            .set(ratatui::layout::Rect::default());
+                        app.pop_bottom_view();
+                        app.hovered_pointer_shape = super::terminal::PointerShape::Default;
+                        if !effect.is_none() {
+                            app.pending_tui_effects.push(effect);
+                        }
+                        app.tui_ui_revision = app.tui_ui_revision.wrapping_add(1);
+                        dirty = true;
+                    }
+                }
+            }
+            return (None, dirty);
+        }
+    }
+    handle_mouse_body(mouse, app, surface, now)
+}
+
+fn handle_mouse_body(
+    mouse: MouseEvent,
+    app: &mut App,
+    surface: &ScreenTextSurface,
+    now: Instant,
+) -> (Option<String>, bool) {
     if handle_scrollbar_mouse(mouse, app, now) {
         clear_tui_hover(app);
         app.hovered_pointer_shape = if app.scrollbar_interaction.drag_grab_offset.is_some() {
@@ -888,28 +1075,29 @@ fn handle_mouse_inner(
             return (None, dirty);
         }
         MouseEventKind::ScrollUp => {
+            if app.trust_prompt.is_none()
+                && let Some(effect) = super::ratatui_host::dispatch_tui_region_mouse(app, mouse)
+            {
+                app.pending_tui_effects.push(effect);
+                app.tui_ui_revision = app.tui_ui_revision.wrapping_add(1);
+                return (None, true);
+            }
             let had_selection = app.screen_selection.take().is_some();
             let had_auto_scroll = app.selection_auto_scroll.take().is_some();
             let hover_cleared = clear_tui_hover(app);
             let mut dirty = had_selection || had_auto_scroll || hover_cleared;
             if app.trust_prompt.is_none() {
                 let lines = app.scroll_input.lines(ScrollDirection::Up);
-                let before = app.scroll_from_bottom;
-                let mut next = before.saturating_add(lines);
-                if let Some(max_scroll) = app.last_transcript_max_scroll.get() {
-                    next = next.min(max_scroll);
-                }
-                app.scroll_from_bottom = next;
+                let moved = app.scroll_transcript_up(lines);
                 let scrollbar_was_visible = app
                     .scrollbar_interaction
                     .transient_visible_until
                     .is_some_and(|until| now < until);
                 app.scrollbar_interaction.mark_activity(now);
-                if app.scroll_from_bottom != before
+                if moved
                     || (!scrollbar_was_visible
                         && app
-                            .last_transcript_max_scroll
-                            .get()
+                            .transcript_scroll_max()
                             .is_none_or(|max_scroll| max_scroll > 0))
                 {
                     dirty = true;
@@ -918,24 +1106,29 @@ fn handle_mouse_inner(
             return (None, dirty);
         }
         MouseEventKind::ScrollDown => {
+            if app.trust_prompt.is_none()
+                && let Some(effect) = super::ratatui_host::dispatch_tui_region_mouse(app, mouse)
+            {
+                app.pending_tui_effects.push(effect);
+                app.tui_ui_revision = app.tui_ui_revision.wrapping_add(1);
+                return (None, true);
+            }
             let had_selection = app.screen_selection.take().is_some();
             let had_auto_scroll = app.selection_auto_scroll.take().is_some();
             let hover_cleared = clear_tui_hover(app);
             let mut dirty = had_selection || had_auto_scroll || hover_cleared;
             if app.trust_prompt.is_none() {
                 let lines = app.scroll_input.lines(ScrollDirection::Down);
-                let before = app.scroll_from_bottom;
-                app.scroll_from_bottom = before.saturating_sub(lines);
+                let moved = app.scroll_transcript_down(lines);
                 let scrollbar_was_visible = app
                     .scrollbar_interaction
                     .transient_visible_until
                     .is_some_and(|until| now < until);
                 app.scrollbar_interaction.mark_activity(now);
-                if app.scroll_from_bottom != before
+                if moved
                     || (!scrollbar_was_visible
                         && app
-                            .last_transcript_max_scroll
-                            .get()
+                            .transcript_scroll_max()
                             .is_none_or(|max_scroll| max_scroll > 0))
                 {
                     dirty = true;
@@ -944,6 +1137,7 @@ fn handle_mouse_inner(
             return (None, dirty);
         }
         MouseEventKind::Down(MouseButton::Left) => {
+            app.suppress_next_left_mouse_up = false;
             app.selection_auto_scroll = None;
             if app.search.active
                 && let Some(dir) = app.search.nav_direction_at(mouse.column, mouse.row)
@@ -951,6 +1145,7 @@ fn handle_mouse_inner(
                 if let Some(row) = app.search.step(dir) {
                     scroll_transcript_to_row(app, row);
                 }
+                app.suppress_next_left_mouse_up = true;
                 return (None, true);
             }
             if let Some(pill) = app.jump_to_latest_rect.get()
@@ -959,12 +1154,22 @@ fn handle_mouse_inner(
                 && mouse.row >= pill.y
                 && mouse.row < pill.bottom()
             {
-                app.scroll_from_bottom = 0;
+                app.scroll_transcript_to_end();
                 app.screen_selection = None;
                 app.last_click = None;
                 app.jump_to_latest_rect.set(None);
                 app.hovered_pointer_shape = super::terminal::PointerShape::Default;
                 app.scrollbar_interaction.mark_activity(now);
+                app.suppress_next_left_mouse_up = true;
+                return (None, true);
+            }
+            if app.trust_prompt.is_none()
+                && let Some(effect) = super::ratatui_host::dispatch_tui_region_mouse(app, mouse)
+            {
+                app.screen_selection = None;
+                app.pending_tui_effects.push(effect);
+                app.tui_ui_revision = app.tui_ui_revision.wrapping_add(1);
+                app.suppress_next_left_mouse_up = true;
                 return (None, true);
             }
             let pos = Position::new(mouse.column, mouse.row);
@@ -976,6 +1181,15 @@ fn handle_mouse_inner(
             };
             return (None, true);
         }
+        MouseEventKind::Down(MouseButton::Right | MouseButton::Middle) => {
+            if app.trust_prompt.is_none()
+                && let Some(effect) = super::ratatui_host::dispatch_tui_region_mouse(app, mouse)
+            {
+                app.pending_tui_effects.push(effect);
+                app.tui_ui_revision = app.tui_ui_revision.wrapping_add(1);
+                return (None, true);
+            }
+        }
         MouseEventKind::Drag(MouseButton::Left) => {
             let pos = Position::new(mouse.column, mouse.row);
             if let Some(selection) = &mut app.screen_selection {
@@ -986,12 +1200,24 @@ fn handle_mouse_inner(
             return (None, false);
         }
         MouseEventKind::Up(MouseButton::Left) => {
+            if std::mem::take(&mut app.suppress_next_left_mouse_up) {
+                app.selection_auto_scroll = None;
+                app.screen_selection = None;
+                return (None, false);
+            }
             app.selection_auto_scroll = None;
             let keep = app.screen_selection.as_mut().is_some_and(|selection| {
                 selection.finish(surface, Position::new(mouse.column, mouse.row))
             });
             if !keep {
                 app.screen_selection = None;
+                if app.trust_prompt.is_none()
+                    && let Some(effect) = super::ratatui_host::dispatch_tui_region_mouse(app, mouse)
+                {
+                    app.pending_tui_effects.push(effect);
+                    app.tui_ui_revision = app.tui_ui_revision.wrapping_add(1);
+                    return (None, true);
+                }
                 handle_transcript_click(app, mouse.column, mouse.row);
                 return (None, true);
             } else if app.ui_settings.fullscreen_copy_on_select
@@ -1015,7 +1241,11 @@ fn clear_tui_hover(app: &mut App) -> bool {
 
 pub(super) fn effective_pointer_shape(app: &App) -> super::terminal::PointerShape {
     use super::terminal::PointerShape;
-    if app.trust_prompt.is_some() || app.active_bottom_view().is_some() {
+    if app.trust_prompt.is_some()
+        || app
+            .active_bottom_view()
+            .is_some_and(|view| view != BottomPaneView::PluginOverlay)
+    {
         return PointerShape::Default;
     }
     if app.scrollbar_interaction.drag_grab_offset.is_some() {
@@ -1066,6 +1296,25 @@ fn update_pointer_hover(app: &mut App, column: u16, row: u16) -> bool {
         app.hovered_pointer_shape = PointerShape::Pointer;
         return dirty;
     }
+    if app.has_active_plugin_popover() {
+        let pop = app.last_plugin_popover_area.get();
+        if !pop.is_empty()
+            && column >= pop.x
+            && column < pop.right()
+            && row >= pop.y
+            && row < pop.bottom()
+        {
+            return clear_tui_hover(app);
+        }
+    }
+    if let Some(cursor) = super::ratatui_host::tui_region_hover_cursor(app, column, row) {
+        let dirty = app.hovered_tui_spot.take().is_some();
+        app.hovered_pointer_shape = match cursor {
+            pi_plugin::ratatui::TuiCursor::Pointer => PointerShape::Pointer,
+            pi_plugin::ratatui::TuiCursor::Default => PointerShape::Default,
+        };
+        return dirty;
+    }
 
     let area = app.last_transcript_area.get();
     if area.is_empty()
@@ -1084,8 +1333,7 @@ fn update_pointer_hover(app: &mut App, column: u16, row: u16) -> bool {
     let layout = cached_transcript_layout(app, content_width, gutter, app.effective_appearance());
     let viewport = usize::from(area.height);
     let max_scroll = layout.line_count.saturating_sub(viewport);
-    let from_bottom = app.scroll_from_bottom.min(max_scroll);
-    let scroll = max_scroll.saturating_sub(from_bottom);
+    let scroll = app.sync_transcript_scroll(max_scroll);
     let target_line = scroll.saturating_add(usize::from(row.saturating_sub(area.y)));
     let target_col = usize::from(column.saturating_sub(area.x));
 
@@ -1154,8 +1402,7 @@ fn current_scrollbar_geometry(
     let layout = cached_transcript_layout(app, content_width, gutter, app.effective_appearance());
     let viewport = usize::from(area.height);
     let max_scroll = layout.line_count.saturating_sub(viewport);
-    let from_bottom = app.scroll_from_bottom.min(max_scroll);
-    let scroll_top = max_scroll.saturating_sub(from_bottom);
+    let scroll_top = app.transcript_scroll_top(max_scroll);
     scrollbar::scrollbar_geometry(
         area,
         layout.line_count,
@@ -1211,7 +1458,7 @@ fn handle_scrollbar_mouse(mouse: MouseEvent, app: &mut App, now: Instant) -> boo
                 if let Some(geom) = current_scrollbar_geometry(app, true, now) {
                     let target_top =
                         scrollbar::scroll_top_for_pointer(geom, mouse.row, grab_offset);
-                    app.scroll_from_bottom = geom.max_scroll_top.saturating_sub(target_top);
+                    app.scroll_transcript_to(target_top, geom.max_scroll_top, false);
                     app.scrollbar_interaction.mark_activity(now);
                 }
                 return true;
@@ -1245,7 +1492,7 @@ fn handle_scrollbar_mouse(mouse: MouseEvent, app: &mut App, now: Instant) -> boo
     };
     if !on_thumb {
         let target_top = scrollbar::scroll_top_for_pointer(geom, mouse.row, grab_offset);
-        app.scroll_from_bottom = geom.max_scroll_top.saturating_sub(target_top);
+        app.scroll_transcript_to(target_top, geom.max_scroll_top, false);
     }
     app.scrollbar_interaction.drag_grab_offset = Some(grab_offset);
     true
@@ -1308,13 +1555,12 @@ pub(super) fn step_selection_auto_scroll(app: &mut App, surface: &ScreenTextSurf
         app.selection_auto_scroll = None;
         return false;
     }
-    let before = app.scroll_from_bottom;
-    if dir < 0 {
-        app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(1);
+    let moved = if dir < 0 {
+        app.scroll_transcript_up(1)
     } else {
-        app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(1);
-    }
-    if app.scroll_from_bottom == before {
+        app.scroll_transcript_down(1)
+    };
+    if !moved {
         return false;
     }
     let shift: isize = if dir < 0 { 1 } else { -1 };
@@ -1345,8 +1591,7 @@ fn handle_transcript_click(app: &mut App, column: u16, row: u16) {
     let layout = cached_transcript_layout(app, content_width, gutter, app.effective_appearance());
     let viewport = usize::from(area.height);
     let max_scroll = layout.line_count.saturating_sub(viewport);
-    let from_bottom = app.scroll_from_bottom.min(max_scroll);
-    let scroll = max_scroll.saturating_sub(from_bottom);
+    let scroll = app.transcript_scroll_top(max_scroll);
     let target_line = scroll.saturating_add(usize::from(row.saturating_sub(area.y)));
     let target_col = usize::from(column.saturating_sub(area.x));
 
@@ -1382,6 +1627,12 @@ fn handle_transcript_click(app: &mut App, column: u16, row: u16) {
                 &env,
             );
             if !effect.is_none() {
+                if !matches!(
+                    effect,
+                    pi_plugin::ratatui::TuiEffect::CopyToClipboard { .. }
+                ) {
+                    app.note_transcript_click_anchor(scroll, target_line, viewport);
+                }
                 app.pending_tui_effects.push(effect);
                 app.tui_ui_revision = app.tui_ui_revision.wrapping_add(1);
             }
@@ -1391,9 +1642,24 @@ fn handle_transcript_click(app: &mut App, column: u16, row: u16) {
             return;
         }
         if let Some(index) = block.transcript_index {
-            app.toggle_item_expansion(index);
+            let block_start = block.start;
+            if app.toggle_item_expansion(index) {
+                if !app.item_expanded(index) && block_start < scroll {
+                    app.scroll_transcript_to(block_start, max_scroll, false);
+                } else {
+                    app.note_transcript_click_anchor(scroll, block_start, viewport);
+                }
+            }
         }
     }
+}
+
+pub(in crate::tui) fn open_http_url_in_browser(url: &str) {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return;
+    }
+    open_url_in_browser(trimmed);
 }
 
 fn open_url_in_browser(url: &str) {
@@ -1447,6 +1713,159 @@ pub(super) fn handle_mouse_event(
     dirty
 }
 
+fn handle_plugin_popover_key<C: ClipboardWriter>(
+    key: KeyEvent,
+    app: &mut App,
+    session: &Arc<AgentSession>,
+    session_handle: &PiSession,
+    sender: &tokio::sync::mpsc::UnboundedSender<EffectDone>,
+    clipboard: &mut C,
+) -> bool {
+    if !app.has_active_plugin_popover() {
+        return false;
+    }
+    let Some(mut overlay) = app.plugin_overlay.take() else {
+        return false;
+    };
+    if app
+        .plugin_overlay_signal
+        .as_ref()
+        .is_some_and(pi_core::AbortSignal::is_aborted)
+    {
+        overlay.cancel();
+        app.plugin_overlay_signal = None;
+        app.last_plugin_popover_area
+            .set(ratatui::layout::Rect::default());
+        app.tui_ui_revision = app.tui_ui_revision.wrapping_add(1);
+        return true;
+    }
+    let mut needs_reload = false;
+    let consumed = if let Some(tui_key) = super::ratatui_host::to_tui_key_event(key) {
+        match overlay.handle_key(tui_key) {
+            pi_plugin::ratatui::ErasedOverlayUpdate::Ignored => {
+                if key.code == KeyCode::Esc {
+                    overlay.cancel();
+                    app.plugin_overlay_signal = None;
+                    app.last_plugin_popover_area
+                        .set(ratatui::layout::Rect::default());
+                    app.tui_ui_revision = app.tui_ui_revision.wrapping_add(1);
+                    true
+                } else {
+                    app.plugin_overlay = Some(overlay);
+                    false
+                }
+            }
+            pi_plugin::ratatui::ErasedOverlayUpdate::Handled => {
+                app.plugin_overlay = Some(overlay);
+                app.tui_ui_revision = app.tui_ui_revision.wrapping_add(1);
+                true
+            }
+            pi_plugin::ratatui::ErasedOverlayUpdate::Effect(effect) => {
+                let aborted = app
+                    .plugin_overlay_signal
+                    .as_ref()
+                    .is_some_and(pi_core::AbortSignal::is_aborted);
+                if aborted {
+                    drop(overlay);
+                    app.plugin_overlay_signal = None;
+                    app.last_plugin_popover_area
+                        .set(ratatui::layout::Rect::default());
+                    app.hovered_pointer_shape = super::terminal::PointerShape::Default;
+                } else {
+                    app.plugin_overlay = Some(overlay);
+                }
+                needs_reload = super::ratatui_host::execute_tui_effect(
+                    effect,
+                    app,
+                    Some(clipboard),
+                    Some(session),
+                );
+                app.tui_ui_revision = app.tui_ui_revision.wrapping_add(1);
+                true
+            }
+            pi_plugin::ratatui::ErasedOverlayUpdate::Closed { effect } => {
+                drop(overlay);
+                app.plugin_overlay_signal = None;
+                app.last_plugin_popover_area
+                    .set(ratatui::layout::Rect::default());
+                needs_reload = super::ratatui_host::execute_tui_effect(
+                    effect,
+                    app,
+                    Some(clipboard),
+                    Some(session),
+                );
+                app.tui_ui_revision = app.tui_ui_revision.wrapping_add(1);
+                true
+            }
+        }
+    } else {
+        app.plugin_overlay = Some(overlay);
+        false
+    };
+    if needs_reload {
+        super::ratatui_host::spawn_tui_reload(app, session, session_handle, sender);
+    }
+    consumed
+}
+
+pub(super) fn run_tui_command(
+    command: String,
+    app: &mut App,
+    session: &Arc<AgentSession>,
+    session_handle: &PiSession,
+    project_trust: &ProjectTrustService,
+    sender: &tokio::sync::mpsc::UnboundedSender<EffectDone>,
+    clipboard: &mut impl ClipboardWriter,
+) {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let draft = app.input.clone();
+    if activate_bottom_view_for_command(app, trimmed) {
+        app.close_plugin_popover(true);
+        app.input = draft;
+        return;
+    }
+    if trimmed == "/quit" {
+        app.quit = true;
+        return;
+    }
+    if trimmed == "/copy" {
+        handle_copy_command(app, clipboard);
+        return;
+    }
+    if trimmed == "/clear" {
+        app.clear_transcript();
+        return;
+    }
+    if trimmed == "/trust" {
+        let cwd = super::session_cwd(session);
+        match project_trust.manual_options(&cwd) {
+            Ok(options) => {
+                app.trust_prompt = Some(TrustPromptState {
+                    cwd,
+                    options,
+                    selected: 0,
+                    response: None,
+                });
+                app.push_bottom_view(BottomPaneView::Trust);
+                app.status = "Choose project trust".to_string();
+            }
+            Err(error) => app.status = format!("Project trust error: {error}"),
+        }
+        return;
+    }
+    spawn_effect(
+        app,
+        Arc::clone(session),
+        session_handle.clone(),
+        trimmed.to_string(),
+        EffectMode::Submit,
+        sender.clone(),
+    );
+}
+
 pub(super) fn submit_editor(
     app: &mut App,
     session: &Arc<AgentSession>,
@@ -1456,7 +1875,7 @@ pub(super) fn submit_editor(
     clipboard: &mut impl ClipboardWriter,
     mode: EffectMode,
 ) {
-    let input = app.input.text();
+    let input = app.input.expand_text();
     let raw_input = input.trim();
     if let Some(status) = incomplete_command_status(raw_input, &app.command_specs) {
         app.status = status.to_string();

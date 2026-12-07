@@ -86,7 +86,7 @@ fn main() {
 
     if std::env::var_os("CARGO_FEATURE_RATATUI").is_some() {
         let mut ratatui_hash = Fnv1a64::new();
-        ratatui_hash.field("ratatui-abi", b"1");
+        ratatui_hash.field("ratatui-abi", b"2");
         ratatui_hash.field("sdk-version", env!("CARGO_PKG_VERSION").as_bytes());
         ratatui_hash.field("rustc", rustc_version.as_bytes());
         for variable in [

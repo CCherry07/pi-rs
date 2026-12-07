@@ -1,6 +1,6 @@
 //! Generation lifecycle, callback dispatchers, and active JS generation leases.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
@@ -231,6 +231,7 @@ pub struct JsPluginGeneration {
     mcp_server_registrations: Vec<JsMcpServerRegistration>,
     discovered_resources: JsDiscoveredResources,
     diagnostics: Vec<JsExtensionDiagnostic>,
+    command_names: HashSet<String>,
 }
 
 impl JsPluginGeneration {
@@ -373,6 +374,11 @@ impl JsPluginGeneration {
                 .flat_map(|plugin| session_hooks.get(&plugin.id).cloned().unwrap_or_default())
                 .collect::<Vec<_>>()
         });
+        let command_names: HashSet<String> = agent_plugins
+            .iter()
+            .flat_map(|plugin| plugin.commands.iter())
+            .map(|command| command.invocation_name.clone())
+            .collect();
         let agent_plugins = agent_plugins
             .into_iter()
             .enumerate()
@@ -506,6 +512,7 @@ impl JsPluginGeneration {
             mcp_server_registrations,
             discovered_resources,
             diagnostics,
+            command_names,
         })
     }
 
@@ -584,6 +591,10 @@ impl JsPluginGeneration {
 
     pub fn diagnostics(&self) -> &[JsExtensionDiagnostic] {
         &self.diagnostics
+    }
+
+    pub fn has_command(&self, name: &str) -> bool {
+        self.command_names.contains(name)
     }
 }
 

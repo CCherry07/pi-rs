@@ -63,6 +63,66 @@ pub(in crate::tui) fn composer_embeds_working(app: &App) -> bool {
             == 0
 }
 
+fn has_active_extension_tui_regions(root: Rect, app: &App) -> bool {
+    use pi_plugin::ratatui::TuiRegionPlacement as RP;
+    let max_region = root.height / 3;
+    if max_region == 0 || root.width == 0 {
+        return false;
+    }
+    super::ratatui_host::tui_regions_height(app, RP::Header, root.width, max_region) > 0
+        || super::ratatui_host::tui_regions_height(app, RP::AboveEditor, root.width, max_region) > 0
+        || super::ratatui_host::tui_regions_height(app, RP::BelowEditor, root.width, max_region) > 0
+}
+
+fn has_host_error_status(app: &App) -> bool {
+    status_tone(app) == Color::Red && !app.status.trim().is_empty()
+}
+
+fn effective_footer_height(root: Rect, app: &App, has_footer_status: bool) -> u16 {
+    use pi_plugin::ratatui::TuiRegionPlacement as RP;
+    let max_region = root.height / 3;
+    let tui_footer =
+        super::ratatui_host::tui_regions_height(app, RP::Footer, root.width, max_region);
+    if tui_footer > 0 {
+        let extra_err = u16::from(has_host_error_status(app));
+        tui_footer
+            .saturating_add(extra_err)
+            .min(max_region.max(tui_footer))
+    } else {
+        footer::footer_line_count(has_footer_status, root.height)
+    }
+}
+
+fn draw_effective_footer(
+    frame: &mut ratatui::Frame<'_>,
+    area: Rect,
+    app: &App,
+    palette: UiPalette,
+) {
+    use pi_plugin::ratatui::TuiRegionPlacement as RP;
+    if area.is_empty() {
+        return;
+    }
+    let tui_footer_h =
+        super::ratatui_host::tui_regions_height(app, RP::Footer, area.width, area.height);
+    if tui_footer_h > 0 {
+        let show_err = has_host_error_status(app) && area.height > tui_footer_h;
+        let region_area = Rect::new(area.x, area.y, area.width, tui_footer_h);
+        super::ratatui_host::draw_tui_regions(app, RP::Footer, region_area, frame.buffer_mut());
+        if show_err {
+            let active_theme = app.active_theme(palette.terminal_appearance);
+            let err_style = active_theme.fg(theme::FgToken::Error);
+            let err_row = Rect::new(area.x, area.y.saturating_add(tui_footer_h), area.width, 1);
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(app.status.trim(), err_style))),
+                err_row,
+            );
+        }
+    } else {
+        draw_footer(frame, area, app, palette);
+    }
+}
+
 pub(in crate::tui) fn ui_areas(root: Rect, app: &App) -> UiAreas {
     if root.is_empty() {
         return UiAreas::default();
@@ -73,7 +133,7 @@ pub(in crate::tui) fn ui_areas(root: Rect, app: &App) -> UiAreas {
         let ext_statuses = app.extension_surface.extension_statuses();
         let has_footer_status =
             !ext_statuses.is_empty() || footer::has_transient_status(&app.status, 0);
-        let footer_height = footer::footer_line_count(has_footer_status, root.height);
+        let footer_height = effective_footer_height(root, app, has_footer_status);
         let view_budget = root.height.saturating_sub(footer_height).max(3);
         let desired_view_height = view.desired_height(app, view_budget).min(view_budget);
         let areas = if app.fullscreen {
@@ -109,14 +169,7 @@ pub(in crate::tui) fn ui_areas(root: Rect, app: &App) -> UiAreas {
             ..UiAreas::default()
         };
     }
-    let has_tui_regions = {
-        use pi_plugin::ratatui::TuiRegionPlacement as RP;
-        !app.tui_registry.regions_for(RP::Header).is_empty()
-            || !app.tui_registry.regions_for(RP::AboveEditor).is_empty()
-            || !app.tui_registry.regions_for(RP::BelowEditor).is_empty()
-            || !app.tui_registry.regions_for(RP::Footer).is_empty()
-    };
-    if app.extension_surface.has_regions() || has_tui_regions {
+    if app.extension_surface.has_regions() || has_active_extension_tui_regions(root, app) {
         return extension_areas(root, app);
     }
     let editor_pad = u16::from(app.ui_settings.editor_padding_x);
@@ -137,7 +190,7 @@ pub(in crate::tui) fn ui_areas(root: Rect, app: &App) -> UiAreas {
     let has_footer_status =
         !ext_statuses.is_empty() || footer::has_transient_status(&app.status, 0);
     // Keep Footer visible even when the autocomplete dropdown is open (matching legacy/pi).
-    let footer_height = footer::footer_line_count(has_footer_status, root.height);
+    let footer_height = effective_footer_height(root, app, has_footer_status);
     let available_after_chrome = root.height.saturating_sub(footer_height);
     let composer_height = desired_composer_height
         .min(available_after_chrome.saturating_sub(1))
@@ -145,12 +198,15 @@ pub(in crate::tui) fn ui_areas(root: Rect, app: &App) -> UiAreas {
     let max_visible_suggestions =
         usize::from(app.ui_settings.autocomplete_max_visible.clamp(3, 20));
     let context_count = if has_completion_panel {
-        if suggestions.is_empty() {
+        // Reserve one trailing blank row beneath completion entries/notices so text does not
+        // collide visually with full-height footer pills (e.g. Starline).
+        let content_rows = if suggestions.is_empty() {
             1
         } else {
             let overflow_row = usize::from(suggestions.len() > max_visible_suggestions);
             suggestions.len().min(max_visible_suggestions) + overflow_row
-        }
+        };
+        content_rows.saturating_add(1)
     } else if queue_count > 0 {
         // Spacer(1) + queued messages + " ↳ alt+up to edit all queued messages"
         queue_count.saturating_add(2)
@@ -265,6 +321,9 @@ pub(in crate::tui) fn draw_with_areas_and_cursor_mode(
     show_hardware_cursor: bool,
 ) -> UiAreas {
     let root = frame.area();
+    app.last_tui_region_areas.borrow_mut().clear();
+    app.last_plugin_popover_area.set(Rect::default());
+    app.last_plugin_bottom_pane_area.set(Rect::default());
     app.appearance.set(palette.terminal_appearance);
     app.has_terminal_background.set(palette.has_background());
     app.terminal_colors.set(palette.terminal_colors);
@@ -278,13 +337,7 @@ pub(in crate::tui) fn draw_with_areas_and_cursor_mode(
     if root.is_empty() {
         return UiAreas::default();
     }
-    let has_tui_regions = {
-        use pi_plugin::ratatui::TuiRegionPlacement as RP;
-        !app.tui_registry.regions_for(RP::Header).is_empty()
-            || !app.tui_registry.regions_for(RP::AboveEditor).is_empty()
-            || !app.tui_registry.regions_for(RP::BelowEditor).is_empty()
-            || !app.tui_registry.regions_for(RP::Footer).is_empty()
-    };
+    let has_tui_regions = has_active_extension_tui_regions(root, app);
     let rendered_areas = if let Some(prompt) = &app.trust_prompt
         && app.active_bottom_view() != Some(BottomPaneView::Trust)
     {
@@ -307,22 +360,46 @@ pub(in crate::tui) fn draw_with_areas_and_cursor_mode(
         draw_transcript(frame, areas.transcript, app, areas.gutter, palette);
         if let Some(view) = app.active_bottom_view() {
             draw_bottom_pane_view(frame, areas.composer, app, view, palette);
-            if !areas.footer.is_empty() {
-                draw_footer(frame, areas.footer, app, palette);
-            }
+            draw_effective_footer(frame, areas.footer, app, palette);
         } else {
             areas.ime_cursor = draw_composer_with_cursor(frame, areas.composer, app, palette);
             if !areas.context.is_empty() {
                 draw_context_panel(frame, areas.context, app, &suggestions, palette);
             }
-            if !areas.footer.is_empty() {
-                draw_footer(frame, areas.footer, app, palette);
-            }
+            draw_effective_footer(frame, areas.footer, app, palette);
         }
         areas
     };
 
+    if let Some(overlay) = &app.plugin_overlay
+        && let pi_plugin::ratatui::TuiOverlayPlacement::Popover {
+            anchor_x,
+            anchor_y,
+            max_width,
+            max_height,
+            ..
+        } = overlay.placement()
+    {
+        let pop_rect = super::ratatui_host::compute_popover_rect(
+            root, anchor_x, anchor_y, max_width, max_height,
+        );
+        if !pop_rect.is_empty() {
+            app.last_plugin_popover_area.set(pop_rect);
+            frame.render_widget(ratatui::widgets::Clear, pop_rect);
+            let md_app = app.effective_markdown_appearance(effective_appearance);
+            let host = super::ratatui_host::CliTuiHost::new(
+                app,
+                &active_theme,
+                effective_appearance,
+                md_app,
+                None,
+            );
+            overlay.render(pop_rect, frame.buffer_mut(), &host);
+        }
+    }
+
     if show_hardware_cursor
+        && !app.has_active_plugin_popover()
         && let Some(pos) = rendered_areas.ime_cursor
         && pos.x >= root.x
         && pos.x < root.right()
@@ -573,7 +650,7 @@ pub(in crate::tui) fn draw_transcript(
 ) {
     if area.is_empty() {
         app.last_transcript_area.set(Rect::default());
-        app.last_transcript_max_scroll.set(None);
+        app.clear_transcript_scroll_bounds();
         app.jump_to_latest_rect.set(None);
         return;
     }
@@ -596,9 +673,7 @@ pub(in crate::tui) fn draw_transcript(
     let content_area = Rect::new(area.x, area.y, content_width, area.height);
     let viewport = usize::from(area.height);
     let max_scroll = line_count.saturating_sub(viewport);
-    app.last_transcript_max_scroll.set(Some(max_scroll));
-    let from_bottom = app.scroll_from_bottom.min(max_scroll);
-    let scroll = max_scroll.saturating_sub(from_bottom);
+    let scroll = app.sync_transcript_scroll(max_scroll);
     let viewport_end = scroll.saturating_add(viewport);
 
     if startup_height > 0 {
@@ -873,7 +948,7 @@ pub(in crate::tui) fn draw_transcript(
         );
     }
 
-    if from_bottom > 0 && content_area.width >= 10 && content_area.height > 0 {
+    if scroll < max_scroll && content_area.width >= 10 && content_area.height > 0 {
         let label = " ↓ Jump to latest message · Ctrl+End ";
         let pill_text = truncate_end(label, usize::from(content_area.width));
         let pill_width =
@@ -1566,13 +1641,19 @@ pub(in crate::tui) fn draw_command_palette(
     let selected_index = selection.selected().unwrap_or_default();
 
     let total = suggestions.len();
-    let has_overflow = total > max_visible;
-    let visible_rows = if has_overflow {
-        usize::from(area.height.saturating_sub(1))
+    // Leave the final row blank when height >= 2 as visual breathing room above the footer.
+    let palette_height = if area.height >= 2 {
+        area.height - 1
+    } else {
+        area.height
+    };
+    let has_overflow = total > max_visible || total > usize::from(palette_height);
+    let visible_rows = if has_overflow && palette_height >= 2 {
+        usize::from(palette_height.saturating_sub(1))
             .min(max_visible)
             .max(1)
     } else {
-        usize::from(area.height).min(total)
+        usize::from(palette_height).min(total)
     };
     let start_index = if total <= visible_rows {
         0
@@ -1601,7 +1682,7 @@ pub(in crate::tui) fn draw_command_palette(
     let label_width = max_label_w
         .clamp(12, 32)
         .min(area_width.saturating_sub(4).max(1));
-    let description_width = area_width.saturating_sub(label_width.saturating_add(3));
+    let description_width = area_width.saturating_sub(label_width.saturating_add(4));
     let accent_style = theme.fg(theme::FgToken::Accent);
     let muted_style = theme.fg(theme::FgToken::Muted);
     let text_style = theme.fg(theme::FgToken::Text);
@@ -1640,7 +1721,7 @@ pub(in crate::tui) fn draw_command_palette(
                 ),
             ];
             if !desc.is_empty() {
-                spans.push(Span::styled(format!(" {desc}"), accent_style));
+                spans.push(Span::styled(format!("  {desc}"), accent_style));
             }
             lines.push(Line::from(spans));
         } else {
@@ -1649,12 +1730,12 @@ pub(in crate::tui) fn draw_command_palette(
                 Span::styled(format!("{label}{}", " ".repeat(label_padding)), text_style),
             ];
             if !desc.is_empty() {
-                spans.push(Span::styled(format!(" {desc}"), muted_style));
+                spans.push(Span::styled(format!("  {desc}"), muted_style));
             }
             lines.push(Line::from(spans));
         }
     }
-    if has_overflow && lines.len() < usize::from(area.height) {
+    if has_overflow && lines.len() < usize::from(palette_height) {
         lines.push(Line::from(Span::styled(
             format!("  ({}/{})", selected_index + 1, total),
             muted_style,
@@ -1824,6 +1905,14 @@ fn build_editor_top_border(
         None
     };
 
+    let mut right_parts = Vec::new();
+    if let Some(paste_hint) = app.input.paste_expand_hint() {
+        right_parts.push(paste_hint.to_string());
+    }
+    right_parts.extend(super::ratatui_host::collect_tui_editor_hints(app, width));
+    let right_hint: Option<String> = (!right_parts.is_empty()).then(|| right_parts.join(" · "));
+    let right_style = theme.fg(theme::FgToken::Muted);
+
     if let Some((candidates, spinner_style, text_style)) = active_status {
         let spinner = SPINNER[app.animation_frame % SPINNER.len()];
         let spinner_w = UnicodeWidthStr::width(spinner);
@@ -1832,7 +1921,23 @@ fn build_editor_top_border(
             .find(|candidate| w >= spinner_w + 1 + UnicodeWidthStr::width(candidate.as_str()) + 5)
         {
             let badge_w = spinner_w + 1 + UnicodeWidthStr::width(label.as_str());
-            let trailing = w - badge_w - 4;
+            let left_w = badge_w + 4;
+            if let Some(hint) = right_hint.as_deref() {
+                let hint_w = UnicodeWidthStr::width(hint);
+                let right_w = hint_w + 4;
+                if w >= left_w + 1 + right_w {
+                    let mid = w - left_w - right_w;
+                    return Line::from(vec![
+                        Span::styled("── ", border_style),
+                        Span::styled(format!("{spinner} "), spinner_style),
+                        Span::styled(label.clone(), text_style),
+                        Span::styled(format!(" {} ", "─".repeat(mid)), border_style),
+                        Span::styled(hint.to_string(), right_style),
+                        Span::styled(" ──", border_style),
+                    ]);
+                }
+            }
+            let trailing = w - left_w;
             return Line::from(vec![
                 Span::styled("── ", border_style),
                 Span::styled(format!("{spinner} "), spinner_style),
@@ -1853,8 +1958,38 @@ fn build_editor_top_border(
         return Line::from(Span::styled(spinner.to_string(), spinner_style));
     }
 
-    if hidden_above > 0 {
-        let badge = format!(" ↑ {hidden_above} more ");
+    let scroll_badge = (hidden_above > 0).then(|| format!(" ↑ {hidden_above} more "));
+    match (scroll_badge.as_deref(), right_hint.as_deref()) {
+        (Some(badge), Some(hint)) => {
+            let badge_w = UnicodeWidthStr::width(badge);
+            let hint_w = UnicodeWidthStr::width(hint);
+            let right_w = hint_w + 4;
+            if w >= 2 + badge_w + 1 + right_w {
+                let mid = w - 2 - badge_w - right_w;
+                return Line::from(vec![
+                    Span::styled("──", border_style),
+                    Span::styled(badge.to_string(), border_style),
+                    Span::styled(format!("{} ", "─".repeat(mid)), border_style),
+                    Span::styled(hint.to_string(), right_style),
+                    Span::styled(" ──", border_style),
+                ]);
+            }
+        }
+        (None, Some(hint)) => {
+            let hint_w = UnicodeWidthStr::width(hint);
+            if w >= hint_w + 6 {
+                let leading = w - hint_w - 4;
+                return Line::from(vec![
+                    Span::styled(format!("{} ", "─".repeat(leading)), border_style),
+                    Span::styled(hint.to_string(), right_style),
+                    Span::styled(" ──", border_style),
+                ]);
+            }
+        }
+        _ => {}
+    }
+
+    if let Some(badge) = scroll_badge {
         let badge_w = UnicodeWidthStr::width(badge.as_str());
         if w >= badge_w + 4 {
             let leading = 2;
@@ -2072,6 +2207,8 @@ pub(in crate::tui) fn render_rich_transcript_item(
                     allow_mermaid: true,
                     show_images,
                     quantize_256: app.quantize_256,
+                    ascii_only: app.ui_settings.presentation_icon_set
+                        == pi_settings::PresentationIconSetSetting::Ascii,
                     tui_registry: has_md_mw.then_some(app.tui_registry.as_ref()),
                     tui_host: tui_host
                         .as_ref()
@@ -2602,6 +2739,10 @@ fn render_assistant_with_thinking_impl(
                             mermaid_mode: pi_settings::MermaidModeSetting::Off,
                             allow_mermaid: false,
                             show_images: false,
+                            ascii_only: app_ctx.is_some_and(|(app, ..)| {
+                                app.ui_settings.presentation_icon_set
+                                    == pi_settings::PresentationIconSetSetting::Ascii
+                            }),
                             ..Default::default()
                         },
                     );
@@ -2657,6 +2798,10 @@ fn render_assistant_with_thinking_impl(
                         allow_mermaid: true,
                         show_images,
                         quantize_256,
+                        ascii_only: app_ctx.is_some_and(|(app, ..)| {
+                            app.ui_settings.presentation_icon_set
+                                == pi_settings::PresentationIconSetSetting::Ascii
+                        }),
                         tui_registry,
                         tui_host: tui_host
                             .as_ref()
@@ -3341,7 +3486,10 @@ fn extension_areas(root: Rect, app: &App) -> UiAreas {
     let footer = if ui.has_custom_footer() {
         ui.height(P::Footer, max_region).max(1)
     } else if tui_footer > 0 {
+        let extra_err = u16::from(has_host_error_status(app));
         tui_footer
+            .saturating_add(extra_err)
+            .min(max_region.max(tui_footer))
     } else {
         let ext_statuses = ui.extension_statuses();
         footer::footer_line_count(
@@ -3509,13 +3657,10 @@ fn draw_extension_layout(frame: &mut ratatui::Frame<'_>, app: &App, palette: UiP
         );
         super::ratatui_host::draw_tui_regions(app, RP::BelowEditor, tui_rect, frame.buffer_mut());
     }
-    let has_tui_footer = !app.tui_registry.regions_for(RP::Footer).is_empty();
     if ui.has_custom_footer() {
         ui.draw_regions(frame, P::Footer, areas.footer);
-    } else if has_tui_footer {
-        super::ratatui_host::draw_tui_regions(app, RP::Footer, areas.footer, frame.buffer_mut());
     } else {
-        draw_footer(frame, areas.footer, app, palette);
+        draw_effective_footer(frame, areas.footer, app, palette);
     }
     ui.draw_overlays(frame);
     areas.ime_cursor = if ui.has_focused_region() {

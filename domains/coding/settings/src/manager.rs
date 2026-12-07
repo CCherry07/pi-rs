@@ -171,6 +171,11 @@ impl SettingsManager {
                 "editorPaddingX",
                 Value::from(u64::from(pad.min(3))),
             ),
+            UiSettingUpdate::PasteCollapseLines(lines) => store::replace_top_level(
+                &path,
+                "pasteCollapseLines",
+                Value::from(u64::from(if lines == 0 { 0 } else { lines.clamp(2, 11) })),
+            ),
             UiSettingUpdate::AutocompleteMaxVisible(max_visible) => store::replace_top_level(
                 &path,
                 "autocompleteMaxVisible",

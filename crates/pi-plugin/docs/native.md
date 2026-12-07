@@ -272,13 +272,13 @@ The same pattern applies to `#[pi_plugin::native_plugin(factory)] impl Plugin`.
 The `factory` option requires an explicit `prepare`; without it, the macro supplies unit options
 and prepares through `Default`. Adding `ratatui` (`#[pi_plugin::native_plugin(ratatui)]` or
 `#[pi_plugin::native_plugin(factory, ratatui)]`) requires `pi-plugin = { ..., features = ["native", "ratatui"] }`
-and a companion `impl TuiPlugin for MyPlugin`; the macro emits both `pi_plugin_create_v43` (for
-headless hosts) and `pi_plugin_create_tui_v43` (returning `(Arc<dyn Plugin>, Arc<dyn TuiPlugin>)`
+and a companion `impl TuiPlugin for MyPlugin`; the macro emits both `pi_plugin_create_v44` (for
+headless hosts) and `pi_plugin_create_tui_v44` (returning `(Arc<dyn Plugin>, Arc<dyn TuiPlugin>)`
 from the same `Arc<Self>` instance) and populates `ratatui_abi_version` + `ratatui_fingerprint` on
 `NativePluginDescriptorV1`. Both native constructors call the owning trait's `prepare`.
 This replaces the separate `PluginFactory` author interface. Rebuild native plugins against the
-updated SDK: ABI 43 uses `PluginCreateV43`, `PluginCreateTuiV43`, and `ProviderPluginCreateV43`
-(`pi_plugin_create_v43`, `pi_plugin_create_tui_v43`, `pi_provider_plugin_create_v43`) and keeps
+updated SDK: ABI 44 uses `PluginCreateV44`, `PluginCreateTuiV44`, and `ProviderPluginCreateV44`
+(`pi_plugin_create_v44`, `pi_plugin_create_tui_v44`, `pi_provider_plugin_create_v44`) and keeps
 `NativePluginDescriptorV1` layout-invariant across `--features native` and `--features native,ratatui`.
 See `crates/pi-plugin/examples/native-ratatui.rs` for a complete Ratatui `cdylib` example.
 
@@ -346,12 +346,15 @@ unchanged content reuses one pinned handle, while a rebuilt artifact gets a new 
 The SDK also pins the `serde_json::Value` map representation used by constructor options, so feature
 unification in a host workspace cannot silently change that Rust-ABI type's layout.
 
-The current contract is native **ABI 43**. ABI 43 removes the host-level `PluginSettingsStore`
+The current contract is native **ABI 44** (with Ratatui companion **ABI 2**). ABI 44 exposes
+`SessionContext::context_budget()` and `SessionContext::pending_messages()` on the domain-neutral
+session capability surface, and uses `PluginCreateV44` (`pi_plugin_create_v44`),
+`PluginCreateTuiV44` (`pi_plugin_create_tui_v44`), and `ProviderPluginCreateV44`
+(`pi_provider_plugin_create_v44`). Previously, ABI 43 removed the host-level `PluginSettingsStore`
 contract from `pi-plugin` (`PrepareContext` / `CommandContext`) so plugins own any optional
-settings-persistence port themselves (for example `TidySettingsStore` in `pi-plugin-tidy`, wired to
-`settings.json` only by `domains/coding`), and uses `PluginCreateV43` (`pi_plugin_create_v43`),
-`PluginCreateTuiV43` (`pi_plugin_create_tui_v43`), and `ProviderPluginCreateV43`
-(`pi_provider_plugin_create_v43`). Previously, ABI 42 trimmed Ratatui-specific variants from the
+settings-persistence port themselves (for example `TidySettingsStore` in `pi-plugin-tidy` and
+`StarlineSettingsStore` in `pi-plugin-starline`, wired to `settings.json` only by
+`domains/coding`); ABI 42 trimmed Ratatui-specific variants from the
 semantic `Presentation` IR (moving direct terminal rendering onto the opt-in `pi-plugin` `ratatui`
 feature) and extended `NativePluginDescriptorV1` with layout-invariant `ratatui_abi_version` and
 `ratatui_fingerprint` fields; ABI 40/41 introduced the frontend-agnostic semantic
@@ -367,11 +370,11 @@ exposed `send_message`, `append_entry_with_receipt`, `path`, and `restore_isolat
 `SessionEntryView`, while ABI 37 switched open JSON values to `Arc<serde_json::value::RawValue>`.
 The stable descriptor entry point remains `pi_plugin_descriptor_v1` / `PluginDescriptorFnV1`.
 
-The loader reads `abi_version` at offset 0 first, verifies ABI 43 before dereferencing the full
+The loader reads `abi_version` at offset 0 first, verifies ABI 44 before dereferencing the full
 `NativePluginDescriptorV1`, and checks the exact-build fingerprint (plus `ratatui_abi_version` and
 `ratatui_fingerprint` in TUI hosts when `ratatui_abi_version != 0`) before resolving any Rust
 constructor symbol. Plain native `cdylib` plugins without `ratatui` load cleanly in TUI hosts, and
-Ratatui native `cdylib` plugins load cleanly in headless hosts via `pi_plugin_create_v43`.
+Ratatui native `cdylib` plugins load cleanly in headless hosts via `pi_plugin_create_v44`.
 Rebuild native plugins against this SDK after any public contract or fingerprint input changes. The
 RawValue migration changes Rust layouts throughout both native plugin traits and their event values,
 and the exact-build fingerprint rejects artifacts compiled against the former JSON contracts.

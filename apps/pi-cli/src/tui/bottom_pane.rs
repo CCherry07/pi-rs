@@ -805,6 +805,7 @@ pub(in crate::tui) fn handle_bottom_pane_view_key(
         {
             overlay.cancel();
             app.plugin_overlay_signal = None;
+            app.last_plugin_bottom_pane_area.set(Rect::default());
             app.pop_bottom_view();
             app.tui_ui_revision = app.tui_ui_revision.wrapping_add(1);
             return true;
@@ -820,17 +821,30 @@ pub(in crate::tui) fn handle_bottom_pane_view_key(
                     app.tui_ui_revision = app.tui_ui_revision.wrapping_add(1);
                 }
                 pi_plugin::ratatui::ErasedOverlayUpdate::Effect(effect) => {
-                    app.plugin_overlay = Some(overlay);
+                    let aborted = app
+                        .plugin_overlay_signal
+                        .as_ref()
+                        .is_some_and(pi_core::AbortSignal::is_aborted);
+                    if aborted {
+                        drop(overlay);
+                        app.plugin_overlay_signal = None;
+                        app.last_plugin_bottom_pane_area.set(Rect::default());
+                        app.pop_bottom_view();
+                    } else {
+                        app.plugin_overlay = Some(overlay);
+                    }
                     needs_reload = super::ratatui_host::execute_tui_effect(
                         effect,
                         app,
                         Some(clipboard),
                         Some(session),
                     );
+                    app.tui_ui_revision = app.tui_ui_revision.wrapping_add(1);
                 }
                 pi_plugin::ratatui::ErasedOverlayUpdate::Closed { effect } => {
                     drop(overlay);
                     app.plugin_overlay_signal = None;
+                    app.last_plugin_bottom_pane_area.set(Rect::default());
                     app.pop_bottom_view();
                     needs_reload = super::ratatui_host::execute_tui_effect(
                         effect,
@@ -1488,6 +1502,7 @@ pub(in crate::tui) fn draw_bottom_pane_view(
     }
     if view == BottomPaneView::PluginOverlay {
         if let Some(overlay) = &app.plugin_overlay {
+            app.last_plugin_bottom_pane_area.set(area);
             let appearance = palette.terminal_appearance;
             let md_app = app.effective_markdown_appearance(appearance);
             let host =

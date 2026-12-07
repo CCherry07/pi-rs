@@ -249,6 +249,7 @@ fn insert_ui_and_network_properties(properties: &mut Map<String, Value>) {
             "default": "unicode"
         },
         "editorPaddingX": { "type": "integer", "minimum": 0, "maximum": 3, "default": 0 },
+        "pasteCollapseLines": { "type": "integer", "minimum": 0, "maximum": 11, "default": 11 },
         "autocompleteMaxVisible": { "type": "integer", "minimum": 3, "maximum": 20, "default": 5 },
         "quietStartup": {
             "oneOf": [

@@ -2,8 +2,8 @@
 //! - `hexSwatches` (`messages/hex-swatches.ts`): colored `●` dot before `#hex`, `rgb()`, `hsl()`.
 //! - `renderLatex` (`messages/latex-environments.ts`): wraps standalone `\begin{ENV}...\end{ENV}`
 //!   display-math environments in `$$...$$` and dedents 4+-space indented `\[...\]`/`$$...$$`.
-//! - `codeBlocks` (`turns/code-blocks.ts`): ruled headers, clickable copy chips, split diffs,
-//!   and blockquote copy-chip anchors.
+//! - `codeBlocks` (`turns/code-blocks.ts`): muted left-bracket code blocks (`╭─ lang ❐` / `│ ...` / `╰─`),
+//!   clickable copy chips, split diffs, and blockquote copy-chip anchors.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -127,8 +127,7 @@ impl MarkdownMiddleware for TidyMarkdownMiddleware {
         } else {
             lang_word
         };
-        let rule_style =
-            theme.resolve_color_or(&cfg.message_border_colors.assistant, ThemeToken::Border);
+        let border_style = theme.fg(ThemeToken::BorderMuted);
         let chip_id = format!("{}:code:{}", ctx.chip_prefix, ctx.block_index);
         let copied_id = self
             .ui_state
@@ -155,19 +154,35 @@ impl MarkdownMiddleware for TidyMarkdownMiddleware {
         let mut lines = Vec::new();
         let mut spots = Vec::new();
 
-        let rule_ch = if ascii { "-" } else { "─" };
+        let (top_cap, bar_ch, bot_cap) = if ascii {
+            ("+-", "|", "+-")
+        } else {
+            ("╭─", "│", "╰─")
+        };
+        let cap_w = UnicodeWidthStr::width(top_cap);
         let head = format!(" {display_lang} ");
         let head_w = UnicodeWidthStr::width(head.as_str());
         let chip_w = UnicodeWidthStr::width(chip_text);
-        let fill = rule_w.saturating_sub(1 + head_w + chip_w + 1);
-        if fill >= 2 {
-            let col_start = 1 + head_w;
+        if cap_w + head_w + chip_w <= rule_w {
+            let col_start = cap_w + head_w;
             lines.push(Line::from(vec![
-                Span::styled(rule_ch.to_string(), rule_style),
+                Span::styled(top_cap.to_string(), border_style),
                 Span::styled(head, theme.fg(ThemeToken::Muted)),
                 Span::styled(chip_text.to_string(), chip_style),
-                Span::styled(" ".to_string(), theme.fg(ThemeToken::Muted)),
-                Span::styled(rule_ch.repeat(fill), rule_style),
+            ]));
+            spots.push(make_copy_chip_spot(
+                0,
+                col_start,
+                col_start + chip_w,
+                &chip_id,
+                code,
+            ));
+        } else if cap_w + 1 + chip_w <= rule_w {
+            let col_start = cap_w + 1;
+            lines.push(Line::from(vec![
+                Span::styled(top_cap.to_string(), border_style),
+                Span::raw(" "),
+                Span::styled(chip_text.to_string(), chip_style),
             ]));
             spots.push(make_copy_chip_spot(
                 0,
@@ -177,11 +192,10 @@ impl MarkdownMiddleware for TidyMarkdownMiddleware {
                 code,
             ));
         } else {
-            lines.push(Line::from(Span::styled(rule_ch.repeat(rule_w), rule_style)));
+            lines.push(Line::from(Span::styled(top_cap.to_string(), border_style)));
         }
 
-        let indent = ctx.code_block_indent;
-        let indent_w = UnicodeWidthStr::width(indent);
+        let bar_w = UnicodeWidthStr::width(bar_ch) + 1;
         let rendered_split = if display_lang.eq_ignore_ascii_case("diff")
             && cfg.split_diff
             && rule_w >= cfg.split_diff_min_width
@@ -189,7 +203,7 @@ impl MarkdownMiddleware for TidyMarkdownMiddleware {
             host.render_diff(DiffRenderRequest {
                 diff: code,
                 file_path: None,
-                width: rule_w.saturating_sub(indent_w).max(1),
+                width: rule_w.saturating_sub(bar_w).max(1),
                 split: true,
                 split_min_width: cfg.split_diff_min_width,
                 max_lines: None,
@@ -200,23 +214,18 @@ impl MarkdownMiddleware for TidyMarkdownMiddleware {
             None
         };
 
-        if let Some(split_lines) = rendered_split {
-            for mut diff_line in split_lines {
-                if !indent.is_empty() {
-                    diff_line.spans.insert(0, Span::raw(indent.to_string()));
-                }
-                lines.push(diff_line);
+        let body_source = rendered_split.unwrap_or_else(|| host.highlight_code(lang_word, code));
+        for mut code_line in body_source {
+            if code_line.spans.iter().any(|s| !s.content.is_empty()) {
+                code_line.spans.insert(0, Span::raw(" "));
             }
-        } else {
-            for mut code_line in host.highlight_code(lang_word, code) {
-                if !indent.is_empty() {
-                    code_line.spans.insert(0, Span::raw(indent.to_string()));
-                }
-                lines.push(code_line);
-            }
+            code_line
+                .spans
+                .insert(0, Span::styled(bar_ch.to_string(), border_style));
+            lines.push(code_line);
         }
 
-        lines.push(Line::from(Span::styled(rule_ch.repeat(rule_w), rule_style)));
+        lines.push(Line::from(Span::styled(bot_cap.to_string(), border_style)));
 
         Some(RenderedView {
             lines,
@@ -243,7 +252,10 @@ impl MarkdownMiddleware for TidyMarkdownMiddleware {
             .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
             .unwrap_or_default();
         let trimmed_body = first_plain.trim_start_matches(['│', ' ']);
-        let starts_with_rule = trimmed_body.starts_with('─') || first_plain.contains(COPY_CHIP);
+        let starts_with_rule = trimmed_body.starts_with('─')
+            || trimmed_body.starts_with("╭─")
+            || trimmed_body.starts_with("+-")
+            || first_plain.contains(COPY_CHIP);
         if starts_with_rule || trimmed_body.trim().is_empty() {
             return rendered;
         }

@@ -1225,7 +1225,9 @@ fn scroll_redraw_stays_within_the_30_fps_frame_budget() {
 
     let started = std::time::Instant::now();
     for frame_index in 0..30 {
-        app.scroll_from_bottom = frame_index * MOUSE_SCROLL_LINES_PER_TICK;
+        if frame_index > 0 {
+            app.scroll_transcript_up(MOUSE_SCROLL_LINES_PER_TICK);
+        }
         let completed = terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
         std::hint::black_box(ScreenTextSurface::capture(completed.buffer));
     }
@@ -1256,6 +1258,58 @@ fn completion_panel_sits_directly_below_the_composer() {
     assert!(!areas.context.is_empty());
     assert_eq!(areas.context.y, areas.composer.bottom());
     assert_eq!(areas.footer.y, areas.context.bottom());
+}
+
+#[test]
+fn completion_panel_leaves_blank_spacer_row_above_footer_and_two_space_description_gap() {
+    let mut app = demo_app();
+    app.queue = QueueSnapshot::default();
+    // Idle: no extra gap between composer and footer.
+    let idle = ui_areas(Rect::new(0, 0, 100, 24), &app);
+    assert!(idle.context.is_empty());
+    assert_eq!(idle.footer.y, idle.composer.bottom());
+
+    // Single matching command: 1 suggestion row + 1 blank spacer row right above the footer.
+    app.input.set_text("/new");
+    let areas = ui_areas(Rect::new(0, 0, 100, 24), &app);
+    assert_eq!(areas.context.height, 2);
+    assert_eq!(areas.footer.y, areas.context.bottom());
+
+    let backend = TestBackend::new(100, 24);
+    let mut terminal = Terminal::new(backend).unwrap();
+    let palette = UiPalette::from_background(Some(RgbColor::new(18, 18, 24)));
+    terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
+    let buffer = terminal.backend().buffer();
+    let row_text = |y: u16| -> String {
+        (0..100)
+            .map(|x| buffer[(x, y)].symbol())
+            .collect::<String>()
+    };
+    let first_row = row_text(areas.context.y);
+    let spacer_row = row_text(areas.context.bottom() - 1);
+    assert!(first_row.contains("/new"), "{first_row}");
+    assert!(
+        first_row.contains("  Start a new session") || first_row.contains("  "),
+        "label and description should have at least two spaces: {first_row}"
+    );
+    assert!(
+        spacer_row.trim().is_empty(),
+        "row directly above footer should be blank breathing room, got: {spacer_row:?}"
+    );
+
+    // Overflow list (`/`) also keeps the final row above footer blank.
+    app.input.set_text("/");
+    let overflow_areas = ui_areas(Rect::new(0, 0, 100, 24), &app);
+    assert!(overflow_areas.context.height >= 2);
+    terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
+    let overflow_buf = terminal.backend().buffer();
+    let overflow_spacer: String = (0..100)
+        .map(|x| overflow_buf[(x, overflow_areas.context.bottom() - 1)].symbol())
+        .collect();
+    assert!(
+        overflow_spacer.trim().is_empty(),
+        "overflow completion panel must keep bottom spacer row blank, got: {overflow_spacer:?}"
+    );
 }
 
 #[test]
@@ -1974,8 +2028,7 @@ fn scroll_up_clamps_to_max_scroll_after_draw_so_scroll_down_responds_immediately
     let completed = terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
     let surface = ScreenTextSurface::capture(completed.buffer);
     let max_scroll = app
-        .last_transcript_max_scroll
-        .get()
+        .transcript_scroll_max()
         .expect("draw populates max_scroll");
     assert!(max_scroll > MOUSE_SCROLL_LINES_PER_TICK);
 
@@ -1993,7 +2046,8 @@ fn scroll_up_clamps_to_max_scroll_after_draw_so_scroll_down_responds_immediately
             &mut clipboard,
         );
     }
-    assert_eq!(app.scroll_from_bottom, max_scroll);
+    assert_eq!(app.transcript_scroll_from_bottom(), max_scroll);
+    assert_eq!(app.transcript_scroll_top(max_scroll), 0);
 
     // Extra trackpad inertia ticks past the top are no-ops once the scrollbar is visible.
     assert!(!handle_mouse_event(
@@ -2021,8 +2075,12 @@ fn scroll_up_clamps_to_max_scroll_after_draw_so_scroll_down_responds_immediately
         &mut clipboard,
     ));
     assert_eq!(
-        app.scroll_from_bottom,
+        app.transcript_scroll_from_bottom(),
         max_scroll.saturating_sub(MOUSE_SCROLL_LINES_PER_TICK)
+    );
+    assert_eq!(
+        app.transcript_scroll_top(max_scroll),
+        MOUSE_SCROLL_LINES_PER_TICK
     );
 }
 
@@ -2044,7 +2102,7 @@ fn long_single_block_scroll_renders_exact_visible_rows_for_prewrapped_and_unwrap
     let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
     let palette = UiPalette::from_background(Some(RgbColor::new(18, 18, 24)));
     terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
-    let max_scroll = app.last_transcript_max_scroll.get().expect("max scroll");
+    let max_scroll = app.transcript_scroll_max().expect("max scroll");
     assert!(max_scroll > 500);
 
     // At bottom, final line is visible.
@@ -2053,13 +2111,13 @@ fn long_single_block_scroll_renders_exact_visible_rows_for_prewrapped_and_unwrap
     assert!(!bottom.contains("row-0000-payload"), "{bottom}");
 
     // Scrolled to middle, mid lines are visible.
-    app.scroll_from_bottom = 300;
+    app.scroll_transcript_to(max_scroll.saturating_sub(300), max_scroll, false);
     terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
     let middle = dump(terminal.backend().buffer());
     assert!(middle.contains("row-0295-payload"), "{middle}");
 
     // Scrolled to top, first line is visible.
-    app.scroll_from_bottom = max_scroll;
+    app.scroll_transcript_to(0, max_scroll, false);
     terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
     let top = dump(terminal.backend().buffer());
     assert!(top.contains("row-0000-payload"), "{top}");
@@ -2116,24 +2174,553 @@ fn long_single_block_scroll_renders_exact_visible_rows_for_prewrapped_and_unwrap
         )
         .unwrap();
     app.tui_registry = Arc::new(builder.freeze());
-    app.scroll_from_bottom = 0;
+    app.scroll_transcript_to_end();
 
     terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
-    let wrapped_max = app.last_transcript_max_scroll.get().expect("wrapped max");
+    let wrapped_max = app.transcript_scroll_max().expect("wrapped max");
     assert!(wrapped_max > 200);
     let wrapped_bottom = dump(terminal.backend().buffer());
     assert!(wrapped_bottom.contains("END-119"), "{wrapped_bottom}");
 
-    app.scroll_from_bottom = wrapped_max;
+    app.scroll_transcript_to(0, wrapped_max, false);
     terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
     let wrapped_top = dump(terminal.backend().buffer());
     assert!(wrapped_top.contains("wide-000:"), "{wrapped_top}");
 
-    app.scroll_from_bottom = wrapped_max / 2;
+    app.scroll_transcript_to(wrapped_max / 2, wrapped_max, false);
     terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
     let wrapped_mid = dump(terminal.backend().buffer());
     assert!(
         wrapped_mid.contains("wide-0") || wrapped_mid.contains("END-0"),
         "{wrapped_mid}"
+    );
+}
+
+#[test]
+fn collapsing_long_folded_section_after_scrolling_keeps_codemode_in_view_not_old_history() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    use pi_plugin::PluginId;
+    use pi_plugin::ratatui::{
+        NextTranscriptLayout, RenderedBlock, RenderedView, TranscriptEntry, TranscriptEntryKind,
+        TranscriptLayout, TranscriptMiddleware, TuiCursor, TuiEffect, TuiHost, TuiHoverBand,
+        TuiLayoutEnv, TuiPlugin, TuiRegisterContext, TuiRegistryBuilder, TuiSpot, TuiSpotEvent,
+    };
+    use ratatui::text::Line;
+
+    struct FoldSectionMiddleware {
+        owner: PluginId,
+        open: AtomicBool,
+        revision: AtomicU64,
+        output_lines: usize,
+    }
+
+    impl TranscriptMiddleware for FoldSectionMiddleware {
+        fn state_revision(&self) -> u64 {
+            self.revision.load(Ordering::Relaxed)
+        }
+
+        fn layout(
+            &self,
+            entries: &[TranscriptEntry],
+            env: &TuiLayoutEnv<'_>,
+            host: &dyn TuiHost,
+            next: NextTranscriptLayout<'_>,
+        ) -> TranscriptLayout {
+            let mut base = next(entries, env, host);
+            let is_open = self.open.load(Ordering::Relaxed);
+            for block in &mut base.blocks {
+                let Some(idx) = block.transcript_index else {
+                    continue;
+                };
+                if matches!(
+                    entries.get(idx).map(|e| &e.kind),
+                    Some(TranscriptEntryKind::Tool { name, .. }) if name == "codemode"
+                ) {
+                    let header = "╭─ codemode (nested) ─╮".to_string();
+                    let toggle_label = if is_open {
+                        format!("▾ output · {} lines", self.output_lines)
+                    } else {
+                        format!("▸ output · {} lines", self.output_lines)
+                    };
+                    let mut lines = vec![Line::from(header), Line::from(toggle_label.clone())];
+                    if is_open {
+                        for i in 0..self.output_lines {
+                            lines.push(Line::from(format!("  out-line-{i:03}")));
+                        }
+                    }
+                    lines.push(Line::from("╰─────────────────────╯"));
+                    let spot = TuiSpot {
+                        line: 1,
+                        col_start: 0,
+                        col_end: toggle_label.chars().count(),
+                        owner: self.owner.clone(),
+                        action_id: "nested_fold_row".to_string(),
+                        payload: format!("{idx}\noutput"),
+                        cursor: TuiCursor::Pointer,
+                        hover_band: TuiHoverBand::FullLine,
+                    };
+                    *block = RenderedBlock::from_view(
+                        Some(idx),
+                        RenderedView {
+                            lines,
+                            spots: vec![spot],
+                            ..RenderedView::default()
+                        },
+                    );
+                }
+            }
+            base
+        }
+
+        fn on_spot_event(
+            &self,
+            spot: &TuiSpot,
+            event: TuiSpotEvent,
+            _entries: &[TranscriptEntry],
+            _env: &TuiLayoutEnv<'_>,
+        ) -> TuiEffect {
+            if event == TuiSpotEvent::Click && spot.action_id == "nested_fold_row" {
+                self.open.fetch_xor(true, Ordering::Relaxed);
+                self.revision.fetch_add(1, Ordering::Relaxed);
+                return TuiEffect::Handled;
+            }
+            TuiEffect::None
+        }
+    }
+
+    struct FoldPlugin(Arc<FoldSectionMiddleware>);
+    impl TuiPlugin for FoldPlugin {
+        fn register_tui(&self, ctx: &mut TuiRegisterContext<'_>) -> pi_plugin::Result<()> {
+            ctx.register_transcript_middleware(Arc::clone(&self.0) as Arc<dyn TranscriptMiddleware>);
+            Ok(())
+        }
+    }
+
+    let click = |app: &mut App,
+                 surface: &ScreenTextSurface,
+                 col: u16,
+                 row: u16,
+                 clipboard: &mut RecordingClipboard| {
+        handle_mouse_event(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: col,
+                row,
+                modifiers: KeyModifiers::NONE,
+            },
+            app,
+            surface,
+            clipboard,
+        );
+        handle_mouse_event(
+            MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: col,
+                row,
+                modifiers: KeyModifiers::NONE,
+            },
+            app,
+            surface,
+            clipboard,
+        );
+    };
+
+    let dump =
+        |buf: &ratatui::buffer::Buffer| ScreenTextSurface::capture(buf).plain_rows().join("\n");
+
+    // Case A: codemode near the bottom of a long conversation (old history above, short final reply below).
+    let owner = PluginId::new("test.codemode-fold");
+    let middleware = Arc::new(FoldSectionMiddleware {
+        owner: owner.clone(),
+        open: AtomicBool::new(false),
+        revision: AtomicU64::new(1),
+        output_lines: 120,
+    });
+    let mut builder = TuiRegistryBuilder::new();
+    builder
+        .register_plugin(
+            owner.clone(),
+            &FoldPlugin(Arc::clone(&middleware)),
+            pi_plugin::ratatui::TuiOverlayLauncher::unavailable(),
+        )
+        .unwrap();
+
+    let mut app = demo_app();
+    app.show_startup_header = false;
+    app.ui_settings.fullscreen_scrollbar = pi_settings::FullscreenScrollbarSetting::Hidden;
+    app.scroll_input = ScrollInputNormalizer::with_events_per_tick(1);
+    app.tui_registry = Arc::new(builder.freeze());
+
+    let mut items: Vec<TranscriptItem> = (0..40)
+        .map(|i| TranscriptItem::User(format!("history-turn-{i:02}")))
+        .collect();
+    items.push(TranscriptItem::Tool {
+        id: pi_core::ToolCallId::new("cm-1"),
+        name: "codemode".to_string(),
+        detail: None,
+        input: None,
+        output: Some("long output".to_string()),
+        render_result: None,
+        state: ToolState::Succeeded,
+    });
+    items.push(TranscriptItem::Assistant {
+        thinking: String::new(),
+        text: "final-reply-after-codemode".to_string(),
+        segments: Vec::new(),
+        streaming: false,
+        error: None,
+    });
+    app.transcript = items;
+
+    let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+    let palette = UiPalette::from_background(Some(RgbColor::new(18, 18, 24)));
+    let mut clipboard = RecordingClipboard::default();
+
+    // 1. Initially at bottom: codemode card and final reply are visible.
+    let completed = terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
+    let surface = ScreenTextSurface::capture(completed.buffer);
+    let initial = dump(completed.buffer);
+    assert!(initial.contains("codemode (nested)"), "{initial}");
+    assert!(initial.contains("▸ output · 120 lines"), "{initial}");
+    let (toggle_x, toggle_y) =
+        find_buffer_position(completed.buffer, 80, 20, "▸ output · 120 lines")
+            .expect("collapsed output toggle visible");
+
+    // 2. Click to expand 120 lines from bottom: toggle and start of output stay visible (not jumped 120 lines down).
+    click(&mut app, &surface, toggle_x + 1, toggle_y, &mut clipboard);
+    let completed = terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
+    let expanded_top = dump(completed.buffer);
+    assert!(
+        expanded_top.contains("▾ output · 120 lines"),
+        "{expanded_top}"
+    );
+    assert!(expanded_top.contains("out-line-000"), "{expanded_top}");
+
+    // 3. Scroll down into the long output, then scroll back up to the `▾ output` header.
+    let surface = ScreenTextSurface::capture(completed.buffer);
+    for _ in 0..25 {
+        handle_mouse_event(
+            MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 10,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut app,
+            &surface,
+            &mut clipboard,
+        );
+    }
+    let completed = terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
+    let mid_output = dump(completed.buffer);
+    assert!(mid_output.contains("out-line-"), "{mid_output}");
+    assert!(
+        !mid_output.contains("▾ output · 120 lines"),
+        "expected scrolled past header:\n{mid_output}"
+    );
+
+    let surface = ScreenTextSurface::capture(completed.buffer);
+    for _ in 0..25 {
+        handle_mouse_event(
+            MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: 10,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut app,
+            &surface,
+            &mut clipboard,
+        );
+    }
+    let completed = terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
+    let back_at_header = dump(completed.buffer);
+    assert!(
+        back_at_header.contains("▾ output · 120 lines"),
+        "{back_at_header}"
+    );
+    assert!(!app.is_transcript_following_end());
+
+    // 4. Click `▾ output` to collapse: viewport stays on codemode (does NOT jump back to history-turn-00!).
+    let (collapse_x, collapse_y) =
+        find_buffer_position(completed.buffer, 80, 20, "▾ output · 120 lines")
+            .expect("expanded output toggle visible");
+    let surface = ScreenTextSurface::capture(completed.buffer);
+    click(
+        &mut app,
+        &surface,
+        collapse_x + 1,
+        collapse_y,
+        &mut clipboard,
+    );
+    let completed = terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
+    let after_collapse = dump(completed.buffer);
+    assert!(
+        after_collapse.contains("codemode (nested)"),
+        "expected codemode to remain in view after collapsing:\n{after_collapse}"
+    );
+    assert!(
+        after_collapse.contains("▸ output · 120 lines"),
+        "expected collapsed output row in view:\n{after_collapse}"
+    );
+    assert!(
+        !after_collapse.contains("history-turn-00"),
+        "viewport must not jump up to old history after collapse:\n{after_collapse}"
+    );
+
+    // Case B: codemode in the middle of a conversation (30 newer turns below it) -> exact row preserved!
+    for i in 0..30 {
+        app.transcript
+            .push(TranscriptItem::User(format!("later-turn-{i:02}")));
+    }
+    terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
+    let area = app.last_transcript_area.get();
+    let content_width = super::components::scrollbar::transcript_content_width(
+        area.width,
+        app.ui_settings.fullscreen_scrollbar,
+    );
+    let layout = super::layout_cache::cached_transcript_layout(
+        &app,
+        content_width,
+        super::view::horizontal_gutter(area.width),
+        app.effective_appearance(),
+    );
+    let cm_block_start = layout
+        .blocks
+        .iter()
+        .find(|b| b.transcript_index == Some(40))
+        .expect("codemode block")
+        .start;
+    let max_scroll = app.transcript_scroll_max().expect("max scroll");
+    let target_top = cm_block_start.saturating_sub(2);
+    app.scroll_transcript_to(target_top, max_scroll, false);
+    let completed = terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
+    let (mid_x, mid_y_before) =
+        find_buffer_position(completed.buffer, 80, 20, "▸ output · 120 lines")
+            .expect("middle codemode toggle visible");
+
+    // Expand, scroll down & back up to the exact same top row, then collapse.
+    let surface = ScreenTextSurface::capture(completed.buffer);
+    click(&mut app, &surface, mid_x + 1, mid_y_before, &mut clipboard);
+    let completed = terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
+    let mid_expanded_dump = dump(completed.buffer);
+    assert!(
+        mid_expanded_dump.contains("out-line-000"),
+        "expected expanded output lines:\n{mid_expanded_dump}"
+    );
+    // Note: because the toggle stays directly under the mouse cursor, host hover styling swaps `▾` -> `▼`.
+    let (open_x, open_y) = find_buffer_position(completed.buffer, 80, 20, "output · 120 lines")
+        .expect("middle codemode expanded toggle visible");
+    assert_eq!(
+        open_y, mid_y_before,
+        "expanding while scrolled up must keep toggle at exact screen row"
+    );
+    assert!(
+        matches!(completed.buffer[(mid_x, open_y)].symbol(), "▾" | "▼"),
+        "expected open fold glyph, got {:?}\n{mid_expanded_dump}",
+        completed.buffer[(mid_x, open_y)].symbol()
+    );
+
+    // Scroll down into the 120-line output and back up to `target_top` before collapsing.
+    let surface = ScreenTextSurface::capture(completed.buffer);
+    for _ in 0..15 {
+        handle_mouse_event(
+            MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 10,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut app,
+            &surface,
+            &mut clipboard,
+        );
+    }
+    for _ in 0..15 {
+        handle_mouse_event(
+            MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: 10,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut app,
+            &surface,
+            &mut clipboard,
+        );
+    }
+    let completed = terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
+    let surface = ScreenTextSurface::capture(completed.buffer);
+    click(&mut app, &surface, open_x, open_y, &mut clipboard);
+    let completed = terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
+    let mid_collapsed_dump = dump(completed.buffer);
+    let (_, mid_y_after) = find_buffer_position(completed.buffer, 80, 20, "output · 120 lines")
+        .expect("middle codemode collapsed toggle visible");
+    assert_eq!(
+        mid_y_after, mid_y_before,
+        "collapsing while scrolled up must keep toggle at exact screen row:\n{mid_collapsed_dump}"
+    );
+    assert!(
+        !mid_collapsed_dump.contains("out-line-000"),
+        "expected output collapsed:\n{mid_collapsed_dump}"
+    );
+    assert!(
+        matches!(completed.buffer[(mid_x, mid_y_after)].symbol(), "▸" | "▶"),
+        "expected closed fold glyph, got {:?}\n{mid_collapsed_dump}",
+        completed.buffer[(mid_x, mid_y_after)].symbol()
+    );
+}
+
+#[test]
+fn manual_scroll_stays_anchored_when_new_lines_append_at_bottom() {
+    let dump =
+        |buf: &ratatui::buffer::Buffer| ScreenTextSurface::capture(buf).plain_rows().join("\n");
+
+    let mut app = demo_app();
+    app.show_startup_header = false;
+    app.ui_settings.fullscreen_scrollbar = pi_settings::FullscreenScrollbarSetting::Hidden;
+    app.scroll_input = ScrollInputNormalizer::with_events_per_tick(1);
+    app.transcript = (0..30)
+        .map(|i| TranscriptItem::User(format!("msg-{i:02}")))
+        .collect();
+
+    let mut terminal = Terminal::new(TestBackend::new(80, 16)).unwrap();
+    let palette = UiPalette::from_background(Some(RgbColor::new(18, 18, 24)));
+    let mut clipboard = RecordingClipboard::default();
+
+    // 1. At bottom (following end): appending a new message auto-follows.
+    terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
+    assert!(app.is_transcript_following_end());
+    app.transcript.push(TranscriptItem::User("msg-30".into()));
+    let completed = terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
+    assert!(dump(completed.buffer).contains("msg-30"));
+
+    // 2. Scroll up once to disengage follow-end.
+    let surface = ScreenTextSurface::capture(completed.buffer);
+    handle_mouse_event(
+        MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 10,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut app,
+        &surface,
+        &mut clipboard,
+    );
+    let completed = terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
+    assert!(!app.is_transcript_following_end());
+    let before_append = dump(completed.buffer);
+    let pinned_max = app.transcript_scroll_max().expect("max scroll");
+    let pinned_top = app.transcript_scroll_top(pinned_max);
+
+    // 3. Append 10 new messages while scrolled up: viewport stays anchored to the exact same rows!
+    for i in 31..41 {
+        app.transcript
+            .push(TranscriptItem::User(format!("msg-{i:02}")));
+    }
+    let completed = terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
+    let new_max = app.transcript_scroll_max().expect("new max scroll");
+    assert!(new_max > pinned_max);
+    assert_eq!(app.transcript_scroll_top(new_max), pinned_top);
+    assert!(!app.is_transcript_following_end());
+    assert_eq!(dump(completed.buffer), before_append);
+}
+
+#[test]
+fn collapsing_long_stock_tool_card_from_middle_reveals_collapsed_card() {
+    let dump =
+        |buf: &ratatui::buffer::Buffer| ScreenTextSurface::capture(buf).plain_rows().join("\n");
+
+    let mut app = demo_app();
+    app.show_startup_header = false;
+    app.ui_settings.fullscreen_scrollbar = pi_settings::FullscreenScrollbarSetting::Hidden;
+    let long_output = (0..100)
+        .map(|i| format!("bash-out-{i:03}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut items: Vec<TranscriptItem> = (0..20)
+        .map(|i| TranscriptItem::User(format!("before-{i:02}")))
+        .collect();
+    items.push(TranscriptItem::Tool {
+        id: pi_core::ToolCallId::new("b-1"),
+        name: "bash".to_string(),
+        detail: Some("seq 1 100".to_string()),
+        input: Some(r#"{"command":"seq 1 100"}"#.to_string()),
+        output: Some(long_output),
+        render_result: None,
+        state: ToolState::Succeeded,
+    });
+    for i in 0..25 {
+        items.push(TranscriptItem::User(format!("after-{i:02}")));
+    }
+    app.transcript = items;
+    app.toggle_item_expansion(20); // start expanded
+
+    let mut terminal = Terminal::new(TestBackend::new(80, 18)).unwrap();
+    let palette = UiPalette::from_background(Some(RgbColor::new(18, 18, 24)));
+    terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
+
+    // Scroll into the middle of the expanded bash card (past its block.start).
+    let area = app.last_transcript_area.get();
+    let content_width = super::components::scrollbar::transcript_content_width(
+        area.width,
+        app.ui_settings.fullscreen_scrollbar,
+    );
+    let layout = super::layout_cache::cached_transcript_layout(
+        &app,
+        content_width,
+        super::view::horizontal_gutter(area.width),
+        app.effective_appearance(),
+    );
+    let bash_start = layout
+        .blocks
+        .iter()
+        .find(|b| b.transcript_index == Some(20))
+        .expect("bash block")
+        .start;
+    let max_scroll = app.transcript_scroll_max().expect("max scroll");
+    app.scroll_transcript_to(bash_start + 50, max_scroll, false);
+    let completed = terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
+    let mid_screen = dump(completed.buffer);
+    assert!(mid_screen.contains("bash-out-"), "{mid_screen}");
+
+    // Click inside the expanded bash body to collapse it.
+    let surface = ScreenTextSurface::capture(completed.buffer);
+    let mut clipboard = RecordingClipboard::default();
+    let click_row = area.y + 4;
+    handle_mouse_event(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: area.x + 6,
+            row: click_row,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut app,
+        &surface,
+        &mut clipboard,
+    );
+    handle_mouse_event(
+        MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: area.x + 6,
+            row: click_row,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut app,
+        &surface,
+        &mut clipboard,
+    );
+
+    let completed = terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
+    let after = dump(completed.buffer);
+    assert!(
+        after.contains("seq 1 100"),
+        "expected collapsed bash card header in view:\n{after}"
+    );
+    assert!(
+        !after.contains("before-00"),
+        "must not jump to early history:\n{after}"
     );
 }

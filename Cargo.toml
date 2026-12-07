@@ -39,6 +39,7 @@ members = [
     "plugins/features/pi-plugin-prompts",
     "plugins/features/pi-plugin-skills",
     "plugins/features/pi-plugin-subagents",
+    "plugins/features/pi-plugin-starline",
     "plugins/features/pi-plugin-tidy",
     "plugins/providers/pi-plugin-models",
     "plugins/providers/pi-provider-catalog",
@@ -136,6 +137,7 @@ pi-plugin-tool-search = { path = "plugins/features/pi-plugin-tool-search" }
 pi-plugin-prompts = { path = "plugins/features/pi-plugin-prompts" }
 pi-plugin-skills = { path = "plugins/features/pi-plugin-skills" }
 pi-plugin-subagents = { path = "plugins/features/pi-plugin-subagents" }
+pi-plugin-starline = { path = "plugins/features/pi-plugin-starline" }
 pi-plugin-tidy = { path = "plugins/features/pi-plugin-tidy" }
 pi-plugin-gateways = { path = "plugins/providers/pi-plugin-gateways" }
 pi-plugin-models = { path = "plugins/providers/pi-plugin-models" }

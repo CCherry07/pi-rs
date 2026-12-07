@@ -6,16 +6,17 @@
 //! overlays, and `TuiEffect` execution.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use pi_core::AbortSignal;
 use pi_plugin::ratatui::{
     DiffRenderRequest, ErasedTuiOverlay, MarkdownOpts, RenderedBlock, RenderedView, ThemeBgToken,
     ThemeToken, TranscriptAssistantSegment, TranscriptEntry, TranscriptEntryKind,
-    TranscriptEntryMeta, TranscriptShellState, TranscriptToolState, TuiAppearance, TuiEffect,
-    TuiHost, TuiKeyCode, TuiKeyEvent, TuiKeyModifiers, TuiLayoutEnv, TuiMouseButton, TuiMouseEvent,
-    TuiMouseEventKind, TuiOverlayHost, TuiOverlayLauncher, TuiRegionPlacement, TuiTheme,
-    parse_hex_rgb,
+    TranscriptEntryMeta, TranscriptShellState, TranscriptToolState, TuiAppearance, TuiCursor,
+    TuiEffect, TuiHost, TuiKeyCode, TuiKeyEvent, TuiKeyModifiers, TuiLayoutEnv, TuiMouseButton,
+    TuiMouseEvent, TuiMouseEventKind, TuiOverlayHost, TuiOverlayLauncher, TuiRegionPlacement,
+    TuiTheme, parse_hex_rgb,
 };
 use pi_plugin::{PluginContextError, PluginContextResult, SessionEntryKind, SessionEntryView};
 use pi_session::{AgentSession, PiSession, SessionEntry, SharedSessionRecord};
@@ -26,7 +27,9 @@ use ratatui::text::{Line, Span};
 use tokio::sync::mpsc;
 
 use super::clipboard::ClipboardWriter;
-use super::diff::{SplitDiffOptions, render_diff_lines_with_width, render_split_diff};
+use super::diff::{
+    SplitDiffOptions, render_diff_lines_with_width, render_split_diff, render_unified_diff,
+};
 use super::state::App;
 use super::terminal::TerminalAppearance;
 use super::theme::{BgToken, FgToken, Theme};
@@ -372,6 +375,7 @@ impl TuiHost for CliTuiHost<'_> {
                 show_images: opts.show_images,
                 image_rows: 10,
                 quantize_256: self.app.quantize_256,
+                ascii_only: self.theme.ascii_only,
                 tui_registry: hooks,
                 tui_host: hooks.map(|_| self as &dyn TuiHost),
                 chip_prefix: opts.chip_prefix.unwrap_or("md"),
@@ -392,8 +396,14 @@ impl TuiHost for CliTuiHost<'_> {
 
     fn render_diff(&self, req: DiffRenderRequest<'_>) -> Option<Vec<Line<'static>>> {
         let expand_hint = self.app.expand_key_hint();
-        if req.split && req.width >= req.split_min_width {
-            let numbered = req.diff.lines().any(|line| {
+        let looks_like_git_diff = req.diff.lines().any(|line| {
+            line.starts_with("@@ ")
+                || line.starts_with("diff --git ")
+                || line.starts_with("--- ")
+                || line.starts_with("+++ ")
+        });
+        let numbered = !looks_like_git_diff
+            && req.diff.lines().any(|line| {
                 let mut chars = line.chars();
                 matches!(chars.next(), Some('+' | '-' | ' '))
                     && chars
@@ -403,19 +413,25 @@ impl TuiHost for CliTuiHost<'_> {
                         .next()
                         .is_some_and(|c| c.is_ascii_digit())
             });
-            if let Some(lines) = render_split_diff(SplitDiffOptions {
-                diff: req.diff,
-                width: req.width,
-                theme: self.theme.theme,
-                file_path: req.file_path,
-                max_lines: req.max_lines,
-                numbered,
-                show_expand_hint: req.show_expand_hint,
-                expand_hint: &expand_hint,
-                ascii: self.theme.ascii_only,
-            }) {
-                return Some(lines);
-            }
+        let make_opts = || SplitDiffOptions {
+            diff: req.diff,
+            width: req.width,
+            theme: self.theme.theme,
+            file_path: req.file_path,
+            max_lines: req.max_lines,
+            numbered,
+            show_expand_hint: req.show_expand_hint,
+            expand_hint: &expand_hint,
+            ascii: self.theme.ascii_only,
+        };
+        if req.split
+            && req.width >= req.split_min_width
+            && let Some(lines) = render_split_diff(make_opts())
+        {
+            return Some(lines);
+        }
+        if let Some(lines) = render_unified_diff(make_opts()) {
+            return Some(lines);
         }
         let max_width = u16::try_from(req.width.max(1)).ok();
         let mut lines = render_diff_lines_with_width(req.diff, self.theme.theme, "", max_width);
@@ -510,6 +526,10 @@ impl TuiHost for CliTuiHost<'_> {
     fn render_latex(&self, source: &str, render_math: bool, width: usize) -> Vec<Line<'static>> {
         latex::render_latex_preview_lines(source, render_math, Some(width), self.theme.theme)
     }
+
+    fn extension_statuses(&self) -> Vec<(String, String)> {
+        self.app.extension_surface.extension_statuses()
+    }
 }
 
 /// Converts a `crossterm` [`KeyEvent`] into a terminal-agnostic [`TuiKeyEvent`].
@@ -542,7 +562,6 @@ pub(in crate::tui) fn to_tui_key_event(key: KeyEvent) -> Option<TuiKeyEvent> {
 }
 
 /// Converts a `crossterm` [`MouseEvent`] into a [`TuiMouseEvent`].
-#[allow(dead_code)]
 pub(in crate::tui) fn to_tui_mouse_event(mouse: MouseEvent, area: Rect) -> Option<TuiMouseEvent> {
     let (kind, button, wheel_delta) = match mouse.kind {
         MouseEventKind::Down(btn) => (TuiMouseEventKind::Press, map_mouse_btn(btn), None),
@@ -967,6 +986,23 @@ fn execute_tui_effect_inner(
         TuiEffect::Notify { message, .. } => {
             app.status = message;
         }
+        TuiEffect::OpenUrl(url) => {
+            super::controller::open_http_url_in_browser(&url);
+        }
+        TuiEffect::RunCommand(cmd) => {
+            let trimmed = cmd.trim();
+            if !trimmed.is_empty() {
+                app.pending_tui_commands.push(trimmed.to_string());
+                app.tui_ui_revision = app.tui_ui_revision.wrapping_add(1);
+            }
+        }
+        TuiEffect::RequestRepaintAfterMs(ms) => {
+            let deadline = Instant::now() + Duration::from_millis(ms.max(16));
+            app.tui_effect_repaint_at = Some(
+                app.tui_effect_repaint_at
+                    .map_or(deadline, |existing| existing.min(deadline)),
+            );
+        }
         TuiEffect::Batch(effects) => {
             for item in effects {
                 execute_tui_effect_inner(item, app, clipboard, session, needs_reload);
@@ -1056,6 +1092,148 @@ pub(in crate::tui) fn draw_tui_regions(
         }
         let sub = Rect::new(area.x, cursor_y, area.width, h);
         region.render(sub, buf, &env, &host);
+        app.last_tui_region_areas
+            .borrow_mut()
+            .push((placement, region.id().to_string(), sub));
         cursor_y = cursor_y.saturating_add(h);
     }
+}
+
+/// Queries the hover cursor shape for any painted [`pi_plugin::ratatui::TuiRegionWidget`] at `(col, row)`.
+pub(in crate::tui) fn tui_region_hover_cursor(app: &App, col: u16, row: u16) -> Option<TuiCursor> {
+    let hit = app
+        .last_tui_region_areas
+        .borrow()
+        .iter()
+        .rev()
+        .find(|(_, _, rect)| {
+            !rect.is_empty()
+                && col >= rect.x
+                && col < rect.right()
+                && row >= rect.y
+                && row < rect.bottom()
+        })
+        .cloned()?;
+    let (placement, id, rect) = hit;
+    let region = app
+        .tui_registry
+        .regions_for(placement)
+        .into_iter()
+        .find(|r| r.id() == id)?;
+    let appearance = app.effective_appearance();
+    let theme = app.active_theme(appearance);
+    let md_app = app.effective_markdown_appearance(appearance);
+    let host = CliTuiHost::new(app, &theme, appearance, md_app, None);
+    let expand_hint = app.expand_key_hint();
+    let env = build_layout_env(
+        app,
+        usize::from(rect.width),
+        usize::from(app.ui_settings.output_pad),
+        &expand_hint,
+    );
+    let local_x = col.saturating_sub(rect.x);
+    let local_y = row.saturating_sub(rect.y);
+    Some(region.hover_cursor(local_x, local_y, rect, &env, &host))
+}
+
+/// Dispatches a mouse event to the painted [`pi_plugin::ratatui::TuiRegionWidget`] under `(mouse.column, mouse.row)`.
+/// Returns `Some(effect)` when a region handled the event with a non-`None` [`TuiEffect`].
+pub(in crate::tui) fn dispatch_tui_region_mouse(app: &App, mouse: MouseEvent) -> Option<TuiEffect> {
+    let hit = app
+        .last_tui_region_areas
+        .borrow()
+        .iter()
+        .rev()
+        .find(|(_, _, rect)| {
+            !rect.is_empty()
+                && mouse.column >= rect.x
+                && mouse.column < rect.right()
+                && mouse.row >= rect.y
+                && mouse.row < rect.bottom()
+        })
+        .cloned()?;
+    let (placement, id, rect) = hit;
+    let region = app
+        .tui_registry
+        .regions_for(placement)
+        .into_iter()
+        .find(|r| r.id() == id)?;
+    let tui_mouse = to_tui_mouse_event(mouse, rect)?;
+    let appearance = app.effective_appearance();
+    let theme = app.active_theme(appearance);
+    let md_app = app.effective_markdown_appearance(appearance);
+    let host = CliTuiHost::new(app, &theme, appearance, md_app, None);
+    let expand_hint = app.expand_key_hint();
+    let env = build_layout_env(
+        app,
+        usize::from(rect.width),
+        usize::from(app.ui_settings.output_pad),
+        &expand_hint,
+    );
+    let effect = region.handle_mouse(tui_mouse, rect, &env, &host);
+    (!effect.is_none()).then_some(effect)
+}
+
+/// Collects non-empty top-border hint strings from registered [`pi_plugin::ratatui::TuiEditorHint`] providers.
+pub(in crate::tui) fn collect_tui_editor_hints(app: &App, width: u16) -> Vec<String> {
+    if !app.tui_registry.has_editor_hints() || width == 0 {
+        return Vec::new();
+    }
+    let appearance = app.effective_appearance();
+    let theme = app.active_theme(appearance);
+    let md_app = app.effective_markdown_appearance(appearance);
+    let host = CliTuiHost::new(app, &theme, appearance, md_app, None);
+    let expand_hint = app.expand_key_hint();
+    let env = build_layout_env(
+        app,
+        usize::from(width),
+        usize::from(app.ui_settings.output_pad),
+        &expand_hint,
+    );
+    app.tui_registry
+        .editor_hints(&env, &host)
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// Computes a clamped screen [`Rect`] for a [`pi_plugin::ratatui::TuiOverlayPlacement::Popover`]
+/// anchored near `(anchor_x, anchor_y)`.
+pub(in crate::tui) fn compute_popover_rect(
+    root: Rect,
+    anchor_x: u16,
+    anchor_y: u16,
+    max_width: u16,
+    max_height: u16,
+) -> Rect {
+    if root.is_empty() {
+        return Rect::default();
+    }
+    let width = max_width.max(4).min(root.width);
+    let desired_h = max_height.max(3).min(root.height);
+    let max_x = root.right().saturating_sub(width);
+    let x = anchor_x.saturating_sub(2).clamp(root.x, max_x.max(root.x));
+
+    let avail_above = anchor_y.saturating_sub(root.y);
+    let avail_below = root.bottom().saturating_sub(anchor_y.saturating_add(1));
+    let (y, height) = if avail_above >= desired_h {
+        (anchor_y.saturating_sub(desired_h), desired_h)
+    } else if avail_below >= desired_h {
+        (anchor_y.saturating_add(1), desired_h)
+    } else if avail_above >= avail_below && avail_above > 0 {
+        let clamped_h = avail_above.min(root.height);
+        (anchor_y.saturating_sub(clamped_h), clamped_h)
+    } else if avail_below > 0 {
+        let clamped_h = avail_below.min(root.height);
+        (
+            anchor_y
+                .saturating_add(1)
+                .min(root.bottom().saturating_sub(clamped_h)),
+            clamped_h,
+        )
+    } else {
+        (root.y, desired_h)
+    };
+    Rect::new(x, y, width, height)
 }

@@ -173,6 +173,7 @@ pub struct MarkdownRenderOptions<'a> {
     pub show_images: bool,
     pub image_rows: u16,
     pub quantize_256: bool,
+    pub ascii_only: bool,
     pub tui_registry: Option<&'a pi_plugin::ratatui::TuiRegistry>,
     pub tui_host: Option<&'a dyn pi_plugin::ratatui::TuiHost>,
     pub chip_prefix: &'a str,
@@ -193,6 +194,7 @@ impl Default for MarkdownRenderOptions<'_> {
             show_images: false,
             image_rows: 10,
             quantize_256: false,
+            ascii_only: false,
             tui_registry: None,
             tui_host: None,
             chip_prefix: "md",
@@ -288,6 +290,7 @@ pub fn render_with_options(
         allow_mermaid: options.allow_mermaid,
         show_images: options.show_images,
         image_rows: options.image_rows.max(1),
+        ascii_only: options.ascii_only,
         tui_registry: options.tui_registry,
         tui_host: options.tui_host,
         chip_prefix: options.chip_prefix,
@@ -375,6 +378,7 @@ struct Renderer<'a> {
     allow_mermaid: bool,
     show_images: bool,
     image_rows: u16,
+    ascii_only: bool,
     tui_registry: Option<&'a pi_plugin::ratatui::TuiRegistry>,
     tui_host: Option<&'a dyn pi_plugin::ratatui::TuiHost>,
     chip_prefix: &'a str,
@@ -401,6 +405,7 @@ impl<'a> Renderer<'a> {
             allow_mermaid: false,
             show_images: self.show_images,
             image_rows: self.image_rows,
+            ascii_only: self.ascii_only,
             tui_registry: self.tui_registry,
             tui_host: self.tui_host,
             chip_prefix: self.chip_prefix,
@@ -632,7 +637,12 @@ impl<'a> Renderer<'a> {
         for (index, item) in items.iter().enumerate() {
             let bullet = match ordered_start {
                 Some(start) => format!("{}. ", start.saturating_add(index as u64)),
-                None => "- ".to_string(),
+                None if self.ascii_only => "- ".to_string(),
+                None => match depth {
+                    0 => "• ".to_string(),
+                    1 => "◦ ".to_string(),
+                    _ => "▪ ".to_string(),
+                },
             };
             let task = match item.task {
                 Some(true) => "[x] ",
@@ -1595,10 +1605,58 @@ mod tests {
         let list_lines: Vec<_> = rendered
             .lines
             .iter()
-            .skip_while(|l| !l.to_string().starts_with("- "))
+            .skip_while(|l| !l.to_string().starts_with("• "))
             .collect();
         assert!(list_lines.len() >= 2);
-        assert!(list_lines[0].to_string().starts_with("- "));
+        assert!(list_lines[0].to_string().starts_with("• "));
         assert!(list_lines[1].to_string().starts_with("  "));
+    }
+
+    #[test]
+    fn unordered_list_bullets_vary_by_depth_and_fall_back_to_ascii() {
+        let source = "- top\n  - nested\n    - deep\n1. ordered\n";
+        let unicode = render_with_options(
+            source,
+            false,
+            MarkdownTheme::new(Appearance::Dark),
+            MarkdownRenderOptions::default(),
+        );
+        let unicode_lines: Vec<String> = unicode.lines.iter().map(ToString::to_string).collect();
+        assert!(
+            unicode_lines.iter().any(|l| l == "• top"),
+            "{unicode_lines:?}"
+        );
+        assert!(
+            unicode_lines.iter().any(|l| l == "    ◦ nested"),
+            "{unicode_lines:?}"
+        );
+        assert!(
+            unicode_lines.iter().any(|l| l == "        ▪ deep"),
+            "{unicode_lines:?}"
+        );
+        assert!(
+            unicode_lines.iter().any(|l| l == "1. ordered"),
+            "{unicode_lines:?}"
+        );
+
+        let ascii = render_with_options(
+            source,
+            false,
+            MarkdownTheme::new(Appearance::Dark),
+            MarkdownRenderOptions {
+                ascii_only: true,
+                ..Default::default()
+            },
+        );
+        let ascii_lines: Vec<String> = ascii.lines.iter().map(ToString::to_string).collect();
+        assert!(ascii_lines.iter().any(|l| l == "- top"), "{ascii_lines:?}");
+        assert!(
+            ascii_lines.iter().any(|l| l == "    - nested"),
+            "{ascii_lines:?}"
+        );
+        assert!(
+            ascii_lines.iter().any(|l| l == "        - deep"),
+            "{ascii_lines:?}"
+        );
     }
 }

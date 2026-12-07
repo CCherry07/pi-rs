@@ -116,6 +116,8 @@ fn render_tui_frame(
     app: &App,
     palette: UiPalette,
     surface: &mut ScreenTextSurface,
+    fullscreen: bool,
+    force_clear: bool,
 ) -> Result<(u16, ratatui::layout::Size), String> {
     let show_hardware_cursor = app
         .ui_settings
@@ -125,6 +127,16 @@ fn render_tui_frame(
         terminal.backend_mut(),
         crossterm::terminal::BeginSynchronizedUpdate
     );
+    if force_clear {
+        if fullscreen {
+            let _ = terminal::write_disable_autowrap(terminal.backend_mut());
+        }
+        // Use `Terminal::resize` instead of `Terminal::clear` so we emit `\x1b[2J` and reset the
+        // back buffer without calling `get_cursor_position()` (`\x1b[6n`), which would race with
+        // `InputStream` for `/dev/tty` reads.
+        let area: Rect = terminal.size().map_err(|error| error.to_string())?.into();
+        terminal.resize(area).map_err(|error| error.to_string())?;
+    }
     app.extension_surface.begin_frame();
     let mut areas = UiAreas::default();
     let draw_result = terminal
@@ -264,12 +276,20 @@ async fn run_loop(
     let mut generation_status_override = None;
     let _ = terminal::emit_palette_query(terminal.terminal_mut().backend_mut());
     let mut surface = ScreenTextSurface::default();
-    let (mut transcript_viewport_height, initial_size) =
-        render_tui_frame(terminal.terminal_mut(), &app, palette, &mut surface)?;
+    let initial_fullscreen = terminal.fullscreen;
+    let (mut transcript_viewport_height, initial_size) = render_tui_frame(
+        terminal.terminal_mut(),
+        &app,
+        palette,
+        &mut surface,
+        initial_fullscreen,
+        false,
+    )?;
     let mut cached_terminal_size = Some(initial_size);
     surface_requests.publish_regions(&mut app.extension_surface);
     let mut last_frame_at = Instant::now();
     let mut redraw_pending = false;
+    let mut force_clear_screen = false;
     while !app.quit {
         let next_frame_at = last_frame_at
             .checked_add(MIN_FRAME_INTERVAL)
@@ -307,6 +327,7 @@ async fn run_loop(
                     if app.quit {
                         break;
                     }
+                    force_clear_screen |= outcome.force_clear;
                     let needs_post_sync = outcome.sync_snapshot
                         || app.fullscreen != terminal.fullscreen
                         || app.pending_host_op.is_some()
@@ -336,8 +357,17 @@ async fn run_loop(
                     }
                 }
                 let rendered_size;
-                (transcript_viewport_height, rendered_size) =
-                    render_tui_frame(terminal.terminal_mut(), &app, palette, &mut surface)?;
+                let clear_before_draw =
+                    std::mem::take(&mut force_clear_screen) || cached_terminal_size.is_none();
+                let fullscreen = terminal.fullscreen;
+                (transcript_viewport_height, rendered_size) = render_tui_frame(
+                    terminal.terminal_mut(),
+                    &app,
+                    palette,
+                    &mut surface,
+                    fullscreen,
+                    clear_before_draw,
+                )?;
                 cached_terminal_size = Some(rendered_size);
                 surface_requests.publish_regions(&mut app.extension_surface);
                 last_frame_at = Instant::now();
@@ -376,6 +406,7 @@ async fn run_loop(
                 sync_snapshot = outcome.sync_snapshot;
                 transcript_dirty = outcome.transcript_dirty;
                 mark_redraw = outcome.redraw;
+                force_clear_screen |= outcome.force_clear;
                 if !mark_redraw
                     && !sync_snapshot
                     && !app.quit
@@ -397,26 +428,14 @@ async fn run_loop(
                         event: Box::new(event),
                         snapshot: Box::new(session.snapshot()),
                     });
-                    let queued = std::mem::take(&mut app.pending_tui_effects);
-                    let mut needs_reload = false;
-                    for effect in queued {
-                        if ratatui_host::execute_tui_effect(
-                            effect,
-                            &mut app,
-                            Some(&mut clipboard),
-                            Some(&session),
-                        ) {
-                            needs_reload = true;
-                        }
-                    }
-                    if needs_reload {
-                        ratatui_host::spawn_tui_reload(
-                            &mut app,
-                            &session,
-                            &session_handle,
-                            &effect_sender,
-                        );
-                    }
+                    let _ = drain_tui_effects_and_commands(
+                        &mut app,
+                        &session,
+                        &session_handle,
+                        &project_trust,
+                        &effect_sender,
+                        &mut clipboard,
+                    );
                 }
                 Some(SessionUpdate::Reset { version, reason: SessionResetReason::Replacement, snapshot }) => {
                     session = observation.current();
@@ -455,6 +474,10 @@ async fn run_loop(
                     overlay.cancel();
                 }
                 app.plugin_overlay_signal = None;
+                app.last_plugin_popover_area
+                    .set(ratatui::layout::Rect::default());
+                app.last_plugin_bottom_pane_area
+                    .set(ratatui::layout::Rect::default());
                 if app.active_bottom_view() == Some(bottom_pane::BottomPaneView::PluginOverlay) {
                     app.pop_bottom_view();
                 }
@@ -464,10 +487,23 @@ async fn run_loop(
                 if let Some(mut prev) = app.plugin_overlay.take() {
                     prev.cancel();
                 }
+                if app.active_bottom_view() == Some(bottom_pane::BottomPaneView::PluginOverlay) {
+                    app.pop_bottom_view();
+                }
+                app.last_plugin_popover_area
+                    .set(ratatui::layout::Rect::default());
+                app.last_plugin_bottom_pane_area
+                    .set(ratatui::layout::Rect::default());
                 if !req.signal.is_aborted() {
+                    let is_bottom_pane = matches!(
+                        req.overlay.placement(),
+                        pi_plugin::ratatui::TuiOverlayPlacement::BottomPane
+                    );
                     app.plugin_overlay = Some(req.overlay);
                     app.plugin_overlay_signal = Some(req.signal);
-                    app.push_bottom_view(bottom_pane::BottomPaneView::PluginOverlay);
+                    if is_bottom_pane {
+                        app.push_bottom_view(bottom_pane::BottomPaneView::PluginOverlay);
+                    }
                     app.tui_ui_revision = app.tui_ui_revision.wrapping_add(1);
                 }
             }
@@ -881,6 +917,7 @@ struct InputBatchOutcome {
     sync_snapshot: bool,
     transcript_dirty: bool,
     update_pointer: bool,
+    force_clear: bool,
 }
 
 type PasteResultPayload = (u64, String, Result<Option<String>, String>);
@@ -905,6 +942,46 @@ struct InputLoopCtx<'a> {
     cached_terminal_size: &'a mut Option<ratatui::layout::Size>,
 }
 
+fn drain_tui_effects_and_commands(
+    app: &mut App,
+    session: &Arc<pi_session::AgentSession>,
+    session_handle: &PiSession,
+    project_trust: &ProjectTrustService,
+    effect_sender: &tokio::sync::mpsc::UnboundedSender<slash_commands::EffectDone>,
+    clipboard: &mut impl ClipboardWriter,
+) -> bool {
+    let mut ran = false;
+    let mut needs_reload = false;
+    for _ in 0..8 {
+        let queued = std::mem::take(&mut app.pending_tui_effects);
+        let commands = std::mem::take(&mut app.pending_tui_commands);
+        if queued.is_empty() && commands.is_empty() {
+            break;
+        }
+        ran = true;
+        for effect in queued {
+            if ratatui_host::execute_tui_effect(effect, app, Some(clipboard), Some(session)) {
+                needs_reload = true;
+            }
+        }
+        for cmd in commands {
+            controller::run_tui_command(
+                cmd,
+                app,
+                session,
+                session_handle,
+                project_trust,
+                effect_sender,
+                clipboard,
+            );
+        }
+    }
+    if needs_reload {
+        ratatui_host::spawn_tui_reload(app, session, session_handle, effect_sender);
+    }
+    ran
+}
+
 fn dispatch_native_mouse(
     mouse: crossterm::event::MouseEvent,
     ctx: &mut InputLoopCtx<'_>,
@@ -913,18 +990,14 @@ fn dispatch_native_mouse(
     use crossterm::event::MouseEventKind;
 
     let dirty = handle_mouse_event(mouse, ctx.app, ctx.surface, ctx.clipboard);
-    let queued = std::mem::take(&mut ctx.app.pending_tui_effects);
-    let had_effects = !queued.is_empty();
-    let mut needs_reload = false;
-    for effect in queued {
-        if ratatui_host::execute_tui_effect(effect, ctx.app, Some(ctx.clipboard), Some(ctx.session))
-        {
-            needs_reload = true;
-        }
-    }
-    if needs_reload {
-        ratatui_host::spawn_tui_reload(ctx.app, ctx.session, ctx.session_handle, ctx.effect_sender);
-    }
+    let had_effects = drain_tui_effects_and_commands(
+        ctx.app,
+        ctx.session,
+        ctx.session_handle,
+        ctx.project_trust,
+        ctx.effect_sender,
+        ctx.clipboard,
+    );
     outcome.redraw |= dirty || had_effects;
     outcome.update_pointer = true;
     if had_effects || matches!(mouse.kind, MouseEventKind::Down(_) | MouseEventKind::Up(_)) {
@@ -1245,6 +1318,14 @@ fn process_terminal_input_batch(
                         ctx.effect_sender,
                         &mut ui,
                     );
+                    let _ = drain_tui_effects_and_commands(
+                        ctx.app,
+                        ctx.session,
+                        ctx.session_handle,
+                        ctx.project_trust,
+                        ctx.effect_sender,
+                        ctx.clipboard,
+                    );
                     if !is_pure_composer_edit {
                         outcome.transcript_dirty = true;
                     }
@@ -1278,6 +1359,7 @@ fn process_terminal_input_batch(
                 outcome.redraw = true;
                 outcome.sync_snapshot = true;
                 outcome.transcript_dirty = true;
+                outcome.force_clear = true;
             }
             Some(Ok(_)) => {}
             Some(Err(error)) => return Err(error.to_string()),

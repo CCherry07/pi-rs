@@ -5,10 +5,11 @@ use std::path::Path;
 use std::time::Duration;
 
 use crossterm::event::{
-    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
-    KeyCode, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
-    PushKeyboardEnhancementFlags,
+    DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind, KeyModifiers,
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
+#[cfg(not(unix))]
+use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -789,24 +790,82 @@ pub(in crate::tui) fn sync_ime_cursor<B: ratatui::backend::Backend>(
     terminal.backend_mut().flush()
 }
 
+const DISABLE_AUTOWRAP: &str = "\x1b[?7l";
+const ENABLE_AUTOWRAP: &str = "\x1b[?7h";
+
+#[cfg(unix)]
+const ENABLE_ALL_MOTION_SGR_MOUSE: &str = "\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h";
+#[cfg(unix)]
+const ENABLE_BUTTON_MOTION_SGR_MOUSE: &str = "\x1b[?1000h\x1b[?1002h\x1b[?1006h";
+#[cfg(unix)]
+const DISABLE_SGR_MOUSE: &str = "\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l";
+
+#[cfg(unix)]
+fn running_in_multiplexer() -> bool {
+    if std::env::var_os("TMUX").is_some()
+        || std::env::var_os("ZELLIJ").is_some()
+        || std::env::var_os("STY").is_some()
+    {
+        return true;
+    }
+    std::env::var("TERM")
+        .ok()
+        .map(|term| term.to_ascii_lowercase())
+        .is_some_and(|term| term.starts_with("tmux") || term.starts_with("screen"))
+}
+
+pub(in crate::tui) fn write_disable_autowrap(writer: &mut impl io::Write) -> io::Result<()> {
+    writer.write_all(DISABLE_AUTOWRAP.as_bytes())
+}
+
+fn enable_fullscreen_mouse(writer: &mut impl io::Write) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        // Match legacy/pi (`tui-alt-screen.ts`): emit SGR-only mouse tracking without legacy
+        // URXVT (?1015h), and avoid all-motion (?1003h) spam inside terminal multiplexers.
+        let seq = if running_in_multiplexer() {
+            ENABLE_BUTTON_MOTION_SGR_MOUSE
+        } else {
+            ENABLE_ALL_MOTION_SGR_MOUSE
+        };
+        writer.write_all(seq.as_bytes())
+    }
+    #[cfg(not(unix))]
+    {
+        execute!(writer, EnableMouseCapture)
+    }
+}
+
+fn disable_fullscreen_mouse(writer: &mut impl io::Write) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        writer.write_all(DISABLE_SGR_MOUSE.as_bytes())
+    }
+    #[cfg(not(unix))]
+    {
+        execute!(writer, DisableMouseCapture)
+    }
+}
+
 pub(in crate::tui) fn enter_fullscreen(writer: &mut impl io::Write) -> io::Result<()> {
     execute!(
         writer,
         EnterAlternateScreen,
-        EnableMouseCapture,
         EnableBracketedPaste,
         PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
     )?;
-    write!(writer, "\x1b[>4;2m\x1b[?2031h")
+    enable_fullscreen_mouse(writer)?;
+    write!(writer, "{DISABLE_AUTOWRAP}\x1b[>4;2m\x1b[?2031h")?;
+    writer.flush()
 }
 
 pub(in crate::tui) fn leave_fullscreen(writer: &mut impl io::Write) -> io::Result<()> {
-    let _ = write!(writer, "\x1b[>4;0m\x1b[?2031l");
+    let _ = write!(writer, "\x1b[>4;0m\x1b[?2031l{ENABLE_AUTOWRAP}");
+    let _ = disable_fullscreen_mouse(writer);
     execute!(
         writer,
         PopKeyboardEnhancementFlags,
         DisableBracketedPaste,
-        DisableMouseCapture,
         LeaveAlternateScreen
     )
 }

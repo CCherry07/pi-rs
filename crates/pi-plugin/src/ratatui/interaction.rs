@@ -155,8 +155,8 @@ pub enum TuiSpotEvent {
     Click,
 }
 
-/// Host side effects returned by [`super::TranscriptMiddleware`], [`TuiOverlay`], or drained
-/// after [`super::TuiLifecycleEvent`] handling.
+/// Host side effects returned by [`super::TranscriptMiddleware`], [`TuiRegionWidget`],
+/// [`TuiOverlay`], or drained after [`super::TuiLifecycleEvent`] handling.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum TuiEffect {
     #[default]
@@ -179,6 +179,12 @@ pub enum TuiEffect {
     RequestReload,
     /// Show a transient status notice in the host UI.
     Notify { message: String, level: NoticeLevel },
+    /// Open an `http://` or `https://` URL in the user's browser.
+    OpenUrl(String),
+    /// Submit a slash command (for example `"/starline settings"`) through the active session loop.
+    RunCommand(String),
+    /// Schedule a lightweight follow-up repaint after `delay_ms` milliseconds.
+    RequestRepaintAfterMs(u64),
     /// Execute a sequence of effects in order.
     Batch(Vec<TuiEffect>),
 }
@@ -249,6 +255,51 @@ pub trait TuiRegionWidget: Send + Sync {
         env: &super::TuiLayoutEnv<'_>,
         host: &dyn super::TuiHost,
     );
+    /// Pointer cursor shape when hovering `(col, row)` inside `area` (screen coordinates).
+    fn hover_cursor(
+        &self,
+        _col: u16,
+        _row: u16,
+        _area: Rect,
+        _env: &super::TuiLayoutEnv<'_>,
+        _host: &dyn super::TuiHost,
+    ) -> TuiCursor {
+        TuiCursor::Default
+    }
+    /// Handles a mouse event targeting this region's painted `area`.
+    fn handle_mouse(
+        &self,
+        _mouse: TuiMouseEvent,
+        _area: Rect,
+        _env: &super::TuiLayoutEnv<'_>,
+        _host: &dyn super::TuiHost,
+    ) -> TuiEffect {
+        TuiEffect::None
+    }
+    /// Observes session/agent lifecycle events without registering a [`super::TranscriptMiddleware`].
+    fn on_tui_event(&self, _event: super::TuiLifecycleEvent<'_>, _now_ms: i64) {}
+}
+
+/// Contributes an optional short right-aligned hint to the native composer's top border.
+pub trait TuiEditorHint: Send + Sync {
+    fn id(&self) -> &str;
+    fn hint(&self, env: &super::TuiLayoutEnv<'_>, host: &dyn super::TuiHost) -> Option<String>;
+}
+
+/// Host placement strategy for a [`TuiOverlay`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TuiOverlayPlacement {
+    /// Replaces the composer area in the bottom pane (default).
+    #[default]
+    BottomPane,
+    /// Floating popover anchored above `(anchor_x, anchor_y)` in screen coordinates.
+    Popover {
+        anchor_x: u16,
+        anchor_y: u16,
+        max_width: u16,
+        max_height: u16,
+        dismiss_on_outside_click: bool,
+    },
 }
 
 /// Outcome of handling one key or mouse event inside a [`TuiOverlay`].
@@ -266,6 +317,9 @@ pub trait TuiOverlay: Send + 'static {
     type Output: Send + 'static;
 
     fn title(&self) -> &str;
+    fn placement(&self) -> TuiOverlayPlacement {
+        TuiOverlayPlacement::BottomPane
+    }
     fn desired_height(&self, width: u16, max_height: u16) -> u16;
     fn render(&self, area: Rect, buf: &mut Buffer, host: &dyn super::TuiHost);
     fn handle_key(&mut self, key: TuiKeyEvent) -> TuiOverlayUpdate<Self::Output>;
@@ -292,6 +346,7 @@ pub enum ErasedOverlayUpdate {
 /// Type-erased [`TuiOverlay`] held by the host's generic overlay slot.
 pub trait ErasedTuiOverlay: Send {
     fn title(&self) -> &str;
+    fn placement(&self) -> TuiOverlayPlacement;
     fn desired_height(&self, width: u16, max_height: u16) -> u16;
     fn render(&self, area: Rect, buf: &mut Buffer, host: &dyn super::TuiHost);
     fn handle_key(&mut self, key: TuiKeyEvent) -> ErasedOverlayUpdate;
@@ -333,6 +388,10 @@ impl<O: TuiOverlay> TypedOverlayAdapter<O> {
 impl<O: TuiOverlay> ErasedTuiOverlay for TypedOverlayAdapter<O> {
     fn title(&self) -> &str {
         self.overlay.title()
+    }
+
+    fn placement(&self) -> TuiOverlayPlacement {
+        self.overlay.placement()
     }
 
     fn desired_height(&self, width: u16, max_height: u16) -> u16 {

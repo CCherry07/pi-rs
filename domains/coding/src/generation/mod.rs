@@ -48,8 +48,8 @@ use crate::{Config, read_stored_credential};
 
 use activation::{BaseToolSelectionScopes, PreparedProductActivation, prepare_native_packages};
 use composition::{
-    CodingTidySettingsStore, GenerationComponents, RuntimeBuildInput, RuntimeBuildOutcome,
-    additional_active_tools, prepare_memory,
+    CodingStarlineSettingsStore, CodingTidySettingsStore, GenerationComponents, RuntimeBuildInput,
+    RuntimeBuildOutcome, additional_active_tools, prepare_memory,
 };
 use inventory::{configured_native_plugin_ids, javascript_inventory_labels};
 
@@ -399,9 +399,13 @@ impl SessionGenerationFactory for ProductSessionFactory {
         let tidy_settings: Arc<dyn pi_plugin_tidy::TidySettingsStore> = Arc::new(
             CodingTidySettingsStore::new(self.settings.clone(), settings_context.clone()),
         );
+        let starline_settings: Arc<dyn pi_plugin_starline::StarlineSettingsStore> = Arc::new(
+            CodingStarlineSettingsStore::new(self.settings.clone(), settings_context.clone()),
+        );
         let components = GenerationComponents {
             features: FeaturesPlugin::new(self.settings.clone(), settings_context, config.features),
             tidy_settings,
+            starline_settings,
             workspace_plugin,
             native: &native_plugins,
             javascript: js_phase.generation.as_ref(),

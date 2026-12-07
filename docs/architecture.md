@@ -4859,7 +4859,8 @@ from first-class Rust Ratatui TUI plugins:
   256-color quantization), or `StyleColor::Rgb`.
 - **Opt-in Ratatui TUI Plugin SDK (`pi-plugin`, `features = ["ratatui"]`):** Default-off feature
   backed directly by `ratatui-core` + `ratatui-widgets` (zero `crossterm` or OS terminal I/O;
-  default builds of `pi-plugin`, `pi-runtime`, `pi-plugin-manager`, `pi-plugin-tidy`, `pi`,
+  default builds of `pi-plugin`, `pi-runtime`, `pi-plugin-manager`, `pi-plugin-tidy`,
+  `pi-plugin-starline`, `pi`,
   `pi-coding`, `pi-session`, and `pi-eval` remain 100% `ratatui-core`-free). Plugins implement
   the companion `TuiPlugin` trait alongside `Plugin` without altering any core trait layout or
   vtable, registering composable hooks into an immutable generation-local `TuiRegistry` (stored in
@@ -4872,27 +4873,44 @@ from first-class Rust Ratatui TUI plugins:
   - `MarkdownMiddleware` (`preprocess`, `transform_inline`, `render_code_block`, `decorate_blockquote`),
   - `TuiCopyFilter` (post-processing screen selection copies, e.g. stripping box borders),
   - `TuiRegionWidget` (direct `&mut Buffer` rendering into `Header`, `AboveEditor`, `BelowEditor`,
-    and `Footer` host regions alongside JS `ExtensionSurface`), and
-  - `TuiOverlay` launched asynchronously from slash commands via `TuiOverlayLauncher` into
-    `apps/pi-cli`'s generic `BottomPaneView::PluginOverlay`.
+    and `Footer` host regions alongside JS `ExtensionSurface`, with optional `hover_cursor`,
+    `handle_mouse`, and `on_tui_event` lifecycle hooks; returning `desired_height == 0` for `Footer`
+    falls back cleanly to the stock Pi footer, and the host preserves transient error status rows
+    below active custom `Footer` regions automatically),
+  - `TuiEditorHint` (optional right-aligned composer top-border hint strings merged with native
+    composer hints such as `paste again to expand`), and
+  - `TuiOverlay` launched asynchronously from commands or region interactions via
+    `TuiOverlayLauncher`, declaring `TuiOverlayPlacement::BottomPane` (generic
+    `BottomPaneView::PluginOverlay`) or `TuiOverlayPlacement::Popover` (anchored floating bubble
+    clamped to terminal bounds, rendered above the composer/footer with optional outside-click
+    dismissal + click passthrough).
   - Host services (`TuiHost`) expose host theme tokens, width-aware cached entry/tool rendering,
-    Markdown, unified/split diffs, syntax highlighting, and LaTeX math rendering using `ratatui-core`
-    types exclusively.
-- **Plugin-Owned Optional Settings Ports (ABI 43):** `pi-plugin` stays free of host settings
-  persistence (`PrepareContext` and `CommandContext` carry only domain-neutral `Environment`).
-  Plugins that support persistent preferences (such as `pi-plugin-tidy`'s optional
-  `TidySettingsStore`) define their own domain-neutral port and work purely in memory when no store
-  is injected; Coding attaches a thin host adapter (`CodingTidySettingsStore`) onto
+    Markdown, unified/split diffs, syntax highlighting, LaTeX math rendering, and host-owned UI
+    `extension_statuses()` using `ratatui-core` types exclusively—without duplicating session or
+    domain metrics in `pi-plugin`. `TuiEffect` additionally supports HTTP(S)-only `OpenUrl`,
+    draft-preserving `RunCommand` (allowing plugins to invoke `/model`, `/thinking`, `/tree`, etc.
+    without hardcoding host view enums in `pi-plugin`), and `RequestRepaintAfterMs` timer repaints.
+- **Plugin-Owned State & Optional Settings Ports (ABI 44 / Ratatui ABI 2):** `pi-plugin` stays free
+  of host settings persistence (`PrepareContext` and `CommandContext` carry only domain-neutral
+  `Environment`) and free of Coding/Git/Workspace concepts. ABI 44 exposes domain-neutral
+  `SessionContext::context_budget()` and `SessionContext::pending_messages()` alongside existing
+  `context_usage()` / `entries()` / `header()` / `ModelsContext` capabilities so statusline plugins
+  maintain their own session/model/thinking/compaction/usage state directly through standard
+  `Plugin` lifecycle hooks. Plugins that support persistent preferences (such as `pi-plugin-tidy`'s
+  optional `TidySettingsStore` and `pi-plugin-starline`'s optional `StarlineSettingsStore`) define
+  their own domain-neutral port and work purely in memory when no store is injected; Coding attaches
+  thin host adapters (`CodingTidySettingsStore`, `CodingStarlineSettingsStore`) onto
   `pi-settings::SettingsManager`, enforcing `Global < Project (trusted) < Workspace` boundaries
   without leaking settings concepts into `pi-plugin`.
-- **Native `cdylib` Ratatui Plugins (ABI 43):** External dynamic-library plugins enable
+- **Native `cdylib` Ratatui Plugins (ABI 44 / Ratatui ABI 2):** External dynamic-library plugins enable
   `pi-plugin = { ..., features = ["native", "ratatui"] }` and annotate `impl Plugin` with
-  `#[pi_plugin::native_plugin(ratatui)]`, emitting both `pi_plugin_create_v43` (headless fallback)
-  and `pi_plugin_create_tui_v43` (constructing `(Arc<dyn Plugin>, Arc<dyn TuiPlugin>)` from one
+  `#[pi_plugin::native_plugin(ratatui)]`, emitting both `pi_plugin_create_v44` (headless fallback)
+  and `pi_plugin_create_tui_v44` (constructing `(Arc<dyn Plugin>, Arc<dyn TuiPlugin>)` from one
   shared `Arc<Self>`). `NativePluginDescriptorV1` carries layout-invariant `ratatui_abi_version`
-  and `ratatui_fingerprint` fields verified by `pi-plugin-manager` before resolving the Ratatui
-  constructor; plain native `cdylib` plugins without `ratatui` load cleanly in TUI hosts, and
-  Ratatui `cdylib` plugins load cleanly in headless hosts.
+  (`RATATUI_PLUGIN_ABI_VERSION = 2`) and `ratatui_fingerprint` fields verified by
+  `pi-plugin-manager` before resolving the Ratatui constructor; plain native `cdylib` plugins
+  without `ratatui` load cleanly in TUI hosts, and Ratatui `cdylib` plugins load cleanly in
+  headless hosts.
 - **Composable Presenter middleware chain:** During generation construction, `RegisterContext`
   registers `ToolPresenter` and `MessagePresenter` instances into the frozen `PresentationRegistry`
   (exposed via `PiRuntime::presenters()` and `SessionCatalog::presenters()`). Later-registered
@@ -4908,10 +4926,15 @@ from first-class Rust Ratatui TUI plugins:
   For managed child sessions, `IsolatedSessionHandle::subscribe_progress()` exposes a read-only
   `IsolatedSessionProgressSubscription` backed by weak session handles (`WeakPiSession`) so background
   progress bridges never create shutdown/drop reference cycles.
-- **User display preferences (`pi-settings` & `/settings`):** `presentationDensity`
-  (`comfortable` / `compact`) and `presentationIconSet` (`unicode` / `ascii`) persist in
-  `settings.json`, are editable interactively in `/settings`, invalidate transcript layout caches,
-  and flow through `PresentationPreferences` to both presenters and frontend renderers.
+- **User display & composer preferences (`pi-settings` & `/settings`):** `presentationDensity`
+  (`comfortable` / `compact`), `presentationIconSet` (`unicode` / `ascii`), and
+  `pasteCollapseLines` (`0` = off, `2..=10` custom threshold, default `11` matching Pi's `>10`
+  lines / `>1000` chars rule) persist in `settings.json` and are editable interactively in
+  `/settings`. Native composer paste collapse folds large pastes into Pi-compatible
+  `[paste #N +L lines]` / `[paste #N C chars]` placeholders (skipping path-like single-line
+  pastes), arms re-paste in-place expansion with a top-border `paste again to expand` hint, and
+  expands all placeholders on submit, follow-up, external editor (`Ctrl+G`), dequeue, and history
+  navigation.
 - **Plugin-first ownership & thin `apps/pi-cli` shell:** `pi-plugin-subagents` owns its
   `SubagentPresenter` and child progress observation. All nine built-in coding tool plugins and
   feature tool plugins own their own `ToolPresenter` implementations (aggregated in
@@ -4934,6 +4957,26 @@ from first-class Rust Ratatui TUI plugins:
   `TuiSpot`s (OSC 22 pointer), full-buffer `TuiCopyFilter`, `/tidy turn [number|last]`, scoped
   `/tidy [global|project] ...` subcommands with smart project-override default resolution, and the
   live-preview 29-setting `/tidy` / `/tidy settings` `TuiOverlay` with inline `Tab` scope switching.
+- **Self-contained Starline plugin (`plugins/features/pi-plugin-starline`):** First-party Ratatui
+  plugin unconditionally registered in `pi-coding` alongside `pi-plugin-tidy` (default
+  `enabled: false` in `settings.json -> "starline"`, with read-only fallback merging legacy
+  `<agent_dir>/starline.json` underneath `settings.json`; toggled via `/starline on|off` or
+  `/starline` interactive settings overlay, with zero Starline code in `apps/pi-cli`). Under
+  default features (`#![forbid(unsafe_code)]`, zero `ratatui-core`), it owns config decoding,
+  `StarlineSettingsStore`, self-contained session/model/thinking/compaction/usage/TPS state
+  tracking via standard `Plugin` lifecycle hooks (`session_start`, `model_select`,
+  `thinking_level_select`, `session_info_changed`, `session_*compact*`, `session_tree`,
+  `agent_start`, `message_end`, `tool_execution_end`, `agent_settled`), fast `.git/HEAD` +
+  debounced non-blocking Git/runtime background probes, and `/starline` commands. Under
+  `features = ["ratatui"]`, `StarlinePlugin` implements `TuiPlugin` on the same shared `Arc<Self>`
+  to render a Starship-style clickable pill `Footer` (`model`, `thinking`, `cwd`, `git`, `runtime`,
+  `context`, `cost`, `queue`, `subagents`, `tps`, `tree`, `session`, `duration`,
+  `extension_statuses`) with OSC 22 hover pointers, `TuiEffect::RunCommand` navigation, anchored
+  `TuiOverlayPlacement::Popover` detail cards (`context` breakdown via
+  `SessionContext::context_budget()`, `git` working-tree status, `queue` via
+  `SessionContext::pending_messages()`, `subagents`, `tps` throughput history), optional
+  `TuiEditorHint`, and a live-preview `/starline` settings overlay; JS `ExtensionSurface` custom
+  footers still take precedence when a legacy JS footer extension is active.
 - **JavaScript Presentation IR middleware bridge (`UiSurfaceSnapshot` / `UiSurfaceFrame`):**
   JS extensions can register declarative presenters via `pi.registerToolPresenter({ matches, present })`,
   `pi.registerMessagePresenter({ matches, present })`, or an inline `present` callback on

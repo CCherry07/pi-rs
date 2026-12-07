@@ -277,7 +277,7 @@ fn wait_agent_resolves_target_roles_and_renders_collapsible_markdown_report() {
         "report Markdown heading should render behind vertical rail:\n{collapsed_screen}"
     );
     assert!(
-        collapsed_screen.contains("│  - Finding 1: verified isolated.rs line 1"),
+        collapsed_screen.contains("│  • Finding 1: verified isolated.rs line 1"),
         "inline code backticks should be formatted by Markdown behind rail:\n{collapsed_screen}"
     );
     assert!(

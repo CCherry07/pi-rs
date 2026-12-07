@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -8,6 +9,11 @@ use ratatui_textarea::{
 };
 use unicode_width::UnicodeWidthChar;
 
+/// Default Pi-compatible paste collapse character threshold for single-line pastes.
+const PASTE_COLLAPSE_CHAR_THRESHOLD: usize = 1000;
+/// Top-border hint displayed while re-pasting the same text will expand a collapsed placeholder.
+pub(in crate::tui) const PASTE_EXPAND_HINT: &str = "paste again to expand";
+
 #[derive(Debug)]
 pub(in crate::tui) struct ComposerInput {
     pub(in crate::tui) editor: TextArea<'static>,
@@ -15,6 +21,9 @@ pub(in crate::tui) struct ComposerInput {
     cached_text: RefCell<Option<Arc<str>>>,
     cached_rows: Cell<Option<(u16, usize)>>,
     cached_has_non_ascii: Cell<Option<bool>>,
+    pastes: HashMap<u32, String>,
+    paste_counter: u32,
+    armed_paste: Option<(u32, String)>,
 }
 
 impl Clone for ComposerInput {
@@ -25,6 +34,9 @@ impl Clone for ComposerInput {
             cached_text: RefCell::new(self.cached_text.borrow().clone()),
             cached_rows: Cell::new(self.cached_rows.get()),
             cached_has_non_ascii: Cell::new(self.cached_has_non_ascii.get()),
+            pastes: self.pastes.clone(),
+            paste_counter: self.paste_counter,
+            armed_paste: self.armed_paste.clone(),
         }
     }
 }
@@ -49,6 +61,9 @@ impl ComposerInput {
             cached_text: RefCell::new(Some(Arc::from(text))),
             cached_rows: Cell::new(None),
             cached_has_non_ascii: Cell::new(Some(!text.is_ascii())),
+            pastes: HashMap::new(),
+            paste_counter: 0,
+            armed_paste: None,
         }
     }
 
@@ -92,6 +107,102 @@ impl ComposerInput {
 
     pub(in crate::tui) fn text(&self) -> String {
         self.text_arc().to_string()
+    }
+
+    /// Returns the draft text with any active `[paste #N ...]` placeholders expanded back to
+    /// their original pasted contents in a single pass.
+    pub(in crate::tui) fn expand_text(&self) -> String {
+        if self.pastes.is_empty() {
+            return self.text();
+        }
+        let raw = self.text_arc();
+        expand_paste_markers(&raw, &self.pastes)
+    }
+
+    /// Hint shown on the top composer border when re-pasting the same text will expand the most
+    /// recently collapsed paste placeholder in place.
+    pub(in crate::tui) fn paste_expand_hint(&self) -> Option<&'static str> {
+        let (id, _) = self.armed_paste.as_ref()?;
+        self.pastes.contains_key(id).then_some(PASTE_EXPAND_HINT)
+    }
+
+    /// Pastes text into the composer, collapsing large pastes into `[paste #N +L lines]` or
+    /// `[paste #N C chars]` placeholders when `collapse_lines > 0`.
+    ///
+    /// Re-pasting the exact same text immediately after collapsing expands the armed placeholder
+    /// in place.
+    pub(in crate::tui) fn paste_text(&mut self, text: &str, collapse_lines: u8) {
+        let cleaned = clean_pasted_text(text);
+        if cleaned.is_empty() {
+            return;
+        }
+        if let Some((armed_id, armed_content)) = self.armed_paste.clone()
+            && armed_content == cleaned
+            && self.pastes.get(&armed_id) == Some(&armed_content)
+            && self.expand_armed_paste(armed_id, &armed_content)
+        {
+            return;
+        }
+        self.armed_paste = None;
+        if should_collapse_paste(&cleaned, collapse_lines) {
+            self.paste_counter = self.paste_counter.saturating_add(1);
+            let id = self.paste_counter;
+            let marker = format_paste_marker(id, &cleaned);
+            self.pastes.insert(id, cleaned.clone());
+            self.armed_paste = Some((id, cleaned));
+            self.editor.insert_str(&marker);
+            self.mark_dirty();
+        } else {
+            self.editor.insert_str(&cleaned);
+            self.mark_dirty();
+        }
+    }
+
+    fn expand_armed_paste(&mut self, id: u32, content: &str) -> bool {
+        let raw = self.text();
+        let Some((start, end)) = find_paste_marker_span(&raw, id) else {
+            self.armed_paste = None;
+            return false;
+        };
+        let mut expanded = String::with_capacity(raw.len() - (end - start) + content.len());
+        expanded.push_str(&raw[..start]);
+        expanded.push_str(content);
+        expanded.push_str(&raw[end..]);
+
+        let cursor_prefix = &expanded[..start + content.len()];
+        let cursor_row = cursor_prefix.bytes().filter(|&b| b == b'\n').count();
+        let cursor_col = cursor_prefix
+            .rsplit('\n')
+            .next()
+            .map_or(0, |tail| tail.chars().count());
+
+        let lines = expanded.split('\n').map(str::to_owned).collect::<Vec<_>>();
+        let mut editor = TextArea::new(lines);
+        editor.set_cursor_line_style(Style::default());
+        editor.set_wrap_mode(WrapMode::WordOrGlyph);
+        editor.move_cursor(CursorMove::Jump(
+            u16::try_from(cursor_row).unwrap_or(u16::MAX),
+            u16::try_from(cursor_col).unwrap_or(u16::MAX),
+        ));
+        self.editor = editor;
+        self.pastes.remove(&id);
+        self.armed_paste = None;
+        self.mark_dirty();
+        true
+    }
+
+    fn prune_stale_pastes(&mut self) {
+        if self.pastes.is_empty() {
+            return;
+        }
+        let raw = self.text_arc();
+        let active = collect_paste_marker_ids(&raw);
+        self.pastes.retain(|id, _| active.contains(id));
+        if let Some((armed_id, _)) = &self.armed_paste
+            && !self.pastes.contains_key(armed_id)
+        {
+            self.armed_paste = None;
+        }
     }
 
     /// First non-whitespace character in the draft without joining lines.
@@ -181,8 +292,8 @@ impl ComposerInput {
         self.revision = next_rev;
     }
 
-    pub(in crate::tui) fn take_text(&mut self) -> String {
-        let text = self.text();
+    pub(in crate::tui) fn take_expanded_text(&mut self) -> String {
+        let text = self.expand_text();
         self.clear();
         text
     }
@@ -198,6 +309,7 @@ impl ComposerInput {
     }
 
     pub(in crate::tui) fn insert_newline(&mut self) {
+        self.armed_paste = None;
         self.editor.insert_newline();
         self.mark_dirty();
     }
@@ -223,9 +335,11 @@ impl ComposerInput {
     }
 
     pub(in crate::tui) fn delete_char_before_cursor(&mut self) -> bool {
+        self.armed_paste = None;
         let changed = self.editor.delete_char();
         if changed {
             self.mark_dirty();
+            self.prune_stale_pastes();
         }
         changed
     }
@@ -235,11 +349,13 @@ impl ComposerInput {
         if s.is_empty() {
             return;
         }
+        self.armed_paste = None;
         self.editor.insert_str(s);
         self.mark_dirty();
     }
 
     pub(in crate::tui) fn handle_key(&mut self, key: KeyEvent) -> bool {
+        self.armed_paste = None;
         let modified = match (key.code, key.modifiers) {
             (KeyCode::Char('u'), KeyModifiers::CONTROL) => self.editor.delete_line_by_head(),
             (KeyCode::Char('-' | '_'), KeyModifiers::CONTROL) => self.editor.undo(),
@@ -253,6 +369,7 @@ impl ComposerInput {
         };
         if modified {
             self.mark_dirty();
+            self.prune_stale_pastes();
         }
         modified
     }
@@ -328,4 +445,125 @@ fn textarea_input(event: KeyEvent) -> TextAreaInput {
         alt: event.modifiers.contains(KeyModifiers::ALT),
         shift: event.modifiers.contains(KeyModifiers::SHIFT),
     }
+}
+
+fn clean_pasted_text(raw: &str) -> String {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    normalized
+        .chars()
+        .filter(|&ch| ch == '\n' || ch == '\t' || !ch.is_control())
+        .collect()
+}
+
+fn should_collapse_paste(cleaned: &str, collapse_lines: u8) -> bool {
+    if collapse_lines == 0 {
+        return false;
+    }
+    let line_count = cleaned.split('\n').count();
+    if line_count == 1
+        && matches!(cleaned.as_bytes().first(), Some(b'/' | b'~' | b'.'))
+        && cleaned.chars().count() <= PASTE_COLLAPSE_CHAR_THRESHOLD
+    {
+        return false;
+    }
+    let min_lines = usize::from(collapse_lines.clamp(2, 11));
+    line_count >= min_lines || cleaned.chars().count() > PASTE_COLLAPSE_CHAR_THRESHOLD
+}
+
+fn format_paste_marker(id: u32, cleaned: &str) -> String {
+    let line_count = cleaned.split('\n').count();
+    if line_count > 1 {
+        format!("[paste #{id} +{line_count} lines]")
+    } else {
+        format!("[paste #{id} {} chars]", cleaned.chars().count())
+    }
+}
+
+/// Parses a single `[paste #N]`, `[paste #N +L lines]`, or `[paste #N C chars]` marker
+/// starting at byte 0 of `slice`, returning `(id, byte_len)`.
+fn parse_paste_marker_at(slice: &str) -> Option<(u32, usize)> {
+    const PREFIX: &str = "[paste #";
+    let rest = slice.strip_prefix(PREFIX)?;
+    let id_digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if id_digits == 0 {
+        return None;
+    }
+    let id: u32 = rest[..id_digits].parse().ok()?;
+    let after_id = &rest[id_digits..];
+    if after_id.starts_with(']') {
+        return Some((id, PREFIX.len() + id_digits + 1));
+    }
+    let suffix = after_id.strip_prefix(' ')?;
+    if let Some(lines_part) = suffix.strip_prefix('+') {
+        let count_digits = lines_part.bytes().take_while(u8::is_ascii_digit).count();
+        if count_digits > 0 && lines_part[count_digits..].starts_with(" lines]") {
+            return Some((
+                id,
+                PREFIX.len() + id_digits + 1 + 1 + count_digits + " lines]".len(),
+            ));
+        }
+    } else {
+        let count_digits = suffix.bytes().take_while(u8::is_ascii_digit).count();
+        if count_digits > 0 && suffix[count_digits..].starts_with(" chars]") {
+            return Some((
+                id,
+                PREFIX.len() + id_digits + 1 + count_digits + " chars]".len(),
+            ));
+        }
+    }
+    None
+}
+
+fn find_paste_marker_span(text: &str, target_id: u32) -> Option<(usize, usize)> {
+    let mut offset = 0;
+    while let Some(rel) = text[offset..].find("[paste #") {
+        let start = offset + rel;
+        if let Some((id, len)) = parse_paste_marker_at(&text[start..]) {
+            if id == target_id {
+                return Some((start, start + len));
+            }
+            offset = start + len;
+        } else {
+            offset = start + 1;
+        }
+    }
+    None
+}
+
+fn collect_paste_marker_ids(text: &str) -> HashSet<u32> {
+    let mut ids = HashSet::new();
+    let mut offset = 0;
+    while let Some(rel) = text[offset..].find("[paste #") {
+        let start = offset + rel;
+        if let Some((id, len)) = parse_paste_marker_at(&text[start..]) {
+            ids.insert(id);
+            offset = start + len;
+        } else {
+            offset = start + 1;
+        }
+    }
+    ids
+}
+
+fn expand_paste_markers(text: &str, pastes: &HashMap<u32, String>) -> String {
+    if !text.contains("[paste #") {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    while let Some(rel) = text[cursor..].find("[paste #") {
+        let start = cursor + rel;
+        out.push_str(&text[cursor..start]);
+        if let Some((id, len)) = parse_paste_marker_at(&text[start..])
+            && let Some(content) = pastes.get(&id)
+        {
+            out.push_str(content);
+            cursor = start + len;
+        } else {
+            out.push('[');
+            cursor = start + 1;
+        }
+    }
+    out.push_str(&text[cursor..]);
+    out
 }
