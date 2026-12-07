@@ -10,8 +10,8 @@ use crate::{
     MarkdownSettings, MermaidModeSetting, PackageSource, PresentationDensitySetting,
     PresentationIconSetSetting, ProviderRetrySettings, QueueModeSetting, QuietStartupSetting,
     RetrySettings, SettingsDiagnostic, SettingsDiagnosticKind, SettingsError, SettingsScope,
-    SettingsValues, TerminalSettings, ThinkingBudgetsSettings, ThinkingLevelSetting, TidySettings,
-    TidyStyleSetting, TransportSetting, TreeFilterModeSetting, TuiModeSetting,
+    SettingsValues, TerminalSettings, ThinkingBudgetsSettings, ThinkingLevelSetting,
+    TransportSetting, TreeFilterModeSetting, TuiModeSetting,
 };
 
 pub(crate) fn read(path: &Path) -> Result<Map<String, Value>, SettingsError> {
@@ -66,7 +66,6 @@ pub(crate) fn decode_values(
     SettingsValues {
         features: decode_features(document, origin, diagnostics),
         codemode: decode_codemode(document, origin, diagnostics),
-        tidy: decode_tidy(document, origin, diagnostics),
         default_provider: optional_string(document, "defaultProvider", origin, diagnostics),
         default_model: optional_string(document, "defaultModel", origin, diagnostics),
         model_thinking_levels: optional_object(
@@ -346,51 +345,6 @@ fn decode_features(
             .unwrap_or(defaults.prompt_templates),
         session_transfer: optional_bool(object, "sessionTransfer", origin, diagnostics)
             .unwrap_or(defaults.session_transfer),
-        tidy: optional_bool(object, "tidy", origin, diagnostics).unwrap_or(defaults.tidy),
-    }
-}
-
-fn decode_tidy(
-    document: &Map<String, Value>,
-    origin: Option<(SettingsScope, &Path)>,
-    diagnostics: &mut Vec<SettingsDiagnostic>,
-) -> TidySettings {
-    let defaults = TidySettings::default();
-    let object = optional_object(document, "tidy", origin, diagnostics)
-        .or_else(|| optional_object(document, "toolbox", origin, diagnostics));
-    let Some(object) = object else {
-        return defaults;
-    };
-    TidySettings {
-        style: optional_enum(
-            object,
-            "style",
-            origin,
-            diagnostics,
-            TidyStyleSetting::parse_setting,
-        )
-        .unwrap_or(defaults.style),
-        icons: optional_bool(object, "icons", origin, diagnostics).unwrap_or(defaults.icons),
-        group_tools: optional_bool(object, "groupTools", origin, diagnostics)
-            .unwrap_or(defaults.group_tools),
-        always_show_tools: optional_string_list(object, "alwaysShowTools", origin, diagnostics)
-            .unwrap_or(defaults.always_show_tools),
-        highlight_bash: optional_bool(object, "highlightBash", origin, diagnostics)
-            .unwrap_or(defaults.highlight_bash),
-        bash_result_lines: optional_u64(object, "bashResultLines", origin, diagnostics)
-            .map(|value| usize::try_from(value).unwrap_or(usize::MAX).clamp(1, 50))
-            .unwrap_or(defaults.bash_result_lines),
-        write_preview_lines: optional_u64(object, "writePreviewLines", origin, diagnostics)
-            .map(|value| usize::try_from(value).unwrap_or(usize::MAX).clamp(1, 50))
-            .unwrap_or(defaults.write_preview_lines),
-        render_markdown_read: optional_bool(object, "renderMarkdownRead", origin, diagnostics)
-            .unwrap_or(defaults.render_markdown_read),
-        show_duration: optional_bool(object, "showDuration", origin, diagnostics)
-            .unwrap_or(defaults.show_duration),
-        frame_messages: optional_bool(object, "frameMessages", origin, diagnostics)
-            .unwrap_or(defaults.frame_messages),
-        clean_copy: optional_bool(object, "cleanCopy", origin, diagnostics)
-            .unwrap_or(defaults.clean_copy),
     }
 }
 

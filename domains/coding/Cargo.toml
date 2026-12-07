@@ -6,6 +6,15 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+default = []
+ratatui = [
+  "pi-plugin/ratatui",
+  "pi-plugin-manager/ratatui",
+  "pi-runtime/ratatui",
+  "pi-plugin-tidy/ratatui",
+]
+
 [dependencies]
 async-trait.workspace = true
 fs2 = "0.4.3"
@@ -36,6 +45,7 @@ pi-plugin-tidy.workspace = true
 pi-plugin-tool-search.workspace = true
 pi-plugin-workspace.workspace = true
 pi-plugin-write.workspace = true
+pi-runtime.workspace = true
 pi-settings.workspace = true
 pi-shell.workspace = true
 pi-telemetry.workspace = true

@@ -1955,3 +1955,181 @@ fn phase6_markdown_renders_latex_math_mermaid_modes_and_tool_images() {
     );
     assert!(login_screen.contains("───"), "{login_screen}");
 }
+
+#[test]
+fn scroll_up_clamps_to_max_scroll_after_draw_so_scroll_down_responds_immediately() {
+    let mut app = demo_app();
+    app.show_startup_header = false;
+    app.scroll_input = ScrollInputNormalizer::with_events_per_tick(1);
+    app.transcript = (0..40)
+        .map(|i| TranscriptItem::User(format!("Turn {i}: line content")))
+        .collect();
+
+    let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+    let palette = UiPalette::from_background(Some(RgbColor::new(18, 18, 24)));
+    let completed = terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
+    let surface = ScreenTextSurface::capture(completed.buffer);
+    let max_scroll = app
+        .last_transcript_max_scroll
+        .get()
+        .expect("draw populates max_scroll");
+    assert!(max_scroll > MOUSE_SCROLL_LINES_PER_TICK);
+
+    let mut clipboard = RecordingClipboard::default();
+    for _ in 0..500 {
+        handle_mouse_event(
+            MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: 10,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut app,
+            &surface,
+            &mut clipboard,
+        );
+    }
+    assert_eq!(app.scroll_from_bottom, max_scroll);
+
+    // Extra trackpad inertia ticks past the top are no-ops once the scrollbar is visible.
+    assert!(!handle_mouse_event(
+        MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 10,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut app,
+        &surface,
+        &mut clipboard,
+    ));
+
+    // Reversing direction scrolls down on the very first tick with zero overshoot lag.
+    assert!(handle_mouse_event(
+        MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 10,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut app,
+        &surface,
+        &mut clipboard,
+    ));
+    assert_eq!(
+        app.scroll_from_bottom,
+        max_scroll.saturating_sub(MOUSE_SCROLL_LINES_PER_TICK)
+    );
+}
+
+#[test]
+fn long_single_block_scroll_renders_exact_visible_rows_for_prewrapped_and_unwrapped_lines() {
+    let dump =
+        |buf: &ratatui::buffer::Buffer| ScreenTextSurface::capture(buf).plain_rows().join("\n");
+
+    // 1. Pre-wrapped single block (fast visible-slice path: wrapped_row_starts == None).
+    let mut app = demo_app();
+    app.show_startup_header = false;
+    app.ui_settings.fullscreen_scrollbar = pi_settings::FullscreenScrollbarSetting::Hidden;
+    let body = (0..600)
+        .map(|i| format!("row-{i:04}-payload"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    app.transcript = vec![TranscriptItem::User(body)];
+
+    let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+    let palette = UiPalette::from_background(Some(RgbColor::new(18, 18, 24)));
+    terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
+    let max_scroll = app.last_transcript_max_scroll.get().expect("max scroll");
+    assert!(max_scroll > 500);
+
+    // At bottom, final line is visible.
+    let bottom = dump(terminal.backend().buffer());
+    assert!(bottom.contains("row-0599-payload"), "{bottom}");
+    assert!(!bottom.contains("row-0000-payload"), "{bottom}");
+
+    // Scrolled to middle, mid lines are visible.
+    app.scroll_from_bottom = 300;
+    terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
+    let middle = dump(terminal.backend().buffer());
+    assert!(middle.contains("row-0295-payload"), "{middle}");
+
+    // Scrolled to top, first line is visible.
+    app.scroll_from_bottom = max_scroll;
+    terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
+    let top = dump(terminal.backend().buffer());
+    assert!(top.contains("row-0000-payload"), "{top}");
+
+    // 2. Unwrapped long lines via middleware (slow wrapped_row_starts binary-search path).
+    use pi_plugin::PluginId;
+    use pi_plugin::ratatui::{
+        NextTranscriptLayout, RenderedBlock, RenderedView, TranscriptEntry, TranscriptLayout,
+        TranscriptMiddleware, TuiHost, TuiLayoutEnv, TuiPlugin, TuiRegisterContext,
+        TuiRegistryBuilder,
+    };
+    use ratatui::text::Line;
+
+    struct LongUnwrappedMiddleware;
+    impl TranscriptMiddleware for LongUnwrappedMiddleware {
+        fn layout(
+            &self,
+            _entries: &[TranscriptEntry],
+            _env: &TuiLayoutEnv<'_>,
+            _host: &dyn TuiHost,
+            _next: NextTranscriptLayout<'_>,
+        ) -> TranscriptLayout {
+            let lines = (0..120)
+                .map(|i| {
+                    Line::from(format!(
+                        "wide-{i:03}: {} END-{i:03}",
+                        "abcdefghij ".repeat(10)
+                    ))
+                })
+                .collect();
+            TranscriptLayout {
+                blocks: vec![RenderedBlock::from_view(
+                    None,
+                    RenderedView::from_lines(lines),
+                )],
+                next_repaint_in_ms: None,
+            }
+        }
+    }
+    struct LongUnwrappedPlugin;
+    impl TuiPlugin for LongUnwrappedPlugin {
+        fn register_tui(&self, ctx: &mut TuiRegisterContext<'_>) -> pi_plugin::Result<()> {
+            ctx.register_transcript_middleware(Arc::new(LongUnwrappedMiddleware));
+            Ok(())
+        }
+    }
+
+    let mut builder = TuiRegistryBuilder::new();
+    builder
+        .register_plugin(
+            PluginId::new("test.long-unwrapped"),
+            &LongUnwrappedPlugin,
+            pi_plugin::ratatui::TuiOverlayLauncher::unavailable(),
+        )
+        .unwrap();
+    app.tui_registry = Arc::new(builder.freeze());
+    app.scroll_from_bottom = 0;
+
+    terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
+    let wrapped_max = app.last_transcript_max_scroll.get().expect("wrapped max");
+    assert!(wrapped_max > 200);
+    let wrapped_bottom = dump(terminal.backend().buffer());
+    assert!(wrapped_bottom.contains("END-119"), "{wrapped_bottom}");
+
+    app.scroll_from_bottom = wrapped_max;
+    terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
+    let wrapped_top = dump(terminal.backend().buffer());
+    assert!(wrapped_top.contains("wide-000:"), "{wrapped_top}");
+
+    app.scroll_from_bottom = wrapped_max / 2;
+    terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
+    let wrapped_mid = dump(terminal.backend().buffer());
+    assert!(
+        wrapped_mid.contains("wide-0") || wrapped_mid.contains("END-0"),
+        "{wrapped_mid}"
+    );
+}

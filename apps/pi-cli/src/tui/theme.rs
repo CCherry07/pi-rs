@@ -333,6 +333,10 @@ impl FgToken {
     const fn index(self) -> usize {
         self as usize
     }
+
+    pub(crate) fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|token| token.key() == key)
+    }
 }
 
 #[allow(clippy::enum_variant_names)]
@@ -379,6 +383,10 @@ impl BgToken {
 
     const fn index(self) -> usize {
         self as usize
+    }
+
+    pub(crate) fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|token| token.key() == key)
     }
 }
 
@@ -771,6 +779,36 @@ impl Theme {
         self.slots.get(key).copied()
     }
 
+    /// Resolves a configured color string (`#rgb`, `#rrggbb`, any theme token name, or theme slot)
+    /// into a Ratatui foreground [`Style`], quantizing to 256 colors when needed.
+    pub(crate) fn resolve_color_name(&self, name: &str, fallback: FgToken) -> Style {
+        let trimmed = name.trim();
+        if let Some((r, g, b)) = pi_plugin::ratatui::parse_hex_rgb(trimmed) {
+            return Style::default().fg(self.rgb_color(r, g, b));
+        }
+        if let Some(&slot_color) = self.slots.get(trimmed) {
+            return Style::default().fg(slot_color);
+        }
+        if let Some(token) = FgToken::from_key(trimmed) {
+            return self.fg(token);
+        }
+        self.fg(fallback)
+    }
+
+    /// Returns a Ratatui [`Color`] from an `(r, g, b)` triple, honoring 256-color quantization.
+    pub(crate) fn rgb_color(&self, r: u8, g: u8, b: u8) -> Color {
+        if self.quantized {
+            Color::Indexed(quantize_rgb_to_256(r, g, b))
+        } else {
+            Color::Rgb(r, g, b)
+        }
+    }
+
+    /// Extracts an approximate `(r, g, b)` triple for a resolved foreground token (for diff tint blending).
+    pub(crate) fn fg_token_rgb(&self, token: FgToken) -> Option<(u8, u8, u8)> {
+        self.fg_color(token).and_then(color_to_rgb)
+    }
+
     pub(crate) fn resolve_style_color(
         &self,
         color: &pi_plugin::StyleColor,
@@ -785,19 +823,29 @@ impl Theme {
                 }
             }
             pi_plugin::StyleColor::Slot { key, fallback } => {
-                self.slots.get(key.as_ref()).copied().or_else(|| {
-                    if is_bg {
-                        self.resolve_semantic_bg(*fallback)
-                    } else {
-                        self.fg_color(semantic_to_fg_token(*fallback))
+                let raw = key.as_ref().trim();
+                if let Some((r, g, b)) = pi_plugin::ratatui::parse_hex_rgb(raw) {
+                    return Some(self.rgb_color(r, g, b));
+                }
+                if let Some(&slot_color) = self.slots.get(raw) {
+                    return Some(slot_color);
+                }
+                if is_bg {
+                    if let Some(bg_tok) = BgToken::ALL.iter().copied().find(|t| t.key() == raw) {
+                        return self.bg_color(bg_tok);
                     }
-                })
+                    if let Some(fg_tok) = FgToken::from_key(raw) {
+                        return self.fg_color(fg_tok);
+                    }
+                    self.resolve_semantic_bg(*fallback)
+                } else {
+                    if let Some(fg_tok) = FgToken::from_key(raw) {
+                        return self.fg_color(fg_tok);
+                    }
+                    self.fg_color(semantic_to_fg_token(*fallback))
+                }
             }
-            pi_plugin::StyleColor::Rgb { r, g, b } => Some(if self.quantized {
-                Color::Indexed(quantize_rgb_to_256(*r, *g, *b))
-            } else {
-                Color::Rgb(*r, *g, *b)
-            }),
+            pi_plugin::StyleColor::Rgb { r, g, b } => Some(self.rgb_color(*r, *g, *b)),
         }
     }
 
@@ -805,17 +853,20 @@ impl Theme {
         match color {
             pi_plugin::StyleColor::Semantic { color: sem } => self.fg(semantic_to_fg_token(*sem)),
             pi_plugin::StyleColor::Slot { key, fallback } => {
-                if let Some(&slot_color) = self.slots.get(key.as_ref()) {
+                let raw = key.as_ref().trim();
+                if let Some((r, g, b)) = pi_plugin::ratatui::parse_hex_rgb(raw) {
+                    Style::default().fg(self.rgb_color(r, g, b))
+                } else if let Some(&slot_color) = self.slots.get(raw) {
                     Style::default().fg(slot_color)
+                } else if let Some(fg_tok) = FgToken::from_key(raw) {
+                    self.fg(fg_tok)
                 } else {
                     self.fg(semantic_to_fg_token(*fallback))
                 }
             }
-            pi_plugin::StyleColor::Rgb { r, g, b } => Style::default().fg(if self.quantized {
-                Color::Indexed(quantize_rgb_to_256(*r, *g, *b))
-            } else {
-                Color::Rgb(*r, *g, *b)
-            }),
+            pi_plugin::StyleColor::Rgb { r, g, b } => {
+                Style::default().fg(self.rgb_color(*r, *g, *b))
+            }
         }
     }
 
@@ -850,6 +901,7 @@ impl Theme {
 
     fn resolve_semantic_bg(&self, color: pi_plugin::SemanticColor) -> Option<Color> {
         match color {
+            pi_plugin::SemanticColor::SelectedBg => self.bg_color(BgToken::SelectedBg),
             pi_plugin::SemanticColor::ToolPendingBg => self.bg_color(BgToken::ToolPendingBg),
             pi_plugin::SemanticColor::ToolSuccessBg => self.bg_color(BgToken::ToolSuccessBg),
             pi_plugin::SemanticColor::ToolErrorBg => self.bg_color(BgToken::ToolErrorBg),
@@ -859,9 +911,56 @@ impl Theme {
     }
 }
 
+pub(crate) fn color_to_rgb(color: Color) -> Option<(u8, u8, u8)> {
+    match color {
+        Color::Rgb(r, g, b) => Some((r, g, b)),
+        Color::Indexed(idx) => Some(xterm256_to_rgb(idx)),
+        _ => None,
+    }
+}
+
+fn xterm256_to_rgb(idx: u8) -> (u8, u8, u8) {
+    const ANSI16: [(u8, u8, u8); 16] = [
+        (0, 0, 0),
+        (128, 0, 0),
+        (0, 128, 0),
+        (128, 128, 0),
+        (0, 0, 128),
+        (128, 0, 128),
+        (0, 128, 128),
+        (192, 192, 192),
+        (128, 128, 128),
+        (255, 0, 0),
+        (0, 255, 0),
+        (255, 255, 0),
+        (0, 0, 255),
+        (255, 0, 255),
+        (0, 255, 255),
+        (255, 255, 255),
+    ];
+    const CUBE: [u8; 6] = [0, 95, 135, 175, 215, 255];
+    if idx < 16 {
+        ANSI16[usize::from(idx)]
+    } else if idx < 232 {
+        let n = idx - 16;
+        let r = n / 36;
+        let g = (n % 36) / 6;
+        let b = n % 6;
+        (
+            CUBE[usize::from(r)],
+            CUBE[usize::from(g)],
+            CUBE[usize::from(b)],
+        )
+    } else {
+        let level = 8 + (idx - 232) * 10;
+        (level, level, level)
+    }
+}
+
 fn semantic_to_fg_token(color: pi_plugin::SemanticColor) -> FgToken {
     match color {
         pi_plugin::SemanticColor::Text
+        | pi_plugin::SemanticColor::SelectedBg
         | pi_plugin::SemanticColor::ToolPendingBg
         | pi_plugin::SemanticColor::ToolSuccessBg
         | pi_plugin::SemanticColor::ToolErrorBg
@@ -881,6 +980,26 @@ fn semantic_to_fg_token(color: pi_plugin::SemanticColor) -> FgToken {
         pi_plugin::SemanticColor::ToolOutput => FgToken::ToolOutput,
         pi_plugin::SemanticColor::CustomMessageLabel => FgToken::CustomMessageLabel,
         pi_plugin::SemanticColor::CustomMessageText => FgToken::CustomMessageText,
+        pi_plugin::SemanticColor::BashMode => FgToken::BashMode,
+        pi_plugin::SemanticColor::MdHeading => FgToken::MdHeading,
+        pi_plugin::SemanticColor::MdLink => FgToken::MdLink,
+        pi_plugin::SemanticColor::MdLinkUrl => FgToken::MdLinkUrl,
+        pi_plugin::SemanticColor::MdCode => FgToken::MdCode,
+        pi_plugin::SemanticColor::MdCodeBlock => FgToken::MdCodeBlock,
+        pi_plugin::SemanticColor::MdQuote => FgToken::MdQuote,
+        pi_plugin::SemanticColor::MdListBullet => FgToken::MdListBullet,
+        pi_plugin::SemanticColor::ToolDiffAdded => FgToken::ToolDiffAdded,
+        pi_plugin::SemanticColor::ToolDiffRemoved => FgToken::ToolDiffRemoved,
+        pi_plugin::SemanticColor::ToolDiffContext => FgToken::ToolDiffContext,
+        pi_plugin::SemanticColor::SyntaxComment => FgToken::SyntaxComment,
+        pi_plugin::SemanticColor::SyntaxKeyword => FgToken::SyntaxKeyword,
+        pi_plugin::SemanticColor::SyntaxFunction => FgToken::SyntaxFunction,
+        pi_plugin::SemanticColor::SyntaxVariable => FgToken::SyntaxVariable,
+        pi_plugin::SemanticColor::SyntaxString => FgToken::SyntaxString,
+        pi_plugin::SemanticColor::SyntaxNumber => FgToken::SyntaxNumber,
+        pi_plugin::SemanticColor::SyntaxType => FgToken::SyntaxType,
+        pi_plugin::SemanticColor::SyntaxOperator => FgToken::SyntaxOperator,
+        pi_plugin::SemanticColor::SyntaxPunctuation => FgToken::SyntaxPunctuation,
     }
 }
 

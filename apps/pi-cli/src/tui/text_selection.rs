@@ -157,21 +157,50 @@ impl ScreenSelection {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct SurfaceCell {
-    symbol: String,
-    width: u16,
+enum CellSymbol {
+    Inline { bytes: [u8; 8], len: u8 },
+    Heap(Box<str>),
 }
 
-impl Default for SurfaceCell {
-    fn default() -> Self {
-        Self {
-            symbol: " ".to_string(),
-            width: 1,
+impl CellSymbol {
+    const EMPTY: Self = Self::Inline {
+        bytes: [0; 8],
+        len: 0,
+    };
+
+    #[inline]
+    fn from_str(text: &str) -> Self {
+        let raw = text.as_bytes();
+        if raw.len() <= 8 {
+            let mut bytes = [0u8; 8];
+            bytes[..raw.len()].copy_from_slice(raw);
+            Self::Inline {
+                bytes,
+                len: raw.len() as u8,
+            }
+        } else {
+            Self::Heap(text.into())
+        }
+    }
+
+    #[inline]
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Inline { bytes, len } => {
+                std::str::from_utf8(&bytes[..usize::from(*len)]).unwrap_or(" ")
+            }
+            Self::Heap(text) => text,
         }
     }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+struct SurfaceCell {
+    symbol: CellSymbol,
+    width: u16,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct ScreenTextSurface {
     area: Rect,
     rows: Vec<Vec<SurfaceCell>>,
@@ -199,32 +228,52 @@ impl ScreenTextSurface {
     /// Keeping the area implicit prevents callers from accidentally limiting
     /// selection to one widget or layout region.
     pub(crate) fn capture(buffer: &Buffer) -> Self {
+        let mut surface = Self::default();
+        surface.capture_into(buffer);
+        surface
+    }
+
+    /// Reuses existing row `Vec` capacities to capture a rendered `Buffer` with zero heap
+    /// allocations on steady-state frames.
+    pub(crate) fn capture_into(&mut self, buffer: &Buffer) {
         let area = *buffer.area();
-        let mut rows = Vec::with_capacity(usize::from(area.height));
-        for y in area.y..area.bottom() {
-            let mut row = vec![SurfaceCell::default(); usize::from(area.width)];
-            let mut offset = 0u16;
-            while offset < area.width {
-                let x = area.x.saturating_add(offset);
-                let symbol = buffer
-                    .cell((x, y))
-                    .map_or(" ", ratatui::buffer::Cell::symbol)
-                    .to_string();
-                let width = u16::try_from(UnicodeWidthStr::width(symbol.as_str()).max(1))
-                    .unwrap_or(1)
-                    .min(area.width.saturating_sub(offset));
-                row[usize::from(offset)] = SurfaceCell { symbol, width };
-                for continuation in 1..width {
-                    row[usize::from(offset.saturating_add(continuation))] = SurfaceCell {
-                        symbol: String::new(),
-                        width: 0,
-                    };
-                }
-                offset = offset.saturating_add(width);
+        self.area = area;
+        let width_usize = usize::from(area.width);
+        let height_usize = usize::from(area.height);
+        self.rows.resize_with(height_usize, Vec::new);
+        if width_usize == 0 || height_usize == 0 {
+            for row in &mut self.rows {
+                row.clear();
             }
-            rows.push(row);
+            return;
         }
-        Self { area, rows }
+        for (y_idx, row_cells) in buffer.content.chunks_exact(width_usize).enumerate() {
+            let row = &mut self.rows[y_idx];
+            row.clear();
+            if row.capacity() < width_usize {
+                row.reserve(width_usize - row.capacity());
+            }
+            let mut offset = 0usize;
+            while offset < width_usize {
+                let sym = row_cells[offset].symbol();
+                let width = if sym.len() == 1 && sym.as_bytes()[0].is_ascii() {
+                    1usize
+                } else {
+                    UnicodeWidthStr::width(sym).max(1).min(width_usize - offset)
+                };
+                row.push(SurfaceCell {
+                    symbol: CellSymbol::from_str(sym),
+                    width: width as u16,
+                });
+                for _ in 1..width {
+                    row.push(SurfaceCell {
+                        symbol: CellSymbol::EMPTY,
+                        width: 0,
+                    });
+                }
+                offset += width;
+            }
+        }
     }
 
     fn point(&self, position: Position) -> Option<Position> {
@@ -266,13 +315,13 @@ impl ScreenTextSurface {
         let row = &self.rows[usize::from(point.y.saturating_sub(self.area.y))];
         let col = usize::from(point.x.saturating_sub(self.area.x));
         let target = row.get(col)?;
-        if !is_selectable_word_cell(&target.symbol) {
+        if !is_selectable_word_cell(target.symbol.as_str()) {
             // Non-word character: select contiguous run of identical whitespace or single symbol.
-            if target.symbol.trim().is_empty() {
+            if target.symbol.as_str().trim().is_empty() {
                 let mut start = col;
                 while start > 0 {
                     let prev = self.lead_index(row, start - 1);
-                    if row[prev].symbol.trim().is_empty() {
+                    if row[prev].symbol.as_str().trim().is_empty() {
                         start = prev;
                     } else {
                         break;
@@ -281,7 +330,7 @@ impl ScreenTextSurface {
                 let mut end = col;
                 loop {
                     let next = end + usize::from(row[end].width.max(1));
-                    if next < row.len() && row[next].symbol.trim().is_empty() {
+                    if next < row.len() && row[next].symbol.as_str().trim().is_empty() {
                         end = next;
                     } else {
                         break;
@@ -297,7 +346,7 @@ impl ScreenTextSurface {
         let mut start = col;
         while start > 0 {
             let prev = self.lead_index(row, start - 1);
-            if is_selectable_word_cell(&row[prev].symbol) {
+            if is_selectable_word_cell(row[prev].symbol.as_str()) {
                 start = prev;
             } else {
                 break;
@@ -306,7 +355,7 @@ impl ScreenTextSurface {
         let mut end = col;
         loop {
             let next = end + usize::from(row[end].width.max(1));
-            if next < row.len() && is_selectable_word_cell(&row[next].symbol) {
+            if next < row.len() && is_selectable_word_cell(row[next].symbol.as_str()) {
                 end = next;
             } else {
                 break;
@@ -326,7 +375,7 @@ impl ScreenTextSurface {
             .iter()
             .enumerate()
             .rev()
-            .find(|(_, cell)| cell.width > 0 && cell.symbol != " ")
+            .find(|(_, cell)| cell.width > 0 && cell.symbol.as_str() != " ")
             .map(|(idx, _)| idx)
             .unwrap_or_else(|| row.len().saturating_sub(1));
         Some((
@@ -340,6 +389,51 @@ impl ScreenTextSurface {
             idx -= 1;
         }
         idx
+    }
+
+    pub(crate) fn plain_rows(&self) -> Vec<String> {
+        self.rows
+            .iter()
+            .map(|row| {
+                let mut text = String::with_capacity(row.len());
+                for cell in row {
+                    if cell.width > 0 {
+                        text.push_str(cell.symbol.as_str());
+                    }
+                }
+                text
+            })
+            .collect()
+    }
+
+    /// Returns 0-based buffer-relative `(start_row, start_col, end_row, end_col_excl)` for a
+    /// valid selection within this surface.
+    pub(crate) fn selection_row_col_bounds(
+        &self,
+        selection: ScreenSelection,
+    ) -> Option<(usize, usize, usize, usize)> {
+        if self.area.is_empty() {
+            return None;
+        }
+        let (start, end) = selection.bounds();
+        if start.y < self.area.y
+            || end.y >= self.area.bottom()
+            || start.x < self.area.x
+            || end.x >= self.area.right()
+        {
+            return None;
+        }
+        let start_row = usize::from(start.y.saturating_sub(self.area.y));
+        let end_row = usize::from(end.y.saturating_sub(self.area.y));
+        let start_col = usize::from(start.x.saturating_sub(self.area.x));
+        let end_col_lead = usize::from(end.x.saturating_sub(self.area.x));
+        let end_cell_w = usize::from(
+            self.rows
+                .get(end_row)
+                .and_then(|row| row.get(end_col_lead))
+                .map_or(1, |cell| cell.width.max(1)),
+        );
+        Some((start_row, start_col, end_row, end_col_lead + end_cell_w))
     }
 
     pub(crate) fn selected_text(&self, selection: ScreenSelection) -> Option<String> {
@@ -368,7 +462,7 @@ impl ScreenTextSurface {
             for x in from..=through {
                 let cell = &row[usize::from(x.saturating_sub(self.area.x))];
                 if cell.width > 0 {
-                    text.push_str(&cell.symbol);
+                    text.push_str(cell.symbol.as_str());
                 }
             }
             selected.push(text.trim_end_matches(' ').to_string());

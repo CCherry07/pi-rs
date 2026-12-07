@@ -88,7 +88,7 @@ export async function inspectReleaseConsistency({
 
   if (variantId === "release-version-consistency") {
     const compatUrl = pathToFileURL(
-      resolve(repositoryRoot, "packages", "pi", "dist", "src", "compat-api.js"),
+      resolve(repositoryRoot, "packages", "pi", "dist", "src", "compat", "index.js"),
     ).href;
     const { VERSION: runtimeVersion } = await import(compatUrl);
     const canonicalVersion = meta.releasePleaseManifest["."];

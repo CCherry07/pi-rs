@@ -4,10 +4,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 
-import { ExtensionHost } from '../src/extension-host.js'
-import { isRecord, parseGenerationManifest, parseJson } from '../src/extension-protocol.js'
-import { execCommand } from '../src/extension-runtime.js'
-import type { NativeExtensionContext } from '../src/native-binding.js'
+import { ExtensionHost } from '../src/runtime/extension-host.js'
+import { isRecord, parseGenerationManifest, parseJson } from '../src/protocol/extension.js'
+import { execCommand } from '../src/runtime/extension-runtime.js'
+import type { NativeExtensionContext } from '../src/host/native-binding.js'
 
 test('keeps session-only extensions in unified plugin registration order', async () => {
   const root = await mkdtemp(join(tmpdir(), 'pi-rs-unified-order-'))

@@ -1,4 +1,4 @@
-import type { PiExtensionApi } from "../../src/extension-api.js";
+import type { PiExtensionApi } from "../../src/protocol/api.js";
 
 export default function registerBridgeSmokeCommand(pi: PiExtensionApi) {
   pi.registerCommand("bridge-smoke", {

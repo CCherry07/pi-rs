@@ -613,3 +613,157 @@ fn non_modal_capturing_overlay_captures_keys_and_inside_clicks_while_footer_clic
     assert_eq!(region_id, "footer");
     assert_eq!((event.x, event.y, event.width), (3, 0, 80));
 }
+
+#[test]
+fn deferred_mouse_moves_coalesce_and_press_supersedes_stale_moves() {
+    let mut app = Harness::new(UiRegionPlacement::AboveEditor);
+    // First hover move enters Pending state.
+    let disp = app.surface.input_packet(
+        Some(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: 9,
+            row: 6,
+            modifiers: KeyModifiers::NONE,
+        })),
+        None,
+        &app.snapshot,
+    );
+    assert_eq!(disp, super::InputDisposition::Deferred);
+    assert!(!disp.needs_redraw());
+    let (id, _, first_event) = app.request();
+    assert_eq!(first_event.kind, UiMouseEventKind::Move);
+
+    // Rapid pointer sweeps while Pending must coalesce to a single deferred move.
+    for col in 10..=20 {
+        assert_eq!(
+            app.surface.input_packet(
+                Some(Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Moved,
+                    column: col,
+                    row: 6,
+                    modifiers: KeyModifiers::NONE,
+                })),
+                None,
+                &app.snapshot,
+            ),
+            super::InputDisposition::Deferred
+        );
+    }
+
+    // Clicking supersedes the queued trailing hover move so Down is next in line immediately.
+    let down = Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 20,
+        row: 6,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(
+        app.surface
+            .input_packet(Some(down.clone()), None, &app.snapshot),
+        super::InputDisposition::Deferred
+    );
+
+    // Completing the in-flight Move leaves Down immediately at the front of pop_input().
+    let reply_outcome = app.surface.handle_request_tracked(
+        SurfaceRequest::Command(
+            app.frame.owner.clone(),
+            UiCommand::Surface(UiSurfaceCommand::MouseResult {
+                id,
+                result: UiMouseResult {
+                    handled: true,
+                    ..Default::default()
+                },
+            }),
+        ),
+        &app.snapshot,
+    );
+    assert!(!reply_outcome.visual_dirty);
+    assert!(!reply_outcome.snapshot_dirty);
+    assert_eq!(app.surface.pop_input(), Some((down, false)));
+    assert_eq!(app.surface.pop_input(), None);
+}
+
+#[test]
+fn remote_custom_input_dispatches_without_redraw_and_coalesces_queued_editor_chars() {
+    let mut frame = UiSurfaceFrame {
+        owner: "starline".into(),
+        revision: 1,
+        regions: vec![UiRegion {
+            id: "editor".into(),
+            placement: UiRegionPlacement::Editor,
+            root: serde_json::from_value(json!({
+                "id": "editor-content",
+                "type": "custom",
+                "lines": ["│ "],
+                "interactive": true,
+                "mouse": true,
+                "instanceId": "ed-1"
+            }))
+            .unwrap(),
+            overlay: None,
+        }],
+        ..Default::default()
+    };
+    let snapshot = UiSurfaceSnapshot {
+        columns: 80,
+        rows: 24,
+        ..Default::default()
+    };
+    let mut surface = ExtensionSurface::default();
+    let (sender, mut receiver) = oneshot::channel();
+    assert!(surface.exchange(frame.clone(), sender, &snapshot));
+
+    // Re-exchanging the identical frame is a no-op (no visual or snapshot redraw needed).
+    let (sender, mut receiver_after_noop) = oneshot::channel();
+    let noop =
+        surface.handle_request_tracked(SurfaceRequest::Exchange(frame.clone(), sender), &snapshot);
+    assert!(!noop.visual_dirty);
+    assert!(!noop.snapshot_dirty);
+    // Previous waiter was closed by replacement.
+    assert!(matches!(receiver.try_recv(), Ok(UiSurfaceEvent::Closed)));
+
+    // First char dispatches immediately with needs_redraw() == false (pixels unchanged until JS replies).
+    let d1 = surface.input_packet(
+        Some(Event::Key(KeyEvent::new(
+            KeyCode::Char('a'),
+            KeyModifiers::NONE,
+        ))),
+        None,
+        &snapshot,
+    );
+    assert_eq!(d1, super::InputDisposition::Dispatched);
+    assert!(d1.consumed());
+    assert!(!d1.needs_redraw());
+    assert!(matches!(
+        receiver_after_noop.try_recv(),
+        Ok(UiSurfaceEvent::Interaction {
+            event: UiInteraction::CustomInput { ref data },
+            ..
+        }) if data == "a"
+    ));
+
+    // Subsequent printable chars arriving while JS is mid-frame coalesce into one queued CustomInput.
+    for ch in ['b', 'c', 'd'] {
+        let disp = surface.input_packet(
+            Some(Event::Key(KeyEvent::new(
+                KeyCode::Char(ch),
+                KeyModifiers::NONE,
+            ))),
+            None,
+            &snapshot,
+        );
+        assert_eq!(disp, super::InputDisposition::Dispatched);
+    }
+
+    // Next exchange flushes the single coalesced CustomInput("bcd").
+    frame.revision += 1;
+    let (sender, mut receiver2) = oneshot::channel();
+    surface.exchange(frame, sender, &snapshot);
+    assert!(matches!(
+        receiver2.try_recv(),
+        Ok(UiSurfaceEvent::Interaction {
+            event: UiInteraction::CustomInput { ref data },
+            ..
+        }) if data == "bcd"
+    ));
+}

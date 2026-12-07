@@ -435,6 +435,10 @@ impl SessionStore {
         self.state().create_main_branch_snapshot_mutations()
     }
 
+    pub(crate) fn sequence(&self) -> u64 {
+        self.state().sequence()
+    }
+
     pub fn leaf_id(&self) -> Option<String> {
         self.leaf_id_for_lane(MAIN_LANE).ok().flatten()
     }

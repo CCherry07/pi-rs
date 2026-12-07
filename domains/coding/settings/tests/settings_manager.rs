@@ -239,7 +239,6 @@ fn rust_extensions_default_off_and_merge_only_trusted_project_overrides() {
             skills: true,
             prompt_templates: true,
             session_transfer: true,
-            tidy: false,
         }
     );
     write_json(
@@ -268,7 +267,6 @@ fn rust_extensions_default_off_and_merge_only_trusted_project_overrides() {
             skills: false,
             prompt_templates: false,
             session_transfer: false,
-            tidy: false,
         }
     );
     assert!(!trusted.global().features.memory);
@@ -885,7 +883,6 @@ fn settings_json_schema_documents_decoded_fields_and_preserves_schema_reference_
         "httpIdleTimeoutMs",
         "websocketConnectTimeoutMs",
         "images",
-        "tidy",
     ] {
         assert!(
             props.contains_key(expected),
@@ -916,50 +913,150 @@ fn settings_json_schema_documents_decoded_fields_and_preserves_schema_reference_
 }
 
 #[test]
-fn tidy_settings_decode_patch_and_honor_toolbox_alias() {
+fn plugin_namespace_merges_scopes_and_patches_atomically() {
     let root = tempfile::tempdir().unwrap();
     let agent_dir = root.path().join("agent");
-    let cwd = root.path().join("project");
-    let manager = SettingsManager::new(&agent_dir);
-    let context = SettingsContext::new(&cwd, true);
-
-    let defaults = manager.load(&context).effective().tidy.clone();
-    assert_eq!(defaults.style, pi_settings::TidyStyleSetting::Rounded);
-    assert!(defaults.group_tools);
-    assert!(defaults.icons);
-    assert!(defaults.clean_copy);
-    assert!(!manager.load(&context).effective().features.tidy);
-
+    let project_dir = root.path().join("project");
     write_json(
         &agent_dir.join("settings.json"),
         json!({
-            "features": {"tidy": true},
-            "toolbox": {"style": "rail", "bashResultLines": 2, "cleanCopy": false}
+            "theme": "dark",
+            "myPlugin": { "enabled": true, "mode": "global", "keep": 1 }
         }),
     );
-    let loaded = manager.load(&context);
-    assert!(loaded.effective().features.tidy);
-    assert_eq!(
-        loaded.effective().tidy.style,
-        pi_settings::TidyStyleSetting::Rail
+    write_json(
+        &project_dir.join(".pi").join("settings.json"),
+        json!({
+            "myPlugin": { "mode": "project" }
+        }),
     );
-    assert_eq!(loaded.effective().tidy.bash_result_lines, 2);
-    assert!(!loaded.effective().tidy.clean_copy);
 
-    let updated = manager
-        .patch_tidy(
-            &context,
-            SettingsScope::Global,
-            pi_settings::TidySettingsPatch {
-                style: Some(pi_settings::TidyStyleSetting::Rounded),
-                group_tools: Some(false),
-                ..Default::default()
-            },
+    let manager = SettingsManager::new(&agent_dir);
+    let untrusted = manager.load(&SettingsContext::new(&project_dir, false));
+    assert_eq!(
+        untrusted.plugin_namespace("myPlugin"),
+        Some(&json!({ "enabled": true, "mode": "global", "keep": 1 }))
+    );
+
+    let trusted = manager.load(&SettingsContext::new(&project_dir, true));
+    assert_eq!(
+        trusted.plugin_namespace("myPlugin"),
+        Some(&json!({ "enabled": true, "mode": "project", "keep": 1 }))
+    );
+
+    manager
+        .patch_plugin_namespace(
+            "myPlugin",
+            json!({ "mode": "updated", "keep": null, "extra": [1, 2] }),
+        )
+        .unwrap();
+    let saved: Value =
+        serde_json::from_str(&fs::read_to_string(agent_dir.join("settings.json")).unwrap())
+            .unwrap();
+    assert_eq!(saved["theme"], json!("dark"));
+    assert_eq!(
+        saved["myPlugin"],
+        json!({ "enabled": true, "mode": "updated", "extra": [1, 2] })
+    );
+
+    manager
+        .patch_plugin_namespace("myPlugin", Value::Null)
+        .unwrap();
+    let after_remove: Value =
+        serde_json::from_str(&fs::read_to_string(agent_dir.join("settings.json")).unwrap())
+            .unwrap();
+    assert!(after_remove.get("myPlugin").is_none());
+    assert_eq!(after_remove["theme"], json!("dark"));
+}
+
+#[test]
+fn plugin_namespace_scoped_reads_and_writes_enforce_trust_and_workspace_boundaries() {
+    let root = tempfile::tempdir().unwrap();
+    let agent_dir = root.path().join("agent");
+    let project_dir = root.path().join("project");
+    write_json(
+        &agent_dir.join("settings.json"),
+        json!({
+            "theme": "dark",
+            "tidy": { "enabled": true, "style": "rail" }
+        }),
+    );
+
+    let manager = SettingsManager::new(&agent_dir);
+    let untrusted = SettingsContext::new(&project_dir, false);
+    let trusted = SettingsContext::new(&project_dir, true);
+
+    assert!(matches!(
+        manager.patch_plugin_namespace_in_scope(
+            &untrusted,
+            SettingsScope::Project,
+            "tidy",
+            json!({ "style": "frame" }),
+        ),
+        Err(SettingsError::ProjectNotTrusted)
+    ));
+    assert!(!project_dir.join(".pi").join("settings.json").exists());
+
+    let snapshot = manager
+        .patch_plugin_namespace_in_scope(
+            &trusted,
+            SettingsScope::Project,
+            "tidy",
+            json!({ "style": "frame", "icons": false }),
         )
         .unwrap();
     assert_eq!(
-        updated.effective().tidy.style,
-        pi_settings::TidyStyleSetting::Rounded
+        snapshot.plugin_namespace_in_scope(SettingsScope::Global, "tidy"),
+        Some(&json!({ "enabled": true, "style": "rail" }))
     );
-    assert!(!updated.effective().tidy.group_tools);
+    assert_eq!(
+        snapshot.plugin_namespace_in_scope(SettingsScope::Project, "tidy"),
+        Some(&json!({ "style": "frame", "icons": false }))
+    );
+    assert_eq!(
+        snapshot.plugin_namespace("tidy"),
+        Some(&json!({ "enabled": true, "style": "frame", "icons": false }))
+    );
+
+    // Null key removal in project scope leaves global intact and restores global inheritance.
+    let after_clear = manager
+        .patch_plugin_namespace_in_scope(
+            &trusted,
+            SettingsScope::Project,
+            "tidy",
+            json!({ "style": null }),
+        )
+        .unwrap();
+    assert_eq!(
+        after_clear.plugin_namespace_in_scope(SettingsScope::Project, "tidy"),
+        Some(&json!({ "icons": false }))
+    );
+    assert_eq!(
+        after_clear.plugin_namespace("tidy"),
+        Some(&json!({ "enabled": true, "style": "rail", "icons": false }))
+    );
+
+    // Workspace scope is always read-only.
+    let workspace_ctx = trusted.clone().with_workspace_overlay(
+        agent_dir.join("workspaces.json"),
+        serde_json::from_value(json!({ "tidy": { "style": "frame" } })).unwrap(),
+    );
+    let ws_snapshot = manager.load(&workspace_ctx);
+    assert_eq!(
+        ws_snapshot.plugin_namespace_in_scope(SettingsScope::Workspace, "tidy"),
+        Some(&json!({ "style": "frame" }))
+    );
+    assert_eq!(
+        ws_snapshot.plugin_namespace_in_scope(SettingsScope::Project, "tidy"),
+        None
+    );
+    assert!(matches!(
+        manager.patch_plugin_namespace_in_scope(
+            &workspace_ctx,
+            SettingsScope::Workspace,
+            "tidy",
+            json!({ "icons": true }),
+        ),
+        Err(SettingsError::WorkspaceReadOnly)
+    ));
 }

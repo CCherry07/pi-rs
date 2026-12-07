@@ -47,6 +47,7 @@ pub(in crate::tui) enum BottomPaneView {
     ScopedModels,
     Trust,
     LoginDialog,
+    PluginOverlay,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -141,6 +142,12 @@ impl BottomPaneView {
                 empty_message: "",
                 item_count: 1,
             },
+            Self::PluginOverlay => BottomPaneDescriptor {
+                title: "Plugin",
+                subtitle: "",
+                empty_message: "",
+                item_count: 1,
+            },
         }
     }
 
@@ -154,6 +161,14 @@ impl BottomPaneView {
                 .login_dialog
                 .as_ref()
                 .map_or(8, |dialog| dialog.desired_height(root_height))
+                .min(root_height);
+        }
+        if self == Self::PluginOverlay {
+            let width = app.last_transcript_area.get().width.max(80);
+            return app
+                .plugin_overlay
+                .as_ref()
+                .map_or(0, |ov| ov.desired_height(width, root_height))
                 .min(root_height);
         }
         let count = self.item_count(app);
@@ -777,6 +792,64 @@ pub(in crate::tui) fn handle_bottom_pane_view_key(
         return true;
     }
 
+    // 0b. Generic Ratatui `TuiOverlay` launched by any plugin via `TuiOverlayLauncher`.
+    if view == BottomPaneView::PluginOverlay {
+        let Some(mut overlay) = app.plugin_overlay.take() else {
+            app.pop_bottom_view();
+            return true;
+        };
+        if app
+            .plugin_overlay_signal
+            .as_ref()
+            .is_some_and(pi_core::AbortSignal::is_aborted)
+        {
+            overlay.cancel();
+            app.plugin_overlay_signal = None;
+            app.pop_bottom_view();
+            app.tui_ui_revision = app.tui_ui_revision.wrapping_add(1);
+            return true;
+        }
+        let mut needs_reload = false;
+        if let Some(tui_key) = super::ratatui_host::to_tui_key_event(key) {
+            match overlay.handle_key(tui_key) {
+                pi_plugin::ratatui::ErasedOverlayUpdate::Ignored => {
+                    app.plugin_overlay = Some(overlay);
+                }
+                pi_plugin::ratatui::ErasedOverlayUpdate::Handled => {
+                    app.plugin_overlay = Some(overlay);
+                    app.tui_ui_revision = app.tui_ui_revision.wrapping_add(1);
+                }
+                pi_plugin::ratatui::ErasedOverlayUpdate::Effect(effect) => {
+                    app.plugin_overlay = Some(overlay);
+                    needs_reload = super::ratatui_host::execute_tui_effect(
+                        effect,
+                        app,
+                        Some(clipboard),
+                        Some(session),
+                    );
+                }
+                pi_plugin::ratatui::ErasedOverlayUpdate::Closed { effect } => {
+                    drop(overlay);
+                    app.plugin_overlay_signal = None;
+                    app.pop_bottom_view();
+                    needs_reload = super::ratatui_host::execute_tui_effect(
+                        effect,
+                        app,
+                        Some(clipboard),
+                        Some(session),
+                    );
+                    app.tui_ui_revision = app.tui_ui_revision.wrapping_add(1);
+                }
+            }
+        } else {
+            app.plugin_overlay = Some(overlay);
+        }
+        if needs_reload {
+            super::ratatui_host::spawn_tui_reload(app, session, session_handle, sender);
+        }
+        return true;
+    }
+
     // 1. Handle inline text-editing sub-modes (`/resume` rename, `/tree` label edit) first.
     if view == BottomPaneView::Resume
         && let Some((path, mut draft)) = app.selector_state.resume_renaming.take()
@@ -1273,7 +1346,8 @@ pub(in crate::tui) fn handle_bottom_pane_view_key(
                 | BottomPaneView::Hotkeys
                 | BottomPaneView::ScopedModels
                 | BottomPaneView::Trust
-                | BottomPaneView::LoginDialog => None,
+                | BottomPaneView::LoginDialog
+                | BottomPaneView::PluginOverlay => None,
             };
             if let Some(command) = command {
                 app.pop_bottom_view();
@@ -1409,6 +1483,16 @@ pub(in crate::tui) fn draw_bottom_pane_view(
                 app.extension_surface.record_link(&url, rect);
             }
             frame.render_widget(Paragraph::new(lines), area);
+        }
+        return;
+    }
+    if view == BottomPaneView::PluginOverlay {
+        if let Some(overlay) = &app.plugin_overlay {
+            let appearance = palette.terminal_appearance;
+            let md_app = app.effective_markdown_appearance(appearance);
+            let host =
+                super::ratatui_host::CliTuiHost::new(app, &active_theme, appearance, md_app, None);
+            overlay.render(area, frame.buffer_mut(), &host);
         }
         return;
     }

@@ -20,6 +20,7 @@ use crate::tui;
 pub(crate) struct InteractiveRequestReceivers {
     pub(crate) project_trust: mpsc::UnboundedReceiver<ProjectTrustPromptRequest>,
     pub(crate) plugin_surface: tui::extensions::SurfaceReceiver,
+    pub(crate) tui_overlays: tui::ratatui_host::TuiOverlayReceiver,
     pub(crate) rpc_connection: Option<pi_rpc::ui::RpcConnection>,
 }
 

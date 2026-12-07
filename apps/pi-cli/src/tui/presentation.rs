@@ -423,6 +423,7 @@ fn render_rail_presentation(
         background: None,
         links: acc.links,
         images: acc.images,
+        tui_spots: Vec::new(),
     }
 }
 
@@ -439,6 +440,7 @@ fn render_boxed_presentation(
             background,
             links: rendered.links,
             images: rendered.images,
+            tui_spots: rendered.tui_spots,
         };
     }
     let mut boxed_lines = Vec::with_capacity(rendered.lines.len() + 2);
@@ -456,6 +458,7 @@ fn render_boxed_presentation(
         background,
         links: rendered.links,
         images: rendered.images,
+        tui_spots: rendered.tui_spots,
     }
 }
 
@@ -470,12 +473,14 @@ fn render_plain_presentation(
     let mut acc = RenderedAccumulator::default();
 
     let header_spans = build_header_spans(doc.icon.as_ref(), &doc.header, ctx);
-    acc.lines.extend(wrap_spans_with_prefixes(
-        header_spans,
-        &prefix,
-        &prefix,
-        ctx.width,
-    ));
+    if !header_spans.is_empty() {
+        acc.lines.extend(wrap_spans_with_prefixes(
+            header_spans,
+            &prefix,
+            &prefix,
+            ctx.width,
+        ));
+    }
 
     for block in &doc.body {
         render_block_with_prefix(block, &prefix, rail_style, ctx, &mut acc);
@@ -509,6 +514,7 @@ fn render_plain_presentation(
         background: None,
         links: acc.links,
         images: acc.images,
+        tui_spots: Vec::new(),
     }
 }
 
@@ -642,6 +648,7 @@ fn render_bordered_presentation(
         background: None,
         links: acc.links,
         images: acc.images,
+        tui_spots: Vec::new(),
     }
 }
 
@@ -806,11 +813,45 @@ fn render_block_with_prefix(
                 ));
             }
         }
-        ViewBlock::Diff { diff, .. } => {
-            let max_w = u16::try_from(inner_width).ok();
-            let diff_lines = super::diff::render_diff_lines_with_width(diff, ctx.theme, "", max_w);
-            for line in diff_lines {
-                acc.lines.push(prepend_prefix(prefix, line));
+        ViewBlock::Diff {
+            diff,
+            file_path,
+            max_lines,
+            split,
+            split_min_width,
+            show_expand_hint,
+            ..
+        } => {
+            let ascii = ctx.preferences.icon_set == PresentationIconSet::Ascii;
+            let want_split = split.unwrap_or(false);
+            let min_w = split_min_width.unwrap_or(72);
+            if want_split
+                && inner_width >= min_w
+                && let Some(split_lines) =
+                    super::diff::render_split_diff(super::diff::SplitDiffOptions {
+                        diff,
+                        width: inner_width,
+                        theme: ctx.theme,
+                        file_path: file_path.as_deref(),
+                        max_lines: *max_lines,
+                        numbered: true,
+                        show_expand_hint: show_expand_hint.unwrap_or(true),
+                        expand_hint: ctx.expand_hint,
+                        ascii,
+                    })
+            {
+                for line in split_lines {
+                    acc.lines.push(prepend_prefix(prefix, line));
+                }
+            } else {
+                let max_w = u16::try_from(inner_width).ok();
+                let diff_lines =
+                    super::diff::render_diff_lines_with_width(diff, ctx.theme, "", max_w);
+                let (shown, hidden) = apply_max_lines(diff_lines, *max_lines);
+                acc.hidden_lines = acc.hidden_lines.saturating_add(hidden);
+                for line in shown {
+                    acc.lines.push(prepend_prefix(prefix, line));
+                }
             }
         }
         ViewBlock::Tree { nodes } => {

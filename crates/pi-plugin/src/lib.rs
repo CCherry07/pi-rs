@@ -30,6 +30,7 @@ mod provider;
 #[allow(dead_code)] // Prepared privately for the Task 11 raw-path cutover.
 mod raw_codec;
 mod registry;
+mod settings;
 mod tool;
 mod unwind;
 pub use activity::{
@@ -101,7 +102,7 @@ pub use provider::{
     CacheRetention, Provider, ProviderAvailability, ProviderCallContext, ProviderError,
     ProviderRequest, ProviderStream, is_retryable_provider_error_message,
 };
-pub use registry::{FrozenRegistries, RegistriesBuilder};
+pub use registry::{FrozenRegistries, RegisteredExtension, RegistriesBuilder};
 pub use tool::{
     NestedToolExecutor, NestedToolResult, PreparedToolLoadout, Tool, ToolContext, ToolDiscovery,
     ToolError, ToolExposure, ToolInfo, ToolLoadout, ToolLoadoutChanges, ToolNamespace, ToolOrigin,
@@ -109,6 +110,10 @@ pub use tool::{
 };
 
 pub use prepare::{PrepareContext, PrepareError, PrepareResult};
+pub use settings::{
+    InMemoryPluginSettingsStore, NoopPluginSettingsStore, PluginSettingsHandle,
+    PluginSettingsScopeInfo, PluginSettingsStore, apply_namespace_patch, merge_settings_values,
+};
 
 pub mod ui;
 pub use ui::{UiComponent, UiComponentUpdate, UiComponentWaker};
@@ -118,6 +123,10 @@ pub use unwind::{catch_async_unwind, catch_sync_unwind};
 #[cfg(feature = "native")]
 #[allow(unsafe_code)]
 pub mod native;
+
+/// First-class Ratatui TUI plugin SDK (`ratatui-core` + `ratatui-widgets`, zero `crossterm`).
+#[cfg(feature = "ratatui")]
+pub mod ratatui;
 
 #[cfg(feature = "native")]
 pub use pi_plugin_macros::{native_plugin, provider as native_provider};

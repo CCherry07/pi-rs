@@ -1,5 +1,6 @@
 //! Semantic transcript model, history replay projection, and tool/context formatting helpers.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use pi_core::{ContentBlock, Message, StopReason, ToolCallId};
@@ -76,6 +77,147 @@ pub(in crate::tui) enum TranscriptItem {
         name: String,
         content: String,
     },
+}
+
+/// Auxiliary per-item metadata tracked alongside `App::transcript` for transcript middleware,
+/// timestamps, skill prompt adoption, and error deduplication without altering `TranscriptItem` variants.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub(in crate::tui) struct TranscriptItemMeta {
+    pub(in crate::tui) timestamp_ms: Option<i64>,
+    pub(in crate::tui) provider: Option<String>,
+    pub(in crate::tui) model: Option<String>,
+    pub(in crate::tui) duration_ms: Option<u64>,
+    pub(in crate::tui) output_tokens: Option<u64>,
+    pub(in crate::tui) stop_reason: Option<String>,
+    pub(in crate::tui) has_tool_calls: bool,
+    pub(in crate::tui) is_error: bool,
+    pub(in crate::tui) skill_has_trailing_user: bool,
+    pub(in crate::tui) message_key: Option<String>,
+}
+
+pub(in crate::tui) fn stop_reason_key(reason: StopReason) -> &'static str {
+    match reason {
+        StopReason::Pending => "pending",
+        StopReason::Stop => "stop",
+        StopReason::Length => "length",
+        StopReason::ToolUse => "toolUse",
+        StopReason::Error => "error",
+        StopReason::Aborted => "aborted",
+        StopReason::Deferred => "deferred",
+    }
+}
+
+pub(in crate::tui) fn assistant_meta(assistant: &pi_core::AssistantMessage) -> TranscriptItemMeta {
+    let ts = (assistant.timestamp_ms > 0).then_some(assistant.timestamp_ms);
+    let provider =
+        (!assistant.provider.as_str().is_empty()).then(|| assistant.provider.as_str().to_string());
+    let model =
+        (!assistant.model.as_str().is_empty()).then(|| assistant.model.as_str().to_string());
+    let output_tokens = (assistant.usage.output > 0).then_some(assistant.usage.output);
+    let stop_reason = Some(stop_reason_key(assistant.stop_reason).to_string());
+    let has_tool_calls = !assistant.tool_calls().is_empty();
+    let is_error = matches!(
+        assistant.stop_reason,
+        StopReason::Error | StopReason::Length
+    );
+    let message_key = ts.map(|t| {
+        format!(
+            "a:{t}:{}:{}",
+            provider.as_deref().unwrap_or(""),
+            model.as_deref().unwrap_or("")
+        )
+    });
+    TranscriptItemMeta {
+        timestamp_ms: ts,
+        provider,
+        model,
+        duration_ms: assistant.duration_ms,
+        output_tokens,
+        stop_reason,
+        has_tool_calls,
+        is_error,
+        skill_has_trailing_user: false,
+        message_key,
+    }
+}
+
+pub(in crate::tui) fn push_history_record_with_meta(
+    transcript: &mut Vec<TranscriptItem>,
+    meta: &mut HashMap<usize, TranscriptItemMeta>,
+    record: &pi_session::SessionRecord,
+) {
+    let start_len = transcript.len();
+    push_history_record(transcript, record);
+    let record_ts = (record.timestamp_ms > 0).then_some(record.timestamp_ms);
+    match record.entry.as_ref() {
+        SessionEntry::Message(msg_entry) => {
+            if let Some(standard) = msg_entry.message.as_standard() {
+                match standard {
+                    Message::User(user) => {
+                        let ts = (user.timestamp_ms > 0)
+                            .then_some(user.timestamp_ms)
+                            .or(record_ts);
+                        let pushed = transcript.len().saturating_sub(start_len);
+                        if pushed >= 1
+                            && matches!(
+                                transcript[start_len],
+                                TranscriptItem::SkillInvocation { .. }
+                            )
+                        {
+                            meta.insert(
+                                start_len,
+                                TranscriptItemMeta {
+                                    timestamp_ms: ts,
+                                    skill_has_trailing_user: pushed >= 2
+                                        && matches!(
+                                            transcript.get(start_len + 1),
+                                            Some(TranscriptItem::User(_))
+                                        ),
+                                    ..Default::default()
+                                },
+                            );
+                        } else if pushed >= 1 {
+                            meta.insert(
+                                start_len,
+                                TranscriptItemMeta {
+                                    timestamp_ms: ts,
+                                    ..Default::default()
+                                },
+                            );
+                        }
+                    }
+                    Message::Assistant(assistant)
+                        if start_len < transcript.len()
+                            && matches!(
+                                transcript[start_len],
+                                TranscriptItem::Assistant { .. }
+                            ) =>
+                    {
+                        let mut item_meta = assistant_meta(assistant);
+                        if item_meta.timestamp_ms.is_none() {
+                            item_meta.timestamp_ms = record_ts;
+                        }
+                        meta.insert(start_len, item_meta);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        SessionEntry::CustomMessage(_)
+        | SessionEntry::Compaction(_)
+        | SessionEntry::BranchSummary(_)
+            if start_len < transcript.len() =>
+        {
+            meta.insert(
+                start_len,
+                TranscriptItemMeta {
+                    timestamp_ms: record_ts,
+                    ..Default::default()
+                },
+            );
+        }
+        _ => {}
+    }
 }
 
 #[derive(Clone, Debug)]

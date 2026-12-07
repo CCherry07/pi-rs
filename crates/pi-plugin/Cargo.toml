@@ -8,6 +8,7 @@ license.workspace = true
 [features]
 default = []
 native = ["dep:schemars", "serde_json/preserve_order"]
+ratatui = ["dep:ratatui-core", "dep:ratatui-widgets"]
 
 [dependencies]
 pi-core.workspace = true
@@ -15,6 +16,11 @@ async-trait.workspace = true
 futures-core.workspace = true
 futures.workspace = true
 pi-plugin-macros.workspace = true
+# Native Ratatui plugins share `ratatui_core::{Buffer, Cell, Style, Line, Span}` with their host
+# across the Rust ABI. `ratatui` enables `underline-color` and `layout-cache` on `ratatui-core`,
+# which changes `Cell` and `Style` struct layouts, so every artifact pins them to keep layouts equal.
+ratatui-core = { workspace = true, optional = true, features = ["std", "layout-cache", "underline-color"] }
+ratatui-widgets = { workspace = true, optional = true }
 schemars = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
@@ -31,6 +37,12 @@ name = "native-ui"
 path = "examples/native-ui.rs"
 crate-type = ["cdylib"]
 required-features = ["native"]
+
+[[example]]
+name = "native-ratatui"
+path = "examples/native-ratatui.rs"
+crate-type = ["cdylib"]
+required-features = ["native", "ratatui"]
 
 [dev-dependencies]
 futures.workspace = true

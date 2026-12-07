@@ -4,9 +4,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
 
-import { ExtensionHost } from '../src/extension-host.js'
-import { parseGenerationManifest, parseJson, type InvocationKind } from '../src/extension-protocol.js'
-import type { NativeExtensionContext } from '../src/native-binding.js'
+import { ExtensionHost } from '../src/runtime/extension-host.js'
+import { parseGenerationManifest, parseJson, type InvocationKind } from '../src/protocol/extension.js'
+import type { NativeExtensionContext } from '../src/host/native-binding.js'
 
 async function fixture(t: TestContext, body: string) {
   const root = await mkdtemp(join(tmpdir(), 'pi-rs-product-hooks-'))

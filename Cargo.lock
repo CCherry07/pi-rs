@@ -3231,6 +3231,7 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.22.1",
+ "chrono",
  "clap",
  "crossterm 0.28.1",
  "dotenvy",
@@ -3258,7 +3259,6 @@ dependencies = [
  "pi-plugin-session-transfer",
  "pi-plugin-skills",
  "pi-plugin-subagents",
- "pi-plugin-tidy",
  "pi-plugin-xai",
  "pi-rpc",
  "pi-runtime",
@@ -3509,6 +3509,8 @@ dependencies = [
  "futures-core",
  "pi-core",
  "pi-plugin-macros",
+ "ratatui-core",
+ "ratatui-widgets",
  "schemars 1.2.2",
  "serde",
  "serde_json",
@@ -4091,11 +4093,13 @@ name = "pi-plugin-tidy"
 version = "2.0.0"
 dependencies = [
  "async-trait",
+ "chrono",
  "pi-core",
  "pi-plugin",
  "serde",
  "serde_json",
  "tokio",
+ "unicode-width 0.2.0",
 ]
 
 [[package]]

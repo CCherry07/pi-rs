@@ -320,6 +320,7 @@ pub(crate) fn parse_key_id(raw: &str) -> Option<KeySpec> {
 #[derive(Clone, Debug)]
 pub(crate) struct KeybindingsManager {
     bindings: BTreeMap<AppAction, Vec<KeySpec>>,
+    has_unmodified_char_binding: bool,
 }
 
 impl Default for KeybindingsManager {
@@ -328,8 +329,18 @@ impl Default for KeybindingsManager {
         for &action in AppAction::ALL {
             bindings.insert(action, action.default_specs());
         }
-        Self { bindings }
+        let has_unmodified_char_binding = compute_has_unmodified_char_binding(&bindings);
+        Self {
+            bindings,
+            has_unmodified_char_binding,
+        }
     }
+}
+
+fn compute_has_unmodified_char_binding(bindings: &BTreeMap<AppAction, Vec<KeySpec>>) -> bool {
+    bindings.values().flatten().any(|spec| {
+        matches!(spec.code, KeyCode::Char(_)) && (spec.modifiers - KeyModifiers::SHIFT).is_empty()
+    })
 }
 
 impl KeybindingsManager {
@@ -370,7 +381,14 @@ impl KeybindingsManager {
                 _ => {}
             }
         }
+        manager.has_unmodified_char_binding =
+            compute_has_unmodified_char_binding(&manager.bindings);
         manager
+    }
+
+    #[inline]
+    pub(crate) fn has_unmodified_char_binding(&self) -> bool {
+        self.has_unmodified_char_binding
     }
 
     pub(crate) fn matches(&self, key: KeyEvent, action: AppAction) -> bool {

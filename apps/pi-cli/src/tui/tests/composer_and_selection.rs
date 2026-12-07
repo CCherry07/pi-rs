@@ -905,9 +905,10 @@ fn ime_hardware_cursor_parks_at_composer_and_extension_inputs_after_always_updat
     app.input.clear();
     let palette = UiPalette::from_background(Some(RgbColor::new(255, 255, 255)));
 
-    // 1. Default mode (`show_hardware_cursor = false`): fake REVERSED cursor stays visible,
-    //    hardware cursor stays hidden, AND terminal cursor parks at the exact composer cell
-    //    rather than remaining at the rightmost AlwaysUpdate column of the composer row.
+    // 1. Software-cursor mode (`show_hardware_cursor = false`, via `showHardwareCursor: false` or
+    //    `PI_HARDWARE_CURSOR=0`): fake REVERSED cursor stays visible, hardware cursor stays hidden,
+    //    AND terminal cursor parks at the exact composer cell rather than remaining at the
+    //    rightmost AlwaysUpdate column of the composer row.
     let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
     let mut areas = UiAreas::default();
     terminal
@@ -983,8 +984,12 @@ fn ime_hardware_cursor_parks_at_composer_and_extension_inputs_after_always_updat
     assert_eq!(areas.ime_cursor, Some(expected_cjk));
     assert_eq!(terminal.get_cursor_position().unwrap(), expected_cjk);
 
-    // 3. Explicit hardware cursor mode (`show_hardware_cursor = true` / `PI_HARDWARE_CURSOR=1`):
-    //    strips the fake REVERSED block cursor and shows the real terminal cursor at `expected_cjk`.
+    // 3. Default hardware cursor mode (`show_hardware_cursor = true` by default unless opted out
+    //    via `showHardwareCursor: false` or `PI_HARDWARE_CURSOR=0`): strips the fake REVERSED
+    //    block cursor and shows the real terminal cursor at `expected_cjk`.
+    if std::env::var_os("PI_HARDWARE_CURSOR").is_none() {
+        assert!(crate::tui::terminal::hardware_cursor_enabled());
+    }
     terminal
         .draw(|frame| {
             areas = draw_with_areas_and_cursor_mode(frame, &app, palette, true);
@@ -1217,5 +1222,138 @@ fn deleting_wide_cjk_in_custom_editor_emits_unreversed_trailing_cell_for_xtermjs
     assert_eq!(
         guarded_diff,
         vec![(4, Modifier::REVERSED), (5, Modifier::empty())]
+    );
+}
+
+#[test]
+fn composer_input_caches_text_rows_and_matches_input_cursor_position() {
+    let mut input = ComposerInput::from_text("hello world");
+    let first = input.text_arc();
+    let second = input.text_arc();
+    assert!(Arc::ptr_eq(&first, &second));
+    assert!(!input.has_non_ascii());
+    assert_eq!(input.first_non_whitespace_char(), Some('h'));
+    assert!(!input.starts_with_trimmed("/resume "));
+
+    let samples = [
+        "",
+        "abcd",
+        "abcdefgh",
+        "line1\nline2\n\nline4",
+        "  !ls -la",
+        "   /resume foo",
+        "你好世界abc中文测试\n第二行emoji🚀text",
+    ];
+    for sample in samples {
+        input.set_text(sample);
+        for width in [1u16, 4, 7, 16, 80] {
+            assert_eq!(
+                input.visual_max_row(width),
+                view::input_cursor_position(sample, width).0,
+                "mismatch for sample={sample:?} width={width}"
+            );
+        }
+    }
+
+    input.set_text("hello");
+    let rev_before = input.revision();
+    input.insert_str(" 世界");
+    assert_ne!(input.revision(), rev_before);
+    assert!(input.has_non_ascii());
+    assert_eq!(input.text(), "hello 世界");
+    assert!(input.delete_char_before_cursor());
+    assert_eq!(input.text(), "hello 世");
+}
+
+#[test]
+fn at_file_completion_caches_workspace_inventory_and_skips_plain_typing() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("src/tui")).unwrap();
+    std::fs::write(dir.path().join("src/main.rs"), "fn main() {}").unwrap();
+    std::fs::write(dir.path().join("src/tui/mod.rs"), "").unwrap();
+
+    let mut app = demo_app();
+    app.cwd = dir.path().to_string_lossy().into_owned();
+
+    // Plain typing takes the zero-allocation fast path without populating caches.
+    app.input.set_text("hello plain prompt");
+    let plain = super::slash_commands::cached_suggestions_for_app(&app);
+    assert!(plain.is_empty());
+    assert!(app.suggestions_cache.borrow().is_none());
+    assert!(app.workspace_files_cache.borrow().is_none());
+
+    // `@m` scans workspace once and caches both the file inventory and suggestions.
+    app.input.set_text("check @m");
+    let first = super::slash_commands::cached_suggestions_for_app(&app);
+    assert!(!first.is_empty());
+    let second = super::slash_commands::cached_suggestions_for_app(&app);
+    assert!(Arc::ptr_eq(&first, &second));
+    let inventory_first = Arc::clone(
+        &app.workspace_files_cache
+            .borrow()
+            .as_ref()
+            .expect("workspace file cache populated")
+            .entries,
+    );
+
+    // Refining `@m` -> `@main` reuses the cached workspace file inventory without re-scanning disk.
+    app.input.insert_str("ain");
+    let refined = super::slash_commands::cached_suggestions_for_app(&app);
+    assert!(
+        refined
+            .iter()
+            .any(|s| s.label.as_deref() == Some("src/main.rs"))
+    );
+    let inventory_second = Arc::clone(
+        &app.workspace_files_cache
+            .borrow()
+            .as_ref()
+            .expect("workspace file cache still populated")
+            .entries,
+    );
+    assert!(Arc::ptr_eq(&inventory_first, &inventory_second));
+}
+
+#[test]
+fn composer_ascii_skips_forced_cell_diff_while_cjk_deletion_still_clears_trailing_cell() {
+    let mut app = demo_app();
+    app.show_startup_header = false;
+    app.input.set_text("pure ascii draft");
+    let palette = UiPalette::from_background(Some(RgbColor::new(18, 18, 24)));
+    let mut terminal = Terminal::new(TestBackend::new(80, 16)).unwrap();
+
+    // 1. Pure ASCII composer does not force AlwaysUpdate across non-cursor cells.
+    let areas = ui_areas(Rect::new(0, 0, 80, 16), &app);
+    terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
+    let buf = terminal.backend().buffer();
+    assert!(!app.composer_had_wide_glyphs.get());
+    let inner_y = areas.composer.y + 1;
+    assert_eq!(
+        buf[(areas.composer.x, inner_y)].diff_option,
+        ratatui::buffer::CellDiffOption::None
+    );
+
+    // 2. Typing CJK enables wide-glyph forced updates across composer cells.
+    app.input.set_text("你好");
+    terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
+    assert!(app.composer_had_wide_glyphs.get());
+    assert_eq!(
+        terminal.backend().buffer()[(areas.composer.x, inner_y)].diff_option,
+        ratatui::buffer::CellDiffOption::AlwaysUpdate
+    );
+
+    // 3. Clearing CJK back to ASCII runs one final cleanup frame, then returns to normal diffing.
+    app.input.clear();
+    terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
+    assert!(!app.composer_had_wide_glyphs.get());
+    assert_eq!(
+        terminal.backend().buffer()[(areas.composer.x, inner_y)].diff_option,
+        ratatui::buffer::CellDiffOption::AlwaysUpdate
+    );
+
+    terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
+    assert_eq!(
+        terminal.backend().buffer()[(areas.composer.x + 10, inner_y)].diff_option,
+        ratatui::buffer::CellDiffOption::None
     );
 }

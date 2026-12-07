@@ -1,26 +1,320 @@
-//! Interactive and subcommand `/tidy` control surface backed by [`TidySettingsStore`].
+//! Interactive and subcommand `/tidy` control surface backed by [`pi_plugin::PluginSettingsStore`]
+//! and (when `features = ["ratatui"]`) [`crate::tui::settings_overlay::TidySettingsOverlay`].
 
+use std::collections::BTreeMap;
+#[cfg(feature = "ratatui")]
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use pi_plugin::{
     Command, CommandContext, CommandError, CommandOutcome, CommandSpec, NoticeLevel,
-    PluginContextError, PluginContextResult, PresentationMode, UiComponent, UiComponentUpdate,
-    UiInteraction, UiNode, UiNodeKind, UiOverlayOptions, UiRegion, UiRegionPlacement, UiShortcut,
-    UiSurfaceEvent, UiSurfaceFrame, UiTone,
+    PluginSettingsScopeInfo, PluginSettingsStore, UiCompletion, merge_settings_values,
 };
 
-use crate::config::{TidyConfig, TidyConfigPatch, TidySettingsStore, TidyStyle};
+use crate::config::{TidyCollapseTurns, TidyConfig, TidyConfigPatch, TidyStyle};
+
+const TIDY_NAMESPACE: &str = "tidy";
+
+/// Snapshot of one settings scope for `/tidy` commands and the interactive settings overlay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TidySettingsScopeEntry {
+    pub(crate) info: PluginSettingsScopeInfo,
+    pub(crate) raw_namespace: Option<serde_json::Value>,
+    pub(crate) base_config: TidyConfig,
+    /// Map of camelCase setting key -> highest-precedence overriding scope label above this scope.
+    pub(crate) shadowed_keys: BTreeMap<String, String>,
+}
+
+/// Resolved layered scopes and the selected target scope index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedTidyScopes {
+    pub(crate) entries: Vec<TidySettingsScopeEntry>,
+    pub(crate) initial_idx: usize,
+}
+
+impl ResolvedTidyScopes {
+    pub(crate) fn active(&self) -> &TidySettingsScopeEntry {
+        &self.entries[self.initial_idx]
+    }
+}
+
+fn has_non_empty_namespace(value: Option<&serde_json::Value>) -> bool {
+    match value {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Object(map)) => !map.is_empty(),
+        Some(_) => true,
+    }
+}
+
+fn load_tidy_scope_entries(
+    store: &dyn PluginSettingsStore,
+) -> Result<Vec<TidySettingsScopeEntry>, CommandError> {
+    let mut scopes = store.scopes();
+    if scopes.is_empty() {
+        scopes.push(PluginSettingsScopeInfo::writable("default", "default").with_default(true));
+    }
+
+    let mut raw_values = Vec::with_capacity(scopes.len());
+    for scope in &scopes {
+        let raw = store
+            .get_namespace_in_scope(&scope.id, TIDY_NAMESPACE)
+            .map_err(|error| CommandError::Execution(error.to_string()))?;
+        raw_values.push(raw);
+    }
+
+    let mut entries = Vec::with_capacity(scopes.len());
+    let mut cumulative: Option<serde_json::Value> = None;
+    for (idx, scope) in scopes.iter().enumerate() {
+        cumulative = merge_settings_values(cumulative.as_ref(), raw_values[idx].as_ref());
+        let base_config = TidyConfig::from_settings(cumulative.as_ref());
+        let mut shadowed_keys = BTreeMap::new();
+        for (higher_idx, higher_scope) in scopes.iter().enumerate().skip(idx + 1) {
+            if let Some(serde_json::Value::Object(map)) = &raw_values[higher_idx] {
+                for (key, value) in map {
+                    if !value.is_null() {
+                        shadowed_keys.insert(key.clone(), higher_scope.label.clone());
+                    }
+                }
+            }
+        }
+        entries.push(TidySettingsScopeEntry {
+            info: scope.clone(),
+            raw_namespace: raw_values[idx].clone(),
+            base_config,
+            shadowed_keys,
+        });
+    }
+
+    Ok(entries)
+}
+
+/// Resolves all available scopes and picks the target write scope:
+/// - When `explicit_scope` is given, validates that it exists and is writable.
+/// - Otherwise picks the highest-precedence writable scope that already defines a non-empty
+///   `"tidy"` namespace, falling back to the store's default writable scope.
+pub(crate) fn resolve_tidy_scopes(
+    store: &dyn PluginSettingsStore,
+    explicit_scope: Option<&str>,
+) -> Result<ResolvedTidyScopes, CommandError> {
+    let entries = load_tidy_scope_entries(store)?;
+    let initial_idx = if let Some(requested) = explicit_scope {
+        let Some((idx, entry)) = entries
+            .iter()
+            .enumerate()
+            .find(|(_, entry)| entry.info.id.eq_ignore_ascii_case(requested))
+        else {
+            let available = entries
+                .iter()
+                .map(|entry| entry.info.id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(CommandError::InvalidArguments(format!(
+                "unknown tidy settings scope `{requested}` (available: {available})"
+            )));
+        };
+        if !entry.info.writable {
+            return Err(CommandError::Execution(
+                entry.info.unavailable_reason.clone().unwrap_or_else(|| {
+                    format!("Settings scope `{}` is read-only", entry.info.label)
+                }),
+            ));
+        }
+        idx
+    } else if let Some((idx, _)) = entries.iter().enumerate().rev().find(|(_, entry)| {
+        entry.info.writable && has_non_empty_namespace(entry.raw_namespace.as_ref())
+    }) {
+        idx
+    } else if let Some(idx) = entries
+        .iter()
+        .position(|entry| entry.info.writable && entry.info.is_default)
+    {
+        idx
+    } else if let Some(idx) = entries.iter().position(|entry| entry.info.writable) {
+        idx
+    } else {
+        return Err(CommandError::Execution(
+            "No writable settings scope is available".into(),
+        ));
+    };
+
+    Ok(ResolvedTidyScopes {
+        entries,
+        initial_idx,
+    })
+}
+
+fn is_scope_prefix(scopes: &[PluginSettingsScopeInfo], token: &str) -> bool {
+    scopes
+        .iter()
+        .any(|scope| scope.id.eq_ignore_ascii_case(token))
+        || matches!(
+            token.to_ascii_lowercase().as_str(),
+            "global" | "project" | "workspace"
+        )
+}
+
+fn format_scope_target(info: &PluginSettingsScopeInfo) -> Option<&str> {
+    if let Some(location) = info.location.as_deref() {
+        return Some(location);
+    }
+    if !info.id.eq_ignore_ascii_case("default") {
+        return Some(info.label.as_str());
+    }
+    None
+}
+
+fn format_shadowed_override_note(
+    shadowed_keys: &BTreeMap<String, String>,
+    patch_json: &serde_json::Value,
+) -> Option<String> {
+    let serde_json::Value::Object(fields) = patch_json else {
+        return None;
+    };
+    let mut by_scope: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for key in fields.keys() {
+        if let Some(scope_label) = shadowed_keys.get(key) {
+            by_scope
+                .entry(scope_label.as_str())
+                .or_default()
+                .push(key.as_str());
+        }
+    }
+    if by_scope.is_empty() {
+        return None;
+    }
+    let parts = by_scope
+        .into_iter()
+        .map(|(scope, keys)| format!("{scope} overrides still apply for: {}", keys.join(", ")))
+        .collect::<Vec<_>>();
+    Some(parts.join("; "))
+}
+
+/// Ordered argument completions exposed to the TUI composer for `/tidy`.
+pub(crate) fn tidy_completions() -> Vec<UiCompletion> {
+    let item = |value: &str, label: &str, description: &str| UiCompletion {
+        value: value.into(),
+        label: label.into(),
+        description: Some(description.into()),
+    };
+    vec![
+        item(
+            "settings",
+            "settings",
+            "Open the interactive pi-tidy settings popup",
+        ),
+        item(
+            "settings global",
+            "settings global",
+            "Open tidy settings targeting global (~/.pi/agent/settings.json)",
+        ),
+        item(
+            "settings project",
+            "settings project",
+            "Open tidy settings targeting this project (.pi/settings.json)",
+        ),
+        item(
+            "global ",
+            "global",
+            "Target global settings (~/.pi/agent/settings.json)",
+        ),
+        item(
+            "project ",
+            "project",
+            "Target this project's settings (.pi/settings.json)",
+        ),
+        item("turn ", "turn", "Toggle a turn's folded process"),
+        item("turn last", "last", "Toggle the most recent turn"),
+        item("status", "status", "Show active pi-tidy configuration"),
+        item("on", "on", "Enable pi-tidy presentation"),
+        item("off", "off", "Disable pi-tidy presentation"),
+        item("style ", "style", "Choose rail or frame edge style"),
+        item(
+            "style rail",
+            "rail",
+            "Top and bottom horizontal rules (default)",
+        ),
+        item("style frame", "frame", "Rounded box borders"),
+        item("turns ", "turns", "Whole-turn folding mode"),
+        item(
+            "turns afterRun",
+            "afterRun",
+            "Fold turns after the run settles",
+        ),
+        item("turns live", "live", "Fold turns while streaming"),
+        item("turns off", "off", "Disable whole-turn folding"),
+        item("group ", "group", "Toggle consecutive tool-call grouping"),
+        item("group on", "on", "Enable tool grouping"),
+        item("group off", "off", "Disable tool grouping"),
+        item("icons ", "icons", "Toggle Nerd Font icons"),
+        item("icons on", "on", "Enable Nerd Font icons"),
+        item("icons off", "off", "Disable Nerd Font icons"),
+        item("bash ", "bash", "Toggle bash syntax highlighting"),
+        item("bash on", "on", "Enable bash highlighting"),
+        item("bash off", "off", "Disable bash highlighting"),
+        item("diff ", "diff", "Toggle side-by-side split diffs"),
+        item("diff on", "on", "Enable split diffs"),
+        item("diff off", "off", "Disable split diffs"),
+        item(
+            "markdown ",
+            "markdown",
+            "Toggle Markdown write/read previews",
+        ),
+        item("markdown on", "on", "Enable Markdown previews"),
+        item("markdown off", "off", "Disable Markdown previews"),
+        item(
+            "latex ",
+            "latex",
+            "Toggle LaTeX previews and bare math rendering",
+        ),
+        item("latex on", "on", "Enable LaTeX rendering"),
+        item("latex off", "off", "Disable LaTeX rendering"),
+        item("metrics ", "metrics", "Toggle reply TTFT and tok/s metrics"),
+        item("metrics on", "on", "Enable reply metrics"),
+        item("metrics off", "off", "Disable reply metrics"),
+        item("swatches ", "swatches", "Toggle inline color swatches"),
+        item("swatches on", "on", "Enable hex/rgb/hsl swatches"),
+        item("swatches off", "off", "Disable hex/rgb/hsl swatches"),
+        item(
+            "messages ",
+            "messages",
+            "Toggle framed compaction/branch/shell/custom messages",
+        ),
+        item("messages on", "on", "Enable framed messages"),
+        item("messages off", "off", "Disable framed messages"),
+        item("copy ", "copy", "Toggle cleanCopy chrome stripping"),
+        item("copy on", "on", "Enable cleanCopy"),
+        item("copy off", "off", "Disable cleanCopy"),
+    ]
+}
 
 #[derive(Clone)]
 pub(crate) struct TidyCommand {
+    #[cfg(not(feature = "ratatui"))]
     config: TidyConfig,
-    store: Option<Arc<dyn TidySettingsStore>>,
+    #[cfg(feature = "ratatui")]
+    ui_state: Arc<crate::tui::state::TidyUiState>,
 }
 
 impl TidyCommand {
-    pub(crate) fn new(config: TidyConfig, store: Option<Arc<dyn TidySettingsStore>>) -> Self {
-        Self { config, store }
+    #[cfg(feature = "ratatui")]
+    pub(crate) fn new(ui_state: Arc<crate::tui::state::TidyUiState>) -> Self {
+        Self { ui_state }
+    }
+
+    #[cfg(not(feature = "ratatui"))]
+    pub(crate) fn new(config: TidyConfig) -> Self {
+        Self { config }
+    }
+
+    fn current_config(&self) -> TidyConfig {
+        #[cfg(feature = "ratatui")]
+        {
+            self.ui_state.config()
+        }
+        #[cfg(not(feature = "ratatui"))]
+        {
+            self.config.clone()
+        }
     }
 }
 
@@ -31,7 +325,7 @@ impl Command for TidyCommand {
             name: "tidy".into(),
             description: "Configure tidy frames, tool-group folding, and bash highlighting".into(),
             argument_hint: Some(
-                "[settings|status|on|off|style rounded|rail|group on|off|icons on|off|bash on|off|messages on|off|copy on|off]"
+                "[global|project] [settings|status|on|off|style rail|frame|group on|off|icons on|off|bash on|off|messages on|off|copy on|off|turn [number|last]]"
                     .into(),
             ),
         }
@@ -62,184 +356,489 @@ impl TidyCommand {
             return Err(CommandError::Aborted);
         }
         let tokens: Vec<&str> = arguments.split_whitespace().collect();
-        match tokens.as_slice() {
-            [] | ["status"] => {
-                context
-                    .ui
-                    .notify(NoticeLevel::Info, format_status(&self.config))?;
+        let scopes = context.settings().scopes();
+        let (explicit_scope, rest) = match tokens.as_slice() {
+            [first, tail @ ..] if is_scope_prefix(&scopes, first) => (Some(*first), tail),
+            slice => (None, slice),
+        };
+        match rest {
+            [] => {
+                if explicit_scope.is_some() {
+                    return self.open_interactive_settings(context, explicit_scope).await;
+                }
+                #[cfg(feature = "ratatui")]
+                if self
+                    .ui_state
+                    .launcher()
+                    .is_some_and(pi_plugin::ratatui::TuiOverlayLauncher::is_available)
+                {
+                    return self.open_interactive_settings(context, None).await;
+                }
+                let message = self.build_status_message(context, None).await?;
+                context.ui.notify(NoticeLevel::Info, message)?;
                 Ok(CommandOutcome::Handled)
             }
-            ["settings"] => self.open_interactive_settings(context).await,
-            ["on"] => self.set_enabled(context, true).await,
-            ["off"] => self.set_enabled(context, false).await,
+            ["status"] => {
+                let message = self.build_status_message(context, explicit_scope).await?;
+                context.ui.notify(NoticeLevel::Info, message)?;
+                Ok(CommandOutcome::Handled)
+            }
+            ["settings"] => self.open_interactive_settings(context, explicit_scope).await,
+            ["settings", scope] if explicit_scope.is_none() => {
+                self.open_interactive_settings(context, Some(*scope)).await
+            }
+            ["on"] => {
+                self.apply_patch(
+                    context,
+                    explicit_scope,
+                    TidyConfigPatch {
+                        enabled: Some(true),
+                        ..Default::default()
+                    },
+                    true,
+                )
+                .await
+            }
+            ["off"] => {
+                self.apply_patch(
+                    context,
+                    explicit_scope,
+                    TidyConfigPatch {
+                        enabled: Some(false),
+                        ..Default::default()
+                    },
+                    true,
+                )
+                .await
+            }
             ["style", value] => {
                 let style = TidyStyle::parse(value).ok_or_else(|| {
-                    CommandError::InvalidArguments("usage: /tidy style <rounded|rail>".into())
+                    CommandError::InvalidArguments("usage: /tidy [global|project] style <rail|frame>".into())
                 })?;
                 self.apply_patch(
                     context,
+                    explicit_scope,
                     TidyConfigPatch {
                         style: Some(style),
                         ..Default::default()
                     },
+                    true,
                 )
                 .await
             }
             ["group", value] => {
-                let enabled = parse_toggle(value, "usage: /tidy group <on|off>")?;
+                let enabled = parse_toggle(value, "usage: /tidy [global|project] group <on|off>")?;
                 self.apply_patch(
                     context,
+                    explicit_scope,
                     TidyConfigPatch {
                         group_tools: Some(enabled),
                         ..Default::default()
                     },
+                    true,
                 )
                 .await
             }
             ["icons", value] => {
-                let enabled = parse_toggle(value, "usage: /tidy icons <on|off>")?;
+                let enabled = parse_toggle(value, "usage: /tidy [global|project] icons <on|off>")?;
                 self.apply_patch(
                     context,
+                    explicit_scope,
                     TidyConfigPatch {
                         icons: Some(enabled),
                         ..Default::default()
                     },
+                    true,
                 )
                 .await
             }
             ["bash", value] => {
-                let enabled = parse_toggle(value, "usage: /tidy bash <on|off>")?;
+                let enabled = parse_toggle(value, "usage: /tidy [global|project] bash <on|off>")?;
                 self.apply_patch(
                     context,
+                    explicit_scope,
                     TidyConfigPatch {
                         highlight_bash: Some(enabled),
                         ..Default::default()
                     },
+                    true,
                 )
                 .await
             }
             ["messages", value] => {
-                let enabled = parse_toggle(value, "usage: /tidy messages <on|off>")?;
+                let enabled =
+                    parse_toggle(value, "usage: /tidy [global|project] messages <on|off>")?;
                 self.apply_patch(
                     context,
+                    explicit_scope,
                     TidyConfigPatch {
                         frame_messages: Some(enabled),
                         ..Default::default()
                     },
+                    true,
                 )
                 .await
             }
-            ["copy", value] => {
-                let enabled = parse_toggle(value, "usage: /tidy copy <on|off>")?;
+            ["turns", value] => {
+                let mode = TidyCollapseTurns::parse(value).ok_or_else(|| {
+                    CommandError::InvalidArguments(
+                        "usage: /tidy [global|project] turns <afterRun|live|off>".into(),
+                    )
+                })?;
                 self.apply_patch(
                     context,
+                    explicit_scope,
+                    TidyConfigPatch {
+                        collapse_turns: Some(mode),
+                        ..Default::default()
+                    },
+                    true,
+                )
+                .await
+            }
+            ["diff", value] => {
+                let enabled = parse_toggle(value, "usage: /tidy [global|project] diff <on|off>")?;
+                self.apply_patch(
+                    context,
+                    explicit_scope,
+                    TidyConfigPatch {
+                        split_diff: Some(enabled),
+                        ..Default::default()
+                    },
+                    true,
+                )
+                .await
+            }
+            ["markdown", value] => {
+                let enabled =
+                    parse_toggle(value, "usage: /tidy [global|project] markdown <on|off>")?;
+                self.apply_patch(
+                    context,
+                    explicit_scope,
+                    TidyConfigPatch {
+                        render_markdown: Some(enabled),
+                        ..Default::default()
+                    },
+                    true,
+                )
+                .await
+            }
+            ["latex", value] => {
+                let enabled = parse_toggle(value, "usage: /tidy [global|project] latex <on|off>")?;
+                self.apply_patch(
+                    context,
+                    explicit_scope,
+                    TidyConfigPatch {
+                        render_latex: Some(enabled),
+                        ..Default::default()
+                    },
+                    true,
+                )
+                .await
+            }
+            ["metrics", value] => {
+                let enabled =
+                    parse_toggle(value, "usage: /tidy [global|project] metrics <on|off>")?;
+                self.apply_patch(
+                    context,
+                    explicit_scope,
+                    TidyConfigPatch {
+                        reply_metrics: Some(enabled),
+                        ..Default::default()
+                    },
+                    true,
+                )
+                .await
+            }
+            ["swatches", value] => {
+                let enabled =
+                    parse_toggle(value, "usage: /tidy [global|project] swatches <on|off>")?;
+                self.apply_patch(
+                    context,
+                    explicit_scope,
+                    TidyConfigPatch {
+                        hex_swatches: Some(enabled),
+                        ..Default::default()
+                    },
+                    true,
+                )
+                .await
+            }
+            ["turn"] | ["turn", _] if explicit_scope.is_some() => Err(
+                CommandError::InvalidArguments(
+                    "turn folding is session-local and does not take a settings scope; use /tidy turn [number|last]"
+                        .into(),
+                ),
+            ),
+            ["turn"] => self.toggle_turn(context, None),
+            ["turn", arg] => {
+                let ord = if arg.eq_ignore_ascii_case("last") {
+                    None
+                } else {
+                    let parsed = arg.parse::<usize>().ok().filter(|&n| n >= 1).ok_or_else(|| {
+                        CommandError::InvalidArguments(format!(
+                            "Usage: /tidy turn [number|last] (got `{arg}`)"
+                        ))
+                    })?;
+                    Some(parsed)
+                };
+                self.toggle_turn(context, ord)
+            }
+            ["copy", value] => {
+                let enabled = parse_toggle(value, "usage: /tidy [global|project] copy <on|off>")?;
+                self.apply_patch(
+                    context,
+                    explicit_scope,
                     TidyConfigPatch {
                         clean_copy: Some(enabled),
                         ..Default::default()
                     },
+                    true,
                 )
                 .await
             }
             _ => Err(CommandError::InvalidArguments(
-                "usage: /tidy [settings|status|on|off|style rounded|rail|group on|off|icons on|off|bash on|off|messages on|off|copy on|off]"
+                "usage: /tidy [global|project] [settings|status|on|off|style rail|frame|group on|off|icons on|off|bash on|off|messages on|off|copy on|off|turn [number|last]]"
                     .into(),
             )),
         }
     }
 
+    async fn build_status_message(
+        &self,
+        context: &CommandContext,
+        explicit_scope: Option<&str>,
+    ) -> Result<String, CommandError> {
+        let store = context.settings_arc();
+        let requested = explicit_scope.map(str::to_string);
+        let entries = tokio::task::spawn_blocking(move || load_tidy_scope_entries(store.as_ref()))
+            .await
+            .map_err(|error| {
+                CommandError::Execution(format!("Tidy status task failed: {error}"))
+            })??;
+        if let Some(scope_name) = requested {
+            let Some(entry) = entries
+                .iter()
+                .find(|entry| entry.info.id.eq_ignore_ascii_case(&scope_name))
+            else {
+                let available = entries
+                    .iter()
+                    .map(|entry| entry.info.id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(CommandError::InvalidArguments(format!(
+                    "unknown tidy settings scope `{scope_name}` (available: {available})"
+                )));
+            };
+            let scope_tag = match entry.info.location.as_deref() {
+                Some(loc) => format!("{} ({loc})", entry.info.label),
+                None => entry.info.label.clone(),
+            };
+            let suffix = if !has_non_empty_namespace(entry.raw_namespace.as_ref()) {
+                " [no explicit tidy keys]"
+            } else {
+                ""
+            };
+            return Ok(format!(
+                "[scope: {scope_tag}{suffix}] {}",
+                format_status(&entry.base_config)
+            ));
+        }
+
+        let base = format_status(&self.current_config());
+        let active_override_scopes = entries
+            .iter()
+            .filter(|entry| {
+                !entry.info.is_default && has_non_empty_namespace(entry.raw_namespace.as_ref())
+            })
+            .map(|entry| entry.info.label.as_str())
+            .collect::<Vec<_>>();
+        if active_override_scopes.is_empty() {
+            Ok(base)
+        } else {
+            Ok(format!(
+                "{base} | overrides={}",
+                active_override_scopes.join(",")
+            ))
+        }
+    }
+
+    #[cfg(feature = "ratatui")]
+    fn toggle_turn(
+        &self,
+        context: &CommandContext,
+        ordinal: Option<usize>,
+    ) -> Result<CommandOutcome, CommandError> {
+        if !self.ui_state.is_tui_active() {
+            return Err(CommandError::Execution(
+                "/tidy turn requires an interactive TUI".into(),
+            ));
+        }
+        match self.ui_state.toggle_turn_by_ordinal(ordinal) {
+            Ok(msg) => {
+                context.ui.notify(NoticeLevel::Info, msg)?;
+                Ok(CommandOutcome::Handled)
+            }
+            Err(err) => Err(CommandError::Execution(err)),
+        }
+    }
+
+    #[cfg(not(feature = "ratatui"))]
+    fn toggle_turn(
+        &self,
+        _context: &CommandContext,
+        _ordinal: Option<usize>,
+    ) -> Result<CommandOutcome, CommandError> {
+        Err(CommandError::Execution(
+            "/tidy turn requires an interactive TUI".into(),
+        ))
+    }
+
+    #[cfg(feature = "ratatui")]
     async fn open_interactive_settings(
         &self,
         context: &CommandContext,
+        explicit_scope: Option<&str>,
     ) -> Result<CommandOutcome, CommandError> {
-        if context.ui.mode()? != PresentationMode::Tui || !context.ui.is_available()? {
+        let store = context.settings_arc();
+        let requested = explicit_scope.map(str::to_string);
+        let resolved = tokio::task::spawn_blocking(move || {
+            resolve_tidy_scopes(store.as_ref(), requested.as_deref())
+        })
+        .await
+        .map_err(|error| {
+            CommandError::Execution(format!("Tidy settings task failed: {error}"))
+        })??;
+
+        let Some(launcher) = self.ui_state.launcher().filter(|l| l.is_available()) else {
             return Err(CommandError::Execution(
-                "/tidy settings requires an interactive TUI; use /tidy style|group|icons|bash|messages|copy or edit settings.json"
+                "/tidy settings requires an interactive TUI; use /tidy [global|project] style|group|icons|bash|messages|copy or edit settings.json"
                     .into(),
             ));
-        }
-        let editor = TidySettingsEditor::new(&self.config);
-        let Some(patch) = context.ui.custom(editor, context.signal().clone()).await? else {
+        };
+        let overlay = crate::tui::settings_overlay::TidySettingsOverlay::from_scopes(
+            Arc::clone(&self.ui_state),
+            resolved,
+        );
+        let Some(outcome) = launcher
+            .run_overlay(overlay, context.signal().clone())
+            .await?
+        else {
             return Ok(CommandOutcome::Handled);
         };
-        if patch.is_empty() {
+        if outcome.patch.is_empty() {
             context
                 .ui
                 .notify(NoticeLevel::Info, "Tidy settings unchanged")?;
             return Ok(CommandOutcome::Handled);
         }
-        self.apply_patch(context, patch).await
+        self.apply_patch(
+            context,
+            outcome.target_scope.as_deref(),
+            outcome.patch,
+            outcome.needs_reload,
+        )
+        .await
     }
 
-    async fn set_enabled(
+    #[cfg(not(feature = "ratatui"))]
+    async fn open_interactive_settings(
         &self,
         context: &CommandContext,
-        enabled: bool,
+        explicit_scope: Option<&str>,
     ) -> Result<CommandOutcome, CommandError> {
-        let store = self.require_store()?;
-        context.session.id()?;
-        let path = tokio::task::spawn_blocking(move || store.set_enabled(enabled))
+        if let Some(requested) = explicit_scope {
+            let store = context.settings_arc();
+            let requested = requested.to_string();
+            tokio::task::spawn_blocking(move || {
+                resolve_tidy_scopes(store.as_ref(), Some(&requested))
+            })
             .await
             .map_err(|error| {
                 CommandError::Execution(format!("Tidy settings task failed: {error}"))
-            })?
-            .map_err(CommandError::Execution)?;
-        if context.signal().is_aborted() {
-            return Err(CommandError::Execution(format!(
-                "Tidy feature saved to {path}, but reload was cancelled; run /reload to apply"
-            )));
+            })??;
         }
-        let replacement = context.session.reload().await.map_err(|error| {
-            CommandError::Execution(format!(
-                "Tidy feature saved to {path}, but reload failed: {error}"
-            ))
-        })?;
-        replacement.ui.notify(
-            NoticeLevel::Info,
-            format!(
-                "Tidy {} (saved to {path} and reloaded)",
-                if enabled { "enabled" } else { "disabled" }
-            ),
-        )?;
-        Ok(CommandOutcome::Handled)
+        Err(CommandError::Execution(
+            "/tidy settings requires an interactive TUI; use /tidy [global|project] style|group|icons|bash|messages|copy or edit settings.json"
+                .into(),
+        ))
     }
 
     async fn apply_patch(
         &self,
         context: &CommandContext,
+        explicit_scope: Option<&str>,
         patch: TidyConfigPatch,
+        reload: bool,
     ) -> Result<CommandOutcome, CommandError> {
-        let store = self.require_store()?;
+        let json_patch = patch.to_json_patch();
+        let store = context.settings_arc();
+        let requested = explicit_scope.map(str::to_string);
         context.session.id()?;
-        let path = tokio::task::spawn_blocking(move || store.patch_config(patch))
+        let (target_info, shadowed_note, effective_after) =
+            tokio::task::spawn_blocking(move || -> Result<_, CommandError> {
+                let resolved = resolve_tidy_scopes(store.as_ref(), requested.as_deref())?;
+                let target = resolved.active();
+                let shadowed_note =
+                    format_shadowed_override_note(&target.shadowed_keys, &json_patch);
+                store
+                    .patch_namespace_in_scope(&target.info.id, TIDY_NAMESPACE, json_patch)
+                    .map_err(|error| CommandError::Execution(error.to_string()))?;
+                let effective_after = store
+                    .get_namespace(TIDY_NAMESPACE)
+                    .map_err(|error| CommandError::Execution(error.to_string()))?;
+                Ok((target.info.clone(), shadowed_note, effective_after))
+            })
             .await
             .map_err(|error| {
                 CommandError::Execution(format!("Tidy settings task failed: {error}"))
-            })?
-            .map_err(CommandError::Execution)?;
+            })??;
+
+        #[cfg(feature = "ratatui")]
+        if let Some(effective_val) = effective_after.as_ref() {
+            self.ui_state
+                .set_config(TidyConfig::from_settings(Some(effective_val)));
+        } else {
+            self.ui_state.with_config_mut(|cfg| cfg.apply_patch(&patch));
+        }
+        #[cfg(not(feature = "ratatui"))]
+        let _ = effective_after;
+
+        let target_suffix = format_scope_target(&target_info)
+            .map(|loc| format!(" to {loc}"))
+            .unwrap_or_default();
+        let override_suffix = shadowed_note
+            .map(|note| format!("; {note}"))
+            .unwrap_or_default();
+
+        if !reload {
+            context.ui.notify(
+                NoticeLevel::Info,
+                format!("Tidy settings saved{target_suffix}{override_suffix}"),
+            )?;
+            return Ok(CommandOutcome::Handled);
+        }
+
         if context.signal().is_aborted() {
             return Err(CommandError::Execution(format!(
-                "Tidy settings saved to {path}, but reload was cancelled; run /reload to apply"
+                "Tidy settings saved{target_suffix}, but reload was cancelled; run /reload to apply"
             )));
         }
         let replacement = context.session.reload().await.map_err(|error| {
             CommandError::Execution(format!(
-                "Tidy settings saved to {path}, but reload failed: {error}"
+                "Tidy settings saved{target_suffix}, but reload failed: {error}"
             ))
         })?;
-        replacement.ui.notify(
-            NoticeLevel::Info,
-            format!("Tidy settings saved to {path} and reloaded"),
-        )?;
-        Ok(CommandOutcome::Handled)
-    }
-
-    fn require_store(&self) -> Result<Arc<dyn TidySettingsStore>, CommandError> {
-        self.store.clone().ok_or_else(|| {
-            CommandError::Execution(
-                "Tidy settings persistence is unavailable in this host; configure TidyPlugin with a TidySettingsStore"
-                    .into(),
+        let message = if let Some(enabled) = patch.enabled {
+            format!(
+                "Tidy {} (saved{target_suffix} and reloaded){override_suffix}",
+                if enabled { "enabled" } else { "disabled" }
             )
-        })
+        } else {
+            format!("Tidy settings saved{target_suffix} and reloaded{override_suffix}")
+        };
+        replacement.ui.notify(NoticeLevel::Info, message)?;
+        Ok(CommandOutcome::Handled)
     }
 }
 
@@ -254,177 +853,18 @@ fn parse_toggle(value: &str, usage: &str) -> Result<bool, CommandError> {
 fn format_status(config: &TidyConfig) -> String {
     let flag = |b: bool| if b { "on" } else { "off" };
     format!(
-        "Tidy active — style={} | groupTools={} | icons={} | highlightBash={} (lines={}) | writePreviewLines={} | renderMarkdownRead={} | showDuration={} | frameMessages={} | cleanCopy={}",
+        "Tidy {} — style={} | collapseTurns={} | groupTools={} | icons={} | highlightBash={} (lines={}) | writeLines={} | splitDiff={} | renderMarkdown={} | renderLatex={} | cleanCopy={}",
+        if config.enabled { "active" } else { "paused" },
         config.style.as_str(),
+        config.collapse_turns.as_str(),
         flag(config.group_tools),
         flag(config.icons),
         flag(config.highlight_bash),
         config.bash_result_lines,
-        config.write_preview_lines,
-        flag(config.render_markdown_read),
-        flag(config.show_duration),
-        flag(config.frame_messages),
+        config.write_lines,
+        flag(config.split_diff),
+        flag(config.render_markdown),
+        flag(config.render_latex),
         flag(config.clean_copy),
     )
-}
-
-struct TidySettingsEditor {
-    initial_style: TidyStyle,
-    style: TidyStyle,
-    initial_flags: [bool; 7],
-    flags: [bool; 7],
-    focused: usize,
-}
-
-const FLAG_LABELS: [&str; 7] = [
-    "Group consecutive tool calls into a clickable line",
-    "Status icons on tool cards",
-    "Syntax-highlight bash / powershell commands",
-    "Render expanded Markdown read results",
-    "Show tool duration in frame header",
-    "Apply tidy frames to messages & summaries",
-    "Strip box borders when copying selected text",
-];
-
-impl TidySettingsEditor {
-    fn new(config: &TidyConfig) -> Self {
-        let flags = [
-            config.group_tools,
-            config.icons,
-            config.highlight_bash,
-            config.render_markdown_read,
-            config.show_duration,
-            config.frame_messages,
-            config.clean_copy,
-        ];
-        Self {
-            initial_style: config.style,
-            style: config.style,
-            initial_flags: flags,
-            flags,
-            focused: 0,
-        }
-    }
-
-    fn patch(&self) -> TidyConfigPatch {
-        let changed =
-            |idx: usize| (self.flags[idx] != self.initial_flags[idx]).then_some(self.flags[idx]);
-        TidyConfigPatch {
-            style: (self.style != self.initial_style).then_some(self.style),
-            group_tools: changed(0),
-            icons: changed(1),
-            highlight_bash: changed(2),
-            render_markdown_read: changed(3),
-            show_duration: changed(4),
-            frame_messages: changed(5),
-            clean_copy: changed(6),
-            bash_result_lines: None,
-            write_preview_lines: None,
-        }
-    }
-}
-
-impl UiComponent for TidySettingsEditor {
-    type Output = TidyConfigPatch;
-
-    fn render(&mut self) -> PluginContextResult<UiSurfaceFrame> {
-        let mut options = Vec::with_capacity(FLAG_LABELS.len() + 1);
-        options.push(format!("Frame style: {}", self.style.as_str()));
-        for (idx, label) in FLAG_LABELS.iter().enumerate() {
-            options.push(format!(
-                "[{}] {label}",
-                if self.flags[idx] { "x" } else { " " }
-            ));
-        }
-        Ok(UiSurfaceFrame {
-            shortcuts: vec![UiShortcut {
-                key: "space".into(),
-            }],
-            regions: vec![UiRegion {
-                id: "tidy-dialog".into(),
-                placement: UiRegionPlacement::Overlay,
-                overlay: Some(UiOverlayOptions {
-                    width: Some(74),
-                    ..Default::default()
-                }),
-                root: UiNode::new(
-                    "tidy-panel",
-                    UiNodeKind::Panel {
-                        title: "Tidy presentation settings".into(),
-                        child: Box::new(UiNode::new(
-                            "tidy-body",
-                            UiNodeKind::Column {
-                                gap: 1,
-                                children: vec![
-                                    UiNode::new(
-                                        "tidy-options",
-                                        UiNodeKind::Select {
-                                            options,
-                                            initial_selected: self.focused,
-                                        },
-                                    ),
-                                    UiNode::new(
-                                        "tidy-help",
-                                        UiNodeKind::Text {
-                                            text: "↑↓ move · Space toggle/cycle · Enter save & reload · Esc cancel".into(),
-                                            tone: UiTone::Muted,
-                                        },
-                                    ),
-                                ],
-                            },
-                        )),
-                    },
-                ),
-            }],
-            ..Default::default()
-        })
-    }
-
-    fn handle_event(
-        &mut self,
-        event: UiSurfaceEvent,
-    ) -> PluginContextResult<UiComponentUpdate<Self::Output>> {
-        let total = FLAG_LABELS.len() + 1;
-        match event {
-            UiSurfaceEvent::Interaction {
-                event: UiInteraction::Cancel,
-                ..
-            } => Ok(UiComponentUpdate::Cancel),
-            UiSurfaceEvent::Interaction {
-                node_id,
-                event: UiInteraction::Change { value },
-                ..
-            } if node_id == "tidy-options" => {
-                let index = serde_json::from_str::<u64>(value.get())
-                    .ok()
-                    .and_then(|index| usize::try_from(index).ok())
-                    .filter(|index| *index < total)
-                    .ok_or_else(|| {
-                        PluginContextError::Failed("Invalid tidy option selection".into())
-                    })?;
-                self.focused = index;
-                Ok(UiComponentUpdate::Continue(Vec::new()))
-            }
-            UiSurfaceEvent::Interaction {
-                event: UiInteraction::Shortcut { key },
-                ..
-            } if key == "space" => {
-                if self.focused == 0 {
-                    self.style = match self.style {
-                        TidyStyle::Rounded => TidyStyle::Rail,
-                        TidyStyle::Rail => TidyStyle::Rounded,
-                    };
-                } else if let Some(slot) = self.flags.get_mut(self.focused - 1) {
-                    *slot = !*slot;
-                }
-                Ok(UiComponentUpdate::Continue(Vec::new()))
-            }
-            UiSurfaceEvent::Interaction {
-                node_id,
-                event: UiInteraction::Submit { .. },
-                ..
-            } if node_id == "tidy-options" => Ok(UiComponentUpdate::Complete(self.patch())),
-            _ => Ok(UiComponentUpdate::Continue(Vec::new())),
-        }
-    }
 }

@@ -767,6 +767,12 @@ fn generic_presentation_renders_boxed_code_diff_and_recursive_trees() {
             ViewBlock::Diff {
                 diff: "-1 old\n+1 new".to_string(),
                 first_changed_line: Some(1),
+                file_path: None,
+                max_lines: None,
+                context_lines: None,
+                split: None,
+                split_min_width: None,
+                show_expand_hint: None,
             },
             ViewBlock::Tree {
                 nodes: vec![

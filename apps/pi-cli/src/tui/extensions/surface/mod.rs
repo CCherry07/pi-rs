@@ -56,7 +56,12 @@ pub(in crate::tui) enum Effect {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::tui) enum InputDisposition {
     Ignored,
+    /// Consumed by a local Rust control or focus change; screen needs redraw.
     Handled,
+    /// Dispatched asynchronously to a remote extension component (e.g. CustomInput / Shortcut);
+    /// the rendered surface has not changed yet.
+    Dispatched,
+    /// Deferred pending an async custom mouse reply; the rendered surface has not changed yet.
     Deferred,
 }
 
@@ -64,6 +69,16 @@ impl InputDisposition {
     pub(in crate::tui) fn consumed(self) -> bool {
         self != Self::Ignored
     }
+
+    pub(in crate::tui) fn needs_redraw(self) -> bool {
+        self == Self::Handled
+    }
+}
+
+pub(in crate::tui) struct SurfaceRequestOutcome {
+    pub(in crate::tui) effect: Option<Effect>,
+    pub(in crate::tui) visual_dirty: bool,
+    pub(in crate::tui) snapshot_dirty: bool,
 }
 
 impl Default for ExtensionSurface {
@@ -88,33 +103,69 @@ impl ExtensionSurface {
         request: SurfaceRequest,
         snapshot: &UiSurfaceSnapshot,
     ) -> Option<Effect> {
+        self.handle_request_tracked(request, snapshot).effect
+    }
+
+    pub(in crate::tui) fn handle_request_tracked(
+        &mut self,
+        request: SurfaceRequest,
+        snapshot: &UiSurfaceSnapshot,
+    ) -> SurfaceRequestOutcome {
         match request {
             SurfaceRequest::Exchange(frame, response) => {
-                self.exchange(frame, response, snapshot);
-                None
+                let changed = self.exchange(frame, response, snapshot);
+                SurfaceRequestOutcome {
+                    effect: None,
+                    visual_dirty: changed,
+                    snapshot_dirty: changed,
+                }
             }
             SurfaceRequest::Command(owner, UiCommand::Surface(UiSurfaceCommand::Close)) => {
                 self.retire(owner.clone());
                 self.refresh(snapshot);
-                Some(Effect::ClearOwner { owner })
+                SurfaceRequestOutcome {
+                    effect: Some(Effect::ClearOwner { owner }),
+                    visual_dirty: true,
+                    snapshot_dirty: true,
+                }
             }
-            SurfaceRequest::Command(owner, _) if !self.accepts(&owner) => None,
+            SurfaceRequest::Command(owner, _) if !self.accepts(&owner) => SurfaceRequestOutcome {
+                effect: None,
+                visual_dirty: false,
+                snapshot_dirty: false,
+            },
             SurfaceRequest::Command(owner, UiCommand::Surface(command)) => match command {
                 UiSurfaceCommand::Wake => {
                     self.wake(&owner, snapshot);
-                    None
+                    SurfaceRequestOutcome {
+                        effect: None,
+                        visual_dirty: false,
+                        snapshot_dirty: false,
+                    }
                 }
                 UiSurfaceCommand::Focus { region_id, node_id } => {
-                    self.focus(&owner, &region_id, &node_id);
-                    None
+                    let changed = self.focus(&owner, &region_id, &node_id);
+                    SurfaceRequestOutcome {
+                        effect: None,
+                        visual_dirty: changed,
+                        snapshot_dirty: changed,
+                    }
                 }
                 UiSurfaceCommand::Unfocus { region_id, target } => {
                     self.owners.unfocus(&owner, &region_id, target.as_ref());
-                    None
+                    SurfaceRequestOutcome {
+                        effect: None,
+                        visual_dirty: true,
+                        snapshot_dirty: true,
+                    }
                 }
                 UiSurfaceCommand::MouseResult { id, result } => {
-                    self.owners.mouse_result(&owner, id, result, snapshot);
-                    None
+                    let changed = self.owners.mouse_result(&owner, id, result, snapshot);
+                    SurfaceRequestOutcome {
+                        effect: None,
+                        visual_dirty: changed,
+                        snapshot_dirty: changed,
+                    }
                 }
                 UiSurfaceCommand::Close => unreachable!("close handled before owner admission"),
             },
@@ -125,15 +176,21 @@ impl ExtensionSurface {
                 ) {
                     self.cancel_mouse();
                 }
-                Some(Effect::HostOperation {
-                    owner,
-                    id,
-                    operation,
-                })
+                SurfaceRequestOutcome {
+                    effect: Some(Effect::HostOperation {
+                        owner,
+                        id,
+                        operation,
+                    }),
+                    visual_dirty: true,
+                    snapshot_dirty: true,
+                }
             }
-            SurfaceRequest::Command(owner, UiCommand::Product(command)) => {
-                Some(Effect::Product { owner, command })
-            }
+            SurfaceRequest::Command(owner, UiCommand::Product(command)) => SurfaceRequestOutcome {
+                effect: Some(Effect::Product { owner, command }),
+                visual_dirty: true,
+                snapshot_dirty: true,
+            },
         }
     }
 
@@ -219,10 +276,13 @@ impl ExtensionSurface {
         frame: UiSurfaceFrame,
         response: oneshot::Sender<UiSurfaceEvent>,
         snapshot: &UiSurfaceSnapshot,
-    ) {
+    ) -> bool {
         self.snapshot = snapshot.clone();
-        self.owners.exchange(frame, response, snapshot);
-        self.compose();
+        let changed = self.owners.exchange(frame, response, snapshot);
+        if changed {
+            self.compose();
+        }
+        changed
     }
     pub(in crate::tui) fn refresh(&mut self, snapshot: &UiSurfaceSnapshot) {
         let expected: HashMap<_, _> = snapshot
@@ -289,8 +349,11 @@ impl ExtensionSurface {
     pub(in crate::tui) fn take_mouse_selection_reset(&mut self) -> bool {
         self.owners.take_mouse_selection_reset()
     }
-    pub(in crate::tui) fn focus(&mut self, owner: &str, region_id: &str, node_id: &str) {
-        self.owners.focus(owner, region_id, node_id);
+    pub(in crate::tui) fn wants_mouse_event(&self, raw: crossterm::event::MouseEvent) -> bool {
+        self.owners.wants_mouse_event(raw)
+    }
+    pub(in crate::tui) fn focus(&mut self, owner: &str, region_id: &str, node_id: &str) -> bool {
+        self.owners.focus(owner, region_id, node_id)
     }
     pub(in crate::tui) fn accepts(&self, owner: &str) -> bool {
         self.owners.accepts(owner)
@@ -310,6 +373,9 @@ impl ExtensionSurface {
     }
     pub(in crate::tui) fn has_regions(&self) -> bool {
         !self.frame.regions.is_empty()
+    }
+    pub(in crate::tui) fn has_active_input_targets(&self) -> bool {
+        self.owners.has_active_input_targets()
     }
     pub(in crate::tui) fn has_focused_region(&self) -> bool {
         self.owners.has_focused_region()

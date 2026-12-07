@@ -1,5 +1,5 @@
 import { writeFileSync } from "node:fs";
-import type { PiExtensionApi } from "../../src/extension-api.js";
+import type { PiExtensionApi } from "../../src/protocol/api.js";
 
 /** Runs beside the original installed pi-tasks package; all state stays in the PTY temp directory. */
 export default function (pi: PiExtensionApi) {

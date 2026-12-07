@@ -406,6 +406,7 @@ impl AgentSession {
             initial_model_fallback_message: std::sync::Mutex::new(
                 options.initial_model_fallback_message,
             ),
+            cached_context_tokens: std::sync::Mutex::new(None),
         });
         Self::install_session_turn_control(&session)?;
         bridge::attach(&session);

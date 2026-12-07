@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { ExtensionUI } from "../src/extension-ui.js";
+import { ExtensionUI } from "../src/ui/extension-ui.js";
 
 const oracle: { commit: string; cases: { method: string; parameters: unknown[]; resultType: string; result?: unknown }[] } = JSON.parse(
   readFileSync(new URL("./fixtures/rpc-ui-oracle.json", import.meta.url), "utf8"),

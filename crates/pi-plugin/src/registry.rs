@@ -27,6 +27,15 @@ struct RegisteredCommand {
     completions: Arc<[crate::UiCompletion]>,
 }
 
+/// Feature-independent type-erased extension slot stored inside generation registries.
+/// Keeps `RegistriesBuilder` and `FrozenRegistries` byte-identical across feature sets.
+#[derive(Clone)]
+pub struct RegisteredExtension {
+    pub owner: PluginId,
+    pub slot: &'static str,
+    pub value: Arc<dyn std::any::Any + Send + Sync>,
+}
+
 #[derive(Default)]
 pub struct RegistriesBuilder {
     tools: HashMap<String, (PluginId, Arc<dyn Tool>)>,
@@ -46,6 +55,7 @@ pub struct RegistriesBuilder {
     typed_catalog_replacements: HashSet<(crate::ModelType, ProviderId)>,
     tool_presenters: Vec<(PluginId, Arc<dyn crate::ToolPresenter>)>,
     message_presenters: Vec<(PluginId, Arc<dyn crate::MessagePresenter>)>,
+    extensions: Vec<RegisteredExtension>,
 }
 
 impl RegistriesBuilder {
@@ -120,6 +130,17 @@ impl RegistriesBuilder {
         presenter: Arc<dyn crate::MessagePresenter>,
     ) {
         self.message_presenters.push((owner, presenter));
+    }
+
+    /// Registers a feature-independent generation extension under a named slot.
+    pub fn register_extension(
+        &mut self,
+        owner: PluginId,
+        slot: &'static str,
+        value: Arc<dyn std::any::Any + Send + Sync>,
+    ) {
+        self.extensions
+            .push(RegisteredExtension { owner, slot, value });
     }
 
     pub(crate) fn register_provider(
@@ -299,6 +320,7 @@ impl RegistriesBuilder {
                 self.tool_presenters,
                 self.message_presenters,
             )),
+            extensions: self.extensions.into(),
         }
     }
 }
@@ -311,6 +333,7 @@ pub struct FrozenRegistries {
     command_order: Vec<(crate::CommandSource, String)>,
     models: ModelRuntime,
     presenters: Arc<crate::PresentationRegistry>,
+    extensions: Arc<[RegisteredExtension]>,
 }
 
 impl FrozenRegistries {
@@ -338,6 +361,7 @@ impl FrozenRegistries {
             command_order: Vec::new(),
             models: self.models.clone(),
             presenters: Arc::clone(&self.presenters),
+            extensions: Arc::clone(&self.extensions),
         })
     }
 
@@ -367,6 +391,7 @@ impl FrozenRegistries {
             command_order: self.command_order.clone(),
             models: self.models.clone(),
             presenters: Arc::clone(&self.presenters),
+            extensions: Arc::clone(&self.extensions),
         }
     }
 
@@ -399,11 +424,29 @@ impl FrozenRegistries {
             command_order: Vec::new(),
             models: self.models.clone(),
             presenters: Arc::clone(&self.presenters),
+            extensions: Arc::clone(&self.extensions),
         }
     }
 
     pub fn presenters(&self) -> Arc<crate::PresentationRegistry> {
         Arc::clone(&self.presenters)
+    }
+
+    /// Returns all registered extensions matching `slot` in registration order.
+    pub fn extensions_for_slot<'a>(
+        &'a self,
+        slot: &'a str,
+    ) -> impl Iterator<Item = &'a RegisteredExtension> + 'a {
+        self.extensions.iter().filter(move |ext| ext.slot == slot)
+    }
+
+    /// Returns the last registered typed extension matching `slot`.
+    pub fn extension_for_slot<T: Send + Sync + 'static>(&self, slot: &str) -> Option<Arc<T>> {
+        self.extensions
+            .iter()
+            .rev()
+            .filter(|ext| ext.slot == slot)
+            .find_map(|ext| Arc::downcast::<T>(Arc::clone(&ext.value)).ok())
     }
 
     /// Looks up a command registered under an exact [`CommandSource`].

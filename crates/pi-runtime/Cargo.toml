@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = []
+ratatui = ["pi-plugin/ratatui"]
+
 [dependencies]
 pi-plugin.workspace = true
 futures.workspace = true

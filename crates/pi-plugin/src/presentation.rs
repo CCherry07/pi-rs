@@ -38,6 +38,27 @@ pub enum SemanticColor {
     ToolSuccessBg,
     ToolErrorBg,
     CustomMessageBg,
+    SelectedBg,
+    BashMode,
+    MdHeading,
+    MdLink,
+    MdLinkUrl,
+    MdCode,
+    MdCodeBlock,
+    MdQuote,
+    MdListBullet,
+    ToolDiffAdded,
+    ToolDiffRemoved,
+    ToolDiffContext,
+    SyntaxComment,
+    SyntaxKeyword,
+    SyntaxFunction,
+    SyntaxVariable,
+    SyntaxString,
+    SyntaxNumber,
+    SyntaxType,
+    SyntaxOperator,
+    SyntaxPunctuation,
 }
 
 /// Color reference supporting built-in semantic tokens, theme-customizable named slots with
@@ -260,9 +281,11 @@ pub enum FrameStyle {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bg: Option<StyleColor>,
     },
+    /// Left vertical rail (`│`), used by tree/subagent cards.
     Rail {
         color: StyleColor,
     },
+    /// Four-sided transparent rounded box with a plain string title.
     Bordered {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,
@@ -348,6 +371,18 @@ pub enum ViewBlock {
         diff: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         first_changed_line: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_lines: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context_lines: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        split: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        split_min_width: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        show_expand_hint: Option<bool>,
     },
     Tree {
         nodes: Vec<TreeNode>,
@@ -780,6 +815,12 @@ mod tests {
                 ViewBlock::Diff {
                     diff: "-1 a\n+1 b".to_string(),
                     first_changed_line: Some(1),
+                    file_path: Some("src/lib.rs".to_string()),
+                    max_lines: Some(20),
+                    context_lines: Some(4),
+                    split: Some(true),
+                    split_min_width: Some(72),
+                    show_expand_hint: Some(true),
                 },
                 ViewBlock::Tree {
                     nodes: vec![TreeNode::leaf(
@@ -817,6 +858,7 @@ mod tests {
         assert_eq!(encoded["body"][3]["startLine"], 1);
         assert_eq!(encoded["body"][3]["maxLines"], 4);
         assert_eq!(encoded["body"][4]["firstChangedLine"], 1);
+        assert_eq!(encoded["body"][4]["filePath"], "src/lib.rs");
         assert_eq!(encoded["body"][6]["mimeType"], "image/png");
         let decoded: Presentation =
             serde_json::from_value(encoded).expect("Presentation deserializes from JSON");

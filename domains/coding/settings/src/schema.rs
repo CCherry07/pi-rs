@@ -132,34 +132,7 @@ fn insert_model_and_feature_properties(properties: &mut Map<String, Value>) {
                 "schedule": { "type": "boolean", "default": false },
                 "skills": { "type": "boolean", "default": true },
                 "promptTemplates": { "type": "boolean", "default": true },
-                "sessionTransfer": { "type": "boolean", "default": true },
-                "tidy": { "type": "boolean", "default": false }
-            }
-        },
-        "tidy": {
-            "type": "object",
-            "description": "Settings for the built-in tidy presentation plugin (rounded transparent frames, tool-group folding, bash highlighting, and clean copy).",
-            "additionalProperties": false,
-            "properties": {
-                "style": {
-                    "type": "string",
-                    "enum": ["rounded", "rail"],
-                    "default": "rounded"
-                },
-                "icons": { "type": "boolean", "default": true },
-                "groupTools": { "type": "boolean", "default": true },
-                "alwaysShowTools": {
-                    "type": "array",
-                    "items": { "type": "string" },
-                    "default": ["edit", "hashline_edit", "spawn_agent"]
-                },
-                "highlightBash": { "type": "boolean", "default": true },
-                "bashResultLines": { "type": "integer", "minimum": 1, "maximum": 50, "default": 3 },
-                "writePreviewLines": { "type": "integer", "minimum": 1, "maximum": 50, "default": 6 },
-                "renderMarkdownRead": { "type": "boolean", "default": true },
-                "showDuration": { "type": "boolean", "default": true },
-                "frameMessages": { "type": "boolean", "default": true },
-                "cleanCopy": { "type": "boolean", "default": true }
+                "sessionTransfer": { "type": "boolean", "default": true }
             }
         },
         "codemode": {

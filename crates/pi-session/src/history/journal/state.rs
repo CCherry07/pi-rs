@@ -121,6 +121,10 @@ impl SessionState {
         }
     }
 
+    pub(crate) fn sequence(&self) -> u64 {
+        self.sequence
+    }
+
     pub(crate) fn next_sequence(&self) -> u64 {
         self.sequence.saturating_add(1)
     }

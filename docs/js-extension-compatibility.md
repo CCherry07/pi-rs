@@ -204,7 +204,7 @@ take precedence over package-root aliases so resolution cannot produce paths suc
 `build/index.mjs/value`.
 
 Module resolution coverage does not imply that every runtime export from the upstream JavaScript
-Agent, provider, or TUI implementations exists in pi-rs. The compatibility module (`packages/pi/src/compat-api.ts`)
+Agent, provider, or TUI implementations exists in pi-rs. The compatibility module (`packages/pi/src/compat/index.ts`)
 exposes runtime-neutral Pi extension helpers — including truncation and file-mutation helpers
 (`DEFAULT_MAX_LINES`, `DEFAULT_MAX_BYTES`, `truncateHead`, `truncateTail`, `truncateLine`, `formatSize`,
 `formatReadLineRange`, `withFileMutationQueue`), diff/highlighting/frontmatter helpers

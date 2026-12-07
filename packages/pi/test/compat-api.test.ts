@@ -57,10 +57,10 @@ import {
   truncateToVisualLines,
   uuidv7,
   withFileMutationQueue,
-} from "../src/compat-api.js";
-import { ExtensionHost } from "../src/extension-host.js";
-import { parseGenerationManifest } from "../src/extension-protocol.js";
-import { piTheme } from "../src/pi-component-adapter.js";
+} from "../src/compat/index.js";
+import { ExtensionHost } from "../src/runtime/extension-host.js";
+import { parseGenerationManifest } from "../src/protocol/extension.js";
+import { piTheme } from "../src/ui/component-adapter.js";
 
 test("truncation, formatting, and file-mutation-queue helpers match legacy Pi semantics", async () => {
   assert.equal(DEFAULT_MAX_LINES, 2000);

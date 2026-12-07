@@ -47,7 +47,7 @@ use crate::{Config, read_stored_credential};
 
 use activation::{BaseToolSelectionScopes, PreparedProductActivation, prepare_native_packages};
 use composition::{
-    CodingTidyStore, GenerationComponents, RuntimeBuildInput, RuntimeBuildOutcome,
+    CodingPluginSettingsStore, GenerationComponents, RuntimeBuildInput, RuntimeBuildOutcome,
     additional_active_tools, prepare_memory,
 };
 use inventory::{configured_native_plugin_ids, javascript_inventory_labels};
@@ -71,6 +71,8 @@ pub struct ProductSessionFactory {
     dynamic_mcp: DynamicMcpRegistry,
     base_tool_scopes: BaseToolSelectionScopes,
     subagents: SubagentRuntime,
+    #[cfg(feature = "ratatui")]
+    tui_overlay_launcher: pi_plugin::ratatui::TuiOverlayLauncher,
 }
 
 impl ProductSessionFactory {
@@ -96,6 +98,8 @@ impl ProductSessionFactory {
             dynamic_mcp: DynamicMcpRegistry::default(),
             base_tool_scopes: BaseToolSelectionScopes::default(),
             subagents: SubagentRuntime::default(),
+            #[cfg(feature = "ratatui")]
+            tui_overlay_launcher: pi_plugin::ratatui::TuiOverlayLauncher::unavailable(),
         }
     }
 
@@ -132,6 +136,15 @@ impl ProductSessionFactory {
 
     pub fn with_plugin_ui_bridge(mut self, bridge: Arc<dyn PluginUiBridge>) -> Self {
         self.plugin_ui_bridge = Some(bridge);
+        self
+    }
+
+    #[cfg(feature = "ratatui")]
+    pub fn with_tui_overlay_launcher(
+        mut self,
+        launcher: pi_plugin::ratatui::TuiOverlayLauncher,
+    ) -> Self {
+        self.tui_overlay_launcher = launcher;
         self
     }
 }
@@ -373,12 +386,12 @@ impl SessionGenerationFactory for ProductSessionFactory {
         );
         let context_access: Arc<dyn PluginContext> = plugin_context.clone();
 
-        let tidy_store: Arc<dyn pi_plugin_tidy::TidySettingsStore> = Arc::new(
-            CodingTidyStore::new(self.settings.clone(), settings_context.clone()),
+        let plugin_settings: Arc<dyn pi_plugin::PluginSettingsStore> = Arc::new(
+            CodingPluginSettingsStore::new(self.settings.clone(), settings_context.clone()),
         );
         let components = GenerationComponents {
             features: FeaturesPlugin::new(self.settings.clone(), settings_context, config.features),
-            tidy_store,
+            plugin_settings,
             workspace_plugin,
             native: &native_plugins,
             javascript: js_phase.generation.as_ref(),
@@ -410,6 +423,8 @@ impl SessionGenerationFactory for ProductSessionFactory {
                 builtin_providers,
                 telemetry: telemetry_context,
                 base_tool_lease: Some(base_tool_lease),
+                #[cfg(feature = "ratatui")]
+                tui_overlay_launcher: self.tui_overlay_launcher.clone(),
             })
         })
         .map_err(SessionError::from)

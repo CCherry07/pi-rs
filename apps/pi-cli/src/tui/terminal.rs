@@ -25,7 +25,7 @@ use super::extensions;
 use super::input::InputStream as EventStream;
 use super::view::draw_project_trust_prompt;
 
-pub(in crate::tui) type TuiTerminal = Terminal<CrosstermBackend<Stdout>>;
+pub(in crate::tui) type TuiTerminal = Terminal<CrosstermBackend<io::BufWriter<Stdout>>>;
 
 const TERMINAL_COLOR_QUERY_TIMEOUT: Duration = Duration::from_millis(100);
 pub(in crate::tui) const MOUSE_SCROLL_LINES_PER_TICK: usize = 3;
@@ -37,10 +37,45 @@ const TERMINAL_MODE_FULLSCREEN_RAW: u8 = 2;
 static ACTIVE_TERMINAL_MODE: std::sync::atomic::AtomicU8 =
     std::sync::atomic::AtomicU8::new(TERMINAL_MODE_INACTIVE);
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::tui) enum PointerShape {
+    #[default]
+    Default,
+    Pointer,
+    Grab,
+    Grabbing,
+}
+
+impl PointerShape {
+    pub(in crate::tui) const fn osc22_name(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Pointer => "pointer",
+            Self::Grab => "grab",
+            Self::Grabbing => "grabbing",
+        }
+    }
+}
+
+pub(in crate::tui) fn write_osc22_pointer_shape(
+    writer: &mut impl io::Write,
+    shape: PointerShape,
+    in_tmux: bool,
+) -> io::Result<()> {
+    let name = shape.osc22_name();
+    if in_tmux {
+        write!(writer, "\x1bPtmux;\x1b\x1b]22;{name}\x1b\x1b\\\x1b\\")
+    } else {
+        write!(writer, "\x1b]22;{name}\x1b\\")
+    }
+}
+
 pub(in crate::tui) struct TerminalSession {
     terminal: TuiTerminal,
     pub(in crate::tui) fullscreen: bool,
     active: bool,
+    pointer_shape: PointerShape,
+    in_tmux: bool,
     progress_owner: Option<String>,
     program_status: Option<(String, String, Option<String>, Option<u8>)>,
 }
@@ -51,9 +86,24 @@ impl TerminalSession {
             terminal: setup_terminal(fullscreen)?,
             fullscreen,
             active: true,
+            pointer_shape: PointerShape::Default,
+            in_tmux: std::env::var_os("TMUX").is_some(),
             progress_owner: None,
             program_status: None,
         })
+    }
+
+    /// Emit OSC 22 pointer shape (`pointer` over clickable/expandable targets, `grab`/`grabbing`
+    /// over the scrollbar, `default` otherwise), writing only on state transitions so pointer
+    /// movement within the same region writes nothing.
+    pub(in crate::tui) fn set_pointer_shape(&mut self, shape: PointerShape) -> io::Result<()> {
+        if !self.active || !self.fullscreen || self.pointer_shape == shape {
+            return Ok(());
+        }
+        self.pointer_shape = shape;
+        let backend = self.terminal.backend_mut();
+        write_osc22_pointer_shape(backend, shape, self.in_tmux)?;
+        backend.flush()
     }
 
     pub(in crate::tui) fn terminal_mut(&mut self) -> &mut TuiTerminal {
@@ -131,6 +181,7 @@ impl TerminalSession {
             return Ok(());
         }
         self.active = false;
+        self.pointer_shape = PointerShape::Default;
         restore_terminal(&mut self.terminal, self.fullscreen)
     }
 
@@ -646,7 +697,11 @@ pub(in crate::tui) fn setup_terminal(fullscreen: bool) -> io::Result<TuiTerminal
     } else {
         write!(stdout, "\x1b[>4;2m\x1b[?2031h")?;
     }
-    let mut terminal = Terminal::new(CrosstermBackend::new(stdout))?;
+    stdout.flush()?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(io::BufWriter::with_capacity(
+        64 * 1024,
+        stdout,
+    )))?;
     terminal.clear()?;
     restore_guard.active = false;
     Ok(terminal)
@@ -672,9 +727,15 @@ pub(in crate::tui) fn restore_terminal_writer(
         &mut first_error,
         write!(
             writer,
-            "\x1b]9;4;0;0\x07\x1b]7501;state=clear\x1b\\\x1b[>4;0m\x1b[?2031l"
+            "\x1b]22;default\x1b\\\x1b]9;4;0;0\x07\x1b]7501;state=clear\x1b\\\x1b[>4;0m\x1b[?2031l"
         ),
     );
+    if std::env::var_os("TMUX").is_some() {
+        record_terminal_cleanup_error(
+            &mut first_error,
+            write_osc22_pointer_shape(writer, PointerShape::Default, true),
+        );
+    }
     if fullscreen {
         record_terminal_cleanup_error(&mut first_error, leave_fullscreen(writer));
     } else if let Err(error) = write!(writer, "\r\n") {
@@ -692,8 +753,19 @@ fn record_terminal_cleanup_error(first_error: &mut Option<io::Error>, result: io
     }
 }
 
+/// Whether the real terminal hardware cursor should be shown when `settings.showHardwareCursor`
+/// is unset.
+///
+/// Deliberate `pi-rs` divergence from `legacy/pi` (which defaulted to `false` with an SGR 7 fake
+/// block cursor): showing the native terminal hardware cursor by default avoids terminals with
+/// `window-padding-color = extend` (e.g. Ghostty) bleeding a column-0 reverse-video cell into the
+/// left window margin, while still respecting explicit `settings.showHardwareCursor = false` or
+/// `PI_HARDWARE_CURSOR=0`.
 pub(in crate::tui) fn hardware_cursor_enabled() -> bool {
-    std::env::var("PI_HARDWARE_CURSOR").ok().as_deref() == Some("1")
+    !matches!(
+        std::env::var("PI_HARDWARE_CURSOR").ok().as_deref(),
+        Some("0" | "false" | "FALSE" | "no" | "NO")
+    )
 }
 
 pub(in crate::tui) fn sync_ime_cursor<B: ratatui::backend::Backend>(

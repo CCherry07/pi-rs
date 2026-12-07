@@ -30,7 +30,7 @@
   },
   "scripts": {
     "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\"",
-    "build": "npm run clean && tsc",
+    "build": "npm run clean && tsc -p tsconfig.build.json",
     "postbuild": "node -e \"for (const file of new Set(Object.values(require('./package.json').bin))) require('node:fs').chmodSync(file, 0o755)\"",
     "build:native": "tsx ./scripts/release.ts native",
     "build:native:release": "tsx ./scripts/release.ts native --release",

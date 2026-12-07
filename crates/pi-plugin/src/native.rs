@@ -9,6 +9,12 @@ pub use serde_json::Value as PluginOptionsValue;
 
 /// Version of the trusted Rust-ABI plugin contract.
 ///
+/// ABI 42 adds generic [`crate::PluginSettingsStore`] on `PrepareContext` and `CommandContext`,
+/// trims legacy Ratatui-specific IR variants from [`crate::Presentation`], extends
+/// [`NativePluginDescriptorV1`] with layout-invariant `ratatui_abi_version` and
+/// `ratatui_fingerprint` fields, and adds the companion `pi_plugin_create_tui_v42` dual-handle
+/// constructor for `#[pi_plugin::native_plugin(ratatui)]` libraries.
+/// ABI 41 extended the semantic [`crate::Presentation`] IR.
 /// ABI 40 adds frontend-agnostic semantic [`crate::Presentation`] IR, composable
 /// [`crate::ToolPresenter`]/[`crate::MessagePresenter`] middleware registration on
 /// `RegisterContext`, plugin-published [`crate::ActivitySnapshot`]s on `SessionContext`, and
@@ -59,8 +65,57 @@ pub use serde_json::Value as PluginOptionsValue;
 /// tool argument preparation.
 /// Hosts must reject older artifacts before resolving their Rust-ABI
 /// constructors.
-pub const NATIVE_PLUGIN_ABI_VERSION: u32 = 40;
+pub const NATIVE_PLUGIN_ABI_VERSION: u32 = 42;
+pub const RATATUI_PLUGIN_ABI_VERSION: u32 = 1;
 pub const BUILD_FINGERPRINT: &str = env!("PI_PLUGIN_BUILD_FINGERPRINT");
+/// Exact Ratatui ABI build fingerprint when `feature = "ratatui"` is enabled; empty otherwise.
+pub const RATATUI_BUILD_FINGERPRINT: &str = env!("PI_PLUGIN_RATATUI_FINGERPRINT");
+
+/// Compile-time FNV-1a layout signature over the `ratatui-core` types that cross the native
+/// `cdylib` ABI boundary (`Buffer`, `Cell`, `Style`, `Color`, `Modifier`, `Line`, `Span`, `Rect`).
+///
+/// Guards against accidental feature-unification drift (for example `ratatui-core/underline-color`)
+/// between a standalone plugin `cdylib` and its host binary. Zero when `feature = "ratatui"` is off.
+#[cfg(feature = "ratatui")]
+pub const RATATUI_LAYOUT_HASH: u64 = {
+    const fn mix(mut h: u64, value: usize) -> u64 {
+        let bytes = (value as u64).to_le_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            h ^= bytes[i] as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            i += 1;
+        }
+        h
+    }
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    h = mix(h, core::mem::size_of::<ratatui_core::buffer::Buffer>());
+    h = mix(h, core::mem::align_of::<ratatui_core::buffer::Buffer>());
+    h = mix(h, core::mem::size_of::<ratatui_core::buffer::Cell>());
+    h = mix(h, core::mem::align_of::<ratatui_core::buffer::Cell>());
+    h = mix(h, core::mem::size_of::<ratatui_core::style::Style>());
+    h = mix(h, core::mem::align_of::<ratatui_core::style::Style>());
+    h = mix(h, core::mem::size_of::<ratatui_core::style::Color>());
+    h = mix(h, core::mem::align_of::<ratatui_core::style::Color>());
+    h = mix(h, core::mem::size_of::<ratatui_core::style::Modifier>());
+    h = mix(h, core::mem::align_of::<ratatui_core::style::Modifier>());
+    h = mix(h, core::mem::size_of::<ratatui_core::text::Line<'static>>());
+    h = mix(
+        h,
+        core::mem::align_of::<ratatui_core::text::Line<'static>>(),
+    );
+    h = mix(h, core::mem::size_of::<ratatui_core::text::Span<'static>>());
+    h = mix(
+        h,
+        core::mem::align_of::<ratatui_core::text::Span<'static>>(),
+    );
+    h = mix(h, core::mem::size_of::<ratatui_core::layout::Rect>());
+    h = mix(h, core::mem::align_of::<ratatui_core::layout::Rect>());
+    if h == 0 { 1 } else { h }
+};
+
+#[cfg(not(feature = "ratatui"))]
+pub const RATATUI_LAYOUT_HASH: u64 = 0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u32)]
@@ -117,6 +172,14 @@ pub struct NativePluginDescriptorV1 {
     pub id: NativeBytes,
     pub version: NativeBytes,
     pub build_fingerprint: NativeBytes,
+    /// Non-zero (`RATATUI_PLUGIN_ABI_VERSION`) when the library exports `pi_plugin_create_tui_v42`;
+    /// `0` for non-Ratatui plugins. Always present to keep descriptor layout identical across features.
+    pub ratatui_abi_version: u32,
+    /// Exact Ratatui ABI build fingerprint when `ratatui_abi_version != 0`; empty otherwise.
+    pub ratatui_fingerprint: NativeBytes,
+    /// Layout signature over `ratatui-core` ABI-crossing types when `ratatui_abi_version != 0`;
+    /// `0` otherwise. Always present to keep descriptor layout identical across features.
+    pub ratatui_layout_hash: u64,
 }
 
 // SAFETY: Every pointer field follows the same immutable-static invariant as
@@ -128,10 +191,17 @@ unsafe impl Sync for NativePluginDescriptorV1 {}
 pub type PluginDescriptorFnV1 = unsafe extern "C" fn() -> *const NativePluginDescriptorV1;
 pub type PluginOptionsSchemaFnV1 = unsafe fn() -> String;
 
-pub type PluginCreateV40 =
+pub type PluginCreateV42 =
     fn(&PrepareContext, &PluginOptionsValue) -> Result<Option<Arc<dyn Plugin>>, PrepareError>;
 
-pub type ProviderPluginCreateV40 = fn(
+#[cfg(feature = "ratatui")]
+pub type PluginCreateTuiV42 =
+    fn(
+        &PrepareContext,
+        &PluginOptionsValue,
+    ) -> Result<Option<(Arc<dyn Plugin>, Arc<dyn crate::ratatui::TuiPlugin>)>, PrepareError>;
+
+pub type ProviderPluginCreateV42 = fn(
     &PrepareContext,
     &PluginOptionsValue,
 ) -> Result<Option<Arc<dyn ProviderPlugin>>, PrepareError>;

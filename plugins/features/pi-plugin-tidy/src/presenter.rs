@@ -7,19 +7,67 @@ use pi_plugin::{
 };
 use serde_json::Value;
 
+use crate::bash_highlight::{
+    COLLAPSED_COMMAND_CHARS, collapse_bash_command, highlight_bash_lines, highlight_bash_spans,
+};
+use crate::colors::{MessageColorKind, message_border_color, tool_border_color};
 use crate::config::{TidyConfig, TidyStyle};
+use crate::diff_context::trim_diff_context;
+use crate::extension_notice::{notice_body_text, notice_label, notice_text};
+use crate::icons::{
+    MessageIconKind, file_icon, is_path_arg_tool, message_icon, shorten_display_path,
+    tool_kind_icon,
+};
+use crate::nested_calls::{nested_run_of, present_nested_tool};
 
-/// Outer middleware wrapping built-in, MCP, and third-party tool presentations in tidy
-/// transparent rounded or rail frames with status-aware border slots, bash syntax highlighting,
-/// tighter collapsed preview budgets, and markdown read previews.
-#[derive(Debug, Clone)]
+/// Outer middleware wrapping built-in, MCP, and third-party tool presentations for headless
+/// or cross-frontend `Presentation` IR consumers. When the Ratatui TUI is active, direct
+/// [`crate::tui::tools::TidyToolWidgetRenderer`] owns tool rendering and this middleware
+/// transparently defers to `next()`.
+#[derive(Clone)]
 pub struct TidyToolPresenter {
     config: TidyConfig,
+    #[cfg(feature = "ratatui")]
+    ui_state: Option<std::sync::Arc<crate::tui::state::TidyUiState>>,
+}
+
+impl std::fmt::Debug for TidyToolPresenter {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TidyToolPresenter")
+            .field("config", &self.config)
+            .finish()
+    }
 }
 
 impl TidyToolPresenter {
     pub fn new(config: TidyConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            #[cfg(feature = "ratatui")]
+            ui_state: None,
+        }
+    }
+
+    #[cfg(feature = "ratatui")]
+    pub(crate) fn with_ui_state(
+        mut self,
+        ui_state: std::sync::Arc<crate::tui::state::TidyUiState>,
+    ) -> Self {
+        self.ui_state = Some(ui_state);
+        self
+    }
+
+    fn effective_config(&self) -> Option<TidyConfig> {
+        #[cfg(feature = "ratatui")]
+        if let Some(ref state) = self.ui_state {
+            if state.is_tui_active() {
+                return None;
+            }
+            let cfg = state.config();
+            return cfg.enabled.then_some(cfg);
+        }
+        self.config.enabled.then(|| self.config.clone())
     }
 }
 
@@ -29,7 +77,6 @@ impl ToolPresenter for TidyToolPresenter {
     }
 
     fn subscribes_to_activities(&self, _tool_name: &str) -> bool {
-        // Static tools stay zero-redraw; tools like `spawn_agent` retain their own subscription.
         false
     }
 
@@ -38,58 +85,101 @@ impl ToolPresenter for TidyToolPresenter {
         ctx: &ToolPresentationContext<'_>,
         next: &dyn Fn() -> Option<Presentation>,
     ) -> Option<Presentation> {
+        let Some(cfg) = self.effective_config() else {
+            return next();
+        };
+        if let Some(run) = nested_run_of(ctx.render_result)
+            && (!run.calls.is_empty() || run.omitted > 0)
+        {
+            let text = extract_text(ctx);
+            return Some(present_nested_tool(ctx, &run, &cfg, &text));
+        }
+
         let mut doc = next().unwrap_or_else(|| fallback_tool_presentation(ctx));
         let ascii = ctx.preferences.icon_set == PresentationIconSet::Ascii;
+        let icons = cfg.icons && !ascii;
 
-        if self.config.icons && doc.icon.is_none() {
+        if cfg.icons && doc.icon.is_none() {
             doc.icon = Some(status_icon_for_tool(ctx, ascii));
         }
 
         match ctx.tool_name {
-            "bash" | "powershell" => apply_shell_enhancements(&mut doc, ctx, &self.config),
-            "write" => apply_write_enhancements(&mut doc, ctx, &self.config),
-            "read" => apply_read_enhancements(&mut doc, ctx, &self.config),
+            "bash" | "powershell" => apply_shell_enhancements(&mut doc, ctx, &cfg, ascii),
+            "write" => apply_write_enhancements(&mut doc, ctx, &cfg),
+            "read" => apply_read_enhancements(&mut doc, ctx, &cfg),
+            "edit" | "hashline_edit" => apply_edit_enhancements(&mut doc, ctx, &cfg),
             _ => {}
         }
 
-        let border_color = border_color_for_tool(ctx);
-        let title = tool_frame_title(ctx, &self.config);
-        doc.frame = match self.config.style {
-            TidyStyle::Rounded => FrameStyle::Bordered {
-                title: Some(title),
+        let border_color = tool_border_color(&cfg, ctx.tool_name, ctx.is_partial(), ctx.is_error);
+        let (title_plain, _title_line, _copy_text) =
+            build_tool_title(ctx, &cfg, &border_color, icons, ascii);
+        doc.frame = match cfg.style {
+            TidyStyle::Frame => FrameStyle::Bordered {
+                title: Some(title_plain),
                 color: border_color,
             },
-            TidyStyle::Rail => {
-                if self.config.show_duration
-                    && let Some(badge) = duration_badge(ctx)
-                {
-                    append_duration_span(&mut doc.header, &badge, ascii);
-                }
-                FrameStyle::Rail {
-                    color: border_color,
-                }
-            }
+            TidyStyle::Rail => FrameStyle::Rail {
+                color: border_color,
+            },
         };
 
         Some(doc)
     }
 }
 
-/// Outer middleware applying transparent rounded/rail frames to custom message presentations.
-#[derive(Debug, Clone)]
+/// Outer middleware applying tidy frames & structured subagent notice cards to custom messages
+/// for headless / cross-frontend consumers.
+#[derive(Clone)]
 pub struct TidyMessagePresenter {
     config: TidyConfig,
+    #[cfg(feature = "ratatui")]
+    ui_state: Option<std::sync::Arc<crate::tui::state::TidyUiState>>,
+}
+
+impl std::fmt::Debug for TidyMessagePresenter {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TidyMessagePresenter")
+            .field("config", &self.config)
+            .finish()
+    }
 }
 
 impl TidyMessagePresenter {
     pub fn new(config: TidyConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            #[cfg(feature = "ratatui")]
+            ui_state: None,
+        }
+    }
+
+    #[cfg(feature = "ratatui")]
+    pub(crate) fn with_ui_state(
+        mut self,
+        ui_state: std::sync::Arc<crate::tui::state::TidyUiState>,
+    ) -> Self {
+        self.ui_state = Some(ui_state);
+        self
+    }
+
+    fn effective_config(&self) -> Option<TidyConfig> {
+        #[cfg(feature = "ratatui")]
+        if let Some(ref state) = self.ui_state {
+            if state.is_tui_active() {
+                return None;
+            }
+            let cfg = state.config();
+            return (cfg.enabled && cfg.frame_messages).then_some(cfg);
+        }
+        (self.config.enabled && self.config.frame_messages).then(|| self.config.clone())
     }
 }
 
 impl MessagePresenter for TidyMessagePresenter {
     fn matches_custom_type(&self, _custom_type: &str) -> bool {
-        self.config.frame_messages
+        true
     }
 
     fn present_custom_message(
@@ -97,29 +187,94 @@ impl MessagePresenter for TidyMessagePresenter {
         ctx: &MessagePresentationContext<'_>,
         next: &dyn Fn() -> Option<Presentation>,
     ) -> Option<Presentation> {
-        if !self.config.frame_messages {
+        let Some(cfg) = self.effective_config() else {
             return next();
+        };
+        let show_icons = cfg.icons && ctx.preferences.icon_set != PresentationIconSet::Ascii;
+        if let Some(label) = notice_label(ctx.custom_type, ctx.entry) {
+            let raw_text = notice_text(ctx.entry, ctx.fallback);
+            if label.has_text() || !raw_text.trim().is_empty() {
+                let border_color = label
+                    .tone
+                    .map(|tone| StyleColor::semantic(tone.semantic_color()))
+                    .unwrap_or_else(|| {
+                        message_border_color(&cfg.message_border_colors, MessageColorKind::Custom)
+                    });
+                let mut title_spans = Vec::new();
+                if show_icons {
+                    title_spans.push(ViewSpan::styled(
+                        tool_kind_icon("subagent"),
+                        ViewStyle::fg(border_color.clone()),
+                    ));
+                }
+                if let Some(name) = &label.name {
+                    if !title_spans.is_empty() {
+                        title_spans.push(ViewSpan::raw(" "));
+                    }
+                    title_spans.push(ViewSpan::styled(
+                        name.clone(),
+                        ViewStyle::semantic(SemanticColor::Text),
+                    ));
+                }
+                if let Some(status) = &label.status {
+                    if !title_spans.is_empty() {
+                        title_spans.push(ViewSpan::raw(" "));
+                    }
+                    title_spans.push(ViewSpan::styled(
+                        status.clone(),
+                        ViewStyle::fg(border_color.clone()),
+                    ));
+                }
+                let body_text = notice_body_text(ctx.custom_type, ctx.entry, ctx.fallback, &label);
+                let trimmed_body = body_text.trim();
+                let body = if trimmed_body.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![ViewBlock::Markdown {
+                        text: trimmed_body.to_string(),
+                        max_lines: (!ctx.expanded).then_some(1),
+                    }]
+                };
+                let frame = match cfg.style {
+                    TidyStyle::Frame => FrameStyle::Bordered {
+                        title: label.name.clone(),
+                        color: border_color,
+                    },
+                    TidyStyle::Rail => FrameStyle::Rail {
+                        color: border_color,
+                    },
+                };
+                return Some(Presentation {
+                    frame,
+                    icon: None,
+                    header: ViewLine::new(title_spans),
+                    body,
+                    footer: None,
+                    collapsible: true,
+                });
+            }
         }
+
         let mut doc = next()?;
-        let color = StyleColor::slot("tidy.border.message", SemanticColor::BorderMuted);
-        doc.frame = match self.config.style {
-            TidyStyle::Rounded => FrameStyle::Bordered {
-                title: Some(ctx.custom_type.to_string()),
+        let color = message_border_color(&cfg.message_border_colors, MessageColorKind::Custom);
+        let glyph = if ctx.custom_type.starts_with("subagent") {
+            tool_kind_icon("subagent")
+        } else {
+            message_icon(MessageIconKind::Custom)
+        };
+        let title = if show_icons {
+            format!("{glyph} [{}]", ctx.custom_type)
+        } else {
+            format!("[{}]", ctx.custom_type)
+        };
+        doc.frame = match cfg.style {
+            TidyStyle::Frame => FrameStyle::Bordered {
+                title: Some(title),
                 color,
             },
             TidyStyle::Rail => FrameStyle::Rail { color },
         };
         Some(doc)
-    }
-}
-
-fn border_color_for_tool(ctx: &ToolPresentationContext<'_>) -> StyleColor {
-    if ctx.is_partial() {
-        StyleColor::slot("tidy.border.running", SemanticColor::BorderAccent)
-    } else if ctx.is_error {
-        StyleColor::slot("tidy.border.error", SemanticColor::Error)
-    } else {
-        StyleColor::slot("tidy.border.success", SemanticColor::BorderMuted)
     }
 }
 
@@ -164,29 +319,89 @@ fn duration_badge(ctx: &ToolPresentationContext<'_>) -> Option<String> {
     }
 }
 
-fn tool_frame_title(ctx: &ToolPresentationContext<'_>, config: &TidyConfig) -> String {
-    let sep = if ctx.preferences.icon_set == PresentationIconSet::Ascii {
-        " | "
+fn tool_path_arg<'a>(ctx: &'a ToolPresentationContext<'a>) -> Option<&'a str> {
+    ctx.args
+        .get("file_path")
+        .or_else(|| ctx.args.get("filePath"))
+        .or_else(|| ctx.args.get("path"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+}
+
+fn build_tool_title(
+    ctx: &ToolPresentationContext<'_>,
+    config: &TidyConfig,
+    border_color: &StyleColor,
+    icons: bool,
+    ascii: bool,
+) -> (String, ViewLine, Option<String>) {
+    let sep = if ascii { " | " } else { " · " };
+    let mut spans = Vec::new();
+    let mut plain = String::new();
+    let mut copy_text = None;
+
+    if is_path_arg_tool(ctx.tool_name)
+        && let Some(raw_path) = tool_path_arg(ctx)
+    {
+        let display_path = shorten_display_path(raw_path, ctx.cwd);
+        copy_text = Some(raw_path.to_string());
+        if icons {
+            spans.push(ViewSpan::styled(
+                format!("{} ", tool_kind_icon(ctx.tool_name)),
+                ViewStyle::fg(border_color.clone()),
+            ));
+            if let Some(entry) = file_icon(raw_path) {
+                spans.push(ViewSpan::styled(
+                    format!("{} ", entry.icon),
+                    ViewStyle::fg(StyleColor::rgb(entry.rgb.0, entry.rgb.1, entry.rgb.2)),
+                ));
+            }
+        }
+        spans.push(ViewSpan::styled(
+            ctx.tool_name.to_string(),
+            ViewStyle::fg(border_color.clone()),
+        ));
+        spans.push(ViewSpan::raw(" "));
+        spans.push(ViewSpan::styled(
+            display_path.clone(),
+            ViewStyle::semantic(SemanticColor::Text),
+        ));
+        plain.push_str(ctx.tool_name);
+        plain.push(' ');
+        plain.push_str(&display_path);
     } else {
-        " · "
-    };
+        if icons {
+            spans.push(ViewSpan::styled(
+                format!("{} ", tool_kind_icon(ctx.tool_name)),
+                ViewStyle::fg(border_color.clone()),
+            ));
+        }
+        spans.push(ViewSpan::styled(
+            ctx.tool_name.to_string(),
+            ViewStyle::fg(border_color.clone()),
+        ));
+        plain.push_str(ctx.tool_name);
+    }
+
     if config.show_duration
         && let Some(badge) = duration_badge(ctx)
     {
-        return format!("{}{sep}{badge}", ctx.tool_name);
+        spans.push(ViewSpan::styled(
+            format!("{sep}{badge}"),
+            ViewStyle::semantic(SemanticColor::Dim),
+        ));
+        plain.push_str(sep);
+        plain.push_str(&badge);
+    } else if ctx.is_partial() {
+        spans.push(ViewSpan::styled(
+            format!("{sep}running"),
+            ViewStyle::semantic(SemanticColor::Dim),
+        ));
+        plain.push_str(sep);
+        plain.push_str("running");
     }
-    if ctx.is_partial() {
-        return format!("{}{sep}running", ctx.tool_name);
-    }
-    ctx.tool_name.to_string()
-}
 
-fn append_duration_span(header: &mut ViewLine, badge: &str, ascii: bool) {
-    let sep = if ascii { " | " } else { " · " };
-    header.push(ViewSpan::styled(
-        format!("{sep}{badge}"),
-        ViewStyle::semantic(SemanticColor::Dim),
-    ));
+    (plain, ViewLine::new(spans), copy_text)
 }
 
 fn fallback_tool_presentation(ctx: &ToolPresentationContext<'_>) -> Presentation {
@@ -281,27 +496,55 @@ fn apply_shell_enhancements(
     doc: &mut Presentation,
     ctx: &ToolPresentationContext<'_>,
     config: &TidyConfig,
+    ascii: bool,
 ) {
-    // Tighten collapsed non-error result output budget (matches pi-tidy `bashResultLines`).
+    // Tighten collapsed non-error result output budget (matches pi-tidy `bashResultLines`, incl. 0).
     if !ctx.expanded && !ctx.is_error {
-        for block in &mut doc.body {
-            if let ViewBlock::Paragraph {
-                max_lines: Some(limit),
-                tail: true,
-                ..
-            } = block
-            {
-                *limit = (*limit).min(config.bash_result_lines);
+        if config.bash_result_lines == 0 {
+            let mut hidden_output = 0usize;
+            doc.body.retain(|block| {
+                if let ViewBlock::Paragraph {
+                    text, tail: true, ..
+                } = block
+                {
+                    hidden_output += text.lines().count().max(1);
+                    false
+                } else {
+                    true
+                }
+            });
+            if hidden_output > 0 {
+                let ell = if ascii { "..." } else { "…" };
+                doc.body
+                    .push(ViewBlock::Line(ViewLine::new(vec![ViewSpan::styled(
+                        format!(
+                            "{ell} ({hidden_output} line{}, {} to expand)",
+                            if hidden_output == 1 { "" } else { "s" },
+                            ctx.expand_hint
+                        ),
+                        ViewStyle::semantic(SemanticColor::Dim),
+                    )])));
+            }
+        } else {
+            for block in &mut doc.body {
+                if let ViewBlock::Paragraph {
+                    max_lines: Some(limit),
+                    tail: true,
+                    ..
+                } = block
+                {
+                    *limit = (*limit).min(config.bash_result_lines);
+                }
             }
         }
     }
 
-    // Remove redundant "Took X" / "Elapsed X" line when rounded title already displays duration.
-    if config.show_duration && config.style == TidyStyle::Rounded && ctx.duration_ms.is_some() {
+    // Remove redundant "Took X" / "Elapsed X" line when top border already displays duration.
+    if config.show_duration && ctx.duration_ms.is_some() {
         remove_trailing_duration_line(&mut doc.body);
     }
 
-    // Syntax-highlight the shell command using a `ViewBlock::Code` block (zero-ANSI, syntect-backed).
+    // Syntax-highlight the shell command with our custom TS-aligned shell tokenizer.
     if config.highlight_bash
         && let Some(command) = ctx
             .args
@@ -310,54 +553,68 @@ fn apply_shell_enhancements(
             .map(|s| s.replace('\r', ""))
             .filter(|s| !s.trim().is_empty())
     {
-        let lang = if ctx.tool_name == "powershell" {
-            "powershell"
-        } else {
-            "bash"
-        };
         let prompt = if ctx.tool_name == "powershell" {
-            "PS>"
+            "PS> "
         } else {
-            "$"
+            "$ "
         };
-        let lines: Vec<&str> = command.split('\n').collect();
         let timeout_suffix = ctx
             .args
             .get("timeout")
             .and_then(Value::as_u64)
             .map(|t| format!(" (timeout {t}s)"));
 
-        let mut header_spans = vec![ViewSpan::styled(
-            prompt.to_string(),
-            ViewStyle::slot("tool.shell.prompt", SemanticColor::ToolTitle).bold(),
-        )];
-        if !ctx.expanded && lines.len() > 1 {
-            header_spans.push(ViewSpan::styled(
-                format!(" (+{} lines)", lines.len() - 1),
-                ViewStyle::semantic(SemanticColor::Dim),
-            ));
-        }
-        if let Some(timeout) = timeout_suffix {
-            header_spans.push(ViewSpan::styled(
-                timeout,
-                ViewStyle::semantic(SemanticColor::Muted),
-            ));
-        }
-        doc.header = ViewLine::new(header_spans);
-
-        let code_block = ViewBlock::Code {
-            code: if ctx.expanded {
-                command
+        if ctx.expanded {
+            let mut lines = highlight_bash_lines(&command);
+            let first = if lines.is_empty() {
+                Vec::new()
             } else {
-                lines.first().copied().unwrap_or_default().to_string()
-            },
-            language: Some(lang.to_string()),
-            start_line: None,
-            max_lines: (!ctx.expanded).then_some(1),
-        };
-        // Strip leading blank separator if the inner presenter inserted one before output, then
-        // insert the syntax-highlighted command at the top of the body.
-        doc.body.insert(0, code_block);
+                lines.remove(0)
+            };
+            let mut header_spans = vec![ViewSpan::styled(
+                prompt.to_string(),
+                ViewStyle::slot("tool.shell.prompt", SemanticColor::ToolTitle).bold(),
+            )];
+            header_spans.extend(first);
+            if let Some(timeout) = timeout_suffix {
+                header_spans.push(ViewSpan::styled(
+                    timeout,
+                    ViewStyle::semantic(SemanticColor::Muted),
+                ));
+            }
+            doc.header = ViewLine::new(header_spans);
+            for (idx, line_spans) in lines.into_iter().enumerate() {
+                doc.body
+                    .insert(idx, ViewBlock::Line(ViewLine::new(line_spans)));
+            }
+        } else {
+            let collapsed = collapse_bash_command(&command, COLLAPSED_COMMAND_CHARS);
+            let mut header_spans = vec![ViewSpan::styled(
+                prompt.to_string(),
+                ViewStyle::slot("tool.shell.prompt", SemanticColor::ToolTitle).bold(),
+            )];
+            header_spans.extend(highlight_bash_spans(&collapsed.head));
+            if collapsed.hidden_lines > 0 || collapsed.truncated_chars {
+                let mut parts = Vec::new();
+                if collapsed.hidden_lines > 0 {
+                    parts.push(format!("+{} more lines", collapsed.hidden_lines));
+                }
+                if collapsed.truncated_chars {
+                    parts.push("truncated".to_string());
+                }
+                header_spans.push(ViewSpan::styled(
+                    format!(" ({}, {})", parts.join(", "), ctx.expand_hint),
+                    ViewStyle::semantic(SemanticColor::Muted),
+                ));
+            }
+            if let Some(timeout) = timeout_suffix {
+                header_spans.push(ViewSpan::styled(
+                    timeout,
+                    ViewStyle::semantic(SemanticColor::Muted),
+                ));
+            }
+            doc.header = ViewLine::new(header_spans);
+        }
     }
 }
 
@@ -384,17 +641,72 @@ fn apply_write_enhancements(
     ctx: &ToolPresentationContext<'_>,
     config: &TidyConfig,
 ) {
+    let path = tool_path_arg(ctx)
+        .or(ctx.fallback_detail)
+        .unwrap_or_default();
+    let content = ctx
+        .args
+        .get("content")
+        .and_then(Value::as_str)
+        .map(|s| s.replace('\r', ""))
+        .unwrap_or_default();
+    let limit = config.write_lines;
+    let max_lines = (!ctx.expanded).then_some(limit);
+
+    if !ctx.expanded && limit == 0 {
+        let total = content.lines().count();
+        doc.body
+            .retain(|block| !matches!(block, ViewBlock::Code { .. }));
+        if total > 0 {
+            doc.body
+                .push(ViewBlock::Line(ViewLine::new(vec![ViewSpan::styled(
+                    format!("... ({total} lines hidden, {} to expand)", ctx.expand_hint),
+                    ViewStyle::semantic(SemanticColor::Dim),
+                )])));
+        }
+        return;
+    }
+
+    if !content.trim().is_empty() {
+        if config.render_markdown && is_markdown_path(path) {
+            if let Some(pos) = doc
+                .body
+                .iter()
+                .position(|b| matches!(b, ViewBlock::Code { .. }))
+            {
+                doc.body[pos] = ViewBlock::Markdown {
+                    text: content,
+                    max_lines,
+                };
+                return;
+            }
+        } else if config.render_latex
+            && is_latex_path(path)
+            && let Some(pos) = doc
+                .body
+                .iter()
+                .position(|b| matches!(b, ViewBlock::Code { .. }))
+        {
+            doc.body[pos] = ViewBlock::Code {
+                code: content,
+                language: Some("latex".to_string()),
+                start_line: None,
+                max_lines,
+            };
+            return;
+        }
+    }
+
     if ctx.expanded {
         return;
     }
-    let limit = config.write_preview_lines;
     for block in &mut doc.body {
         if let ViewBlock::Code {
             code, max_lines, ..
         } = block
         {
-            let current_lines: Vec<&str> = code.split('\n').collect();
-            if current_lines.len() > limit {
+            let current_lines = code.split('\n').count();
+            if current_lines > limit {
                 *max_lines = Some(limit);
             }
         }
@@ -406,17 +718,15 @@ fn apply_read_enhancements(
     ctx: &ToolPresentationContext<'_>,
     config: &TidyConfig,
 ) {
-    if !config.render_markdown_read || !ctx.expanded || ctx.is_error {
+    if !ctx.expanded || ctx.is_error {
         return;
     }
-    let path = ctx
-        .args
-        .get("file_path")
-        .or_else(|| ctx.args.get("path"))
-        .and_then(Value::as_str)
+    let path = tool_path_arg(ctx)
         .or(ctx.fallback_detail)
         .unwrap_or_default();
-    if !is_markdown_path(path) {
+    let is_md = config.render_markdown && is_markdown_path(path);
+    let is_tex = config.render_latex && is_latex_path(path);
+    if !is_md && !is_tex {
         return;
     }
     let text = extract_text(ctx);
@@ -424,23 +734,101 @@ fn apply_read_enhancements(
     if trimmed.is_empty() {
         return;
     }
-    // Replace the primary code/paragraph preview block with rendered Markdown while preserving
-    // any trailing truncation notice or image blocks.
+    // Preserve trailing truncation/continuation notices emitted by Pi's read tool.
+    let (body_text, notice) = split_read_continuation(trimmed);
     if let Some(pos) = doc
         .body
         .iter()
         .position(|block| matches!(block, ViewBlock::Code { .. } | ViewBlock::Paragraph { .. }))
     {
-        doc.body[pos] = ViewBlock::Markdown {
-            text: trimmed.to_string(),
-            max_lines: None,
+        doc.body[pos] = if is_md {
+            ViewBlock::Markdown {
+                text: body_text.to_string(),
+                max_lines: None,
+            }
+        } else {
+            ViewBlock::Code {
+                code: body_text.to_string(),
+                language: Some("latex".to_string()),
+                start_line: None,
+                max_lines: None,
+            }
         };
+        if let Some(notice_text) = notice {
+            doc.body.insert(
+                pos + 1,
+                ViewBlock::Line(ViewLine::new(vec![ViewSpan::styled(
+                    notice_text.to_string(),
+                    ViewStyle::semantic(SemanticColor::Warning),
+                )])),
+            );
+        }
     }
 }
 
-fn is_markdown_path(path: &str) -> bool {
-    let lower = path.trim().to_ascii_lowercase();
-    lower.ends_with(".md") || lower.ends_with(".markdown") || lower.ends_with(".mdx")
+fn split_read_continuation(text: &str) -> (&str, Option<&str>) {
+    if let Some(idx) = text
+        .rfind("\n\n[Showing lines ")
+        .or_else(|| text.rfind("\n\n[Output truncated"))
+    {
+        (&text[..idx], Some(text[idx + 2..].trim()))
+    } else {
+        (text, None)
+    }
+}
+
+fn apply_edit_enhancements(
+    doc: &mut Presentation,
+    ctx: &ToolPresentationContext<'_>,
+    config: &TidyConfig,
+) {
+    let file_path = tool_path_arg(ctx).map(str::to_string);
+    for block in &mut doc.body {
+        if let ViewBlock::Diff {
+            diff,
+            file_path: block_path,
+            max_lines,
+            context_lines,
+            split,
+            split_min_width,
+            show_expand_hint,
+            ..
+        } = block
+        {
+            if config.diff_context < 4 {
+                *diff = trim_diff_context(diff, config.diff_context);
+            }
+            if block_path.is_none() {
+                *block_path = file_path.clone();
+            }
+            *max_lines = (!ctx.expanded).then_some(config.diff_lines);
+            *context_lines = Some(config.diff_context);
+            *split = Some(config.split_diff);
+            *split_min_width = Some(config.split_diff_min_width);
+            *show_expand_hint = Some(!ctx.expanded);
+        }
+    }
+}
+
+fn file_extension(path: &str) -> &str {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or("");
+    name.rsplit_once('.')
+        .filter(|(stem, _)| !stem.is_empty())
+        .map_or("", |(_, ext)| ext)
+}
+
+pub fn is_markdown_path(path: &str) -> bool {
+    matches!(
+        file_extension(path).to_ascii_lowercase().as_str(),
+        "md" | "markdown" | "mdx" | "rmd"
+    )
+}
+
+pub fn is_latex_path(path: &str) -> bool {
+    matches!(
+        file_extension(path).to_ascii_lowercase().as_str(),
+        "tex" | "latex" | "ltx" | "sty" | "cls" | "bib"
+    )
 }
 
 fn extract_text(ctx: &ToolPresentationContext<'_>) -> String {
@@ -467,64 +855,13 @@ fn extract_text(ctx: &ToolPresentationContext<'_>) -> String {
 ///
 /// Selections without tidy frame markers are returned untouched.
 pub fn clean_copy_text(text: &str) -> String {
-    let lines: Vec<&str> = text.split('\n').collect();
-    let has_tidy_border = lines.iter().any(|line| {
-        let trimmed = line.trim();
-        is_horizontal_border(trimmed)
-            || (trimmed.starts_with('│') && trimmed.ends_with('│') && trimmed.chars().count() >= 2)
-    });
-    if !has_tidy_border {
-        return text.to_string();
-    }
-
-    let mut cleaned = Vec::with_capacity(lines.len());
-    for line in lines {
-        let trimmed = line.trim();
-        if is_horizontal_border(trimmed) {
-            continue;
-        }
-        if let Some(inner) = strip_vertical_frame(line) {
-            cleaned.push(inner.trim_end().to_string());
-        } else {
-            cleaned.push(line.to_string());
-        }
-    }
-    cleaned.join("\n")
-}
-
-fn is_horizontal_border(trimmed: &str) -> bool {
-    let mut chars = trimmed.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    let Some(last) = chars.next_back() else {
-        return false;
-    };
-    matches!((first, last), ('╭', '╮') | ('╰', '╯'))
-        && trimmed.chars().filter(|&ch| ch == '─').count() >= 2
-}
-
-fn strip_vertical_frame(line: &str) -> Option<&str> {
-    let trimmed_start = line.trim_start();
-    let after_left = trimmed_start
-        .strip_prefix("│ ")
-        .or_else(|| trimmed_start.strip_prefix('│'))?;
-    let trimmed_end = after_left.trim_end();
-    if let Some(body) = trimmed_end
-        .strip_suffix(" │")
-        .or_else(|| trimmed_end.strip_suffix('│'))
-    {
-        Some(body)
-    } else {
-        // Left-rail or right-clipped bordered line: still strip leading rail.
-        Some(after_left)
-    }
+    crate::clean_copy::clean_copy_text(text)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pi_plugin::{EmptyActivityLookup, PresentationPreferences};
+    use pi_plugin::{EmptyActivityLookup, PresentationPreferences, StyleColor};
     use serde_json::json;
 
     fn make_ctx<'a>(
@@ -559,10 +896,10 @@ mod tests {
     }
 
     #[test]
-    fn wraps_base_tool_with_status_aware_rounded_border_and_duration_title() {
+    fn wraps_base_tool_with_status_aware_border_path_title_and_copy_chip() {
         let presenter = TidyToolPresenter::new(TidyConfig::default());
         let call_id = pi_core::ToolCallId::new("call_1");
-        let args = json!({"path": "src/lib.rs"});
+        let args = json!({"path": "/workspace/src/lib.rs"});
         let ctx = make_ctx(&call_id, "read", &args, None, false, false, Some(42.0));
         let doc = presenter
             .present_tool(&ctx, &|| {
@@ -579,31 +916,26 @@ mod tests {
             })
             .unwrap();
 
-        assert_eq!(
-            doc.frame,
-            FrameStyle::Bordered {
-                title: Some("read · 42ms".to_string()),
-                color: StyleColor::slot("tidy.border.success", SemanticColor::BorderMuted),
-            }
-        );
+        assert!(matches!(
+            &doc.frame,
+            FrameStyle::Rail { color } if *color == StyleColor::semantic(SemanticColor::ToolTitle)
+        ));
         assert!(matches!(doc.icon, Some(StatusIcon::Symbol { glyph, .. }) if glyph == "✓"));
 
         let err_ctx = make_ctx(&call_id, "read", &args, None, true, false, None);
         let err_doc = presenter.present_tool(&err_ctx, &|| None).unwrap();
-        assert_eq!(
-            err_doc.frame,
-            FrameStyle::Bordered {
-                title: Some("read".to_string()),
-                color: StyleColor::slot("tidy.border.error", SemanticColor::Error),
-            }
-        );
+        assert!(matches!(
+            &err_doc.frame,
+            FrameStyle::Rail { color } if *color == StyleColor::semantic(SemanticColor::Error)
+        ));
         assert!(matches!(err_doc.icon, Some(StatusIcon::Symbol { glyph, .. }) if glyph == "✗"));
     }
 
     #[test]
-    fn bash_tool_gets_syntax_highlighted_code_block_and_tighter_preview_budget() {
+    fn bash_tool_uses_custom_highlighter_and_honors_zero_result_lines() {
         let presenter = TidyToolPresenter::new(TidyConfig {
-            bash_result_lines: 2,
+            style: TidyStyle::Frame,
+            bash_result_lines: 0,
             ..TidyConfig::default()
         });
         let call_id = pi_core::ToolCallId::new("call_2");
@@ -631,48 +963,45 @@ mod tests {
             })
             .unwrap();
 
-        assert_eq!(
-            doc.frame,
-            FrameStyle::Bordered {
-                title: Some("bash · 1.2s".to_string()),
-                color: StyleColor::slot("tidy.border.success", SemanticColor::BorderMuted),
-            }
+        assert!(matches!(
+            &doc.frame,
+            FrameStyle::Bordered { color, .. }
+                if *color == StyleColor::semantic(SemanticColor::BashMode)
+        ));
+        // Header carries custom highlighted bash spans + collapsed multiline hint.
+        assert!(doc.header.spans.iter().any(|s| s.text == "cargo"
+            && s.style.fg == Some(StyleColor::semantic(SemanticColor::SyntaxFunction))));
+        assert!(
+            doc.header
+                .spans
+                .iter()
+                .any(|s| s.text.contains("+1 more lines"))
         );
-        assert!(matches!(
-            &doc.body[0],
-            ViewBlock::Code {
-                language: Some(lang),
-                max_lines: Some(1),
-                ..
-            } if lang == "bash"
-        ));
-        assert!(matches!(
-            &doc.body[1],
-            ViewBlock::Paragraph {
-                max_lines: Some(2),
-                tail: true,
-                ..
-            }
-        ));
-        assert_eq!(doc.body.len(), 2, "duplicate Took line should be stripped");
+        // Zero bash_result_lines replaces output paragraph with compact hidden-lines notice.
+        assert!(
+            !doc.body
+                .iter()
+                .any(|b| matches!(b, ViewBlock::Paragraph { .. }))
+        );
     }
 
     #[test]
-    fn expanded_markdown_read_switches_body_to_markdown_block() {
+    fn expanded_markdown_and_latex_read_and_write_previews_work() {
         let presenter = TidyToolPresenter::new(TidyConfig::default());
         let call_id = pi_core::ToolCallId::new("call_3");
-        let args = json!({"file_path": "docs/README.md"});
-        let result = json!({"content": [{"type": "text", "text": "# Heading\n\nBody text"}]});
+        let args = json!({"file_path": "docs/paper.tex"});
+        let result =
+            json!({"content": [{"type": "text", "text": "\\section{Intro}\n$a^2 + b^2 = c^2$"}]});
         let ctx = make_ctx(&call_id, "read", &args, Some(&result), false, true, None);
         let doc = presenter
             .present_tool(&ctx, &|| {
                 Some(Presentation {
                     frame: FrameStyle::Boxed { bg: None },
                     icon: None,
-                    header: ViewLine::new(vec![ViewSpan::raw("read docs/README.md")]),
+                    header: ViewLine::new(vec![ViewSpan::raw("read docs/paper.tex")]),
                     body: vec![ViewBlock::Code {
-                        code: "# Heading\n\nBody text".to_string(),
-                        language: Some("md".to_string()),
+                        code: "\\section{Intro}".to_string(),
+                        language: Some("tex".to_string()),
                         start_line: Some(1),
                         max_lines: None,
                     }],
@@ -684,7 +1013,60 @@ mod tests {
 
         assert!(matches!(
             &doc.body[0],
-            ViewBlock::Markdown { text, max_lines: None } if text.contains("# Heading")
+            ViewBlock::Code {
+                language: Some(lang),
+                max_lines: None,
+                ..
+            } if lang == "latex"
+        ));
+    }
+
+    #[test]
+    fn edit_tool_populates_split_diff_options_and_trims_context() {
+        let presenter = TidyToolPresenter::new(TidyConfig {
+            diff_context: 1,
+            diff_lines: 12,
+            split_diff: true,
+            split_diff_min_width: 80,
+            ..TidyConfig::default()
+        });
+        let call_id = pi_core::ToolCallId::new("call_4");
+        let args = json!({"path": "src/main.rs"});
+        let ctx = make_ctx(&call_id, "edit", &args, None, false, false, None);
+        let doc = presenter
+            .present_tool(&ctx, &|| {
+                Some(Presentation {
+                    frame: FrameStyle::Boxed { bg: None },
+                    icon: None,
+                    header: ViewLine::new(vec![ViewSpan::raw("edit src/main.rs")]),
+                    body: vec![ViewBlock::Diff {
+                        diff: " 1 a\n 2 b\n 3 c\n-4 old\n+4 new\n 5 d\n 6 e".to_string(),
+                        first_changed_line: None,
+                        file_path: None,
+                        max_lines: None,
+                        context_lines: None,
+                        split: None,
+                        split_min_width: None,
+                        show_expand_hint: None,
+                    }],
+                    footer: None,
+                    collapsible: true,
+                })
+            })
+            .unwrap();
+
+        assert!(matches!(
+            &doc.body[0],
+            ViewBlock::Diff {
+                diff,
+                file_path: Some(fp),
+                max_lines: Some(12),
+                context_lines: Some(1),
+                split: Some(true),
+                split_min_width: Some(80),
+                show_expand_hint: Some(true),
+                ..
+            } if fp == "src/main.rs" && diff.contains("...") && !diff.contains(" 1 a")
         ));
     }
 

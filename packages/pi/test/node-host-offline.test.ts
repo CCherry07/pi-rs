@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import { PiEvalNodeHost, PiNodeHost } from '../src/index.js'
-import type { NativeBinding } from '../src/native-binding.js'
+import type { NativeBinding } from '../src/host/native-binding.js'
 
 interface EnvironmentSnapshot {
   offline: string | undefined

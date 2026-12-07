@@ -1,12 +1,14 @@
 mod completion;
 pub use completion::CommandCompletions;
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::{
     AbortSignal, CommandContextParts, CommandModelsContext, CommandSessionContext,
-    PluginContextHandle, UiContext,
+    PluginContextHandle, PluginSettingsStore, UiContext,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,6 +70,7 @@ pub struct CommandCatalogEntry {
 #[derive(Clone)]
 pub struct CommandContext {
     env: crate::Environment,
+    settings: Arc<dyn PluginSettingsStore>,
     abort_signal: AbortSignal,
     pub session: CommandSessionContext,
     pub models: CommandModelsContext,
@@ -85,8 +88,11 @@ impl CommandContext {
 
     #[doc(hidden)]
     pub fn with_plugin_context(abort_signal: AbortSignal, context: CommandContextParts) -> Self {
+        let env = context.env().clone();
+        let settings = crate::settings::settings_from_env(&env);
         Self {
-            env: context.env().clone(),
+            env,
+            settings,
             abort_signal,
             session: context.session,
             models: context.models,
@@ -99,7 +105,23 @@ impl CommandContext {
     }
 
     pub fn with_env(mut self, env: crate::Environment) -> Self {
+        if let Some(handle) = env.get::<crate::PluginSettingsHandle>() {
+            self.settings = handle.store();
+        }
         self.env = env;
+        self
+    }
+
+    pub fn settings(&self) -> &dyn PluginSettingsStore {
+        self.settings.as_ref()
+    }
+
+    pub fn settings_arc(&self) -> Arc<dyn PluginSettingsStore> {
+        Arc::clone(&self.settings)
+    }
+
+    pub fn with_settings(mut self, settings: Arc<dyn PluginSettingsStore>) -> Self {
+        self.settings = settings;
         self
     }
 

@@ -5,13 +5,13 @@ import { join } from "node:path";
 import test from "node:test";
 import { Input, Text, stripTerminalSequences, type OverlayHandle } from "@earendil-works/pi-tui";
 
-import { ExtensionHost } from "../src/extension-host.js";
-import { parseGenerationManifest } from "../src/extension-protocol.js";
-import { ExtensionUI } from "../src/extension-ui.js";
-import { ExtensionTranscript } from "../src/extension-ui-transcript.js";
-import { getAgentDir } from "../src/extension-ui-paths.js";
-import type { NativeExtensionContext } from "../src/native-binding.js";
-import type { UiSnapshot } from "../src/extension-ui-frame.js";
+import { ExtensionHost } from "../src/runtime/extension-host.js";
+import { parseGenerationManifest } from "../src/protocol/extension.js";
+import { ExtensionUI } from "../src/ui/extension-ui.js";
+import { ExtensionTranscript } from "../src/ui/transcript.js";
+import { getAgentDir } from "../src/shared/agent-dir.js";
+import type { NativeExtensionContext } from "../src/host/native-binding.js";
+import type { UiSnapshot } from "../src/protocol/ui-frame.js";
 
 const snapshot = { columns: 80, rows: 24, editorText: "", toolsExpanded: false, transcript: [], transcriptWidth: 72, areas: [], regions: [] as UiSnapshot["regions"] };
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
@@ -750,6 +750,187 @@ test("footer click using retained session_start ctx opens non-modal Pi overlay a
     await blockingPromise;
     await tick();
     assert.equal(frames.at(-1).regions.filter((region: any) => region.placement === "overlay").length, 1);
+  } finally {
+    await host.dispatch(JSON.stringify({ type: "retireGeneration", generationId: manifest.generationId }));
+  }
+});
+
+test("starline typing and pill click skip spurious wake, avoid unrelated footer rerender, and mount bubble in one exchange", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "pi-starline-perf-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const extPath = join(root, "starline-perf.ts");
+  await writeFile(extPath, `
+    export default (pi: any) => {
+      let footerRenders = 0;
+      let editorRenders = 0;
+      let draft = "";
+      pi.on("session_start", (_event: unknown, ctx: any) => {
+        ctx.ui.setFooter(() => ({
+          render: () => {
+            footerRenders += 1;
+            return [\`[model] renders=\${footerRenders}\`];
+          },
+          invalidate() {},
+          handleMouse(event: any) {
+            if (event.type !== "press" || event.y !== 0) return undefined;
+            void ctx.ui.custom(
+              () => ({
+                render: () => ["╭─ Model ─╮", "│ ● fast  │", "╰─────────╯"],
+                invalidate() {},
+              }),
+              { overlay: true, overlayOptions: { width: 20, anchor: "bottom-left", offsetY: -1 } },
+            );
+            return { handled: true };
+          },
+        }));
+        ctx.ui.setEditorComponent(() => ({
+          render: () => {
+            editorRenders += 1;
+            return [\`│ \${draft} (\${editorRenders})\`];
+          },
+          invalidate() {},
+          handleInput(data: string) {
+            draft += data;
+          },
+          getText: () => draft,
+          setText(text: string) { draft = text; },
+        }));
+      });
+    };
+  `);
+
+  const host = new ExtensionHost();
+  const manifest = parseGenerationManifest(await host.dispatch(JSON.stringify({
+    type: "prepareGeneration",
+    request: { projectTrusted: true, extensionPaths: [extPath], mode: "tui" },
+  })));
+  const sessionStartHook = manifest.sessionPlugins[0]?.hooks.find((hook) => hook.name === "session_start");
+  assert.ok(sessionStartHook);
+
+  const frames: any[] = [];
+  let wakeCount = 0;
+  let modeQueries = 0;
+  let pendingExchange: ((value: string) => void) | undefined;
+  const currentSnapshot: UiSnapshot = {
+    ...snapshot,
+    isRunning: false,
+    areas: [
+      { placement: "editor", row: 20, column: 0, width: 80, height: 3 },
+      { placement: "footer", row: 23, column: 0, width: 80, height: 1 },
+    ],
+  };
+  const deliver = (event: unknown) => {
+    const resolve = pendingExchange;
+    pendingExchange = undefined;
+    resolve?.(JSON.stringify(event));
+  };
+  const nativeContext: NativeExtensionContext = {
+    query(raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed.type === "hasUi") return JSON.stringify(true);
+      if (parsed.type === "mode") {
+        modeQueries += 1;
+        return JSON.stringify("tui");
+      }
+      if (parsed.type === "cwd") return JSON.stringify(root);
+      if (parsed.type === "availableModels" || parsed.type === "commands") return JSON.stringify([]);
+      return JSON.stringify(currentSnapshot);
+    },
+    notify(raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed.type !== "uiCommand") return;
+      const command = parsed.command;
+      if (command.channel === "surface" && command.command.type === "wake") {
+        wakeCount += 1;
+        deliver({ type: "refresh", snapshot: currentSnapshot });
+      } else if (command.channel === "surface" && command.command.type === "close") {
+        deliver({ type: "closed" });
+      }
+    },
+    request(raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed.type === "uiExchange") {
+        frames.push(parsed.frame);
+        return new Promise((resolve) => { pendingExchange = resolve; });
+      }
+      return Promise.resolve("null");
+    },
+  };
+
+  try {
+    await host.dispatch(JSON.stringify({
+      type: "invoke",
+      invocation: {
+        invocationId: "start-perf",
+        generationId: manifest.generationId,
+        callbackId: sessionStartHook.callbackId,
+        kind: "sessionHook",
+        payload: { hook: "session_start", context: { cwd: root }, event: { type: "session_start" } },
+      },
+    }), nativeContext);
+    await tick();
+
+    const initialFrame = frames.at(-1);
+    const initialFooterLine = initialFrame.regions.find((r: any) => r.id === "footer").root.lines[0];
+    const editorRegion = initialFrame.regions.find((r: any) => r.id === "editor");
+    const footerRegion = initialFrame.regions.find((r: any) => r.id === "footer");
+    assert.ok(editorRegion && footerRegion);
+
+    // Reset counters after initial mount.
+    wakeCount = 0;
+    const framesBeforeTyping = frames.length;
+    const modeQueriesAfterMount = modeQueries;
+
+    // Type 3 characters into Starline's editor: must emit 0 spurious wake commands,
+    // produce exactly 1 exchange per event, and NEVER re-render the unrelated footer.
+    for (const ch of ["h", "i", "!"]) {
+      const current = frames.at(-1);
+      deliver({
+        type: "interaction",
+        regionId: "editor",
+        nodeId: editorRegion.root.id,
+        revision: current.revision,
+        snapshot: currentSnapshot,
+        event: { type: "customInput", data: ch },
+      });
+      await tick();
+    }
+
+    assert.equal(wakeCount, 0, "editor typing must not emit spurious Wake commands inside #pump");
+    assert.equal(frames.length - framesBeforeTyping, 3, "each customInput must produce exactly 1 uiExchange");
+    assert.equal(modeQueries, modeQueriesAfterMount, "#isRpc() mode query must be cached");
+    const afterTypingFrame = frames.at(-1);
+    assert.equal(
+      afterTypingFrame.regions.find((r: any) => r.id === "footer").root.lines[0],
+      initialFooterLine,
+      "typing in Starline editor must not trigger unnecessary footer.render() calls",
+    );
+    assert.match(afterTypingFrame.regions.find((r: any) => r.id === "editor").root.lines[0], /hi!/);
+
+    // Clicking the Starline footer pill must mount the sync bubble overlay in ONE single exchange
+    // with ZERO spurious wake round-trips.
+    const framesBeforeClick = frames.length;
+    deliver({
+      type: "interaction",
+      regionId: "footer",
+      nodeId: footerRegion.root.id,
+      revision: afterTypingFrame.revision,
+      snapshot: currentSnapshot,
+      event: {
+        type: "customMouse",
+        id: 1,
+        instanceId: footerRegion.root.instanceId,
+        event: { type: "press", button: "left", x: 2, y: 0, screenX: 2, screenY: 23, width: 80, height: 1, shift: false, alt: false, ctrl: false },
+      },
+    });
+    await tick();
+
+    assert.equal(wakeCount, 0, "sync bubble mount inside handleMouse must not require a Wake round-trip");
+    assert.equal(frames.length - framesBeforeClick, 1, "bubble must appear in the very first uiExchange after press");
+    assert.ok(
+      frames.at(-1).regions.some((r: any) => r.placement === "overlay"),
+      "overlay bubble must already be present in that first exchange frame",
+    );
   } finally {
     await host.dispatch(JSON.stringify({ type: "retireGeneration", generationId: manifest.generationId }));
   }

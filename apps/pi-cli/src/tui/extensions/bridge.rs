@@ -99,6 +99,13 @@ impl SurfaceReceiver {
         }
         self.requests.recv().await
     }
+
+    pub(in crate::tui) fn try_recv(&mut self) -> Option<SurfaceRequest> {
+        if let Some(request) = self.initial.pop_front() {
+            return Some(request);
+        }
+        self.requests.try_recv().ok()
+    }
 }
 
 #[cfg(test)]

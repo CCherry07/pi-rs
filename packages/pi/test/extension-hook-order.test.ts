@@ -4,8 +4,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 
-import { ExtensionHost } from '../src/extension-host.js'
-import { parseGenerationManifest, parseJson } from '../src/extension-protocol.js'
+import { ExtensionHost } from '../src/runtime/extension-host.js'
+import { parseGenerationManifest, parseJson } from '../src/protocol/extension.js'
 
 // Pi's runner snapshots extensions in load order, then each extension's handlers.
 // See legacy/pi/packages/coding-agent/src/core/extensions/runner.ts: snapshotEventHandlers.

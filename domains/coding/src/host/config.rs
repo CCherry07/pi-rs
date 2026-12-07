@@ -117,7 +117,6 @@ impl Config {
             skills: self.features.skills && requested.skills,
             prompt_templates: self.features.prompt_templates && requested.prompt_templates,
             session_transfer: self.features.session_transfer && requested.session_transfer,
-            tidy: self.features.tidy && requested.tidy,
         }
     }
 

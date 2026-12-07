@@ -1,7 +1,13 @@
 //! Unified built-in slash command registry, completion queries, and async session effects.
 
-use std::sync::Arc;
-use std::time::Instant;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
+
+const WORKSPACE_FILES_CACHE_TTL: Duration = Duration::from_secs(3);
+static EMPTY_SUGGESTIONS: LazyLock<Arc<Vec<CommandSuggestion>>> =
+    LazyLock::new(|| Arc::new(Vec::new()));
 
 use pi_agent::AgentLoopStop;
 use pi_core::{ContextBudget, ContextCategory, ModelId, ModelSpec, ProviderId};
@@ -209,27 +215,47 @@ pub(in crate::tui) fn command_suggestions_with_options(
     let Some(prefix) = command_query(input) else {
         return Vec::new();
     };
-    let mut suggestions = BUILTIN_SLASH_COMMANDS
-        .iter()
-        .filter(|builtin| builtin.invocation.starts_with(prefix))
-        .map(|builtin| CommandSuggestion {
-            invocation: builtin.invocation.to_string(),
-            label: None,
-            description: builtin.completion_description.to_string(),
-            argument_hint: builtin.argument_hint.map(str::to_string),
-            apply_on_enter: false,
-        })
-        .collect::<Vec<_>>();
+    let mut suggestions = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for builtin in BUILTIN_SLASH_COMMANDS {
+        if builtin.invocation.starts_with(prefix) {
+            seen.insert(builtin.invocation.to_string());
+            suggestions.push(CommandSuggestion {
+                invocation: builtin.invocation.to_string(),
+                label: None,
+                description: builtin.completion_description.to_string(),
+                argument_hint: builtin.argument_hint.map(str::to_string),
+                apply_on_enter: false,
+            });
+        }
+    }
+    let catalog_map: HashMap<&str, &CommandCatalogEntry> = if command_catalog.is_empty() {
+        HashMap::new()
+    } else {
+        let rank = |source: CommandSource| match source {
+            CommandSource::Extension => 0u8,
+            CommandSource::Skill => 1u8,
+            CommandSource::Prompt => 2u8,
+        };
+        let mut map: HashMap<&str, &CommandCatalogEntry> =
+            HashMap::with_capacity(command_catalog.len());
+        for entry in command_catalog {
+            map.entry(entry.spec.name.as_str())
+                .and_modify(|existing| {
+                    if rank(entry.metadata.source) < rank(existing.metadata.source) {
+                        *existing = entry;
+                    }
+                })
+                .or_insert(entry);
+        }
+        map
+    };
     for spec in command_specs {
         let invocation = format!("/{}", spec.name);
-        if !invocation.starts_with(prefix)
-            || suggestions
-                .iter()
-                .any(|suggestion| suggestion.invocation == invocation)
-        {
+        if !invocation.starts_with(prefix) || seen.contains(&invocation) {
             continue;
         }
-        let winning = winning_catalog_entry(command_catalog, &spec.name);
+        let winning = catalog_map.get(spec.name.as_str()).copied();
         if !include_skill_commands
             && winning.map_or_else(
                 || spec.name.starts_with("skill:"),
@@ -239,6 +265,7 @@ pub(in crate::tui) fn command_suggestions_with_options(
             continue;
         }
         let source_info = winning.map(|entry| &entry.metadata.source_info);
+        seen.insert(invocation.clone());
         suggestions.push(CommandSuggestion {
             invocation,
             label: None,
@@ -248,21 +275,6 @@ pub(in crate::tui) fn command_suggestions_with_options(
         });
     }
     suggestions
-}
-
-fn winning_catalog_entry<'a>(
-    catalog: &'a [CommandCatalogEntry],
-    name: &str,
-) -> Option<&'a CommandCatalogEntry> {
-    let rank = |source: CommandSource| match source {
-        CommandSource::Extension => 0u8,
-        CommandSource::Skill => 1u8,
-        CommandSource::Prompt => 2u8,
-    };
-    catalog
-        .iter()
-        .filter(|entry| entry.spec.name == name)
-        .min_by_key(|entry| rank(entry.metadata.source))
 }
 
 pub(in crate::tui) fn autocomplete_source_tag(source_info: &CommandSourceInfo) -> Option<String> {
@@ -400,7 +412,7 @@ pub(in crate::tui) fn command_argument<'a>(input: &'a str, command: &str) -> Opt
 }
 
 pub(in crate::tui) fn move_command_selection(app: &mut App, delta: i8) {
-    let count = suggestions_for_app(app).len();
+    let count = cached_suggestions_for_app(app).len();
     let selection = app.command_palette.get_mut();
     selection.reconcile_len(count);
     if delta < 0 {
@@ -411,14 +423,14 @@ pub(in crate::tui) fn move_command_selection(app: &mut App, delta: i8) {
 }
 
 pub(in crate::tui) fn selected_command(app: &App) -> Option<CommandSuggestion> {
-    let suggestions = suggestions_for_app(app);
+    let suggestions = cached_suggestions_for_app(app);
     let index = app
         .command_palette
         .borrow()
         .selected()
         .unwrap_or_default()
         .min(suggestions.len().checked_sub(1)?);
-    suggestions.into_iter().nth(index)
+    suggestions.get(index).cloned()
 }
 
 pub(in crate::tui) fn complete_selected_command(app: &mut App) -> bool {
@@ -497,21 +509,51 @@ pub(in crate::tui) fn at_file_query(input: &str) -> Option<(&str, &str)> {
     Some((&input[..token_start], query))
 }
 
-fn at_file_suggestions(cwd: &str, prefix: &str, query: &str) -> Vec<CommandSuggestion> {
-    let root = std::path::Path::new(cwd);
-    if !root.is_dir() {
-        return Vec::new();
+fn cached_workspace_files(app: &App, include_hidden: bool) -> Arc<Vec<(String, String, bool)>> {
+    let now = Instant::now();
+    if let Some(cached) = app.workspace_files_cache.borrow().as_ref()
+        && cached.cwd == app.cwd
+        && cached.include_hidden == include_hidden
+        && now.saturating_duration_since(cached.captured_at) < WORKSPACE_FILES_CACHE_TTL
+    {
+        return Arc::clone(&cached.entries);
     }
+    let root = std::path::Path::new(&app.cwd);
+    let mut entries = Vec::new();
+    if root.is_dir() {
+        let mut visited = 0usize;
+        collect_workspace_files(root, root, 0, include_hidden, &mut visited, &mut entries);
+    }
+    let entries = Arc::new(entries);
+    *app.workspace_files_cache.borrow_mut() = Some(super::state::WorkspaceFilesCache {
+        cwd: app.cwd.clone(),
+        include_hidden,
+        captured_at: now,
+        entries: Arc::clone(&entries),
+    });
+    entries
+}
+
+fn at_file_suggestions(app: &App, prefix: &str, query: &str) -> Vec<CommandSuggestion> {
     let include_hidden = query.starts_with('.');
     let query_lower = query.to_ascii_lowercase();
-    let mut candidates: Vec<(i32, String, bool)> = Vec::new();
-    collect_workspace_files(root, root, 0, include_hidden, &query_lower, &mut candidates);
-    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let inventory = cached_workspace_files(app, include_hidden);
+    let mut candidates: Vec<(i32, usize)> = Vec::new();
+    for (idx, (rel, rel_lower, _)) in inventory.iter().enumerate() {
+        if let Some(score) = fuzzy_path_score(rel, rel_lower, &query_lower) {
+            candidates.push((score, idx));
+        }
+    }
+    candidates.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| inventory[a.1].0.cmp(&inventory[b.1].0))
+    });
     candidates.truncate(30);
     candidates
         .into_iter()
-        .map(|(_, rel, is_dir)| {
-            let suffix = if is_dir { "/" } else { "" };
+        .map(|(_, idx)| {
+            let (rel, _, is_dir) = &inventory[idx];
+            let suffix = if *is_dir { "/" } else { "" };
             let display = format!("{rel}{suffix}");
             let needs_quotes = display.contains(' ');
             let completed = if needs_quotes {
@@ -522,7 +564,7 @@ fn at_file_suggestions(cwd: &str, prefix: &str, query: &str) -> Vec<CommandSugge
             CommandSuggestion {
                 invocation: completed,
                 label: Some(display),
-                description: if is_dir {
+                description: if *is_dir {
                     "directory".to_string()
                 } else {
                     String::new()
@@ -539,21 +581,23 @@ fn collect_workspace_files(
     dir: &std::path::Path,
     depth: usize,
     include_hidden: bool,
-    query_lower: &str,
-    out: &mut Vec<(i32, String, bool)>,
+    visited: &mut usize,
+    out: &mut Vec<(String, String, bool)>,
 ) {
     const MAX_DEPTH: usize = 5;
-    const MAX_SCANNED: usize = 400;
-    if depth > MAX_DEPTH || out.len() >= MAX_SCANNED {
+    const MAX_VISITED: usize = 2_500;
+    const MAX_COLLECTED: usize = 1_500;
+    if depth > MAX_DEPTH || *visited >= MAX_VISITED || out.len() >= MAX_COLLECTED {
         return;
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
-        if out.len() >= MAX_SCANNED {
+        if *visited >= MAX_VISITED || out.len() >= MAX_COLLECTED {
             break;
         }
+        *visited += 1;
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
         if matches!(
@@ -566,29 +610,31 @@ fn collect_workspace_files(
             continue;
         }
         let path = entry.path();
-        let is_dir = path.is_dir();
+        let is_dir = match entry.file_type() {
+            Ok(ft) if ft.is_symlink() => path.is_dir(),
+            Ok(ft) => ft.is_dir(),
+            Err(_) => path.is_dir(),
+        };
         if let Ok(rel) = path.strip_prefix(root) {
             let rel_str = rel.to_string_lossy().replace('\\', "/");
-            if let Some(score) = fuzzy_path_score(&rel_str, query_lower) {
-                out.push((score, rel_str, is_dir));
-            }
+            let rel_lower = rel_str.to_ascii_lowercase();
+            out.push((rel_str, rel_lower, is_dir));
         }
         if is_dir {
-            collect_workspace_files(root, &path, depth + 1, include_hidden, query_lower, out);
+            collect_workspace_files(root, &path, depth + 1, include_hidden, visited, out);
         }
     }
 }
 
-fn fuzzy_path_score(candidate: &str, query_lower: &str) -> Option<i32> {
+fn fuzzy_path_score(candidate: &str, cand_lower: &str, query_lower: &str) -> Option<i32> {
     if query_lower.is_empty() {
         return Some(100 - candidate.matches('/').count() as i32 * 5);
     }
-    let cand_lower = candidate.to_ascii_lowercase();
     if let Some(pos) = cand_lower.find(query_lower) {
-        let filename_bonus = candidate
+        let filename_bonus = cand_lower
             .rsplit('/')
             .next()
-            .is_some_and(|name| name.to_ascii_lowercase().starts_with(query_lower));
+            .is_some_and(|name| name.starts_with(query_lower));
         return Some(200 - pos as i32 + if filename_bonus { 50 } else { 0 });
     }
     // Subsequence fuzzy match
@@ -686,39 +732,124 @@ fn complete_file_path_in_input(app: &mut App) -> bool {
     true
 }
 
-pub(in crate::tui) fn suggestions_for_app(app: &App) -> Vec<CommandSuggestion> {
-    let input = app.input.text();
-    if app.dismissed_completion.as_deref() == Some(input.as_str()) {
-        return Vec::new();
+fn completion_catalog_fingerprint(app: &App) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    app.command_specs.len().hash(&mut h);
+    for spec in &app.command_specs {
+        spec.name.hash(&mut h);
     }
-    if let Some((prefix, query)) = at_file_query(&input) {
-        return at_file_suggestions(&app.cwd, prefix, query);
+    app.command_catalog.len().hash(&mut h);
+    app.command_completions.len().hash(&mut h);
+    for entry in &app.command_completions {
+        entry.name.hash(&mut h);
+        entry.items.len().hash(&mut h);
+        if let Some(first) = entry.items.first() {
+            first.value.hash(&mut h);
+        }
+        if let Some(last) = entry.items.last() {
+            last.value.hash(&mut h);
+        }
     }
-    if input.trim().starts_with("/model ")
+    app.model_specs.len().hash(&mut h);
+    if let Some(first) = app.model_specs.first() {
+        first.provider.as_str().hash(&mut h);
+        first.id.as_str().hash(&mut h);
+    }
+    if let Some(last) = app.model_specs.last() {
+        last.provider.as_str().hash(&mut h);
+        last.id.as_str().hash(&mut h);
+    }
+    app.session_choices.len().hash(&mut h);
+    if let Some(first) = app.session_choices.first() {
+        first.id.hash(&mut h);
+    }
+    if let Some(last) = app.session_choices.last() {
+        last.id.hash(&mut h);
+    }
+    h.finish()
+}
+
+pub(in crate::tui) fn cached_suggestions_for_app(app: &App) -> Arc<Vec<CommandSuggestion>> {
+    // Fast path for normal typing: if draft doesn't start with '/' and its last line cannot
+    // contain an `@file` token, zero allocations and zero scans are needed.
+    if app.input.first_non_whitespace_char() != Some('/')
+        && !app.input.last_line_may_have_at_query()
+    {
+        return Arc::clone(&EMPTY_SUGGESTIONS);
+    }
+
+    let input = app.input.text_arc();
+    if app.dismissed_completion.as_deref() == Some(input.as_ref()) {
+        return Arc::clone(&EMPTY_SUGGESTIONS);
+    }
+
+    let key = super::state::SuggestionsCacheKey {
+        input_revision: app.input.revision(),
+        input_text: Arc::clone(&input),
+        cwd: app.cwd.clone(),
+        dismissed_completion: app.dismissed_completion.clone(),
+        enable_skill_commands: app.ui_settings.enable_skill_commands,
+        provider: app.provider.clone(),
+        model: app.model.clone(),
+        epoch: app.epoch,
+        catalog_fingerprint: completion_catalog_fingerprint(app),
+    };
+    let now = Instant::now();
+    if let Some(cached) = app.suggestions_cache.borrow().as_ref()
+        && cached.key == key
+        && (!cached.is_file_query
+            || now.saturating_duration_since(cached.captured_at) < WORKSPACE_FILES_CACHE_TTL)
+    {
+        return Arc::clone(&cached.suggestions);
+    }
+
+    let mut is_file_query = false;
+    let computed = if let Some((prefix, query)) = at_file_query(&input) {
+        is_file_query = true;
+        at_file_suggestions(app, prefix, query)
+    } else if input.trim().starts_with("/model ")
         && let Some(query) = model_query(&input)
     {
-        return model_suggestions(
+        model_suggestions(
             query,
             &app.model_specs,
             app.provider.as_str(),
             app.model.as_str(),
-        );
-    }
-    if input.trim().starts_with("/resume ")
+        )
+    } else if input.trim().starts_with("/resume ")
         && let Some(query) = resume_query(&input)
     {
-        return resume_suggestions(query, &app.session_choices);
-    }
-    let arguments = argument_suggestions(app, &input);
-    if !arguments.is_empty() {
-        return arguments;
-    }
-    command_suggestions_with_options(
-        &input,
-        &app.command_specs,
-        &app.command_catalog,
-        app.ui_settings.enable_skill_commands,
-    )
+        resume_suggestions(query, &app.session_choices)
+    } else {
+        let arguments = argument_suggestions(app, &input);
+        if !arguments.is_empty() {
+            arguments
+        } else {
+            command_suggestions_with_options(
+                &input,
+                &app.command_specs,
+                &app.command_catalog,
+                app.ui_settings.enable_skill_commands,
+            )
+        }
+    };
+    let result = if computed.is_empty() {
+        Arc::clone(&EMPTY_SUGGESTIONS)
+    } else {
+        Arc::new(computed)
+    };
+    *app.suggestions_cache.borrow_mut() = Some(super::state::SuggestionsCacheEntry {
+        key,
+        captured_at: now,
+        is_file_query,
+        suggestions: Arc::clone(&result),
+    });
+    result
+}
+
+#[cfg(test)]
+pub(in crate::tui) fn suggestions_for_app(app: &App) -> Vec<CommandSuggestion> {
+    cached_suggestions_for_app(app).as_ref().clone()
 }
 
 pub(in crate::tui) fn argument_suggestions(app: &App, input: &str) -> Vec<CommandSuggestion> {
@@ -751,8 +882,13 @@ pub(in crate::tui) fn argument_suggestions(app: &App, input: &str) -> Vec<Comman
 }
 
 pub(in crate::tui) fn completion_panel_visible(app: &App) -> bool {
-    let input = app.input.text();
-    app.dismissed_completion.as_deref() != Some(input.as_str())
+    if app.input.first_non_whitespace_char() != Some('/')
+        && !app.input.last_line_may_have_at_query()
+    {
+        return false;
+    }
+    let input = app.input.text_arc();
+    app.dismissed_completion.as_deref() != Some(input.as_ref())
         && (command_query(&input).is_some()
             || model_query(&input).is_some()
             || resume_query(&input).is_some()
@@ -858,6 +994,22 @@ pub(in crate::tui) fn incomplete_command_status(
     } else {
         Some("Choose a command · ↑↓ select · Tab complete")
     }
+}
+
+pub(in crate::tui) fn spawn_reload_effect(
+    app: &mut App,
+    session: &Arc<AgentSession>,
+    session_handle: &PiSession,
+    sender: &tokio::sync::mpsc::UnboundedSender<EffectDone>,
+) {
+    spawn_effect(
+        app,
+        Arc::clone(session),
+        session_handle.clone(),
+        "/reload",
+        EffectMode::Submit,
+        sender.clone(),
+    );
 }
 
 pub(in crate::tui) fn spawn_effect(

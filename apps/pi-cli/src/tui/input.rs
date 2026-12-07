@@ -261,11 +261,54 @@ impl InputStream {
         Self::default()
     }
 
+    pub(super) fn pause(&mut self) {
+        self.source = None;
+        self.escape_deadline = None;
+    }
+
     pub(super) async fn next(&mut self) -> Option<io::Result<InputPacket>> {
         match self.read().await {
             Ok(packet) => packet.map(Ok),
             Err(error) => Some(Err(error)),
         }
+    }
+
+    /// Pop an already-decoded or immediately readable input packet without waiting.
+    ///
+    /// Uses Tokio's `AsyncFd::try_io` so edge-triggered readiness stays synchronized with
+    /// subsequent `next().await` calls when the underlying tty reports `WouldBlock`.
+    pub(super) fn try_next(&mut self) -> io::Result<Option<InputPacket>> {
+        if let Some(packet) = self.decoder.packets.pop_front() {
+            return Ok(Some(packet));
+        }
+        let Some(source) = self.source.as_mut() else {
+            return Ok(None);
+        };
+        let mut buffer = [0_u8; 8192];
+        for _ in 0..32 {
+            match source.fd.try_io(tokio::io::Interest::READABLE, |fd| {
+                rustix::io::read(fd, &mut buffer).map_err(io::Error::from)
+            }) {
+                Ok(0) => {
+                    self.decoder.flush();
+                    // Leave EOF with an empty queue for `next().await` to report stream end.
+                    return Ok(self.decoder.packets.pop_front());
+                }
+                Ok(count) => {
+                    self.decoder.push(&buffer[..count]);
+                    self.escape_deadline = self.decoder.may_timeout().then(|| {
+                        tokio::time::Instant::now()
+                            + std::time::Duration::from_millis(escape_timeout_ms())
+                    });
+                    if let Some(packet) = self.decoder.packets.pop_front() {
+                        return Ok(Some(packet));
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(self.decoder.packets.pop_front())
     }
 
     async fn read(&mut self) -> io::Result<Option<InputPacket>> {
@@ -352,21 +395,32 @@ fn escape_timeout_ms() -> u64 {
 }
 
 #[cfg(not(unix))]
-pub(super) struct InputStream(crossterm::event::EventStream);
+pub(super) struct InputStream(Option<crossterm::event::EventStream>);
 
 #[cfg(not(unix))]
 impl InputStream {
     pub(super) fn new() -> Self {
-        Self(crossterm::event::EventStream::new())
+        Self(Some(crossterm::event::EventStream::new()))
+    }
+    pub(super) fn pause(&mut self) {
+        self.0 = None;
     }
     pub(super) async fn next(&mut self) -> Option<io::Result<InputPacket>> {
         use futures::StreamExt;
-        self.0.next().await.map(|result| {
-            result.map(|event| InputPacket {
-                event: Some(event),
-                data: None,
+        self.0
+            .get_or_insert_with(crossterm::event::EventStream::new)
+            .next()
+            .await
+            .map(|result| {
+                result.map(|event| InputPacket {
+                    event: Some(event),
+                    data: None,
+                })
             })
-        })
+    }
+
+    pub(super) fn try_next(&mut self) -> io::Result<Option<InputPacket>> {
+        Ok(None)
     }
 }
 
@@ -537,5 +591,44 @@ mod tests {
                 KeyModifiers::SHIFT
             )))
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn try_next_drains_decoded_mouse_burst_without_blocking() {
+        let mut stream = InputStream::new();
+        // Two SGR scroll-up ticks and one pointer move arriving in a single tty read.
+        stream
+            .decoder
+            .push(b"\x1b[<64;10;5M\x1b[<64;10;5M\x1b[<35;12;6M");
+        let mut events = Vec::new();
+        while let Some(packet) = stream.try_next().expect("non-blocking drain") {
+            events.push(packet.event);
+        }
+        assert_eq!(events.len(), 3);
+        assert!(matches!(
+            events[0],
+            Some(Event::Mouse(crossterm::event::MouseEvent {
+                kind: crossterm::event::MouseEventKind::ScrollUp,
+                ..
+            }))
+        ));
+        assert!(matches!(
+            events[1],
+            Some(Event::Mouse(crossterm::event::MouseEvent {
+                kind: crossterm::event::MouseEventKind::ScrollUp,
+                ..
+            }))
+        ));
+        assert!(matches!(
+            events[2],
+            Some(Event::Mouse(crossterm::event::MouseEvent {
+                kind: crossterm::event::MouseEventKind::Moved,
+                column: 11,
+                row: 5,
+                ..
+            }))
+        ));
+        assert!(stream.try_next().expect("empty drain").is_none());
     }
 }

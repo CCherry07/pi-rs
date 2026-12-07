@@ -22,8 +22,8 @@ import {
   validateReleaseConfiguration,
   workspaceVersionPackageNames,
 } from "../scripts/release.js";
-import { VERSION } from "../src/compat-api.js";
-import { supportedNativeTargets } from "../src/native-target.js";
+import { VERSION } from "../src/compat/index.js";
+import { supportedNativeTargets } from "../src/shared/native-target.js";
 
 test("native artifacts follow absolute and workspace-relative Cargo target directories", () => {
   const workspace = fileURLToPath(new URL("../../../", import.meta.url));

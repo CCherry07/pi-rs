@@ -6,8 +6,8 @@ use serde_json::{Map, Value};
 
 use crate::{
     FeatureSettingsPatch, PackageSource, SessionPreference, SettingsContext, SettingsDiagnostic,
-    SettingsDiagnosticKind, SettingsError, SettingsScope, SettingsSnapshot, TidySettingsPatch,
-    UiSettingUpdate, document, store,
+    SettingsDiagnosticKind, SettingsError, SettingsScope, SettingsSnapshot, UiSettingUpdate,
+    document, store,
 };
 
 const CONFIG_DIRECTORY: &str = ".pi";
@@ -333,28 +333,75 @@ impl SettingsManager {
         Ok(self.load(context))
     }
 
-    /// Patches individual tidy presentation settings in one scope under the settings file lock.
-    /// Unedited fields and unrelated settings survive the write intact.
-    pub fn patch_tidy(
+    /// Atomically patches one plugin's top-level namespace in global `settings.json`.
+    ///
+    /// - When `patch` is a JSON object, non-null keys are merged into `settings.<namespace>`
+    ///   while keys set to `Value::Null` are removed from that object.
+    /// - When `patch` is `Value::Null`, the top-level `<namespace>` key is removed.
+    /// - Any other JSON value replaces `settings.<namespace>` verbatim.
+    pub fn patch_plugin_namespace(
+        &self,
+        namespace: &str,
+        patch: Value,
+    ) -> Result<(), SettingsError> {
+        self.patch_plugin_namespace_at_path(
+            SettingsScope::Global,
+            self.global_path(),
+            namespace,
+            patch,
+        )
+    }
+
+    /// Atomically patches one plugin's top-level namespace in the requested scope.
+    ///
+    /// Writing to [`SettingsScope::Project`] requires project trust, and
+    /// [`SettingsScope::Workspace`] is always read-only. Returns the freshly reloaded
+    /// [`SettingsSnapshot`] after persisting.
+    pub fn patch_plugin_namespace_in_scope(
         &self,
         context: &SettingsContext,
         scope: SettingsScope,
-        patch: TidySettingsPatch,
+        namespace: &str,
+        patch: Value,
     ) -> Result<SettingsSnapshot, SettingsError> {
         let path = self.authorized_scope_path(context, scope)?;
-        if patch == TidySettingsPatch::default() {
-            return Ok(self.load(context));
-        }
-        let value = serde_json::to_value(patch).map_err(|error| SettingsError::Encode {
-            path: path.clone(),
-            message: error.to_string(),
-        })?;
-        let Value::Object(fields) = value else {
-            unreachable!("tidy patches serialize as objects");
-        };
-        let result = store::patch_object(&path, "tidy", fields);
-        self.record_write_outcome(scope, path, result)?;
+        self.patch_plugin_namespace_at_path(scope, path, namespace, patch)?;
         Ok(self.load(context))
+    }
+
+    fn patch_plugin_namespace_at_path(
+        &self,
+        scope: SettingsScope,
+        path: PathBuf,
+        namespace: &str,
+        patch: Value,
+    ) -> Result<(), SettingsError> {
+        if namespace.trim().is_empty() {
+            let error = SettingsError::InvalidDocument {
+                path: path.clone(),
+                message: "plugin settings namespace must not be empty".to_string(),
+            };
+            self.record_write_error(scope, &path, &error);
+            return Err(error);
+        }
+        let result = match patch {
+            Value::Null => store::set_or_remove_top_level(&path, namespace, None),
+            Value::Object(incoming) => {
+                let mut fields = Map::new();
+                let mut removals = Vec::new();
+                for (key, value) in incoming {
+                    if value.is_null() {
+                        removals.push(key);
+                    } else {
+                        fields.insert(key, value);
+                    }
+                }
+                let removal_refs = removals.iter().map(String::as_str).collect::<Vec<_>>();
+                store::patch_object_with_removals(&path, namespace, None, fields, &removal_refs)
+            }
+            other => store::replace_top_level(&path, namespace, other),
+        };
+        self.record_write_outcome(scope, path, result)
     }
 
     pub fn drain_errors(&self) -> Vec<SettingsDiagnostic> {
@@ -454,11 +501,11 @@ impl SettingsManager {
             });
     }
 
-    fn global_path(&self) -> PathBuf {
+    pub fn global_path(&self) -> PathBuf {
         self.agent_dir.join("settings.json")
     }
 
-    fn project_path(&self, cwd: &Path) -> PathBuf {
+    pub fn project_path(&self, cwd: &Path) -> PathBuf {
         cwd.join(CONFIG_DIRECTORY).join("settings.json")
     }
 }

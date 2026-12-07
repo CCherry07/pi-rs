@@ -5,8 +5,8 @@
 
 #![allow(dead_code)]
 
-use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use pi_core::{ModelSpec, Usage};
 use ratatui::layout::Rect;
@@ -178,6 +178,19 @@ pub(crate) fn has_transient_status(status: &str, queued_count: usize) -> bool {
         )
 }
 
+fn cached_home_dir() -> Option<&'static str> {
+    static HOME: OnceLock<Option<String>> = OnceLock::new();
+    HOME.get_or_init(|| std::env::var("HOME").ok()).as_deref()
+}
+
+fn has_multiple_providers(model_specs: &[ModelSpec]) -> bool {
+    let mut iter = model_specs.iter().map(|s| s.provider.as_str());
+    let Some(first) = iter.next() else {
+        return false;
+    };
+    iter.any(|provider| provider != first)
+}
+
 pub(crate) fn render_footer_lines(
     data: &FooterData<'_>,
     width: u16,
@@ -187,8 +200,7 @@ pub(crate) fn render_footer_lines(
     let dim_style = theme.fg(FgToken::Dim);
 
     // Line 1: ~/cwd (branch) • session_name
-    let home = std::env::var("HOME").ok();
-    let mut pwd = format_cwd_for_footer(data.cwd, home.as_deref());
+    let mut pwd = format_cwd_for_footer(data.cwd, cached_home_dir());
     if let Some(branch) = data.git_branch.filter(|b| !b.is_empty()) {
         pwd = format!("{pwd} ({branch})");
     }
@@ -291,16 +303,11 @@ pub(crate) fn render_footer_lines(
         model_name.to_string()
     };
 
-    let distinct_providers: BTreeSet<&str> = data
-        .model_specs
-        .iter()
-        .map(|s| s.provider.as_str())
-        .collect();
     let left_width = UnicodeWidthStr::width(full_left_plain.as_str());
     let min_padding = 2usize;
 
     let mut right_side = right_without_provider.clone();
-    if distinct_providers.len() > 1 && !data.provider.is_empty() {
+    if has_multiple_providers(data.model_specs) && !data.provider.is_empty() {
         let with_provider = format!("({}) {right_without_provider}", data.provider);
         if left_width + min_padding + UnicodeWidthStr::width(with_provider.as_str()) <= width_usize
         {

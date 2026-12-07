@@ -9,8 +9,12 @@ use std::sync::{Arc, Mutex, OnceLock};
 use libloading::{Library, Symbol};
 
 use pi_plugin::native::{
-    BUILD_FINGERPRINT, NATIVE_PLUGIN_ABI_VERSION, NativePluginKind, PluginCreateV40,
-    PluginDescriptorFnV1, PluginOptionsValue, ProviderPluginCreateV40,
+    BUILD_FINGERPRINT, NATIVE_PLUGIN_ABI_VERSION, NativePluginKind, PluginCreateV42,
+    PluginDescriptorFnV1, PluginOptionsValue, ProviderPluginCreateV42,
+};
+#[cfg(feature = "ratatui")]
+use pi_plugin::native::{
+    PluginCreateTuiV42, RATATUI_BUILD_FINGERPRINT, RATATUI_LAYOUT_HASH, RATATUI_PLUGIN_ABI_VERSION,
 };
 use pi_plugin::{Plugin, PrepareContext, ProviderPlugin};
 use pi_runtime::PiRuntimeBuilder;
@@ -18,8 +22,10 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 const DESCRIPTOR_SYMBOL: &[u8] = b"pi_plugin_descriptor_v1\0";
-const PLUGIN_CONSTRUCTOR_SYMBOL: &[u8] = b"pi_plugin_create_v40\0";
-const PROVIDER_CONSTRUCTOR_SYMBOL: &[u8] = b"pi_provider_plugin_create_v40\0";
+const PLUGIN_CONSTRUCTOR_SYMBOL: &[u8] = b"pi_plugin_create_v42\0";
+#[cfg(feature = "ratatui")]
+const PLUGIN_TUI_CONSTRUCTOR_SYMBOL: &[u8] = b"pi_plugin_create_tui_v42\0";
+const PROVIDER_CONSTRUCTOR_SYMBOL: &[u8] = b"pi_provider_plugin_create_v42\0";
 const MANIFEST_FILE_NAME: &str = "pi-plugin.toml";
 
 #[derive(Debug, thiserror::Error)]
@@ -57,6 +63,22 @@ pub enum NativePluginError {
     },
     #[error("native plugin {path} build fingerprint {actual} is incompatible with host {expected}")]
     BuildMismatch {
+        path: PathBuf,
+        expected: String,
+        actual: String,
+    },
+    #[error(
+        "native Ratatui plugin {path} uses Ratatui ABI {actual}; host requires Ratatui ABI {expected}"
+    )]
+    RatatuiAbiMismatch {
+        path: PathBuf,
+        expected: u32,
+        actual: u32,
+    },
+    #[error(
+        "native Ratatui plugin {path} Ratatui fingerprint {actual} is incompatible with host {expected}"
+    )]
+    RatatuiBuildMismatch {
         path: PathBuf,
         expected: String,
         actual: String,
@@ -193,6 +215,12 @@ impl NativePlugins {
     pub fn apply_runtime(&self, mut builder: PiRuntimeBuilder) -> PiRuntimeBuilder {
         for factory in &self.plugins {
             let factory = factory.clone();
+            #[cfg(feature = "ratatui")]
+            if factory.has_tui() {
+                builder =
+                    builder.prepare_tui_plugin_with(move |context| factory.create_tui(context));
+                continue;
+            }
             builder = builder.prepare_plugin_with(move |context| factory.create(context));
         }
         for factory in &self.provider {
@@ -224,7 +252,9 @@ struct FactoryCommon {
 #[derive(Clone)]
 pub struct NativePluginFactory {
     common: Arc<FactoryCommon>,
-    create: PluginCreateV40,
+    create: PluginCreateV42,
+    #[cfg(feature = "ratatui")]
+    create_tui: Option<PluginCreateTuiV42>,
 }
 
 impl NativePluginFactory {
@@ -243,12 +273,39 @@ impl NativePluginFactory {
             }
         })
     }
+
+    #[cfg(feature = "ratatui")]
+    pub fn has_tui(&self) -> bool {
+        self.create_tui.is_some()
+    }
+
+    #[cfg(feature = "ratatui")]
+    pub fn create_tui(
+        &self,
+        context: &PrepareContext,
+    ) -> Result<Option<NativeTuiPluginPair>, NativePluginError> {
+        let Some(create_tui) = self.create_tui else {
+            return Err(NativePluginError::Initialization {
+                id: self.common.descriptor.id.clone(),
+                message: "plugin does not export a Ratatui TUI constructor".to_string(),
+            });
+        };
+        create_tui(context, &self.common.options).map_err(|error| {
+            NativePluginError::Initialization {
+                id: self.common.descriptor.id.clone(),
+                message: error.to_string(),
+            }
+        })
+    }
 }
+
+#[cfg(feature = "ratatui")]
+pub type NativeTuiPluginPair = (Arc<dyn Plugin>, Arc<dyn pi_plugin::ratatui::TuiPlugin>);
 
 #[derive(Clone)]
 pub struct NativeProviderPluginFactory {
     common: Arc<FactoryCommon>,
-    create: ProviderPluginCreateV40,
+    create: ProviderPluginCreateV42,
 }
 
 impl NativeProviderPluginFactory {
@@ -395,11 +452,15 @@ fn load_library(
                 path: package.artifact,
             });
         }
-        // SAFETY: Export macros return a pointer to an immutable static
-        // descriptor which remains valid while the library is pinned.
+        // SAFETY: Read only `abi_version` (offset 0, present in every historical
+        // `NativePluginDescriptorV1` revision) before copying the full struct so
+        // older ABI artifacts cannot trigger an out-of-bounds read.
+        let abi_version = unsafe { std::ptr::addr_of!((*pointer).abi_version).read() };
+        verify_abi_version(&package.artifact, abi_version)?;
+        // SAFETY: `abi_version` matched `NATIVE_PLUGIN_ABI_VERSION`, and export macros
+        // return a pointer to an immutable static descriptor valid while pinned.
         unsafe { *pointer }
     };
-    verify_abi_version(&package.artifact, raw_descriptor.abi_version)?;
     let kind = NativePluginKind::from_u32(raw_descriptor.kind).ok_or_else(|| {
         NativePluginError::InvalidDescriptor {
             path: package.artifact.clone(),
@@ -440,29 +501,80 @@ fn load_library(
 
     match kind {
         NativePluginKind::Plugin => {
+            #[cfg(feature = "ratatui")]
+            let has_ratatui = if raw_descriptor.ratatui_abi_version != 0 {
+                if raw_descriptor.ratatui_abi_version != RATATUI_PLUGIN_ABI_VERSION {
+                    return Err(NativePluginError::RatatuiAbiMismatch {
+                        path: package.artifact,
+                        expected: RATATUI_PLUGIN_ABI_VERSION,
+                        actual: raw_descriptor.ratatui_abi_version,
+                    });
+                }
+                let ratatui_fingerprint = descriptor_string(
+                    &package.artifact,
+                    "ratatui_fingerprint",
+                    raw_descriptor.ratatui_fingerprint,
+                )?;
+                if RATATUI_BUILD_FINGERPRINT.is_empty()
+                    || ratatui_fingerprint != RATATUI_BUILD_FINGERPRINT
+                {
+                    return Err(NativePluginError::RatatuiBuildMismatch {
+                        path: package.artifact,
+                        expected: RATATUI_BUILD_FINGERPRINT.to_string(),
+                        actual: ratatui_fingerprint,
+                    });
+                }
+                if raw_descriptor.ratatui_layout_hash != RATATUI_LAYOUT_HASH {
+                    return Err(NativePluginError::RatatuiBuildMismatch {
+                        path: package.artifact,
+                        expected: format!("layout:{RATATUI_LAYOUT_HASH:016x}"),
+                        actual: format!("layout:{:016x}", raw_descriptor.ratatui_layout_hash),
+                    });
+                }
+                true
+            } else {
+                false
+            };
             // SAFETY: The exact build fingerprint was verified before resolving
             // this Rust-ABI constructor, and the library remains pinned.
             let create = unsafe {
-                load_symbol::<PluginCreateV40>(
+                load_symbol::<PluginCreateV42>(
                     &pinned._library,
                     &package.artifact,
                     PLUGIN_CONSTRUCTOR_SYMBOL,
-                    "pi_plugin_create_v40",
+                    "pi_plugin_create_v42",
                 )?
+            };
+            #[cfg(feature = "ratatui")]
+            let create_tui = if has_ratatui {
+                // SAFETY: Both the base build fingerprint and the Ratatui ABI version
+                // and fingerprint matched before resolving the Ratatui constructor.
+                Some(unsafe {
+                    load_symbol::<PluginCreateTuiV42>(
+                        &pinned._library,
+                        &package.artifact,
+                        PLUGIN_TUI_CONSTRUCTOR_SYMBOL,
+                        "pi_plugin_create_tui_v42",
+                    )?
+                })
+            } else {
+                None
             };
             Ok(LoadedFactory::Plugin(NativePluginFactory {
                 common,
                 create,
+                #[cfg(feature = "ratatui")]
+                create_tui,
             }))
         }
         NativePluginKind::Provider => {
             // SAFETY: See the agent constructor branch above.
             let create = unsafe {
-                load_symbol::<ProviderPluginCreateV40>(
+                load_symbol::<ProviderPluginCreateV42>(
                     &pinned._library,
                     &package.artifact,
                     PROVIDER_CONSTRUCTOR_SYMBOL,
-                    "pi_provider_plugin_create_v40",
+                    "pi_provider_plugin_create_v42",
                 )?
             };
             Ok(LoadedFactory::Provider(NativeProviderPluginFactory {

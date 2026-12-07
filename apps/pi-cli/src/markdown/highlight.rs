@@ -75,6 +75,8 @@ pub enum Lang {
     Html,
     Sql,
     Diff,
+    Markdown,
+    Latex,
 }
 
 /// Resolve a fenced-code info string to a language spec.
@@ -94,11 +96,13 @@ pub fn lang_for_tag(tag: &str) -> Option<Lang> {
         "yaml" | "yml" => Lang::Yaml,
         "toml" | "ini" | "cfg" => Lang::Toml,
         "sh" | "bash" | "zsh" | "shell" | "shellscript" | "console" | "fish" | "dockerfile"
-        | "docker" | "makefile" | "make" => Lang::Shell,
+        | "docker" | "makefile" | "make" | "env" | "dotenv" => Lang::Shell,
         "css" | "scss" | "sass" | "less" => Lang::Css,
         "html" | "htm" | "xml" | "svg" | "vue" | "svelte" => Lang::Html,
         "sql" | "postgres" | "postgresql" | "mysql" | "sqlite" => Lang::Sql,
         "diff" | "patch" => Lang::Diff,
+        "md" | "markdown" | "mdx" | "rmd" => Lang::Markdown,
+        "tex" | "latex" | "ltx" | "sty" | "cls" | "bib" => Lang::Latex,
         _ => return None,
     })
 }
@@ -741,7 +745,7 @@ fn spec(lang: Lang) -> LangSpec {
             capitalized_types: false,
             ..DEFAULT_SPEC
         },
-        Lang::Diff => LangSpec {
+        Lang::Diff | Lang::Markdown | Lang::Latex => LangSpec {
             line_comments: &[],
             block_comment: None,
             strings: &[],
@@ -756,11 +760,232 @@ fn spec(lang: Lang) -> LangSpec {
 
 // ── Lexer ──────────────────────────────────────────────────────────────────
 
+fn latex_comment_start(line: &str) -> Option<usize> {
+    let bytes = line.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b != b'%' {
+            continue;
+        }
+        let mut slashes = 0usize;
+        let mut back = i;
+        while back > 0 && bytes[back - 1] == b'\\' {
+            slashes += 1;
+            back -= 1;
+        }
+        if slashes.is_multiple_of(2) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn latex_line(line: &str) -> Vec<Token> {
+    let mut tokens = Vec::new();
+    let code_end = latex_comment_start(line).unwrap_or(line.len());
+    let code = &line[..code_end];
+    let bytes = code.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                if i + 1 < bytes.len()
+                    && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'@')
+                {
+                    let mut end = i + 2;
+                    while end < bytes.len()
+                        && (bytes[end].is_ascii_alphabetic() || bytes[end] == b'@')
+                    {
+                        end += 1;
+                    }
+                    let cmd = &code[i..end];
+                    push(&mut tokens, i..end, TokenClass::Keyword);
+                    i = end;
+                    if (cmd == "\\begin" || cmd == "\\end")
+                        && i < bytes.len()
+                        && bytes[i] == b'{'
+                        && let Some(rel_close) = code[i + 1..].find('}')
+                    {
+                        let close = i + 1 + rel_close;
+                        push(&mut tokens, i..i + 1, TokenClass::Meta);
+                        push(&mut tokens, i + 1..close, TokenClass::Function);
+                        push(&mut tokens, close..close + 1, TokenClass::Meta);
+                        i = close + 1;
+                    }
+                    continue;
+                }
+                if i + 1 < bytes.len() {
+                    let next_ch = code[i + 1..].chars().next().unwrap();
+                    let end = i + 1 + next_ch.len_utf8();
+                    push(&mut tokens, i..end, TokenClass::Keyword);
+                    i = end;
+                    continue;
+                }
+                i += 1;
+            }
+            b'$' => {
+                let run = if i + 1 < bytes.len() && bytes[i + 1] == b'$' {
+                    2
+                } else {
+                    1
+                };
+                let delim = if run == 2 { "$$" } else { "$" };
+                if let Some(rel_close) = code[i + run..].find(delim) {
+                    let end = i + run + rel_close + run;
+                    push(&mut tokens, i..end, TokenClass::String);
+                    i = end;
+                    continue;
+                }
+                i += run;
+            }
+            b'{' | b'}' | b'[' | b']' => {
+                push(&mut tokens, i..i + 1, TokenClass::Meta);
+                i += 1;
+            }
+            _ => {
+                let ch = code[i..].chars().next().unwrap();
+                i += ch.len_utf8();
+            }
+        }
+    }
+    if code_end < line.len() {
+        push(&mut tokens, code_end..line.len(), TokenClass::Comment);
+    }
+    tokens
+}
+
+fn markdown_inline_tokens(line: &str, base: usize, tokens: &mut Vec<Token>) {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'`' => {
+                let mut run = 1usize;
+                while i + run < bytes.len() && bytes[i + run] == b'`' {
+                    run += 1;
+                }
+                let delim = &line[i..i + run];
+                if let Some(rel_close) = line[i + run..].find(delim) {
+                    let end = i + run + rel_close + run;
+                    push(tokens, base + i..base + end, TokenClass::String);
+                    i = end;
+                    continue;
+                }
+                i += run;
+            }
+            b'[' => {
+                if let Some(rel_label) = line[i + 1..].find(']') {
+                    let label_end = i + 1 + rel_label;
+                    if label_end + 1 < bytes.len()
+                        && bytes[label_end + 1] == b'('
+                        && let Some(rel_url) = line[label_end + 2..].find(')')
+                    {
+                        let url_end = label_end + 2 + rel_url + 1;
+                        push(tokens, base + i..base + label_end + 1, TokenClass::Function);
+                        push(
+                            tokens,
+                            base + label_end + 1..base + url_end,
+                            TokenClass::Comment,
+                        );
+                        i = url_end;
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+            b'*' => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                    if let Some(rel_close) = line[i + 2..].find("**")
+                        && rel_close > 0
+                    {
+                        let end = i + 2 + rel_close + 2;
+                        push(tokens, base + i..base + end, TokenClass::Keyword);
+                        i = end;
+                        continue;
+                    }
+                    i += 2;
+                } else {
+                    if let Some(rel_close) = line[i + 1..].find('*')
+                        && rel_close > 0
+                    {
+                        let end = i + 1 + rel_close + 1;
+                        push(tokens, base + i..base + end, TokenClass::String);
+                        i = end;
+                        continue;
+                    }
+                    i += 1;
+                }
+            }
+            _ => {
+                let ch = line[i..].chars().next().unwrap();
+                i += ch.len_utf8();
+            }
+        }
+    }
+}
+
+fn markdown_line(line: &str) -> Vec<Token> {
+    let mut tokens = Vec::new();
+    let trimmed = line.trim_start();
+    let lead = line.len() - trimmed.len();
+    if lead <= 3 && trimmed.starts_with('#') {
+        let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+        if (1..=6).contains(&hashes)
+            && (hashes == trimmed.len() || trimmed.as_bytes()[hashes].is_ascii_whitespace())
+        {
+            push(&mut tokens, 0..line.len(), TokenClass::Keyword);
+            return tokens;
+        }
+    }
+    if lead <= 3 && trimmed.starts_with('>') {
+        let marker_end = lead + 1 + usize::from(trimmed.as_bytes().get(1) == Some(&b' '));
+        push(&mut tokens, 0..marker_end, TokenClass::Comment);
+        markdown_inline_tokens(&line[marker_end..], marker_end, &mut tokens);
+        return tokens;
+    }
+    if lead <= 3 {
+        let bullet_len = if matches!(trimmed.as_bytes().first(), Some(b'-' | b'+' | b'*'))
+            && trimmed
+                .as_bytes()
+                .get(1)
+                .is_some_and(u8::is_ascii_whitespace)
+        {
+            Some(2)
+        } else {
+            let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+            if (1..=9).contains(&digits)
+                && matches!(trimmed.as_bytes().get(digits), Some(b'.' | b')'))
+                && trimmed
+                    .as_bytes()
+                    .get(digits + 1)
+                    .is_some_and(u8::is_ascii_whitespace)
+            {
+                Some(digits + 2)
+            } else {
+                None
+            }
+        };
+        if let Some(blen) = bullet_len {
+            let end = lead + blen;
+            push(&mut tokens, 0..end, TokenClass::Meta);
+            markdown_inline_tokens(&line[end..], end, &mut tokens);
+            return tokens;
+        }
+    }
+    markdown_inline_tokens(line, 0, &mut tokens);
+    tokens
+}
+
 /// Tokenize one line. Returns its spans plus the carry for the next line.
 pub fn tokenize_line(lang: Lang, line: &str, carry: Carry) -> (Vec<Token>, Carry) {
     let spec = spec(lang);
     if lang == Lang::Diff {
         return (diff_line(line), Carry::None);
+    }
+    if lang == Lang::Latex {
+        return (latex_line(line), Carry::None);
+    }
+    if lang == Lang::Markdown {
+        return (markdown_line(line), Carry::None);
     }
 
     let bytes = line.as_bytes();

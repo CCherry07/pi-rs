@@ -16,7 +16,6 @@ pub struct Features {
     pub skills: bool,
     pub prompt_templates: bool,
     pub session_transfer: bool,
-    pub tidy: bool,
 }
 
 impl Features {
@@ -30,7 +29,6 @@ impl Features {
             skills: true,
             prompt_templates: true,
             session_transfer: true,
-            tidy: true,
         }
     }
 
@@ -45,7 +43,6 @@ impl Features {
             skills: false,
             prompt_templates: false,
             session_transfer: false,
-            tidy: false,
         }
     }
 }

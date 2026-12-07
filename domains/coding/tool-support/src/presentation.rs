@@ -465,11 +465,22 @@ pub fn present_edit_tool(ctx: &ToolPresentationContext<'_>) -> Presentation {
         .and_then(|n| usize::try_from(n).ok());
 
     if let Some(diff_text) = settled_diff {
+        let file_path = arg_str(ctx.args, "file_path")
+            .or_else(|| arg_str(ctx.args, "path"))
+            .and_then(Result::ok)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         frame = boxed_bg(SemanticColor::ToolSuccessBg);
         body.push(blank_line_block());
         body.push(ViewBlock::Diff {
             diff: diff_text.to_string(),
             first_changed_line,
+            file_path,
+            max_lines: None,
+            context_lines: None,
+            split: None,
+            split_min_width: None,
+            show_expand_hint: None,
         });
         push_result_images(&mut body, ctx.render_result);
         return Presentation {
@@ -489,11 +500,22 @@ pub fn present_edit_tool(ctx: &ToolPresentationContext<'_>) -> Presentation {
             .filter(|d| !d.is_empty())
             && !ctx.is_error
         {
+            let file_path = arg_str(ctx.args, "file_path")
+                .or_else(|| arg_str(ctx.args, "path"))
+                .and_then(Result::ok)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             frame = boxed_bg(SemanticColor::ToolSuccessBg);
             body.push(blank_line_block());
             body.push(ViewBlock::Diff {
                 diff: preview_diff.to_string(),
                 first_changed_line: None,
+                file_path,
+                max_lines: None,
+                context_lines: None,
+                split: None,
+                split_min_width: None,
+                show_expand_hint: None,
             });
             push_result_images(&mut body, ctx.render_result);
             return Presentation {

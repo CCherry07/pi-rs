@@ -31,7 +31,7 @@ const SUBAGENT_TOOLS: &[&str] = &[
 ];
 const SKILL_NAME: &str = "sdk-feature-skill";
 
-fn feature_values(features: &Features) -> [bool; 8] {
+fn feature_values(features: &Features) -> [bool; 7] {
     [
         features.hashline,
         features.memory,
@@ -40,7 +40,6 @@ fn feature_values(features: &Features) -> [bool; 8] {
         features.skills,
         features.prompt_templates,
         features.session_transfer,
-        features.tidy,
     ]
 }
 
@@ -56,7 +55,6 @@ fn write_features(path: &Path, features: Features) {
             "skills": features.skills,
             "promptTemplates": features.prompt_templates,
             "sessionTransfer": features.session_transfer,
-            "tidy": features.tidy,
         }})
         .to_string(),
     )
@@ -195,7 +193,7 @@ fn assert_feature_registrations(session: &AgentSession, features: &Features) {
             &["export", "import", "share"][..],
             features.session_transfer,
         ),
-        (&["tidy"][..], features.tidy),
+        (&["tidy"][..], true),
     ] {
         for name in names {
             assert_eq!(commands.contains(*name), enabled, "command {name}");
@@ -208,7 +206,6 @@ fn assert_feature_registrations(session: &AgentSession, features: &Features) {
         ("subagents", features.subagents),
         ("session-transfer", features.session_transfer),
         ("schedule", features.schedule),
-        ("tidy", features.tidy),
     ];
     let plugins = catalog.plugin_order();
     let actual = plugins
@@ -271,13 +268,13 @@ async fn projected_prompt(session: &AgentSession) -> String {
 
 #[test]
 fn features_default_and_all_enable_every_feature_and_none_disables_every_feature() {
-    assert_eq!(feature_values(&Features::default()), [true; 8]);
-    assert_eq!(feature_values(&Features::all()), [true; 8]);
-    assert_eq!(feature_values(&Features::none()), [false; 8]);
+    assert_eq!(feature_values(&Features::default()), [true; 7]);
+    assert_eq!(feature_values(&Features::all()), [true; 7]);
+    assert_eq!(feature_values(&Features::none()), [false; 7]);
     let root = tempfile::tempdir().unwrap();
     assert_eq!(
         feature_values(&fixture_config(root.path()).features),
-        [true; 8]
+        [true; 7]
     );
 }
 
@@ -322,7 +319,7 @@ async fn no_features_remove_feature_plugins_tools_commands_and_skill_prompt() {
             .iter()
             .map(|spec| spec.name.as_str())
             .collect::<Vec<_>>(),
-        ["features", "workspace"]
+        ["features", "tidy", "workspace"]
     );
     assert!(
         !projected_prompt(&session.current())
@@ -359,10 +356,6 @@ async fn each_feature_can_be_enabled_without_enabling_the_others() {
         },
         Features {
             session_transfer: true,
-            ..Features::none()
-        },
-        Features {
-            tidy: true,
             ..Features::none()
         },
     ];

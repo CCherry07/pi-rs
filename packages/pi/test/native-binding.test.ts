@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { missingNativeBindingMessage } from "../src/native-binding.js";
-import { resolveNativeTarget } from "../src/native-target.js";
+import { missingNativeBindingMessage } from "../src/host/native-binding.js";
+import { resolveNativeTarget } from "../src/shared/native-target.js";
 
 test("missing native bindings provide an exact npm repair command", () => {
   const message = missingNativeBindingMessage(

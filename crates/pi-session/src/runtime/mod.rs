@@ -177,6 +177,8 @@ pub struct AgentSession {
     shell_executor: Option<Arc<dyn SessionShellExecutor>>,
     compaction_policy: Arc<dyn SessionCompactionPolicy>,
     initial_model_fallback_message: std::sync::Mutex<Option<String>>,
+    /// Memoized `(store_sequence, context_tokens)` for `AgentSession::context_usage()`.
+    cached_context_tokens: std::sync::Mutex<Option<(u64, Option<u64>)>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

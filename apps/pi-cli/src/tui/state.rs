@@ -29,145 +29,14 @@ use super::terminal::{ScrollInputNormalizer, TerminalAppearance};
 use super::text_selection::ScreenSelection;
 use super::transcript::{
     AssistantSegment, EditPreviewJob, ShellState, ToolEditPreviewEntry, ToolState, TranscriptItem,
-    assistant_context_usage, assistant_error, assistant_segments, compute_tool_edit_preview,
-    format_tool_input, format_tool_result, latest_context_usage, parse_skill_block,
-    push_history_record, session_entry_token_usage, summarize_tool_args, thinking_text,
-    tool_result_text, user_text,
+    TranscriptItemMeta, assistant_context_usage, assistant_error, assistant_meta,
+    assistant_segments, compute_tool_edit_preview, format_tool_input, format_tool_result,
+    latest_context_usage, parse_skill_block, push_history_record_with_meta,
+    session_entry_token_usage, summarize_tool_args, thinking_text, tool_result_text, user_text,
 };
 use super::{extensions, footer, keybindings, settings_view, theme};
 use crate::commands::auth::{self, AuthProviderInfo};
 use crate::modes::assistant_text;
-
-pub(in crate::tui) const TOOL_GROUP_HOLD_DURATION: Duration = Duration::from_millis(750);
-pub(in crate::tui) const TOOL_GROUP_COLLAPSE_DURATION: Duration = Duration::from_millis(280);
-pub(in crate::tui) const TOOL_GROUP_CLICK_COLLAPSE_DURATION: Duration = Duration::from_millis(220);
-pub(in crate::tui) const TOOL_GROUP_EXPAND_DURATION: Duration = Duration::from_millis(200);
-pub(in crate::tui) const TOOL_GROUP_ANIMATION_STEP: Duration = Duration::from_millis(20);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::tui) enum ToolGroupTransitionKind {
-    HoldingToFold,
-    Collapsing,
-    Expanding,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::tui) struct ToolGroupTransition {
-    pub(in crate::tui) kind: ToolGroupTransitionKind,
-    pub(in crate::tui) started_at: Instant,
-    pub(in crate::tui) duration: Duration,
-    pub(in crate::tui) next_tick_at: Instant,
-    pub(in crate::tui) start_permille: u16,
-    pub(in crate::tui) target_permille: u16,
-    pub(in crate::tui) visible_permille: u16,
-    pub(in crate::tui) settled_prefix: usize,
-    pub(in crate::tui) run_len: usize,
-    /// True when the group header was already on screen before collapsing (click-to-fold or
-    /// incremental trailing fold); false when collapsing a brand-new unheaded group so frame 1
-    /// deducts the newly inserted header height and stays strictly monotonic.
-    pub(in crate::tui) from_headed: bool,
-}
-
-impl ToolGroupTransition {
-    pub(in crate::tui) fn holding(now: Instant, settled_prefix: usize, run_len: usize) -> Self {
-        Self {
-            kind: ToolGroupTransitionKind::HoldingToFold,
-            started_at: now,
-            duration: TOOL_GROUP_HOLD_DURATION,
-            next_tick_at: now + TOOL_GROUP_HOLD_DURATION,
-            start_permille: 1000,
-            target_permille: 1000,
-            visible_permille: 1000,
-            settled_prefix,
-            run_len,
-            from_headed: settled_prefix >= 2,
-        }
-    }
-
-    pub(in crate::tui) fn collapsing(
-        now: Instant,
-        from_permille: u16,
-        duration: Duration,
-        settled_prefix: usize,
-        run_len: usize,
-        from_headed: bool,
-    ) -> Self {
-        let scaled_ms = ((duration.as_millis() as u64) * u64::from(from_permille)).div_ceil(1000);
-        let effective =
-            Duration::from_millis(scaled_ms.max(TOOL_GROUP_ANIMATION_STEP.as_millis() as u64));
-        Self {
-            kind: ToolGroupTransitionKind::Collapsing,
-            started_at: now,
-            duration: effective,
-            next_tick_at: (now + TOOL_GROUP_ANIMATION_STEP).min(now + effective),
-            start_permille: from_permille,
-            target_permille: 0,
-            visible_permille: from_permille,
-            settled_prefix,
-            run_len,
-            from_headed,
-        }
-    }
-
-    pub(in crate::tui) fn expanding(now: Instant, from_permille: u16, run_len: usize) -> Self {
-        let remaining = 1000u16.saturating_sub(from_permille);
-        let scaled_ms =
-            ((TOOL_GROUP_EXPAND_DURATION.as_millis() as u64) * u64::from(remaining)).div_ceil(1000);
-        let effective =
-            Duration::from_millis(scaled_ms.max(TOOL_GROUP_ANIMATION_STEP.as_millis() as u64));
-        Self {
-            kind: ToolGroupTransitionKind::Expanding,
-            started_at: now,
-            duration: effective,
-            next_tick_at: (now + TOOL_GROUP_ANIMATION_STEP).min(now + effective),
-            start_permille: from_permille,
-            target_permille: 1000,
-            visible_permille: from_permille,
-            settled_prefix: 0,
-            run_len,
-            from_headed: true,
-        }
-    }
-
-    /// Advance the transition to `now`. Returns `true` while still active, `false` when complete.
-    fn advance(&mut self, now: Instant) -> bool {
-        if now < self.next_tick_at {
-            return true;
-        }
-        match self.kind {
-            ToolGroupTransitionKind::HoldingToFold => {
-                *self = Self::collapsing(
-                    now,
-                    1000,
-                    TOOL_GROUP_COLLAPSE_DURATION,
-                    self.settled_prefix,
-                    self.run_len,
-                    self.from_headed,
-                );
-                true
-            }
-            ToolGroupTransitionKind::Collapsing | ToolGroupTransitionKind::Expanding => {
-                let elapsed = now.saturating_duration_since(self.started_at);
-                if elapsed >= self.duration || self.duration.is_zero() {
-                    self.visible_permille = self.target_permille;
-                    return false;
-                }
-                let t = (elapsed.as_secs_f64() / self.duration.as_secs_f64()).clamp(0.0, 1.0);
-                // Ease-out quadratic: brisk start, gentle settle into final height.
-                let eased = 1.0 - (1.0 - t).powi(2);
-                let start = f64::from(self.start_permille);
-                let target = f64::from(self.target_permille);
-                let value = (start + (target - start) * eased)
-                    .round()
-                    .clamp(0.0, 1000.0) as u16;
-                self.visible_permille = value;
-                self.next_tick_at =
-                    (now + TOOL_GROUP_ANIMATION_STEP).min(self.started_at + self.duration);
-                true
-            }
-        }
-    }
-}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(in crate::tui) struct InputHistory {
@@ -422,9 +291,71 @@ pub(in crate::tui) enum SessionRebindScope {
     TranscriptRefresh,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SystemThemeCacheKey {
+    appearance: TerminalAppearance,
+    has_terminal_background: bool,
+    terminal_colors: super::system_theme::TerminalColors,
+    quantize_256: bool,
+}
+
+#[derive(Default)]
+pub(in crate::tui) struct ThemeCache {
+    system: Option<(SystemThemeCacheKey, Arc<theme::Theme>)>,
+    quantized_override: Option<(Arc<theme::Theme>, Arc<theme::Theme>)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::tui) struct StartupHeaderCacheKey {
+    pub(in crate::tui) width: usize,
+    pub(in crate::tui) quiet_startup: pi_settings::QuietStartupSetting,
+    pub(in crate::tui) tools_expanded: bool,
+    pub(in crate::tui) quantize_256: bool,
+    pub(in crate::tui) expand_key: String,
+    pub(in crate::tui) styles: [ratatui::style::Style; 7],
+    pub(in crate::tui) registered_plugins: RegisteredPluginInventory,
+}
+
+#[derive(Default)]
+pub(in crate::tui) struct StartupHeaderCache {
+    pub(in crate::tui) entry: Option<(
+        StartupHeaderCacheKey,
+        Arc<Vec<ratatui::text::Line<'static>>>,
+    )>,
+}
+
+pub(in crate::tui) struct WorkspaceFilesCache {
+    pub(in crate::tui) cwd: String,
+    pub(in crate::tui) include_hidden: bool,
+    pub(in crate::tui) captured_at: Instant,
+    /// Cached `(relative_path, lowercased_relative_path, is_dir)` entries for `@file` completion.
+    pub(in crate::tui) entries: Arc<Vec<(String, String, bool)>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::tui) struct SuggestionsCacheKey {
+    pub(in crate::tui) input_revision: u64,
+    pub(in crate::tui) input_text: Arc<str>,
+    pub(in crate::tui) cwd: String,
+    pub(in crate::tui) dismissed_completion: Option<String>,
+    pub(in crate::tui) enable_skill_commands: bool,
+    pub(in crate::tui) provider: String,
+    pub(in crate::tui) model: String,
+    pub(in crate::tui) epoch: u64,
+    pub(in crate::tui) catalog_fingerprint: u64,
+}
+
+pub(in crate::tui) struct SuggestionsCacheEntry {
+    pub(in crate::tui) key: SuggestionsCacheKey,
+    pub(in crate::tui) captured_at: Instant,
+    pub(in crate::tui) is_file_query: bool,
+    pub(in crate::tui) suggestions: Arc<Vec<super::slash_commands::CommandSuggestion>>,
+}
+
 pub(in crate::tui) struct App {
     pub(in crate::tui) extension_surface: extensions::ExtensionSurface,
     pub(in crate::tui) transcript: Vec<TranscriptItem>,
+    pub(in crate::tui) transcript_meta: HashMap<usize, TranscriptItemMeta>,
     pub(in crate::tui) show_startup_header: bool,
     pub(in crate::tui) transcript_layout_cache: RefCell<TranscriptLayoutCache>,
     pub(in crate::tui) input: ComposerInput,
@@ -469,18 +400,31 @@ pub(in crate::tui) struct App {
     pub(in crate::tui) tools_expanded: bool,
     pub(in crate::tui) hide_thinking_block: bool,
     pub(in crate::tui) item_expanded_overrides: HashMap<usize, bool>,
-    pub(in crate::tui) expanded_tool_groups: std::collections::HashSet<String>,
-    pub(in crate::tui) tool_group_transitions: HashMap<String, ToolGroupTransition>,
-    pub(in crate::tui) settled_tool_group_counts: HashMap<String, usize>,
-    pub(in crate::tui) tool_group_transition_revision: u64,
     pub(in crate::tui) overrides_revision: u64,
     pub(in crate::tui) tool_edit_previews: HashMap<ToolCallId, ToolEditPreviewEntry>,
     pub(in crate::tui) pending_edit_preview_jobs: Vec<EditPreviewJob>,
     pub(in crate::tui) async_edit_previews: bool,
     pub(in crate::tui) presenters: Arc<pi_plugin::PresentationRegistry>,
+    pub(in crate::tui) tui_registry: Arc<pi_plugin::ratatui::TuiRegistry>,
+    pub(in crate::tui) runtime_env: pi_core::Environment,
+    pub(in crate::tui) plugin_overlay: Option<Box<dyn pi_plugin::ratatui::ErasedTuiOverlay>>,
+    pub(in crate::tui) plugin_overlay_signal: Option<pi_core::AbortSignal>,
+    pub(in crate::tui) hovered_tui_spot: Option<(
+        pi_plugin::ratatui::TuiSpotKey,
+        pi_plugin::ratatui::TuiCursor,
+    )>,
+    pub(in crate::tui) hovered_pointer_shape: super::terminal::PointerShape,
+    pub(in crate::tui) tui_ui_revision: u64,
+    pub(in crate::tui) tui_next_repaint_at: Cell<Option<Instant>>,
+    pub(in crate::tui) pending_tui_effects: Vec<pi_plugin::ratatui::TuiEffect>,
     pub(in crate::tui) activities: super::presentation::ActivityState,
     pub(in crate::tui) agent_dir: Option<PathBuf>,
     pub(in crate::tui) theme_override: Option<Arc<theme::Theme>>,
+    pub(in crate::tui) theme_cache: RefCell<ThemeCache>,
+    pub(in crate::tui) startup_header_cache: RefCell<StartupHeaderCache>,
+    pub(in crate::tui) workspace_files_cache: RefCell<Option<WorkspaceFilesCache>>,
+    pub(in crate::tui) suggestions_cache: RefCell<Option<SuggestionsCacheEntry>>,
+    pub(in crate::tui) composer_had_wide_glyphs: Cell<bool>,
     pub(in crate::tui) theme_file_stamp: Option<theme::ThemeFileStamp>,
     pub(in crate::tui) theme_revision: u64,
     pub(in crate::tui) theme_preview_backup: Option<String>,
@@ -490,6 +434,7 @@ pub(in crate::tui) struct App {
     pub(in crate::tui) ui_settings: settings_view::UiSettingsState,
     pub(in crate::tui) scoped_models_picker: settings_view::ScopedModelsPicker,
     pub(in crate::tui) last_transcript_area: Cell<Rect>,
+    pub(in crate::tui) last_transcript_max_scroll: Cell<Option<usize>>,
     pub(in crate::tui) jump_to_latest_rect: Cell<Option<Rect>>,
     pub(in crate::tui) fullscreen: bool,
     pub(in crate::tui) scrollbar_interaction: super::components::scrollbar::ScrollbarInteraction,
@@ -516,8 +461,12 @@ pub(in crate::tui) struct App {
 impl App {
     pub(in crate::tui) fn new(session: &AgentSession, snapshot: &AgentSessionSnapshot) -> Self {
         let mut transcript = Vec::new();
+        let mut transcript_meta = HashMap::new();
         let presenters = session.catalog().presenters();
+        let tui_registry = session.catalog().registries().tui_registry();
+        let runtime_env = session.catalog().env().clone();
         let activities = super::presentation::ActivityState::from_snapshots(&snapshot.activities);
+        let mut loaded_session_views = Vec::new();
         let mut session_tokens = 0;
         let mut session_usage = pi_core::Usage::default();
         let mut latest_cache_hit_rate = None;
@@ -526,7 +475,12 @@ impl App {
             && let Ok(branch) = document.branch()
         {
             for record in &branch {
-                push_history_record(&mut transcript, record);
+                push_history_record_with_meta(&mut transcript, &mut transcript_meta, record);
+                if tui_registry.has_transcript_middleware()
+                    && let Some(view) = super::ratatui_host::session_record_to_entry_view(record)
+                {
+                    loaded_session_views.push(view);
+                }
             }
             for record in &document.entries {
                 if let SessionEntry::Message(entry) = record.entry.as_ref()
@@ -617,9 +571,10 @@ impl App {
         let registered_plugins =
             RegisteredPluginInventory::from_runtime(session.runtime_inventory());
         let git_branch = footer::detect_git_branch(&cwd_path);
-        Self {
+        let mut app = Self {
             extension_surface: extensions::ExtensionSurface::default(),
             transcript,
+            transcript_meta,
             show_startup_header: true,
             transcript_layout_cache: RefCell::new(TranscriptLayoutCache::default()),
             input: ComposerInput::default(),
@@ -664,18 +619,28 @@ impl App {
             tools_expanded: false,
             hide_thinking_block: false,
             item_expanded_overrides: HashMap::new(),
-            expanded_tool_groups: std::collections::HashSet::new(),
-            tool_group_transitions: HashMap::new(),
-            settled_tool_group_counts: HashMap::new(),
-            tool_group_transition_revision: 0,
             overrides_revision: 0,
             tool_edit_previews: HashMap::new(),
             pending_edit_preview_jobs: Vec::new(),
             async_edit_previews: false,
             presenters,
+            tui_registry,
+            runtime_env,
+            plugin_overlay: None,
+            plugin_overlay_signal: None,
+            hovered_tui_spot: None,
+            hovered_pointer_shape: super::terminal::PointerShape::Default,
+            tui_ui_revision: 0,
+            tui_next_repaint_at: Cell::new(None),
+            pending_tui_effects: Vec::new(),
             activities,
             agent_dir: None,
             theme_override: None,
+            theme_cache: RefCell::new(ThemeCache::default()),
+            startup_header_cache: RefCell::new(StartupHeaderCache::default()),
+            workspace_files_cache: RefCell::new(None),
+            suggestions_cache: RefCell::new(None),
+            composer_had_wide_glyphs: Cell::new(false),
             theme_file_stamp: None,
             theme_revision: 0,
             theme_preview_backup: None,
@@ -689,6 +654,7 @@ impl App {
             ui_settings: settings_view::UiSettingsState::default(),
             scoped_models_picker: settings_view::ScopedModelsPicker::default(),
             last_transcript_area: Cell::new(Rect::default()),
+            last_transcript_max_scroll: Cell::new(None),
             jump_to_latest_rect: Cell::new(None),
             fullscreen: true,
             scrollbar_interaction: super::components::scrollbar::ScrollbarInteraction::default(),
@@ -710,7 +676,20 @@ impl App {
             pending_host_op: None,
             epoch: 1,
             quit: false,
+        };
+        if app.tui_registry.has_transcript_middleware() {
+            let entries = super::ratatui_host::build_transcript_entries(&app);
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let effects = app.tui_registry.dispatch_tui_event(
+                pi_plugin::ratatui::TuiLifecycleEvent::SessionLoaded {
+                    session_entries: &loaded_session_views,
+                    entries: &entries,
+                },
+                now_ms,
+            );
+            app.pending_tui_effects.extend(effects);
         }
+        app
     }
 
     pub(in crate::tui) fn rebind_session(
@@ -799,6 +778,9 @@ impl App {
 
     pub(in crate::tui) fn ui_timer_deadline(&self) -> Option<Instant> {
         let mut earliest: Option<Instant> = None;
+        if let Some(until) = self.tui_next_repaint_at.get() {
+            earliest = Some(earliest.map_or(until, |current| current.min(until)));
+        }
         if let Some((_, until)) = &self.flash_toast {
             earliest = Some(earliest.map_or(*until, |current| current.min(*until)));
         }
@@ -807,16 +789,18 @@ impl App {
         {
             earliest = Some(earliest.map_or(until, |current| current.min(until)));
         }
-        for transition in self.tool_group_transitions.values() {
-            earliest = Some(earliest.map_or(transition.next_tick_at, |current| {
-                current.min(transition.next_tick_at)
-            }));
-        }
         earliest
     }
 
     pub(in crate::tui) fn expire_ui_timers(&mut self, now: Instant) -> bool {
         let mut changed = false;
+        if let Some(until) = self.tui_next_repaint_at.get()
+            && now >= until
+        {
+            self.tui_next_repaint_at.set(None);
+            self.tui_ui_revision = self.tui_ui_revision.wrapping_add(1);
+            changed = true;
+        }
         if self
             .flash_toast
             .as_ref()
@@ -828,61 +812,53 @@ impl App {
         if self.scrollbar_interaction.expire(now) {
             changed = true;
         }
-        if self.advance_tool_group_transitions(now) {
-            changed = true;
-        }
-        changed
-    }
-
-    pub(in crate::tui) fn advance_tool_group_transitions(&mut self, now: Instant) -> bool {
-        if self.tool_group_transitions.is_empty() {
-            return false;
-        }
-        let mut changed = false;
-        let mut finished: Vec<(String, ToolGroupTransition)> = Vec::new();
-        for (key, transition) in &mut self.tool_group_transitions {
-            if now >= transition.next_tick_at {
-                changed = true;
-                if !transition.advance(now) {
-                    finished.push((key.clone(), *transition));
-                }
-            }
-        }
-        for (key, transition) in finished {
-            self.tool_group_transitions.remove(&key);
-            if transition.kind == ToolGroupTransitionKind::Collapsing {
-                self.settled_tool_group_counts
-                    .insert(key, transition.run_len);
-            }
-        }
-        if changed {
-            self.tool_group_transition_revision =
-                self.tool_group_transition_revision.wrapping_add(1);
-        }
         changed
     }
 
     pub(crate) fn active_theme(&self, appearance: TerminalAppearance) -> Arc<theme::Theme> {
-        let base = if let Some(theme) = &self.theme_override {
-            Arc::clone(theme)
-        } else if !self.has_terminal_background.get() {
-            Arc::new(theme::Theme::system_ansi(appearance))
-        } else {
-            let colors = self.terminal_colors.get();
-            if colors.background.is_some() {
-                let input = super::system_theme::SystemThemeInput::from_terminal_colors(
-                    &colors, appearance,
-                );
-                Arc::new(super::system_theme::generate_system_theme(&input))
-            } else {
-                Arc::new(theme::Theme::system(appearance))
+        if let Some(theme) = &self.theme_override {
+            if !self.quantize_256 {
+                return Arc::clone(theme);
             }
+            if let Some((source, quantized)) = self.theme_cache.borrow().quantized_override.as_ref()
+                && Arc::ptr_eq(source, theme)
+            {
+                return Arc::clone(quantized);
+            }
+            let quantized = Arc::new(theme.quantized_256());
+            self.theme_cache.borrow_mut().quantized_override =
+                Some((Arc::clone(theme), Arc::clone(&quantized)));
+            return quantized;
+        }
+        let key = SystemThemeCacheKey {
+            appearance,
+            has_terminal_background: self.has_terminal_background.get(),
+            terminal_colors: self.terminal_colors.get(),
+            quantize_256: self.quantize_256,
         };
-        if self.quantize_256 {
+        if let Some((cached_key, cached_theme)) = self.theme_cache.borrow().system.as_ref()
+            && *cached_key == key
+        {
+            return Arc::clone(cached_theme);
+        }
+        let base = if !key.has_terminal_background {
+            Arc::new(theme::Theme::system_ansi(appearance))
+        } else if key.terminal_colors.background.is_some() {
+            let input = super::system_theme::SystemThemeInput::from_terminal_colors(
+                &key.terminal_colors,
+                appearance,
+            );
+            Arc::new(super::system_theme::generate_system_theme(&input))
+        } else {
+            Arc::new(theme::Theme::system(appearance))
+        };
+        let resolved = if key.quantize_256 {
             Arc::new(base.quantized_256())
         } else {
             base
-        }
+        };
+        self.theme_cache.borrow_mut().system = Some((key, Arc::clone(&resolved)));
+        resolved
     }
 
     pub(crate) fn effective_appearance(&self) -> TerminalAppearance {
@@ -1002,163 +978,55 @@ impl App {
             .unwrap_or(self.tools_expanded)
     }
 
-    #[cfg(test)]
-    pub(crate) fn toggle_tool_group(&mut self, group_key: &str) {
-        self.tool_group_transitions.remove(group_key);
-        if !self.expanded_tool_groups.remove(group_key) {
-            self.expanded_tool_groups.insert(group_key.to_string());
-        }
-        self.overrides_revision = self.overrides_revision.wrapping_add(1);
-        self.tool_group_transition_revision = self.tool_group_transition_revision.wrapping_add(1);
-    }
-
-    pub(in crate::tui) fn toggle_tool_group_animated(&mut self, group_key: &str, now: Instant) {
-        let previous = self.tool_group_transitions.remove(group_key);
-        let run_len = self
-            .tidy_foldable_run_len_for_key(group_key)
-            .or_else(|| previous.map(|t| t.run_len))
-            .unwrap_or(2);
-        let currently_expanded = self.expanded_tool_groups.contains(group_key);
-        if currently_expanded {
-            self.expanded_tool_groups.remove(group_key);
-            let from_permille = previous.map(|t| t.visible_permille).unwrap_or(1000).max(1);
-            self.tool_group_transitions.insert(
-                group_key.to_string(),
-                ToolGroupTransition::collapsing(
-                    now,
-                    from_permille,
-                    TOOL_GROUP_CLICK_COLLAPSE_DURATION,
-                    0,
-                    run_len,
-                    true,
-                ),
-            );
-        } else {
-            self.expanded_tool_groups.insert(group_key.to_string());
-            let from_permille = previous
-                .filter(|t| t.settled_prefix == 0)
-                .map(|t| t.visible_permille)
-                .unwrap_or(0)
-                .min(999);
-            self.tool_group_transitions.insert(
-                group_key.to_string(),
-                ToolGroupTransition::expanding(now, from_permille, run_len),
-            );
-        }
-        self.tool_group_transition_revision = self.tool_group_transition_revision.wrapping_add(1);
-    }
-
-    fn is_tidy_foldable_at(&self, index: usize) -> bool {
-        let Some(TranscriptItem::Tool {
-            id, name, state, ..
-        }) = self.transcript.get(index)
-        else {
-            return false;
-        };
-        if !matches!(state, ToolState::Succeeded) {
-            return false;
-        }
-        if self
-            .extension_surface
-            .transcript_presentation(index)
-            .is_some()
-            || self.extension_surface.transcript_lines(index).is_some()
-        {
-            return false;
-        }
-        if self.item_expanded_overrides.get(&index).copied() == Some(true) {
-            return false;
-        }
-        if self
-            .ui_settings
-            .tidy
-            .always_show_tools
-            .iter()
-            .any(|keep| keep == name)
-        {
-            return false;
-        }
-        if pi_plugin::ActivityLookup::by_tool_call(&self.activities, id)
-            .is_some_and(|act| act.status.is_in_flight())
-        {
-            return false;
-        }
-        true
-    }
-
-    fn tidy_foldable_run_len_for_key(&self, group_key: &str) -> Option<usize> {
-        let start = self.transcript.iter().position(
-            |item| matches!(item, TranscriptItem::Tool { id, .. } if id.as_str() == group_key),
-        )?;
-        if !self.is_tidy_foldable_at(start) {
-            return None;
-        }
-        let mut end = start + 1;
-        while end < self.transcript.len() && self.is_tidy_foldable_at(end) {
-            end += 1;
-        }
-        Some(end - start)
-    }
-
-    pub(in crate::tui) fn schedule_tidy_tool_group_fold(
-        &mut self,
-        tool_call_id: &ToolCallId,
-        now: Instant,
-    ) {
-        if !self.ui_settings.tidy_enabled
-            || !self.ui_settings.tidy.group_tools
-            || self.tools_expanded
-        {
-            return;
-        }
-        let Some(pos) = self.transcript.iter().rposition(
-            |item| matches!(item, TranscriptItem::Tool { id, .. } if id == tool_call_id),
-        ) else {
-            return;
-        };
-        if !self.is_tidy_foldable_at(pos) {
-            return;
-        }
-        let mut start = pos;
-        while start > 0 && self.is_tidy_foldable_at(start - 1) {
-            start -= 1;
-        }
-        let mut end = pos + 1;
-        while end < self.transcript.len() && self.is_tidy_foldable_at(end) {
-            end += 1;
-        }
-        let run_len = end - start;
-        if run_len < 2 {
-            return;
-        }
-        let group_key = match &self.transcript[start] {
-            TranscriptItem::Tool { id, .. } => id.as_str().to_string(),
-            _ => return,
-        };
-        if self.expanded_tool_groups.contains(&group_key) {
-            return;
-        }
-        let settled_prefix = if let Some(existing) = self.tool_group_transitions.get(&group_key) {
-            existing.settled_prefix.min(run_len.saturating_sub(1))
-        } else if let Some(&settled) = self.settled_tool_group_counts.get(&group_key) {
-            settled.min(run_len.saturating_sub(1))
-        } else if run_len >= 3 {
-            run_len - 1
-        } else {
-            0
-        };
-        self.tool_group_transitions.insert(
-            group_key,
-            ToolGroupTransition::holding(now, settled_prefix, run_len),
-        );
-        self.tool_group_transition_revision = self.tool_group_transition_revision.wrapping_add(1);
-    }
-
     pub(crate) fn thinking_hidden(&self, index: usize) -> bool {
         self.item_expanded_overrides
             .get(&index)
             .map(|expanded| !expanded)
             .unwrap_or(self.hide_thinking_block)
+    }
+
+    pub(in crate::tui) fn is_item_expandable_card(&self, index: usize) -> bool {
+        let Some(item) = self.transcript.get(index) else {
+            return false;
+        };
+        match item {
+            TranscriptItem::Tool { name, .. } => !matches!(name.as_str(), "edit" | "hashline_edit"),
+            TranscriptItem::Shell { .. }
+            | TranscriptItem::CompactionSummary { .. }
+            | TranscriptItem::BranchSummary { .. }
+            | TranscriptItem::SkillInvocation { .. } => true,
+            TranscriptItem::Custom {
+                entry,
+                message: true,
+                ..
+            } => self.presenters.is_custom_message_collapsible(
+                entry
+                    .get("customType")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(""),
+                entry,
+            ),
+            _ => false,
+        }
+    }
+
+    pub(in crate::tui) fn is_assistant_thinking_row_expandable(
+        &self,
+        index: usize,
+        rel_line: usize,
+        has_tui_spots: bool,
+    ) -> bool {
+        if has_tui_spots {
+            return false;
+        }
+        let Some(TranscriptItem::Assistant { thinking, text, .. }) = self.transcript.get(index)
+        else {
+            return false;
+        };
+        if thinking.trim().is_empty() {
+            return false;
+        }
+        text.trim().is_empty() || (self.thinking_hidden(index) && rel_line == 0)
     }
 
     pub(crate) fn toggle_item_expansion(&mut self, index: usize) -> bool {
@@ -1387,11 +1255,21 @@ impl App {
 
     pub(in crate::tui) fn clear_transcript(&mut self) {
         self.transcript.clear();
+        self.transcript_meta.clear();
+        self.hovered_tui_spot = None;
+        self.hovered_pointer_shape = super::terminal::PointerShape::Default;
+        self.tui_next_repaint_at.set(None);
+        if self.tui_registry.has_transcript_middleware() {
+            let effects = self.tui_registry.dispatch_tui_event(
+                pi_plugin::ratatui::TuiLifecycleEvent::Reset(
+                    pi_plugin::ratatui::TuiResetReason::Clear,
+                ),
+                chrono::Utc::now().timestamp_millis(),
+            );
+            self.pending_tui_effects.extend(effects);
+        }
+        self.tui_ui_revision = self.tui_ui_revision.wrapping_add(1);
         self.item_expanded_overrides.clear();
-        self.expanded_tool_groups.clear();
-        self.tool_group_transitions.clear();
-        self.settled_tool_group_counts.clear();
-        self.tool_group_transition_revision = self.tool_group_transition_revision.wrapping_add(1);
         self.tool_edit_previews.clear();
         self.pending_edit_preview_jobs.clear();
         self.overrides_revision = self.overrides_revision.wrapping_add(1);
@@ -1471,11 +1349,31 @@ impl App {
 
     pub(in crate::tui) fn apply_session_event(&mut self, event: AgentSessionEvent) {
         match event {
-            AgentSessionEvent::Agent(event) => self.apply_agent_event(*event),
+            AgentSessionEvent::Agent(event) => {
+                if self.tui_registry.has_transcript_middleware() {
+                    let now_ms = chrono::Utc::now().timestamp_millis();
+                    let effects = self.tui_registry.dispatch_tui_event(
+                        pi_plugin::ratatui::TuiLifecycleEvent::Agent(event.as_ref()),
+                        now_ms,
+                    );
+                    self.pending_tui_effects.extend(effects);
+                }
+                self.apply_agent_event(*event);
+            }
             AgentSessionEvent::AgentEnd { messages, .. } => {
-                self.apply_agent_event(AgentEvent::AgentEnd { messages });
+                let agent_event = AgentEvent::AgentEnd { messages };
+                if self.tui_registry.has_transcript_middleware() {
+                    let now_ms = chrono::Utc::now().timestamp_millis();
+                    let effects = self.tui_registry.dispatch_tui_event(
+                        pi_plugin::ratatui::TuiLifecycleEvent::Agent(&agent_event),
+                        now_ms,
+                    );
+                    self.pending_tui_effects.extend(effects);
+                }
+                self.apply_agent_event(agent_event);
             }
             AgentSessionEvent::AgentSettled { .. } => {
+                let now_ms = chrono::Utc::now().timestamp_millis();
                 self.awaiting_assistant = false;
                 self.working_started_at = None;
                 if let Some(index) = self.streaming_assistant.take()
@@ -1485,6 +1383,17 @@ impl App {
                     *streaming = false;
                 }
                 self.is_running = false;
+                if self.tui_registry.has_transcript_middleware() {
+                    let entries = super::ratatui_host::build_transcript_entries(self);
+                    let effects = self.tui_registry.dispatch_tui_event(
+                        pi_plugin::ratatui::TuiLifecycleEvent::AgentSettled {
+                            aborted: false,
+                            entries: &entries,
+                        },
+                        now_ms,
+                    );
+                    self.pending_tui_effects.extend(effects);
+                }
                 self.status = "Ready".to_string();
             }
             AgentSessionEvent::QueueUpdate {
@@ -1530,7 +1439,11 @@ impl App {
                             | SessionEntry::BranchSummary(_)
                     )
                 {
-                    push_history_record(&mut self.transcript, &entry);
+                    push_history_record_with_meta(
+                        &mut self.transcript,
+                        &mut self.transcript_meta,
+                        &entry,
+                    );
                 }
                 if let SessionEntry::Message(msg_entry) = entry.entry.as_ref() {
                     if let Some(display) = msg_entry.message.display_text()
@@ -1541,12 +1454,33 @@ impl App {
                             |item| matches!(item, TranscriptItem::User(text) if text == display),
                         )
                     {
+                        let had_user = user_message.is_some();
+                        let ts = (user.timestamp_ms > 0)
+                            .then_some(user.timestamp_ms)
+                            .or_else(|| (entry.timestamp_ms > 0).then_some(entry.timestamp_ms));
                         let mut replacement =
                             vec![TranscriptItem::SkillInvocation { name, content }];
                         if let Some(msg) = user_message {
                             replacement.push(TranscriptItem::User(msg));
                         }
+                        let shift = replacement.len().saturating_sub(1);
                         self.transcript.splice(pos..=pos, replacement);
+                        if shift > 0 {
+                            let shifted: HashMap<usize, TranscriptItemMeta> = self
+                                .transcript_meta
+                                .drain()
+                                .map(|(k, v)| (if k > pos { k + shift } else { k }, v))
+                                .collect();
+                            self.transcript_meta = shifted;
+                        }
+                        self.transcript_meta.insert(
+                            pos,
+                            TranscriptItemMeta {
+                                timestamp_ms: ts,
+                                skill_has_trailing_user: had_user,
+                                ..Default::default()
+                            },
+                        );
                         self.overrides_revision = self.overrides_revision.wrapping_add(1);
                     }
                     if let Some(Message::Assistant(assistant)) = msg_entry.message.as_standard() {
@@ -1564,6 +1498,20 @@ impl App {
                 self.session_tokens = self
                     .session_tokens
                     .saturating_add(session_entry_token_usage(&entry.entry));
+                if self.tui_registry.has_transcript_middleware()
+                    && let Some(view) = super::ratatui_host::session_record_to_entry_view(&entry)
+                {
+                    let entries = super::ratatui_host::build_transcript_entries(self);
+                    let now_ms = chrono::Utc::now().timestamp_millis();
+                    let effects = self.tui_registry.dispatch_tui_event(
+                        pi_plugin::ratatui::TuiLifecycleEvent::EntryAppended {
+                            entry: &view,
+                            entries: &entries,
+                        },
+                        now_ms,
+                    );
+                    self.pending_tui_effects.extend(effects);
+                }
             }
             AgentSessionEvent::UsageRecorded { usage } => {
                 self.record_usage_delta(&usage);
@@ -1631,9 +1579,17 @@ impl App {
                     |name| format!("Session: {name}"),
                 );
             }
-            AgentSessionEvent::PluginNotice { message, .. } => {
+            AgentSessionEvent::PluginNotice { level, message } => {
                 self.status.clone_from(&message);
+                let idx = self.transcript.len();
                 self.transcript.push(TranscriptItem::Notice(message));
+                self.transcript_meta.insert(
+                    idx,
+                    TranscriptItemMeta {
+                        is_error: matches!(level, pi_plugin::NoticeLevel::Error),
+                        ..Default::default()
+                    },
+                );
             }
             AgentSessionEvent::ActivityUpdated { activity } => {
                 self.activities.upsert(activity);
@@ -1656,11 +1612,25 @@ impl App {
             AgentEvent::MessageStart { message } => match message {
                 Message::System(_) => {}
                 Message::User(user) => {
+                    let now_ms = chrono::Utc::now().timestamp_millis();
+                    let ts = (user.timestamp_ms > 0)
+                        .then_some(user.timestamp_ms)
+                        .or(Some(now_ms));
+                    let idx = self.transcript.len();
                     self.transcript
                         .push(TranscriptItem::User(user_text(&user.content)));
+                    self.transcript_meta.insert(
+                        idx,
+                        TranscriptItemMeta {
+                            timestamp_ms: ts,
+                            ..Default::default()
+                        },
+                    );
                 }
-                Message::Assistant(_) => {
+                Message::Assistant(assistant) => {
+                    let now_ms = chrono::Utc::now().timestamp_millis();
                     self.awaiting_assistant = false;
+                    let idx = self.transcript.len();
                     self.transcript.push(TranscriptItem::Assistant {
                         thinking: String::new(),
                         text: String::new(),
@@ -1668,7 +1638,18 @@ impl App {
                         streaming: true,
                         error: None,
                     });
-                    self.streaming_assistant = Some(self.transcript.len() - 1);
+                    let mut meta = assistant_meta(&assistant);
+                    if meta.timestamp_ms.is_none() {
+                        meta.timestamp_ms = Some(now_ms);
+                    }
+                    if meta.provider.is_none() && !self.provider.is_empty() {
+                        meta.provider = Some(self.provider.clone());
+                    }
+                    if meta.model.is_none() && !self.model.is_empty() {
+                        meta.model = Some(self.model.clone());
+                    }
+                    self.transcript_meta.insert(idx, meta);
+                    self.streaming_assistant = Some(idx);
                 }
                 Message::ToolResult(_) => {}
                 // Custom messages are rendered from EntryAppended, including
@@ -1739,6 +1720,7 @@ impl App {
                 let thinking = thinking_text(&message.content);
                 let segments = assistant_segments(&message.content);
                 let error = assistant_error(&message);
+                let final_meta = assistant_meta(&message);
                 if let Some(index) = self.streaming_assistant.take() {
                     if text.trim().is_empty()
                         && thinking.is_empty()
@@ -1746,6 +1728,7 @@ impl App {
                         && index + 1 == self.transcript.len()
                     {
                         self.transcript.pop();
+                        self.transcript_meta.remove(&index);
                     } else if let Some(TranscriptItem::Assistant {
                         text: current,
                         streaming,
@@ -1759,8 +1742,10 @@ impl App {
                         *current_segments = segments;
                         *streaming = false;
                         *current_error = error;
+                        self.transcript_meta.insert(index, final_meta);
                     }
                 } else if !text.trim().is_empty() || !thinking.is_empty() || error.is_some() {
+                    let idx = self.transcript.len();
                     self.transcript.push(TranscriptItem::Assistant {
                         thinking,
                         text,
@@ -1768,6 +1753,7 @@ impl App {
                         streaming: false,
                         error,
                     });
+                    self.transcript_meta.insert(idx, final_meta);
                 }
                 for call in message.tool_calls() {
                     let arguments = serde_json::from_str(call.arguments.get()).unwrap_or_default();
@@ -1838,9 +1824,6 @@ impl App {
                 if matches!(tool_name.as_str(), "bash" | "powershell") {
                     self.git_branch = footer::detect_git_branch(Path::new(&self.cwd));
                 }
-                if !is_error {
-                    self.schedule_tidy_tool_group_fold(&tool_call_id, Instant::now());
-                }
                 self.status = if is_error {
                     format!("{tool_name} failed")
                 } else {
@@ -1876,7 +1859,9 @@ impl App {
                 );
                 self.status = format!("Running {tool_name}…");
             }
-            AgentEvent::TurnStart => self.awaiting_assistant = true,
+            AgentEvent::TurnStart => {
+                self.awaiting_assistant = true;
+            }
             AgentEvent::TurnEnd { .. } | AgentEvent::MessageEnd { .. } => {}
         }
     }
@@ -1959,14 +1944,6 @@ pub(in crate::tui) fn app_for_session(
         if !app.ui_settings.extra_themes.contains(discovered_theme) {
             app.ui_settings.extra_themes.push(discovered_theme.clone());
         }
-    }
-    if !session
-        .catalog()
-        .plugin_order()
-        .iter()
-        .any(|id| id.as_str() == "tidy")
-    {
-        app.ui_settings.tidy_enabled = false;
     }
     app.hide_thinking_block = app.ui_settings.hide_thinking_block;
     app.fullscreen = matches!(

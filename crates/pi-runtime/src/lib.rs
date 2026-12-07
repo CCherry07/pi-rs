@@ -361,6 +361,15 @@ impl PiRuntime {
         self.current_generation().agent.registries().presenters()
     }
 
+    pub fn registries(&self) -> Arc<pi_plugin::FrozenRegistries> {
+        Arc::clone(self.current_generation().agent.registries())
+    }
+
+    #[cfg(feature = "ratatui")]
+    pub fn tui_registry(&self) -> Arc<pi_plugin::ratatui::TuiRegistry> {
+        self.current_generation().agent.registries().tui_registry()
+    }
+
     pub fn available_models(&self) -> Vec<ModelSpec> {
         self.current_generation()
             .agent

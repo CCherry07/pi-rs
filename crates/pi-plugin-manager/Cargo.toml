@@ -11,6 +11,7 @@ build = "build.rs"
 default = ["install", "loader"]
 install = ["dep:fs2", "dep:futures", "dep:reqwest", "dep:semver", "dep:tokio", "dep:url"]
 loader = ["dep:libloading", "dep:pi-core", "dep:pi-runtime", "dep:pi-plugin", "pi-plugin/native"]
+ratatui = ["loader", "pi-plugin/ratatui", "pi-runtime/ratatui"]
 authoring = ["install", "loader", "dep:tempfile"]
 
 [dependencies]
@@ -39,6 +40,10 @@ tokio = { workspace = true, features = ["io-util", "net"] }
 
 [[test]]
 name = "native_loading"
+required-features = ["loader"]
+
+[[test]]
+name = "native_ratatui_loading"
 required-features = ["loader"]
 
 [[test]]

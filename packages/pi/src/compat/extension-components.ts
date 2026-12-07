@@ -11,8 +11,8 @@ import {
   type TUI,
 } from "@earendil-works/pi-tui";
 
-import { keyHint, rawKeyHint } from "../custom-editor.js";
-import { getEditorTheme, piTheme } from "../pi-component-adapter.js";
+import { keyHint, rawKeyHint } from "../ui/custom-editor.js";
+import { getEditorTheme, piTheme } from "../ui/component-adapter.js";
 import { DynamicBorder } from "./ui-and-system.js";
 
 class CountdownTimer {

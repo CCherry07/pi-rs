@@ -193,7 +193,7 @@ machine's main worktree.
 | R-management | `crates/pi-session/src/management/` |
 | R-cli | `apps/pi-cli/src/lib.rs` RPC mode wiring |
 | R-node | `packages/pi/src/index.ts` → `bindings/pi-napi/src/lib.rs` → R-cli |
-| R-ui | `packages/pi/src/extension-ui.ts` and `crates/pi-rpc/src/ui.rs` |
+| R-ui | `packages/pi/src/ui/extension-ui.ts` (`src/ui/rpc-ui.ts`) and `crates/pi-rpc/src/ui.rs` |
 
 Both R-cli and R-node use R-mode. Only R-node hosts JavaScript extensions. Each command row refers
 to its corresponding switch arm in L-mode and R-mode; downstream owners are given explicitly.

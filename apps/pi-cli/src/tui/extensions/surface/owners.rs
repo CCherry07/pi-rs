@@ -196,6 +196,9 @@ impl SurfaceOwners {
     pub(super) fn has_focused_region(&self) -> bool {
         self.focused.is_some()
     }
+    pub(super) fn has_active_input_targets(&self) -> bool {
+        !self.owners.is_empty() || self.mouse.has_active_state()
+    }
     pub(super) fn focused_cursor_position(&self) -> Option<ratatui::layout::Position> {
         let target = self.focused.as_ref()?;
         let owner = self
@@ -264,21 +267,43 @@ impl SurfaceOwners {
         frame: UiSurfaceFrame,
         response: oneshot::Sender<UiSurfaceEvent>,
         snapshot: &UiSurfaceSnapshot,
-    ) {
+    ) -> bool {
         if !self.accepts(&frame.owner) {
             let _ = response.send(UiSurfaceEvent::Closed);
-            return;
+            return false;
         }
         let index = self.ensure_owner(&frame.owner);
-        if self.owners[index].admitted
-            && (frame.revision < self.owners[index].frame.revision
+        if self.owners[index].admitted {
+            if frame.revision < self.owners[index].frame.revision
                 || (frame.revision == self.owners[index].frame.revision
-                    && frame != self.owners[index].frame))
-        {
-            let _ = response.send(UiSurfaceEvent::Refresh {
-                snapshot: snapshot.clone(),
-            });
-            return;
+                    && frame != self.owners[index].frame)
+            {
+                let _ = response.send(UiSurfaceEvent::Refresh {
+                    snapshot: snapshot.clone(),
+                });
+                return false;
+            }
+            if frame.revision == self.owners[index].frame.revision
+                && frame == self.owners[index].frame
+            {
+                // Unchanged frame re-registering its long-poll waiter (e.g. after Move/Release):
+                // skip region reconciliation, frame cloning, and redundant TUI redraw.
+                let entry = &mut self.owners[index];
+                let requested_focus = entry.requested_focus.take();
+                if let Some(old) = entry.pending.replace(response) {
+                    let _ = old.send(UiSurfaceEvent::Closed);
+                }
+                let mut changed = false;
+                if let Some((region_id, node_id)) = requested_focus {
+                    let owner = self.owners[index].frame.owner.clone();
+                    let prev_rev = self.focus_revision;
+                    self.focus(&owner, &region_id, &node_id);
+                    changed = self.focus_revision != prev_rev;
+                }
+                self.validate_mouse();
+                self.flush(index);
+                return changed;
+            }
         }
         let entry = &mut self.owners[index];
         let previous_visible: HashSet<_> = entry
@@ -400,6 +425,7 @@ impl SurfaceOwners {
         }
         self.validate_mouse();
         self.flush(index);
+        true
     }
     pub(super) fn refresh(&mut self, snapshot: &UiSurfaceSnapshot) {
         for index in 0..self.owners.len() {
@@ -481,6 +507,26 @@ impl SurfaceOwners {
             && matches!(old_event, UiInteraction::Change { .. })
         {
             *old_event = event;
+        } else if let UiInteraction::CustomInput { data } = &event
+            && is_coalesceable_custom_input(data)
+            && entry.frame.regions.iter().any(|region| {
+                region.id == region_id && region.placement == UiRegionPlacement::Editor
+            })
+            && let Some(UiSurfaceEvent::Interaction {
+                region_id: old_region,
+                node_id: old_node,
+                event: UiInteraction::CustomInput { data: old_data },
+                snapshot: old_snapshot,
+                ..
+            }) = entry.events.back_mut()
+            && *old_region == region_id
+            && *old_node == node_id
+            && is_coalesceable_custom_input(old_data)
+        {
+            // Coalesce queued printable characters targeting a custom editor while JS is busy so
+            // rapid typing and IME commits do not build up a 1-char-per-round-trip backlog.
+            old_data.push_str(data);
+            *old_snapshot = snapshot.clone();
         } else {
             entry.events.push_back(UiSurfaceEvent::Interaction {
                 region_id,
@@ -492,7 +538,13 @@ impl SurfaceOwners {
         }
         self.flush(index);
     }
-    pub(super) fn input(&mut self, event: &Event, snapshot: &UiSurfaceSnapshot) -> bool {
+    pub(super) fn input(
+        &mut self,
+        event: &Event,
+        snapshot: &UiSurfaceSnapshot,
+    ) -> super::InputDisposition {
+        use super::InputDisposition;
+
         if let Event::Key(key) = event
             && key.kind != KeyEventKind::Release
         {
@@ -511,7 +563,7 @@ impl SurfaceOwners {
                         UiInteraction::Shortcut { key },
                         snapshot,
                     );
-                    return true;
+                    return InputDisposition::Dispatched;
                 }
             }
         }
@@ -546,6 +598,11 @@ impl SurfaceOwners {
                 .find(|state| state.id == region.id)
                 .expect("mounted region");
             let (handled, interaction) = tree.tree.borrow_mut().input(&region.root, event);
+            let is_remote_custom_input = !matches!(event, Event::Mouse(_))
+                && matches!(
+                    interaction.as_ref(),
+                    Some((_, UiInteraction::CustomInput { .. }))
+                );
             if handled && matches!(event, Event::Mouse(_)) {
                 self.activate(target.clone());
             }
@@ -553,10 +610,14 @@ impl SurfaceOwners {
                 self.emit(index, target.region, node_id, interaction, snapshot);
             }
             if handled || modal {
-                return true;
+                return if is_remote_custom_input {
+                    InputDisposition::Dispatched
+                } else {
+                    InputDisposition::Handled
+                };
             }
         }
-        false
+        InputDisposition::Ignored
     }
     pub(super) fn focus(&mut self, owner: &str, region_id: &str, node_id: &str) -> bool {
         if !self.accepts(owner) {
@@ -742,6 +803,13 @@ impl SurfaceOwners {
         tree.render(&region.root, frame, area, theme, active, inline_editor);
         tree.record_graphics(&region.root, area, graphics);
     }
+}
+
+fn is_coalesceable_custom_input(data: &str) -> bool {
+    !data.is_empty()
+        && data.chars().all(|ch| {
+            !ch.is_control() && !ch.is_whitespace() && !matches!(ch, '/' | '@' | '#' | '\\')
+        })
 }
 
 fn shortcut_matches(binding: &str, key: KeyEvent) -> bool {

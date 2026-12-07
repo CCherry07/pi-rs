@@ -160,7 +160,7 @@ impl MarkdownTheme {
 }
 
 /// Options controlling width-aware layout, padding, link presentation, rich media, and overrides.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct MarkdownRenderOptions<'a> {
     pub width: Option<usize>,
     pub padding_x: usize,
@@ -172,6 +172,11 @@ pub struct MarkdownRenderOptions<'a> {
     pub allow_mermaid: bool,
     pub show_images: bool,
     pub image_rows: u16,
+    pub quantize_256: bool,
+    pub tui_registry: Option<&'a pi_plugin::ratatui::TuiRegistry>,
+    pub tui_host: Option<&'a dyn pi_plugin::ratatui::TuiHost>,
+    pub chip_prefix: &'a str,
+    pub hovered_spot: Option<&'a pi_plugin::ratatui::TuiSpotKey>,
 }
 
 impl Default for MarkdownRenderOptions<'_> {
@@ -187,6 +192,11 @@ impl Default for MarkdownRenderOptions<'_> {
             allow_mermaid: false,
             show_images: false,
             image_rows: 10,
+            quantize_256: false,
+            tui_registry: None,
+            tui_host: None,
+            chip_prefix: "md",
+            hovered_spot: None,
         }
     }
 }
@@ -215,6 +225,8 @@ pub struct RenderedMarkdown {
     pub lines: Vec<Line<'static>>,
     pub links: Vec<RenderedLink>,
     pub images: Vec<RenderedImage>,
+    /// Generic interactive spots contributed by [`pi_plugin::ratatui::MarkdownMiddleware`].
+    pub tui_spots: Vec<pi_plugin::ratatui::TuiSpot>,
 }
 
 /// Render Markdown into Ratatui lines with default unpadded options.
@@ -232,10 +244,35 @@ pub fn render_with_options(
     if source.is_empty() {
         return RenderedMarkdown::default();
     }
+    let mut effective_owned: Option<String> = None;
+    if let (Some(reg), Some(host)) = (options.tui_registry, options.tui_host) {
+        let ctx = pi_plugin::ratatui::MarkdownContext {
+            width: options.width,
+            code_block_indent: options.code_block_indent,
+            chip_prefix: options.chip_prefix,
+            block_index: 0,
+            nested: false,
+            hovered_spot: options.hovered_spot,
+            theme: host.theme(),
+        };
+        if let Some(rewritten) = reg.preprocess_markdown(source, &ctx) {
+            effective_owned = Some(rewritten);
+        }
+    }
+    let effective_source = effective_owned.as_deref().unwrap_or(source);
     let mended = streaming
-        .then(|| super::mend::close_hanging(source))
+        .then(|| super::mend::close_hanging(effective_source))
         .flatten();
-    let tree = parser::parse(mended.as_deref().unwrap_or(source));
+    let parsed_source = mended.as_deref().unwrap_or(effective_source);
+    let tree = parser::parse(parsed_source);
+    let quote_sources = if options
+        .tui_registry
+        .is_some_and(pi_plugin::ratatui::TuiRegistry::has_markdown_middleware)
+    {
+        extract_blockquote_sources(parsed_source)
+    } else {
+        Vec::new()
+    };
     let inner_width = options
         .width
         .map(|w| w.saturating_sub(options.padding_x.saturating_mul(2)).max(1));
@@ -251,9 +288,18 @@ pub fn render_with_options(
         allow_mermaid: options.allow_mermaid,
         show_images: options.show_images,
         image_rows: options.image_rows.max(1),
+        tui_registry: options.tui_registry,
+        tui_host: options.tui_host,
+        chip_prefix: options.chip_prefix,
+        hovered_spot: options.hovered_spot,
+        nested: false,
+        code_block_counter: 0,
+        quote_counter: 0,
+        quote_sources: &quote_sources,
         lines: Vec::new(),
         links: Vec::new(),
         images: Vec::new(),
+        tui_spots: Vec::new(),
     };
     let top_blocks = tree
         .blocks
@@ -268,6 +314,17 @@ pub fn render_with_options(
     for _ in 0..pad_y {
         lines.push(Line::default());
     }
+    let tui_spots: Vec<pi_plugin::ratatui::TuiSpot> = renderer
+        .tui_spots
+        .into_iter()
+        .map(|mut spot| {
+            spot.line += pad_y;
+            spot.col_start += pad_x;
+            spot.col_end += pad_x;
+            spot
+        })
+        .collect();
+
     if pad_x > 0 {
         let prefix = " ".repeat(pad_x);
         for mut line in renderer.lines {
@@ -304,6 +361,7 @@ pub fn render_with_options(
         lines,
         links,
         images,
+        tui_spots,
     }
 }
 
@@ -317,9 +375,18 @@ struct Renderer<'a> {
     allow_mermaid: bool,
     show_images: bool,
     image_rows: u16,
+    tui_registry: Option<&'a pi_plugin::ratatui::TuiRegistry>,
+    tui_host: Option<&'a dyn pi_plugin::ratatui::TuiHost>,
+    chip_prefix: &'a str,
+    hovered_spot: Option<&'a pi_plugin::ratatui::TuiSpotKey>,
+    nested: bool,
+    code_block_counter: usize,
+    quote_counter: usize,
+    quote_sources: &'a [String],
     lines: Vec<Line<'static>>,
     links: Vec<RenderedLink>,
     images: Vec<RenderedImage>,
+    tui_spots: Vec<pi_plugin::ratatui::TuiSpot>,
 }
 
 impl<'a> Renderer<'a> {
@@ -334,9 +401,18 @@ impl<'a> Renderer<'a> {
             allow_mermaid: false,
             show_images: self.show_images,
             image_rows: self.image_rows,
+            tui_registry: self.tui_registry,
+            tui_host: self.tui_host,
+            chip_prefix: self.chip_prefix,
+            hovered_spot: self.hovered_spot,
+            nested: true,
+            code_block_counter: self.code_block_counter,
+            quote_counter: self.quote_counter,
+            quote_sources: self.quote_sources,
             lines: Vec::new(),
             links: Vec::new(),
             images: Vec::new(),
+            tui_spots: Vec::new(),
         }
     }
 
@@ -469,6 +545,7 @@ impl<'a> Renderer<'a> {
             nested.lines.push(Line::default());
         }
         let base_line = self.lines.len();
+        self.code_block_counter = nested.code_block_counter;
         for mut link in nested.links {
             link.line += base_line;
             link.col_start += 2;
@@ -478,6 +555,63 @@ impl<'a> Renderer<'a> {
         for mut image in nested.images {
             image.line += base_line;
             self.images.push(image);
+        }
+        for mut spot in nested.tui_spots {
+            spot.line += base_line;
+            spot.col_start += 2;
+            spot.col_end += 2;
+            self.tui_spots.push(spot);
+        }
+        if let (Some(reg), Some(host)) = (self.tui_registry, self.tui_host)
+            && !self.nested
+        {
+            let quote_idx = self.quote_counter;
+            self.quote_counter += 1;
+            let raw_quote = self
+                .quote_sources
+                .get(quote_idx)
+                .cloned()
+                .unwrap_or_else(|| {
+                    nested
+                        .lines
+                        .iter()
+                        .map(|l| {
+                            let t: String = l.spans.iter().map(|s| s.content.as_ref()).collect();
+                            format!("> {t}")
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                });
+            let prefixed_lines: Vec<Line<'static>> = nested
+                .lines
+                .into_iter()
+                .map(|mut line| {
+                    line.spans
+                        .insert(0, Span::styled("│ ", self.theme.quote_border));
+                    line
+                })
+                .collect();
+            let ctx = pi_plugin::ratatui::MarkdownContext {
+                width,
+                code_block_indent: self.code_block_indent,
+                chip_prefix: self.chip_prefix,
+                block_index: quote_idx,
+                nested: self.nested,
+                hovered_spot: self.hovered_spot,
+                theme: host.theme(),
+            };
+            let decorated = reg.decorate_markdown_blockquote(
+                &raw_quote,
+                pi_plugin::ratatui::RenderedView::from_lines(prefixed_lines),
+                &ctx,
+                host,
+            );
+            for mut spot in decorated.spots {
+                spot.line += base_line;
+                self.tui_spots.push(spot);
+            }
+            self.lines.extend(decorated.lines);
+            return;
         }
         for mut line in nested.lines {
             line.spans
@@ -525,6 +659,7 @@ impl<'a> Renderer<'a> {
                 let mut nested = self.child(self.base_style);
                 nested.render_block(block, item_width);
                 let base_line = self.lines.len();
+                self.code_block_counter = nested.code_block_counter;
                 for mut link in nested.links {
                     link.line += base_line;
                     link.col_start += first_prefix_w;
@@ -534,6 +669,12 @@ impl<'a> Renderer<'a> {
                 for mut image in nested.images {
                     image.line += base_line;
                     self.images.push(image);
+                }
+                for mut spot in nested.tui_spots {
+                    spot.line += base_line;
+                    spot.col_start += first_prefix_w;
+                    spot.col_end += first_prefix_w;
+                    self.tui_spots.push(spot);
                 }
                 for mut line in nested.lines {
                     if !rendered_any {
@@ -581,7 +722,7 @@ impl<'a> Renderer<'a> {
                 } else {
                     String::new()
                 };
-                self.render_raw_code(language, code);
+                self.render_raw_code(language, code, width);
                 self.lines.push(Line::from(Span::styled(
                     format!("Mermaid diagram not rendered: {}{extra}", art.warnings[0]),
                     self.theme.warning,
@@ -591,7 +732,7 @@ impl<'a> Renderer<'a> {
             if let Some(avail) = width
                 && art.width > avail
             {
-                self.render_raw_code(language, code);
+                self.render_raw_code(language, code, width);
                 if !self.streaming {
                     self.lines.push(Line::from(Span::styled(
                         format!(
@@ -606,15 +747,47 @@ impl<'a> Renderer<'a> {
             self.lines.extend(art.lines);
             return;
         }
-        self.render_raw_code(language, code);
+        self.render_raw_code(language, code, width);
     }
 
-    fn render_raw_code(&mut self, language: Option<&str>, code: &str) {
+    fn render_raw_code(&mut self, language: Option<&str>, code: &str, width: Option<usize>) {
         let lang_tag = language.unwrap_or("").trim();
+        let lang_word = lang_tag.split_whitespace().next().unwrap_or("");
+        if let (Some(reg), Some(host)) = (self.tui_registry, self.tui_host) {
+            let block_idx = self.code_block_counter;
+            let ctx = pi_plugin::ratatui::MarkdownContext {
+                width,
+                code_block_indent: self.code_block_indent,
+                chip_prefix: self.chip_prefix,
+                block_index: block_idx,
+                nested: self.nested,
+                hovered_spot: self.hovered_spot,
+                theme: host.theme(),
+            };
+            if let Some(view) = reg.render_markdown_code_block(lang_word, code, &ctx, host) {
+                self.code_block_counter += 1;
+                let base_line = self.lines.len();
+                for mut spot in view.spots {
+                    spot.line += base_line;
+                    self.tui_spots.push(spot);
+                }
+                self.lines.extend(view.lines);
+                return;
+            }
+        }
+
         self.lines.push(Line::from(Span::styled(
             format!("```{lang_tag}"),
             self.theme.code_block_border,
         )));
+        self.push_highlighted_code_body(language, code);
+        self.lines.push(Line::from(Span::styled(
+            "```",
+            self.theme.code_block_border,
+        )));
+    }
+
+    fn push_highlighted_code_body(&mut self, language: Option<&str>, code: &str) {
         let highlighted_lang = language.and_then(highlight::lang_for_tag);
         let highlighted = highlighted_lang.map(|lang| highlight::tokenize(lang, code));
         let indent = self.code_block_indent;
@@ -655,10 +828,6 @@ impl<'a> Renderer<'a> {
                 self.lines.push(Line::from(spans));
             }
         }
-        self.lines.push(Line::from(Span::styled(
-            "```",
-            self.theme.code_block_border,
-        )));
     }
 
     fn render_table(
@@ -884,7 +1053,27 @@ impl<'a> Renderer<'a> {
             };
             let text = rendered_math.as_deref().unwrap_or(&run.text);
             if !text.is_empty() {
-                spans.push(Span::styled(text.to_owned(), style));
+                if let (Some(reg), Some(host)) = (self.tui_registry, self.tui_host)
+                    && !run.style.code
+                    && !run.style.math
+                    && run.style.link.is_none()
+                {
+                    let ctx = pi_plugin::ratatui::MarkdownContext {
+                        width: None,
+                        code_block_indent: self.code_block_indent,
+                        chip_prefix: self.chip_prefix,
+                        block_index: 0,
+                        nested: self.nested,
+                        hovered_spot: self.hovered_spot,
+                        theme: host.theme(),
+                    };
+                    spans.extend(reg.transform_markdown_inline(
+                        vec![Span::styled(text.to_owned(), style)],
+                        &ctx,
+                    ));
+                } else {
+                    spans.push(Span::styled(text.to_owned(), style));
+                }
             }
             if !self.hyperlinks
                 && let Some(href) = run.style.link.as_deref()
@@ -912,7 +1101,29 @@ impl<'a> Renderer<'a> {
             let mut parts = text.split('\n').peekable();
             while let Some(part) = parts.next() {
                 if !part.is_empty() {
-                    current.push((Span::styled(part.to_owned(), style), link_url.clone()));
+                    if let (Some(reg), Some(host)) = (self.tui_registry, self.tui_host)
+                        && !run.style.code
+                        && !run.style.math
+                        && run.style.link.is_none()
+                    {
+                        let ctx = pi_plugin::ratatui::MarkdownContext {
+                            width,
+                            code_block_indent: self.code_block_indent,
+                            chip_prefix: self.chip_prefix,
+                            block_index: 0,
+                            nested: self.nested,
+                            hovered_spot: self.hovered_spot,
+                            theme: host.theme(),
+                        };
+                        for sw in reg.transform_markdown_inline(
+                            vec![Span::styled(part.to_owned(), style)],
+                            &ctx,
+                        ) {
+                            current.push((sw, None));
+                        }
+                    } else {
+                        current.push((Span::styled(part.to_owned(), style), link_url.clone()));
+                    }
                 }
                 if parts.peek().is_some() {
                     logical_lines.push(std::mem::take(&mut current));
@@ -1175,6 +1386,70 @@ fn is_inlineable_image_url(url: &str) -> bool {
             .as_deref(),
         Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp")
     )
+}
+
+fn parse_fence_opener(line: &str) -> Option<(u8, usize, usize)> {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && i < 3 && bytes[i] == b' ' {
+        i += 1;
+    }
+    if i >= bytes.len() {
+        return None;
+    }
+    let ch = bytes[i];
+    if ch != b'`' && ch != b'~' {
+        return None;
+    }
+    let start = i;
+    while i < bytes.len() && bytes[i] == ch {
+        i += 1;
+    }
+    let len = i - start;
+    (len >= 3).then_some((ch, len, i))
+}
+
+fn extract_blockquote_sources(markdown: &str) -> Vec<String> {
+    let mut quotes = Vec::new();
+    let mut fence: Option<(u8, usize)> = None;
+    let mut current: Vec<&str> = Vec::new();
+    for line in markdown.split('\n') {
+        let opener = parse_fence_opener(line);
+        if let Some((fch, flen)) = fence {
+            if let Some((ch, len, end_col)) = opener
+                && ch == fch
+                && len >= flen
+                && line[end_col..].trim().is_empty()
+            {
+                fence = None;
+            }
+            if !current.is_empty() {
+                quotes.push(current.join("\n").trim_end().to_string());
+                current.clear();
+            }
+            continue;
+        }
+        if let Some((ch, len, _)) = opener {
+            if !current.is_empty() {
+                quotes.push(current.join("\n").trim_end().to_string());
+                current.clear();
+            }
+            fence = Some((ch, len));
+            continue;
+        }
+        let trimmed_start = line.trim_start_matches(' ');
+        let leading_spaces = line.len() - trimmed_start.len();
+        if leading_spaces <= 3 && trimmed_start.starts_with('>') {
+            current.push(line);
+        } else if !current.is_empty() {
+            quotes.push(current.join("\n").trim_end().to_string());
+            current.clear();
+        }
+    }
+    if !current.is_empty() {
+        quotes.push(current.join("\n").trim_end().to_string());
+    }
+    quotes
 }
 
 #[cfg(test)]

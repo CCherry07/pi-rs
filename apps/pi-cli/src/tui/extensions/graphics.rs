@@ -13,7 +13,7 @@ use ratatui::{
 use std::{
     collections::{BTreeMap, BTreeSet},
     hash::{Hash, Hasher},
-    io::{self, Write},
+    io,
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -253,7 +253,7 @@ impl Paint {
         if self.cells.is_empty() && self.images.is_empty() && self.removed_image_ids.is_empty() {
             return Ok(());
         }
-        let mut output = io::stdout();
+        let output = backend.backend_mut();
         queue!(output, SavePosition)?;
         for id in self.removed_image_ids {
             queue!(output, Print(format!("\x1b_Ga=d,d=I,i={id},q=2\x1b\\")))?;
@@ -262,7 +262,7 @@ impl Paint {
             if let Some(link) = &link {
                 queue!(output, Print(format!("\x1b]8;;{link}\x1b\\")))?;
             }
-            backend.backend_mut().draw(std::iter::once((x, y, &cell)))?;
+            output.draw(std::iter::once((x, y, &cell)))?;
             if link.is_some() {
                 queue!(output, Print("\x1b]8;;\x1b\\"))?;
             }
@@ -271,7 +271,7 @@ impl Paint {
             queue!(output, MoveTo(image.x, image.y), Print(image.data))?;
         }
         queue!(output, RestorePosition)?;
-        output.flush()
+        io::Write::flush(output)
     }
 }
 

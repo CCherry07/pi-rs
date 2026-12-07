@@ -1161,6 +1161,339 @@ pub(crate) fn render_display_math(
     Some(lines)
 }
 
+/// Display-math LaTeX environments recognized by TS `pi-tidy` (`messages/latex-environments.ts`).
+pub(crate) const DISPLAY_MATH_ENVIRONMENTS: &[&str] = &[
+    "equation",
+    "equation*",
+    "align",
+    "align*",
+    "aligned",
+    "gather",
+    "gather*",
+    "multline",
+    "multline*",
+    "flalign",
+    "flalign*",
+    "alignat",
+    "alignat*",
+    "eqnarray",
+    "eqnarray*",
+    "split",
+    "cases",
+    "dcases",
+    "rcases",
+    "pmatrix",
+    "bmatrix",
+    "Bmatrix",
+    "vmatrix",
+    "Vmatrix",
+    "matrix",
+    "smallmatrix",
+    "array",
+];
+
+#[derive(Debug, Clone)]
+struct MathSpan {
+    start: usize,
+    end: usize,
+    expr: String,
+    display: bool,
+}
+
+fn latex_comment_pos(line: &str) -> Option<usize> {
+    let bytes = line.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b != b'%' {
+            continue;
+        }
+        let mut slashes = 0usize;
+        let mut back = i;
+        while back > 0 && bytes[back - 1] == b'\\' {
+            slashes += 1;
+            back -= 1;
+        }
+        if slashes.is_multiple_of(2) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn mask_latex_comments(source: &str) -> String {
+    source
+        .split('\n')
+        .map(|line| {
+            if let Some(at) = latex_comment_pos(line) {
+                format!("{}{}", &line[..at], " ".repeat(line.len() - at))
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn is_escaped_at(text: &str, idx: usize) -> bool {
+    let bytes = text.as_bytes();
+    let mut slashes = 0usize;
+    let mut back = idx;
+    while back > 0 && bytes[back - 1] == b'\\' {
+        slashes += 1;
+        back -= 1;
+    }
+    slashes % 2 == 1
+}
+
+fn find_math_spans(source: &str) -> Vec<MathSpan> {
+    let masked = mask_latex_comments(source);
+    let mut taken: Vec<MathSpan> = Vec::new();
+    let overlaps = |taken: &[MathSpan], start: usize, end: usize| {
+        taken.iter().any(|s| start < s.end && s.start < end)
+    };
+
+    // 1. Block delimiters: $$...$$ and \[...\]
+    for (open, close) in [("$$", "$$"), ("\\[", "\\]")] {
+        let mut search = 0usize;
+        while let Some(rel) = masked[search..].find(open) {
+            let start = search + rel;
+            let after_open = start + open.len();
+            let Some(rel_close) = masked[after_open..].find(close) else {
+                break;
+            };
+            let end = after_open + rel_close + close.len();
+            if !overlaps(&taken, start, end) {
+                let expr = &source[after_open..after_open + rel_close];
+                if !expr.trim().is_empty() {
+                    taken.push(MathSpan {
+                        start,
+                        end,
+                        expr: expr.to_string(),
+                        display: true,
+                    });
+                }
+            }
+            search = end;
+        }
+    }
+
+    // 2. Display-math environments: \begin{env}...\end{env}
+    let mut search = 0usize;
+    while let Some(rel) = masked[search..].find("\\begin{") {
+        let start = search + rel;
+        let name_start = start + "\\begin{".len();
+        let Some(rel_brace) = masked[name_start..].find('}') else {
+            break;
+        };
+        let env = &masked[name_start..name_start + rel_brace];
+        let after_open = name_start + rel_brace + 1;
+        if DISPLAY_MATH_ENVIRONMENTS.contains(&env) {
+            let closer = format!("\\end{{{env}}}");
+            if let Some(rel_close) = masked[after_open..].find(&closer) {
+                let end = after_open + rel_close + closer.len();
+                if !overlaps(&taken, start, end) {
+                    taken.push(MathSpan {
+                        start,
+                        end,
+                        expr: source[start..end].to_string(),
+                        display: true,
+                    });
+                }
+                search = end;
+                continue;
+            }
+        }
+        search = after_open;
+    }
+
+    // 3. Inline delimiters: $...$ (single line) and \(...\) (single line)
+    let mut idx = 0usize;
+    let bytes = masked.as_bytes();
+    while idx < bytes.len() {
+        if bytes[idx] == b'$'
+            && !is_escaped_at(&masked, idx)
+            && bytes.get(idx + 1) != Some(&b'$')
+            && let Some(rel_close) = masked[idx + 1..].find(['$', '\n'])
+        {
+            let close = idx + 1 + rel_close;
+            if bytes[close] == b'$' && !is_escaped_at(&masked, close) {
+                let end = close + 1;
+                if !overlaps(&taken, idx, end) {
+                    let expr = &source[idx + 1..close];
+                    if !expr.trim().is_empty() {
+                        taken.push(MathSpan {
+                            start: idx,
+                            end,
+                            expr: expr.to_string(),
+                            display: false,
+                        });
+                    }
+                }
+                idx = end;
+                continue;
+            }
+        }
+        if masked[idx..].starts_with("\\(") && !is_escaped_at(&masked, idx) {
+            let inner = idx + 2;
+            if let Some(rel_close) = masked[inner..].find("\\)") {
+                let close = inner + rel_close;
+                if !masked[inner..close].contains('\n') {
+                    let end = close + 2;
+                    if !overlaps(&taken, idx, end) {
+                        let expr = &source[inner..close];
+                        if !expr.trim().is_empty() {
+                            taken.push(MathSpan {
+                                start: idx,
+                                end,
+                                expr: expr.to_string(),
+                                display: false,
+                            });
+                        }
+                    }
+                    idx = end;
+                    continue;
+                }
+            }
+        }
+        idx += masked[idx..].chars().next().map_or(1, char::len_utf8);
+    }
+
+    taken.sort_by_key(|s| s.start);
+    taken
+}
+
+fn highlight_latex_segment(
+    raw: &str,
+    theme: &crate::tui::theme::Theme,
+) -> Vec<ratatui::text::Span<'static>> {
+    use crate::markdown::highlight::{Carry, Lang, TokenClass, tokenize_line};
+    use crate::tui::theme::FgToken;
+    use ratatui::text::Span;
+
+    let (tokens, _) = tokenize_line(Lang::Latex, raw, Carry::None);
+    let base = theme.fg(FgToken::ToolOutput);
+    if tokens.is_empty() {
+        return vec![Span::styled(raw.to_string(), base)];
+    }
+    let mut spans = Vec::new();
+    let mut cursor = 0usize;
+    for tok in tokens {
+        if tok.range.start > cursor {
+            spans.push(Span::styled(raw[cursor..tok.range.start].to_string(), base));
+        }
+        let style = match tok.class {
+            TokenClass::Keyword => theme.fg(FgToken::SyntaxKeyword),
+            TokenClass::Function => theme.fg(FgToken::SyntaxFunction),
+            TokenClass::String => theme.fg(FgToken::SyntaxString),
+            TokenClass::Comment => theme.fg(FgToken::SyntaxComment),
+            TokenClass::Meta => theme.fg(FgToken::SyntaxPunctuation),
+            _ => base,
+        };
+        spans.push(Span::styled(raw[tok.range.clone()].to_string(), style));
+        cursor = tok.range.end;
+    }
+    if cursor < raw.len() {
+        spans.push(Span::styled(raw[cursor..].to_string(), base));
+    }
+    spans
+}
+
+/// Renders a `.tex`/`.latex`/`.bib` document preview matching TS `markdown-latex-preview.ts`:
+/// syntax-highlighted LaTeX source with inline & display math spans converted into 2D Unicode math.
+pub(crate) fn render_latex_preview_lines(
+    content: &str,
+    render_math: bool,
+    max_width: Option<usize>,
+    theme: &crate::tui::theme::Theme,
+) -> Vec<ratatui::text::Line<'static>> {
+    use crate::tui::theme::FgToken;
+    use ratatui::text::{Line, Span};
+
+    // Strip control chars (except \n and \t) so untrusted files cannot inject escapes.
+    let source: String = content
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .chars()
+        .filter(|&ch| ch == '\n' || ch == '\t' || !ch.is_control())
+        .collect();
+
+    if !render_math {
+        return source
+            .split('\n')
+            .map(|line| Line::from(highlight_latex_segment(line, theme)))
+            .collect();
+    }
+
+    let spans = find_math_spans(&source);
+    if spans.is_empty() {
+        return source
+            .split('\n')
+            .map(|line| Line::from(highlight_latex_segment(line, theme)))
+            .collect();
+    }
+
+    let mut lines: Vec<Vec<Span<'static>>> = vec![Vec::new()];
+    let mut filled = false;
+    let append_text = |text: &str, lines: &mut Vec<Vec<Span<'static>>>, filled: &mut bool| {
+        if text.is_empty() {
+            return;
+        }
+        for (idx, part) in text.split('\n').enumerate() {
+            if idx > 0 {
+                lines.push(Vec::new());
+                *filled = false;
+            }
+            if part.is_empty() {
+                continue;
+            }
+            lines
+                .last_mut()
+                .unwrap()
+                .extend(highlight_latex_segment(part, theme));
+            *filled = true;
+        }
+    };
+
+    let mut cursor = 0usize;
+    for span in &spans {
+        append_text(&source[cursor..span.start], &mut lines, &mut filled);
+        cursor = span.end;
+        if !span.display {
+            if let Some(rendered) = render_inline_math(&span.expr, false) {
+                lines
+                    .last_mut()
+                    .unwrap()
+                    .push(Span::styled(rendered, theme.fg(FgToken::SyntaxString)));
+                filled = true;
+                continue;
+            }
+        } else if let Some(rendered_rows) = render_display_math(&span.expr, max_width, false) {
+            if filled {
+                lines.push(Vec::new());
+                filled = false;
+            } else if span.start == 0 && lines.len() == 1 {
+                lines.pop();
+            }
+            let accent = theme.fg(FgToken::Accent);
+            for row in rendered_rows {
+                lines.push(vec![Span::styled(row, accent)]);
+            }
+            lines.push(Vec::new());
+            continue;
+        }
+        append_text(&source[span.start..span.end], &mut lines, &mut filled);
+    }
+    append_text(&source[cursor..], &mut lines, &mut filled);
+
+    while lines
+        .last()
+        .is_some_and(|row| row.iter().all(|s| s.content.trim().is_empty()))
+    {
+        lines.pop();
+    }
+
+    lines.into_iter().map(Line::from).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

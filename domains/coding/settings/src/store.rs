@@ -65,7 +65,23 @@ pub(crate) fn patch_object(
     key: &str,
     fields: Map<String, Value>,
 ) -> Result<Map<String, Value>, SettingsError> {
+    patch_object_with_removals(path, key, None, fields, &[])
+}
+
+pub(crate) fn patch_object_with_removals(
+    path: &Path,
+    key: &str,
+    legacy_seed_key: Option<&str>,
+    fields: Map<String, Value>,
+    removals: &[&str],
+) -> Result<Map<String, Value>, SettingsError> {
     update_document(path, |current| {
+        if !current.contains_key(key)
+            && let Some(seed) = legacy_seed_key
+            && let Some(existing) = current.get(seed).and_then(Value::as_object).cloned()
+        {
+            current.insert(key.to_string(), Value::Object(existing));
+        }
         let object = current
             .entry(key.to_string())
             .or_insert_with(|| Value::Object(Map::new()))
@@ -74,6 +90,9 @@ pub(crate) fn patch_object(
                 path: path.to_path_buf(),
                 message: format!("{key} must be an object"),
             })?;
+        for remove_key in removals {
+            object.remove(*remove_key);
+        }
         object.extend(fields);
         Ok(())
     })

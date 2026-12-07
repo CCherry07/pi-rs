@@ -499,6 +499,7 @@ pub(super) struct TreeRuntime {
     scroll_areas: Vec<(String, Rect)>,
     paint_nodes: Vec<(String, Rect)>,
     custom_mouse_areas: Vec<CustomMouseArea>,
+    custom_lines_cache: HashMap<String, (Vec<String>, Vec<Line<'static>>)>,
     cursor_position: Option<ratatui::layout::Position>,
 }
 
@@ -508,6 +509,8 @@ impl TreeRuntime {
         let mut order = Vec::new();
         self.reconcile_node(root, &mut present, &mut order);
         self.controls.retain(|id, _| present.contains(id));
+        self.custom_lines_cache
+            .retain(|id, _| find_node(root, id).is_some());
         if self.focused.as_ref().is_none_or(|id| !present.contains(id)) {
             self.focused = order.first().cloned();
         }
@@ -1050,7 +1053,27 @@ impl TreeRuntime {
                         height: area.height,
                     });
                 }
-                frame.render_widget(Paragraph::new(super::custom::lines(lines)), area);
+                let entry = self
+                    .custom_lines_cache
+                    .entry(node.id.clone())
+                    .or_insert_with(|| (Vec::new(), Vec::new()));
+                if entry.0 != *lines {
+                    entry.0.clone_from(lines);
+                    entry.1 = super::custom::lines(lines);
+                }
+                let borrowed_lines: Vec<Line<'_>> = entry
+                    .1
+                    .iter()
+                    .map(|line| {
+                        Line::from(
+                            line.spans
+                                .iter()
+                                .map(|span| Span::styled(span.content.as_ref(), span.style))
+                                .collect::<Vec<_>>(),
+                        )
+                    })
+                    .collect();
+                frame.render_widget(Paragraph::new(borrowed_lines), area);
                 if active
                     && self.focused.as_ref() == Some(&node.id)
                     && let Some((row, column)) = cursor

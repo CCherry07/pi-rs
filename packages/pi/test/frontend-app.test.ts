@@ -4,12 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { ExtensionHost } from "../src/extension-host.js";
+import { ExtensionHost } from "../src/runtime/extension-host.js";
 import {
   isRecord,
   parseGenerationManifest,
   parseJson,
-} from "../src/extension-protocol.js";
+} from "../src/protocol/extension.js";
 
 test("discovers a project TypeScript extension and invokes its callbacks", async (t) => {
   const projectDirectory = await mkdtemp(join(tmpdir(), "pi-project-extension-"));

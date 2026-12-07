@@ -6,6 +6,7 @@ use syn::{Ident, ImplItem, ItemImpl, LitStr, Token, parse_macro_input, parse_quo
 #[derive(Default)]
 struct ExportArgs {
     factory: bool,
+    ratatui: bool,
     id: Option<LitStr>,
 }
 
@@ -19,6 +20,11 @@ impl Parse for ExportArgs {
                     return Err(syn::Error::new(name.span(), "duplicate `factory` option"));
                 }
                 args.factory = true;
+            } else if name == "ratatui" {
+                if args.ratatui {
+                    return Err(syn::Error::new(name.span(), "duplicate `ratatui` option"));
+                }
+                args.ratatui = true;
             } else if name == "id" {
                 input.parse::<Token![=]>()?;
                 if args.id.is_some() {
@@ -28,7 +34,7 @@ impl Parse for ExportArgs {
             } else {
                 return Err(syn::Error::new(
                     name.span(),
-                    "expected `factory` or `id = \"...\"`",
+                    "expected `factory`, `ratatui`, or `id = \"...\"`",
                 ));
             }
             if input.is_empty() {
@@ -176,6 +182,12 @@ fn expand_export(
             format!("this macro must annotate an impl of {}", kind.trait_name()),
         ));
     }
+    if args.ratatui && matches!(kind, PluginKind::Provider) {
+        return Err(syn::Error::new_spanned(
+            trait_path,
+            "the `ratatui` option is only supported on `#[pi_plugin::native_plugin]`",
+        ));
+    }
     if matches!(kind, PluginKind::Plugin) {
         inject_agent_hook_interests(implementation, quote!(::pi_plugin))?;
     }
@@ -237,17 +249,17 @@ fn expand_export(
         PluginKind::Plugin => (
             quote!(::pi_plugin::native::NativePluginKind::Plugin as u32),
             quote!(::pi_plugin::Plugin),
-            Ident::new("pi_plugin_create_v40", proc_macro2::Span::call_site()),
-            quote!(::pi_plugin::native::PluginCreateV40),
+            Ident::new("pi_plugin_create_v42", proc_macro2::Span::call_site()),
+            quote!(::pi_plugin::native::PluginCreateV42),
         ),
         PluginKind::Provider => (
             quote!(::pi_plugin::native::NativePluginKind::Provider as u32),
             quote!(::pi_plugin::ProviderPlugin),
             Ident::new(
-                "pi_provider_plugin_create_v40",
+                "pi_provider_plugin_create_v42",
                 proc_macro2::Span::call_site(),
             ),
-            quote!(::pi_plugin::native::ProviderPluginCreateV40),
+            quote!(::pi_plugin::native::ProviderPluginCreateV42),
         ),
     };
 
@@ -271,6 +283,58 @@ fn expand_export(
             ::pi_plugin::native::empty_plugin_options_schema()
         }
     };
+    let (ratatui_abi_version, ratatui_fingerprint, ratatui_layout_hash, tui_constructor) = if args
+        .ratatui
+    {
+        (
+            quote!(::pi_plugin::native::RATATUI_PLUGIN_ABI_VERSION),
+            quote!(::pi_plugin::native::NativeBytes::from_static(
+                ::pi_plugin::native::RATATUI_BUILD_FINGERPRINT.as_bytes()
+            )),
+            quote!(::pi_plugin::native::RATATUI_LAYOUT_HASH),
+            quote! {
+                #[unsafe(no_mangle)]
+                pub fn pi_plugin_create_tui_v42(
+                    context: &::pi_plugin::PrepareContext,
+                    options: &::pi_plugin::native::PluginOptionsValue,
+                ) -> ::core::result::Result<
+                    Option<(
+                        ::std::sync::Arc<dyn ::pi_plugin::Plugin>,
+                        ::std::sync::Arc<dyn ::pi_plugin::ratatui::TuiPlugin>,
+                    )>,
+                    ::pi_plugin::PrepareError,
+                > {
+                    let construct = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
+                        #construct
+                    }));
+                    match construct {
+                        Ok(result) => result.map(|plugin| {
+                            plugin.map(|plugin| {
+                                let shared = ::std::sync::Arc::new(plugin);
+                                let core: ::std::sync::Arc<dyn ::pi_plugin::Plugin> =
+                                    shared.clone();
+                                let tui: ::std::sync::Arc<dyn ::pi_plugin::ratatui::TuiPlugin> =
+                                    shared;
+                                (core, tui)
+                            })
+                        }),
+                        Err(_) => Err(::pi_plugin::PrepareError::Initialization(
+                            "plugin constructor panicked".to_string(),
+                        )),
+                    }
+                }
+
+                const _: ::pi_plugin::native::PluginCreateTuiV42 = pi_plugin_create_tui_v42;
+            },
+        )
+    } else {
+        (
+            quote!(0),
+            quote!(::pi_plugin::native::NativeBytes::from_static(b"")),
+            quote!(0),
+            quote! {},
+        )
+    };
 
     Ok(quote! {
         const __PI_PLUGIN_ID: &str = #id;
@@ -284,6 +348,9 @@ fn expand_export(
                 id: ::pi_plugin::native::NativeBytes::from_static(__PI_PLUGIN_ID.as_bytes()),
                 version: ::pi_plugin::native::NativeBytes::from_static(env!("CARGO_PKG_VERSION").as_bytes()),
                 build_fingerprint: ::pi_plugin::native::NativeBytes::from_static(::pi_plugin::native::BUILD_FINGERPRINT.as_bytes()),
+                ratatui_abi_version: #ratatui_abi_version,
+                ratatui_fingerprint: #ratatui_fingerprint,
+                ratatui_layout_hash: #ratatui_layout_hash,
             };
 
         #[unsafe(no_mangle)]
@@ -308,6 +375,8 @@ fn expand_export(
         }
 
         const _: #constructor_alias = #constructor_name;
+
+        #tui_constructor
 
         #[unsafe(no_mangle)]
         pub fn pi_plugin_options_schema_v1() -> ::std::string::String {

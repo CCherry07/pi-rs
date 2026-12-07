@@ -6,7 +6,7 @@ use pi_agent::AgentRuntime;
 use pi_core::Environment;
 use pi_plugin::{PluginContext, PluginContextEpoch, PrepareContext, RegistriesBuilder};
 
-use crate::builder::{PluginSource, ProviderPluginSource, ToolSelection};
+use crate::builder::{PluginSource, PreparedPluginEntry, ProviderPluginSource, ToolSelection};
 use crate::{
     CompletionRetryPolicy, PreparedSystemPrompt, PromptContext, PromptOutput, ResourceDiagnostic,
     RuntimeError, SystemPrompt,
@@ -23,6 +23,8 @@ pub(crate) struct RuntimeBlueprint {
     pub(crate) execution_origin: pi_plugin::SessionExecutionOrigin,
     pub(crate) allowed_tools: Option<Vec<String>>,
     pub(crate) env: Environment,
+    #[cfg(feature = "ratatui")]
+    pub(crate) tui_overlay_launcher: pi_plugin::ratatui::TuiOverlayLauncher,
 }
 
 pub(crate) struct RuntimeGeneration {
@@ -60,11 +62,21 @@ pub(crate) fn build_generation(
 
     let prepare_context = PrepareContext::new(blueprint.env.clone());
     let mut plugins = Vec::with_capacity(blueprint.plugin_sources.len());
+    #[cfg(feature = "ratatui")]
+    let mut tui_plugins: Vec<(pi_core::PluginId, Arc<dyn pi_plugin::ratatui::TuiPlugin>)> =
+        Vec::new();
     for (index, source) in blueprint.plugin_sources.iter().enumerate() {
-        if let Some(plugin) = source.prepare(&prepare_context).map_err(|message| {
+        if let Some(entry) = source.prepare(&prepare_context).map_err(|message| {
             RuntimeError::Build(format!("plugin source {index} failed: {message}"))
         })? {
-            plugins.push(plugin);
+            match entry {
+                PreparedPluginEntry::Standard(plugin) => plugins.push(plugin),
+                #[cfg(feature = "ratatui")]
+                PreparedPluginEntry::Tui(plugin, tui) => {
+                    tui_plugins.push((plugin.id(), tui));
+                    plugins.push(plugin);
+                }
+            }
         }
     }
     let mut provider_plugins = Vec::with_capacity(blueprint.provider_plugin_sources.len());
@@ -77,7 +89,23 @@ pub(crate) fn build_generation(
     }
     let plugin_context_epoch =
         PluginContextEpoch::with_env(Arc::clone(&blueprint.plugin_context), blueprint.env.clone());
-    let (driver, provider_driver, registries) = RegistriesBuilder::new()
+    #[allow(unused_mut)]
+    let mut registries_builder = RegistriesBuilder::new();
+    #[cfg(feature = "ratatui")]
+    {
+        let mut tui_builder = pi_plugin::ratatui::TuiRegistryBuilder::new();
+        for (owner, tui_plugin) in tui_plugins {
+            tui_builder
+                .register_plugin(
+                    owner,
+                    tui_plugin.as_ref(),
+                    blueprint.tui_overlay_launcher.clone(),
+                )
+                .map_err(|error| RuntimeError::Build(error.to_string()))?;
+        }
+        tui_builder.install_into(&mut registries_builder);
+    }
+    let (driver, provider_driver, registries) = registries_builder
         .register_plugin_sets_with_context(plugins, provider_plugins, plugin_context_epoch.clone())
         .map_err(|error| RuntimeError::Build(error.to_string()))?;
     let driver = Arc::new(driver);

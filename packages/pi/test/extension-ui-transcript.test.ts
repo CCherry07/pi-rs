@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { ExtensionTranscript, type ToolRenderContext } from "../src/extension-ui-transcript.js";
-import { uiSnapshotSchema, type UiNode } from "../src/extension-ui-frame.js";
+import { ExtensionTranscript, type ToolRenderContext } from "../src/ui/transcript.js";
+import { uiSnapshotSchema, type UiNode } from "../src/protocol/ui-frame.js";
 const snapshot = (payload: Record<string, unknown>, fingerprint = "a") => uiSnapshotSchema.parse({ columns: 80, rows: 24, editorText: "", toolsExpanded: false, transcriptWidth: 60, transcript: [{ index: 0, fingerprint, payload }] });
 const plain = (node: UiNode): string => node.type === "column" || node.type === "row" ? node.children.map(plain).join("\n") : "text" in node ? node.text : "";
 

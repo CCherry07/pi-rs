@@ -16,6 +16,7 @@ use super::*;
 struct SelectionUi {
     steps: Mutex<VecDeque<SelectionAction>>,
     screens: Mutex<Vec<Vec<String>>>,
+    notices: Mutex<Vec<String>>,
 }
 
 enum SelectionAction {
@@ -47,6 +48,11 @@ fn selection(node: &UiNode) -> Option<(&str, &[String])> {
 
 #[async_trait]
 impl PluginUiBridge for SelectionUi {
+    fn notify(&self, _level: pi_plugin::NoticeLevel, message: String) -> Result<bool, String> {
+        self.notices.lock().unwrap().push(message);
+        Ok(false)
+    }
+
     fn ui_command(&self, _owner: String, _command: UiCommand) -> Result<(), String> {
         Ok(())
     }
@@ -130,7 +136,6 @@ fn toggle_all(ui: &SelectionUi) {
         Toggle("Skills"),
         Toggle("Prompt templates"),
         Toggle("Session transfer"),
-        Toggle("Tidy"),
         Confirm,
     ]);
 }
@@ -223,7 +228,6 @@ async fn selector_chooses_project_scope_and_patches_only_edited_flags() {
             subagents: false,
             schedule: false,
             skills: false,
-            tidy: false,
             ..Features::all()
         },
     );
@@ -278,7 +282,7 @@ async fn selector_cannot_enable_host_disabled_features_or_persist_them_as_overri
         serde_json::from_slice(&fs::read(pi.agent_dir().join("settings.json")).unwrap()).unwrap();
     assert_eq!(
         saved,
-        json!({"features": {"hashline":true, "memory":true, "subagents":false, "schedule":true, "skills":true, "promptTemplates":true, "sessionTransfer":true, "tidy":true}})
+        json!({"features": {"hashline":true, "memory":true, "subagents":false, "schedule":true, "skills":true, "promptTemplates":true, "sessionTransfer":true}})
     );
     assert!(ui.screens.lock().unwrap()[0][0].starts_with("[ ] Memory"));
     assert!(ui.screens.lock().unwrap()[0][0].contains("disabled by host"));
@@ -376,7 +380,7 @@ async fn unsupported_scope_and_noninteractive_use_do_not_write_settings() {
 }
 
 #[tokio::test]
-async fn tidy_command_persists_settings_reloads_and_off_disables_plugin() {
+async fn tidy_command_persists_settings_reloads_and_toggles_enabled_in_tidy_namespace() {
     let root = tempfile::tempdir().unwrap();
     let config = fixture_config(root.path());
     let settings_path = config.agent_dir.join("settings.json");
@@ -400,45 +404,175 @@ async fn tidy_command_persists_settings_reloads_and_off_disables_plugin() {
     );
 
     assert!(matches!(
-        first.prompt("/tidy style rail").await.unwrap(),
+        first.prompt("/tidy on").await.unwrap(),
         PromptOutcome::Handled
     ));
     let second = session.current();
     assert!(!Arc::ptr_eq(&first, &second));
     let saved: Value = serde_json::from_slice(&fs::read(&settings_path).unwrap()).unwrap();
-    assert_eq!(saved["tidy"]["style"], "rail");
+    assert_eq!(saved["tidy"]["enabled"], true);
 
     assert!(matches!(
-        second.prompt("/tidy group off").await.unwrap(),
+        second.prompt("/tidy style rail").await.unwrap(),
         PromptOutcome::Handled
     ));
     let third = session.current();
     assert!(!Arc::ptr_eq(&second, &third));
     let saved: Value = serde_json::from_slice(&fs::read(&settings_path).unwrap()).unwrap();
-    assert_eq!(saved["tidy"]["groupTools"], false);
+    assert_eq!(saved["tidy"]["style"], "rail");
 
     assert!(matches!(
-        third.prompt("/tidy off").await.unwrap(),
+        third.prompt("/tidy group off").await.unwrap(),
         PromptOutcome::Handled
     ));
     let fourth = session.current();
     assert!(!Arc::ptr_eq(&third, &fourth));
     let saved: Value = serde_json::from_slice(&fs::read(&settings_path).unwrap()).unwrap();
-    assert_eq!(saved["features"]["tidy"], false);
+    assert_eq!(saved["tidy"]["groupTools"], false);
+
+    assert!(matches!(
+        fourth.prompt("/tidy off").await.unwrap(),
+        PromptOutcome::Handled
+    ));
+    let fifth = session.current();
+    assert!(!Arc::ptr_eq(&fourth, &fifth));
+    let saved: Value = serde_json::from_slice(&fs::read(&settings_path).unwrap()).unwrap();
+    assert_eq!(saved["tidy"]["enabled"], false);
+    assert!(saved["features"].get("tidy").is_none());
+    // Tidy remains registered so `/tidy on` can re-enable it without editing settings.json.
     assert!(
-        !fourth
+        fifth
             .catalog()
             .plugin_order()
             .iter()
             .any(|id| id.as_str() == "tidy")
     );
     assert!(
-        !fourth
+        fifth
             .catalog()
             .command_specs()
             .iter()
             .any(|spec| spec.name == "tidy")
     );
-    assert!(!fourth.history().is_materialized());
+    assert!(!fifth.history().is_materialized());
+    pi.sessions().shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn tidy_command_supports_explicit_scopes_smart_project_default_and_override_warnings() {
+    let root = tempfile::tempdir().unwrap();
+    let config = fixture_config(root.path());
+    let global_path = config.agent_dir.join("settings.json");
+    let project_path = config.cwd.join(".pi/settings.json");
+    let ui = Arc::new(SelectionUi::default());
+    let (pi, session) = interactive(config, ui.clone()).await;
+
+    // 1. Project has no tidy section yet -> smart default writes to global.
+    assert!(matches!(
+        session.current().prompt("/tidy on").await.unwrap(),
+        PromptOutcome::Handled
+    ));
+    let global_saved: Value = serde_json::from_slice(&fs::read(&global_path).unwrap()).unwrap();
+    assert_eq!(global_saved["tidy"]["enabled"], true);
+    assert!(!project_path.exists());
+
+    // 2. Explicit `/tidy project ...` writes only to `.pi/settings.json`, leaving global style unset.
+    assert!(matches!(
+        session
+            .current()
+            .prompt("/tidy project style frame")
+            .await
+            .unwrap(),
+        PromptOutcome::Handled
+    ));
+    let global_after_proj: Value =
+        serde_json::from_slice(&fs::read(&global_path).unwrap()).unwrap();
+    assert!(global_after_proj["tidy"].get("style").is_none());
+    let project_saved: Value = serde_json::from_slice(&fs::read(&project_path).unwrap()).unwrap();
+    assert_eq!(project_saved, json!({ "tidy": { "style": "frame" } }));
+
+    // 3. Now that `.pi/settings.json` defines `tidy`, unscoped `/tidy group off` smart-defaults to project.
+    assert!(matches!(
+        session.current().prompt("/tidy group off").await.unwrap(),
+        PromptOutcome::Handled
+    ));
+    let global_after_smart: Value =
+        serde_json::from_slice(&fs::read(&global_path).unwrap()).unwrap();
+    assert!(global_after_smart["tidy"].get("groupTools").is_none());
+    let project_after_smart: Value =
+        serde_json::from_slice(&fs::read(&project_path).unwrap()).unwrap();
+    assert_eq!(
+        project_after_smart,
+        json!({ "tidy": { "style": "frame", "groupTools": false } })
+    );
+
+    // 4. Explicit `/tidy global style rail` updates global and warns that project override still applies.
+    ui.notices.lock().unwrap().clear();
+    assert!(matches!(
+        session
+            .current()
+            .prompt("/tidy global style rail")
+            .await
+            .unwrap(),
+        PromptOutcome::Handled
+    ));
+    let global_after_explicit: Value =
+        serde_json::from_slice(&fs::read(&global_path).unwrap()).unwrap();
+    assert_eq!(global_after_explicit["tidy"]["style"], "rail");
+    let project_still_frame: Value =
+        serde_json::from_slice(&fs::read(&project_path).unwrap()).unwrap();
+    assert_eq!(project_still_frame["tidy"]["style"], "frame");
+    let notices = ui.notices.lock().unwrap().clone();
+    assert!(
+        notices
+            .iter()
+            .any(|msg| msg.contains("project overrides still apply for: style")),
+        "expected override warning in notices: {notices:?}"
+    );
+
+    // 5. Session-local `turn` subcommand rejects a settings scope prefix.
+    let turn_err = session
+        .current()
+        .prompt("/tidy project turn last")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(turn_err.contains("session-local"), "{turn_err}");
+
+    assert!(!session.current().history().is_materialized());
+    pi.sessions().shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn tidy_project_scope_refuses_untrusted_project_without_modifying_files() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = fixture_config(root.path());
+    config.trust_override = Some(false);
+    let global_path = config.agent_dir.join("settings.json");
+    let project_path = config.cwd.join(".pi/settings.json");
+    let original_global = fs::read(&global_path).unwrap();
+    let ui = Arc::new(SelectionUi::default());
+    let (pi, session) = interactive(config, ui).await;
+
+    for cmd in [
+        "/tidy project on",
+        "/tidy project",
+        "/tidy settings project",
+    ] {
+        let error = session.current().prompt(cmd).await.unwrap_err().to_string();
+        assert!(error.contains("project trust"), "{cmd}: {error}");
+    }
+    assert!(!project_path.exists());
+    assert_eq!(fs::read(&global_path).unwrap(), original_global);
+
+    // Unscoped `/tidy on` still works in an untrusted directory by writing global.
+    assert!(matches!(
+        session.current().prompt("/tidy on").await.unwrap(),
+        PromptOutcome::Handled
+    ));
+    assert!(!project_path.exists());
+    let global_saved: Value = serde_json::from_slice(&fs::read(&global_path).unwrap()).unwrap();
+    assert_eq!(global_saved["tidy"]["enabled"], true);
+
     pi.sessions().shutdown().await.unwrap();
 }

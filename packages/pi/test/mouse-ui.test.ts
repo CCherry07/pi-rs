@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { Box, Input, SettingsList, type TuiMouseEvent, type OverlayHandle } from "@earendil-works/pi-tui";
-import { PiComponentAdapter, getSettingsListTheme } from "../src/pi-component-adapter.js";
-import { ExtensionUI } from "../src/extension-ui.js";
-import { uiCommandSchema, uiSnapshotSchema, type UiRegion, type UiMouseResult } from "../src/extension-ui-frame.js";
-import type { NativeExtensionContext } from "../src/native-binding.js";
+import { PiComponentAdapter, getSettingsListTheme } from "../src/ui/component-adapter.js";
+import { ExtensionUI } from "../src/ui/extension-ui.js";
+import { uiCommandSchema, uiSnapshotSchema, type UiRegion, type UiMouseResult } from "../src/protocol/ui-frame.js";
+import type { NativeExtensionContext } from "../src/host/native-binding.js";
 
 const mouse = (overrides: Partial<TuiMouseEvent> = {}): TuiMouseEvent => ({
   type: "press", button: "left", x: 3, y: 1, screenX: 13, screenY: 6,

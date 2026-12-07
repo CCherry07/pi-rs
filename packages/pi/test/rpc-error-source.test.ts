@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ExtensionHost } from "../src/extension-host.js";
-import { parseGenerationManifest } from "../src/extension-protocol.js";
+import { ExtensionHost } from "../src/runtime/extension-host.js";
+import { parseGenerationManifest } from "../src/protocol/extension.js";
 
 test("hook snapshots carry the real extension path and thrown errors retain their raw message", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "pi-rpc-error-source-"));

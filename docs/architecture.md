@@ -278,7 +278,8 @@ concepts. Instead:
 - `PrepareContext`, execution contexts (`ToolContext`, `CommandContext`, `AgentPluginContext`,
   `InputContext`, `SessionPluginContext`, `ProviderPluginContext`, `ProviderCallContext`),
   `SessionCatalog`, `PromptContext`, and `SystemPromptFactory::prepare` propagate `&Environment`
-  (`env()`). Native plugins use **ABI 40** (`PluginCreateV40` / `ProviderPluginCreateV40`).
+  (`env()`). Native plugins use **ABI 42** (`PluginCreateV42`, `PluginCreateTuiV42`, and
+  `ProviderPluginCreateV42`).
 - `SessionHeader` keeps durable Pi v4 compatibility through an open `extra: BTreeMap<String, Arc<RawValue>>`
   top-level wire-field map (preserving unknown wire fields losslessly while emitting no `"cwd"` for
   pure non-Coding SDK sessions). `SessionGenerationFactory::allocate_new_session` externalizes
@@ -1529,7 +1530,7 @@ and tarball integrity. Platform packages publish before the root package, and th
 Release becomes public only after the root publish is accepted or exactly recovered. The standalone
 verification command remains available for manual post-publication audit and release recovery.
 
-`packages/pi/src/native-target.ts` is the one target vocabulary shared by release tooling and the
+`packages/pi/src/shared/native-target.ts` is the one target vocabulary shared by release tooling and the
 Node loader. Supported artifacts currently cover macOS arm64/x64, Linux glibc arm64/x64, and
 Windows MSVC arm64/x64. A target is publishable only when the matrix builds it on a matching host
 and runs both the standalone binary smoke and the Node -> NAPI -> Rust smoke. Linux musl is a
@@ -1588,7 +1589,16 @@ Bare `auth check` checks the configured/default model selection, extending Pi's 
 requirement for desktop discovery. Credential output requires the explicit `--credentials` option.
 
 `packages/pi` itself is authored in TypeScript, executed directly with `tsx` for development and
-compiled by `tsc` into publishable JavaScript plus declarations under `packages/pi/dist`. Zod owns
+compiled by `tsc -p tsconfig.build.json` into publishable JavaScript plus declarations under
+`packages/pi/dist` (`dist/bin` and `dist/src` only). Its source tree is organized into six
+unidirectional layers enforced by `packages/pi/test/architecture-boundaries.test.ts`: `shared/`
+(package metadata, `agentDir` context, target vocabulary, validation helpers), `protocol/` (Zod
+wire schemas, public `PiExtensionApi` / `PiExtensionUI` contracts, and `NativeBridgeClient`),
+`ui/` (surface mounts, RPC dialog adapter, custom editor slot, working indicator, themes, footer,
+transcript), `compat/` (legacy Pi virtual-module helpers and modularized built-in tool factories,
+lazy-loaded alongside `jiti` only when extensions load), `runtime/` (`ExtensionHost`, generation
+loader, API factory, provider streaming, context, event bus), and `host/` (`native-binding` and
+`PiNodeHost` / `PiEvalNodeHost`, re-exported through `src/index.ts`). Zod owns
 runtime validation at the untyped Node seams: Rust host operations, generation manifests, dynamic
 extension registrations/results, and native binding exports.
 TypeScript protocol types are inferred from those schemas so runtime checks and static interfaces
@@ -4771,7 +4781,13 @@ borders, padding, and a dimmed modal backdrop. Input and result semantics are un
 
 The app services the same channel during `session_start`, before the session frontend exists,
 then transfers the component state, pending events and input decoder to the full TUI. The native
-input stream retains Unicode, IME/bracketed paste and fragmented terminal-reply decoding. Only
+input stream retains Unicode, IME/bracketed paste and fragmented terminal-reply decoding. As a
+deliberate `pi-rs` product divergence from upstream Pi (which hides the hardware cursor by default
+in favor of an SGR 7 reverse-video software cursor), the TUI enables the real terminal hardware
+cursor by default when `settings.showHardwareCursor` is unset so terminals with edge background
+bleed (such as Ghostty's default `window-padding-color = extend`) do not stretch a column-0
+reverse-video cell into the left window margin; explicit `showHardwareCursor: false` or
+`PI_HARDWARE_CURSOR=0` still opts back into the software cursor. Only
 focused `Custom` nodes receive reconstructed key/paste sequences; terminal replies remain local.
 Rust owns title, progress/program status, clipboard,
 suspend and external editor execution, including terminal restore/reacquisition. Built-in
@@ -4782,22 +4798,63 @@ multiline editing and notifications.
 The CLI TUI is currently the renderer for declarative surfaces and Pi terminal components;
 other frontends need their own surface adapter before enabling those operations.
 
-### Semantic transcript Presentation IR and background Activity channel (ABI 40)
+### Semantic transcript Presentation IR, First-Class Ratatui TUI Plugin SDK, and Activity channel (ABI 40 / ABI 42)
 
-Complementing the interactive `UiSurfaceFrame` protocol above (which serves mounted widgets,
-dialogs, overlays, and legacy Pi JS components), **ABI 40** introduces a stateless,
-frontend-agnostic transcript presentation layer and a generic background activity channel:
+Complementing the interactive `UiSurfaceFrame` protocol above (which serves mounted JS widgets,
+dialogs, overlays, and legacy Pi JS components), **ABI 40** introduced a stateless,
+frontend-agnostic transcript presentation layer and generic background activity channel, and
+**ABI 42** established a two-tier UI plugin architecture separating cross-frontend semantic IR
+from first-class Rust Ratatui TUI plugins:
 
 - **Stateless `Presentation` IR (`pi-plugin::presentation`):** Plugins describe tool cards and
   custom-message cards as pure semantic trees (`Presentation { frame, icon, header, body, footer,
-  collapsible }`) supporting `FrameStyle` (`Plain`, `Boxed`, `Rail`, `Bordered`), `StatusIcon`
-  (`Spinner`, `Symbol`), and `ViewBlock` (`Line`, `Paragraph` with optional head/tail truncation,
-  `Markdown`, `Code`, `Diff`, recursive `Tree`, `Image`, `KeyValues`) with zero Ratatui or ANSI
-  coupling. `ToolPresentationContext` carries read-only call arguments, results, optional
-  `fallback_detail` / pre-execution `preview` payloads, `ActivityLookup`, and user
-  `PresentationPreferences` (`density`, `icon_set`). Colors use `StyleColor::Semantic`,
-  theme-customizable `StyleColor::Slot { key, fallback }` (resolved against optional `"slots"` in
-  custom `theme.json`, with automatic semantic fallback and 256-color quantization), or `StyleColor::Rgb`.
+  collapsible }`) supporting `FrameStyle` (`Plain`, `Boxed`, vertical `Rail`, `Bordered`),
+  `StatusIcon` (`Spinner`, `Symbol`), and `ViewBlock` (`Line`, `Paragraph` with optional head/tail
+  truncation, `Markdown`, `Code`, `Diff` with split-pane/context/truncation metadata, recursive
+  `Tree`, `Image`, `KeyValues`) with zero Ratatui or ANSI coupling. This IR stays lean and shared
+  across CLI, Desktop, and JavaScript extensions. `ToolPresentationContext` carries read-only call
+  arguments, results, optional `fallback_detail` / pre-execution `preview` payloads,
+  `ActivityLookup`, and user `PresentationPreferences` (`density`, `icon_set`). Colors use
+  `StyleColor::Semantic`, theme-customizable `StyleColor::Slot { key, fallback }` (resolved
+  against optional `"slots"` in custom `theme.json`, with automatic semantic fallback and
+  256-color quantization), or `StyleColor::Rgb`.
+- **Opt-in Ratatui TUI Plugin SDK (`pi-plugin`, `features = ["ratatui"]`):** Default-off feature
+  backed directly by `ratatui-core` + `ratatui-widgets` (zero `crossterm` or OS terminal I/O;
+  default builds of `pi-plugin`, `pi-runtime`, `pi-plugin-manager`, `pi-plugin-tidy`, `pi`,
+  `pi-coding`, `pi-session`, and `pi-eval` remain 100% `ratatui-core`-free). Plugins implement
+  the companion `TuiPlugin` trait alongside `Plugin` without altering any core trait layout or
+  vtable, registering composable hooks into an immutable generation-local `TuiRegistry` (stored in
+  `FrozenRegistries` via a feature-independent type-erased slot):
+  - `TranscriptMiddleware` (full-transcript layout composition, folding, grouping, custom gaps,
+    hover/click `TuiSpot` hit-testing returning `TuiEffect`, full `TuiLifecycleEvent` observation,
+    `state_revision()` + `item_dynamic_stamp()` cache keys, and `next_repaint_in_ms` scheduling),
+  - `ToolWidgetRenderer` & `MessageWidgetRenderer` (composable direct-Ratatui tool/message cards
+    with stock fallback),
+  - `MarkdownMiddleware` (`preprocess`, `transform_inline`, `render_code_block`, `decorate_blockquote`),
+  - `TuiCopyFilter` (post-processing screen selection copies, e.g. stripping box borders),
+  - `TuiRegionWidget` (direct `&mut Buffer` rendering into `Header`, `AboveEditor`, `BelowEditor`,
+    and `Footer` host regions alongside JS `ExtensionSurface`), and
+  - `TuiOverlay` launched asynchronously from slash commands via `TuiOverlayLauncher` into
+    `apps/pi-cli`'s generic `BottomPaneView::PluginOverlay`.
+  - Host services (`TuiHost`) expose host theme tokens, width-aware cached entry/tool rendering,
+    Markdown, unified/split diffs, syntax highlighting, and LaTeX math rendering using `ratatui-core`
+    types exclusively.
+- **Generic Plugin Settings Namespaces (`pi-plugin::PluginSettingsStore`):** `PrepareContext` and
+  `CommandContext` expose `settings()` (`PluginSettingsStore`) so each plugin reads/writes its own
+  top-level namespace in `settings.json` (`get_namespace` / `patch_namespace`, plus layered scope
+  discovery via `scopes()` returning `PluginSettingsScopeInfo` and per-scope
+  `get_namespace_in_scope` / `patch_namespace_in_scope`) without hardcoding plugin-specific fields
+  in `pi-settings` or `pi-coding::Features` and without leaking `Project`/`Workspace` types into
+  `pi-plugin`. `CodingPluginSettingsStore` maps Coding's `Global < Project (trusted) < Workspace`
+  layers onto this contract, enforcing project-trust and workspace-read-only boundaries.
+- **Native `cdylib` Ratatui Plugins (ABI 42):** External dynamic-library plugins enable
+  `pi-plugin = { ..., features = ["native", "ratatui"] }` and annotate `impl Plugin` with
+  `#[pi_plugin::native_plugin(ratatui)]`, emitting both `pi_plugin_create_v42` (headless fallback)
+  and `pi_plugin_create_tui_v42` (constructing `(Arc<dyn Plugin>, Arc<dyn TuiPlugin>)` from one
+  shared `Arc<Self>`). `NativePluginDescriptorV1` carries layout-invariant `ratatui_abi_version`
+  and `ratatui_fingerprint` fields verified by `pi-plugin-manager` before resolving the Ratatui
+  constructor; plain native `cdylib` plugins without `ratatui` load cleanly in TUI hosts, and
+  Ratatui `cdylib` plugins load cleanly in headless hosts.
 - **Composable Presenter middleware chain:** During generation construction, `RegisterContext`
   registers `ToolPresenter` and `MessagePresenter` instances into the frozen `PresentationRegistry`
   (exposed via `PiRuntime::presenters()` and `SessionCatalog::presenters()`). Later-registered
@@ -4817,31 +4874,28 @@ frontend-agnostic transcript presentation layer and a generic background activit
   (`comfortable` / `compact`) and `presentationIconSet` (`unicode` / `ascii`) persist in
   `settings.json`, are editable interactively in `/settings`, invalidate transcript layout caches,
   and flow through `PresentationPreferences` to both presenters and frontend renderers.
-- **Plugin-first ownership:** `pi-plugin-subagents` owns its `SubagentPresenter` (covering
-  `spawn_agent`, `wait_agent`, `followup_task`, `send_message`, `interrupt_agent`, `list_agents`,
-  `agent_settled`, and `agent_message`) and child progress observation. All nine built-in coding
-  tool plugins (`pi-plugin-read`, `write`, `edit`, `hashline-edit`, `bash`, `powershell`, `grep`,
-  `find`, `ls`, plus `WorkspacePlugin`) and feature tool plugins (`pi-plugin-codemode`,
-  `pi-plugin-schedule`, `pi-plugin-memory-hermes` covering `memory`/`memory_search`/`session_search`/
-  `skill_view`/`skills_list`/`skill_manage`, and `pi-plugin-tool-search`) own their own
-  `ToolPresenter` implementations (aggregated in `pi_coding::builtin_tool_presenters()`) using
-  shared pure helpers in `pi-tool-support::presentation` and customizable theme slots
-  (`tool.*`, `codemode.*`, `schedule.*`, `memory.*`, `subagent.*`). `apps/pi-cli::tui::presentation`
-  renders arbitrary `Presentation` IR and tracks generic `ActivityState` with zero subagent-specific
-  or built-in coding/feature tool hardcoding; `apps/pi-cli::tui::tool_renderers` remains strictly
-  for generic fallback tools (no registered presenter) and `!`/`!!` interactive shell cards.
-- **Built-in Tidy presentation plugin (`plugins/features/pi-plugin-tidy`):** Opt-in first-party
-  feature (`features.tidy`, default `false`, toggleable via `/features` or `/tidy`) registered
-  after built-in coding/feature and MCP plugins and before user JS extensions. It stays strictly
-  frontend-agnostic (zero Ratatui dependencies) and registers outer `TidyToolPresenter` /
-  `TidyMessagePresenter` middleware plus the `/tidy` command: wrapping built-in and MCP tool cards
-  into transparent rounded (`FrameStyle::Bordered`) or left-rail (`FrameStyle::Rail`) frames with
-  status-aware theme slots (`tidy.border.*`, `tidy.icon.*`), syntax-highlighted shell commands,
-  tighter collapsed preview budgets, and expanded Markdown `read` previews. In `apps/pi-cli`,
-  native transcript layout assembly pairs with `settings.json -> "tidy"` to fold runs of 2+
-  consecutive completed tools into a clickable summary line (leaving running, failed, and
-  `alwaysShowTools` cards visible), frame summary/skill cards consistently, and strip outer box
-  borders during screen-selection copy (`tidy.cleanCopy`).
+- **Plugin-first ownership & thin `apps/pi-cli` shell:** `pi-plugin-subagents` owns its
+  `SubagentPresenter` and child progress observation. All nine built-in coding tool plugins and
+  feature tool plugins own their own `ToolPresenter` implementations (aggregated in
+  `pi_coding::builtin_tool_presenters()`). `apps/pi-cli` is a thin, plugin-agnostic terminal shell
+  owning terminal setup, alternate-screen/OSC management, width-aware transcript caching,
+  `Presentation` IR rendering, `TuiHost` / `TuiOverlayHost` / `TuiEffect` execution, and generic
+  `BottomPaneView::PluginOverlay` hosting—with zero plugin-specific (`tidy_*`, subagent, etc.)
+  rendering code in `apps/pi-cli`.
+- **Self-contained Tidy plugin (`plugins/features/pi-plugin-tidy`):** First-party Ratatui plugin
+  unconditionally registered in `pi-coding` (default `enabled: false` in `settings.json -> "tidy"`,
+  toggled via `/tidy on|off` or `/tidy` interactive settings overlay, with zero tidy schema in
+  `pi-settings` and zero tidy code in `apps/pi-cli`). Under default features (`#![forbid(unsafe_code)]`,
+  zero `ratatui-core`), it exposes pure config/icons/clean-copy/highlighting/diff/nested-call
+  helpers and headless `/tidy` commands. Under `features = ["ratatui"]` (enabled by `apps/pi-cli`
+  via `pi-coding/ratatui`), `TidyPlugin` implements `TuiPlugin` to own all `rail`/`frame` chrome,
+  vertical rhythm, side-by-side split diffs, Markdown/LaTeX transforms, inline hex color swatches,
+  ruled code blocks and blockquote copy chips, 3-level tool & carrier-thinking groups with pinned
+  tools and background job status, whole-turn folding (`collapseTurns`) with continuous open-turn
+  rails and wire-compatible `"pi-tidy:turn"` `SessionEntry::Custom` persistence, mouse hover
+  `TuiSpot`s (OSC 22 pointer), full-buffer `TuiCopyFilter`, `/tidy turn [number|last]`, scoped
+  `/tidy [global|project] ...` subcommands with smart project-override default resolution, and the
+  live-preview 29-setting `/tidy` / `/tidy settings` `TuiOverlay` with inline `Tab` scope switching.
 - **JavaScript Presentation IR middleware bridge (`UiSurfaceSnapshot` / `UiSurfaceFrame`):**
   JS extensions can register declarative presenters via `pi.registerToolPresenter({ matches, present })`,
   `pi.registerMessagePresenter({ matches, present })`, or an inline `present` callback on

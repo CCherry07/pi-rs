@@ -1,9 +1,9 @@
 import { writeFileSync, renameSync, existsSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { Box, Container, Input, SettingsList, Text, type OverlayHandle, type TuiMouseEvent } from "@earendil-works/pi-tui";
-import { getSettingsListTheme } from "../../src/pi-component-adapter.js";
-import type { PiExtensionApi, PiExtensionContext } from "../../src/extension-api.js";
-import type { UiNode } from "../../src/extension-ui-frame.js";
+import { getSettingsListTheme } from "../../src/ui/component-adapter.js";
+import type { PiExtensionApi, PiExtensionContext } from "../../src/protocol/api.js";
+import type { UiNode } from "../../src/protocol/ui-frame.js";
 const text = (id: string, value: string): UiNode => ({ id, type: "text", text: value });
 const redPixelPng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
 

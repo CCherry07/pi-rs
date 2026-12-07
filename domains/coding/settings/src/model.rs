@@ -590,7 +590,6 @@ pub struct FeatureSettings {
     pub skills: bool,
     pub prompt_templates: bool,
     pub session_transfer: bool,
-    pub tidy: bool,
 }
 
 impl Default for FeatureSettings {
@@ -603,7 +602,6 @@ impl Default for FeatureSettings {
             skills: true,
             prompt_templates: true,
             session_transfer: true,
-            tidy: false,
         }
     }
 }
@@ -626,100 +624,6 @@ pub struct FeatureSettingsPatch {
     pub prompt_templates: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_transfer: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tidy: Option<bool>,
-}
-
-/// Visual chrome style for the built-in tidy presentation plugin.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum TidyStyleSetting {
-    #[default]
-    Rounded,
-    Rail,
-}
-
-impl TidyStyleSetting {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Rounded => "rounded",
-            Self::Rail => "rail",
-        }
-    }
-
-    pub(crate) fn parse_setting(value: &str) -> Option<Self> {
-        match value {
-            "rounded" => Some(Self::Rounded),
-            "rail" => Some(Self::Rail),
-            _ => None,
-        }
-    }
-}
-
-/// Configuration for the built-in tidy presentation plugin (`settings.json` -> `"tidy"`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TidySettings {
-    pub style: TidyStyleSetting,
-    pub icons: bool,
-    pub group_tools: bool,
-    pub always_show_tools: Vec<String>,
-    pub highlight_bash: bool,
-    pub bash_result_lines: usize,
-    pub write_preview_lines: usize,
-    pub render_markdown_read: bool,
-    pub show_duration: bool,
-    pub frame_messages: bool,
-    pub clean_copy: bool,
-}
-
-impl Default for TidySettings {
-    fn default() -> Self {
-        Self {
-            style: TidyStyleSetting::Rounded,
-            icons: true,
-            group_tools: true,
-            always_show_tools: vec![
-                "edit".to_string(),
-                "hashline_edit".to_string(),
-                "spawn_agent".to_string(),
-            ],
-            highlight_bash: true,
-            bash_result_lines: 3,
-            write_preview_lines: 6,
-            render_markdown_read: true,
-            show_duration: true,
-            frame_messages: true,
-            clean_copy: true,
-        }
-    }
-}
-
-/// Sparse patch written to `"tidy"` in `settings.json`; omitted fields stay untouched.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TidySettingsPatch {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub style: Option<TidyStyleSetting>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub icons: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub group_tools: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub always_show_tools: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub highlight_bash: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub bash_result_lines: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub write_preview_lines: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub render_markdown_read: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub show_duration: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub frame_messages: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub clean_copy: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -749,7 +653,6 @@ impl Default for CodemodeSettings {
 pub struct SettingsValues {
     pub codemode: CodemodeSettings,
     pub features: FeatureSettings,
-    pub tidy: TidySettings,
     pub default_provider: Option<String>,
     pub default_model: Option<String>,
     pub default_thinking_level: Option<ThinkingLevelSetting>,
@@ -805,7 +708,6 @@ impl Default for SettingsValues {
         Self {
             features: FeatureSettings::default(),
             codemode: CodemodeSettings::default(),
-            tidy: TidySettings::default(),
             default_provider: None,
             default_model: None,
             default_thinking_level: None,

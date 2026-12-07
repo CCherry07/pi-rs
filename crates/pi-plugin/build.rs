@@ -83,6 +83,83 @@ fn main() {
         "cargo:rustc-env=PI_PLUGIN_BUILD_FINGERPRINT={:016x}",
         hash.finish()
     );
+
+    if std::env::var_os("CARGO_FEATURE_RATATUI").is_some() {
+        let mut ratatui_hash = Fnv1a64::new();
+        ratatui_hash.field("ratatui-abi", b"1");
+        ratatui_hash.field("sdk-version", env!("CARGO_PKG_VERSION").as_bytes());
+        ratatui_hash.field("rustc", rustc_version.as_bytes());
+        for variable in [
+            "TARGET",
+            "CARGO_ENCODED_RUSTFLAGS",
+            "CARGO_CFG_PANIC",
+            "CARGO_CFG_TARGET_FEATURE",
+        ] {
+            ratatui_hash.field(
+                variable,
+                std::env::var(variable).unwrap_or_default().as_bytes(),
+            );
+        }
+        let lock_path = workspace.join("Cargo.lock");
+        if lock_path.is_file() {
+            let lock_contents = fs::read_to_string(&lock_path).unwrap_or_else(|error| {
+                panic!(
+                    "failed to read Cargo.lock for Ratatui ABI fingerprint {}: {error}",
+                    lock_path.display()
+                )
+            });
+            for pkg_block in
+                extract_lock_packages(&lock_contents, &["ratatui-core", "ratatui-widgets"])
+            {
+                ratatui_hash.field("lock-package", pkg_block.as_bytes());
+            }
+        }
+        let mut ratatui_inputs = Vec::new();
+        collect_abi_inputs(
+            &workspace.join("crates/pi-plugin/src/ratatui"),
+            &mut ratatui_inputs,
+        );
+        ratatui_inputs.sort();
+        ratatui_inputs.dedup();
+        for path in ratatui_inputs {
+            let relative = path.strip_prefix(workspace).unwrap_or(&path);
+            ratatui_hash.field("path", relative.to_string_lossy().as_bytes());
+            ratatui_hash.field(
+                "contents",
+                &fs::read(&path).unwrap_or_else(|error| {
+                    panic!(
+                        "failed to read Ratatui ABI fingerprint input {}: {error}",
+                        path.display()
+                    )
+                }),
+            );
+        }
+        println!(
+            "cargo:rustc-env=PI_PLUGIN_RATATUI_FINGERPRINT={:016x}",
+            ratatui_hash.finish()
+        );
+    } else {
+        println!("cargo:rustc-env=PI_PLUGIN_RATATUI_FINGERPRINT=");
+    }
+}
+
+fn extract_lock_packages(lock_contents: &str, names: &[&str]) -> Vec<String> {
+    let mut blocks = Vec::new();
+    for section in lock_contents.split("[[package]]").skip(1) {
+        let trimmed = section.trim();
+        let name_line = trimmed
+            .lines()
+            .find(|line| line.trim_start().starts_with("name = "));
+        if let Some(line) = name_line
+            && names
+                .iter()
+                .any(|target| line.contains(&format!("\"{target}\"")))
+        {
+            blocks.push(trimmed.to_string());
+        }
+    }
+    blocks.sort();
+    blocks
 }
 
 fn collect_abi_inputs(root: &Path, inputs: &mut Vec<PathBuf>) {

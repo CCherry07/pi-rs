@@ -7,7 +7,7 @@ import {
   nativeTargetForRustTarget,
   resolveNativeTarget,
   supportedNativeTargets,
-} from "../src/native-target.js";
+} from "../src/shared/native-target.js";
 
 test("native targets have unique Rust triples and NAPI suffixes", () => {
   assert.equal(

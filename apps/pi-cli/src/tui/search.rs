@@ -61,8 +61,21 @@ impl TranscriptSearchState {
         self.hovered_dir.set(None);
     }
 
+    #[cfg(test)]
     pub(in crate::tui) fn reindex(&mut self, lines: &[Line<'_>]) {
         self.matches = find_transcript_matches(lines, &self.query);
+        self.clamp_active_index();
+    }
+
+    pub(in crate::tui) fn reindex_blocks(
+        &mut self,
+        blocks: &[super::layout_cache::CachedTranscriptBlock],
+    ) {
+        self.matches = find_transcript_matches_in_blocks(blocks, &self.query);
+        self.clamp_active_index();
+    }
+
+    fn clamp_active_index(&mut self) {
         if self.matches.is_empty() {
             self.active_index = 0;
         } else if self.active_index >= self.matches.len() {
@@ -133,7 +146,31 @@ fn normalize_query(query: &str) -> String {
 
 /// Build a whitespace-normalized corpus across rendered transcript lines and return all
 /// case-insensitive matches mapped back to `(row, start_col, end_col)` cell segments.
+#[cfg(test)]
 pub(in crate::tui) fn find_transcript_matches(lines: &[Line<'_>], query: &str) -> Vec<SearchMatch> {
+    find_transcript_matches_iter(lines.iter().enumerate(), query)
+}
+
+/// Zero-clone search directly over cached transcript blocks (avoids cloning every `Line` in the
+/// transcript into a flat `Vec` on each search keystroke).
+pub(in crate::tui) fn find_transcript_matches_in_blocks(
+    blocks: &[super::layout_cache::CachedTranscriptBlock],
+    query: &str,
+) -> Vec<SearchMatch> {
+    let iter = blocks.iter().flat_map(|block| {
+        block
+            .lines
+            .iter()
+            .enumerate()
+            .map(move |(offset, line)| (block.start + offset, line))
+    });
+    find_transcript_matches_iter(iter, query)
+}
+
+fn find_transcript_matches_iter<'a>(
+    rows: impl Iterator<Item = (usize, &'a Line<'a>)>,
+    query: &str,
+) -> Vec<SearchMatch> {
     let needle = normalize_query(query);
     if needle.is_empty() {
         return Vec::new();
@@ -143,11 +180,15 @@ pub(in crate::tui) fn find_transcript_matches(lines: &[Line<'_>], query: &str) -
     let mut spans: Vec<SourceSpan> = Vec::new();
     let mut pending_sep = false;
 
-    for (row, line) in lines.iter().enumerate() {
+    for (row, line) in rows {
         let mut col = 0usize;
         for span in &line.spans {
             for ch in span.content.chars() {
-                let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0);
+                let ch_width = if ch.is_ascii() {
+                    1usize
+                } else {
+                    UnicodeWidthChar::width(ch).unwrap_or(0)
+                };
                 if ch.is_whitespace() {
                     if !corpus.is_empty() {
                         pending_sep = true;
@@ -159,9 +200,14 @@ pub(in crate::tui) fn find_transcript_matches(lines: &[Line<'_>], query: &str) -
                     corpus.push(' ');
                     pending_sep = false;
                 }
-                let lower: String = ch.to_lowercase().collect();
                 let text_start = corpus.len();
-                corpus.push_str(&lower);
+                if ch.is_ascii() {
+                    corpus.push(ch.to_ascii_lowercase());
+                } else {
+                    for lc in ch.to_lowercase() {
+                        corpus.push(lc);
+                    }
+                }
                 let text_end = corpus.len();
                 spans.push(SourceSpan {
                     text_start,

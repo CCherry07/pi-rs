@@ -4,7 +4,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { ExtensionFooter } from "../src/extension-footer.js";
+import { ExtensionFooter } from "../src/ui/footer.js";
 
 test("footer observes branch changes and stops its subscriptions on disposal", async t => {
   const root = await mkdtemp(join(tmpdir(), "pi-footer-"));

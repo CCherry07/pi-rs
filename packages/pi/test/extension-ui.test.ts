@@ -1,8 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { ExtensionUI } from "../src/extension-ui.js";
-import { uiNodeSchema, type UiRegion, type UiInteraction, type UiComponentEvent } from "../src/extension-ui-frame.js";
-import type { NativeExtensionContext } from "../src/native-binding.js";
+import { ExtensionUI } from "../src/ui/extension-ui.js";
+import { uiNodeSchema, type UiRegion, type UiInteraction, type UiComponentEvent } from "../src/protocol/ui-frame.js";
+import type { NativeExtensionContext } from "../src/host/native-binding.js";
 
 const snapshot = { columns: 80, rows: 24, editorText: "draft", toolsExpanded: false };
 function frontend({ autoWake = true } = {}) {
@@ -462,7 +462,7 @@ test("getAllThemes, getTheme, setTheme, and addAutocompleteProvider work in inte
   const { mkdtempSync, mkdirSync, rmSync, writeFileSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
-  const { CustomEditor } = await import("../src/custom-editor.js");
+  const { CustomEditor } = await import("../src/ui/custom-editor.js");
 
   const dir = mkdtempSync(join(tmpdir(), "pi-ui-theme-ac-"));
   try {

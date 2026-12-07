@@ -5,12 +5,12 @@ import { join } from "node:path";
 import test from "node:test";
 import { stripTerminalSequences } from "@earendil-works/pi-tui";
 
-import { CustomEditor, keyText } from "../src/custom-editor.js";
-import { ExtensionHost } from "../src/extension-host.js";
-import { parseGenerationManifest } from "../src/extension-protocol.js";
-import { ExtensionUI } from "../src/extension-ui.js";
-import type { UiSnapshot } from "../src/extension-ui-frame.js";
-import type { NativeExtensionContext } from "../src/native-binding.js";
+import { CustomEditor, keyText } from "../src/ui/custom-editor.js";
+import { ExtensionHost } from "../src/runtime/extension-host.js";
+import { parseGenerationManifest } from "../src/protocol/extension.js";
+import { ExtensionUI } from "../src/ui/extension-ui.js";
+import type { UiSnapshot } from "../src/protocol/ui-frame.js";
+import type { NativeExtensionContext } from "../src/host/native-binding.js";
 
 const baseSnapshot: UiSnapshot = {
   columns: 80,

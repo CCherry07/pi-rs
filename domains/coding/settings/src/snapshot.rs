@@ -1,6 +1,6 @@
 use serde_json::{Map, Value};
 
-use crate::{DefaultProjectTrust, SettingsDiagnostic, SettingsValues};
+use crate::{DefaultProjectTrust, SettingsDiagnostic, SettingsScope, SettingsValues};
 
 /// One immutable settings view used by a runtime generation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +48,26 @@ impl SettingsSnapshot {
 
     pub fn raw_effective(&self) -> &Map<String, Value> {
         &self.raw_effective
+    }
+
+    /// Reads one plugin's top-level settings namespace from the merged effective document
+    /// (`Global < Project < Workspace`).
+    pub fn plugin_namespace(&self, namespace: &str) -> Option<&Value> {
+        self.raw_effective.get(namespace)
+    }
+
+    /// Reads one plugin's raw top-level settings namespace from a specific scope without merging
+    /// lower scopes.
+    pub fn plugin_namespace_in_scope(
+        &self,
+        scope: SettingsScope,
+        namespace: &str,
+    ) -> Option<&Value> {
+        match scope {
+            SettingsScope::Global => self.raw_global.get(namespace),
+            SettingsScope::Project => self.raw_project.get(namespace),
+            SettingsScope::Workspace => self.raw_workspace.get(namespace),
+        }
     }
 
     pub fn diagnostics(&self) -> &[SettingsDiagnostic] {

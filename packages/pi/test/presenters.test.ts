@@ -4,12 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { ExtensionHost } from "../src/extension-host.js";
-import { parseGenerationManifest } from "../src/extension-protocol.js";
-import { uiSnapshotSchema } from "../src/extension-ui-frame.js";
-import { ExtensionTranscript } from "../src/extension-ui-transcript.js";
-import type { NativeExtensionContext } from "../src/native-binding.js";
-import { presentationSchema, type Presentation } from "../src/presentation.js";
+import { ExtensionHost } from "../src/runtime/extension-host.js";
+import { parseGenerationManifest } from "../src/protocol/extension.js";
+import { uiSnapshotSchema } from "../src/protocol/ui-frame.js";
+import { ExtensionTranscript } from "../src/ui/transcript.js";
+import type { NativeExtensionContext } from "../src/host/native-binding.js";
+import { presentationSchema, type Presentation } from "../src/protocol/presentation.js";
 
 const snapshot = (
   payload: Record<string, unknown>,
@@ -227,7 +227,17 @@ test("presentationSchema validates all block variants and rejects invalid style 
       { type: "paragraph", text: "tail", maxLines: 3, tail: true },
       { type: "markdown", text: "# title", maxLines: 5 },
       { type: "code", code: "const x = 1;", language: "ts", startLine: 1, maxLines: 5 },
-      { type: "diff", diff: "-1 a\n+1 b", firstChangedLine: 1 },
+      {
+        type: "diff",
+        diff: "-1 a\n+1 b",
+        firstChangedLine: 1,
+        filePath: "src/app.ts",
+        maxLines: 20,
+        contextLines: 3,
+        split: true,
+        splitMinWidth: 72,
+        showExpandHint: true,
+      },
       { type: "tree", nodes: [{ label: { spans: [{ text: "leaf" }] } }] },
       { type: "image", mimeType: "image/png", data: "AAAA", alt: "img" },
       { type: "keyValues", entries: [["k", "v"]] },

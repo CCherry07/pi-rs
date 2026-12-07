@@ -18,8 +18,8 @@ import {
   type TUI,
 } from "@earendil-works/pi-tui";
 
-import { keyHint } from "../custom-editor.js";
-import { piTheme, type PiTheme } from "../pi-component-adapter.js";
+import { keyHint } from "../ui/custom-editor.js";
+import { piTheme, type PiTheme } from "../ui/component-adapter.js";
 
 // ============================================================================
 // UI Helper Components (`DynamicBorder`, `BorderedLoader`, `truncateToVisualLines`)

@@ -17,10 +17,11 @@ name = "tui_perf"
 harness = false
 
 [dependencies]
-pi-plugin.workspace = true
+pi-plugin = { workspace = true, features = ["native", "ratatui"] }
 arboard = { version = "3.6.1", default-features = false, features = ["wayland-data-control", "image-data"] }
 async-trait.workspace = true
 base64 = "0.22"
+chrono = "0.4.42"
 image = { version = "0.25.8", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
 clap = { version = "4.5", features = ["derive", "env"] }
 crossterm = { version = "0.28", features = ["event-stream"] }
@@ -40,11 +41,11 @@ pi-plugin-manager = { workspace = true, features = ["authoring"] }
 pi-plugin-mcp.workspace = true
 pi-js-package-manager.workspace = true
 pi-js-plugin.workspace = true
-pi-runtime.workspace = true
+pi-runtime = { workspace = true, features = ["ratatui"] }
 pi-session.workspace = true
 pi-settings.workspace = true
 pi-telemetry.workspace = true
-pi-coding.workspace = true
+pi-coding = { workspace = true, features = ["ratatui"] }
 pi-plugin-openai.workspace = true
 pi-plugin-xai.workspace = true
 pi-plugin-models.workspace = true
@@ -52,7 +53,6 @@ pi-plugin-anthropic.workspace = true
 pi-plugin-openrouter.workspace = true
 pi-plugin-copilot.workspace = true
 pi-plugin-session-transfer.workspace = true
-pi-plugin-tidy.workspace = true
 ratatui = { version = "0.30.2", features = ["unstable-rendered-line-info"] }
 ratatui-textarea = { version = "0.9.2", default-features = false }
 regex = "1"

@@ -20,10 +20,29 @@ impl super::AgentSession {
         let Some(context_window) = self.active_context_window() else {
             return Ok(None);
         };
-        let branch = self.store.branch_entries()?;
-        let context = self.store.context()?;
-        let tokens =
-            current_session_context_tokens(&branch, &context.messages)?.map(|usage| usage.tokens);
+        let seq = self.store.sequence();
+        let cached = self
+            .cached_context_tokens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .filter(|(cached_seq, _)| *cached_seq == seq)
+            .map(|(_, tokens)| tokens);
+        let tokens = match cached {
+            Some(tokens) => tokens,
+            None => {
+                let branch = self.store.branch_entries()?;
+                let context = self.store.context()?;
+                let computed = current_session_context_tokens(&branch, &context.messages)?
+                    .map(|usage| usage.tokens);
+                if self.store.sequence() == seq {
+                    *self
+                        .cached_context_tokens
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((seq, computed));
+                }
+                computed
+            }
+        };
         let percent = tokens.map(|tokens| {
             if context_window == 0 {
                 0.0
@@ -83,6 +102,10 @@ impl<'a> SessionCatalog<'a> {
 
     pub fn presenters(&self) -> Arc<pi_plugin::PresentationRegistry> {
         self.runtime.presenters()
+    }
+
+    pub fn registries(&self) -> Arc<pi_plugin::FrozenRegistries> {
+        self.runtime.registries()
     }
 
     pub fn available_models(&self) -> Vec<ModelSpec> {

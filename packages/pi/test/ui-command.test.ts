@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { z } from "zod";
-import { uiCommandSchema } from "../src/extension-ui-frame.js";
+import { uiCommandSchema } from "../src/protocol/ui-frame.js";
 
 test("commands match the shared Rust/JavaScript wire corpus", () => {
   const entry = z.object({ name: z.string(), value: z.unknown() });

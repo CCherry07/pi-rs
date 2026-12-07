@@ -12,7 +12,7 @@ use pi_plugin_manager::loader::NativePlugins;
 use pi_settings::{QueueModeSetting, ThinkingLevelSetting};
 
 use super::super::composition::{
-    CodingTidyStore, GenerationComponents, RuntimeBuildInput, additional_active_tools,
+    CodingPluginSettingsStore, GenerationComponents, RuntimeBuildInput, additional_active_tools,
     prepare_memory,
 };
 use crate::Config;
@@ -62,7 +62,7 @@ fn build_runtime_with_codex_credentials(
             pi_settings::SettingsContext::new(&config.cwd, project_trusted),
             config.features,
         ),
-        tidy_store: Arc::new(CodingTidyStore::new(
+        plugin_settings: Arc::new(CodingPluginSettingsStore::new(
             pi_settings::SettingsManager::new(&config.agent_dir),
             pi_settings::SettingsContext::new(&config.cwd, project_trusted),
         )),
@@ -90,6 +90,8 @@ fn build_runtime_with_codex_credentials(
         )?,
         telemetry: pi_telemetry::TelemetryContext::noop(),
         base_tool_lease: None,
+        #[cfg(feature = "ratatui")]
+        tui_overlay_launcher: pi_plugin::ratatui::TuiOverlayLauncher::unavailable(),
     })
     .map(|built| built.runtime)
 }
@@ -106,7 +108,7 @@ async fn build_runtime_with_first_party_memory(
             pi_settings::SettingsContext::new(&config.cwd, false),
             config.features,
         ),
-        tidy_store: Arc::new(CodingTidyStore::new(
+        plugin_settings: Arc::new(CodingPluginSettingsStore::new(
             pi_settings::SettingsManager::new(&config.agent_dir),
             pi_settings::SettingsContext::new(&config.cwd, false),
         )),
@@ -134,6 +136,8 @@ async fn build_runtime_with_first_party_memory(
         )?,
         telemetry: pi_telemetry::TelemetryContext::noop(),
         base_tool_lease: None,
+        #[cfg(feature = "ratatui")]
+        tui_overlay_launcher: pi_plugin::ratatui::TuiOverlayLauncher::unavailable(),
     })
     .map(|built| built.runtime)
 }
@@ -158,7 +162,7 @@ async fn prepared_memory_is_retained_by_both_runtime_and_session_registrations()
                     pi_settings::SettingsContext::new(&config.cwd, false),
                     config.features,
                 ),
-                tidy_store: Arc::new(CodingTidyStore::new(
+                plugin_settings: Arc::new(CodingPluginSettingsStore::new(
                     pi_settings::SettingsManager::new(&config.agent_dir),
                     pi_settings::SettingsContext::new(&config.cwd, false),
                 )),
@@ -189,6 +193,8 @@ async fn prepared_memory_is_retained_by_both_runtime_and_session_registrations()
                     .unwrap(),
                     telemetry: pi_telemetry::TelemetryContext::noop(),
                     base_tool_lease: None,
+                    #[cfg(feature = "ratatui")]
+                    tui_overlay_launcher: pi_plugin::ratatui::TuiOverlayLauncher::unavailable(),
                 })
                 .unwrap()
                 .runtime;
@@ -1246,7 +1252,7 @@ fn cli_tool_flags_bound_active_tools_even_when_features_and_plugin_tools_are_ena
                 pi_settings::SettingsContext::new(&config.cwd, false),
                 config.features,
             ),
-            tidy_store: Arc::new(CodingTidyStore::new(
+            plugin_settings: Arc::new(CodingPluginSettingsStore::new(
                 pi_settings::SettingsManager::new(&config.agent_dir),
                 pi_settings::SettingsContext::new(&config.cwd, false),
             )),
@@ -1275,6 +1281,8 @@ fn cli_tool_flags_bound_active_tools_even_when_features_and_plugin_tools_are_ena
             .unwrap(),
             telemetry: pi_telemetry::TelemetryContext::noop(),
             base_tool_lease: None,
+            #[cfg(feature = "ratatui")]
+            tui_overlay_launcher: pi_plugin::ratatui::TuiOverlayLauncher::unavailable(),
         })
         .unwrap()
     };

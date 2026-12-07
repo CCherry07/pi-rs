@@ -221,7 +221,7 @@ impl FeaturesPlugin {
     }
 }
 
-const LABELS: [&str; 8] = [
+const LABELS: [&str; 7] = [
     "Memory — persistent recall and session search",
     "Subagents — delegate work to other agents",
     "Schedule — run tasks at scheduled times",
@@ -229,13 +229,12 @@ const LABELS: [&str; 8] = [
     "Prompt templates — reusable prompt commands",
     "Session transfer — export, import and share",
     "Hashline — edit with validated line anchors",
-    "Tidy — rounded transparent frames, tool folding & bash highlight",
 ];
 
 struct FeaturesEditor {
-    initial: [bool; 8],
-    selected: [bool; 8],
-    allowed: [bool; 8],
+    initial: [bool; 7],
+    selected: [bool; 7],
+    allowed: [bool; 7],
     focused: usize,
     scope: SettingsScope,
     project_overrides: bool,
@@ -256,7 +255,6 @@ impl FeaturesEditor {
             settings.prompt_templates,
             settings.session_transfer,
             settings.hashline,
-            settings.tidy,
         ];
         Self {
             initial,
@@ -269,7 +267,6 @@ impl FeaturesEditor {
                 allowed.prompt_templates,
                 allowed.session_transfer,
                 allowed.hashline,
-                allowed.tidy,
             ],
             focused: 0,
             scope,
@@ -290,7 +287,6 @@ impl FeaturesEditor {
             prompt_templates: changed(4),
             session_transfer: changed(5),
             hashline: changed(6),
-            tidy: changed(7),
         }
     }
 }

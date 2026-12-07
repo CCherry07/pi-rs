@@ -4,9 +4,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 
-import { ExtensionHost } from '../src/extension-host.js'
-import { parseGenerationManifest } from '../src/extension-protocol.js'
-import { normalizeMcpServerConfig } from '../src/mcp-servers.js'
+import { ExtensionHost } from '../src/runtime/extension-host.js'
+import { parseGenerationManifest } from '../src/protocol/extension.js'
+import { normalizeMcpServerConfig } from '../src/protocol/mcp-servers.js'
 
 async function prepare(paths: string[]) {
   return parseGenerationManifest(await new ExtensionHost().dispatch(JSON.stringify({

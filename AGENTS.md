@@ -46,11 +46,13 @@ claiming Pi compatibility; do not implement from memory or from an older Pi shap
 ### Boundaries
 
 - Dependencies point inward. `pi-core` owns foundational values; `pi-plugin` owns executable
-  contracts, not product policy, filesystem discovery,
-  vendor routing, session storage, or terminal rendering.
-- Terminal ownership stays in `apps/pi-cli`. Reusable crates may expose semantic data and product
-  events, but terminal setup, alternate-screen control, Ratatui widgets, input decoding, and visual
-  styling remain in the app layer.
+  contracts (plus an opt-in, default-off `ratatui` feature backed by `ratatui-core` +
+  `ratatui-widgets` with zero `crossterm` or terminal I/O), not product policy, filesystem
+  discovery, vendor routing, session storage, or terminal setup/event-loop ownership.
+- Terminal setup, alternate-screen control, raw input decoding, clipboard/OSC emission, and the
+  Ratatui draw loop stay in `apps/pi-cli`. Both first-party (`pi-plugin-tidy`) and external native
+  `cdylib` TUI plugins implement `pi_plugin::ratatui::TuiPlugin` against `pi-plugin` (`features = ["ratatui"]`)
+  while keeping `apps/pi-cli` a thin, plugin-agnostic terminal shell.
 - Put policy in the module that owns the concept. Keep app wiring thin; avoid command-name,
   provider-name, tool-name, or skill-name switches in generic runtimes.
 
@@ -65,8 +67,9 @@ claiming Pi compatibility; do not implement from memory or from an older Pi shap
   validate the complete generation before swapping it; a failed reload keeps the previous
   generation intact. Never mutate live registries in place.
 - Native dynamic-library loading stays behind the existing fallible generation factory seams. A
-  dynamic library exports exactly one unified Plugin or ProviderPlugin; package metadata and
-  pinned-library lifetime remain loader concerns rather than a fourth lifecycle.
+  dynamic library exports exactly one unified Plugin or ProviderPlugin (optionally exporting a
+  companion `TuiPlugin` handle from the same `Arc<Self>` via `#[pi_plugin::native_plugin(ratatui)]`);
+  package metadata and pinned-library lifetime remain loader concerns rather than a fourth lifecycle.
 - Provider plugins own provider implementations, routing overlays, and their model catalog entries.
   Keep the frozen `ModelRuntime` as the generation-local query surface; do not reintroduce a
   separate model-plugin lifecycle for catalog registration alone.

@@ -19,10 +19,10 @@ import { createScenarioSandbox } from "../drivers/sandbox.mjs";
 
 const jiti = createJiti(import.meta.url, { interopDefault: true });
 const { ExtensionHost } = await jiti.import(fileURLToPath(
-  new URL("../../../packages/pi/src/extension-host.ts", import.meta.url),
+  new URL("../../../packages/pi/src/runtime/extension-host.ts", import.meta.url),
 ));
 const { parseGenerationManifest } = await jiti.import(fileURLToPath(
-  new URL("../../../packages/pi/src/extension-protocol.ts", import.meta.url),
+  new URL("../../../packages/pi/src/protocol/extension.ts", import.meta.url),
 ));
 
 function setImmediatePromise() {

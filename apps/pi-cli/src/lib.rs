@@ -252,12 +252,14 @@ async fn run(
         None
     };
 
+    let (tui_overlay_launcher, tui_overlays) = tui::ratatui_host::tui_overlay_channel();
     let mut factory = ProductSessionFactory::new(config, trust.service.clone(), settings)
         .with_plugin_context(cli_mode.presentation_mode(), plugin_context_binding.clone())
         .with_plugin_ui_bridge(plugin_ui);
     if matches!(cli_mode, CliMode::Tui { .. }) {
         factory = factory
-            .with_mcp_oauth_host(Arc::new(commands::mcp_oauth::NativeMcpOAuthHost::default()));
+            .with_mcp_oauth_host(Arc::new(commands::mcp_oauth::NativeMcpOAuthHost::default()))
+            .with_tui_overlay_launcher(tui_overlay_launcher);
     }
     if let Some(bridge) = rpc_ui.clone() {
         factory = factory.with_session_binding(move |session| {
@@ -354,6 +356,7 @@ async fn run(
             InteractiveRequestReceivers {
                 project_trust: trust.requests,
                 plugin_surface: plugin_surface_requests,
+                tui_overlays,
                 rpc_connection,
             },
             agent_dir,

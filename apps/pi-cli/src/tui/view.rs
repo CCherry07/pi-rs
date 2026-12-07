@@ -9,7 +9,7 @@ use ratatui::layout::{Constraint, Direction, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
 
 use super::bottom_pane::{BottomPaneView, draw_bottom_pane_view};
 use super::components::SelectionList;
@@ -20,8 +20,8 @@ use super::pi_logo::{pi_logo_spans, pi_wordmark_spans, supports_pi_logo};
 use super::search;
 use super::session_catalog::compact_path;
 use super::slash_commands::{
-    CommandSuggestion, command_query, completion_panel_visible, model_query, resume_query,
-    suggestions_for_app,
+    CommandSuggestion, cached_suggestions_for_app, command_query, completion_panel_visible,
+    model_query, resume_query,
 };
 use super::state::App;
 use super::terminal::{TerminalAppearance, UiPalette};
@@ -47,7 +47,7 @@ pub(in crate::tui) fn startup_header_height(app: &App, width: u16, _gutter: u16)
         return 0;
     }
     let active_theme = app.active_theme(app.effective_appearance());
-    let lines = startup_header_lines(app, usize::from(width), &active_theme);
+    let lines = cached_startup_header_lines(app, usize::from(width), &active_theme);
     if lines.is_empty() {
         return 0;
     }
@@ -109,7 +109,14 @@ pub(in crate::tui) fn ui_areas(root: Rect, app: &App) -> UiAreas {
             ..UiAreas::default()
         };
     }
-    if app.extension_surface.has_regions() {
+    let has_tui_regions = {
+        use pi_plugin::ratatui::TuiRegionPlacement as RP;
+        !app.tui_registry.regions_for(RP::Header).is_empty()
+            || !app.tui_registry.regions_for(RP::AboveEditor).is_empty()
+            || !app.tui_registry.regions_for(RP::BelowEditor).is_empty()
+            || !app.tui_registry.regions_for(RP::Footer).is_empty()
+    };
+    if app.extension_surface.has_regions() || has_tui_regions {
         return extension_areas(root, app);
     }
     let editor_pad = u16::from(app.ui_settings.editor_padding_x);
@@ -117,14 +124,13 @@ pub(in crate::tui) fn ui_areas(root: Rect, app: &App) -> UiAreas {
         .width
         .saturating_sub(editor_pad.saturating_mul(2))
         .max(1);
-    let input = app.input.text();
     let max_editor_rows = ((f32::from(root.height) * 0.3).floor() as u16).max(5);
-    let (total_rows, _) = input_cursor_position(&input, content_width);
+    let total_rows = app.input.visual_max_row(content_width);
     let desired_composer_height = u16::try_from(total_rows.saturating_add(1))
         .unwrap_or(max_editor_rows)
         .clamp(1, max_editor_rows)
         .saturating_add(2);
-    let suggestions = suggestions_for_app(app);
+    let suggestions = cached_suggestions_for_app(app);
     let queue_count = app.queue.steering.len() + app.queue.follow_up.len();
     let has_completion_panel = completion_panel_visible(app);
     let ext_statuses = app.extension_surface.extension_statuses();
@@ -272,6 +278,13 @@ pub(in crate::tui) fn draw_with_areas_and_cursor_mode(
     if root.is_empty() {
         return UiAreas::default();
     }
+    let has_tui_regions = {
+        use pi_plugin::ratatui::TuiRegionPlacement as RP;
+        !app.tui_registry.regions_for(RP::Header).is_empty()
+            || !app.tui_registry.regions_for(RP::AboveEditor).is_empty()
+            || !app.tui_registry.regions_for(RP::BelowEditor).is_empty()
+            || !app.tui_registry.regions_for(RP::Footer).is_empty()
+    };
     let rendered_areas = if let Some(prompt) = &app.trust_prompt
         && app.active_bottom_view() != Some(BottomPaneView::Trust)
     {
@@ -283,11 +296,13 @@ pub(in crate::tui) fn draw_with_areas_and_cursor_mode(
             &active_theme,
         );
         UiAreas::default()
-    } else if app.extension_surface.has_regions() && app.active_bottom_view().is_none() {
+    } else if (app.extension_surface.has_regions() || has_tui_regions)
+        && app.active_bottom_view().is_none()
+    {
         draw_extension_layout(frame, app, palette)
     } else {
         let mut areas = ui_areas(root, app);
-        let suggestions = suggestions_for_app(app);
+        let suggestions = cached_suggestions_for_app(app);
 
         draw_transcript(frame, areas.transcript, app, areas.gutter, palette);
         if let Some(view) = app.active_bottom_view() {
@@ -314,8 +329,17 @@ pub(in crate::tui) fn draw_with_areas_and_cursor_mode(
         && pos.y >= root.y
         && pos.y < root.bottom()
     {
-        let cell = &mut frame.buffer_mut()[(pos.x, pos.y)];
-        cell.set_style(cell.style().remove_modifier(Modifier::REVERSED));
+        let buf = frame.buffer_mut();
+        let is_wide = {
+            let cell = &mut buf[(pos.x, pos.y)];
+            cell.set_style(cell.style().remove_modifier(Modifier::REVERSED));
+            let sym = cell.symbol();
+            !sym.is_ascii() && UnicodeWidthStr::width(sym) > 1
+        };
+        if is_wide && pos.x + 1 < root.right() {
+            let trailing = &mut buf[(pos.x + 1, pos.y)];
+            trailing.set_style(trailing.style().remove_modifier(Modifier::REVERSED));
+        }
         frame.set_cursor_position(pos);
     }
 
@@ -329,6 +353,34 @@ pub(in crate::tui) fn draw_with_areas_and_cursor_mode(
     }
     guard_styled_wide_glyph_trailing_cells(frame.buffer_mut());
     rendered_areas
+}
+
+/// Returns true if any cell in `area` holds a wide (multi-column, e.g. CJK/emoji) glyph.
+/// Single-column Unicode box-drawing characters (such as Starline's editor borders) return false.
+fn buffer_area_has_wide_glyph(buf: &ratatui::buffer::Buffer, area: Rect) -> bool {
+    let clamped = area.intersection(buf.area);
+    let buf_width = usize::from(buf.area.width);
+    if clamped.is_empty() || buf_width == 0 {
+        return false;
+    }
+    let start_x = usize::from(clamped.x.saturating_sub(buf.area.x));
+    let end_x = usize::from(clamped.right().saturating_sub(buf.area.x));
+    let start_y = usize::from(clamped.y.saturating_sub(buf.area.y));
+    let end_y = usize::from(clamped.bottom().saturating_sub(buf.area.y));
+    for row in buf
+        .content
+        .chunks_exact(buf_width)
+        .take(end_y)
+        .skip(start_y)
+    {
+        for cell in &row[start_x..end_x] {
+            let sym = cell.symbol();
+            if !sym.is_ascii() && UnicodeWidthStr::width(sym) > 1 {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Force-emit non-trailing cells across an active editor region so terminals such as
@@ -369,25 +421,31 @@ pub(in crate::tui) fn guard_styled_wide_glyph_trailing_cells(buf: &mut ratatui::
         .union(Modifier::RAPID_BLINK)
         .union(Modifier::CROSSED_OUT);
 
-    let area = buf.area;
-    for y in area.y..area.bottom() {
-        let mut x = area.x;
-        while x < area.right() {
-            let (width, bleeds, cell_bg, cell_vis) = {
-                let cell = &buf[(x, y)];
-                let sym = cell.symbol();
-                let width = if sym.is_ascii() {
-                    1u16
-                } else {
-                    u16::try_from(UnicodeWidthStr::width(sym).max(1)).unwrap_or(1)
-                };
-                let bleeds = cell.diff_option != ratatui::buffer::CellDiffOption::Skip
-                    && (cell.bg != Color::Reset || cell.modifier.intersects(VISIBLE_ON_BLANK));
-                (width, bleeds, cell.bg, cell.modifier & VISIBLE_ON_BLANK)
+    let width = usize::from(buf.area.width);
+    if width < 2 || buf.area.height == 0 {
+        return;
+    }
+    for row in buf.content.chunks_exact_mut(width) {
+        let mut x = 0usize;
+        while x < width {
+            let cell = &row[x];
+            let bleeds = cell.diff_option != ratatui::buffer::CellDiffOption::Skip
+                && (cell.bg != Color::Reset || cell.modifier.intersects(VISIBLE_ON_BLANK));
+            if !bleeds {
+                x += 1;
+                continue;
+            }
+            let cell_bg = cell.bg;
+            let cell_vis = cell.modifier & VISIBLE_ON_BLANK;
+            let sym = cell.symbol();
+            let cell_width = if sym.len() == 1 && sym.as_bytes()[0].is_ascii() {
+                1usize
+            } else {
+                UnicodeWidthStr::width(sym).max(1)
             };
-            let next_x = x.saturating_add(width);
-            if bleeds && next_x < area.right() {
-                let next = &mut buf[(next_x, y)];
+            let next_x = x.saturating_add(cell_width);
+            if next_x < width {
+                let next = &mut row[next_x];
                 if next.diff_option == ratatui::buffer::CellDiffOption::None
                     && (next.bg != cell_bg || (next.modifier & VISIBLE_ON_BLANK) != cell_vis)
                 {
@@ -515,6 +573,7 @@ pub(in crate::tui) fn draw_transcript(
 ) {
     if area.is_empty() {
         app.last_transcript_area.set(Rect::default());
+        app.last_transcript_max_scroll.set(None);
         app.jump_to_latest_rect.set(None);
         return;
     }
@@ -537,6 +596,7 @@ pub(in crate::tui) fn draw_transcript(
     let content_area = Rect::new(area.x, area.y, content_width, area.height);
     let viewport = usize::from(area.height);
     let max_scroll = line_count.saturating_sub(viewport);
+    app.last_transcript_max_scroll.set(Some(max_scroll));
     let from_bottom = app.scroll_from_bottom.min(max_scroll);
     let scroll = max_scroll.saturating_sub(from_bottom);
     let viewport_end = scroll.saturating_add(viewport);
@@ -554,7 +614,15 @@ pub(in crate::tui) fn draw_transcript(
         );
     }
 
-    for block in &layout.blocks {
+    let first_visible = layout
+        .blocks
+        .partition_point(|block| block.start.saturating_add(block.height) <= scroll);
+    let mut hyperlinks_supported: Option<bool> = None;
+
+    for block in &layout.blocks[first_visible..] {
+        if block.start >= viewport_end {
+            break;
+        }
         let block_end = block.start.saturating_add(block.height);
         let visible_start = block.start.max(scroll);
         let visible_end = block_end.min(viewport_end);
@@ -596,21 +664,121 @@ pub(in crate::tui) fn draw_transcript(
                 ),
             );
         }
-        let lines = if block.working {
-            vec![working_status_line_for_app(
+        let target_rect = Rect::new(content_area.x, screen_y, content_area.width, visible_height);
+        if block.working {
+            let lines = vec![working_status_line_for_app(
                 app,
                 &active_theme,
                 usize::from(app.ui_settings.output_pad),
-            )]
+            )];
+            frame.render_widget(
+                Paragraph::new(lines)
+                    .wrap(Wrap { trim: false })
+                    .scroll((u16::try_from(content_scroll).unwrap_or(u16::MAX), 0)),
+                target_rect,
+            );
+        } else if let Some(row_starts) = block.wrapped_row_starts.as_deref() {
+            if !row_starts.is_empty() {
+                let lo = row_starts
+                    .partition_point(|&start| start <= content_scroll)
+                    .saturating_sub(1);
+                let hi = row_starts
+                    .partition_point(|&start| start < content_visible_end)
+                    .min(block.lines.len());
+                if lo < hi {
+                    let local_scroll = content_scroll.saturating_sub(row_starts[lo]);
+                    frame.render_widget(
+                        Paragraph::new(block.lines[lo..hi].to_vec())
+                            .wrap(Wrap { trim: false })
+                            .scroll((u16::try_from(local_scroll).unwrap_or(u16::MAX), 0)),
+                        target_rect,
+                    );
+                }
+            }
         } else {
-            (*block.lines).clone()
-        };
-        frame.render_widget(
-            Paragraph::new(lines)
-                .wrap(Wrap { trim: false })
-                .scroll((u16::try_from(content_scroll).unwrap_or(u16::MAX), 0)),
-            Rect::new(content_area.x, screen_y, content_area.width, visible_height),
-        );
+            let start_idx = content_scroll.min(block.lines.len());
+            let end_idx = content_visible_end.min(block.lines.len());
+            let buf = frame.buffer_mut();
+            for (row_offset, line) in block.lines[start_idx..end_idx].iter().enumerate() {
+                let row_y = screen_y.saturating_add(u16::try_from(row_offset).unwrap_or(u16::MAX));
+                if row_y >= target_rect.bottom() {
+                    break;
+                }
+                ratatui::widgets::Widget::render(
+                    line,
+                    Rect::new(content_area.x, row_y, content_area.width, 1),
+                    buf,
+                );
+            }
+        }
+        if let Some((hovered_key, _)) = &app.hovered_tui_spot {
+            let hover_bg = active_theme.bg_color(theme::BgToken::SelectedBg);
+            let accent_fg = active_theme.fg_color(theme::FgToken::Accent);
+            let success_fg = active_theme.fg_color(theme::FgToken::Success);
+            for spot in block.tui_spots.iter() {
+                if spot.hover_band == pi_plugin::ratatui::TuiHoverBand::None
+                    || spot.key() != *hovered_key
+                {
+                    continue;
+                }
+                if spot.line < content_scroll || spot.line >= content_visible_end {
+                    continue;
+                }
+                let sy = screen_y.saturating_add(
+                    u16::try_from(spot.line.saturating_sub(content_scroll)).unwrap_or(u16::MAX),
+                );
+                if sy >= content_area.bottom() {
+                    continue;
+                }
+                let (x0, x1) = match spot.hover_band {
+                    pi_plugin::ratatui::TuiHoverBand::FullLine => {
+                        (content_area.x, content_area.right())
+                    }
+                    pi_plugin::ratatui::TuiHoverBand::SpanRange => (
+                        content_area
+                            .x
+                            .saturating_add(u16::try_from(spot.col_start).unwrap_or(u16::MAX))
+                            .min(content_area.right()),
+                        content_area
+                            .x
+                            .saturating_add(u16::try_from(spot.col_end).unwrap_or(u16::MAX))
+                            .min(content_area.right()),
+                    ),
+                    pi_plugin::ratatui::TuiHoverBand::None => continue,
+                };
+                let buf = frame.buffer_mut();
+                let is_copy_chip = spot.action_id == "copy_chip";
+                let mut swapped_arrow = false;
+                for x in x0..x1 {
+                    if let Some(cell) = buf.cell_mut((x, sy)) {
+                        if let Some(bg) = hover_bg {
+                            cell.set_bg(bg);
+                        }
+                        if spot.hover_band == pi_plugin::ratatui::TuiHoverBand::FullLine
+                            && !swapped_arrow
+                        {
+                            match cell.symbol() {
+                                "▸" => {
+                                    cell.set_symbol("▶");
+                                    swapped_arrow = true;
+                                }
+                                "▾" => {
+                                    cell.set_symbol("▼");
+                                    swapped_arrow = true;
+                                }
+                                _ => {}
+                            }
+                        }
+                        if is_copy_chip && Some(cell.fg) != success_fg {
+                            if let Some(fg) = accent_fg {
+                                cell.set_fg(fg);
+                            }
+                            cell.set_style(cell.style().add_modifier(Modifier::BOLD));
+                        }
+                    }
+                }
+            }
+        }
         if let Some(index) = block.extension_index {
             app.extension_surface.record_transcript_graphics(
                 index,
@@ -618,7 +786,10 @@ pub(in crate::tui) fn draw_transcript(
                 content_scroll,
             );
         } else {
-            if super::terminal::supports_osc8_hyperlinks() {
+            if !block.links.is_empty()
+                && *hyperlinks_supported
+                    .get_or_insert_with(super::terminal::supports_osc8_hyperlinks)
+            {
                 for link in block.links.iter() {
                     if link.line < content_scroll || link.line >= content_visible_end {
                         continue;
@@ -752,22 +923,56 @@ pub(in crate::tui) fn draw_startup_header(
         .as_ref()
         .map_or(palette.terminal_appearance, |theme| theme.appearance);
     let active_theme = app.active_theme(effective_appearance);
-    let lines = startup_header_lines(app, usize::from(area.width), &active_theme);
-    let visible_lines: Vec<Line<'static>> = lines
-        .into_iter()
-        .skip(visible_start)
-        .take(visible_end.saturating_sub(visible_start))
-        .collect();
-    if visible_lines.is_empty() {
+    let lines = cached_startup_header_lines(app, usize::from(area.width), &active_theme);
+    let end = visible_end.min(lines.len());
+    if visible_start >= end {
         return;
     }
-    let visible_height = u16::try_from(visible_lines.len())
+    let visible_slice = &lines[visible_start..end];
+    let visible_height = u16::try_from(visible_slice.len())
         .unwrap_or(u16::MAX)
         .min(area.height);
-    frame.render_widget(
-        Paragraph::new(visible_lines),
-        Rect::new(area.x, area.y, area.width, visible_height),
-    );
+    let buf = frame.buffer_mut();
+    for (row_offset, line) in visible_slice
+        .iter()
+        .take(usize::from(visible_height))
+        .enumerate()
+    {
+        let y = area.y.saturating_add(row_offset as u16);
+        ratatui::widgets::Widget::render(line, Rect::new(area.x, y, area.width, 1), buf);
+    }
+}
+
+fn cached_startup_header_lines(
+    app: &App,
+    width: usize,
+    theme: &theme::Theme,
+) -> std::sync::Arc<Vec<Line<'static>>> {
+    let key = super::state::StartupHeaderCacheKey {
+        width: width.max(1),
+        quiet_startup: app.ui_settings.quiet_startup,
+        tools_expanded: app.tools_expanded,
+        quantize_256: app.quantize_256,
+        expand_key: app.expand_key_hint(),
+        styles: [
+            theme.fg(theme::FgToken::Dim),
+            theme.fg(theme::FgToken::Muted),
+            theme.fg(theme::FgToken::MdHeading),
+            theme.fg(theme::FgToken::Accent),
+            theme.fg(theme::FgToken::MdLink),
+            theme.fg(theme::FgToken::Warning),
+            theme.fg(theme::FgToken::Success),
+        ],
+        registered_plugins: app.registered_plugins.clone(),
+    };
+    if let Some((cached_key, cached_lines)) = app.startup_header_cache.borrow().entry.as_ref()
+        && *cached_key == key
+    {
+        return std::sync::Arc::clone(cached_lines);
+    }
+    let lines = std::sync::Arc::new(startup_header_lines(app, width, theme));
+    app.startup_header_cache.borrow_mut().entry = Some((key, std::sync::Arc::clone(&lines)));
+    lines
 }
 
 fn key_hint_spans(key: &str, desc: &str, theme: &theme::Theme) -> Vec<Span<'static>> {
@@ -1287,7 +1492,7 @@ pub(in crate::tui) fn draw_context_panel(
     let active_theme = app.active_theme(palette.terminal_appearance);
     let dim = active_theme.fg(theme::FgToken::Dim);
     let muted = active_theme.fg(theme::FgToken::Muted);
-    let input_text = app.input.text();
+    let input_text = app.input.text_arc();
     let command_query = command_query(&input_text).is_some();
     let model_query = model_query(&input_text).is_some();
     let resume_query = resume_query(&input_text).is_some();
@@ -1480,9 +1685,7 @@ fn draw_composer_with_cursor(
     app.has_terminal_background.set(palette.has_background());
     app.terminal_colors.set(palette.terminal_colors);
     let active_theme = app.active_theme(palette.terminal_appearance);
-    let input = app.input.text();
-    let trimmed = input.trim_start();
-    let is_bash_mode = trimmed.starts_with('!');
+    let is_bash_mode = app.input.first_non_whitespace_char() == Some('!');
 
     let supports_reasoning = app
         .model_specs
@@ -1511,7 +1714,7 @@ fn draw_composer_with_cursor(
             .max(1),
         content_h,
     );
-    let (total_rows, _) = input_cursor_position(&input, inner.width);
+    let total_rows = app.input.visual_max_row(inner.width);
     let total_lines = total_rows.saturating_add(1);
     let visible_lines = usize::from(inner.height);
     let cursor_row = app.input.cursor_row();
@@ -1541,9 +1744,14 @@ fn draw_composer_with_cursor(
         .input
         .rendered_cursor_position(inner, frame.buffer_mut());
 
-    // Force-emit non-trailing composer cells so xterm.js / VS Code clears wide CJK trailing
-    // halves cleanly when replaced by the 1-column REVERSED block cursor on Color::Reset bg.
-    force_update_non_trailing_cells(frame.buffer_mut(), inner);
+    // Force-emit non-trailing composer cells only while wide CJK/emoji characters are present
+    // (or on the immediate cleanup frame after deleting the last one) so pure-ASCII typing and
+    // idle frames retain full Ratatui buffer diffing.
+    let has_wide = app.input.has_non_ascii();
+    let prev_had_wide = app.composer_had_wide_glyphs.replace(has_wide);
+    if has_wide || prev_had_wide {
+        force_update_non_trailing_cells(frame.buffer_mut(), inner);
+    }
     cursor
 }
 
@@ -1737,7 +1945,9 @@ pub(in crate::tui) fn status_tone(app: &App) -> Color {
     }
 }
 
+#[cfg(test)]
 pub(in crate::tui) fn input_cursor_position(input: &str, width: u16) -> (usize, usize) {
+    use unicode_width::UnicodeWidthChar;
     let width = usize::from(width.max(1));
     let mut row = 0usize;
     let mut column = 0usize;
@@ -1784,17 +1994,34 @@ pub(in crate::tui) struct RenderedTranscriptItem {
     pub(in crate::tui) background: Option<Color>,
     pub(in crate::tui) links: Vec<crate::markdown::RenderedLink>,
     pub(in crate::tui) images: Vec<crate::markdown::RenderedImage>,
+    pub(in crate::tui) tui_spots: Vec<pi_plugin::ratatui::TuiSpot>,
 }
 
 impl RenderedTranscriptItem {
-    fn plain(lines: Vec<Line<'static>>, background: Option<Color>) -> Self {
+    pub(in crate::tui) fn plain(lines: Vec<Line<'static>>, background: Option<Color>) -> Self {
         Self {
             lines,
             background,
             links: Vec::new(),
             images: Vec::new(),
+            tui_spots: Vec::new(),
         }
     }
+}
+
+fn is_blank_line(line: &Line<'_>) -> bool {
+    line.spans.iter().all(|s| s.content.trim().is_empty())
+}
+
+fn trim_blank_line_edges(mut lines: Vec<Line<'static>>) -> Vec<Line<'static>> {
+    let start = lines.iter().take_while(|l| is_blank_line(l)).count();
+    if start > 0 {
+        lines.drain(..start);
+    }
+    while lines.last().is_some_and(is_blank_line) {
+        lines.pop();
+    }
+    lines
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1803,8 +2030,8 @@ pub(in crate::tui) fn render_rich_transcript_item(
     index: usize,
     item: &TranscriptItem,
     width: u16,
-    _appearance: TerminalAppearance,
-    _markdown_appearance: crate::markdown::Appearance,
+    appearance: TerminalAppearance,
+    markdown_appearance: crate::markdown::Appearance,
     theme: &theme::Theme,
     _working_elapsed_seconds: u64,
 ) -> RenderedTranscriptItem {
@@ -1819,6 +2046,17 @@ pub(in crate::tui) fn render_rich_transcript_item(
         && super::extensions::ExtensionSurface::image_protocol_supported();
     match item {
         TranscriptItem::User(text) => {
+            let has_md_mw = app.tui_registry.has_markdown_middleware();
+            let tui_host = has_md_mw.then(|| {
+                super::ratatui_host::CliTuiHost::new(
+                    app,
+                    theme,
+                    appearance,
+                    markdown_appearance,
+                    None,
+                )
+            });
+            let chip_prefix = format!("user:{index}");
             let rendered = crate::markdown::render_with_options(
                 text,
                 false,
@@ -1833,6 +2071,13 @@ pub(in crate::tui) fn render_rich_transcript_item(
                     mermaid_mode,
                     allow_mermaid: true,
                     show_images,
+                    quantize_256: app.quantize_256,
+                    tui_registry: has_md_mw.then_some(app.tui_registry.as_ref()),
+                    tui_host: tui_host
+                        .as_ref()
+                        .map(|h| h as &dyn pi_plugin::ratatui::TuiHost),
+                    chip_prefix: &chip_prefix,
+                    hovered_spot: None,
                     ..Default::default()
                 },
             );
@@ -1846,6 +2091,7 @@ pub(in crate::tui) fn render_rich_transcript_item(
                 background: theme.bg_color(theme::BgToken::UserMessageBg),
                 links: rendered.links,
                 images: rendered.images,
+                tui_spots: rendered.tui_spots,
             }
         }
         TranscriptItem::Notice(text)
@@ -1855,7 +2101,6 @@ pub(in crate::tui) fn render_rich_transcript_item(
             ..
         } => {
             let mut lines = Vec::new();
-            let pad_str = " ".repeat(pad);
             for raw in text.lines() {
                 lines.push(Line::from(Span::styled(
                     raw.to_string(),
@@ -1869,107 +2114,25 @@ pub(in crate::tui) fn render_rich_transcript_item(
                 )));
             }
             let wrapped = crate::markdown::render::wrap_lines_with_padding(lines, width_usize, pad);
-            let _ = pad_str;
             RenderedTranscriptItem::plain(wrapped, None)
         }
-        TranscriptItem::Tool {
-            id,
-            name,
-            detail,
-            input,
-            output,
-            render_result,
-            state,
-        } => {
-            let parsed_args = input
-                .as_deref()
-                .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
-                .unwrap_or_else(|| serde_json::json!({}));
-            let elapsed_ms = app
-                .tool_started_at
-                .get(id)
-                .map(|started| started.elapsed().as_secs_f64() * 1_000.0);
-            if app.presenters.has_tool_presenter(name) {
-                let is_pending = matches!(state, ToolState::Pending);
-                let is_running = matches!(state, ToolState::Running);
-                let is_error = matches!(state, ToolState::Failed(_));
-                let error_message = match state {
-                    ToolState::Failed(msg) => Some(msg.as_str()),
-                    _ => None,
-                };
-                let duration_ms = render_result
-                    .as_ref()
-                    .and_then(|r| r.get("durationMs"))
-                    .and_then(serde_json::Value::as_f64)
-                    .or(elapsed_ms);
-                let preview_value = app
-                    .tool_edit_previews
-                    .get(id)
-                    .and_then(|entry| entry.preview.as_ref())
-                    .map(|res| match res {
-                        Ok(diff) => serde_json::json!({ "diff": diff }),
-                        Err(err) => serde_json::json!({ "error": err }),
-                    });
-                let preferences = app.ui_settings.presentation_preferences();
-                let pres_ctx = pi_plugin::ToolPresentationContext {
-                    tool_call_id: id,
-                    tool_name: name,
-                    args: &parsed_args,
-                    fallback_detail: detail.as_deref(),
-                    fallback_output: output.as_deref(),
-                    render_result: render_result.as_ref(),
-                    preview: preview_value.as_ref(),
-                    is_pending,
-                    is_running,
-                    is_error,
-                    error_message,
-                    duration_ms,
-                    cwd: &app.cwd,
-                    expanded: app.item_expanded(index),
-                    expand_hint: &expand_hint,
-                    width: width_usize,
-                    activities: &app.activities,
-                    preferences,
-                };
-                if let Some(doc) = app.presenters.present_tool(&pres_ctx) {
-                    return presentation::render_presentation(
-                        &doc,
-                        &presentation::PresentationRenderCtx {
-                            pad,
-                            width: width_usize,
-                            expand_hint: &expand_hint,
-                            code_indent,
-                            hyperlinks,
-                            mermaid_mode,
-                            show_images,
-                            animation_frame: app.animation_frame,
-                            preferences,
-                            theme,
-                        },
-                    );
-                }
-            }
-            let card = tool_renderers::render_tool_card_with_images(
-                tool_renderers::ToolRenderInput {
-                    name,
-                    args: &parsed_args,
-                    fallback_output: output.as_deref(),
-                    render_result: render_result.as_ref(),
-                    state,
-                    expanded: app.item_expanded(index),
-                    expand_key_hint: &expand_hint,
-                    output_pad: pad,
-                    max_width: Some(width),
+        TranscriptItem::Tool { .. } => {
+            let expanded = app.item_expanded(index);
+            if app.tui_registry.has_tool_widget_renderers()
+                && let Some(rendered) = super::ratatui_host::render_tool_via_registry(
+                    app,
+                    index,
+                    width_usize,
+                    expanded,
+                    false,
+                    appearance,
+                    markdown_appearance,
                     theme,
-                },
-                show_images,
-            );
-            RenderedTranscriptItem {
-                lines: card.lines,
-                background: card.background,
-                links: Vec::new(),
-                images: card.images,
+                )
+            {
+                return rendered;
             }
+            render_stock_tool_item(app, index, width_usize, expanded, false, theme)
         }
         TranscriptItem::Shell {
             command,
@@ -1994,182 +2157,66 @@ pub(in crate::tui) fn render_rich_transcript_item(
         TranscriptItem::CompactionSummary {
             tokens_before,
             summary,
-        } => {
-            if app.ui_settings.tidy_enabled && app.ui_settings.tidy.frame_messages {
-                render_tidy_summary_card(
-                    "compaction",
-                    &format!(
-                        "Compacted from {} tokens",
-                        format_with_commas(*tokens_before)
-                    ),
-                    &format!(
-                        "**Compacted from {} tokens**\n\n{summary}",
-                        format_with_commas(*tokens_before)
-                    ),
-                    app.item_expanded(index),
+        } => render_custom_box_card(
+            "[compaction]",
+            &format!(
+                "Compacted from {} tokens",
+                format_with_commas(*tokens_before)
+            ),
+            Some(&format!(
+                "**Compacted from {} tokens**\n\n{summary}",
+                format_with_commas(*tokens_before)
+            )),
+            app.item_expanded(index),
+            &expand_hint,
+            pad,
+            width_usize,
+            code_indent,
+            hyperlinks,
+            mermaid_mode,
+            show_images,
+            theme,
+        ),
+        TranscriptItem::BranchSummary { summary } => render_custom_box_card(
+            "[branch]",
+            "Branch summary",
+            Some(&format!("**Branch Summary**\n\n{summary}")),
+            app.item_expanded(index),
+            &expand_hint,
+            pad,
+            width_usize,
+            code_indent,
+            hyperlinks,
+            mermaid_mode,
+            show_images,
+            theme,
+        ),
+        TranscriptItem::SkillInvocation { name, content } => render_skill_box_card(
+            name,
+            content,
+            app.item_expanded(index),
+            &expand_hint,
+            pad,
+            width_usize,
+            code_indent,
+            hyperlinks,
+            show_images,
+            theme,
+        ),
+        TranscriptItem::Custom { message: true, .. } => {
+            if app.tui_registry.has_message_widget_renderers()
+                && let Some(rendered) = super::ratatui_host::render_message_via_registry(
                     app,
-                    &presentation::PresentationRenderCtx {
-                        pad,
-                        width: width_usize,
-                        expand_hint: &expand_hint,
-                        code_indent,
-                        hyperlinks,
-                        mermaid_mode,
-                        show_images,
-                        animation_frame: app.animation_frame,
-                        preferences: app.ui_settings.presentation_preferences(),
-                        theme,
-                    },
-                )
-            } else {
-                render_custom_box_card(
-                    "[compaction]",
-                    &format!(
-                        "Compacted from {} tokens",
-                        format_with_commas(*tokens_before)
-                    ),
-                    Some(&format!(
-                        "**Compacted from {} tokens**\n\n{summary}",
-                        format_with_commas(*tokens_before)
-                    )),
-                    app.item_expanded(index),
-                    &expand_hint,
-                    pad,
+                    index,
                     width_usize,
-                    code_indent,
-                    hyperlinks,
-                    mermaid_mode,
-                    show_images,
+                    appearance,
+                    markdown_appearance,
                     theme,
                 )
+            {
+                return rendered;
             }
-        }
-        TranscriptItem::BranchSummary { summary } => {
-            if app.ui_settings.tidy_enabled && app.ui_settings.tidy.frame_messages {
-                render_tidy_summary_card(
-                    "branch",
-                    "Branch summary",
-                    &format!("**Branch Summary**\n\n{summary}"),
-                    app.item_expanded(index),
-                    app,
-                    &presentation::PresentationRenderCtx {
-                        pad,
-                        width: width_usize,
-                        expand_hint: &expand_hint,
-                        code_indent,
-                        hyperlinks,
-                        mermaid_mode,
-                        show_images,
-                        animation_frame: app.animation_frame,
-                        preferences: app.ui_settings.presentation_preferences(),
-                        theme,
-                    },
-                )
-            } else {
-                render_custom_box_card(
-                    "[branch]",
-                    "Branch summary",
-                    Some(&format!("**Branch Summary**\n\n{summary}")),
-                    app.item_expanded(index),
-                    &expand_hint,
-                    pad,
-                    width_usize,
-                    code_indent,
-                    hyperlinks,
-                    mermaid_mode,
-                    show_images,
-                    theme,
-                )
-            }
-        }
-        TranscriptItem::SkillInvocation { name, content } => {
-            if app.ui_settings.tidy_enabled && app.ui_settings.tidy.frame_messages {
-                render_tidy_summary_card(
-                    "skill",
-                    name,
-                    content,
-                    app.item_expanded(index),
-                    app,
-                    &presentation::PresentationRenderCtx {
-                        pad,
-                        width: width_usize,
-                        expand_hint: &expand_hint,
-                        code_indent,
-                        hyperlinks,
-                        mermaid_mode,
-                        show_images,
-                        animation_frame: app.animation_frame,
-                        preferences: app.ui_settings.presentation_preferences(),
-                        theme,
-                    },
-                )
-            } else {
-                render_skill_box_card(
-                    name,
-                    content,
-                    app.item_expanded(index),
-                    &expand_hint,
-                    pad,
-                    width_usize,
-                    code_indent,
-                    hyperlinks,
-                    show_images,
-                    theme,
-                )
-            }
-        }
-        TranscriptItem::Custom {
-            entry,
-            fallback,
-            message: true,
-        } => {
-            let custom_type = entry
-                .get("customType")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("custom");
-            if app.presenters.has_message_presenter(custom_type) {
-                let preferences = app.ui_settings.presentation_preferences();
-                let pres_ctx = pi_plugin::MessagePresentationContext {
-                    custom_type,
-                    entry,
-                    fallback,
-                    expanded: app.item_expanded(index),
-                    expand_hint: &expand_hint,
-                    width: width_usize,
-                    activities: &app.activities,
-                    preferences,
-                };
-                if let Some(doc) = app.presenters.present_custom_message(&pres_ctx) {
-                    return presentation::render_presentation(
-                        &doc,
-                        &presentation::PresentationRenderCtx {
-                            pad,
-                            width: width_usize,
-                            expand_hint: &expand_hint,
-                            code_indent,
-                            hyperlinks,
-                            mermaid_mode,
-                            show_images,
-                            animation_frame: app.animation_frame,
-                            preferences,
-                            theme,
-                        },
-                    );
-                }
-            }
-            let body = fallback
-                .strip_prefix(&format!("[{custom_type}]\n"))
-                .unwrap_or(fallback);
-            render_always_open_custom_card(
-                &format!("[{custom_type}]"),
-                body,
-                pad,
-                width_usize,
-                code_indent,
-                hyperlinks,
-                show_images,
-                theme,
-            )
+            render_stock_custom_message_item(app, index, width_usize, theme)
         }
         TranscriptItem::Assistant {
             text,
@@ -2177,7 +2224,8 @@ pub(in crate::tui) fn render_rich_transcript_item(
             segments,
             streaming,
             error,
-        } => render_assistant_with_thinking(
+        } => render_assistant_with_thinking_impl(
+            Some((app, index, appearance, markdown_appearance)),
             text,
             thinking,
             segments,
@@ -2197,8 +2245,282 @@ pub(in crate::tui) fn render_rich_transcript_item(
     }
 }
 
+/// Stock tool renderer (presentation IR registry -> built-in card renderer), supporting both
+/// framed transcript items and unframed inline bodies.
+pub(in crate::tui) fn render_stock_tool_item(
+    app: &App,
+    index: usize,
+    width: usize,
+    expanded: bool,
+    unframed: bool,
+    theme: &theme::Theme,
+) -> RenderedTranscriptItem {
+    let Some(TranscriptItem::Tool {
+        id,
+        name,
+        detail,
+        input,
+        output,
+        render_result,
+        state,
+    }) = app.transcript.get(index)
+    else {
+        return RenderedTranscriptItem::plain(Vec::new(), None);
+    };
+    let pad = if unframed {
+        0
+    } else {
+        usize::from(app.ui_settings.output_pad)
+    };
+    let expand_hint = app.expand_key_hint();
+    let hyperlinks = super::terminal::supports_osc8_hyperlinks();
+    let code_indent = app.ui_settings.code_block_indent.as_str();
+    let mermaid_mode = app.ui_settings.mermaid_mode;
+    let show_images = app.ui_settings.show_images
+        && super::extensions::ExtensionSurface::image_protocol_supported();
+    let parsed_args = input
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    let elapsed_ms = app
+        .tool_started_at
+        .get(id)
+        .map(|started| started.elapsed().as_secs_f64() * 1_000.0);
+
+    if app.presenters.has_tool_presenter(name) {
+        let is_pending = matches!(state, ToolState::Pending);
+        let is_running = matches!(state, ToolState::Running);
+        let is_error = matches!(state, ToolState::Failed(_));
+        let error_message = match state {
+            ToolState::Failed(msg) => Some(msg.as_str()),
+            _ => None,
+        };
+        let duration_ms = render_result
+            .as_ref()
+            .and_then(|r| r.get("durationMs"))
+            .and_then(serde_json::Value::as_f64)
+            .or(elapsed_ms);
+        let preview_value = app
+            .tool_edit_previews
+            .get(id)
+            .and_then(|entry| entry.preview.as_ref())
+            .map(|res| match res {
+                Ok(diff) => serde_json::json!({ "diff": diff }),
+                Err(err) => serde_json::json!({ "error": err }),
+            });
+        let preferences = app.ui_settings.presentation_preferences();
+        let pres_ctx = pi_plugin::ToolPresentationContext {
+            tool_call_id: id,
+            tool_name: name,
+            args: &parsed_args,
+            fallback_detail: detail.as_deref(),
+            fallback_output: output.as_deref(),
+            render_result: render_result.as_ref(),
+            preview: preview_value.as_ref(),
+            is_pending,
+            is_running,
+            is_error,
+            error_message,
+            duration_ms,
+            cwd: &app.cwd,
+            expanded,
+            expand_hint: &expand_hint,
+            width,
+            activities: &app.activities,
+            preferences,
+        };
+        if let Some(mut doc) = app.presenters.present_tool(&pres_ctx) {
+            if unframed {
+                doc.frame = pi_plugin::FrameStyle::Plain;
+                doc.icon = None;
+            }
+            let mut rendered = presentation::render_presentation(
+                &doc,
+                &presentation::PresentationRenderCtx {
+                    pad,
+                    width: width.max(1),
+                    expand_hint: &expand_hint,
+                    code_indent,
+                    hyperlinks,
+                    mermaid_mode,
+                    show_images,
+                    animation_frame: app.animation_frame,
+                    preferences,
+                    theme,
+                },
+            );
+            if unframed {
+                let leading_blank = rendered
+                    .lines
+                    .iter()
+                    .take_while(|l| is_blank_line(l))
+                    .count();
+                rendered.lines = trim_blank_line_edges(rendered.lines);
+                if leading_blank > 0 {
+                    for link in &mut rendered.links {
+                        link.line = link.line.saturating_sub(leading_blank);
+                    }
+                    for img in &mut rendered.images {
+                        img.line = img.line.saturating_sub(leading_blank);
+                    }
+                    for spot in &mut rendered.tui_spots {
+                        spot.line = spot.line.saturating_sub(leading_blank);
+                    }
+                }
+                rendered.background = None;
+            }
+            return rendered;
+        }
+    }
+
+    let width_u16 = u16::try_from(width.max(1)).unwrap_or(u16::MAX);
+    let card = tool_renderers::render_tool_card_with_images(
+        tool_renderers::ToolRenderInput {
+            name,
+            args: &parsed_args,
+            fallback_output: output.as_deref(),
+            render_result: render_result.as_ref(),
+            state,
+            expanded,
+            expand_key_hint: &expand_hint,
+            output_pad: pad,
+            max_width: Some(width_u16),
+            theme,
+        },
+        show_images,
+    );
+    if unframed {
+        RenderedTranscriptItem {
+            lines: trim_blank_line_edges(card.lines),
+            background: None,
+            links: Vec::new(),
+            images: card.images,
+            tui_spots: Vec::new(),
+        }
+    } else {
+        RenderedTranscriptItem {
+            lines: card.lines,
+            background: card.background,
+            links: Vec::new(),
+            images: card.images,
+            tui_spots: Vec::new(),
+        }
+    }
+}
+
+/// Stock custom-message renderer (presentation IR registry -> built-in box card).
+pub(in crate::tui) fn render_stock_custom_message_item(
+    app: &App,
+    index: usize,
+    width: usize,
+    theme: &theme::Theme,
+) -> RenderedTranscriptItem {
+    let Some(TranscriptItem::Custom {
+        entry,
+        fallback,
+        message: true,
+    }) = app.transcript.get(index)
+    else {
+        return RenderedTranscriptItem::plain(Vec::new(), None);
+    };
+    let pad = usize::from(app.ui_settings.output_pad);
+    let expand_hint = app.expand_key_hint();
+    let hyperlinks = super::terminal::supports_osc8_hyperlinks();
+    let code_indent = app.ui_settings.code_block_indent.as_str();
+    let mermaid_mode = app.ui_settings.mermaid_mode;
+    let show_images = app.ui_settings.show_images
+        && super::extensions::ExtensionSurface::image_protocol_supported();
+    let custom_type = entry
+        .get("customType")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("custom");
+    if app.presenters.has_message_presenter(custom_type) {
+        let preferences = app.ui_settings.presentation_preferences();
+        let pres_ctx = pi_plugin::MessagePresentationContext {
+            custom_type,
+            entry,
+            fallback,
+            expanded: app.item_expanded(index),
+            expand_hint: &expand_hint,
+            width,
+            activities: &app.activities,
+            preferences,
+        };
+        if let Some(doc) = app.presenters.present_custom_message(&pres_ctx) {
+            return presentation::render_presentation(
+                &doc,
+                &presentation::PresentationRenderCtx {
+                    pad,
+                    width: width.max(1),
+                    expand_hint: &expand_hint,
+                    code_indent,
+                    hyperlinks,
+                    mermaid_mode,
+                    show_images,
+                    animation_frame: app.animation_frame,
+                    preferences,
+                    theme,
+                },
+            );
+        }
+    }
+    let body = fallback
+        .strip_prefix(&format!("[{custom_type}]\n"))
+        .unwrap_or(fallback);
+    render_always_open_custom_card(
+        &format!("[{custom_type}]"),
+        body,
+        pad,
+        width,
+        code_indent,
+        hyperlinks,
+        show_images,
+        theme,
+    )
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn render_assistant_with_thinking(
+    text: &str,
+    thinking: &str,
+    segments: &[super::transcript::AssistantSegment],
+    streaming: bool,
+    error: Option<&str>,
+    hide_thinking: bool,
+    hidden_thinking_label: &str,
+    pad: usize,
+    width: Option<usize>,
+    code_indent: &str,
+    hyperlinks: bool,
+    mermaid_mode: pi_settings::MermaidModeSetting,
+    show_images: bool,
+    theme: &theme::Theme,
+    animation_frame: usize,
+) -> RenderedTranscriptItem {
+    render_assistant_with_thinking_impl(
+        None,
+        text,
+        thinking,
+        segments,
+        streaming,
+        error,
+        hide_thinking,
+        hidden_thinking_label,
+        pad,
+        width,
+        code_indent,
+        hyperlinks,
+        mermaid_mode,
+        show_images,
+        theme,
+        animation_frame,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_assistant_with_thinking_impl(
+    app_ctx: Option<(&App, usize, TerminalAppearance, crate::markdown::Appearance)>,
     text: &str,
     thinking: &str,
     segments: &[super::transcript::AssistantSegment],
@@ -2240,6 +2562,7 @@ fn render_assistant_with_thinking(
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut links: Vec<crate::markdown::RenderedLink> = Vec::new();
     let mut images: Vec<crate::markdown::RenderedImage> = Vec::new();
+    let mut tui_spots: Vec<pi_plugin::ratatui::TuiSpot> = Vec::new();
 
     for segment in ordered {
         match segment {
@@ -2302,6 +2625,23 @@ fn render_assistant_with_thinking(
                     lines.push(Line::default());
                 }
                 let offset = lines.len();
+                let (tui_registry, tui_host, quantize_256, chip_prefix, hovered_spot) =
+                    if let Some((app, idx, appearance, md_app)) = app_ctx {
+                        let has_md = app.tui_registry.has_markdown_middleware();
+                        (
+                            has_md.then_some(app.tui_registry.as_ref()),
+                            has_md.then(|| {
+                                super::ratatui_host::CliTuiHost::new(
+                                    app, theme, appearance, md_app, None,
+                                )
+                            }),
+                            app.quantize_256,
+                            format!("msg:{idx}"),
+                            None,
+                        )
+                    } else {
+                        (None, None, false, "md".to_string(), None)
+                    };
                 let rendered = crate::markdown::render_with_options(
                     trimmed,
                     streaming,
@@ -2316,6 +2656,13 @@ fn render_assistant_with_thinking(
                         mermaid_mode,
                         allow_mermaid: true,
                         show_images,
+                        quantize_256,
+                        tui_registry,
+                        tui_host: tui_host
+                            .as_ref()
+                            .map(|h| h as &dyn pi_plugin::ratatui::TuiHost),
+                        chip_prefix: &chip_prefix,
+                        hovered_spot,
                         ..Default::default()
                     },
                 );
@@ -2326,6 +2673,10 @@ fn render_assistant_with_thinking(
                 for mut image in rendered.images {
                     image.line += offset;
                     images.push(image);
+                }
+                for mut spot in rendered.tui_spots {
+                    spot.line += offset;
+                    tui_spots.push(spot);
                 }
                 lines.extend(rendered.lines);
             }
@@ -2361,55 +2712,8 @@ fn render_assistant_with_thinking(
         background: None,
         links,
         images,
+        tui_spots,
     }
-}
-
-fn render_tidy_summary_card(
-    title: &str,
-    collapsed_summary: &str,
-    expanded_markdown: &str,
-    expanded: bool,
-    app: &App,
-    ctx: &presentation::PresentationRenderCtx<'_>,
-) -> RenderedTranscriptItem {
-    let border_color =
-        pi_plugin::StyleColor::slot("tidy.border.message", pi_plugin::SemanticColor::BorderMuted);
-    let frame = match app.ui_settings.tidy.style {
-        pi_settings::TidyStyleSetting::Rounded => pi_plugin::FrameStyle::Bordered {
-            title: Some(title.to_string()),
-            color: border_color,
-        },
-        pi_settings::TidyStyleSetting::Rail => pi_plugin::FrameStyle::Rail {
-            color: border_color,
-        },
-    };
-    let mut header_spans = vec![pi_plugin::ViewSpan::styled(
-        collapsed_summary.to_string(),
-        pi_plugin::ViewStyle::semantic(pi_plugin::SemanticColor::CustomMessageText),
-    )];
-    if !expanded {
-        header_spans.push(pi_plugin::ViewSpan::styled(
-            format!(" ({} to expand)", ctx.expand_hint),
-            pi_plugin::ViewStyle::semantic(pi_plugin::SemanticColor::Dim),
-        ));
-    }
-    let body = if expanded {
-        vec![pi_plugin::ViewBlock::Markdown {
-            text: expanded_markdown.to_string(),
-            max_lines: None,
-        }]
-    } else {
-        Vec::new()
-    };
-    let doc = pi_plugin::Presentation {
-        frame,
-        icon: None,
-        header: pi_plugin::ViewLine::new(header_spans),
-        body,
-        footer: None,
-        collapsible: true,
-    };
-    presentation::render_presentation(&doc, ctx)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2491,6 +2795,7 @@ fn render_custom_box_card(
         background: theme.bg_color(theme::BgToken::CustomMessageBg),
         links,
         images,
+        tui_spots: Vec::new(),
     }
 }
 
@@ -2575,6 +2880,7 @@ fn render_skill_box_card(
         background: theme.bg_color(theme::BgToken::CustomMessageBg),
         links,
         images,
+        tui_spots: Vec::new(),
     }
 }
 
@@ -2639,6 +2945,7 @@ fn render_always_open_custom_card(
         background: theme.bg_color(theme::BgToken::CustomMessageBg),
         links,
         images,
+        tui_spots: Vec::new(),
     }
 }
 
@@ -3001,13 +3308,40 @@ pub(in crate::tui) fn extension_surface_areas(
 
 fn extension_areas(root: Rect, app: &App) -> UiAreas {
     use pi_plugin::UiRegionPlacement as P;
+    use pi_plugin::ratatui::TuiRegionPlacement as RP;
     let ui = &app.extension_surface;
+    let max_region = root.height / 3;
     let editor = ui.height(P::Editor, root.height.saturating_sub(2));
-    let header = ui.height(P::Header, root.height / 3);
-    let above = ui.height(P::AboveEditor, root.height / 3);
-    let below = ui.height(P::BelowEditor, root.height / 3);
+    let ext_header = ui.height(P::Header, max_region);
+    let tui_header = super::ratatui_host::tui_regions_height(
+        app,
+        RP::Header,
+        root.width,
+        max_region.saturating_sub(ext_header),
+    );
+    let header = ext_header.saturating_add(tui_header);
+    let ext_above = ui.height(P::AboveEditor, max_region);
+    let tui_above = super::ratatui_host::tui_regions_height(
+        app,
+        RP::AboveEditor,
+        root.width,
+        max_region.saturating_sub(ext_above),
+    );
+    let above = ext_above.saturating_add(tui_above);
+    let ext_below = ui.height(P::BelowEditor, max_region);
+    let tui_below = super::ratatui_host::tui_regions_height(
+        app,
+        RP::BelowEditor,
+        root.width,
+        max_region.saturating_sub(ext_below),
+    );
+    let below = ext_below.saturating_add(tui_below);
+    let tui_footer =
+        super::ratatui_host::tui_regions_height(app, RP::Footer, root.width, max_region);
     let footer = if ui.has_custom_footer() {
-        ui.height(P::Footer, root.height / 3).max(1)
+        ui.height(P::Footer, max_region).max(1)
+    } else if tui_footer > 0 {
+        tui_footer
     } else {
         let ext_statuses = ui.extension_statuses();
         footer::footer_line_count(
@@ -3024,13 +3358,13 @@ fn extension_areas(root: Rect, app: &App) -> UiAreas {
             .saturating_sub(editor_pad.saturating_mul(2))
             .max(1);
         let max_editor_rows = ((f32::from(root.height) * 0.3).floor() as u16).max(5);
-        let (cursor_row, _) = input_cursor_position(&app.input.text(), content_width);
+        let cursor_row = app.input.visual_max_row(content_width);
         u16::try_from(cursor_row.saturating_add(1))
             .unwrap_or(max_editor_rows)
             .clamp(1, max_editor_rows)
             .saturating_add(2)
     };
-    let suggestions = suggestions_for_app(app);
+    let suggestions = cached_suggestions_for_app(app);
     let context = if editor == 0 {
         suggestions
             .len()
@@ -3082,30 +3416,104 @@ fn extension_areas(root: Rect, app: &App) -> UiAreas {
 }
 fn draw_extension_layout(frame: &mut ratatui::Frame<'_>, app: &App, palette: UiPalette) -> UiAreas {
     use pi_plugin::UiRegionPlacement as P;
+    use pi_plugin::ratatui::TuiRegionPlacement as RP;
     let mut areas = extension_areas(frame.area(), app);
     let ui = &app.extension_surface;
-    ui.draw_regions(frame, P::Header, areas.header);
+    // Shared Rect priority arbitration between JS ExtensionSurface and Rust TuiRegionWidget.
+    let ext_header_h = ui.height(P::Header, areas.header.height);
+    if ext_header_h > 0 {
+        ui.draw_regions(
+            frame,
+            P::Header,
+            Rect::new(
+                areas.header.x,
+                areas.header.y,
+                areas.header.width,
+                ext_header_h,
+            ),
+        );
+    }
+    if areas.header.height > ext_header_h {
+        let tui_rect = Rect::new(
+            areas.header.x,
+            areas.header.y.saturating_add(ext_header_h),
+            areas.header.width,
+            areas.header.height.saturating_sub(ext_header_h),
+        );
+        super::ratatui_host::draw_tui_regions(app, RP::Header, tui_rect, frame.buffer_mut());
+    }
     draw_transcript(frame, areas.transcript, app, areas.gutter, palette);
-    ui.draw_regions(frame, P::AboveEditor, areas.above_editor);
+    let ext_above_h = ui.height(P::AboveEditor, areas.above_editor.height);
+    if ext_above_h > 0 {
+        ui.draw_regions(
+            frame,
+            P::AboveEditor,
+            Rect::new(
+                areas.above_editor.x,
+                areas.above_editor.y,
+                areas.above_editor.width,
+                ext_above_h,
+            ),
+        );
+    }
+    if areas.above_editor.height > ext_above_h {
+        let tui_rect = Rect::new(
+            areas.above_editor.x,
+            areas.above_editor.y.saturating_add(ext_above_h),
+            areas.above_editor.width,
+            areas.above_editor.height.saturating_sub(ext_above_h),
+        );
+        super::ratatui_host::draw_tui_regions(app, RP::AboveEditor, tui_rect, frame.buffer_mut());
+    }
     draw_context_panel(
         frame,
         areas.context,
         app,
-        &suggestions_for_app(app),
+        &cached_suggestions_for_app(app),
         palette,
     );
     let composer_cursor = if ui.height(P::Editor, frame.area().height) > 0 {
         ui.draw_regions(frame, P::Editor, areas.composer);
         // Extension-provided editors (e.g. Starline CustomEditor) render through P::Editor rather
-        // than draw_composer_with_cursor; apply the same wide-CJK trailing-cell rewrite guard.
-        force_update_non_trailing_cells(frame.buffer_mut(), areas.composer);
+        // than draw_composer_with_cursor; apply the same wide-CJK trailing-cell rewrite guard
+        // only when double-width glyphs are present (or on the cleanup frame after deletion), so
+        // ASCII typing and idle frames keep full Ratatui buffer diffing.
+        let has_wide = buffer_area_has_wide_glyph(frame.buffer_mut(), areas.composer);
+        let prev_had_wide = app.composer_had_wide_glyphs.replace(has_wide);
+        if has_wide || prev_had_wide {
+            force_update_non_trailing_cells(frame.buffer_mut(), areas.composer);
+        }
         None
     } else {
         draw_composer_with_cursor(frame, areas.composer, app, palette)
     };
-    ui.draw_regions(frame, P::BelowEditor, areas.below_editor);
+    let ext_below_h = ui.height(P::BelowEditor, areas.below_editor.height);
+    if ext_below_h > 0 {
+        ui.draw_regions(
+            frame,
+            P::BelowEditor,
+            Rect::new(
+                areas.below_editor.x,
+                areas.below_editor.y,
+                areas.below_editor.width,
+                ext_below_h,
+            ),
+        );
+    }
+    if areas.below_editor.height > ext_below_h {
+        let tui_rect = Rect::new(
+            areas.below_editor.x,
+            areas.below_editor.y.saturating_add(ext_below_h),
+            areas.below_editor.width,
+            areas.below_editor.height.saturating_sub(ext_below_h),
+        );
+        super::ratatui_host::draw_tui_regions(app, RP::BelowEditor, tui_rect, frame.buffer_mut());
+    }
+    let has_tui_footer = !app.tui_registry.regions_for(RP::Footer).is_empty();
     if ui.has_custom_footer() {
         ui.draw_regions(frame, P::Footer, areas.footer);
+    } else if has_tui_footer {
+        super::ratatui_host::draw_tui_regions(app, RP::Footer, areas.footer, frame.buffer_mut());
     } else {
         draw_footer(frame, areas.footer, app, palette);
     }
