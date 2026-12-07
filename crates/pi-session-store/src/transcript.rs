@@ -5,7 +5,7 @@ use std::sync::Arc;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
-use crate::history::{CustomEntry, SessionEntry, SessionMutation, SessionRecord};
+use crate::{CustomEntry, SessionEntry, SessionMutation, SessionRecord};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -29,13 +29,13 @@ struct CustomMutation<'a> {
     seq: u64,
     #[serde(
         default,
-        deserialize_with = "crate::history::types::strict_optional::deserialize"
+        deserialize_with = "crate::types::strict_optional::deserialize"
     )]
     lane: Option<String>,
     id: String,
-    #[serde(deserialize_with = "crate::history::types::required_nullable::deserialize")]
+    #[serde(deserialize_with = "crate::types::required_nullable::deserialize")]
     parent_id: Option<String>,
-    #[serde(rename = "timestamp", with = "crate::history::types::iso_timestamp_ms")]
+    #[serde(rename = "timestamp", with = "crate::types::iso_timestamp_ms")]
     timestamp_ms: i64,
     custom_type: String,
     #[serde(borrow)]
@@ -50,7 +50,7 @@ pub(super) fn decode_custom_mutation(line: &[u8]) -> Result<SessionMutation, Str
     // RawValue scans JSON syntax without allocating the opaque payload tree.
     let data = if matches!(
         custom.custom_type.as_str(),
-        crate::history::ISOLATED_CONTEXT_TYPE | crate::history::ISOLATED_ORIGIN_TYPE
+        crate::ISOLATED_CONTEXT_TYPE | crate::ISOLATED_ORIGIN_TYPE
     ) {
         custom
             .data

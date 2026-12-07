@@ -2,19 +2,19 @@
 mod generation;
 mod observation;
 mod options;
-mod paths;
 mod replacement;
 mod runtime_scope;
 mod session;
 pub use generation::{
     AllocatedSessionTarget, NewSessionAllocationRequest, PreparedSessionGeneration,
-    SessionGenerationActivation, SessionGenerationFactory, SessionGenerationOverlay,
-    SessionGenerationRequest, SessionPersistenceSnapshot, default_allocate_new_session,
+    RepositorySessionFactory, SessionGenerationActivation, SessionGenerationFactory,
+    SessionGenerationOverlay, SessionGenerationRequest, SessionPersistenceSnapshot,
+    default_allocate_new_session,
 };
 pub use observation::{SessionObservation, SessionResetReason, SessionUpdate, SessionVersion};
 pub use options::{
-    CreateSessionOptions, OpenSessionOptions, SessionBackendFactory, SessionPersistenceConfig,
-    SessionSource,
+    CreateSessionOptions, IntoSessionLocator, OpenSessionOptions, SessionBackendFactory,
+    SessionBackendSpec, SessionPersistenceConfig, SessionSource,
 };
 pub use runtime_scope::LiveRuntimeScopeId;
 mod isolated;
@@ -22,7 +22,6 @@ pub use isolated::{IsolatedSessionObservation, IsolatedSessionUsageSnapshot};
 pub use replacement::AgentSessionReplacement;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -30,7 +29,6 @@ use std::task::{Context, Poll};
 
 use crate::SessionHeader;
 
-use self::paths::comparable_path;
 use crate::{AgentSessionInitialState, ForkPosition, SessionError, SessionStore};
 use isolated::IsolatedSessionRegistry;
 use pi_core::{AbortHandle, AbortSignal};
@@ -84,8 +82,8 @@ pub enum MultiSessionManagerError {
     Closed,
     #[error("session is not managed by this multi-session manager")]
     UnknownSession,
-    #[error("session path is already active: {0}")]
-    SessionAlreadyActive(PathBuf),
+    #[error("session is already active: {0}")]
+    SessionAlreadyActive(String),
     #[error("invalid isolated session request: {0}")]
     InvalidIsolatedRequest(String),
 }
@@ -95,10 +93,10 @@ enum SessionReplacementRequest {
         options: pi_plugin::NewSessionOptions,
     },
     Replace {
-        options: CreateSessionOptions,
+        options: Box<CreateSessionOptions>,
     },
     Resume {
-        path: PathBuf,
+        locator: String,
         store: Option<SessionStore>,
         publication: Option<Box<dyn pi_plugin::PreparedSessionSwitch>>,
     },
@@ -123,19 +121,20 @@ impl SessionReplacementRequest {
                 let allocated = manager
                     .factory
                     .allocate_new_session(NewSessionAllocationRequest {
+                        current_store: current.store(),
                         current_header: &header,
                         current_env: current.runtime().env(),
                         current_persistence: owner.slot.persistence_snapshot(),
                         requested_metadata: options.metadata.as_ref(),
                     })
                     .await?;
-                if let Some(path) = allocated.route_path() {
-                    manager.ensure_path_available(owner, path)?;
+                if let Some(key) = allocated.storage_key() {
+                    manager.ensure_storage_key_available(owner, key)?;
                 }
                 let parent_session_id = options
                     .parent_session
                     .as_deref()
-                    .map(|path| manager.resolve_parent_session_id(Path::new(path)))
+                    .map(|locator| manager.resolve_parent_session_id(locator))
                     .transpose()?;
                 Ok(ResolvedSessionTransition::New {
                     target: SessionTarget::Create {
@@ -148,17 +147,22 @@ impl SessionReplacementRequest {
                 })
             }
             Self::Replace { options } => {
-                let target = manager.create_target_from_options(Some(owner), options)?;
+                let target = manager.create_target_from_options(Some(owner), *options)?;
                 Ok(ResolvedSessionTransition::New { target })
             }
             Self::Resume {
-                path,
+                locator,
                 store,
                 publication,
             } => {
-                manager.ensure_path_available(owner, &path)?;
+                let storage_key = store
+                    .as_ref()
+                    .and_then(|store| store.storage_key().map(str::to_owned))
+                    .unwrap_or_else(|| manager.factory.normalize_storage_key(&locator));
+                manager.ensure_storage_key_available(owner, &storage_key)?;
                 Ok(ResolvedSessionTransition::Resume {
-                    path,
+                    locator,
+                    storage_key,
                     store,
                     publication,
                 })
@@ -322,7 +326,7 @@ impl MultiSessionManager {
             .await
     }
 
-    /// Opens a path or preloaded log, reusing its handle if it is already active.
+    /// Opens a storage locator or preloaded store, reusing its handle if it is already active.
     /// Options apply only when constructing a new handle.
     pub async fn open_session(
         &self,
@@ -330,7 +334,10 @@ impl MultiSessionManager {
         options: OpenSessionOptions,
     ) -> Result<PiSession, MultiSessionManagerError> {
         let target = match source.into() {
-            SessionSource::Path(path) => SessionTarget::open(path),
+            SessionSource::Locator(locator) => {
+                let storage_key = self.inner.factory.normalize_storage_key(&locator);
+                SessionTarget::open(locator, storage_key)
+            }
             SessionSource::Store(store) => SessionTarget::Reuse { store },
         };
         self.acquire(
@@ -476,16 +483,15 @@ impl MultiSessionManagerInner {
         initial_state: Option<AgentSessionInitialState>,
         initial_context: Option<crate::history::IsolatedContextSeed>,
     ) -> Result<PiSession, MultiSessionManagerError> {
-        if let Some(target_path) = target.route_path() {
-            let path = comparable_path(target_path);
-            if let Some(active) = self.session_at_path(&path) {
-                return match existing {
-                    ExistingSessionPolicy::Reuse => Ok(active),
-                    ExistingSessionPolicy::Reject => {
-                        Err(MultiSessionManagerError::SessionAlreadyActive(path))
-                    }
-                };
-            }
+        if let Some(target_key) = target.storage_key()
+            && let Some(active) = self.session_by_storage_key(target_key)
+        {
+            return match existing {
+                ExistingSessionPolicy::Reuse => Ok(active),
+                ExistingSessionPolicy::Reject => Err(
+                    MultiSessionManagerError::SessionAlreadyActive(target_key.to_string()),
+                ),
+            };
         }
         let runtime = SessionSlot::create_with_overlay_and_initial_state(
             Arc::clone(&self.factory),
@@ -624,15 +630,12 @@ impl MultiSessionManagerInner {
         }
     }
 
-    fn session_at_path(&self, path: &Path) -> Option<PiSession> {
+    fn session_by_storage_key(&self, key: &str) -> Option<PiSession> {
         self.sessions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .values()
-            .find(|session| {
-                let candidate = session.path();
-                !candidate.as_os_str().is_empty() && comparable_path(&candidate) == path
-            })
+            .find(|session| session.storage_key().as_deref() == Some(key))
             .cloned()
     }
 
@@ -651,9 +654,9 @@ impl MultiSessionManagerInner {
             )
             .map_err(SessionError::from)?;
         }
-        let parent_session_id = match (options.parent_session_id, options.parent_session) {
+        let parent_session_id = match (options.parent_session_id, options.parent_locator) {
             (Some(id), _) => Some(id),
-            (None, Some(path)) => Some(self.resolve_parent_session_id(&path)?),
+            (None, Some(locator)) => Some(self.resolve_parent_session_id(&locator)?),
             (None, None) => None,
         };
         let target = SessionTarget::Create {
@@ -664,21 +667,19 @@ impl MultiSessionManagerInner {
             session_id: options.session_id,
         };
         if let Some(owner) = owner
-            && let Some(path) = target.route_path()
+            && let Some(key) = target.storage_key()
         {
-            self.ensure_path_available(owner, path)?;
+            self.ensure_storage_key_available(owner, key)?;
         }
         Ok(target)
     }
 
-    fn resolve_parent_session_id(&self, path: &Path) -> Result<String, MultiSessionManagerError> {
-        if let Some(session) = self.session_at_path(&comparable_path(path)) {
+    fn resolve_parent_session_id(&self, locator: &str) -> Result<String, MultiSessionManagerError> {
+        let normalized = self.factory.normalize_storage_key(locator);
+        if let Some(session) = self.session_by_storage_key(&normalized) {
             return Ok(session.id());
         }
-        Ok(crate::SessionStore::read(path)
-            .map_err(SessionError::from)?
-            .header
-            .id)
+        Ok(self.factory.resolve_parent_session_id(locator)?)
     }
 
     fn ensure_managed(&self, session: &PiSession) -> Result<(), MultiSessionManagerError> {
@@ -690,25 +691,24 @@ impl MultiSessionManagerInner {
             .ok_or(MultiSessionManagerError::UnknownSession)
     }
 
-    fn ensure_path_available(
+    fn ensure_storage_key_available(
         &self,
         owner: &PiSession,
-        path: &Path,
+        key: &str,
     ) -> Result<(), MultiSessionManagerError> {
-        let path = comparable_path(path);
         let occupied = self
             .sessions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .values()
             .any(|session| {
-                let candidate = session.path();
                 session.registration_id != owner.registration_id
-                    && !candidate.as_os_str().is_empty()
-                    && comparable_path(&candidate) == path
+                    && session.storage_key().as_deref() == Some(key)
             });
         if occupied {
-            Err(MultiSessionManagerError::SessionAlreadyActive(path))
+            Err(MultiSessionManagerError::SessionAlreadyActive(
+                key.to_string(),
+            ))
         } else {
             Ok(())
         }

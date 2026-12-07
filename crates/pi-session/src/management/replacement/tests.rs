@@ -10,8 +10,9 @@ use pi_test_support::ScriptedProviderPlugin;
 
 use super::*;
 use crate::{
-    AgentSessionOptions, MultiSessionManager, MultiSessionManagerError, PluginError,
-    SessionGenerationActivation, SessionPluginContext,
+    AgentSessionOptions, InMemorySessionRepository, MultiSessionManager, MultiSessionManagerError,
+    PluginError, RepositorySessionFactory, SessionGenerationActivation, SessionPluginContext,
+    SessionRepository,
 };
 use pi_plugin::PluginContextError;
 
@@ -27,7 +28,8 @@ struct TestFactory {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct GenerationRequestSnapshot {
-    session_path: PathBuf,
+    storage_key: Option<String>,
+    session_file: Option<PathBuf>,
     reason: SessionStartReason,
     reload_model: Option<ModelSelection>,
     has_initial_state: bool,
@@ -146,6 +148,23 @@ struct BlockingResumeFactory {
     started: Arc<tokio::sync::Notify>,
 }
 
+struct VirtualFileBackend {
+    path: PathBuf,
+}
+
+impl crate::SessionJournalBackend for VirtualFileBackend {
+    fn append_mutations(
+        &mut self,
+        _mutations: &[crate::SessionMutation],
+    ) -> Result<(), crate::HistoryError> {
+        Ok(())
+    }
+
+    fn session_file(&self) -> Option<&Path> {
+        Some(&self.path)
+    }
+}
+
 struct PreparedSwitchProbe {
     path: PathBuf,
     store: SessionStore,
@@ -175,7 +194,11 @@ impl PreparedSwitchProbe {
         rolled_back: Arc<AtomicBool>,
         publication_error: Option<&'static str>,
     ) -> Self {
-        let store = SessionStore::open_handle(&path).unwrap();
+        let store = SessionStore::with_backend(
+            SessionHeader::new("prepared"),
+            Box::new(VirtualFileBackend { path: path.clone() }),
+        )
+        .unwrap();
         Self {
             path,
             store,
@@ -340,7 +363,8 @@ impl SessionGenerationFactory for TestFactory {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(GenerationRequestSnapshot {
-                session_path: request.session_path.clone(),
+                storage_key: request.storage_key.clone(),
+                session_file: request.session_file.clone(),
                 reason: request.reason,
                 reload_model: request.reload_model.clone(),
                 has_initial_state: request.initial_state.is_some(),
@@ -383,22 +407,24 @@ impl SessionGenerationFactory for TestFactory {
 
 #[tokio::test]
 async fn factory_receives_resolved_generation_context_without_owning_session_storage() {
-    let directory = tempfile::tempdir().unwrap();
-    let cwd = directory.path().join("project");
-    let path = directory.path().join("session.jsonl");
-    std::fs::create_dir_all(&cwd).unwrap();
+    let repo = InMemorySessionRepository::new();
+    let key = InMemorySessionRepository::storage_key_for("session");
     let factory = TestFactory::new();
-    let manager = MultiSessionManager::new(factory.clone());
+    let manager =
+        MultiSessionManager::new(RepositorySessionFactory::new(repo.clone(), factory.clone()));
     let session = manager
-        .create_session(pi_session::CreateSessionOptions::jsonl(&path))
+        .create_session(pi_session::CreateSessionOptions::backend_spec(
+            repo.create_backend_spec("session").unwrap(),
+        ))
         .await
         .unwrap();
 
-    assert_eq!(session.path(), path);
+    assert_eq!(session.storage_key().as_deref(), Some(key.as_str()));
     assert_eq!(
         factory.requests(),
         [GenerationRequestSnapshot {
-            session_path: path.clone(),
+            storage_key: Some(key.clone()),
+            session_file: None,
             reason: SessionStartReason::Startup,
             reload_model: None,
             has_initial_state: false,
@@ -407,11 +433,12 @@ async fn factory_receives_resolved_generation_context_without_owning_session_sto
 
     session.reload().await.unwrap();
 
-    assert_eq!(session.path(), path);
+    assert_eq!(session.storage_key().as_deref(), Some(key.as_str()));
     assert_eq!(
         factory.requests()[1],
         GenerationRequestSnapshot {
-            session_path: path,
+            storage_key: Some(key),
+            session_file: None,
             reason: SessionStartReason::Reload,
             reload_model: Some(ModelSelection::new("scripted", "test")),
             has_initial_state: false,
@@ -422,7 +449,7 @@ async fn factory_receives_resolved_generation_context_without_owning_session_sto
 
 #[tokio::test]
 async fn prepared_session_defers_external_state_until_activation() {
-    let directory = tempfile::tempdir().unwrap();
+    let repo = InMemorySessionRepository::new();
     let inner = TestFactory::new();
     let committed = Arc::new(AtomicBool::new(false));
     let rolled_back = Arc::new(AtomicBool::new(false));
@@ -438,7 +465,9 @@ async fn prepared_session_defers_external_state_until_activation() {
     let prepared = SessionSlot::prepare_session(
         &factory,
         SessionTarget::Create {
-            persistence: SessionPersistenceConfig::Jsonl(directory.path().join("session.jsonl")),
+            persistence: SessionPersistenceConfig::Backend(
+                repo.create_backend_spec("session").unwrap(),
+            ),
             metadata: None,
             wire_fields: BTreeMap::new(),
             parent_session_id: None,
@@ -476,7 +505,7 @@ async fn prepared_session_defers_external_state_until_activation() {
 
 #[tokio::test]
 async fn dropping_a_prepared_session_rolls_back_staged_external_state() {
-    let directory = tempfile::tempdir().unwrap();
+    let repo = InMemorySessionRepository::new();
     let inner = TestFactory::new();
     let committed = Arc::new(AtomicBool::new(false));
     let rolled_back = Arc::new(AtomicBool::new(false));
@@ -488,7 +517,9 @@ async fn dropping_a_prepared_session_rolls_back_staged_external_state() {
     let prepared = SessionSlot::prepare_session(
         &factory,
         SessionTarget::Create {
-            persistence: SessionPersistenceConfig::Jsonl(directory.path().join("session.jsonl")),
+            persistence: SessionPersistenceConfig::Backend(
+                repo.create_backend_spec("session").unwrap(),
+            ),
             metadata: None,
             wire_fields: BTreeMap::new(),
             parent_session_id: None,
@@ -513,8 +544,7 @@ async fn dropping_a_prepared_session_rolls_back_staged_external_state() {
 
 #[tokio::test]
 async fn transient_generation_overlay_is_rebuilt_across_reload_and_replacement() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("first.jsonl");
+    let repo = InMemorySessionRepository::new();
     let loads = Arc::new(AtomicUsize::new(0));
     let factory_loads = Arc::clone(&loads);
     let overlay = SessionGenerationOverlay::new().with_plugin(move || {
@@ -525,7 +555,9 @@ async fn transient_generation_overlay_is_rebuilt_across_reload_and_replacement()
     let session = manager
         .create_session(pi_session::CreateSessionOptions {
             generation_overlay: overlay,
-            ..pi_session::CreateSessionOptions::jsonl(&path)
+            ..pi_session::CreateSessionOptions::backend_spec(
+                repo.create_backend_spec("first").unwrap(),
+            )
         })
         .await
         .unwrap();
@@ -550,8 +582,8 @@ async fn transient_generation_overlay_is_rebuilt_across_reload_and_replacement()
     assert_eq!(loads.load(Ordering::Acquire), 2);
 
     session
-        .replace_session(pi_session::CreateSessionOptions::jsonl(
-            directory.path().join("second.jsonl"),
+        .replace_session(pi_session::CreateSessionOptions::backend_spec(
+            repo.create_backend_spec("second").unwrap(),
         ))
         .await
         .unwrap();
@@ -568,13 +600,16 @@ async fn transient_generation_overlay_is_rebuilt_across_reload_and_replacement()
 
 #[tokio::test]
 async fn new_and_resume_publish_only_after_ordered_lifecycle_transition() {
-    let directory = tempfile::tempdir().unwrap();
-    let first_path = directory.path().join("first.jsonl");
-    let second_path = directory.path().join("second.jsonl");
+    let repo = InMemorySessionRepository::new();
+    let first_key = InMemorySessionRepository::storage_key_for("first");
+    let second_key = InMemorySessionRepository::storage_key_for("second");
     let factory = TestFactory::new();
-    let manager = MultiSessionManager::new(factory.clone());
+    let manager =
+        MultiSessionManager::new(RepositorySessionFactory::new(repo.clone(), factory.clone()));
     let session = manager
-        .create_session(pi_session::CreateSessionOptions::jsonl(&first_path))
+        .create_session(pi_session::CreateSessionOptions::backend_spec(
+            repo.create_backend_spec("first").unwrap(),
+        ))
         .await
         .unwrap();
     let mut changes = session.subscribe();
@@ -582,7 +617,9 @@ async fn new_and_resume_publish_only_after_ordered_lifecycle_transition() {
     first.store().materialize().unwrap();
 
     let outcome = session
-        .replace_session(pi_session::CreateSessionOptions::jsonl(&second_path))
+        .replace_session(pi_session::CreateSessionOptions::backend_spec(
+            repo.create_backend_spec("second").unwrap(),
+        ))
         .await
         .unwrap();
 
@@ -595,7 +632,7 @@ async fn new_and_resume_publish_only_after_ordered_lifecycle_transition() {
         first.set_name(Some("stale".to_string())).await,
         Err(SessionError::Closed)
     ));
-    assert_eq!(second.store().path(), second_path);
+    assert_eq!(second.store().storage_key(), Some(second_key.as_str()));
     assert_eq!(
         factory.events(),
         vec![
@@ -608,10 +645,10 @@ async fn new_and_resume_publish_only_after_ordered_lifecycle_transition() {
         ]
     );
 
-    let outcome = session.resume_session(&first_path).await.unwrap();
+    let outcome = session.resume_session(&first_key).await.unwrap();
 
     assert_eq!(outcome, AgentSessionReplacement::Replaced);
-    assert_eq!(session.path(), first_path);
+    assert_eq!(session.storage_key().as_deref(), Some(first_key.as_str()));
     assert_eq!(
         &factory.events()[6..],
         [
@@ -626,49 +663,59 @@ async fn new_and_resume_publish_only_after_ordered_lifecycle_transition() {
 
 #[tokio::test]
 async fn current_resume_uses_the_selected_source_directly() {
-    let root = tempfile::tempdir().unwrap();
-    let managed = root.path().join("managed");
-    let selected = root.path().join("selected");
-    std::fs::create_dir_all(&managed).unwrap();
-    std::fs::create_dir_all(&selected).unwrap();
-    let source = selected.join("native.jsonl");
-    let source_store = SessionStore::create(&source, SessionHeader::new("native-resume")).unwrap();
+    let repo = InMemorySessionRepository::new();
+    let source_store = repo
+        .create_store(SessionHeader::new("native-resume"))
+        .unwrap();
+    let source_key = source_store.storage_key().unwrap().to_owned();
     source_store
         .append_message(Message::User(UserMessage::text("native", 1)))
         .unwrap();
     drop(source_store);
     let factory = TestFactory::new();
-    let manager = MultiSessionManager::new(factory.clone());
+    let manager =
+        MultiSessionManager::new(RepositorySessionFactory::new(repo.clone(), factory.clone()));
     let session = manager
-        .create_session(pi_session::CreateSessionOptions::jsonl(
-            managed.join("current.jsonl"),
+        .create_session(pi_session::CreateSessionOptions::backend_spec(
+            repo.create_backend_spec("current").unwrap(),
         ))
         .await
         .unwrap();
 
-    let outcome = session.resume_session(&source).await.unwrap();
+    let outcome = session.resume_session(&source_key).await.unwrap();
 
     assert_eq!(outcome, AgentSessionReplacement::Replaced);
-    assert_eq!(session.path(), source);
-    assert_eq!(factory.requests()[1].session_path, source);
+    assert_eq!(session.storage_key().as_deref(), Some(source_key.as_str()));
+    assert_eq!(
+        factory.requests()[1].storage_key.as_deref(),
+        Some(source_key.as_str())
+    );
     manager.shutdown().await.unwrap();
 }
 
 #[tokio::test]
 async fn new_session_resolves_an_unsaved_parent_path_to_its_id() {
-    let directory = tempfile::tempdir().unwrap();
-    let parent_path = directory.path().join("parent.jsonl");
-    let child_path = directory.path().join("child.jsonl");
-    let manager = MultiSessionManager::new(TestFactory::new());
+    let repo = InMemorySessionRepository::new();
+    let parent_key = InMemorySessionRepository::storage_key_for("parent");
+    let child_key = InMemorySessionRepository::storage_key_for("child");
+    let manager = MultiSessionManager::new(RepositorySessionFactory::new(
+        repo.clone(),
+        TestFactory::new(),
+    ));
     let session = manager
-        .create_session(pi_session::CreateSessionOptions::jsonl(&parent_path))
+        .create_session(pi_session::CreateSessionOptions::backend_spec(
+            repo.create_backend_spec("parent").unwrap(),
+        ))
         .await
         .unwrap();
     let parent_id = session.id();
 
     session
         .replace_session(
-            pi_session::CreateSessionOptions::jsonl(&child_path).parent_session(&parent_path),
+            pi_session::CreateSessionOptions::backend_spec(
+                repo.create_backend_spec("child").unwrap(),
+            )
+            .parent_locator(&parent_key),
         )
         .await
         .unwrap();
@@ -678,11 +725,11 @@ async fn new_session_resolves_an_unsaved_parent_path_to_its_id() {
         session.current().store().header().parent_session_id,
         Some(parent_id.clone())
     );
-    assert!(!parent_path.exists());
-    assert!(!child_path.exists());
+    assert!(repo.read_document(&parent_key).is_err());
+    assert!(repo.read_document(&child_key).is_err());
     session.current().store().materialize().unwrap();
     assert_eq!(
-        SessionStore::read(&child_path)
+        repo.read_document(&child_key)
             .unwrap()
             .header
             .parent_session_id,
@@ -693,23 +740,30 @@ async fn new_session_resolves_an_unsaved_parent_path_to_its_id() {
 
 #[tokio::test]
 async fn new_session_reads_a_saved_parent_id_without_rewriting_its_file() {
-    let directory = tempfile::tempdir().unwrap();
-    let parent_path = directory.path().join("parent.jsonl");
-    let header = SessionHeader::new("saved-parent-id");
-    let original = serde_json::to_string(&header).unwrap();
-    std::fs::write(&parent_path, &original).unwrap();
-    let manager = MultiSessionManager::new(TestFactory::new());
+    let repo = InMemorySessionRepository::new();
+    let parent_store = repo
+        .create_store(SessionHeader::new("saved-parent-id"))
+        .unwrap();
+    let parent_key = parent_store.storage_key().unwrap().to_owned();
+    let original = parent_store.encode_jsonl().unwrap();
+    drop(parent_store);
+    let manager = MultiSessionManager::new(RepositorySessionFactory::new(
+        repo.clone(),
+        TestFactory::new(),
+    ));
     let session = manager
-        .create_session(pi_session::CreateSessionOptions::jsonl(
-            directory.path().join("initial.jsonl"),
+        .create_session(pi_session::CreateSessionOptions::backend_spec(
+            repo.create_backend_spec("initial").unwrap(),
         ))
         .await
         .unwrap();
 
     session
         .replace_session(
-            pi_session::CreateSessionOptions::jsonl(directory.path().join("child.jsonl"))
-                .parent_session(&parent_path),
+            pi_session::CreateSessionOptions::backend_spec(
+                repo.create_backend_spec("child").unwrap(),
+            )
+            .parent_locator(&parent_key),
         )
         .await
         .unwrap();
@@ -723,19 +777,23 @@ async fn new_session_reads_a_saved_parent_id_without_rewriting_its_file() {
             .as_deref(),
         Some("saved-parent-id")
     );
-    assert_eq!(std::fs::read_to_string(&parent_path).unwrap(), original);
+    assert_eq!(
+        repo.open(&parent_key).unwrap().encode_jsonl().unwrap(),
+        original
+    );
     manager.shutdown().await.unwrap();
 }
 
 #[tokio::test]
 async fn new_session_rejects_an_unknown_parent_without_replacing_the_current_session() {
-    let directory = tempfile::tempdir().unwrap();
-    let child_path = directory.path().join("child.jsonl");
+    let repo = InMemorySessionRepository::new();
+    let child_key = InMemorySessionRepository::storage_key_for("child");
     let factory = TestFactory::new();
-    let manager = MultiSessionManager::new(factory.clone());
+    let manager =
+        MultiSessionManager::new(RepositorySessionFactory::new(repo.clone(), factory.clone()));
     let session = manager
-        .create_session(pi_session::CreateSessionOptions::jsonl(
-            directory.path().join("initial.jsonl"),
+        .create_session(pi_session::CreateSessionOptions::backend_spec(
+            repo.create_backend_spec("initial").unwrap(),
         ))
         .await
         .unwrap();
@@ -744,8 +802,10 @@ async fn new_session_rejects_an_unknown_parent_without_replacing_the_current_ses
     assert!(
         session
             .replace_session(
-                pi_session::CreateSessionOptions::jsonl(&child_path)
-                    .parent_session(directory.path().join("missing.jsonl")),
+                pi_session::CreateSessionOptions::backend_spec(
+                    repo.create_backend_spec("child").unwrap(),
+                )
+                .parent_locator(InMemorySessionRepository::storage_key_for("missing")),
             )
             .await
             .is_err()
@@ -753,19 +813,21 @@ async fn new_session_rejects_an_unknown_parent_without_replacing_the_current_ses
 
     assert!(Arc::ptr_eq(&current, &session.current()));
     assert!(!current.is_closed());
-    assert!(!child_path.exists());
+    assert!(repo.read_document(&child_key).is_err());
     assert_eq!(factory.prepare_count.load(Ordering::Acquire), 1);
     manager.shutdown().await.unwrap();
 }
 
 #[tokio::test]
 async fn fork_copies_the_selected_branch_and_replaces_with_fork_lifecycle() {
-    let directory = tempfile::tempdir().unwrap();
-    let first_path = directory.path().join("first.jsonl");
+    let repo = InMemorySessionRepository::new();
+    let first_key = InMemorySessionRepository::storage_key_for("first");
     let factory = TestFactory::new();
     let manager = MultiSessionManager::new(factory.clone());
     let session = manager
-        .create_session(pi_session::CreateSessionOptions::jsonl(&first_path))
+        .create_session(pi_session::CreateSessionOptions::backend_spec(
+            repo.create_backend_spec("first").unwrap(),
+        ))
         .await
         .unwrap();
     let first = session.current();
@@ -783,7 +845,8 @@ async fn fork_copies_the_selected_branch_and_replaces_with_fork_lifecycle() {
     assert_eq!(outcome, AgentSessionReplacement::Replaced);
     assert!(first.is_closed());
     let fork = session.current();
-    assert_ne!(fork.store().path(), first_path);
+    assert!(fork.store().storage_key().is_some());
+    assert_ne!(fork.store().storage_key(), Some(first_key.as_str()));
     assert_eq!(
         fork.store().header().parent_session_id.as_deref(),
         Some(first.store().header().id.as_str())
@@ -798,20 +861,21 @@ async fn fork_copies_the_selected_branch_and_replaces_with_fork_lifecycle() {
 
 #[tokio::test]
 async fn cancelled_switch_does_not_prepare_or_replace() {
-    let directory = tempfile::tempdir().unwrap();
-    let first_path = directory.path().join("first.jsonl");
+    let repo = InMemorySessionRepository::new();
     let factory = TestFactory::new();
     let manager = MultiSessionManager::new(factory.clone());
     let session = manager
-        .create_session(pi_session::CreateSessionOptions::jsonl(&first_path))
+        .create_session(pi_session::CreateSessionOptions::backend_spec(
+            repo.create_backend_spec("first").unwrap(),
+        ))
         .await
         .unwrap();
     let first = session.current();
     factory.cancel_switch.store(true, Ordering::Release);
 
     let outcome = session
-        .replace_session(pi_session::CreateSessionOptions::jsonl(
-            directory.path().join("second.jsonl"),
+        .replace_session(pi_session::CreateSessionOptions::backend_spec(
+            repo.create_backend_spec("second").unwrap(),
         ))
         .await
         .unwrap();
@@ -828,20 +892,21 @@ async fn cancelled_switch_does_not_prepare_or_replace() {
 
 #[tokio::test]
 async fn preparation_failure_keeps_current_session_active() {
-    let directory = tempfile::tempdir().unwrap();
-    let first_path = directory.path().join("first.jsonl");
+    let repo = InMemorySessionRepository::new();
     let factory = TestFactory::new();
     let manager = MultiSessionManager::new(factory.clone());
     let session = manager
-        .create_session(pi_session::CreateSessionOptions::jsonl(&first_path))
+        .create_session(pi_session::CreateSessionOptions::backend_spec(
+            repo.create_backend_spec("first").unwrap(),
+        ))
         .await
         .unwrap();
     let first = session.current();
     factory.fail_prepare.store(true, Ordering::Release);
 
     let error = session
-        .replace_session(pi_session::CreateSessionOptions::jsonl(
-            directory.path().join("second.jsonl"),
+        .replace_session(pi_session::CreateSessionOptions::backend_spec(
+            repo.create_backend_spec("second").unwrap(),
         ))
         .await
         .unwrap_err();
@@ -868,14 +933,14 @@ async fn preparation_failure_keeps_current_session_active() {
 
 #[tokio::test]
 async fn prepared_resume_rolls_back_publication_on_preparation_failure() {
-    let directory = tempfile::tempdir().unwrap();
-    let first_path = directory.path().join("first.jsonl");
-    let prepared_path = directory.path().join("prepared.jsonl");
-    SessionStore::create(&prepared_path, SessionHeader::new("prepared")).unwrap();
+    let repo = InMemorySessionRepository::new();
+    let prepared_path = PathBuf::from("virtual/prepared.jsonl");
     let factory = TestFactory::new();
     let manager = MultiSessionManager::new(factory.clone());
     let session = manager
-        .create_session(pi_session::CreateSessionOptions::jsonl(&first_path))
+        .create_session(pi_session::CreateSessionOptions::backend_spec(
+            repo.create_backend_spec("first").unwrap(),
+        ))
         .await
         .unwrap();
     let current = session.current();
@@ -903,10 +968,8 @@ async fn prepared_resume_rolls_back_publication_on_preparation_failure() {
 
 #[tokio::test]
 async fn prepared_resume_validation_failure_aborts_before_publication() {
-    let directory = tempfile::tempdir().unwrap();
-    let first_path = directory.path().join("first.jsonl");
-    let prepared_path = directory.path().join("prepared.jsonl");
-    SessionStore::create(&prepared_path, SessionHeader::new("prepared")).unwrap();
+    let repo = InMemorySessionRepository::new();
+    let prepared_path = PathBuf::from("virtual/prepared.jsonl");
     let inner = TestFactory::new();
     let generation_committed = Arc::new(AtomicBool::new(false));
     let generation_rolled_back = Arc::new(AtomicBool::new(false));
@@ -916,7 +979,9 @@ async fn prepared_resume_validation_failure_aborts_before_publication() {
         rolled_back: Arc::clone(&generation_rolled_back),
     });
     let session = manager
-        .create_session(pi_session::CreateSessionOptions::jsonl(&first_path))
+        .create_session(pi_session::CreateSessionOptions::backend_spec(
+            repo.create_backend_spec("first").unwrap(),
+        ))
         .await
         .unwrap();
     let current = session.current();
@@ -959,17 +1024,16 @@ async fn prepared_resume_validation_failure_aborts_before_publication() {
 
 #[tokio::test]
 async fn close_cancels_prepared_resume_and_rolls_back_publication() {
-    let directory = tempfile::tempdir().unwrap();
-    let prepared_path = directory.path().join("prepared.jsonl");
-    SessionStore::create(&prepared_path, SessionHeader::new("prepared")).unwrap();
+    let repo = InMemorySessionRepository::new();
+    let prepared_path = PathBuf::from("virtual/prepared.jsonl");
     let started = Arc::new(tokio::sync::Notify::new());
     let manager = MultiSessionManager::new(BlockingResumeFactory {
         inner: TestFactory::new(),
         started: Arc::clone(&started),
     });
     let session = manager
-        .create_session(pi_session::CreateSessionOptions::jsonl(
-            directory.path().join("first.jsonl"),
+        .create_session(pi_session::CreateSessionOptions::backend_spec(
+            repo.create_backend_spec("first").unwrap(),
         ))
         .await
         .unwrap();
@@ -1013,12 +1077,13 @@ async fn close_cancels_prepared_resume_and_rolls_back_publication() {
 
 #[tokio::test]
 async fn session_plugin_load_failure_keeps_whole_generation_active() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("session.jsonl");
+    let repo = InMemorySessionRepository::new();
     let factory = TestFactory::new();
     let manager = MultiSessionManager::new(factory.clone());
     let session = manager
-        .create_session(pi_session::CreateSessionOptions::jsonl(&path))
+        .create_session(pi_session::CreateSessionOptions::backend_spec(
+            repo.create_backend_spec("session").unwrap(),
+        ))
         .await
         .unwrap();
     let current = session.current();
@@ -1044,7 +1109,7 @@ async fn session_plugin_load_failure_keeps_whole_generation_active() {
 
 #[tokio::test]
 async fn close_session_cancels_an_unpublished_reload_without_closing_the_manager() {
-    let directory = tempfile::tempdir().unwrap();
+    let repo = InMemorySessionRepository::new();
     let started = Arc::new(tokio::sync::Notify::new());
     let dropped = Arc::new(AtomicBool::new(false));
     let factory = BlockingReloadFactory {
@@ -1054,8 +1119,8 @@ async fn close_session_cancels_an_unpublished_reload_without_closing_the_manager
     };
     let manager = MultiSessionManager::new(factory);
     let session = manager
-        .create_session(pi_session::CreateSessionOptions::jsonl(
-            directory.path().join("first.jsonl"),
+        .create_session(pi_session::CreateSessionOptions::backend_spec(
+            repo.create_backend_spec("first").unwrap(),
         ))
         .await
         .unwrap();
@@ -1094,8 +1159,8 @@ async fn close_session_cancels_an_unpublished_reload_without_closing_the_manager
     assert!(manager.sessions().is_empty());
 
     let second = manager
-        .create_session(pi_session::CreateSessionOptions::jsonl(
-            directory.path().join("second.jsonl"),
+        .create_session(pi_session::CreateSessionOptions::backend_spec(
+            repo.create_backend_spec("second").unwrap(),
         ))
         .await
         .expect("per-session close must leave the manager open");
@@ -1104,7 +1169,7 @@ async fn close_session_cancels_an_unpublished_reload_without_closing_the_manager
 
 #[tokio::test]
 async fn owner_close_cancels_unpublished_descendant_reload_before_lifecycle_gate() {
-    let directory = tempfile::tempdir().unwrap();
+    let repo = InMemorySessionRepository::new();
     let started = Arc::new(tokio::sync::Notify::new());
     let dropped = Arc::new(AtomicBool::new(false));
     let factory = BlockingReloadFactory {
@@ -1114,20 +1179,20 @@ async fn owner_close_cancels_unpublished_descendant_reload_before_lifecycle_gate
     };
     let manager = MultiSessionManager::new(factory);
     let owner = manager
-        .create_session(pi_session::CreateSessionOptions::jsonl(
-            directory.path().join("owner.jsonl"),
+        .create_session(pi_session::CreateSessionOptions::backend_spec(
+            repo.create_backend_spec("owner").unwrap(),
         ))
         .await
         .unwrap();
     let child = manager
-        .create_session(pi_session::CreateSessionOptions::jsonl(
-            directory.path().join("child.jsonl"),
+        .create_session(pi_session::CreateSessionOptions::backend_spec(
+            repo.create_backend_spec("child").unwrap(),
         ))
         .await
         .unwrap();
     let grandchild = manager
-        .create_session(pi_session::CreateSessionOptions::jsonl(
-            directory.path().join("grandchild.jsonl"),
+        .create_session(pi_session::CreateSessionOptions::backend_spec(
+            repo.create_backend_spec("grandchild").unwrap(),
         ))
         .await
         .unwrap();
@@ -1165,8 +1230,8 @@ async fn owner_close_cancels_unpublished_descendant_reload_before_lifecycle_gate
     assert!(manager.sessions().is_empty());
 
     let sibling = manager
-        .create_session(pi_session::CreateSessionOptions::jsonl(
-            directory.path().join("sibling.jsonl"),
+        .create_session(pi_session::CreateSessionOptions::backend_spec(
+            repo.create_backend_spec("sibling").unwrap(),
         ))
         .await
         .expect("tree close must leave the manager open");
@@ -1175,7 +1240,7 @@ async fn owner_close_cancels_unpublished_descendant_reload_before_lifecycle_gate
 
 #[tokio::test]
 async fn manager_shutdown_cancels_an_unpublished_reload_before_waiting_for_the_lifecycle_gate() {
-    let directory = tempfile::tempdir().unwrap();
+    let repo = InMemorySessionRepository::new();
     let started = Arc::new(tokio::sync::Notify::new());
     let dropped = Arc::new(AtomicBool::new(false));
     let factory = BlockingReloadFactory {
@@ -1185,8 +1250,8 @@ async fn manager_shutdown_cancels_an_unpublished_reload_before_waiting_for_the_l
     };
     let manager = MultiSessionManager::new(factory);
     let session = manager
-        .create_session(pi_session::CreateSessionOptions::jsonl(
-            directory.path().join("session.jsonl"),
+        .create_session(pi_session::CreateSessionOptions::backend_spec(
+            repo.create_backend_spec("session").unwrap(),
         ))
         .await
         .unwrap();
@@ -1212,22 +1277,24 @@ async fn manager_shutdown_cancels_an_unpublished_reload_before_waiting_for_the_l
 
 #[tokio::test]
 async fn reload_rebuilds_the_whole_session_and_manager_shutdown_is_idempotent() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("session.jsonl");
+    let repo = InMemorySessionRepository::new();
+    let key = InMemorySessionRepository::storage_key_for("session");
     let factory = TestFactory::new();
     let manager = MultiSessionManager::new(factory.clone());
     let session = manager
-        .create_session(pi_session::CreateSessionOptions::jsonl(&path))
+        .create_session(pi_session::CreateSessionOptions::backend_spec(
+            repo.create_backend_spec("session").unwrap(),
+        ))
         .await
         .unwrap();
     let first = session.current();
-    assert!(!path.exists());
+    assert!(repo.read_document(&key).is_err());
 
     session.reload().await.unwrap();
 
     assert!(!Arc::ptr_eq(&first, &session.current()));
-    assert_eq!(session.path(), path);
-    assert!(!path.exists());
+    assert_eq!(session.storage_key().as_deref(), Some(key.as_str()));
+    assert!(repo.read_document(&key).is_err());
     assert!(!session.current().store().is_materialized());
     assert_eq!(
         factory.events(),

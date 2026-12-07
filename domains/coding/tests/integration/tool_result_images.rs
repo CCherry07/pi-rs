@@ -163,7 +163,7 @@ impl Fixture {
         config.trust_override = Some(false);
         let pi = Pi::builder(config).build().unwrap();
         let mut options = pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-            pi_session::CreateSessionOptions::jsonl(agent_dir.join("tool-result-images.jsonl")),
+            pi_coding::jsonl_session_options(agent_dir.join("tool-result-images.jsonl")),
             &cwd,
         )
         .unwrap();
@@ -335,7 +335,9 @@ async fn product_normalizes_after_overlay_with_current_model_profile_before_hist
         assert!(second.contains("original 240x60"));
         assert!(!second.contains(&original_base64));
     }
-    let history = std::fs::read_to_string(fixture.session.current().history().path()).unwrap();
+    let history =
+        std::fs::read_to_string(fixture.session.current().history().session_file().unwrap())
+            .unwrap();
     assert!(history.contains(&resized.data));
     assert!(history.contains("original 240x60"));
     assert!(!history.contains(&original_base64));

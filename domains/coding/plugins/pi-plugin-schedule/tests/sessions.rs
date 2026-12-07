@@ -12,8 +12,9 @@ use pi_plugin::{PluginContext, PresentationMode};
 use pi_plugin_schedule::{ScheduleOptions, SchedulePlugin};
 use pi_runtime::PiRuntime;
 use pi_session::{
-    AgentSessionOptions, MultiSessionManager, PiPluginContext, PiSession, PluginContextBinding,
-    PreparedSessionGeneration, SessionError, SessionGenerationFactory, SessionGenerationRequest,
+    AgentSessionOptions, InMemorySessionRepository, MultiSessionManager, PiPluginContext,
+    PiSession, PluginContextBinding, PreparedSessionGeneration, SessionError,
+    SessionGenerationFactory, SessionGenerationRequest, SessionRepository,
 };
 use pi_test_support::{ScriptedProvider, ScriptedProviderPlugin, ScriptedTurn, raw_json_value};
 use pi_workspace::{CreateSessionOptionsWorkspaceExt, WorkspaceSpec, workspace_environment};
@@ -130,6 +131,16 @@ async fn create(root: &PiSession, extras: Value) {
         .unwrap();
 }
 
+fn deferred_options(cwd: &Path) -> pi_session::CreateSessionOptions {
+    let repo = InMemorySessionRepository::new();
+    let spec = repo
+        .create_backend_spec(&format!("schedule-{}", uuid::Uuid::now_v7()))
+        .expect("in-memory session backend spec");
+    pi_session::CreateSessionOptions::backend_spec(spec)
+        .with_cwd(cwd)
+        .unwrap()
+}
+
 #[tokio::test]
 async fn tool_creation_and_provider_failure_are_recorded() {
     let directory = tempfile::tempdir().unwrap();
@@ -147,11 +158,7 @@ async fn tool_creation_and_provider_failure_are_recorded() {
     )]);
     let manager = MultiSessionManager::new(factory);
     let root = manager
-        .create_session(
-            pi_session::CreateSessionOptions::jsonl(directory.path().join("parent.jsonl"))
-                .with_cwd(directory.path())
-                .unwrap(),
-        )
+        .create_session(deferred_options(directory.path()))
         .await
         .unwrap();
     root.current().prompt("Schedule a check").await.unwrap();
@@ -177,11 +184,7 @@ async fn due_jobs_wait_for_foreground_work_to_settle() {
     let providers = factory.providers.clone();
     let manager = MultiSessionManager::new(factory);
     let root = manager
-        .create_session(
-            pi_session::CreateSessionOptions::jsonl(directory.path().join("parent.jsonl"))
-                .with_cwd(directory.path())
-                .unwrap(),
-        )
+        .create_session(deferred_options(directory.path()))
         .await
         .unwrap();
     create(&root, json!({})).await;
@@ -206,19 +209,11 @@ async fn scheduled_work_uses_fresh_session_and_never_reaches_parent_or_recurses(
     let providers = factory.providers.clone();
     let manager = MultiSessionManager::new(factory);
     let root = manager
-        .create_session(
-            pi_session::CreateSessionOptions::jsonl(directory.path().join("parent.jsonl"))
-                .with_cwd(directory.path())
-                .unwrap(),
-        )
+        .create_session(deferred_options(directory.path()))
         .await
         .unwrap();
     let other = manager
-        .create_session(
-            pi_session::CreateSessionOptions::jsonl(directory.path().join("other.jsonl"))
-                .with_cwd(directory.path())
-                .unwrap(),
-        )
+        .create_session(deferred_options(directory.path()))
         .await
         .unwrap();
     create(&root, json!({})).await;
@@ -258,11 +253,7 @@ async fn successful_reload_cancels_active_work_and_does_not_replay_once() {
     let providers = factory.providers.clone();
     let manager = MultiSessionManager::new(factory);
     let root = manager
-        .create_session(
-            pi_session::CreateSessionOptions::jsonl(directory.path().join("parent.jsonl"))
-                .with_cwd(directory.path())
-                .unwrap(),
-        )
+        .create_session(deferred_options(directory.path()))
         .await
         .unwrap();
     create(&root, json!({})).await;
@@ -293,11 +284,7 @@ async fn failed_reload_keeps_old_scheduler_and_timeout_is_recorded() {
     let providers = factory.providers.clone();
     let manager = MultiSessionManager::new(factory);
     let root = manager
-        .create_session(
-            pi_session::CreateSessionOptions::jsonl(directory.path().join("parent.jsonl"))
-                .with_cwd(directory.path())
-                .unwrap(),
-        )
+        .create_session(deferred_options(directory.path()))
         .await
         .unwrap();
     create(&root, json!({"timeout_seconds":2})).await;
@@ -323,11 +310,7 @@ async fn schedules_survive_quit_and_untrusted_project_store_is_ignored() {
     let factory = Factory::new(agent_dir.clone(), ScriptedTurn::Text("restarted".into()));
     let manager = MultiSessionManager::new(factory.clone());
     let root = manager
-        .create_session(
-            pi_session::CreateSessionOptions::jsonl(directory.path().join("first.jsonl"))
-                .with_cwd(directory.path())
-                .unwrap(),
-        )
+        .create_session(deferred_options(directory.path()))
         .await
         .unwrap();
     create(&root, json!({"paused":true})).await;
@@ -346,11 +329,7 @@ async fn schedules_survive_quit_and_untrusted_project_store_is_ignored() {
     .unwrap();
     let manager = MultiSessionManager::new(factory);
     let root = manager
-        .create_session(
-            pi_session::CreateSessionOptions::jsonl(directory.path().join("second.jsonl"))
-                .with_cwd(directory.path())
-                .unwrap(),
-        )
+        .create_session(deferred_options(directory.path()))
         .await
         .unwrap();
     assert!(
@@ -375,11 +354,7 @@ async fn shutdown_while_child_is_running_finishes_without_manager_gate_deadlock(
     let providers = factory.providers.clone();
     let manager = MultiSessionManager::new(factory);
     let root = manager
-        .create_session(
-            pi_session::CreateSessionOptions::jsonl(directory.path().join("parent.jsonl"))
-                .with_cwd(directory.path())
-                .unwrap(),
-        )
+        .create_session(deferred_options(directory.path()))
         .await
         .unwrap();
     create(&root, json!({})).await;

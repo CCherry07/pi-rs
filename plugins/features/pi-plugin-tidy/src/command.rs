@@ -1,24 +1,21 @@
-//! Interactive and subcommand `/tidy` control surface backed by [`pi_plugin::PluginSettingsStore`]
+//! Interactive and subcommand `/tidy` control surface backed by an optional [`crate::TidySettingsStore`]
 //! and (when `features = ["ratatui"]`) [`crate::tui::settings_overlay::TidySettingsOverlay`].
 
 use std::collections::BTreeMap;
-#[cfg(feature = "ratatui")]
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use pi_plugin::{
-    Command, CommandContext, CommandError, CommandOutcome, CommandSpec, NoticeLevel,
-    PluginSettingsScopeInfo, PluginSettingsStore, UiCompletion, merge_settings_values,
+    Command, CommandContext, CommandError, CommandOutcome, CommandSpec, NoticeLevel, UiCompletion,
 };
 
 use crate::config::{TidyCollapseTurns, TidyConfig, TidyConfigPatch, TidyStyle};
-
-const TIDY_NAMESPACE: &str = "tidy";
+use crate::store::{TidySettingsScopeInfo, TidySettingsStore, merge_settings_values};
 
 /// Snapshot of one settings scope for `/tidy` commands and the interactive settings overlay.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TidySettingsScopeEntry {
-    pub(crate) info: PluginSettingsScopeInfo,
+    pub(crate) info: TidySettingsScopeInfo,
     pub(crate) raw_namespace: Option<serde_json::Value>,
     pub(crate) base_config: TidyConfig,
     /// Map of camelCase setting key -> highest-precedence overriding scope label above this scope.
@@ -47,18 +44,18 @@ fn has_non_empty_namespace(value: Option<&serde_json::Value>) -> bool {
 }
 
 fn load_tidy_scope_entries(
-    store: &dyn PluginSettingsStore,
+    store: &dyn TidySettingsStore,
 ) -> Result<Vec<TidySettingsScopeEntry>, CommandError> {
     let mut scopes = store.scopes();
     if scopes.is_empty() {
-        scopes.push(PluginSettingsScopeInfo::writable("default", "default").with_default(true));
+        scopes.push(TidySettingsScopeInfo::writable("default", "default").with_default(true));
     }
 
     let mut raw_values = Vec::with_capacity(scopes.len());
     for scope in &scopes {
         let raw = store
-            .get_namespace_in_scope(&scope.id, TIDY_NAMESPACE)
-            .map_err(|error| CommandError::Execution(error.to_string()))?;
+            .get_in_scope(&scope.id)
+            .map_err(CommandError::Execution)?;
         raw_values.push(raw);
     }
 
@@ -91,9 +88,9 @@ fn load_tidy_scope_entries(
 /// Resolves all available scopes and picks the target write scope:
 /// - When `explicit_scope` is given, validates that it exists and is writable.
 /// - Otherwise picks the highest-precedence writable scope that already defines a non-empty
-///   `"tidy"` namespace, falling back to the store's default writable scope.
+///   tidy object, falling back to the store's default writable scope.
 pub(crate) fn resolve_tidy_scopes(
-    store: &dyn PluginSettingsStore,
+    store: &dyn TidySettingsStore,
     explicit_scope: Option<&str>,
 ) -> Result<ResolvedTidyScopes, CommandError> {
     let entries = load_tidy_scope_entries(store)?;
@@ -143,7 +140,7 @@ pub(crate) fn resolve_tidy_scopes(
     })
 }
 
-fn is_scope_prefix(scopes: &[PluginSettingsScopeInfo], token: &str) -> bool {
+fn is_scope_prefix(scopes: &[TidySettingsScopeInfo], token: &str) -> bool {
     scopes
         .iter()
         .any(|scope| scope.id.eq_ignore_ascii_case(token))
@@ -153,7 +150,7 @@ fn is_scope_prefix(scopes: &[PluginSettingsScopeInfo], token: &str) -> bool {
         )
 }
 
-fn format_scope_target(info: &PluginSettingsScopeInfo) -> Option<&str> {
+fn format_scope_target(info: &TidySettingsScopeInfo) -> Option<&str> {
     if let Some(location) = info.location.as_deref() {
         return Some(location);
     }
@@ -293,17 +290,21 @@ pub(crate) struct TidyCommand {
     config: TidyConfig,
     #[cfg(feature = "ratatui")]
     ui_state: Arc<crate::tui::state::TidyUiState>,
+    store: Option<Arc<dyn TidySettingsStore>>,
 }
 
 impl TidyCommand {
     #[cfg(feature = "ratatui")]
-    pub(crate) fn new(ui_state: Arc<crate::tui::state::TidyUiState>) -> Self {
-        Self { ui_state }
+    pub(crate) fn new(
+        ui_state: Arc<crate::tui::state::TidyUiState>,
+        store: Option<Arc<dyn TidySettingsStore>>,
+    ) -> Self {
+        Self { ui_state, store }
     }
 
     #[cfg(not(feature = "ratatui"))]
-    pub(crate) fn new(config: TidyConfig) -> Self {
-        Self { config }
+    pub(crate) fn new(config: TidyConfig, store: Option<Arc<dyn TidySettingsStore>>) -> Self {
+        Self { config, store }
     }
 
     fn current_config(&self) -> TidyConfig {
@@ -356,7 +357,11 @@ impl TidyCommand {
             return Err(CommandError::Aborted);
         }
         let tokens: Vec<&str> = arguments.split_whitespace().collect();
-        let scopes = context.settings().scopes();
+        let scopes = self
+            .store
+            .as_deref()
+            .map(TidySettingsStore::scopes)
+            .unwrap_or_default();
         let (explicit_scope, rest) = match tokens.as_slice() {
             [first, tail @ ..] if is_scope_prefix(&scopes, first) => (Some(*first), tail),
             slice => (None, slice),
@@ -374,12 +379,12 @@ impl TidyCommand {
                 {
                     return self.open_interactive_settings(context, None).await;
                 }
-                let message = self.build_status_message(context, None).await?;
+                let message = self.build_status_message(None).await?;
                 context.ui.notify(NoticeLevel::Info, message)?;
                 Ok(CommandOutcome::Handled)
             }
             ["status"] => {
-                let message = self.build_status_message(context, explicit_scope).await?;
+                let message = self.build_status_message(explicit_scope).await?;
                 context.ui.notify(NoticeLevel::Info, message)?;
                 Ok(CommandOutcome::Handled)
             }
@@ -606,10 +611,16 @@ impl TidyCommand {
 
     async fn build_status_message(
         &self,
-        context: &CommandContext,
         explicit_scope: Option<&str>,
     ) -> Result<String, CommandError> {
-        let store = context.settings_arc();
+        let Some(store) = self.store.clone() else {
+            if let Some(scope_name) = explicit_scope {
+                return Err(CommandError::Execution(format!(
+                    "No settings store is configured for scope `{scope_name}`"
+                )));
+            }
+            return Ok(format_status(&self.current_config()));
+        };
         let requested = explicit_scope.map(str::to_string);
         let entries = tokio::task::spawn_blocking(move || load_tidy_scope_entries(store.as_ref()))
             .await
@@ -700,15 +711,25 @@ impl TidyCommand {
         context: &CommandContext,
         explicit_scope: Option<&str>,
     ) -> Result<CommandOutcome, CommandError> {
-        let store = context.settings_arc();
-        let requested = explicit_scope.map(str::to_string);
-        let resolved = tokio::task::spawn_blocking(move || {
-            resolve_tidy_scopes(store.as_ref(), requested.as_deref())
-        })
-        .await
-        .map_err(|error| {
-            CommandError::Execution(format!("Tidy settings task failed: {error}"))
-        })??;
+        let resolved = if let Some(store) = self.store.clone() {
+            let requested = explicit_scope.map(str::to_string);
+            Some(
+                tokio::task::spawn_blocking(move || {
+                    resolve_tidy_scopes(store.as_ref(), requested.as_deref())
+                })
+                .await
+                .map_err(|error| {
+                    CommandError::Execution(format!("Tidy settings task failed: {error}"))
+                })??,
+            )
+        } else {
+            if let Some(scope_name) = explicit_scope {
+                return Err(CommandError::Execution(format!(
+                    "No settings store is configured for scope `{scope_name}`"
+                )));
+            }
+            None
+        };
 
         let Some(launcher) = self.ui_state.launcher().filter(|l| l.is_available()) else {
             return Err(CommandError::Execution(
@@ -716,10 +737,16 @@ impl TidyCommand {
                     .into(),
             ));
         };
-        let overlay = crate::tui::settings_overlay::TidySettingsOverlay::from_scopes(
-            Arc::clone(&self.ui_state),
-            resolved,
-        );
+        let overlay = match resolved {
+            Some(resolved) => crate::tui::settings_overlay::TidySettingsOverlay::from_scopes(
+                Arc::clone(&self.ui_state),
+                resolved,
+            ),
+            None => crate::tui::settings_overlay::TidySettingsOverlay::new(
+                Arc::clone(&self.ui_state),
+                Some("in-memory (not persisted)".to_string()),
+            ),
+        };
         let Some(outcome) = launcher
             .run_overlay(overlay, context.signal().clone())
             .await?
@@ -744,11 +771,15 @@ impl TidyCommand {
     #[cfg(not(feature = "ratatui"))]
     async fn open_interactive_settings(
         &self,
-        context: &CommandContext,
+        _context: &CommandContext,
         explicit_scope: Option<&str>,
     ) -> Result<CommandOutcome, CommandError> {
         if let Some(requested) = explicit_scope {
-            let store = context.settings_arc();
+            let Some(store) = self.store.clone() else {
+                return Err(CommandError::Execution(format!(
+                    "No settings store is configured for scope `{requested}`"
+                )));
+            };
             let requested = requested.to_string();
             tokio::task::spawn_blocking(move || {
                 resolve_tidy_scopes(store.as_ref(), Some(&requested))
@@ -771,8 +802,31 @@ impl TidyCommand {
         patch: TidyConfigPatch,
         reload: bool,
     ) -> Result<CommandOutcome, CommandError> {
+        let Some(store) = self.store.clone() else {
+            if let Some(scope_name) = explicit_scope {
+                return Err(CommandError::Execution(format!(
+                    "No settings store is configured for scope `{scope_name}`"
+                )));
+            }
+            #[cfg(feature = "ratatui")]
+            {
+                self.ui_state.with_config_mut(|cfg| cfg.apply_patch(&patch));
+                context.ui.notify(
+                    NoticeLevel::Info,
+                    "Tidy settings updated (in-memory only; no settings store attached)",
+                )?;
+                return Ok(CommandOutcome::Handled);
+            }
+            #[cfg(not(feature = "ratatui"))]
+            {
+                let _ = (patch, reload);
+                return Err(CommandError::Execution(
+                    "No settings store is configured for /tidy persistence".into(),
+                ));
+            }
+        };
+
         let json_patch = patch.to_json_patch();
-        let store = context.settings_arc();
         let requested = explicit_scope.map(str::to_string);
         context.session.id()?;
         let (target_info, shadowed_note, effective_after) =
@@ -782,11 +836,9 @@ impl TidyCommand {
                 let shadowed_note =
                     format_shadowed_override_note(&target.shadowed_keys, &json_patch);
                 store
-                    .patch_namespace_in_scope(&target.info.id, TIDY_NAMESPACE, json_patch)
-                    .map_err(|error| CommandError::Execution(error.to_string()))?;
-                let effective_after = store
-                    .get_namespace(TIDY_NAMESPACE)
-                    .map_err(|error| CommandError::Execution(error.to_string()))?;
+                    .patch_in_scope(&target.info.id, json_patch)
+                    .map_err(CommandError::Execution)?;
+                let effective_after = store.get_effective().map_err(CommandError::Execution)?;
                 Ok((target.info.clone(), shadowed_note, effective_after))
             })
             .await

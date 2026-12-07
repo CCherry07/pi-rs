@@ -12,7 +12,7 @@ use pi_core::{
 use pi_plugin::{
     Plugin, RegisterContext, SessionExecutionOrigin, Tool, ToolContext, ToolError, ToolUpdateSink,
 };
-use pi_session::{PiSession, QueueKind, SessionGenerationOverlay, SessionHeader, SessionStore};
+use pi_session::{PiSession, QueueKind, SessionGenerationOverlay, SessionHeader};
 
 fn write_catalog(agent_dir: &Path, models: &[&str]) {
     std::fs::write(
@@ -62,7 +62,7 @@ async fn fixture_session(
     overlay: SessionGenerationOverlay,
 ) -> PiSession {
     if materialized {
-        SessionStore::create(
+        pi_coding::session_jsonl::create_jsonl(
             path,
             pi_coding::SessionHeaderWorkspaceExt::with_cwd(
                 SessionHeader::new("reload-session"),
@@ -85,7 +85,7 @@ async fn fixture_session(
             .create_session(pi_session::CreateSessionOptions {
                 generation_overlay: overlay,
                 ..pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                    pi_session::CreateSessionOptions::jsonl(path),
+                    pi_coding::jsonl_session_options(path),
                     cwd,
                 )
                 .unwrap()
@@ -160,7 +160,7 @@ async fn reload_accepts_removal_of_the_startup_model_after_switching_models() {
         .sessions()
         .create_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_session::CreateSessionOptions::jsonl(root.path().join("session.jsonl")),
+                pi_coding::jsonl_session_options(root.path().join("session.jsonl")),
                 root.path(),
             )
             .unwrap(),
@@ -187,7 +187,7 @@ async fn reload_keeps_an_explicit_current_model_absent_from_the_catalog() {
         .sessions()
         .create_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_session::CreateSessionOptions::jsonl(root.path().join("session.jsonl")),
+                pi_coding::jsonl_session_options(root.path().join("session.jsonl")),
                 root.path(),
             )
             .unwrap(),

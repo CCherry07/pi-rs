@@ -28,7 +28,7 @@ use pi_plugin::CommandSpec;
 use pi_session::{
     AgentSession, AgentSessionEvent, AgentSessionOptions, CompactionEntry, MultiSessionManager,
     PreparedSessionGeneration, QueueSnapshot, SessionEntry, SessionGenerationRequest,
-    SessionHeader, SessionRecord, SessionRuntimeInventory, SessionStore,
+    SessionHeader, SessionRecord, SessionRuntimeInventory,
 };
 use ratatui::Terminal;
 use ratatui::backend::{CrosstermBackend, TestBackend};

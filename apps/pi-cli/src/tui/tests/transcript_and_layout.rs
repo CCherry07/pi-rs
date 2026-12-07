@@ -1438,7 +1438,7 @@ async fn app_new_defers_session_discovery_until_resume_and_scanner_handles_facts
     let cwd = std::fs::canonicalize(directory.path()).unwrap();
     let sessions = cwd.join("sessions");
     let previous_path = sessions.join("previous.jsonl");
-    let previous = pi_session::SessionStore::create(
+    let previous = pi_session_jsonl::create_jsonl(
         &previous_path,
         pi_coding::SessionHeaderWorkspaceExt::with_cwd(
             pi_session::SessionHeader::new("previous"),
@@ -1498,9 +1498,13 @@ async fn app_new_defers_session_discovery_until_resume_and_scanner_handles_facts
         .build()
         .unwrap();
     let current_path = sessions.join("current.jsonl");
-    let session = AgentSession::create(runtime, &current_path, Default::default())
-        .await
-        .unwrap();
+    let session = AgentSession::create_with_spec(
+        runtime,
+        pi_session_jsonl::JsonlJournalBackend::deferred_spec(&current_path),
+        Default::default(),
+    )
+    .await
+    .unwrap();
     let mut app = App::new(&session, &session.snapshot());
     assert!(app.session_choices.is_empty());
 

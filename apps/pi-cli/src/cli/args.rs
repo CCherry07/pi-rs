@@ -433,7 +433,9 @@ pub(crate) enum PluginPublishCommand {
 
 impl Cli {
     pub(crate) fn acp_options(&self, sessions_dir: PathBuf) -> pi_acp::AcpOptions {
-        let options = pi_acp::AcpOptions::new(sessions_dir);
+        let options = pi_acp::AcpOptions::new(std::sync::Arc::new(
+            pi_session_jsonl::JsonlSessionRepo::new(sessions_dir),
+        ));
         if self.acp_permissions {
             options.request_tool_permissions(std::time::Duration::from_secs(
                 self.acp_permission_timeout,

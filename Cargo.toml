@@ -11,6 +11,8 @@ members = [
     "crates/pi-runtime",
     "crates/pi-provider",
     "crates/pi-utils",
+    "crates/pi-session-store",
+    "crates/pi-session-jsonl",
     "crates/pi-session",
     "crates/pi-shell",
     "domains/coding/settings",
@@ -110,6 +112,8 @@ pi-agent = { path = "crates/pi-agent" }
 pi-runtime = { path = "crates/pi-runtime" }
 pi-provider = { path = "crates/pi-provider" }
 pi-utils = { path = "crates/pi-utils" }
+pi-session-store = { path = "crates/pi-session-store" }
+pi-session-jsonl = { path = "crates/pi-session-jsonl" }
 pi-session = { path = "crates/pi-session" }
 pi-shell = { path = "crates/pi-shell" }
 pi-settings = { path = "domains/coding/settings" }

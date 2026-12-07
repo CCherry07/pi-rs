@@ -1,6 +1,6 @@
 use pi_core::{Message, Usage, UsageCost};
 
-use crate::history::{
+use crate::{
     AgentMessage, HistoryError, LaneRecordEntry, NewLaneRecord, OperationIntent, ProvisionedEntry,
     RecordQuery, SessionEntry, SessionMutation,
 };
@@ -35,13 +35,11 @@ pub(super) fn needs_ancestry_validation(entry: &SessionEntry) -> bool {
 }
 
 pub(super) fn validate_entry_ancestry(
-    record: &crate::history::SessionRecord,
-    path: &[crate::history::SharedSessionRecord],
+    record: &crate::SessionRecord,
+    path: &[crate::SharedSessionRecord],
 ) -> Result<(), HistoryError> {
     match record.entry.as_ref() {
-        SessionEntry::ContextEdit(edit) => {
-            crate::history::projection::validate_context_edit(edit, path)
-        }
+        SessionEntry::ContextEdit(edit) => crate::projection::validate_context_edit(edit, path),
         SessionEntry::Compaction(value) => {
             if let Some(id) = &value.first_kept_entry_id
                 && !path.iter().any(|entry| &entry.id == id)
@@ -62,8 +60,8 @@ pub(super) fn validate_entry_ancestry(
 fn validate_entry_payload(entry: &SessionEntry) -> Result<(), HistoryError> {
     match entry {
         SessionEntry::Message(message) => validate_agent_message(&message.message),
-        SessionEntry::Custom(_) if crate::history::provenance::is_seed(entry) => {
-            let seed = crate::history::provenance::read_seed(entry).ok_or_else(|| {
+        SessionEntry::Custom(_) if crate::provenance::is_seed(entry) => {
+            let seed = crate::provenance::read_seed(entry).ok_or_else(|| {
                 HistoryError::InvalidPayload("invalid isolated context seed".to_string())
             })?;
             for message in &seed.messages {
@@ -120,10 +118,9 @@ fn validate_record_payload(record: &LaneRecordEntry) -> Result<(), HistoryError>
         } => {
             let valid = matches!(
                 (step, compaction_reason),
-                (crate::history::StepKind::Compaction, Some(_))
+                (crate::StepKind::Compaction, Some(_))
                     | (
-                        crate::history::StepKind::Assistant
-                            | crate::history::StepKind::BranchSummary,
+                        crate::StepKind::Assistant | crate::StepKind::BranchSummary,
                         None
                     )
             );
@@ -142,9 +139,9 @@ fn validate_record_payload(record: &LaneRecordEntry) -> Result<(), HistoryError>
         } => {
             let valid = matches!(
                 (queue, run_id),
-                (crate::history::QueueKind::NextRun, None)
+                (crate::QueueKind::NextRun, None)
                     | (
-                        crate::history::QueueKind::Steer | crate::history::QueueKind::FollowUp,
+                        crate::QueueKind::Steer | crate::QueueKind::FollowUp,
                         Some(_)
                     )
             );
@@ -201,7 +198,7 @@ fn validate_usage_cost(cost: &UsageCost) -> Result<(), HistoryError> {
 
 pub(crate) fn validate_record_query(query: &RecordQuery) -> Result<(), HistoryError> {
     if query.operation_kind.is_some()
-        && query.record_type != Some(crate::history::LaneRecordType::OperationStarted)
+        && query.record_type != Some(crate::LaneRecordType::OperationStarted)
     {
         return Err(HistoryError::InvalidQuery(
             "operation_kind requires operation_started record type".to_string(),
@@ -219,27 +216,22 @@ mod tests {
     };
 
     use super::*;
-    use crate::history::{
+    use crate::{
         BranchQuery, EntryOrder, EntryQuery, LaneRecordEntry, LogItem, MAIN_LANE, OperationIntent,
         OperationOutcome, ProvisionedEntry, RecordQuery, SessionEntry, SessionEntryType,
         SessionHeader, SessionStats, SessionStore, SessionUsage, UsageAttribution, UsageRecord,
     };
 
-    fn agent_message(message: Message) -> crate::history::AgentMessage {
-        crate::history::AgentMessage::from_message(message).unwrap()
+    fn agent_message(message: Message) -> crate::AgentMessage {
+        crate::AgentMessage::from_message(message).unwrap()
     }
 
-    fn shared_entry(entry: SessionEntry) -> crate::history::SharedSessionEntry {
+    fn shared_entry(entry: SessionEntry) -> crate::SharedSessionEntry {
         Arc::new(entry)
     }
 
     fn deferred_session() -> SessionStore {
-        let directory = tempfile::tempdir().unwrap();
-        SessionStore::create_deferred(
-            directory.path().join("session.jsonl"),
-            SessionHeader::new("session"),
-        )
-        .unwrap()
+        SessionStore::ephemeral(SessionHeader::new("session")).unwrap()
     }
 
     fn started(id: &str, lane: &str) -> NewLaneRecord {
@@ -277,7 +269,7 @@ mod tests {
             .append_entry(
                 ProvisionedEntry {
                     id: "child".to_string(),
-                    entry: shared_entry(SessionEntry::Custom(crate::history::CustomEntry {
+                    entry: shared_entry(SessionEntry::Custom(crate::CustomEntry {
                         custom_type: "note".to_string(),
                         data: Some(crate::test_raw_json(serde_json::json!({"value": 1}))),
                     })),
@@ -319,7 +311,7 @@ mod tests {
         );
         let invalid = session
             .find_records(&RecordQuery {
-                operation_kind: Some(crate::history::OperationKind::Run),
+                operation_kind: Some(crate::OperationKind::Run),
                 ..RecordQuery::default()
             })
             .unwrap_err();
@@ -397,7 +389,7 @@ mod tests {
             .append_entry(
                 ProvisionedEntry {
                     id: "note".to_string(),
-                    entry: shared_entry(SessionEntry::Custom(crate::history::CustomEntry {
+                    entry: shared_entry(SessionEntry::Custom(crate::CustomEntry {
                         custom_type: "note".to_string(),
                         data: None,
                     })),
@@ -475,7 +467,7 @@ mod tests {
                         run_id: "run".to_string(),
                         entry_id: "assistant".to_string(),
                         attempt: 1,
-                        stop_reason: crate::history::SessionStopReason::Stop,
+                        stop_reason: crate::SessionStopReason::Stop,
                     },
                 })),
             })

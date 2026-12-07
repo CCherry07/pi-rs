@@ -140,6 +140,39 @@ pub struct PromptTemplateSource {
     pub root: PathBuf,
 }
 
+/// Provenance of a [`PromptTemplate`] definition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PromptTemplateOrigin {
+    /// Pure in-memory prompt template without any local filesystem path.
+    Inline,
+    /// Local prompt template loaded from a markdown file.
+    File {
+        path: PathBuf,
+        source: PromptTemplateSource,
+    },
+}
+
+impl PromptTemplateOrigin {
+    pub fn is_inline(&self) -> bool {
+        matches!(self, Self::Inline)
+    }
+
+    pub fn file_path(&self) -> Option<&Path> {
+        match self {
+            Self::Inline => None,
+            Self::File { path, .. } => Some(path.as_path()),
+        }
+    }
+
+    pub fn source(&self) -> Option<&PromptTemplateSource> {
+        match self {
+            Self::Inline => None,
+            Self::File { source, .. } => Some(source),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PromptTemplate {
@@ -147,8 +180,7 @@ pub struct PromptTemplate {
     pub description: String,
     pub argument_hint: Option<String>,
     pub content: String,
-    pub file_path: PathBuf,
-    pub source: PromptTemplateSource,
+    pub origin: PromptTemplateOrigin,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_info: Option<pi_plugin::CommandSourceInfo>,
 }
@@ -165,10 +197,27 @@ impl PromptTemplate {
             description: description.into(),
             argument_hint: None,
             content: content.into(),
-            file_path: PathBuf::new(),
-            source: PromptTemplateSource {
-                kind: PromptTemplateSourceKind::Additional,
-                root: PathBuf::new(),
+            origin: PromptTemplateOrigin::Inline,
+            source_info: None,
+        }
+    }
+
+    /// Constructs a file-backed prompt template definition.
+    pub fn from_file(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        file_path: impl Into<PathBuf>,
+        source: PromptTemplateSource,
+        content: impl Into<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            description: description.into(),
+            argument_hint: None,
+            content: content.into(),
+            origin: PromptTemplateOrigin::File {
+                path: file_path.into(),
+                source,
             },
             source_info: None,
         }
@@ -182,6 +231,18 @@ impl PromptTemplate {
     pub fn with_source_info(mut self, source_info: pi_plugin::CommandSourceInfo) -> Self {
         self.source_info = Some(source_info);
         self
+    }
+
+    pub fn is_inline(&self) -> bool {
+        self.origin.is_inline()
+    }
+
+    pub fn file_path(&self) -> Option<&Path> {
+        self.origin.file_path()
+    }
+
+    pub fn source(&self) -> Option<&PromptTemplateSource> {
+        self.origin.source()
     }
 }
 
@@ -342,7 +403,11 @@ impl PromptTemplatesPlugin {
                 load_entry(&entry, &source, &loaded_paths, &mut disabled_auto_paths);
             diagnostics.append(&mut loaded_diagnostics);
             for template in loaded {
-                let path_key = normalize_lexical(&template.file_path);
+                let Some(file_path) = template.file_path().map(Path::to_path_buf) else {
+                    templates.push(template);
+                    continue;
+                };
+                let path_key = normalize_lexical(&file_path);
                 if !loaded_paths.insert(path_key) {
                     continue;
                 }
@@ -354,12 +419,12 @@ impl PromptTemplatesPlugin {
                             template.name,
                             winner.display()
                         ),
-                        path: template.file_path,
-                        source: template.source,
+                        path: file_path,
+                        source: template.source().cloned().unwrap_or_else(|| source.clone()),
                         winner_path: Some(winner.clone()),
                     });
                 } else {
-                    names.insert(template.name.clone(), template.file_path.clone());
+                    names.insert(template.name.clone(), file_path);
                     templates.push(template);
                 }
             }
@@ -407,17 +472,18 @@ impl Command for PromptTemplateCommand {
                 source_info: source_info.clone(),
             });
         }
-        let source = &self.template.source;
-        let is_inline = self.template.file_path.as_os_str().is_empty();
-        Some(pi_plugin::CommandMetadata {
-            source: pi_plugin::CommandSource::Prompt,
-            source_info: pi_plugin::CommandSourceInfo {
-                path: self.template.file_path.to_string_lossy().into_owned(),
-                source: if is_inline {
-                    "inline".to_string()
-                } else {
-                    "local".to_string()
-                },
+        let source_info = match &self.template.origin {
+            PromptTemplateOrigin::Inline => pi_plugin::CommandSourceInfo {
+                path: String::new(),
+                source: "inline".to_string(),
+                scope: pi_plugin::CommandSourceScope::Temporary,
+                origin: pi_plugin::CommandSourceOrigin::TopLevel,
+                base_dir: None,
+                changelog_path: None,
+            },
+            PromptTemplateOrigin::File { path, source } => pi_plugin::CommandSourceInfo {
+                path: path.to_string_lossy().into_owned(),
+                source: "local".to_string(),
                 scope: match source.kind {
                     PromptTemplateSourceKind::Project => pi_plugin::CommandSourceScope::Project,
                     PromptTemplateSourceKind::User => pi_plugin::CommandSourceScope::User,
@@ -430,6 +496,10 @@ impl Command for PromptTemplateCommand {
                     .then(|| base_dir_for_root(&source.root)),
                 changelog_path: None,
             },
+        };
+        Some(pi_plugin::CommandMetadata {
+            source: pi_plugin::CommandSource::Prompt,
+            source_info,
         })
     }
 
@@ -739,8 +809,10 @@ fn load_template_with_source_info(
         description,
         argument_hint,
         content,
-        file_path,
-        source: source.clone(),
+        origin: PromptTemplateOrigin::File {
+            path: file_path,
+            source: source.clone(),
+        },
         source_info,
     })
 }
@@ -1024,8 +1096,9 @@ mod tests {
         assert_eq!(plugin.templates()[0].content, "Hello $1");
         assert_eq!(plugin.templates()[1].description, "First line description");
         assert!(plugin.templates().iter().all(|template| {
-            template.source.kind == PromptTemplateSourceKind::Additional
-                && template.source.root.is_absolute()
+            template.source().is_some_and(|source| {
+                source.kind == PromptTemplateSourceKind::Additional && source.root.is_absolute()
+            })
         }));
     }
 
@@ -1152,7 +1225,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["target", "link"]
         );
-        assert_eq!(plugin.templates()[1].file_path, linked);
+        assert_eq!(plugin.templates()[1].file_path(), Some(linked.as_path()));
     }
 
     #[test]
@@ -1261,18 +1334,16 @@ mod tests {
 
     #[tokio::test]
     async fn registered_template_command_preserves_empty_args_for_defaults() {
-        let template = PromptTemplate {
-            name: "review".to_string(),
-            description: "Review a file".to_string(),
-            argument_hint: None,
-            content: "Review $2. Focus: ${1:-correctness}.".to_string(),
-            file_path: "/prompts/review.md".into(),
-            source: PromptTemplateSource {
+        let template = PromptTemplate::from_file(
+            "review",
+            "Review a file",
+            "/prompts/review.md",
+            PromptTemplateSource {
                 kind: PromptTemplateSourceKind::User,
                 root: "/prompts".into(),
             },
-            source_info: None,
-        };
+            "Review $2. Focus: ${1:-correctness}.",
+        );
         let runtime = pi_runtime::PiRuntime::builder()
             .provider(ScriptedProviderPlugin::scripted([]))
             .plugin(PromptTemplatesPlugin::from_templates([template]))
@@ -1290,18 +1361,17 @@ mod tests {
 
     #[tokio::test]
     async fn registered_template_command_expands_before_agent_input() {
-        let template = PromptTemplate {
-            name: "review".to_string(),
-            description: "Review a file".to_string(),
-            argument_hint: Some("<file> [focus]".to_string()),
-            content: "Review $1 with ${@:2}".to_string(),
-            file_path: "/prompts/review.md".into(),
-            source: PromptTemplateSource {
+        let template = PromptTemplate::from_file(
+            "review",
+            "Review a file",
+            "/prompts/review.md",
+            PromptTemplateSource {
                 kind: PromptTemplateSourceKind::User,
                 root: "/prompts".into(),
             },
-            source_info: None,
-        };
+            "Review $1 with ${@:2}",
+        )
+        .with_argument_hint("<file> [focus]");
         let runtime = pi_runtime::PiRuntime::builder()
             .provider(ScriptedProviderPlugin::scripted([]))
             .plugin(PromptTemplatesPlugin::from_templates([template]))
@@ -1351,7 +1421,7 @@ mod tests {
 
         let plugin = PromptTemplatesPlugin::load(opts);
         assert_eq!(plugin.templates().len(), 1);
-        assert_eq!(plugin.templates()[0].file_path, winner);
+        assert_eq!(plugin.templates()[0].file_path(), Some(winner.as_path()));
 
         assert_eq!(plugin.diagnostics().len(), 2);
         let collision = plugin

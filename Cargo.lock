@@ -3216,6 +3216,7 @@ dependencies = [
  "pi-plugin-skills",
  "pi-runtime",
  "pi-session",
+ "pi-session-jsonl",
  "pi-test-support",
  "serde",
  "serde_json",
@@ -3263,6 +3264,7 @@ dependencies = [
  "pi-rpc",
  "pi-runtime",
  "pi-session",
+ "pi-session-jsonl",
  "pi-settings",
  "pi-telemetry",
  "pi-test-support",
@@ -3329,6 +3331,7 @@ dependencies = [
  "pi-plugin-write",
  "pi-runtime",
  "pi-session",
+ "pi-session-jsonl",
  "pi-settings",
  "pi-shell",
  "pi-telemetry",
@@ -3840,6 +3843,7 @@ dependencies = [
  "pi-plugin-write",
  "pi-runtime",
  "pi-session",
+ "pi-session-jsonl",
  "pi-test-support",
  "pi-tool-support",
  "pi-utils",
@@ -4030,6 +4034,7 @@ dependencies = [
  "pi-plugin",
  "pi-runtime",
  "pi-session",
+ "pi-session-jsonl",
  "pi-test-support",
  "pi-utils",
  "pi-workspace",
@@ -4285,19 +4290,46 @@ dependencies = [
  "pi-plugin",
  "pi-plugin-macros",
  "pi-runtime",
+ "pi-session-store",
  "pi-shell",
  "pi-telemetry",
  "pi-test-support",
  "pi-utils",
  "proptest",
  "regex",
- "same-file",
  "serde",
  "serde_json",
  "serde_stacker",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "pi-session-jsonl"
+version = "2.0.0"
+dependencies = [
+ "pi-core",
+ "pi-session-store",
+ "pi-utils",
+ "same-file",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "uuid",
+]
+
+[[package]]
+name = "pi-session-store"
+version = "0.1.0"
+dependencies = [
+ "pi-core",
+ "pi-utils",
+ "serde",
+ "serde_json",
+ "serde_stacker",
+ "thiserror 2.0.20",
  "uuid",
 ]
 

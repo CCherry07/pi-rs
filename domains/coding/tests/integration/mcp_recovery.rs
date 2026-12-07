@@ -8,9 +8,7 @@ use std::time::Duration;
 
 use crate::json_value;
 use pi_core::{AgentEvent, ContentBlock, Message, ToolSpec};
-use pi_session::{
-    AgentSessionEvent, CreateSessionOptions, MultiSessionManager, SessionEntry, SessionStore,
-};
+use pi_session::{AgentSessionEvent, MultiSessionManager, SessionEntry};
 use serde_json::{Value, json};
 
 mod fixture;
@@ -116,10 +114,11 @@ fn assert_single_pair(messages: &[Message], stale: bool) {
 
 fn assert_disk_pair(fixture: &Fixture, stale: bool) {
     // Reopen the actual JSONL, rather than inspecting only the runtime's memory.
-    let document = SessionStore::open_handle(fixture.session.path())
-        .unwrap()
-        .load()
-        .unwrap();
+    let document =
+        pi_coding::session_jsonl::open_jsonl_handle(fixture.session.session_file().unwrap())
+            .unwrap()
+            .load()
+            .unwrap();
     let messages = document
         .entries
         .into_iter()

@@ -1,6 +1,6 @@
 use pi_core::{Message, Usage, UsageCost};
 
-use crate::history::{
+use crate::{
     LaneRecordEntry, SessionDocument, SessionEntry, SharedLaneRecord, SharedSessionRecord,
     UsageAttribution,
 };
@@ -173,7 +173,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::history::{
+    use crate::{
         AgentMessage, BranchSummaryEntry, CompactionEntry, LaneRecord, SessionDocument,
         SessionHeader, SessionStats, SessionUsage, UsageAttribution, UsageRecord,
     };
@@ -283,7 +283,7 @@ mod tests {
             Arc::new(LaneRecord {
                 id: id.to_string(),
                 seq: 2,
-                lane: crate::history::MAIN_LANE.to_string(),
+                lane: crate::MAIN_LANE.to_string(),
                 timestamp_ms: 2,
                 record: Arc::new(LaneRecordEntry::Usage(UsageRecord {
                     usage: SessionUsage {
@@ -306,7 +306,7 @@ mod tests {
         };
         let document = SessionDocument {
             header: SessionHeader::new("usage"),
-            entries: vec![Arc::new(crate::history::SessionRecord {
+            entries: vec![Arc::new(crate::SessionRecord {
                 id: "assistant".to_string(),
                 seq: 1,
                 parent_id: None,

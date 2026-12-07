@@ -18,12 +18,12 @@ use pi::providers::catalog::{
 };
 use pi::runtime::{DiagnosticKind, ResourceDiagnostic};
 use pi::session::{
-    AgentSession, AllocatedSessionTarget, JsonlSessionRepo, LiveRuntimeScopeId,
-    NewSessionAllocationRequest, PiPluginContext, PiSession, PluginContextBinding,
-    PluginMcpMutationAccess, PluginProviderMutationAccess, PluginUiBridge,
-    PreparedSessionGeneration, SessionError, SessionGenerationFactory, SessionGenerationRequest,
-    SessionPersistenceConfig, SessionPersistenceSnapshot, SessionRuntimeInventory,
-    SessionStartReason, default_allocate_new_session, validate_initial_model_scope,
+    AgentSession, AllocatedSessionTarget, LiveRuntimeScopeId, NewSessionAllocationRequest,
+    PiPluginContext, PiSession, PluginContextBinding, PluginMcpMutationAccess,
+    PluginProviderMutationAccess, PluginUiBridge, PreparedSessionGeneration, SessionError,
+    SessionGenerationFactory, SessionGenerationRequest, SessionPersistenceConfig,
+    SessionPersistenceSnapshot, SessionRuntimeInventory, SessionStartReason, SessionStore,
+    default_allocate_new_session, validate_initial_model_scope,
 };
 use pi_js_package_manager::PackageManager as JsPackageManager;
 use pi_js_plugin::{
@@ -32,6 +32,7 @@ use pi_js_plugin::{
 use pi_plugin::{PluginContext, PresentationMode};
 use pi_plugin_manager::loader::{NativePluginLoader, NativePluginLoaderOptions};
 use pi_plugin_mcp_session::{DynamicMcpCandidate, DynamicMcpRegistry, McpSessionCache};
+use pi_session_jsonl::{JsonlJournalBackend, JsonlSessionRepo, NewSessionTarget};
 use pi_settings::{SettingsContext, SettingsManager};
 
 use crate::auth::{CodingProviderAuthAccess, JsOAuthCredentialSource};
@@ -47,7 +48,7 @@ use crate::{Config, read_stored_credential};
 
 use activation::{BaseToolSelectionScopes, PreparedProductActivation, prepare_native_packages};
 use composition::{
-    CodingPluginSettingsStore, GenerationComponents, RuntimeBuildInput, RuntimeBuildOutcome,
+    CodingTidySettingsStore, GenerationComponents, RuntimeBuildInput, RuntimeBuildOutcome,
     additional_active_tools, prepare_memory,
 };
 use inventory::{configured_native_plugin_ids, javascript_inventory_labels};
@@ -165,6 +166,20 @@ impl SessionGenerationFactory for ProductSessionFactory {
         self.plugin_context_binding.bind(session.clone());
     }
 
+    fn open_session_store(&self, locator: &str) -> Result<SessionStore, SessionError> {
+        pi_session_jsonl::open_jsonl_handle(locator).map_err(SessionError::from)
+    }
+
+    fn normalize_storage_key(&self, locator: &str) -> String {
+        pi_session_jsonl::comparable_path(std::path::Path::new(locator))
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    fn resolve_parent_session_id(&self, locator: &str) -> Result<String, SessionError> {
+        Ok(pi_session_jsonl::read_jsonl(locator)?.header.id)
+    }
+
     async fn allocate_new_session(
         &self,
         request: NewSessionAllocationRequest<'_>,
@@ -203,7 +218,7 @@ impl SessionGenerationFactory for ProductSessionFactory {
         let custom_session_dir =
             crate::host::resolve_configured_session_dir(&target_settings, target_spec.cwd());
         let repo = JsonlSessionRepo::new(self.config.agent_dir.join("sessions"));
-        let allocate_target = || -> Result<pi::session::NewSessionTarget, SessionError> {
+        let allocate_target = || -> Result<NewSessionTarget, SessionError> {
             let target = if let Some(dir) = &custom_session_dir {
                 JsonlSessionRepo::allocate_new_in_directory(dir, target_spec.cwd())?
             } else if let Some(preset) = target_preset.as_deref() {
@@ -215,25 +230,19 @@ impl SessionGenerationFactory for ProductSessionFactory {
             Ok(target)
         };
         let (persistence, session_id) = match request.current_persistence {
-            SessionPersistenceSnapshot::Jsonl(_) => {
-                let target = allocate_target()?;
-                (
-                    SessionPersistenceConfig::Jsonl(target.path),
-                    Some(target.id),
-                )
+            SessionPersistenceSnapshot::Backend(Some(spec)) if spec.session_file().is_none() => {
+                (SessionPersistenceConfig::Backend(spec), None)
             }
-            SessionPersistenceSnapshot::EphemeralAt(_) => {
+            SessionPersistenceSnapshot::Backend(_) => {
                 let target = allocate_target()?;
                 (
-                    SessionPersistenceConfig::EphemeralAt(target.path),
+                    SessionPersistenceConfig::Backend(JsonlJournalBackend::deferred_spec(
+                        target.path,
+                    )),
                     Some(target.id),
                 )
             }
             SessionPersistenceSnapshot::Ephemeral => (SessionPersistenceConfig::Ephemeral, None),
-            SessionPersistenceSnapshot::Custom(Some(factory)) => {
-                (SessionPersistenceConfig::Custom(factory), None)
-            }
-            SessionPersistenceSnapshot::Custom(None) => (SessionPersistenceConfig::Ephemeral, None),
         };
 
         Ok(AllocatedSessionTarget {
@@ -249,7 +258,8 @@ impl SessionGenerationFactory for ProductSessionFactory {
         request: SessionGenerationRequest,
     ) -> Result<PreparedSessionGeneration, SessionError> {
         let SessionGenerationRequest {
-            session_path: _,
+            storage_key: _,
+            session_file: _,
             runtime_scope,
             reason,
             generation_overlay,
@@ -386,12 +396,12 @@ impl SessionGenerationFactory for ProductSessionFactory {
         );
         let context_access: Arc<dyn PluginContext> = plugin_context.clone();
 
-        let plugin_settings: Arc<dyn pi_plugin::PluginSettingsStore> = Arc::new(
-            CodingPluginSettingsStore::new(self.settings.clone(), settings_context.clone()),
+        let tidy_settings: Arc<dyn pi_plugin_tidy::TidySettingsStore> = Arc::new(
+            CodingTidySettingsStore::new(self.settings.clone(), settings_context.clone()),
         );
         let components = GenerationComponents {
             features: FeaturesPlugin::new(self.settings.clone(), settings_context, config.features),
-            plugin_settings,
+            tidy_settings,
             workspace_plugin,
             native: &native_plugins,
             javascript: js_phase.generation.as_ref(),
@@ -681,11 +691,11 @@ impl ProductSessionFactory {
                 .map(PathBuf::from),
         );
         for diagnostic in &manifest.diagnostics {
-            settings.diagnostics.push(ResourceDiagnostic {
-                kind: DiagnosticKind::Warning,
-                message: diagnostic.message.clone(),
-                path: PathBuf::from(&diagnostic.path),
-            });
+            settings.diagnostics.push(ResourceDiagnostic::for_path(
+                DiagnosticKind::Warning,
+                PathBuf::from(&diagnostic.path),
+                diagnostic.message.clone(),
+            ));
         }
 
         let extension_mcp_servers = manifest

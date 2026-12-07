@@ -204,9 +204,7 @@ async fn one_preparation_and_instance_span_both_hook_families_and_transactional_
         },
     });
     let session = manager
-        .create_session(pi_session::CreateSessionOptions::jsonl(
-            directory.path().join("session.jsonl"),
-        ))
+        .create_session(pi_session::CreateSessionOptions::ephemeral())
         .await
         .unwrap();
     session.current().prompt("first").await.unwrap();
@@ -275,7 +273,6 @@ async fn one_preparation_and_instance_span_both_hook_families_and_transactional_
 
 #[tokio::test]
 async fn explicit_override_can_enable_a_plugin_disabled_in_its_own_config() {
-    let directory = tempfile::tempdir().unwrap();
     let profile = tempfile::tempdir().unwrap();
     std::fs::write(profile.path().join("config.json"), r#"{"enabled":false}"#).unwrap();
     let manager = MultiSessionManager::new(Factory {
@@ -287,9 +284,7 @@ async fn explicit_override_can_enable_a_plugin_disabled_in_its_own_config() {
         },
     });
     let session = manager
-        .create_session(pi_session::CreateSessionOptions::jsonl(
-            directory.path().join("session.jsonl"),
-        ))
+        .create_session(pi_session::CreateSessionOptions::ephemeral())
         .await
         .unwrap();
     assert_eq!(

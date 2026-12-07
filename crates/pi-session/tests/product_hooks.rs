@@ -1,6 +1,6 @@
 //! Product hooks execute at the session mutation boundary used by RPC and embedded clients.
 
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -12,10 +12,13 @@ use pi_plugin::{
     UserBashOperations, UserBashOverride, UserBashRequest, UserBashResult,
 };
 use pi_runtime::{PiRuntime, PiRuntimeBuilder};
-use pi_session::{AgentSession, AgentSessionEvent, AgentSessionOptions, ShellExecutionOptions};
+use pi_session::{
+    AgentSession, AgentSessionEvent, AgentSessionOptions, InMemorySessionRepository,
+    SessionRepository, ShellExecutionOptions,
+};
 use pi_test_support::ScriptedProviderPlugin;
 
-fn runtime_builder(_cwd: &Path) -> PiRuntimeBuilder {
+fn runtime_builder() -> PiRuntimeBuilder {
     PiRuntime::builder()
         .provider(ScriptedProviderPlugin::scripted([]))
         .agent_options(AgentOptions {
@@ -66,17 +69,16 @@ impl Plugin for BashPlugin {
 
 #[tokio::test]
 async fn user_bash_first_result_is_recorded_once_without_local_executor_or_materialization() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("session.jsonl");
+    let repo = InMemorySessionRepository::new();
     let calls = Arc::new(Mutex::new(Vec::new()));
     let complete = UserBashResult {
         output: "remote output".into(),
         exit_code: Some(7),
         cancelled: false,
         truncated: true,
-        full_output_path: Some(directory.path().join("remote-output")),
+        full_output_path: Some(PathBuf::from("/virtual/remote-output")),
     };
-    let mut builder = runtime_builder(directory.path());
+    let mut builder = runtime_builder();
     for (name, behavior) in [
         ("pass", BashBehavior::Pass),
         ("complete", BashBehavior::Result(complete.clone())),
@@ -88,9 +90,9 @@ async fn user_bash_first_result_is_recorded_once_without_local_executor_or_mater
             calls: calls.clone(),
         });
     }
-    let session = AgentSession::create(
+    let session = AgentSession::create_with_spec(
         builder.build().unwrap(),
-        &path,
+        repo.create_backend_spec("session").unwrap(),
         AgentSessionOptions::default(),
     )
     .await
@@ -109,7 +111,8 @@ async fn user_bash_first_result_is_recorded_once_without_local_executor_or_mater
     assert_eq!(result.exit_code, Some(7));
     assert_eq!(result.full_output_path, complete.full_output_path);
     assert!(result.truncated);
-    assert!(!path.exists());
+    assert!(!session.history().is_materialized());
+    assert!(repo.list().unwrap().is_empty());
     assert!(session.snapshot().bash.is_none());
     assert!(session.snapshot().agent.messages.is_empty());
     let document = session.history().shared_document().unwrap();
@@ -131,9 +134,8 @@ async fn user_bash_first_result_is_recorded_once_without_local_executor_or_mater
 
 #[tokio::test]
 async fn user_bash_failure_stops_later_hooks_and_leaves_no_history() {
-    let directory = tempfile::tempdir().unwrap();
     let calls = Arc::new(Mutex::new(Vec::new()));
-    let mut builder = runtime_builder(directory.path());
+    let mut builder = runtime_builder();
     for name in ["failing", "later"] {
         builder = builder.plugin(BashPlugin {
             name,
@@ -141,13 +143,9 @@ async fn user_bash_failure_stops_later_hooks_and_leaves_no_history() {
             calls: calls.clone(),
         });
     }
-    let session = AgentSession::create(
-        builder.build().unwrap(),
-        directory.path().join("session.jsonl"),
-        Default::default(),
-    )
-    .await
-    .unwrap();
+    let session = AgentSession::create_ephemeral(builder.build().unwrap(), Default::default())
+        .await
+        .unwrap();
     let error = session
         .execute_shell("touch should-not-run", Default::default())
         .await
@@ -192,9 +190,8 @@ impl UserBashOperations for StreamingOperations {
 #[tokio::test]
 async fn user_bash_operations_stream_and_cancel_through_the_session() {
     for wait_for_abort in [false, true] {
-        let directory = tempfile::tempdir().unwrap();
-        let session = AgentSession::create(
-            runtime_builder(directory.path())
+        let session = AgentSession::create_ephemeral(
+            runtime_builder()
                 .plugin(BashPlugin {
                     name: "remote",
                     behavior: BashBehavior::Operations(Arc::new(StreamingOperations {
@@ -204,7 +201,6 @@ async fn user_bash_operations_stream_and_cancel_through_the_session() {
                 })
                 .build()
                 .unwrap(),
-            directory.path().join("session.jsonl"),
             Default::default(),
         )
         .await
@@ -311,10 +307,9 @@ impl Plugin for ModelObserver {
 
 #[tokio::test]
 async fn model_select_observes_committed_state_and_distinguishes_set_from_cycle() {
-    let directory = tempfile::tempdir().unwrap();
     let retained = Arc::new(Mutex::new(Weak::new()));
     let events = Arc::new(Mutex::new(Vec::new()));
-    let runtime = runtime_builder(directory.path())
+    let runtime = runtime_builder()
         .provider(ModelCatalog)
         .agent_options(AgentOptions {
             provider_id: ProviderId::new("scripted"),
@@ -328,13 +323,9 @@ async fn model_select_observes_committed_state_and_distinguishes_set_from_cycle(
         })
         .build()
         .unwrap();
-    let session = AgentSession::create(
-        runtime,
-        directory.path().join("session.jsonl"),
-        Default::default(),
-    )
-    .await
-    .unwrap();
+    let session = AgentSession::create_ephemeral(runtime, Default::default())
+        .await
+        .unwrap();
     *retained.lock().unwrap() = Arc::downgrade(&session);
     session
         .set_model_with_hooks("scripted".into(), "reasoning".into())
@@ -392,10 +383,9 @@ impl Plugin for ThinkingObserver {
 
 #[tokio::test]
 async fn thinking_level_observers_do_not_block_sync_setters_and_include_model_clamping() {
-    let directory = tempfile::tempdir().unwrap();
     let (started, mut observed) = tokio::sync::mpsc::unbounded_channel();
     let release = Arc::new(tokio::sync::Notify::new());
-    let runtime = runtime_builder(directory.path())
+    let runtime = runtime_builder()
         .provider(ModelCatalog)
         .agent_options(AgentOptions {
             provider_id: "scripted".into(),
@@ -409,13 +399,9 @@ async fn thinking_level_observers_do_not_block_sync_setters_and_include_model_cl
         })
         .build()
         .unwrap();
-    let session = AgentSession::create(
-        runtime,
-        directory.path().join("session.jsonl"),
-        Default::default(),
-    )
-    .await
-    .unwrap();
+    let session = AgentSession::create_ephemeral(runtime, Default::default())
+        .await
+        .unwrap();
     // Native notifications can call synchronous capabilities from a thread without a Tokio runtime.
     let setter = session.clone();
     std::thread::spawn(move || setter.set_thinking_level(ThinkingLevel::Low).unwrap())

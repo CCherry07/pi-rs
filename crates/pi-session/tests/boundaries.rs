@@ -7,7 +7,8 @@ use pi_plugin::{
 use pi_runtime::{PiRuntime, SystemPrompt};
 use pi_session::{
     AgentSession, AgentSessionOptions, CompactionEntry, CompactionSettings, ContextEditEntry,
-    ContextEditReplacement, CustomMessageEntry, SessionEntry, SessionStore,
+    ContextEditReplacement, CustomMessageEntry, InMemorySessionRepository, SessionEntry,
+    SessionRepository, SessionStore,
 };
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 use serde_json::json;
@@ -138,7 +139,6 @@ fn text(messages: &[Message]) -> String {
 
 #[tokio::test]
 async fn unchanged_boundary_hooks_share_retained_context_snapshots() {
-    let dir = tempfile::tempdir().unwrap();
     let snapshots = Arc::new(std::sync::Mutex::new(Vec::new()));
     let plugins = ["one", "two", "three", "four"]
         .into_iter()
@@ -154,13 +154,9 @@ async fn unchanged_boundary_hooks_share_retained_context_snapshots() {
         })
         .collect();
     let provider = ScriptedProviderPlugin::scripted([ScriptedTurn::Text("answer".into())]);
-    let session = AgentSession::create(
-        runtime(provider, plugins, false),
-        dir.path().join("s.jsonl"),
-        options(),
-    )
-    .await
-    .unwrap();
+    let session = AgentSession::create_ephemeral(runtime(provider, plugins, false), options())
+        .await
+        .unwrap();
     session.prompt("start").await.unwrap();
     let snapshots = snapshots.lock().unwrap();
     assert_eq!(snapshots.len(), 4);
@@ -182,7 +178,6 @@ async fn unchanged_boundary_hooks_share_retained_context_snapshots() {
 
 #[tokio::test]
 async fn custom_boundary_projectors_still_run_between_every_hook() {
-    let dir = tempfile::tempdir().unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
     let snapshots = Arc::new(std::sync::Mutex::new(Vec::new()));
     let plugins = ["first", "second"]
@@ -208,13 +203,9 @@ async fn custom_boundary_projectors_still_run_between_every_hook() {
             entries.to_vec()
         }));
     let provider = ScriptedProviderPlugin::scripted([ScriptedTurn::Text("answer".into())]);
-    let session = AgentSession::create(
-        runtime(provider, plugins, false),
-        dir.path().join("s.jsonl"),
-        options,
-    )
-    .await
-    .unwrap();
+    let session = AgentSession::create_ephemeral(runtime(provider, plugins, false), options)
+        .await
+        .unwrap();
     session.prompt("start").await.unwrap();
     let snapshots = snapshots.lock().unwrap();
     assert_eq!(snapshots.len(), 2);
@@ -283,7 +274,6 @@ impl Plugin for SideEffectBoundary {
 
 #[tokio::test]
 async fn boundary_cache_refreshes_journal_changes_on_error_and_reads_queues_live() {
-    let dir = tempfile::tempdir().unwrap();
     let snapshots = Arc::new(std::sync::Mutex::new(Vec::new()));
     let slot = Arc::new(std::sync::Mutex::new(None));
     let access = Arc::new(pi_session::PiPluginContext::new(
@@ -311,13 +301,9 @@ async fn boundary_cache_refreshes_journal_changes_on_error_and_reads_queues_live
             session: slot.clone(),
         });
     }
-    let session = AgentSession::create(
-        builder.build().unwrap(),
-        dir.path().join("s.jsonl"),
-        options(),
-    )
-    .await
-    .unwrap();
+    let session = AgentSession::create_ephemeral(builder.build().unwrap(), options())
+        .await
+        .unwrap();
     *slot.lock().unwrap() = Some(Arc::downgrade(&session));
     access.bind_generation_session(session.clone());
     tokio::time::timeout(std::time::Duration::from_secs(10), session.prompt("start"))
@@ -353,16 +339,15 @@ async fn boundary_cache_refreshes_journal_changes_on_error_and_reads_queues_live
 
 #[tokio::test]
 async fn turn_boundary_commits_edits_before_the_next_request_and_chains_previews() {
-    let dir = tempfile::tempdir().unwrap();
+    let repo = InMemorySessionRepository::new();
     let provider_plugin = ScriptedProviderPlugin::scripted([
         ScriptedTurn::Text("first".into()),
         ScriptedTurn::Text("second".into()),
     ]);
     let provider = provider_plugin.provider();
-    let path = dir.path().join("session.jsonl");
-    let persisted = path.clone();
+    let persisted = repo.clone();
     let first = BoundaryPlugin::turn("first", move |event| {
-        let (_, document) = SessionStore::open(&persisted).unwrap();
+        let document = persisted.read_document("session").unwrap();
         assert!(
             document
                 .entries
@@ -399,9 +384,9 @@ async fn turn_boundary_commits_edits_before_the_next_request_and_chains_previews
         }
         BoundaryResult::default()
     });
-    let session = AgentSession::create(
+    let session = AgentSession::create_with_spec(
         runtime(provider_plugin, vec![first, second], false),
-        &path,
+        repo.create_backend_spec("session").unwrap(),
         options(),
     )
     .await
@@ -410,13 +395,12 @@ async fn turn_boundary_commits_edits_before_the_next_request_and_chains_previews
     assert_eq!(provider.requests().len(), 2);
     assert!(text(&provider.requests()[1].messages).contains("edited answer"));
     assert!(text(&provider.requests()[1].messages).contains("continue work"));
-    let (_, document) = SessionStore::open(&path).unwrap();
+    let document = repo.read_document("session").unwrap();
     assert!(document.entries.iter().any(|entry| matches!(entry.entry.as_ref(), SessionEntry::Message(value) if serde_json::to_string(value).unwrap().contains("first"))));
 }
 
 #[tokio::test]
 async fn before_settle_continues_once_and_settled_fires_after_the_last_run() {
-    let dir = tempfile::tempdir().unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
     let mut plugin = BoundaryPlugin::turn("settle", |_| BoundaryResult::default());
     let settled = plugin.settled.clone();
@@ -453,9 +437,8 @@ async fn before_settle_continues_once_and_settled_fires_after_the_last_run() {
         ScriptedTurn::Text("verified".into()),
     ]);
     let provider = p.provider();
-    let session = AgentSession::create(
+    let session = AgentSession::create_ephemeral(
         runtime(p, vec![plugin], false),
-        dir.path().join("s.jsonl"),
         options().retry(pi_session::AutoRetrySettings {
             enabled: true,
             max_retries: 1,
@@ -482,7 +465,6 @@ async fn before_settle_continues_once_and_settled_fires_after_the_last_run() {
 #[tokio::test]
 async fn invalid_drafts_are_atomic_and_later_handlers_can_repair_them() {
     for repair in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
         let first = BoundaryPlugin::turn("invalid", |_| {
             result(
                 vec![
@@ -505,13 +487,10 @@ async fn invalid_drafts_are_atomic_and_later_handlers_can_repair_them() {
         });
         let p = ScriptedProviderPlugin::scripted([ScriptedTurn::Text("answer".into())]);
         let provider = p.provider();
-        let session = AgentSession::create(
-            runtime(p, vec![first, second], false),
-            dir.path().join("s.jsonl"),
-            options(),
-        )
-        .await
-        .unwrap();
+        let session =
+            AgentSession::create_ephemeral(runtime(p, vec![first, second], false), options())
+                .await
+                .unwrap();
         session.prompt("start").await.unwrap();
         assert_eq!(provider.requests().len(), 1);
         let entries = session.history().branch_entries().unwrap();
@@ -524,19 +503,14 @@ async fn invalid_drafts_are_atomic_and_later_handlers_can_repair_them() {
 #[tokio::test]
 async fn invalid_continuation_and_controller_stop_cannot_spin() {
     for stop in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
         let plugin = BoundaryPlugin::turn("continue", move |_| {
             result(if stop { vec![input("more")] } else { vec![] }, true)
         });
         let p = ScriptedProviderPlugin::scripted([ScriptedTurn::Text("done".into())]);
         let provider = p.provider();
-        let session = AgentSession::create(
-            runtime(p, vec![plugin], stop),
-            dir.path().join("s.jsonl"),
-            options(),
-        )
-        .await
-        .unwrap();
+        let session = AgentSession::create_ephemeral(runtime(p, vec![plugin], stop), options())
+            .await
+            .unwrap();
         session.prompt("start").await.unwrap();
         assert_eq!(provider.requests().len(), 1);
         if !stop {
@@ -553,12 +527,15 @@ async fn invalid_continuation_and_controller_stop_cannot_spin() {
 
 #[tokio::test]
 async fn edits_are_branch_local_survive_resume_and_preserve_metadata() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("s.jsonl");
+    let repo = InMemorySessionRepository::new();
     let p = ScriptedProviderPlugin::scripted([ScriptedTurn::Text("answer".into())]);
-    let session = AgentSession::create(runtime(p, vec![], false), &path, options())
-        .await
-        .unwrap();
+    let session = AgentSession::create_with_spec(
+        runtime(p, vec![], false),
+        repo.create_backend_spec("s").unwrap(),
+        options(),
+    )
+    .await
+    .unwrap();
     session.prompt("original").await.unwrap();
     let branch = session.history().branch_entries().unwrap();
     let target = branch
@@ -592,7 +569,7 @@ async fn edits_are_branch_local_survive_resume_and_preserve_metadata() {
         session.snapshot().agent.messages,
         session.history().context().unwrap()
     );
-    let (log, _) = SessionStore::open(&path).unwrap();
+    let log = repo.open("s").unwrap();
     assert!(
         serde_json::to_string(&log.context().unwrap().messages)
             .unwrap()
@@ -604,11 +581,11 @@ async fn edits_are_branch_local_survive_resume_and_preserve_metadata() {
 
 #[tokio::test]
 async fn editing_retained_messages_after_repeated_compaction_keeps_provenance() {
-    let dir = tempfile::tempdir().unwrap();
+    let repo = InMemorySessionRepository::new();
     let p = ScriptedProviderPlugin::scripted([ScriptedTurn::Text("answer".into())]);
-    let session = AgentSession::create(
+    let session = AgentSession::create_with_spec(
         runtime(p, vec![], false),
-        dir.path().join("s.jsonl"),
+        repo.create_backend_spec("s").unwrap(),
         options(),
     )
     .await
@@ -658,7 +635,9 @@ async fn editing_retained_messages_after_repeated_compaction_keeps_provenance() 
             session.history().branch_entries().unwrap()
         );
     }
-    let (_, document) = SessionStore::open(session.history().path()).unwrap();
+    let document = repo
+        .read_document(session.history().storage_key().unwrap())
+        .unwrap();
     let context = pi_session::build_session_context(
         &document
             .branch()
@@ -694,7 +673,6 @@ impl Plugin for BlockingBoundary {
 }
 #[tokio::test]
 async fn abort_during_before_settle_signals_the_hook_and_prevents_another_request() {
-    let dir = tempfile::tempdir().unwrap();
     let started = Arc::new(tokio::sync::Notify::new());
     let p = ScriptedProviderPlugin::scripted([ScriptedTurn::Text("done".into())]);
     let provider = p.provider();
@@ -709,7 +687,7 @@ async fn abort_during_before_settle_signals_the_hook_and_prevents_another_reques
         .system_prompt(SystemPrompt::Final("test".into()))
         .build()
         .unwrap();
-    let session = AgentSession::create(runtime, dir.path().join("s.jsonl"), options())
+    let session = AgentSession::create_ephemeral(runtime, options())
         .await
         .unwrap();
     let run_session = session.clone();
@@ -733,7 +711,6 @@ async fn abort_during_before_settle_signals_the_hook_and_prevents_another_reques
 
 #[tokio::test]
 async fn explicit_boundary_continuation_delivers_steering_before_deferred_follow_up() {
-    let dir = tempfile::tempdir().unwrap();
     let slot = Arc::new(std::sync::Mutex::new(None::<std::sync::Weak<AgentSession>>));
     let handle = slot.clone();
     let plugin = BoundaryPlugin::turn("queue", move |event| {
@@ -761,13 +738,9 @@ async fn explicit_boundary_continuation_delivers_steering_before_deferred_follow
         ScriptedTurn::Text("third".into()),
     ]);
     let provider = p.provider();
-    let session = AgentSession::create(
-        runtime(p, vec![plugin], false),
-        dir.path().join("s.jsonl"),
-        options(),
-    )
-    .await
-    .unwrap();
+    let session = AgentSession::create_ephemeral(runtime(p, vec![plugin], false), options())
+        .await
+        .unwrap();
     *slot.lock().unwrap() = Some(Arc::downgrade(&session));
     session.prompt("start").await.unwrap();
     let requests = provider.requests();
@@ -780,12 +753,7 @@ async fn explicit_boundary_continuation_delivers_steering_before_deferred_follow
 
 #[test]
 fn content_edits_preserve_wire_metadata_and_reject_cross_branch_batches() {
-    let dir = tempfile::tempdir().unwrap();
-    let log = SessionStore::create(
-        dir.path().join("s.jsonl"),
-        pi_session::SessionHeader::new("s"),
-    )
-    .unwrap();
+    let log = SessionStore::ephemeral(pi_session::SessionHeader::new("s")).unwrap();
     let original = pi_session::AgentMessage::custom(raw_json(json!({"role":"user","content":"original","timestamp":1,"signature":"signed","extra":{"version":9}}))).unwrap();
     let target = log
         .append_session_record(SessionEntry::Message(pi_session::MessageEntry {
@@ -818,15 +786,14 @@ fn content_edits_preserve_wire_metadata_and_reject_cross_branch_batches() {
 
 #[tokio::test]
 async fn tool_results_are_durable_and_editable_before_the_next_provider_request() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("tools.jsonl");
-    let durable_path = path.clone();
+    let repo = InMemorySessionRepository::new();
+    let durable_repo = repo.clone();
     let plugin = BoundaryPlugin::turn("edit-tool", move |event| {
         if event.turn_index != 0 {
             return BoundaryResult::default();
         }
         assert_eq!(event.tool_result_entry_ids.len(), 1);
-        let (log, _) = SessionStore::open(&durable_path).unwrap();
+        let log = durable_repo.open("tools").unwrap();
         assert!(
             log.get_entry(event.message_entry_id.as_ref().unwrap())
                 .is_some()
@@ -862,9 +829,13 @@ async fn tool_results_are_durable_and_editable_before_the_next_provider_request(
         .system_prompt(SystemPrompt::Final("test".into()))
         .build()
         .unwrap();
-    let session = AgentSession::create(runtime, &path, options())
-        .await
-        .unwrap();
+    let session = AgentSession::create_with_spec(
+        runtime,
+        repo.create_backend_spec("tools").unwrap(),
+        options(),
+    )
+    .await
+    .unwrap();
     session.prompt("use tool").await.unwrap();
     let requests = provider.requests();
     assert_eq!(requests.len(), 2);
@@ -972,7 +943,6 @@ fn large_usage_turn() -> ScriptedTurn {
 #[tokio::test]
 async fn edits_invalidate_stale_usage_and_unsent_boundary_input_survives_compaction() {
     for edits in [true, false] {
-        let dir = tempfile::tempdir().unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
         let p = ScriptedProviderPlugin::scripted([
             large_usage_turn(),
@@ -993,9 +963,8 @@ async fn edits_invalidate_stale_usage_and_unsent_boundary_input_survives_compact
             .system_prompt(SystemPrompt::Final("test".into()))
             .build()
             .unwrap();
-        let session = AgentSession::create(
+        let session = AgentSession::create_ephemeral(
             runtime,
-            dir.path().join("s.jsonl"),
             AgentSessionOptions::default()
                 .context_window(1000)
                 .compaction(CompactionSettings {
@@ -1024,7 +993,6 @@ async fn edits_invalidate_stale_usage_and_unsent_boundary_input_survives_compact
 #[tokio::test]
 async fn boundary_compaction_previews_and_commits_retained_edits_or_summary_only() {
     for retain in [true, false] {
-        let dir = tempfile::tempdir().unwrap();
         let plugin = BoundaryPlugin::turn("compact-boundary", move |event| {
             if event.turn_index != 0 {
                 return BoundaryResult::default();
@@ -1070,13 +1038,9 @@ async fn boundary_compaction_previews_and_commits_retained_edits_or_summary_only
             ScriptedTurn::Text("done".into()),
         ]);
         let provider = p.provider();
-        let session = AgentSession::create(
-            runtime(p, vec![plugin], false),
-            dir.path().join("s.jsonl"),
-            options(),
-        )
-        .await
-        .unwrap();
+        let session = AgentSession::create_ephemeral(runtime(p, vec![plugin], false), options())
+            .await
+            .unwrap();
         session.prompt("original input").await.unwrap();
         assert_eq!(provider.requests().len(), 2);
         let context = text(&provider.requests()[1].messages);

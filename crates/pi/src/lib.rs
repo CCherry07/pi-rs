@@ -38,13 +38,14 @@ pub use pi_runtime::{
     SystemPromptRenderer,
 };
 pub use pi_session::{
-    AgentSessionOptions, AllocatedSessionTarget, CreateSessionOptions, HistoryError,
-    JsonlJournalBackend, MultiSessionManager, MultiSessionManagerError,
-    NewSessionAllocationRequest, OpenSessionOptions, PiSession, PromptOutcome,
-    SessionBackendFactory, SessionGenerationFactory, SessionGenerationOverlay,
-    SessionGenerationRequest, SessionHeader, SessionInput, SessionJournalBackend,
-    SessionObservation, SessionPersistenceConfig, SessionPersistenceSnapshot, SessionResetReason,
-    SessionSource, SessionUpdate, SessionVersion,
+    AgentSessionOptions, AllocatedSessionTarget, CreateSessionOptions, ForkRollbackGuard,
+    HistoryError, InMemorySessionRepository, LoadedSessionJournal, MultiSessionManager,
+    MultiSessionManagerError, NewSessionAllocationRequest, OpenSessionOptions, PiSession,
+    PromptOutcome, RepositorySessionFactory, SessionBackendFactory, SessionBackendSpec,
+    SessionGenerationFactory, SessionGenerationOverlay, SessionGenerationRequest, SessionHeader,
+    SessionInput, SessionJournalBackend, SessionObservation, SessionPersistenceConfig,
+    SessionPersistenceSnapshot, SessionRepository, SessionResetReason, SessionSource, SessionStore,
+    SessionSummary, SessionUpdate, SessionVersion, StagedSessionFork,
 };
 pub use tool::{IntoToolFactory, IntoToolOutput, Json, ToolFn};
 

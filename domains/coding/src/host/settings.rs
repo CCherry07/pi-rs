@@ -67,10 +67,12 @@ impl GenerationSettings {
         let diagnostics = settings
             .diagnostics()
             .iter()
-            .map(|diagnostic| ResourceDiagnostic {
-                kind: DiagnosticKind::Warning,
-                message: diagnostic.message.clone(),
-                path: diagnostic.path.clone(),
+            .map(|diagnostic| {
+                ResourceDiagnostic::for_path(
+                    DiagnosticKind::Warning,
+                    diagnostic.path.clone(),
+                    diagnostic.message.clone(),
+                )
             })
             .collect();
         let mut skill_paths = scoped_setting_paths(

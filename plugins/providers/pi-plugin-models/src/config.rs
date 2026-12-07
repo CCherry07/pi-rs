@@ -806,9 +806,6 @@ pub(crate) fn load_models_file(
     path: &Path,
     runtime_api_keys: &BTreeMap<ProviderId, String>,
 ) -> Result<Vec<PreparedProvider>, ModelsPluginError> {
-    if path.as_os_str().is_empty() {
-        return Ok(Vec::new());
-    }
     let content = match std::fs::read_to_string(path) {
         Ok(content) => content,
         Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -819,29 +816,30 @@ pub(crate) fn load_models_file(
             });
         }
     };
-    compile_models_document(path, &content, runtime_api_keys)
+    let label = path.display().to_string();
+    compile_models_document(&label, &content, runtime_api_keys)
 }
 
 pub(crate) fn compile_models_document(
-    path: &Path,
+    source_label: &str,
     content: &str,
     runtime_api_keys: &BTreeMap<ProviderId, String>,
 ) -> Result<Vec<PreparedProvider>, ModelsPluginError> {
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let stripped = strip_json_comments(content).map_err(|message| ModelsPluginError::Parse {
-        path: path.to_path_buf(),
+        source_label: source_label.to_string(),
         message,
     })?;
     let parsed: ModelsFile =
         serde_json::from_str(&stripped).map_err(|error| ModelsPluginError::Parse {
-            path: path.to_path_buf(),
+            source_label: source_label.to_string(),
             message: error.to_string(),
         })?;
 
     parsed
         .compile(runtime_api_keys)
         .map_err(|message| ModelsPluginError::Invalid {
-            path: path.to_path_buf(),
+            source_label: source_label.to_string(),
             message,
         })
 }
@@ -1851,23 +1849,17 @@ mod tests {
     fn schema_bom_empty_models_image_output_and_sampling_level_validation() {
         // BOM + top-level $schema + imageOutput cost override + new compat fields succeed
         let doc = "\u{feff}{\n  \"$schema\": \"https://pi.dev/schemas/models.schema.json\",\n  \"providers\": {\n    \"custom\": {\n      \"baseUrl\": \"https://example.test/v1\",\n      \"api\": \"anthropic-messages\",\n      \"compat\": {\"supportsMessageThreads\": true, \"supportsMidConvoEffort\": true, \"sessionAffinityFormat\": \"openrouter\", \"sendSessionMetadataUserId\": true},\n      \"models\": [{\"id\": \"m1\", \"cost\": {\"input\": 1, \"output\": 2, \"cacheRead\": 0, \"cacheWrite\": 0, \"imageOutput\": 10}}],\n      \"modelOverrides\": {\"m1\": {\"cost\": {\"imageOutput\": 12}}}\n    }\n  }\n}";
-        let providers =
-            compile_models_document(Path::new("models.json"), doc, &BTreeMap::new()).unwrap();
+        let providers = compile_models_document("models.json", doc, &BTreeMap::new()).unwrap();
         let composed = providers[0].compose_with_base(&[]).unwrap();
         assert_eq!(composed.models[0].spec.cost.image_output, Some(12.0));
 
         // Empty `"models": []` with no other fields is rejected (matches legacy/pi)
         let empty_models = r#"{"providers":{"empty":{"models":[]}}}"#;
-        assert!(
-            compile_models_document(Path::new("models.json"), empty_models, &BTreeMap::new())
-                .is_err()
-        );
+        assert!(compile_models_document("models.json", empty_models, &BTreeMap::new()).is_err());
 
         // Invalid thinking level key in samplingParamsByThinkingLevel is rejected
         let bad_level = r#"{"providers":{"custom":{"baseUrl":"https://example.test/v1","api":"openai-completions","models":[{"id":"m1","samplingParamsByThinkingLevel":{"ultra":{"temperature":0.1}}}]}}}"#;
-        assert!(
-            compile_models_document(Path::new("models.json"), bad_level, &BTreeMap::new()).is_err()
-        );
+        assert!(compile_models_document("models.json", bad_level, &BTreeMap::new()).is_err());
     }
 }
 

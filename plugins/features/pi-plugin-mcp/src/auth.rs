@@ -86,9 +86,14 @@ impl McpClientAuth {
                 _ => false,
             };
         }
-        match (&self.oauth_store.backend, &other.oauth_store.backend) {
-            (StoreBackend::File(left), StoreBackend::File(right)) => left == right,
-            (StoreBackend::Memory(left), StoreBackend::Memory(right)) => Arc::ptr_eq(left, right),
+        match (
+            self.oauth_store.repository.source_identity(),
+            other.oauth_store.repository.source_identity(),
+        ) {
+            (Some(left), Some(right)) => left == right,
+            (None, None) => {
+                Arc::ptr_eq(&self.oauth_store.repository, &other.oauth_store.repository)
+            }
             _ => false,
         }
     }
@@ -133,48 +138,143 @@ impl std::fmt::Debug for McpOAuthTokens {
     }
 }
 
-#[derive(Clone)]
-enum StoreBackend {
-    File(PathBuf),
-    Memory(Arc<Mutex<AuthDocument>>),
+/// Transactional document callback passed to [`McpCredentialRepository::transact_json`].
+pub type McpCredentialTransaction<'a> =
+    &'a mut dyn FnMut(Option<&[u8]>) -> Result<Option<Vec<u8>>, String>;
+
+/// Pluggable transactional persistence backend for [`McpOAuthCredentialStore`].
+///
+/// Hosts can back OAuth credential storage with memory
+/// ([`InMemoryMcpCredentialRepository`]), a file-locked JSON file
+/// ([`FileMcpCredentialRepository`]), or any custom external backend such as
+/// SQLite, Postgres, Redis, or an OS keychain.
+pub trait McpCredentialRepository: Send + Sync {
+    /// Non-secret diagnostic label (must never contain credentials or raw tokens).
+    fn label(&self) -> String;
+
+    /// Optional stable identity for transport/generation source comparison.
+    ///
+    /// Two repositories returning the same `Some(identity)` are treated as the
+    /// same credential source; `None` falls back to `Arc::ptr_eq`.
+    fn source_identity(&self) -> Option<String> {
+        None
+    }
+
+    /// Reads the stored serialized JSON document bytes, or `Ok(None)` when absent.
+    fn load_json(&self) -> Result<Option<Vec<u8>>, String>;
+
+    /// Atomically reads the current JSON bytes, runs `update`, and persists the
+    /// returned `Some(bytes)` under the repository's exclusion lock/transaction.
+    fn transact_json(&self, update: McpCredentialTransaction<'_>) -> Result<(), String>;
+}
+
+/// Pure in-memory [`McpCredentialRepository`] with zero filesystem I/O.
+#[derive(Default)]
+pub struct InMemoryMcpCredentialRepository {
+    document: Mutex<Option<Vec<u8>>>,
+}
+
+impl InMemoryMcpCredentialRepository {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl McpCredentialRepository for InMemoryMcpCredentialRepository {
+    fn label(&self) -> String {
+        "memory".to_string()
+    }
+
+    fn load_json(&self) -> Result<Option<Vec<u8>>, String> {
+        Ok(self
+            .document
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone())
+    }
+
+    fn transact_json(&self, update: McpCredentialTransaction<'_>) -> Result<(), String> {
+        let mut guard = self
+            .document
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(next) = update(guard.as_deref())? {
+            *guard = Some(next);
+        }
+        Ok(())
+    }
+}
+
+/// Local file-locked JSON [`McpCredentialRepository`] using a sibling lock file
+/// and atomic temporary-file replacement.
+#[derive(Debug, Clone)]
+pub struct FileMcpCredentialRepository {
+    path: PathBuf,
+}
+
+impl FileMcpCredentialRepository {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl McpCredentialRepository for FileMcpCredentialRepository {
+    fn label(&self) -> String {
+        self.path.display().to_string()
+    }
+
+    fn source_identity(&self) -> Option<String> {
+        Some(format!("file:{}", self.path.display()))
+    }
+
+    fn load_json(&self) -> Result<Option<Vec<u8>>, String> {
+        with_file_bytes(&self.path, |current| {
+            Ok((current.map(ToOwned::to_owned), None))
+        })
+    }
+
+    fn transact_json(&self, update: McpCredentialTransaction<'_>) -> Result<(), String> {
+        with_file_bytes(&self.path, |current| {
+            let next = update(current)?;
+            Ok(((), next))
+        })
+    }
 }
 
 /// Durable OAuth credentials keyed by MCP server name and canonical URL.
 ///
-/// Different names for the same URL intentionally keep separate accounts. The
-/// file backend uses a sibling lock and atomic replacement; diagnostics never
+/// Different names for the same URL intentionally keep separate accounts.
+/// Backends plug in via [`McpCredentialRepository`]; diagnostics never
 /// include stored JSON or credential values.
 #[derive(Clone)]
 pub struct McpOAuthCredentialStore {
-    backend: StoreBackend,
+    repository: Arc<dyn McpCredentialRepository>,
 }
 
 impl std::fmt::Debug for McpOAuthCredentialStore {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("McpOAuthCredentialStore")
-            .field(
-                "backend",
-                &match &self.backend {
-                    StoreBackend::File(path) => path.display().to_string(),
-                    StoreBackend::Memory(_) => "memory".into(),
-                },
-            )
+            .field("repository", &self.repository.label())
             .finish()
     }
 }
 
 impl McpOAuthCredentialStore {
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self {
-            backend: StoreBackend::File(path.into()),
-        }
+        Self::from_repository(Arc::new(FileMcpCredentialRepository::new(path)))
     }
 
     pub fn memory() -> Self {
-        Self {
-            backend: StoreBackend::Memory(Arc::new(Mutex::new(AuthDocument::default()))),
-        }
+        Self::from_repository(Arc::new(InMemoryMcpCredentialRepository::new()))
+    }
+
+    pub fn from_repository(repository: Arc<dyn McpCredentialRepository>) -> Self {
+        Self { repository }
     }
 
     pub fn has_credentials(&self, name: &str, server_url: &str) -> Result<bool, String> {
@@ -263,12 +363,9 @@ impl McpOAuthCredentialStore {
     }
 
     fn read<T>(&self, read: impl FnOnce(&AuthDocument) -> T) -> Result<T, String> {
-        match &self.backend {
-            StoreBackend::Memory(document) => Ok(read(&document.lock().unwrap())),
-            StoreBackend::File(path) => {
-                with_file_document(path, |document| Ok((read(document), false)))
-            }
-        }
+        let bytes = self.repository.load_json()?;
+        let document = parse_auth_document(bytes.as_deref())?;
+        Ok(read(&document))
     }
 
     fn update(&self, update: impl FnOnce(&mut AuthDocument)) -> Result<(), String> {
@@ -276,12 +373,18 @@ impl McpOAuthCredentialStore {
     }
 
     fn update_result<T>(&self, update: impl FnOnce(&mut AuthDocument) -> T) -> Result<T, String> {
-        match &self.backend {
-            StoreBackend::Memory(document) => Ok(update(&mut document.lock().unwrap())),
-            StoreBackend::File(path) => {
-                with_file_document(path, |document| Ok((update(document), true)))
-            }
-        }
+        let mut update = Some(update);
+        let mut output = None;
+        self.repository.transact_json(&mut |current| {
+            let mut document = parse_auth_document(current)?;
+            let apply = update.take().ok_or_else(|| {
+                "MCP OAuth repository invoked transaction callback twice".to_string()
+            })?;
+            output = Some(apply(&mut document));
+            let bytes = serialize_auth_document(&document)?;
+            Ok(Some(bytes))
+        })?;
+        output.ok_or_else(|| "MCP OAuth repository did not execute transaction".to_string())
     }
 }
 
@@ -419,9 +522,31 @@ fn credential_key(name: &str, server_url: &str) -> Result<String, String> {
     Ok(format!("{}|{}", name.replace('-', "_"), url))
 }
 
-fn with_file_document<T>(
+fn parse_auth_document(bytes: Option<&[u8]>) -> Result<AuthDocument, String> {
+    let Some(bytes) = bytes else {
+        return Ok(AuthDocument::default());
+    };
+    if bytes.len() as u64 > MAX_STORE_BYTES {
+        return Err("MCP OAuth credential store exceeds 1 MiB".into());
+    }
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return Ok(AuthDocument::default());
+    }
+    AuthDocument::parse(bytes).map_err(|_| "Invalid MCP OAuth credential store".into())
+}
+
+fn serialize_auth_document(document: &AuthDocument) -> Result<Vec<u8>, String> {
+    let bytes = serde_json::to_vec_pretty(document)
+        .map_err(|_| "MCP OAuth credential serialization failed".to_string())?;
+    if bytes.len() as u64 > MAX_STORE_BYTES {
+        return Err("MCP OAuth credential store exceeds 1 MiB".into());
+    }
+    Ok(bytes)
+}
+
+fn with_file_bytes<T>(
     path: &Path,
-    operation: impl FnOnce(&mut AuthDocument) -> Result<(T, bool), String>,
+    operation: impl FnOnce(Option<&[u8]>) -> Result<(T, Option<Vec<u8>>), String>,
 ) -> Result<T, String> {
     let parent = path.parent().ok_or("Invalid MCP OAuth credential path")?;
     fs::create_dir_all(parent).map_err(store_io)?;
@@ -436,11 +561,9 @@ fn with_file_document<T>(
         .open(parent.join(".mcp-auth.json.lock"))
         .map_err(store_io)?;
     lock.lock_exclusive().map_err(store_io)?;
-    let mut document = read_auth_document(path)?;
-    let (result, changed) = operation(&mut document)?;
-    if changed {
-        let bytes = serde_json::to_vec_pretty(&document)
-            .map_err(|_| "MCP OAuth credential serialization failed".to_string())?;
+    let current = read_auth_file_bytes(path)?;
+    let (result, next) = operation(current.as_deref())?;
+    if let Some(bytes) = next {
         if bytes.len() as u64 > MAX_STORE_BYTES {
             return Err("MCP OAuth credential store exceeds 1 MiB".into());
         }
@@ -453,11 +576,11 @@ fn with_file_document<T>(
     Ok(result)
 }
 
-fn read_auth_document(path: &Path) -> Result<AuthDocument, String> {
+fn read_auth_file_bytes(path: &Path) -> Result<Option<Vec<u8>>, String> {
     let file = match fs::File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(AuthDocument::default());
+            return Ok(None);
         }
         Err(error) => return Err(store_io(error)),
     };
@@ -468,10 +591,7 @@ fn read_auth_document(path: &Path) -> Result<AuthDocument, String> {
     if bytes.len() as u64 > MAX_STORE_BYTES {
         return Err("MCP OAuth credential store exceeds 1 MiB".into());
     }
-    if bytes.iter().all(u8::is_ascii_whitespace) {
-        return Ok(AuthDocument::default());
-    }
-    AuthDocument::parse(&bytes).map_err(|_| "Invalid MCP OAuth credential store".into())
+    Ok(Some(bytes))
 }
 
 fn store_io(error: std::io::Error) -> String {

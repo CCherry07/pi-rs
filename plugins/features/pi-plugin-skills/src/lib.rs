@@ -206,11 +206,34 @@ impl SkillLoaderOptions {
     }
 }
 
+/// Provenance of a [`SkillInfo`] definition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SkillOrigin {
+    /// Pure in-memory skill without any local filesystem path.
+    Inline,
+    /// Local skill file on disk.
+    File { path: PathBuf },
+}
+
+impl SkillOrigin {
+    pub fn is_inline(&self) -> bool {
+        matches!(self, Self::Inline)
+    }
+
+    pub fn file_path(&self) -> Option<&Path> {
+        match self {
+            Self::Inline => None,
+            Self::File { path } => Some(path.as_path()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillInfo {
     pub name: String,
     pub description: String,
-    pub file_path: PathBuf,
+    pub origin: SkillOrigin,
     pub content: String,
     pub disable_model_invocation: bool,
 }
@@ -227,7 +250,25 @@ impl SkillInfo {
         Self {
             name: name.into(),
             description: description.into(),
-            file_path: PathBuf::new(),
+            origin: SkillOrigin::Inline,
+            content: content.into(),
+            disable_model_invocation: false,
+        }
+    }
+
+    /// Constructs a file-backed skill definition.
+    pub fn from_file(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        file_path: impl Into<PathBuf>,
+        content: impl Into<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            description: description.into(),
+            origin: SkillOrigin::File {
+                path: file_path.into(),
+            },
             content: content.into(),
             disable_model_invocation: false,
         }
@@ -239,7 +280,11 @@ impl SkillInfo {
     }
 
     pub fn is_inline(&self) -> bool {
-        self.file_path.as_os_str().is_empty()
+        self.origin.is_inline()
+    }
+
+    pub fn file_path(&self) -> Option<&Path> {
+        self.origin.file_path()
     }
 }
 
@@ -260,15 +305,17 @@ pub struct SkillPromptEntry {
 
 impl From<&SkillInfo> for SkillPromptEntry {
     fn from(skill: &SkillInfo) -> Self {
+        let file_path = skill.file_path().map(Path::to_path_buf).unwrap_or_default();
+        let base_dir = skill
+            .file_path()
+            .and_then(Path::parent)
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
         Self {
             name: skill.name.clone(),
             description: skill.description.clone(),
-            file_path: skill.file_path.clone(),
-            base_dir: skill
-                .file_path
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .to_path_buf(),
+            file_path,
+            base_dir,
             source_info: serde_json::to_value(skill_source_info(skill))
                 .unwrap_or(serde_json::Value::Null),
             disable_model_invocation: skill.disable_model_invocation,
@@ -297,7 +344,13 @@ pub fn render_skill_prompt_options(
         .map(|skill| SkillInfo {
             name: skill.name.clone(),
             description: skill.description.clone(),
-            file_path: skill.file_path.clone(),
+            origin: if skill.file_path.as_os_str().is_empty() {
+                SkillOrigin::Inline
+            } else {
+                SkillOrigin::File {
+                    path: skill.file_path.clone(),
+                }
+            },
             content: String::new(),
             disable_model_invocation: skill.disable_model_invocation,
         })
@@ -447,8 +500,9 @@ impl SkillCatalog {
     }
 
     pub fn source_info(&self, skill: &SkillInfo) -> pi_plugin::CommandSourceInfo {
-        self.command_sources
-            .get(&skill.file_path)
+        skill
+            .file_path()
+            .and_then(|path| self.command_sources.get(path))
             .cloned()
             .unwrap_or_else(|| skill_source_info(skill))
     }
@@ -650,26 +704,25 @@ struct SkillCommand {
 }
 
 fn skill_source_info(skill: &SkillInfo) -> pi_plugin::CommandSourceInfo {
-    if skill.is_inline() {
-        return pi_plugin::CommandSourceInfo {
+    match &skill.origin {
+        SkillOrigin::Inline => pi_plugin::CommandSourceInfo {
             path: String::new(),
             source: "inline".to_string(),
             scope: pi_plugin::CommandSourceScope::Temporary,
             origin: pi_plugin::CommandSourceOrigin::TopLevel,
             base_dir: None,
             changelog_path: None,
-        };
-    }
-    pi_plugin::CommandSourceInfo {
-        path: skill.file_path.to_string_lossy().into_owned(),
-        source: "local".to_string(),
-        scope: pi_plugin::CommandSourceScope::Temporary,
-        origin: pi_plugin::CommandSourceOrigin::TopLevel,
-        base_dir: skill
-            .file_path
-            .parent()
-            .map(|path| path.to_string_lossy().into_owned()),
-        changelog_path: None,
+        },
+        SkillOrigin::File { path } => pi_plugin::CommandSourceInfo {
+            path: path.to_string_lossy().into_owned(),
+            source: "local".to_string(),
+            scope: pi_plugin::CommandSourceScope::Temporary,
+            origin: pi_plugin::CommandSourceOrigin::TopLevel,
+            base_dir: path
+                .parent()
+                .map(|parent| parent.to_string_lossy().into_owned()),
+            changelog_path: None,
+        },
     }
 }
 
@@ -708,24 +761,22 @@ impl Command for SkillCommand {
 }
 
 fn render_skill_invocation(skill: &SkillInfo, arguments: &str) -> String {
-    let block = if skill.is_inline() {
-        format!(
+    let block = match &skill.origin {
+        SkillOrigin::Inline => format!(
             "<skill name=\"{}\">\n{}\n</skill>",
             escape_xml(&skill.name),
             skill.content
-        )
-    } else {
-        let base_dir = skill
-            .file_path
-            .parent()
-            .unwrap_or_else(|| std::path::Path::new("."));
-        format!(
-            "<skill name=\"{}\" location=\"{}\">\nReferences are relative to {}.\n\n{}\n</skill>",
-            skill.name,
-            slash_path(&skill.file_path),
-            slash_path(base_dir),
-            skill.content
-        )
+        ),
+        SkillOrigin::File { path } => {
+            let base_dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+            format!(
+                "<skill name=\"{}\" location=\"{}\">\nReferences are relative to {}.\n\n{}\n</skill>",
+                skill.name,
+                slash_path(path),
+                slash_path(base_dir),
+                skill.content
+            )
+        }
     };
     if arguments.is_empty() {
         block
@@ -1234,16 +1285,20 @@ fn collect_skill_entry(
                     }),
                 });
             } else {
+                let file_path = skill
+                    .file_path()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| file.clone());
                 let mut info = entry
                     .source_info
                     .clone()
                     .unwrap_or_else(|| skill_source_info(&skill));
-                info.path = skill.file_path.to_string_lossy().into_owned();
+                info.path = file_path.to_string_lossy().into_owned();
                 if info.base_dir.is_none() && info.source != "cli" {
                     info.base_dir = Some(base_dir_for_root(root));
                 }
-                command_sources.insert(skill.file_path.clone(), info);
-                names.insert(skill.name.clone(), skill.file_path.clone());
+                command_sources.insert(file_path.clone(), info);
+                names.insert(skill.name.clone(), file_path);
                 skills.push(skill);
             }
         }
@@ -1781,13 +1836,15 @@ fn parse_skill_document(path: &Path, content: &str, declared: bool) -> ParsedSki
     };
 
     ParsedSkillDocument {
-        skill: Some(SkillInfo {
-            name,
-            description,
-            file_path: normalize_lexical(&absolute(path)),
-            content: document.body.trim().to_string(),
-            disable_model_invocation: frontmatter.disable_model_invocation,
-        }),
+        skill: Some(
+            SkillInfo::from_file(
+                name,
+                description,
+                normalize_lexical(&absolute(path)),
+                document.body.trim(),
+            )
+            .with_disable_model_invocation(frontmatter.disable_model_invocation),
+        ),
         warnings,
     }
 }
@@ -1848,11 +1905,14 @@ fn format_skills_for_prompt(
     );
     let mut contributions = Vec::with_capacity(visible.len());
     for skill in visible {
+        let Some(path) = skill.file_path() else {
+            continue;
+        };
         let entry = format!(
             "  <skill>\n    <name>{}</name>\n    <description>{}</description>\n    <location>{}</location>\n  </skill>\n",
             escape_xml(&skill.name),
             escape_xml(&skill.description),
-            escape_xml(&slash_path(&skill.file_path))
+            escape_xml(&slash_path(path))
         );
         prompt.push_str(&entry);
         contributions.push(pi_core::PromptContribution {
@@ -1984,7 +2044,9 @@ mod tests {
         struct Observer(std::sync::Mutex<Vec<PathBuf>>);
         impl SkillActivityObserver for Observer {
             fn used(&self, skill: &SkillInfo) {
-                self.0.lock().unwrap().push(skill.file_path.clone());
+                if let Some(path) = skill.file_path() {
+                    self.0.lock().unwrap().push(path.to_path_buf());
+                }
             }
         }
         let observer = Arc::new(Observer::default());
@@ -1997,13 +2059,13 @@ mod tests {
         .unwrap();
         let runtime = PiRuntime::builder()
             .plugin(
-                SkillsPlugin::from_skills([SkillInfo {
-                    name: "grill-me".to_string(),
-                    description: "Interview the user".to_string(),
-                    file_path: path.clone(),
-                    content: "# Instructions\nAsk questions.".to_string(),
-                    disable_model_invocation: true,
-                }])
+                SkillsPlugin::from_skills([SkillInfo::from_file(
+                    "grill-me",
+                    "Interview the user",
+                    path.clone(),
+                    "# Instructions\nAsk questions.",
+                )
+                .with_disable_model_invocation(true)])
                 .with_activity_observer(Some(observer.clone())),
             )
             .build()
@@ -2024,13 +2086,12 @@ mod tests {
 
     #[test]
     fn disabled_skill_commands_keep_the_catalog_without_registering_commands() {
-        let skill = SkillInfo {
-            name: "catalog-only".to_string(),
-            description: "Visible to the model".to_string(),
-            file_path: "/catalog-only/SKILL.md".into(),
-            content: "Use this skill when relevant.".to_string(),
-            disable_model_invocation: false,
-        };
+        let skill = SkillInfo::from_file(
+            "catalog-only",
+            "Visible to the model",
+            "/catalog-only/SKILL.md",
+            "Use this skill when relevant.",
+        );
         let runtime = PiRuntime::builder()
             .plugin(SkillsPlugin {
                 catalog: SkillCatalog::from_skills([skill]),
@@ -2046,13 +2107,12 @@ mod tests {
 
     #[test]
     fn explicit_skill_invocation_formats_location_references_and_task() {
-        let skill = SkillInfo {
-            name: "inspect".to_string(),
-            description: "Inspect things".to_string(),
-            file_path: "/project/.pi/skills/inspect/SKILL.md".into(),
-            content: "Use inspection tools.".to_string(),
-            disable_model_invocation: false,
-        };
+        let skill = SkillInfo::from_file(
+            "inspect",
+            "Inspect things",
+            "/project/.pi/skills/inspect/SKILL.md",
+            "Use inspection tools.",
+        );
 
         assert_eq!(
             render_skill_invocation(&skill, "Check errors."),
@@ -2062,13 +2122,7 @@ mod tests {
 
     #[test]
     fn skill_commands_use_registry_duplicate_checks() {
-        let skill = SkillInfo {
-            name: "same".to_string(),
-            description: "duplicate fixture".to_string(),
-            file_path: "/same/SKILL.md".into(),
-            content: "body".to_string(),
-            disable_model_invocation: false,
-        };
+        let skill = SkillInfo::from_file("same", "duplicate fixture", "/same/SKILL.md", "body");
         let error = match PiRuntime::builder()
             .plugin(SkillsPlugin::from_skills([skill.clone(), skill]))
             .build()
@@ -2086,20 +2140,19 @@ mod tests {
     #[tokio::test]
     async fn before_agent_start_contributes_visible_catalog_with_read() {
         let plugin = SkillsPlugin::from_skills([
-            SkillInfo {
-                name: "visible".into(),
-                description: "visible description".into(),
-                file_path: "/visible/SKILL.md".into(),
-                content: "visible content".into(),
-                disable_model_invocation: false,
-            },
-            SkillInfo {
-                name: "hidden".into(),
-                description: "hidden description".into(),
-                file_path: "/hidden/SKILL.md".into(),
-                content: "hidden content".into(),
-                disable_model_invocation: true,
-            },
+            SkillInfo::from_file(
+                "visible",
+                "visible description",
+                "/visible/SKILL.md",
+                "visible content",
+            ),
+            SkillInfo::from_file(
+                "hidden",
+                "hidden description",
+                "/hidden/SKILL.md",
+                "hidden content",
+            )
+            .with_disable_model_invocation(true),
         ]);
         let (_, signal) = AbortHandle::new();
         let patch = plugin
@@ -2168,13 +2221,12 @@ mod tests {
 
     #[tokio::test]
     async fn bash_only_sessions_receive_the_skill_catalog() {
-        let plugin = SkillsPlugin::from_skills([SkillInfo {
-            name: "inspect".into(),
-            description: "Inspect things".into(),
-            file_path: "/skills/inspect/SKILL.md".into(),
-            content: "body".into(),
-            disable_model_invocation: false,
-        }]);
+        let plugin = SkillsPlugin::from_skills([SkillInfo::from_file(
+            "inspect",
+            "Inspect things",
+            "/skills/inspect/SKILL.md",
+            "body",
+        )]);
         let (_, signal) = AbortHandle::new();
         let patch = plugin
             .before_agent_start(
@@ -2205,27 +2257,20 @@ mod tests {
     fn model_visible_catalog_escapes_every_xml_field_and_preserves_order() {
         let catalog = format_skills_for_prompt(
             &[
-                SkillInfo {
-                    name: "a&b".into(),
-                    description: "Use <this> & \"that\" 'now'".into(),
-                    file_path: "/skills/<bad>&\"quoted\"/SKILL.md".into(),
-                    content: "first".into(),
-                    disable_model_invocation: false,
-                },
-                SkillInfo {
-                    name: "hidden".into(),
-                    description: "must not be rendered".into(),
-                    file_path: "/hidden/SKILL.md".into(),
-                    content: "hidden".into(),
-                    disable_model_invocation: true,
-                },
-                SkillInfo {
-                    name: "second".into(),
-                    description: "second".into(),
-                    file_path: "/second/SKILL.md".into(),
-                    content: "second".into(),
-                    disable_model_invocation: false,
-                },
+                SkillInfo::from_file(
+                    "a&b",
+                    "Use <this> & \"that\" 'now'",
+                    "/skills/<bad>&\"quoted\"/SKILL.md",
+                    "first",
+                ),
+                SkillInfo::from_file(
+                    "hidden",
+                    "must not be rendered",
+                    "/hidden/SKILL.md",
+                    "hidden",
+                )
+                .with_disable_model_invocation(true),
+                SkillInfo::from_file("second", "second", "/second/SKILL.md", "second"),
             ],
             SkillFileReadTool::Read,
         );
@@ -2279,20 +2324,13 @@ mod tests {
         )
         .unwrap();
         let catalog = SkillCatalog::from_skills([
-            SkillInfo {
-                name: "shared".into(),
-                description: "inherited shared".into(),
-                file_path: "/inherited/shared/SKILL.md".into(),
-                content: "inherited".into(),
-                disable_model_invocation: false,
-            },
-            SkillInfo {
-                name: "global".into(),
-                description: "global".into(),
-                file_path: "/inherited/global/SKILL.md".into(),
-                content: "global".into(),
-                disable_model_invocation: false,
-            },
+            SkillInfo::from_file(
+                "shared",
+                "inherited shared",
+                "/inherited/shared/SKILL.md",
+                "inherited",
+            ),
+            SkillInfo::from_file("global", "global", "/inherited/global/SKILL.md", "global"),
         ]);
 
         let selected = catalog.project(&SkillPromptSelection {
@@ -2376,7 +2414,10 @@ mod tests {
         ));
 
         assert_eq!(skills.len(), 1);
-        assert_eq!(skills[0].file_path, cwd.join(".pi/skills/b/SKILL.md"));
+        assert_eq!(
+            skills[0].file_path(),
+            Some(cwd.join(".pi/skills/b/SKILL.md").as_path())
+        );
         assert_eq!(diagnostics.len(), 1);
         assert_eq!(diagnostics[0].kind, SkillDiagnosticKind::Collision);
         assert_eq!(
@@ -2579,7 +2620,10 @@ mod tests {
         let (skills, diagnostics, _) = load_skill_entries(&entries);
 
         let shared = skills.iter().find(|s| s.name == "shared").unwrap();
-        assert_eq!(shared.file_path, user_root.join("shared/SKILL.md"));
+        assert_eq!(
+            shared.file_path(),
+            Some(user_root.join("shared/SKILL.md").as_path())
+        );
         assert!(skills.iter().any(|s| s.name == "cli-only"));
         let collisions: Vec<_> = diagnostics
             .iter()
@@ -2606,7 +2650,10 @@ mod tests {
             .iter()
             .find(|s| s.name == "shared")
             .unwrap();
-        assert_eq!(shared.file_path, fallback_first.join("shared/SKILL.md"));
+        assert_eq!(
+            shared.file_path(),
+            Some(fallback_first.join("shared/SKILL.md").as_path())
+        );
         assert_eq!(no_defaults_diags.len(), 1);
         assert_eq!(
             no_defaults_diags[0].collision.as_ref().unwrap().winner_path,
@@ -2623,7 +2670,10 @@ mod tests {
             let entries = resolve_skill_entries_with_home(&symlink_options, Some(&home));
             let (skills, diagnostics, _) = load_skill_entries(&entries);
             assert_eq!(skills.len(), 1);
-            assert_eq!(skills[0].file_path, user_root.join("shared/SKILL.md"));
+            assert_eq!(
+                skills[0].file_path(),
+                Some(user_root.join("shared/SKILL.md").as_path())
+            );
             assert!(diagnostics.is_empty());
         }
     }
@@ -2863,8 +2913,8 @@ mod tests {
         assert_eq!(plugin.skills().len(), 1);
         assert_eq!(plugin.skills()[0].name, "example");
         assert_eq!(
-            plugin.skills()[0].file_path,
-            linked.join("example/SKILL.md")
+            plugin.skills()[0].file_path(),
+            Some(linked.join("example/SKILL.md").as_path())
         );
     }
 
@@ -2971,7 +3021,7 @@ mod tests {
         assert_eq!(
             untrusted_catalog
                 .command_sources
-                .get(&shared.file_path)
+                .get(shared.file_path().unwrap())
                 .unwrap()
                 .scope,
             pi_plugin::CommandSourceScope::User
@@ -2989,7 +3039,7 @@ mod tests {
         assert_eq!(
             trusted_catalog
                 .command_sources
-                .get(&release.file_path)
+                .get(release.file_path().unwrap())
                 .unwrap()
                 .scope,
             pi_plugin::CommandSourceScope::Project

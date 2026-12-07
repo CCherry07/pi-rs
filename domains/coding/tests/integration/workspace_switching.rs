@@ -12,7 +12,7 @@ use pi_plugin::{
     PresentationMode, UiCommand, UiInteraction, UiNode, UiNodeKind, UiSurfaceEvent, UiSurfaceFrame,
     UiSurfaceSnapshot,
 };
-use pi_session::{CreateSessionOptions, PluginUiBridge, PromptOutcome};
+use pi_session::{PluginUiBridge, PromptOutcome};
 use serde_json::json;
 
 use crate::raw_json;
@@ -148,7 +148,7 @@ async fn workspaces_json_supports_interactive_and_direct_switching_and_reload_pr
         .unwrap();
 
     let initial_session_path = agent_dir.join("sessions/alpha.jsonl");
-    let mut create = CreateSessionOptions::jsonl(&initial_session_path)
+    let mut create = pi_coding::jsonl_session_options(&initial_session_path)
         .with_workspace(&initial.spec)
         .unwrap();
     if let Some(meta) = initial.session_metadata() {
@@ -183,7 +183,7 @@ async fn workspaces_json_supports_interactive_and_direct_switching_and_reload_pr
         Some(ws_b.as_path())
     );
     // Switching workspaces allocates the new session file under the target workspace's preset bucket.
-    let expected_beta_dir = pi_session::JsonlSessionRepo::new(agent_dir.join("sessions"))
+    let expected_beta_dir = pi_coding::JsonlSessionRepo::new(agent_dir.join("sessions"))
         .allocate_new_in_bucket(&pi_coding::workspace_session_directory_name("beta"), &ws_b)
         .unwrap()
         .path
@@ -191,7 +191,7 @@ async fn workspaces_json_supports_interactive_and_direct_switching_and_reload_pr
         .unwrap()
         .to_path_buf();
     assert_eq!(
-        beta_session.history().path().parent(),
+        beta_session.history().session_file().unwrap().parent(),
         Some(expected_beta_dir.as_path()),
         "switched session should allocate in target workspace preset's session bucket"
     );
@@ -413,7 +413,7 @@ async fn same_repo_workspace_presets_override_project_settings_across_switch_and
         .build()
         .unwrap();
 
-    let mut create = CreateSessionOptions::jsonl(agent_dir.join("sessions/review.jsonl"))
+    let mut create = pi_coding::jsonl_session_options(agent_dir.join("sessions/review.jsonl"))
         .with_workspace(&initial.spec)
         .unwrap();
     if let Some(meta) = initial.session_metadata() {
@@ -453,7 +453,7 @@ async fn same_repo_workspace_presets_override_project_settings_across_switch_and
     let outcome = session.current().prompt("/workspace plain").await.unwrap();
     assert!(matches!(outcome, PromptOutcome::Handled));
     assert_eq!(
-        session.current().history().path().parent(),
+        session.current().history().session_file().unwrap().parent(),
         Some(agent_dir.join("sessions/--workspace-plain--").as_path()),
         "switching to workspace preset `plain` should allocate inside --workspace-plain--"
     );
@@ -478,7 +478,7 @@ async fn same_repo_workspace_presets_override_project_settings_across_switch_and
         .unwrap();
     assert!(matches!(outcome, PromptOutcome::Handled));
     assert_eq!(
-        session.current().history().path().parent(),
+        session.current().history().session_file().unwrap().parent(),
         Some(repo.join("custom-ws-sessions").as_path()),
         "switching to workspace preset with settings.sessionDir should allocate directly in that directory"
     );
@@ -492,7 +492,7 @@ async fn same_repo_workspace_presets_override_project_settings_across_switch_and
         .unwrap();
     assert!(matches!(outcome, PromptOutcome::Handled));
     assert_eq!(
-        session.current().history().path().parent(),
+        session.current().history().session_file().unwrap().parent(),
         Some(agent_dir.join("sessions/--workspace-implement--").as_path()),
         "same-repo preset `implement` should isolate sessions in --workspace-implement--"
     );

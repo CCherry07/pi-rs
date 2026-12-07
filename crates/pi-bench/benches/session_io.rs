@@ -13,10 +13,10 @@ use pi_plugin::{AgentPluginContext, BoundaryResult, Plugin, PluginError, TurnEnd
 use pi_runtime::PiRuntime;
 use pi_session::{
     ActiveToolsEntry, AgentMessage, AgentSession, AgentSessionOptions, BranchQuery,
-    CompactionSettings, EntryQuery, ExactSessionIdResolution, ForkOptions, ForkPosition,
-    JsonlSessionRepo, ModelChangeEntry, QueueKind, SessionEntry, SessionHeader, SessionMutation,
-    SessionRecord, SessionStore, ThinkingLevelEntry,
+    CompactionSettings, EntryQuery, ForkOptions, ForkPosition, ModelChangeEntry, QueueKind,
+    SessionEntry, SessionHeader, SessionMutation, SessionRecord, SessionStore, ThinkingLevelEntry,
 };
+use pi_session_jsonl::{ExactSessionIdResolution, JsonlSessionRepo};
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 use tempfile::TempDir;
 
@@ -55,7 +55,9 @@ fn main() -> BenchResult {
                     assert_eq!(ids.len(), batch);
                     assert_eq!(fixture.store.stats().message_count, 4_096 + batch as u64);
                     assert_eq!(
-                        SessionStore::read(&fixture.path)?.stats.message_count,
+                        pi_session_jsonl::read_jsonl(&fixture.path)?
+                            .stats
+                            .message_count,
                         4_096 + batch as u64
                     );
                     Ok(())
@@ -74,7 +76,8 @@ fn main() -> BenchResult {
                 parameter_map(&[("history_messages", history), ("kept_messages", kept)]),
                 || seed.open(),
                 |fixture| -> BenchResult<_> {
-                    Ok(fixture.store.fork(
+                    Ok(pi_session_jsonl::fork_jsonl_to_path(
+                        &fixture.store,
                         fixture.directory.path().join("fork.jsonl"),
                         SessionHeader::new("fork"),
                         &ForkOptions::Branch {
@@ -85,7 +88,7 @@ fn main() -> BenchResult {
                 },
                 |fixture, fork| {
                     assert_eq!(fork.stats().message_count, kept as u64);
-                    let disk = SessionStore::read(fork.path())?;
+                    let disk = pi_session_jsonl::read_jsonl(fork.session_file().unwrap())?;
                     assert_eq!(fork.load()?.log, disk.log);
                     assert_eq!(fixture.store.stats().message_count, history as u64);
                     Ok(())
@@ -142,7 +145,7 @@ fn main() -> BenchResult {
                 let messages = if mode == "next_turn" { 4_100 } else { 4_098 };
                 assert_eq!(fixture.session()?.snapshot().agent.messages.len(), messages);
                 assert_eq!(
-                    SessionStore::read(&fixture.storage.path)?
+                    pi_session_jsonl::read_jsonl(&fixture.storage.path)?
                         .stats
                         .message_count,
                     messages as u64
@@ -171,9 +174,9 @@ fn main() -> BenchResult {
             |fixture, cleared| {
                 assert_eq!(cleared.follow_up.len(), count);
                 assert!(fixture.session()?.snapshot().queue.follow_up.is_empty());
-                let restored = executor.block_on(AgentSession::open(
+                let restored = executor.block_on(AgentSession::open_store(
                     runtime(fixture.storage.directory.path())?,
-                    &fixture.storage.path,
+                    pi_session_jsonl::open_jsonl_handle(&fixture.storage.path)?,
                     options(),
                 ))?;
                 assert!(restored.snapshot().queue.follow_up.is_empty());
@@ -304,7 +307,7 @@ impl Seed {
         file.write_all(&self.0)?;
         file.sync_all()?;
         drop(file);
-        let store = SessionStore::open_handle(&path)?;
+        let store = pi_session_jsonl::open_jsonl_handle(&path)?;
         Ok(StoreFixture {
             store,
             path,
@@ -344,9 +347,9 @@ impl<'a> RuntimeFixture<'a> {
 
     fn open(&mut self) -> BenchResult {
         if let Some(runtime) = self.runtime.take() {
-            self.session = Some(self.executor.block_on(AgentSession::open(
+            self.session = Some(self.executor.block_on(AgentSession::open_store(
                 runtime,
-                &self.storage.path,
+                pi_session_jsonl::open_jsonl_handle(&self.storage.path)?,
                 options(),
             ))?);
         }

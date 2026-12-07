@@ -70,7 +70,7 @@ async fn terminal_mcp_auth_publishes_on_next_idle_without_touching_another_live_
             .any(|tool| tool.name == TOOL)
     );
     assert!(
-        !session.path().exists(),
+        !session.session_file().unwrap().exists(),
         "ephemeral failure must not materialize the parent's journal"
     );
 
@@ -78,7 +78,7 @@ async fn terminal_mcp_auth_publishes_on_next_idle_without_touching_another_live_
     // They must remain callable without materializing the parent session.
     current.prompt("/mcp status").await.unwrap();
     assert!(Arc::ptr_eq(&current, &session.current()));
-    assert!(!session.path().exists());
+    assert!(!session.session_file().unwrap().exists());
     current
         .prompt("continue after rejected MCP call")
         .await
@@ -125,10 +125,10 @@ async fn terminal_mcp_auth_publishes_on_next_idle_without_touching_another_live_
             .any(|command| command.name == "mcp")
     );
     assert!(
-        session.path().exists(),
+        session.session_file().unwrap().exists(),
         "the first parent assistant response materializes its journal"
     );
-    let journal = std::fs::read_to_string(session.path()).unwrap();
+    let journal = std::fs::read_to_string(session.session_file().unwrap()).unwrap();
     assert!(
         !journal.contains("fixture-call"),
         "ephemeral tool calls do not enter the parent journal"
@@ -161,7 +161,7 @@ async fn terminal_mcp_auth_publishes_on_next_idle_without_touching_another_live_
         fixture.http.snapshot().calls,
         ["connection-1", "connection-2"]
     );
-    assert!(!other.path().exists());
+    assert!(!other.session_file().unwrap().exists());
     manager.shutdown().await.unwrap();
     fixture
         .http

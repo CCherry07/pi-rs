@@ -564,8 +564,19 @@ impl App {
         let (active_workspace_preset, _) = pi_coding::parse_workspace_preset_metadata(
             session.history().header().metadata.as_deref(),
         );
-        let session_choices_source =
-            Some((session.history().path().to_path_buf(), cwd_path.clone()));
+        let session_choices_source = session
+            .history()
+            .session_file()
+            .map(Path::to_path_buf)
+            .or_else(|| {
+                use pi_coding::CodingContextExt;
+                session
+                    .catalog()
+                    .env()
+                    .agent_dir()
+                    .map(|agent_dir| agent_dir.join("sessions/ephemeral.jsonl"))
+            })
+            .map(|path| (path, cwd_path.clone()));
         let (tree_choices, fork_choices) = session_entry_choices(session);
         let input_history = InputHistory::from_transcript(&transcript);
         let registered_plugins =

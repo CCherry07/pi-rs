@@ -85,7 +85,7 @@ async fn exercise(decision: Decision) {
     let directory = tempfile::tempdir().unwrap();
     let tools = TestToolsPlugin::new();
     let manager = manager(tools.clone());
-    let options = AcpOptions::new(directory.path());
+    let options = AcpOptions::in_memory();
     let options = if decision == Decision::Disabled {
         options
     } else {
@@ -244,7 +244,7 @@ async fn permission_channels_are_isolated_and_survive_reload_and_load() {
     let manager = manager(tools.clone());
     let server = AcpServer::new(
         manager.clone(),
-        AcpOptions::new(directory.path()).request_tool_permissions(Duration::from_secs(5)),
+        AcpOptions::in_memory().request_tool_permissions(Duration::from_secs(5)),
     );
     let (requests, mut pending) = mpsc::unbounded_channel();
     let (client_writer, server_reader) = tokio::io::duplex(64 * 1024);

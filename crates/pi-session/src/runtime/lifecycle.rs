@@ -2,7 +2,7 @@
 use super::activity::{ActivityGuard, ActivityPhase};
 use super::{SESSION_CLOSED, SESSION_SHUTTING_DOWN, SESSION_TRANSITIONING};
 use crate::{SessionShutdownEvent, SessionShutdownReason};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::atomic::{AtomicBool, AtomicU8};
 use std::sync::{Arc, RwLock};
@@ -19,9 +19,10 @@ use super::{AgentSession, SESSION_OPEN, bridge};
 use crate::management::SessionPersistenceConfig;
 use crate::runtime::events::AgentSessionEventHub;
 use crate::{
-    ActiveToolsEntry, AgentSessionOptions, GenericCompactionPolicy, ModelChangeEntry, SessionEntry,
-    SessionError, SessionHeader, SessionIdentity, SessionJournalBackend, SessionModel,
-    SessionStartEvent, SessionStartReason, SessionStore, ThinkingLevelEntry, next_unique_id,
+    ActiveToolsEntry, AgentSessionOptions, GenericCompactionPolicy, ModelChangeEntry,
+    SessionBackendSpec, SessionEntry, SessionError, SessionHeader, SessionIdentity,
+    SessionJournalBackend, SessionModel, SessionStartEvent, SessionStartReason, SessionStore,
+    ThinkingLevelEntry, next_unique_id,
 };
 
 /// A fully constructed session whose `session_start` lifecycle event has not
@@ -101,8 +102,10 @@ impl AgentSession {
         backend: Box<dyn SessionJournalBackend>,
         options: AgentSessionOptions,
     ) -> Result<Arc<Self>, SessionError> {
+        let storage_key = backend.storage_key();
+        let session_file = backend.session_file().map(std::path::Path::to_path_buf);
         let backend_slot = std::sync::Mutex::new(Some(backend));
-        let persistence = SessionPersistenceConfig::Custom(Arc::new(move || {
+        let mut spec = SessionBackendSpec::from_factory(Arc::new(move || {
             backend_slot
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -113,48 +116,43 @@ impl AgentSession {
                     )
                 })
         }));
-        let session = Self::prepare_create_with_persistence(runtime, persistence, options)?
-            .activate(SessionStartEvent {
-                reason: SessionStartReason::Startup,
-                previous_session_file: None,
-            })
-            .await;
-        Ok(session)
+        if let Some(key) = storage_key {
+            spec = spec.with_storage_key(key);
+        }
+        if let Some(file) = session_file {
+            spec = spec.with_session_file(file);
+        }
+        Self::create_with_spec(runtime, spec, options).await
     }
 
-    /// Creates and activates a deferred JSONL-backed session using an independently assembled runtime.
-    /// Product hosts use `MultiSessionManager` to own generation replacement.
+    /// Creates and activates a session backed by a [`SessionBackendSpec`].
     ///
     /// Preparation and activation are private to the session implementation:
     /// ```compile_fail
     /// fn prepare(runtime: pi_runtime::PiRuntime) {
-    ///     pi_session::AgentSession::prepare_create(runtime, "session.jsonl", Default::default());
+    ///     pi_session::AgentSession::prepare_create_with_persistence(
+    ///         runtime,
+    ///         pi_session::SessionPersistenceConfig::Ephemeral,
+    ///         Default::default(),
+    ///     );
     /// }
     /// ```
-    pub async fn create(
+    pub async fn create_with_spec(
         runtime: PiRuntime,
-        path: impl Into<PathBuf>,
+        spec: SessionBackendSpec,
         options: AgentSessionOptions,
     ) -> Result<Arc<Self>, SessionError> {
-        let session = Self::prepare_create(runtime, path, options)?
-            .activate(SessionStartEvent {
-                reason: SessionStartReason::Startup,
-                previous_session_file: None,
-            })
-            .await;
-        Ok(session)
-    }
-
-    pub(crate) fn prepare_create(
-        runtime: PiRuntime,
-        path: impl Into<PathBuf>,
-        options: AgentSessionOptions,
-    ) -> Result<PreparedAgentSession, SessionError> {
-        Self::prepare_create_with_persistence(
+        let session = Self::prepare_create_with_persistence(
             runtime,
-            SessionPersistenceConfig::Jsonl(path.into()),
+            SessionPersistenceConfig::Backend(spec),
             options,
-        )
+        )?
+        .activate(SessionStartEvent {
+            reason: SessionStartReason::Startup,
+            previous_session_file: None,
+        })
+        .await;
+        Ok(session)
     }
 
     pub(crate) fn prepare_create_with_persistence(
@@ -200,12 +198,8 @@ impl AgentSession {
         runtime.agent().set_session_id(Some(header.id.clone()));
         let store = match persistence {
             SessionPersistenceConfig::Ephemeral => SessionStore::ephemeral(header)?,
-            SessionPersistenceConfig::EphemeralAt(path) => {
-                SessionStore::ephemeral_at(path, header)?
-            }
-            SessionPersistenceConfig::Jsonl(path) => SessionStore::create_deferred(path, header)?,
-            SessionPersistenceConfig::Custom(factory) => {
-                SessionStore::with_backend(header, factory()?)?
+            SessionPersistenceConfig::Backend(spec) => {
+                SessionStore::with_backend(header, spec.build()?)?
             }
         };
 
@@ -242,15 +236,13 @@ impl AgentSession {
         })
     }
 
-    /// Restores only data state. Plugin code, registries and resources always
-    /// come from the supplied runtime and are never deserialized from JSONL.
-    pub async fn open(
+    /// Restores only data state from an already-opened [`SessionStore`].
+    /// Plugin code, registries and resources always come from the supplied runtime.
+    pub async fn open_store(
         runtime: PiRuntime,
-        path: impl Into<PathBuf>,
+        store: SessionStore,
         options: AgentSessionOptions,
     ) -> Result<Arc<Self>, SessionError> {
-        let path = path.into();
-        let store = SessionStore::open_handle(&path)?;
         let recovery = SessionRecoveryPlan::prepare(&store)?;
         let session = Self::prepare_loaded(runtime, store, options, recovery)?
             .activate(SessionStartEvent {
@@ -259,6 +251,17 @@ impl AgentSession {
             })
             .await;
         Ok(session)
+    }
+
+    /// Loads an existing session from `backend` via [`SessionJournalBackend::load`]
+    /// and activates a live [`AgentSession`].
+    pub async fn open_backend(
+        runtime: PiRuntime,
+        backend: Box<dyn SessionJournalBackend>,
+        options: AgentSessionOptions,
+    ) -> Result<Arc<Self>, SessionError> {
+        let store = SessionStore::open_backend(backend)?;
+        Self::open_store(runtime, store, options).await
     }
 
     /// Reuses the in-memory log with recovery already prepared by the Manager,
@@ -361,7 +364,14 @@ impl AgentSession {
         let plugin_driver = runtime.plugin_driver();
         let header = store.header();
         let session_dispatch_context = SessionDispatchContext {
-            identity: session_identity(&header, store.path().to_path_buf()),
+            identity: session_identity(
+                &header,
+                store
+                    .session_file()
+                    .map(Path::to_path_buf)
+                    .or_else(|| store.storage_key().map(PathBuf::from))
+                    .unwrap_or_default(),
+            ),
             generation: runtime.generation(),
         };
         let session = Arc::new(Self {

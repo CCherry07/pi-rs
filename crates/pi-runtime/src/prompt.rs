@@ -19,7 +19,48 @@ pub enum DiagnosticKind {
 pub struct ResourceDiagnostic {
     pub kind: DiagnosticKind,
     pub message: String,
-    pub path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+impl ResourceDiagnostic {
+    pub fn for_path(
+        kind: DiagnosticKind,
+        path: impl Into<PathBuf>,
+        message: impl Into<String>,
+    ) -> Self {
+        let path = path.into();
+        let path = (!path.as_os_str().is_empty()).then_some(path);
+        Self {
+            kind,
+            message: message.into(),
+            path,
+            source: None,
+        }
+    }
+
+    pub fn for_source(
+        kind: DiagnosticKind,
+        source: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        let source = source.into();
+        Self {
+            kind,
+            message: message.into(),
+            path: None,
+            source: (!source.is_empty()).then_some(source),
+        }
+    }
+
+    pub fn display_source(&self) -> Option<String> {
+        self.path
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .or_else(|| self.source.clone())
+    }
 }
 
 #[derive(Clone)]

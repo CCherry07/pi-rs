@@ -13,8 +13,7 @@ use pi_session::{
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 use tokio::sync::Notify;
 
-async fn session(turns: Vec<ScriptedTurn>) -> (tempfile::TempDir, Arc<AgentSession>) {
-    let directory = tempfile::tempdir().unwrap();
+async fn session(turns: Vec<ScriptedTurn>) -> Arc<AgentSession> {
     let runtime = PiRuntime::builder()
         .provider(ScriptedProviderPlugin::scripted(turns))
         .agent_options(AgentOptions {
@@ -25,10 +24,9 @@ async fn session(turns: Vec<ScriptedTurn>) -> (tempfile::TempDir, Arc<AgentSessi
         .build()
         .unwrap();
     let options = AgentSessionOptions::default();
-    let session = AgentSession::create_ephemeral(runtime, options)
+    AgentSession::create_ephemeral(runtime, options)
         .await
-        .unwrap();
-    (directory, session)
+        .unwrap()
 }
 
 struct QueueReader {
@@ -60,7 +58,7 @@ fn queue_observer_can_read_activity_without_blocking_the_publishing_executor() {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let (_directory, session) = session(vec![
+            let session = session(vec![
                 ScriptedTurn::Text("one".into()),
                 ScriptedTurn::Text("two".into()),
                 ScriptedTurn::Text("three".into()),
@@ -139,7 +137,7 @@ impl SessionEventObserver for ReentrantObserver {
 
 #[tokio::test]
 async fn synchronous_observers_are_reentrant_ordered_and_do_not_share_broadcast_lag() {
-    let (_directory, session) = session(vec![]).await;
+    let session = session(vec![]).await;
     let mut broadcast = session.subscribe();
     let observer = Arc::new(ReentrantObserver {
         session: Arc::downgrade(&session),
@@ -185,7 +183,7 @@ impl SessionEventObserver for GateObserver {
 }
 
 async fn exercise_backpressure(cancel: bool) {
-    let (_directory, session) = session(vec![ScriptedTurn::Text("done".into())]).await;
+    let session = session(vec![ScriptedTurn::Text("done".into())]).await;
     let observer = Arc::new(GateObserver::default());
     let guard = session.observe_events(observer.clone());
     let running = session.clone();
@@ -250,7 +248,7 @@ async fn dropping_shutdown_during_its_publication_fence_releases_acknowledgement
             Ok(())
         }
     }
-    let (_directory, session) = session(vec![]).await;
+    let session = session(vec![]).await;
     let collected = Arc::new(Collector(Mutex::default()));
     let _collector = session.observe_events(collected.clone());
     let (entered, entering) = std::sync::mpsc::channel();
@@ -360,7 +358,7 @@ async fn rotate_observers(remove_all: bool, first_poll: FirstPoll) {
             Ok(())
         }
     }
-    let (_directory, session) = session(vec![]).await;
+    let session = session(vec![]).await;
     let old = Arc::new(Recorder(Mutex::default(), Default::default()));
     let mut old_guard = Some(session.observe_events(old.clone()));
     let (entered, entering) = std::sync::mpsc::channel();

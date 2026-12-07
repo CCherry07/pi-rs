@@ -1,7 +1,6 @@
 #[path = "classified_tests.rs"]
 mod classified_tests;
 
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -15,8 +14,9 @@ use serde_json::{json, value::RawValue};
 
 use crate::{
     ActiveToolsEntry, AgentSession, AgentSessionOptions, CreateSessionOptions, ForkPosition,
-    ModelChangeEntry, MultiSessionManager, PreparedSessionGeneration, SessionEntry,
-    SessionGenerationRequest, SessionHeader, SessionStore, ThinkingLevelEntry,
+    InMemorySessionRepository, ModelChangeEntry, MultiSessionManager, PreparedSessionGeneration,
+    RepositorySessionFactory, SessionEntry, SessionGenerationRequest, SessionHeader,
+    SessionRepository, SessionStore, ThinkingLevelEntry,
 };
 
 struct Tools(bool);
@@ -73,7 +73,7 @@ fn options(allowed: bool) -> AgentSessionOptions {
     })
 }
 
-fn runtime(_cwd: &Path, ready: bool) -> (PiRuntime, Arc<ScriptedProvider>) {
+fn runtime(ready: bool) -> (PiRuntime, Arc<ScriptedProvider>) {
     let provider = ScriptedProviderPlugin::scripted(vec![ScriptedTurn::Text("done".into()); 8]);
     let capture = provider.provider();
     let runtime = PiRuntime::builder()
@@ -90,8 +90,8 @@ fn runtime(_cwd: &Path, ready: bool) -> (PiRuntime, Arc<ScriptedProvider>) {
     (runtime, capture)
 }
 
-fn saved(_cwd: &Path, path: &Path, tools: &[&str]) {
-    let store = SessionStore::create(path, SessionHeader::new("intent")).unwrap();
+fn saved(repo: &InMemorySessionRepository, tools: &[&str]) -> String {
+    let store = repo.create_store(SessionHeader::new("intent")).unwrap();
     store
         .append_batch([
             SessionEntry::ModelChange(ModelChangeEntry {
@@ -106,6 +106,7 @@ fn saved(_cwd: &Path, path: &Path, tools: &[&str]) {
             }),
         ])
         .unwrap();
+    store.id().to_string()
 }
 
 fn desired(session: &AgentSession) -> Vec<String> {
@@ -130,16 +131,15 @@ fn overlay_ceiling_query_does_not_claim_tool_availability() {
 #[tokio::test]
 async fn passive_resume_and_message_capture_preserve_desired_selection_without_declaring_absent_tools()
  {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("session.jsonl");
-    saved(dir.path(), &path, &["later", "known"]);
-    let before = std::fs::read(&path).unwrap();
-    let (runtime, provider) = runtime(dir.path(), false);
-    let session = AgentSession::open(runtime, &path, options(true))
+    let repo = InMemorySessionRepository::new();
+    let key = saved(&repo, &["later", "known"]);
+    let before = repo.open(&key).unwrap().encode_jsonl().unwrap();
+    let (runtime, provider) = runtime(false);
+    let session = AgentSession::open_store(runtime, repo.open(&key).unwrap(), options(true))
         .await
         .unwrap();
     assert_eq!(
-        std::fs::read(&path).unwrap(),
+        repo.open(&key).unwrap().encode_jsonl().unwrap(),
         before,
         "passive resume must not prune or rewrite v4 intent"
     );
@@ -197,12 +197,15 @@ async fn passive_resume_and_message_capture_preserve_desired_selection_without_d
 
 #[tokio::test]
 async fn exact_absent_selection_is_lazy_and_unknown_names_are_transactionally_rejected() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("draft.jsonl");
-    let (runtime, _) = runtime(dir.path(), false);
-    let session = AgentSession::create(runtime, &path, options(true))
-        .await
-        .unwrap();
+    let repo = InMemorySessionRepository::new();
+    let (runtime, _) = runtime(false);
+    let session = AgentSession::create_with_spec(
+        runtime,
+        repo.create_backend_spec("draft").unwrap(),
+        options(true),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         desired(&session),
         ["known"],
@@ -218,20 +221,22 @@ async fn exact_absent_selection_is_lazy_and_unknown_names_are_transactionally_re
     assert_eq!(session.history().leaf_id(), leaf);
     assert_eq!(desired(&session), ["later", "known"]);
     assert_eq!(session.snapshot().agent.active_tools, ["known"]);
-    assert!(!path.exists());
+    assert!(!session.history().is_materialized());
+    assert!(repo.open("draft").is_err());
     session.shutdown().await;
-    assert!(!path.exists());
+    assert!(!session.history().is_materialized());
+    assert!(repo.open("draft").is_err());
 }
 
 #[tokio::test]
 async fn explicit_empty_or_omitting_pending_selection_never_resurrects_on_capture_or_readiness() {
     for selected in [vec![], vec!["known"]] {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("session.jsonl");
-        saved(dir.path(), &path, &["later", "known"]);
-        let session = AgentSession::open(runtime(dir.path(), false).0, &path, options(true))
-            .await
-            .unwrap();
+        let repo = InMemorySessionRepository::new();
+        let key = saved(&repo, &["later", "known"]);
+        let session =
+            AgentSession::open_store(runtime(false).0, repo.open(&key).unwrap(), options(true))
+                .await
+                .unwrap();
         session.set_active_tools(selected.clone()).unwrap();
         session
             .prompt("Persist the explicit replacement.")
@@ -239,9 +244,10 @@ async fn explicit_empty_or_omitting_pending_selection_never_resurrects_on_captur
             .unwrap();
         assert_eq!(desired(&session), selected);
         session.shutdown().await;
-        let ready = AgentSession::open(runtime(dir.path(), true).0, &path, options(false))
-            .await
-            .unwrap();
+        let ready =
+            AgentSession::open_store(runtime(true).0, repo.open(&key).unwrap(), options(false))
+                .await
+                .unwrap();
         assert_eq!(desired(&ready), selected);
         assert_eq!(ready.snapshot().agent.active_tools, selected);
         ready.shutdown().await;
@@ -250,21 +256,21 @@ async fn explicit_empty_or_omitting_pending_selection_never_resurrects_on_captur
 
 #[tokio::test]
 async fn removed_allowance_prunes_intent_and_default_rejects_absent_names() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("session.jsonl");
-    saved(dir.path(), &path, &["later", "known", "unknown"]);
-    let pending = AgentSession::open(runtime(dir.path(), false).0, &path, options(true))
-        .await
-        .unwrap();
+    let repo = InMemorySessionRepository::new();
+    let key = saved(&repo, &["later", "known", "unknown"]);
+    let pending =
+        AgentSession::open_store(runtime(false).0, repo.open(&key).unwrap(), options(true))
+            .await
+            .unwrap();
     assert_eq!(
         desired(&pending),
         ["later", "known"],
         "allowance is exact, not a wildcard"
     );
     pending.shutdown().await;
-    let removed = AgentSession::open(
-        runtime(dir.path(), false).0,
-        &path,
+    let removed = AgentSession::open_store(
+        runtime(false).0,
+        repo.open(&key).unwrap(),
         AgentSessionOptions::default(),
     )
     .await
@@ -272,9 +278,9 @@ async fn removed_allowance_prunes_intent_and_default_rejects_absent_names() {
     assert_eq!(desired(&removed), ["known"]);
     assert!(removed.set_active_tools(["later"]).is_err());
     removed.shutdown().await;
-    let ready = AgentSession::open(
-        runtime(dir.path(), true).0,
-        &path,
+    let ready = AgentSession::open_store(
+        runtime(true).0,
+        repo.open(&key).unwrap(),
         AgentSessionOptions::default(),
     )
     .await
@@ -286,23 +292,23 @@ async fn removed_allowance_prunes_intent_and_default_rejects_absent_names() {
 
 #[tokio::test]
 async fn branch_checkout_fork_and_reload_restore_branch_local_pending_intent() {
-    let dir = tempfile::tempdir().unwrap();
+    let repo = InMemorySessionRepository::new();
     let mode = Arc::new(AtomicUsize::new(0));
-    let manager = MultiSessionManager::new({
+    let manager = MultiSessionManager::new(RepositorySessionFactory::new(repo.clone(), {
         let mode = mode.clone();
         move |_request: SessionGenerationRequest| {
             let mode = mode.load(Ordering::Acquire);
             async move {
                 Ok(PreparedSessionGeneration::new(
-                    runtime(Path::new("."), mode == 0).0,
+                    runtime(mode == 0).0,
                     options(mode == 1),
                 ))
             }
         }
-    });
+    }));
     let session = manager
-        .create_session(CreateSessionOptions::jsonl(
-            dir.path().join("session.jsonl"),
+        .create_session(CreateSessionOptions::backend_spec(
+            repo.create_backend_spec("session").unwrap(),
         ))
         .await
         .unwrap();
@@ -356,15 +362,20 @@ async fn branch_checkout_fork_and_reload_restore_branch_local_pending_intent() {
 
 #[tokio::test]
 async fn plugin_setter_and_live_desired_reader_preserve_exact_intent_and_current_empty() {
-    let dir = tempfile::tempdir().unwrap();
-    let manager = MultiSessionManager::new(|_request: SessionGenerationRequest| async move {
-        Ok(PreparedSessionGeneration::new(
-            runtime(Path::new("."), false).0,
-            options(true),
-        ))
-    });
+    let repo = InMemorySessionRepository::new();
+    let manager = MultiSessionManager::new(RepositorySessionFactory::new(
+        repo.clone(),
+        |_request: SessionGenerationRequest| async move {
+            Ok(PreparedSessionGeneration::new(
+                runtime(false).0,
+                options(true),
+            ))
+        },
+    ));
     let managed = manager
-        .create_session(CreateSessionOptions::jsonl(dir.path().join("draft.jsonl")))
+        .create_session(CreateSessionOptions::backend_spec(
+            repo.create_backend_spec("draft").unwrap(),
+        ))
         .await
         .unwrap();
     let session = managed.current();
@@ -383,13 +394,13 @@ async fn plugin_setter_and_live_desired_reader_preserve_exact_intent_and_current
     // Simulate an effective discovery update before its message is captured.
     session.runtime.set_active_tools(["known"]).unwrap();
     assert!(session.desired_active_tools().unwrap().is_empty());
-    assert!(!session.history().path().exists());
+    assert!(!session.history().is_materialized());
+    assert!(repo.open("draft").is_err());
     manager.shutdown().await.unwrap();
 
     // Old journals can have no baseline or selected entry at the root.
-    let path = dir.path().join("old.jsonl");
-    saved(dir.path(), &path, &["known"]);
-    let old = AgentSession::open(runtime(dir.path(), false).0, &path, options(false))
+    let key = saved(&repo, &["known"]);
+    let old = AgentSession::open_store(runtime(false).0, repo.open(&key).unwrap(), options(false))
         .await
         .unwrap();
     old.checkout(None).await.unwrap();
@@ -406,13 +417,17 @@ fn historical_candidates_include_header_all_branches_lanes_and_accepted_recovery
         AgentMessage, LaneRecordEntry, MAIN_LANE, NewLaneRecord, OperationIntent, ProvisionedEntry,
         RestoredToolSelection,
     };
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("draft.jsonl");
+    let repo = InMemorySessionRepository::new();
     let mut header = SessionHeader::new("history-candidates");
     header
         .set_initial_active_tools(vec!["initial".into(), "duplicate".into()])
         .unwrap();
-    let store = SessionStore::create_deferred(&path, header).unwrap();
+    let backend = repo
+        .create_backend_spec(&header.id)
+        .unwrap()
+        .build()
+        .unwrap();
+    let store = SessionStore::with_backend(header, backend).unwrap();
     let selection = |names: &[&str]| {
         SessionEntry::ActiveToolsChange(ActiveToolsEntry {
             active_tool_names: names.iter().map(|name| (*name).into()).collect(),
@@ -441,7 +456,8 @@ fn historical_candidates_include_header_all_branches_lanes_and_accepted_recovery
         ["initial", "duplicate", "other_branch", "worker_only"]
     );
     assert_eq!(store.leaf_id(), before_leaf);
-    assert!(!path.exists());
+    assert!(!store.is_materialized());
+    assert!(repo.open("history-candidates").is_err());
 
     let user = AgentMessage::from_message(pi_core::Message::User(pi_core::UserMessage::text(
         "interrupted",
@@ -505,17 +521,18 @@ fn historical_candidates_include_header_all_branches_lanes_and_accepted_recovery
     assert!(store.get_entry("accepted-selection").is_none());
     assert!(store.get_entry("accepted-clear").is_none());
     assert_eq!(store.leaf_id(), before_leaf);
-    assert!(!path.exists());
+    assert!(!store.is_materialized());
+    assert!(repo.open("history-candidates").is_err());
 }
 
 #[tokio::test]
 async fn failed_run_repairs_only_effective_selection_without_overwriting_pending_intent() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("session.jsonl");
-    saved(dir.path(), &path, &["later", "known"]);
-    let session = AgentSession::open(runtime(dir.path(), false).0, &path, options(true))
-        .await
-        .unwrap();
+    let repo = InMemorySessionRepository::new();
+    let key = saved(&repo, &["later", "known"]);
+    let session =
+        AgentSession::open_store(runtime(false).0, repo.open(&key).unwrap(), options(true))
+            .await
+            .unwrap();
     session
         .runtime
         .agent()

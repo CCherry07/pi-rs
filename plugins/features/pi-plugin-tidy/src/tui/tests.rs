@@ -16,8 +16,8 @@ use pi_plugin::ratatui::{
     TuiSpotKey, TuiTheme,
 };
 use pi_plugin::{
-    EmptyActivityLookup, Environment, InMemoryPluginSettingsStore, Plugin, PrepareContext,
-    PresentationDensity, PresentationIconSet, RegistriesBuilder,
+    EmptyActivityLookup, Environment, Plugin, PrepareContext, PresentationDensity,
+    PresentationIconSet, RegistriesBuilder,
 };
 use serde_json::json;
 
@@ -927,7 +927,7 @@ fn tidy_settings_overlay_renders_live_previews_cancels_and_commits_minimal_diff(
 
 #[test]
 fn tidy_settings_overlay_tab_switches_scopes_transfers_edits_and_shows_overrides() {
-    use pi_plugin::{PluginSettingsScopeInfo, PluginSettingsStore};
+    use crate::{InMemoryTidySettingsStore, TidySettingsScopeInfo, TidySettingsStore};
 
     let render_overlay = |overlay: &TidySettingsOverlay, host: &MockHost| -> String {
         let area = Rect::new(0, 0, 84, 18);
@@ -944,24 +944,20 @@ fn tidy_settings_overlay_tab_switches_scopes_transfers_edits_and_shows_overrides
     };
 
     // 1. Project has no tidy section -> smart default selects global; Tab moves pending edit to project.
-    let store_global_default = InMemoryPluginSettingsStore::new()
+    let store_global_default = InMemoryTidySettingsStore::new()
         .with_scopes(vec![
-            PluginSettingsScopeInfo::writable("global", "global")
+            TidySettingsScopeInfo::writable("global", "global")
                 .with_location("~/.pi/agent/settings.json")
                 .with_default(true),
-            PluginSettingsScopeInfo::writable("project", "project")
+            TidySettingsScopeInfo::writable("project", "project")
                 .with_location(".pi/settings.json"),
         ])
-        .with_scoped_namespace(
-            "global",
-            "tidy",
-            json!({ "enabled": true, "style": "frame" }),
-        );
+        .with_scoped_value("global", json!({ "enabled": true, "style": "frame" }));
     let resolved = crate::command::resolve_tidy_scopes(&store_global_default, None).unwrap();
     assert_eq!(resolved.active().info.id, "global");
 
     let initial_cfg =
-        TidyConfig::from_settings(store_global_default.get_namespace("tidy").unwrap().as_ref());
+        TidyConfig::from_settings(store_global_default.get_effective().unwrap().as_ref());
     let (plugin, reg) = build_tidy_registry(initial_cfg);
     let host = MockHost::new(Arc::clone(&reg), Vec::new());
 
@@ -1002,29 +998,21 @@ fn tidy_settings_overlay_tab_switches_scopes_transfers_edits_and_shows_overrides
 
     // 2. Project already defines tidy.style -> smart default picks project; Tab to global reveals
     //    global's base value, marks project override, and keeps live preview truthful.
-    let store_project_override = InMemoryPluginSettingsStore::new()
+    let store_project_override = InMemoryTidySettingsStore::new()
         .with_scopes(vec![
-            PluginSettingsScopeInfo::writable("global", "global")
+            TidySettingsScopeInfo::writable("global", "global")
                 .with_location("~/.pi/agent/settings.json")
                 .with_default(true),
-            PluginSettingsScopeInfo::writable("project", "project")
+            TidySettingsScopeInfo::writable("project", "project")
                 .with_location(".pi/settings.json"),
         ])
-        .with_scoped_namespace(
-            "global",
-            "tidy",
-            json!({ "enabled": true, "style": "frame" }),
-        )
-        .with_scoped_namespace("project", "tidy", json!({ "style": "rail" }));
+        .with_scoped_value("global", json!({ "enabled": true, "style": "frame" }))
+        .with_scoped_value("project", json!({ "style": "rail" }));
 
     let resolved2 = crate::command::resolve_tidy_scopes(&store_project_override, None).unwrap();
     assert_eq!(resolved2.active().info.id, "project");
-    let effective_cfg = TidyConfig::from_settings(
-        store_project_override
-            .get_namespace("tidy")
-            .unwrap()
-            .as_ref(),
-    );
+    let effective_cfg =
+        TidyConfig::from_settings(store_project_override.get_effective().unwrap().as_ref());
     assert_eq!(effective_cfg.style, TidyStyle::Rail);
     let (plugin2, reg2) = build_tidy_registry(effective_cfg);
     let host2 = MockHost::new(Arc::clone(&reg2), Vec::new());
@@ -1061,11 +1049,11 @@ fn tidy_settings_overlay_tab_switches_scopes_transfers_edits_and_shows_overrides
     assert_eq!(plugin2.ui_state.config().style, TidyStyle::Rail);
 
     // 3. Untrusted project -> Tab cannot switch and surfaces the unavailable reason inline.
-    let store_untrusted = InMemoryPluginSettingsStore::new().with_scopes(vec![
-        PluginSettingsScopeInfo::writable("global", "global")
+    let store_untrusted = InMemoryTidySettingsStore::new().with_scopes(vec![
+        TidySettingsScopeInfo::writable("global", "global")
             .with_location("~/.pi/agent/settings.json")
             .with_default(true),
-        PluginSettingsScopeInfo::read_only(
+        TidySettingsScopeInfo::read_only(
             "project",
             "project",
             "Project settings require project trust; use /trust and /reload first",
@@ -1090,24 +1078,22 @@ fn tidy_settings_overlay_tab_switches_scopes_transfers_edits_and_shows_overrides
 }
 
 #[test]
-fn tidy_prepare_reads_plugin_settings_namespace_and_defaults_disabled() {
+fn tidy_prepare_reads_tidy_settings_store_and_defaults_disabled() {
+    use crate::InMemoryTidySettingsStore;
+
     let empty_ctx = PrepareContext::default();
     let default_plugin = TidyPlugin::prepare(&empty_ctx, ()).unwrap().unwrap();
     assert!(!default_plugin.config().enabled);
 
-    let store = Arc::new(InMemoryPluginSettingsStore::new().with_namespace(
-        "tidy",
-        json!({
-            "enabled": true,
-            "style": "frame",
-            "diffContext": 9,
-            "toolRowLines": 2,
-            "userMessageStyle": "rail",
-            "toolColors": {}
-        }),
-    ));
-    let ctx = PrepareContext::default().with_settings(store);
-    let configured = TidyPlugin::prepare(&ctx, ()).unwrap().unwrap();
+    let store = Arc::new(InMemoryTidySettingsStore::new().with_value(json!({
+        "enabled": true,
+        "style": "frame",
+        "diffContext": 9,
+        "toolRowLines": 2,
+        "userMessageStyle": "rail",
+        "toolColors": {}
+    })));
+    let configured = TidyPlugin::from_store(store).unwrap();
     let cfg = configured.config();
     assert!(cfg.enabled);
     assert_eq!(cfg.style, TidyStyle::Frame);

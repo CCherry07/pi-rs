@@ -30,7 +30,6 @@ mod provider;
 #[allow(dead_code)] // Prepared privately for the Task 11 raw-path cutover.
 mod raw_codec;
 mod registry;
-mod settings;
 mod tool;
 mod unwind;
 pub use activity::{
@@ -110,10 +109,6 @@ pub use tool::{
 };
 
 pub use prepare::{PrepareContext, PrepareError, PrepareResult};
-pub use settings::{
-    InMemoryPluginSettingsStore, NoopPluginSettingsStore, PluginSettingsHandle,
-    PluginSettingsScopeInfo, PluginSettingsStore, apply_namespace_patch, merge_settings_values,
-};
 
 pub mod ui;
 pub use ui::{UiComponent, UiComponentUpdate, UiComponentWaker};

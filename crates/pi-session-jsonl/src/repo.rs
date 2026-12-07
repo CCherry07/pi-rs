@@ -2,7 +2,15 @@ use std::ffi::OsStr;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use crate::history::{HistoryError, JsonlSessionMetadata, SESSION_SCHEMA_VERSION, now_ms};
+use pi_session_store::{
+    HistoryError, SESSION_SCHEMA_VERSION, SessionBackendSpec, SessionDocument, SessionRepository,
+    SessionStore, SessionSummary, decode_header_line, validate_session_id,
+};
+use pi_utils::time::unix_timestamp_ms as now_ms;
+
+use crate::backend::JsonlJournalBackend;
+use crate::paths::comparable_path;
+use crate::store::{JsonlSessionMetadata, open_jsonl_handle, read_jsonl};
 
 const PARALLEL_LOOKUP_MIN_FILES: usize = 64;
 const MAX_LOOKUP_WORKERS: usize = 8;
@@ -36,6 +44,10 @@ impl JsonlSessionRepo {
         Self {
             sessions_root: sessions_root.into(),
         }
+    }
+
+    pub fn sessions_root(&self) -> &Path {
+        &self.sessions_root
     }
 
     pub fn allocate_new(&self, cwd: impl AsRef<Path>) -> Result<NewSessionTarget, HistoryError> {
@@ -119,6 +131,99 @@ impl JsonlSessionRepo {
     }
 }
 
+impl SessionRepository for JsonlSessionRepo {
+    fn list(&self) -> Result<Vec<SessionSummary>, HistoryError> {
+        if !self.sessions_root.exists() {
+            return Ok(Vec::new());
+        }
+        let mut summaries = Vec::new();
+        let mut line_buf = Vec::with_capacity(512);
+        let mut dirs = vec![self.sessions_root.clone()];
+        while let Some(dir) = dirs.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.filter_map(Result::ok) {
+                let path = entry.path();
+                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    if path.parent() == Some(self.sessions_root.as_path()) {
+                        dirs.push(path);
+                    }
+                    continue;
+                }
+                if path.extension() != Some(OsStr::new("jsonl")) {
+                    continue;
+                }
+                let Ok(mut file) = std::fs::File::open(&path) else {
+                    continue;
+                };
+                if read_first_line_bytes(&mut file, &mut line_buf).is_none() {
+                    continue;
+                }
+                let Ok(header) = decode_header_line(&line_buf, 1) else {
+                    continue;
+                };
+                let modified_at = file
+                    .metadata()
+                    .ok()
+                    .and_then(|metadata| metadata.modified().ok())
+                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0.0, |duration| duration.as_secs_f64() * 1_000.0);
+                summaries.push(SessionSummary {
+                    id: header.id,
+                    created_at: header.created_at,
+                    modified_at,
+                    source_format: SESSION_SCHEMA_VERSION,
+                    storage_key: Some(comparable_path(&path).to_string_lossy().into_owned()),
+                    session_file: Some(path),
+                    parent_session_id: header.parent_session_id,
+                    metadata: header.metadata,
+                    wire_fields: header.extra,
+                });
+            }
+        }
+        summaries.sort_by(|left, right| {
+            right
+                .modified_at
+                .total_cmp(&left.modified_at)
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        Ok(summaries)
+    }
+
+    fn create_backend_spec(&self, session_id: &str) -> Result<SessionBackendSpec, HistoryError> {
+        validate_session_id(session_id)?;
+        let root = absolute_path(&self.sessions_root)?;
+        let path = root.join(format!(
+            "{}_{session_id}.jsonl",
+            session_timestamp(now_ms())
+        ));
+        Ok(JsonlJournalBackend::deferred_spec(path))
+    }
+
+    fn open(&self, locator: &str) -> Result<SessionStore, HistoryError> {
+        open_jsonl_handle(locator)
+    }
+
+    fn read_document(&self, locator: &str) -> Result<SessionDocument, HistoryError> {
+        read_jsonl(locator)
+    }
+
+    fn normalize_locator(&self, locator: &str) -> String {
+        comparable_path(Path::new(locator))
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    fn delete(&self, locator: &str) -> Result<bool, HistoryError> {
+        match std::fs::remove_file(locator) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
 fn new_target_in(
     directory: PathBuf,
     cwd: PathBuf,
@@ -188,7 +293,6 @@ fn latest_matching_entry(
             .map(|chunk| scope.spawn(move || latest_in_chunk(chunk, id)))
             .collect::<Vec<_>>();
         let mut latest = latest_in_chunk(first, id);
-        // Join in directory order, not completion order, to preserve stable ties.
         for worker in pending {
             let candidate = worker.join().map_err(|_| {
                 HistoryError::Storage("session header lookup worker panicked".into())
@@ -217,7 +321,7 @@ fn latest_in_chunk(entries: &[std::fs::DirEntry], id: &str) -> Option<JsonlSessi
         if !line_buf.contains(&b'\\') && !contains_subslice(&line_buf, id_bytes) {
             continue;
         }
-        let Ok(header) = super::jsonl::decode_header_line(&line_buf, 1) else {
+        let Ok(header) = decode_header_line(&line_buf, 1) else {
             continue;
         };
         if header.id != id {
@@ -291,32 +395,12 @@ fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
             .any(|window| window == needle)
 }
 
-pub fn validate_session_id(id: &str) -> Result<(), HistoryError> {
-    let valid_edge = |byte: u8| byte.is_ascii_alphanumeric();
-    let bytes = id.as_bytes();
-    let valid = bytes.first().is_some_and(|byte| valid_edge(*byte))
-        && bytes.last().is_some_and(|byte| valid_edge(*byte))
-        && bytes
-            .iter()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
-    if valid {
-        Ok(())
-    } else {
-        Err(HistoryError::InvalidPayload(
-            "session id must be non-empty, contain only alphanumeric characters, '-', '_', and '.', and start and end with an alphanumeric character"
-                .to_string(),
-        ))
-    }
-}
-
 fn absolute_path(path: &Path) -> Result<PathBuf, HistoryError> {
     std::path::absolute(path).map_err(HistoryError::from)
 }
 
 fn jsonl_session_directory_name(cwd: &Path) -> String {
     let raw = cwd.to_string_lossy();
-    // Windows canonicalization can add a verbatim prefix. Encode the equivalent
-    // regular path, keeping the second leading separator for UNC paths.
     let (prefix, remainder) = if let Some(network) = raw.strip_prefix(r"\\?\UNC\") {
         ("-", network)
     } else {
@@ -356,8 +440,10 @@ fn civil_date_from_unix_days(days: i64) -> (i64, i64, i64) {
 
 #[cfg(test)]
 mod tests {
+    use pi_session_store::SessionHeader;
+
     use super::*;
-    use crate::history::{SessionHeader, SessionStore};
+    use crate::store::create_jsonl;
 
     #[test]
     fn windows_extended_paths_encode_like_regular_windows_paths() {
@@ -422,7 +508,7 @@ mod tests {
             } else {
                 "other"
             };
-            drop(SessionStore::create(&path, SessionHeader::new(id)).unwrap());
+            drop(create_jsonl(&path, SessionHeader::new(id)).unwrap());
             File::open(&path)
                 .unwrap()
                 .set_times(FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(100)))
@@ -482,7 +568,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let repo = JsonlSessionRepo::new(directory.path().join("sessions"));
         let target = repo.allocate_new(directory.path()).unwrap();
-        drop(SessionStore::create(&target.path, SessionHeader::new(&target.id)).unwrap());
+        drop(create_jsonl(&target.path, SessionHeader::new(&target.id)).unwrap());
         let parent = target.path.parent().unwrap();
         std::fs::set_permissions(&target.path, std::fs::Permissions::from_mode(0o444)).unwrap();
         std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o555)).unwrap();
@@ -517,7 +603,7 @@ mod tests {
 
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let existing_path = path.clone();
-        SessionStore::create(&existing_path, SessionHeader::new("botmux-session")).unwrap();
+        create_jsonl(&existing_path, SessionHeader::new("botmux-session")).unwrap();
         assert!(matches!(
             repo.resolve_exact_id(&first_project, "botmux-session")
                 .unwrap(),
@@ -569,7 +655,7 @@ mod tests {
             serde_json::value::to_raw_value(&serde_json::json!({ "padding": "p".repeat(1024) }))
                 .unwrap(),
         ));
-        drop(SessionStore::create(&long_path, long_header).unwrap());
+        drop(create_jsonl(&long_path, long_header).unwrap());
         assert!(matches!(
             repo.resolve_exact_id(&cwd, "long-id").unwrap(),
             ExactSessionIdResolution::Existing(metadata) if metadata.path == long_path
@@ -612,7 +698,7 @@ mod tests {
             Some(sessions_root.join("--workspace-review--").as_path())
         );
         std::fs::create_dir_all(rev_path.parent().unwrap()).unwrap();
-        drop(SessionStore::create(&rev_path, SessionHeader::new("shared-id")).unwrap());
+        drop(create_jsonl(&rev_path, SessionHeader::new("shared-id")).unwrap());
 
         assert!(matches!(
             repo.resolve_exact_id_in_bucket("--workspace-review--", &cwd, "shared-id")
@@ -629,10 +715,7 @@ mod tests {
         let custom_target = JsonlSessionRepo::allocate_new_in_directory(&custom_dir, &cwd).unwrap();
         assert_eq!(custom_target.path.parent(), Some(custom_dir.as_path()));
         std::fs::create_dir_all(&custom_dir).unwrap();
-        drop(
-            SessionStore::create(&custom_target.path, SessionHeader::new(&custom_target.id))
-                .unwrap(),
-        );
+        drop(create_jsonl(&custom_target.path, SessionHeader::new(&custom_target.id)).unwrap());
         assert!(matches!(
             JsonlSessionRepo::resolve_exact_id_in_directory(&custom_dir, &cwd, &custom_target.id)
                 .unwrap(),

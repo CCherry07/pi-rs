@@ -7,7 +7,7 @@ use pi_plugin::{
     PresentationMode, UiCommand, UiInteraction, UiNode, UiNodeKind, UiSurfaceEvent, UiSurfaceFrame,
     UiSurfaceSnapshot,
 };
-use pi_session::{CreateSessionOptions, PluginUiBridge, PromptOutcome};
+use pi_session::{PluginUiBridge, PromptOutcome};
 use serde_json::Value;
 
 use super::*;
@@ -114,7 +114,7 @@ impl PluginUiBridge for SelectionUi {
 
 async fn interactive(config: Config, ui: Arc<SelectionUi>) -> (Pi, PiSession) {
     let options = pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-        CreateSessionOptions::jsonl(&config.session_path),
+        pi_coding::jsonl_session_options(&config.session_path),
         &config.cwd,
     )
     .unwrap();
@@ -151,7 +151,7 @@ async fn selector_disables_all_features_and_reenables_them_without_changing_othe
         .sessions()
         .create_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                CreateSessionOptions::jsonl(pi.agent_dir().join("sessions/other.jsonl")),
+                pi_coding::jsonl_session_options(pi.agent_dir().join("sessions/other.jsonl")),
                 cwd,
             )
             .unwrap(),

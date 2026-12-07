@@ -6,8 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use pi::core::{ModelId, ProviderId};
 use pi::plugin::{
-    CommandSourceInfo, CommandSourceOrigin, CommandSourceScope, CoreError, Plugin, PluginContext,
-    PluginSettingsHandle, PluginSettingsScopeInfo, PluginSettingsStore, PrepareError,
+    CommandSourceInfo, CommandSourceOrigin, CommandSourceScope, Plugin, PluginContext, PrepareError,
 };
 use pi::prompts::{
     PromptPathEntry, PromptTemplateDiagnosticCode, PromptTemplateLoaderOptions,
@@ -37,7 +36,7 @@ use pi_plugin_powershell::PowerShellPlugin;
 use pi_plugin_read::ConfiguredReadPlugin;
 use pi_plugin_schedule::{ScheduleOptions, SchedulePlugin};
 use pi_plugin_session_transfer::SessionTransferPlugin;
-use pi_plugin_tidy::TidyPlugin;
+use pi_plugin_tidy::{TidyPlugin, TidySettingsScopeInfo, TidySettingsStore};
 use pi_plugin_tool_search::ToolSearchPlugin;
 use pi_plugin_workspace::WorkspacePlugin;
 use pi_plugin_write::WritePlugin;
@@ -117,7 +116,7 @@ fn is_first_party_builtin_tool(name: &str) -> bool {
 /// Configuration, runtime capabilities and activation guards are deliberately separate.
 pub(super) struct GenerationComponents<'a> {
     pub features: FeaturesPlugin,
-    pub plugin_settings: Arc<dyn PluginSettingsStore>,
+    pub tidy_settings: Arc<dyn TidySettingsStore>,
     pub workspace_plugin: WorkspacePlugin,
     pub native: &'a NativePlugins,
     pub javascript: Option<&'a JsPluginGeneration>,
@@ -295,10 +294,14 @@ impl GenerationComponents<'_> {
                                     (scope, source)
                                 }
                                 None => (
-                                    match template.source.kind {
-                                        PromptTemplateSourceKind::Project => "project".to_string(),
-                                        PromptTemplateSourceKind::User => "user".to_string(),
-                                        PromptTemplateSourceKind::Additional => "path".to_string(),
+                                    match template.source().map(|source| source.kind) {
+                                        Some(PromptTemplateSourceKind::Project) => {
+                                            "project".to_string()
+                                        }
+                                        Some(PromptTemplateSourceKind::User) => "user".to_string(),
+                                        Some(PromptTemplateSourceKind::Additional) | None => {
+                                            "path".to_string()
+                                        }
                                     },
                                     None,
                                 ),
@@ -307,7 +310,10 @@ impl GenerationComponents<'_> {
                                 scope,
                                 source,
                                 name: format!("/{}", template.name),
-                                path: template.file_path.display().to_string(),
+                                path: template
+                                    .file_path()
+                                    .map(|path| path.display().to_string())
+                                    .unwrap_or_default(),
                             }
                         })
                         .collect();
@@ -370,7 +376,10 @@ impl GenerationComponents<'_> {
                                 scope,
                                 source,
                                 name: skill.name.clone(),
-                                path: skill.file_path.display().to_string(),
+                                path: skill
+                                    .file_path()
+                                    .map(|path| path.display().to_string())
+                                    .unwrap_or_default(),
                             }
                         })
                         .collect();
@@ -438,14 +447,24 @@ impl GenerationComponents<'_> {
             let plugin = Arc::clone(plugin);
             builder = builder.try_plugin_arc(move || Ok::<_, String>(Arc::clone(&plugin)));
         }
-        builder = builder.map_runtime_builder(|inner| {
+        let tidy_store = Arc::clone(&self.tidy_settings);
+        builder = builder.map_runtime_builder(move |inner| {
+            let store = Arc::clone(&tidy_store);
             #[cfg(feature = "ratatui")]
             {
-                inner.prepare_tui_plugin::<TidyPlugin>(())
+                inner.prepare_tui_plugin_with(move |_| {
+                    let plugin = Arc::new(TidyPlugin::from_store(Arc::clone(&store))?);
+                    let core: Arc<dyn Plugin> = plugin.clone();
+                    let tui: Arc<dyn pi::plugin::ratatui::TuiPlugin> = plugin;
+                    Ok::<_, String>(Some((core, tui)))
+                })
             }
             #[cfg(not(feature = "ratatui"))]
             {
-                inner.prepare_plugin::<TidyPlugin>(())
+                inner.prepare_plugin_with(move |_| {
+                    let plugin = TidyPlugin::from_store(Arc::clone(&store))?;
+                    Ok::<_, String>(Some(Arc::new(plugin) as Arc<dyn Plugin>))
+                })
             }
         });
         if let Some(js_generation) = self.javascript {
@@ -470,8 +489,7 @@ impl GenerationComponents<'_> {
         let mut env = coding_environment(
             workspace,
             Some(CodingHostContext::new(&config.agent_dir, project_trusted)),
-        )
-        .with_extension(PluginSettingsHandle::new(Arc::clone(&self.plugin_settings)));
+        );
         if let Some(lease) = base_tool_lease {
             env = env.with_extension(lease);
         }
@@ -548,11 +566,12 @@ impl GenerationComponents<'_> {
             .unwrap_or_default();
         diagnostics.extend(skill_diagnostics);
         for diag in runtime.resource_diagnostics() {
+            let loser = diag.display_source();
             diagnostics.push(StartupResourceDiagnostic {
                 category: "Resource warnings".to_string(),
                 message: diag.message,
                 winner: None,
-                loser: (!diag.path.as_os_str().is_empty()).then(|| diag.path.display().to_string()),
+                loser,
             });
         }
 
@@ -766,12 +785,14 @@ fn display_project_settings_path(cwd: &Path, path: &Path) -> String {
     path.display().to_string()
 }
 
-pub(super) struct CodingPluginSettingsStore {
+const TIDY_SETTINGS_NAMESPACE: &str = "tidy";
+
+pub(super) struct CodingTidySettingsStore {
     settings: pi_settings::SettingsManager,
     context: pi_settings::SettingsContext,
 }
 
-impl CodingPluginSettingsStore {
+impl CodingTidySettingsStore {
     pub(super) fn new(
         settings: pi_settings::SettingsManager,
         context: pi_settings::SettingsContext,
@@ -780,46 +801,46 @@ impl CodingPluginSettingsStore {
     }
 }
 
-impl PluginSettingsStore for CodingPluginSettingsStore {
-    fn get_namespace(&self, namespace: &str) -> pi::plugin::Result<Option<serde_json::Value>> {
+impl TidySettingsStore for CodingTidySettingsStore {
+    fn get_effective(&self) -> Result<Option<serde_json::Value>, String> {
         let snapshot = self.settings.load(&self.context);
-        Ok(snapshot.plugin_namespace(namespace).cloned())
+        Ok(snapshot.plugin_namespace(TIDY_SETTINGS_NAMESPACE).cloned())
     }
 
-    fn patch_namespace(&self, namespace: &str, patch: serde_json::Value) -> pi::plugin::Result<()> {
+    fn patch_default(&self, patch: serde_json::Value) -> Result<(), String> {
         self.settings
-            .patch_plugin_namespace(namespace, patch)
-            .map_err(|error| CoreError::Settings(error.to_string()))
+            .patch_plugin_namespace(TIDY_SETTINGS_NAMESPACE, patch)
+            .map_err(|error| error.to_string())
     }
 
-    fn scopes(&self) -> Vec<PluginSettingsScopeInfo> {
+    fn scopes(&self) -> Vec<TidySettingsScopeInfo> {
         let global_location = display_global_settings_path(&self.settings.global_path());
         let project_location = display_project_settings_path(
             &self.context.cwd,
             &self.settings.project_path(&self.context.cwd),
         );
         let project_scope = if self.context.workspace_overlay.is_some() {
-            PluginSettingsScopeInfo::read_only(
+            TidySettingsScopeInfo::read_only(
                 "project",
                 "project",
                 WORKSPACE_PRESET_SKIPS_PROJECT_MESSAGE,
             )
             .with_location(project_location)
         } else if !self.context.project_trusted {
-            PluginSettingsScopeInfo::read_only("project", "project", PROJECT_TRUST_REQUIRED_MESSAGE)
+            TidySettingsScopeInfo::read_only("project", "project", PROJECT_TRUST_REQUIRED_MESSAGE)
                 .with_location(project_location)
         } else {
-            PluginSettingsScopeInfo::writable("project", "project").with_location(project_location)
+            TidySettingsScopeInfo::writable("project", "project").with_location(project_location)
         };
         let mut scopes = vec![
-            PluginSettingsScopeInfo::writable("global", "global")
+            TidySettingsScopeInfo::writable("global", "global")
                 .with_location(global_location)
                 .with_default(true),
             project_scope,
         ];
         if let Some(overlay) = &self.context.workspace_overlay {
             scopes.push(
-                PluginSettingsScopeInfo::read_only(
+                TidySettingsScopeInfo::read_only(
                     "workspace",
                     "workspace",
                     WORKSPACE_PRESET_READ_ONLY_MESSAGE,
@@ -830,72 +851,64 @@ impl PluginSettingsStore for CodingPluginSettingsStore {
         scopes
     }
 
-    fn get_namespace_in_scope(
-        &self,
-        scope: &str,
-        namespace: &str,
-    ) -> pi::plugin::Result<Option<serde_json::Value>> {
+    fn get_in_scope(&self, scope: &str) -> Result<Option<serde_json::Value>, String> {
         let snapshot = self.settings.load(&self.context);
         match scope.trim().to_ascii_lowercase().as_str() {
             "global" => Ok(snapshot
-                .plugin_namespace_in_scope(pi_settings::SettingsScope::Global, namespace)
+                .plugin_namespace_in_scope(
+                    pi_settings::SettingsScope::Global,
+                    TIDY_SETTINGS_NAMESPACE,
+                )
                 .cloned()),
             "project" => Ok(snapshot
-                .plugin_namespace_in_scope(pi_settings::SettingsScope::Project, namespace)
+                .plugin_namespace_in_scope(
+                    pi_settings::SettingsScope::Project,
+                    TIDY_SETTINGS_NAMESPACE,
+                )
                 .cloned()),
             "workspace" if self.context.workspace_overlay.is_some() => Ok(snapshot
-                .plugin_namespace_in_scope(pi_settings::SettingsScope::Workspace, namespace)
+                .plugin_namespace_in_scope(
+                    pi_settings::SettingsScope::Workspace,
+                    TIDY_SETTINGS_NAMESPACE,
+                )
                 .cloned()),
-            _ => Err(CoreError::Settings(format!(
-                "unknown settings scope `{scope}`"
-            ))),
+            _ => Err(format!("unknown settings scope `{scope}`")),
         }
     }
 
-    fn patch_namespace_in_scope(
-        &self,
-        scope: &str,
-        namespace: &str,
-        patch: serde_json::Value,
-    ) -> pi::plugin::Result<()> {
+    fn patch_in_scope(&self, scope: &str, patch: serde_json::Value) -> Result<(), String> {
         match scope.trim().to_ascii_lowercase().as_str() {
             "global" => self
                 .settings
                 .patch_plugin_namespace_in_scope(
                     &self.context,
                     pi_settings::SettingsScope::Global,
-                    namespace,
+                    TIDY_SETTINGS_NAMESPACE,
                     patch,
                 )
                 .map(|_| ())
-                .map_err(|error| CoreError::Settings(error.to_string())),
+                .map_err(|error| error.to_string()),
             "project" => {
                 if self.context.workspace_overlay.is_some() {
-                    return Err(CoreError::Settings(
-                        WORKSPACE_PRESET_SKIPS_PROJECT_MESSAGE.to_string(),
-                    ));
+                    return Err(WORKSPACE_PRESET_SKIPS_PROJECT_MESSAGE.to_string());
                 }
                 if !self.context.project_trusted {
-                    return Err(CoreError::Settings(
-                        PROJECT_TRUST_REQUIRED_MESSAGE.to_string(),
-                    ));
+                    return Err(PROJECT_TRUST_REQUIRED_MESSAGE.to_string());
                 }
                 self.settings
                     .patch_plugin_namespace_in_scope(
                         &self.context,
                         pi_settings::SettingsScope::Project,
-                        namespace,
+                        TIDY_SETTINGS_NAMESPACE,
                         patch,
                     )
                     .map(|_| ())
-                    .map_err(|error| CoreError::Settings(error.to_string()))
+                    .map_err(|error| error.to_string())
             }
-            "workspace" if self.context.workspace_overlay.is_some() => Err(CoreError::Settings(
-                WORKSPACE_PRESET_READ_ONLY_MESSAGE.to_string(),
-            )),
-            _ => Err(CoreError::Settings(format!(
-                "unknown settings scope `{scope}`"
-            ))),
+            "workspace" if self.context.workspace_overlay.is_some() => {
+                Err(WORKSPACE_PRESET_READ_ONLY_MESSAGE.to_string())
+            }
+            _ => Err(format!("unknown settings scope `{scope}`")),
         }
     }
 }

@@ -13,9 +13,12 @@ const GENERIC_PACKAGES: &[&str] = &[
     "pi-plugin",
     "pi-agent",
     "pi-runtime",
+    "pi-session-store",
     "pi-session",
     "pi-eval",
 ];
+const FORBIDDEN_SESSION_STORE_DISK_DEPS: &[&str] = &["same-file", "tempfile", "pi-session-jsonl"];
+const FORBIDDEN_SESSION_RUNTIME_DISK_DEPS: &[&str] = &["same-file", "pi-session-jsonl"];
 const SDK_FACADE_PACKAGES: &[&str] = &["pi", "pi-macros"];
 const CODING_PRODUCTS: &[&str] = &["pi-coding", "pi-coding-eval"];
 const PRODUCT_DIRECTORIES: &[&str] = &["domains", "apps", "plugins", "bindings", "packages"];
@@ -286,6 +289,48 @@ fn workspace_respects_domain_dependency_boundaries() {
         coding_dependency_violations(&metadata)
             .expect("validate Coding product boundaries for every crates/ workspace package"),
     );
+    let session_store_roots = named_workspace_packages(&metadata, &["pi-session-store"])
+        .expect("locate pi-session-store");
+    violations.extend(
+        trace_dependency_violations(&metadata, &session_store_roots, false, |package| {
+            FORBIDDEN_SESSION_STORE_DISK_DEPS.contains(&package.name.as_str())
+        })
+        .expect("validate zero disk/JSONL dependencies in pi-session-store"),
+    );
+    let session_runtime_roots =
+        named_workspace_packages(&metadata, &["pi-session"]).expect("locate pi-session");
+    violations.extend(
+        trace_dependency_violations(&metadata, &session_runtime_roots, false, |package| {
+            FORBIDDEN_SESSION_RUNTIME_DISK_DEPS.contains(&package.name.as_str())
+        })
+        .expect("validate zero JSONL/same-file dependencies in pi-session"),
+    );
+    let resolve = metadata
+        .resolve
+        .as_ref()
+        .expect("cargo metadata must include resolved graph");
+    let packages_by_id = metadata
+        .packages
+        .iter()
+        .map(|package| (package.id.as_str(), package))
+        .collect::<HashMap<_, _>>();
+    for root in &session_runtime_roots {
+        if let Some(node) = resolve.nodes.iter().find(|node| node.id == root.id) {
+            for dep in &node.deps {
+                if dep.uses(false).next().is_some()
+                    && let Some(target) = packages_by_id.get(dep.pkg.as_str())
+                    && target.name == "tempfile"
+                {
+                    violations.push(format!(
+                        "{} --[{}]--> {}",
+                        root.name,
+                        dep.description(false),
+                        target.name
+                    ));
+                }
+            }
+        }
+    }
 
     let minimal_output = Command::new(env!("CARGO"))
         .current_dir(workspace)

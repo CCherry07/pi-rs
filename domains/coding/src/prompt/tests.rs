@@ -83,13 +83,12 @@ fn options_runtime(
         .provider(provider)
         .plugin(pi_plugin_read::ReadPlugin)
         .plugin(pi_plugin_write::WritePlugin)
-        .plugin(SkillsPlugin::from_skills([SkillInfo {
-            name: "inspect".into(),
-            description: "Inspect the project".into(),
-            file_path: cwd.join("inspect/SKILL.md"),
-            content: "body".into(),
-            disable_model_invocation: false,
-        }]))
+        .plugin(SkillsPlugin::from_skills([SkillInfo::from_file(
+            "inspect",
+            "Inspect the project",
+            cwd.join("inspect/SKILL.md"),
+            "body",
+        )]))
         .agent_options(AgentOptions {
             active_tools: vec!["read".into()],
             ..Default::default()
@@ -118,9 +117,13 @@ async fn mutable_hook_options_persist_section_deltas_and_resume_without_repeatin
             ..Default::default()
         })
     };
-    let session = AgentSession::create(runtime, &path, options())
-        .await
-        .unwrap();
+    let session = AgentSession::create_with_spec(
+        runtime,
+        pi_session_jsonl::JsonlJournalBackend::deferred_spec(&path),
+        options(),
+    )
+    .await
+    .unwrap();
     assert!(!path.exists());
     session.prompt("first").await.unwrap();
     assert!(path.exists());
@@ -204,9 +207,9 @@ async fn mutable_hook_options_persist_section_deltas_and_resume_without_repeatin
     stage.store(2, Ordering::SeqCst);
     let plugin = ScriptedProviderPlugin::scripted([ScriptedTurn::Text("resumed".into())]);
     let provider = plugin.provider();
-    let resumed = AgentSession::open(
+    let resumed = AgentSession::open_store(
         options_runtime(stage, directory.path(), plugin),
-        &path,
+        pi_session_jsonl::open_jsonl_handle(&path).unwrap(),
         options(),
     )
     .await
@@ -254,13 +257,12 @@ async fn hidden_read_declaration_uses_indirect_skill_instructions() {
             mode: CodemodeMode::Only,
             ..Default::default()
         }))
-        .plugin(SkillsPlugin::from_skills([SkillInfo {
-            name: "inspect".into(),
-            description: "Inspect the project".into(),
-            file_path: directory.path().join("inspect/SKILL.md"),
-            content: "body".into(),
-            disable_model_invocation: false,
-        }]))
+        .plugin(SkillsPlugin::from_skills([SkillInfo::from_file(
+            "inspect",
+            "Inspect the project",
+            directory.path().join("inspect/SKILL.md"),
+            "body",
+        )]))
         .agent_options(AgentOptions {
             active_tools: vec!["read".into(), "codemode".into()],
             ..Default::default()

@@ -15,9 +15,9 @@ use pi_rpc::rpc::dispatch;
 use pi_runtime::PiRuntime;
 use pi_session::{
     AgentMessage, AgentSession, AgentSessionOptions, CompactionSettings, CreateSessionOptions,
-    ModelSwitchPolicy, MultiSessionManager, OpenSessionOptions, PiSession,
-    PreparedSessionGeneration, SessionEntry, SessionGenerationRequest, SessionHeader,
-    SessionSetting, SessionSettingsWriter, SessionStore,
+    InMemorySessionRepository, ModelSwitchPolicy, MultiSessionManager, OpenSessionOptions,
+    PiSession, PreparedSessionGeneration, RepositorySessionFactory, SessionEntry,
+    SessionGenerationRequest, SessionHeader, SessionSetting, SessionSettingsWriter, SessionStore,
 };
 use pi_test_support::{ScriptedProviderPlugin, raw_json_value};
 use serde_json::{Value, json};
@@ -96,7 +96,13 @@ fn make_manager(
     policy: ModelSwitchPolicy,
     preferences: Arc<Preferences>,
 ) -> MultiSessionManager {
-    manager_with_plugin(models, policy, preferences, None)
+    manager_with_repo_and_plugin(
+        InMemorySessionRepository::new(),
+        models,
+        policy,
+        preferences,
+        None,
+    )
 }
 
 fn manager_with_plugin(
@@ -105,57 +111,77 @@ fn manager_with_plugin(
     preferences: Arc<Preferences>,
     plugin: Option<Arc<dyn Plugin>>,
 ) -> MultiSessionManager {
-    MultiSessionManager::new(move |request: SessionGenerationRequest| {
-        let models = models.clone();
-        let policy = policy.clone();
-        let preferences = preferences.clone();
-        let plugin = plugin.clone();
-        async move {
-            let cwd = request
-                .header_wire_fields
-                .get("cwd")
-                .and_then(|raw| serde_json::from_str::<PathBuf>(raw.get()).ok())
-                .unwrap_or_else(|| {
-                    request
-                        .session_path
-                        .parent()
-                        .unwrap_or_else(|| Path::new("."))
-                        .to_path_buf()
-                });
-            let mut builder = PiRuntime::builder()
-                .provider(ScriptedProviderPlugin::scripted([]))
-                .provider(Models(models.clone()))
-                .plugin(PromptTemplatesPlugin::load(
-                    PromptTemplateLoaderOptions::new(&cwd, cwd.join("agent")),
+    manager_with_repo_and_plugin(
+        InMemorySessionRepository::new(),
+        models,
+        policy,
+        preferences,
+        plugin,
+    )
+}
+
+fn manager_with_repo_and_plugin(
+    repo: InMemorySessionRepository,
+    models: Vec<ModelSpec>,
+    policy: ModelSwitchPolicy,
+    preferences: Arc<Preferences>,
+    plugin: Option<Arc<dyn Plugin>>,
+) -> MultiSessionManager {
+    MultiSessionManager::new(RepositorySessionFactory::new(
+        repo,
+        move |request: SessionGenerationRequest| {
+            let models = models.clone();
+            let policy = policy.clone();
+            let preferences = preferences.clone();
+            let plugin = plugin.clone();
+            async move {
+                let cwd = request
+                    .header_wire_fields
+                    .get("cwd")
+                    .and_then(|raw| serde_json::from_str::<PathBuf>(raw.get()).ok())
+                    .unwrap_or_else(|| {
+                        request
+                            .session_file
+                            .as_deref()
+                            .and_then(Path::parent)
+                            .unwrap_or_else(|| Path::new("."))
+                            .to_path_buf()
+                    });
+                let mut builder = PiRuntime::builder()
+                    .provider(ScriptedProviderPlugin::scripted([]))
+                    .provider(Models(models.clone()))
+                    .plugin(PromptTemplatesPlugin::load(
+                        PromptTemplateLoaderOptions::new(&cwd, cwd.join("agent")),
+                    ))
+                    .plugin(SkillsPlugin::load(SkillLoaderOptions::new(
+                        &cwd,
+                        cwd.join("agent"),
+                    )))
+                    .plugin(CatalogCommands)
+                    .agent_options(AgentOptions {
+                        provider_id: "scripted".into(),
+                        model_id: models[0].id.clone(),
+                        thinking_level: ThinkingLevel::Medium,
+                        ..AgentOptions::default()
+                    });
+                if let Some(plugin) = plugin {
+                    builder = builder.plugin_arc(plugin);
+                }
+                let runtime = builder.build()?;
+                Ok(PreparedSessionGeneration::new(
+                    runtime,
+                    AgentSessionOptions::default()
+                        .compaction(CompactionSettings {
+                            enabled: false,
+                            keep_recent_tokens: 1,
+                            ..CompactionSettings::default()
+                        })
+                        .model_switch(policy)
+                        .settings_writer(preferences),
                 ))
-                .plugin(SkillsPlugin::load(SkillLoaderOptions::new(
-                    &cwd,
-                    cwd.join("agent"),
-                )))
-                .plugin(CatalogCommands)
-                .agent_options(AgentOptions {
-                    provider_id: "scripted".into(),
-                    model_id: models[0].id.clone(),
-                    thinking_level: ThinkingLevel::Medium,
-                    ..AgentOptions::default()
-                });
-            if let Some(plugin) = plugin {
-                builder = builder.plugin_arc(plugin);
             }
-            let runtime = builder.build()?;
-            Ok(PreparedSessionGeneration::new(
-                runtime,
-                AgentSessionOptions::default()
-                    .compaction(CompactionSettings {
-                        enabled: false,
-                        keep_recent_tokens: 1,
-                        ..CompactionSettings::default()
-                    })
-                    .model_switch(policy)
-                    .settings_writer(preferences),
-            ))
-        }
-    })
+        },
+    ))
 }
 
 struct SessionControls {
@@ -309,7 +335,9 @@ impl Plugin for SessionControls {
 async fn session_cancellation_and_manual_compaction_match_rpc_responses() {
     for cancel in [true, false] {
         let directory = tempfile::tempdir().unwrap();
-        let manager = manager_with_plugin(
+        let repo = InMemorySessionRepository::new();
+        let manager = manager_with_repo_and_plugin(
+            repo.clone(),
             models(&["a"]),
             ModelSwitchPolicy::default(),
             Arc::default(),
@@ -320,8 +348,10 @@ async fn session_cancellation_and_manual_compaction_match_rpc_responses() {
             request(&empty, json!({"type":"compact"})).await["error"],
             "Nothing to compact (session too small)"
         );
-        let path = directory.path().join("history.jsonl");
-        let store = SessionStore::create(&path, SessionHeader::new("control-history")).unwrap();
+        let store = repo
+            .create_store(SessionHeader::new("control-history"))
+            .unwrap();
+        let session_locator = store.storage_key().unwrap().to_string();
         append(
             &store,
             json!({"role":"user","content":"first question","timestamp":1}),
@@ -372,7 +402,7 @@ async fn session_cancellation_and_manual_compaction_match_rpc_responses() {
                 json!({"type":"fork", "entryId":last_user}),
                 json!({"type":"clone"}),
                 json!({"type":"new_session"}),
-                json!({"type":"switch_session", "sessionPath":path}),
+                json!({"type":"switch_session", "sessionPath":session_locator}),
             ] {
                 assert_eq!(success(&session, command).await, json!({"cancelled":true}));
                 assert_eq!(session.current().history().header().id, before);
@@ -420,7 +450,7 @@ async fn success(session: &PiSession, command: Value) -> Value {
 async fn create(manager: &MultiSessionManager, cwd: &Path) -> PiSession {
     manager
         .create_session(
-            CreateSessionOptions::jsonl(cwd.join("session.jsonl"))
+            CreateSessionOptions::ephemeral()
                 .wire_field("cwd", &cwd)
                 .unwrap(),
         )
@@ -674,9 +704,7 @@ async fn session_metadata_has_stable_entry_identity_and_label_timestamp() {
 
 #[tokio::test]
 async fn native_tree_navigation_and_labels_use_public_rpc_commands() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("tree.jsonl");
-    let store = SessionStore::create(&path, SessionHeader::new("rpc-tree")).unwrap();
+    let store = SessionStore::ephemeral(SessionHeader::new("rpc-tree")).unwrap();
     append(
         &store,
         json!({"role":"user","content":"root question","timestamp":1}),
@@ -809,9 +837,7 @@ fn append(store: &SessionStore, message: Value) -> String {
 
 #[tokio::test]
 async fn history_queries_preserve_messages_labels_and_last_reply_semantics() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("history.jsonl");
-    let store = SessionStore::create(&path, SessionHeader::new("rpc-history")).unwrap();
+    let store = SessionStore::ephemeral(SessionHeader::new("rpc-history")).unwrap();
     let user = json!({"role":"user","content":"first","timestamp":1,"futureField":{"keep":true}});
     let user_id = append(&store, user.clone());
     append(
@@ -885,7 +911,14 @@ async fn history_queries_preserve_messages_labels_and_last_reply_semantics() {
 #[tokio::test]
 async fn session_controls_clone_non_message_entries_and_fork_only_user_messages() {
     let directory = tempfile::tempdir().unwrap();
-    let manager = make_manager(models(&["a"]), ModelSwitchPolicy::default(), Arc::default());
+    let repo = InMemorySessionRepository::new();
+    let manager = manager_with_repo_and_plugin(
+        repo.clone(),
+        models(&["a"]),
+        ModelSwitchPolicy::default(),
+        Arc::default(),
+        None,
+    );
     let session = create(&manager, directory.path()).await;
     assert_eq!(
         success(&session, json!({"type":"get_last_assistant_text"})).await,
@@ -912,8 +945,8 @@ async fn session_controls_clone_non_message_entries_and_fork_only_user_messages(
         success(&session, json!({"type":"get_state"})).await["sessionName"],
         "example"
     );
-    let path = directory.path().join("saved.jsonl");
-    let store = SessionStore::create(&path, SessionHeader::new("rpc-saved")).unwrap();
+    let store = repo.create_store(SessionHeader::new("rpc-saved")).unwrap();
+    let saved_locator = store.storage_key().unwrap().to_string();
     let user = append(
         &store,
         json!({"role":"user","content":"fork text","timestamp":1}),
@@ -928,7 +961,7 @@ async fn session_controls_clone_non_message_entries_and_fork_only_user_messages(
     assert_eq!(
         success(
             &session,
-            json!({"type":"switch_session","sessionPath":path})
+            json!({"type":"switch_session","sessionPath":saved_locator})
         )
         .await,
         json!({"cancelled":false})
@@ -1277,12 +1310,7 @@ async fn all_model_response_surfaces_preserve_optional_catalog_metadata() {
 async fn last_assistant_text_matches_executed_legacy_oracle() {
     let corpus: Value = serde_json::from_str(include_str!("fixtures/rpc-last-text.json")).unwrap();
     for case in corpus["cases"].as_array().unwrap() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = SessionStore::create(
-            directory.path().join("history.jsonl"),
-            SessionHeader::new("last-text"),
-        )
-        .unwrap();
+        let store = SessionStore::ephemeral(SessionHeader::new("last-text")).unwrap();
         for input in case["messages"].as_array().unwrap() {
             let mut message = assistant("", input["stopReason"].as_str().unwrap());
             message["content"] = input["content"].clone();

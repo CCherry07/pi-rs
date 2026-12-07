@@ -26,9 +26,9 @@ pub use runtime::{
 
 pub use management::{
     AgentSessionReplacement, AllocatedSessionTarget, LiveRuntimeScopeId,
-    NewSessionAllocationRequest, PreparedSessionGeneration, SessionGenerationActivation,
-    SessionGenerationFactory, SessionGenerationOverlay, SessionGenerationRequest,
-    SessionPersistenceSnapshot, default_allocate_new_session,
+    NewSessionAllocationRequest, PreparedSessionGeneration, RepositorySessionFactory,
+    SessionGenerationActivation, SessionGenerationFactory, SessionGenerationOverlay,
+    SessionGenerationRequest, SessionPersistenceSnapshot, default_allocate_new_session,
 };
 pub(crate) use runtime::PreparedAgentSession;
 pub use runtime::compaction::{
@@ -51,8 +51,9 @@ pub use runtime::events::{
 };
 
 pub use management::{
-    CreateSessionOptions, MultiSessionManager, MultiSessionManagerError, OpenSessionOptions,
-    PiSession, SessionBackendFactory, SessionPersistenceConfig, SessionSource, WeakPiSession,
+    CreateSessionOptions, IntoSessionLocator, MultiSessionManager, MultiSessionManagerError,
+    OpenSessionOptions, PiSession, SessionBackendFactory, SessionBackendSpec,
+    SessionPersistenceConfig, SessionSource, WeakPiSession,
 };
 pub use pi_plugin::{ForkPosition, NoticeLevel};
 pub use plugin::{

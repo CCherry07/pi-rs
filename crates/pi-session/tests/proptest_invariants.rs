@@ -3,16 +3,14 @@
 //! across provider and runtime projections.
 
 use std::collections::HashSet;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::path::Path;
 use std::sync::Arc;
 
 use pi_core::{ContentBlock, Message, ModelSpec, PluginId, StopReason, ToolCall};
 use pi_runtime::PiRuntime;
 use pi_session::{
     AgentMessage, AgentSession, AgentSessionOptions, AutoRetrySettings, CompactionEntry,
-    ForkOptions, MAIN_LANE, SessionEntry, SessionHeader, SessionStore,
+    ForkOptions, JsonlTailRepair, MAIN_LANE, SessionEntry, SessionHeader, SessionStore,
+    decode_jsonl_bytes,
 };
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 use proptest::prelude::*;
@@ -109,26 +107,25 @@ fn arb_store_op() -> impl Strategy<Value = StoreOp> {
     ]
 }
 
-fn tear_last_jsonl_line(path: &Path, ratio: u8, strip_newline_only: bool) {
-    let bytes = fs::read(path).unwrap();
-    let trimmed = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+fn tear_last_jsonl_line(bytes: &[u8], ratio: u8, strip_newline_only: bool) -> Vec<u8> {
+    let trimmed = bytes.strip_suffix(b"\n").unwrap_or(bytes);
     let Some(last_nl) = trimmed.iter().rposition(|&b| b == b'\n') else {
         // Never tear the mandatory line-1 session header itself.
-        return;
+        return bytes.to_vec();
     };
     let line_start = last_nl + 1;
     let line_len = trimmed.len().saturating_sub(line_start);
     if line_len == 0 {
-        return;
+        return bytes.to_vec();
     }
     if strip_newline_only {
-        fs::write(path, trimmed).unwrap();
+        trimmed.to_vec()
     } else {
         let keep_in_line = ((line_len * usize::from(ratio)) / 100).min(line_len - 1);
         if keep_in_line == 0 {
-            return;
+            return bytes.to_vec();
         }
-        fs::write(path, &trimmed[..line_start + keep_in_line]).unwrap();
+        trimmed[..line_start + keep_in_line].to_vec()
     }
 }
 
@@ -139,9 +136,7 @@ proptest! {
     fn journal_survives_arbitrary_branch_compact_fork_and_torn_tail_sequences(
         ops in prop::collection::vec(arb_store_op(), 1..=20),
     ) {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("prop-session.jsonl");
-        let mut store = SessionStore::create(&path, SessionHeader::new("prop-session")).unwrap();
+        let mut store = SessionStore::ephemeral(SessionHeader::new("prop-session")).unwrap();
         let mut committed_leaves: Vec<String> = Vec::new();
         let mut turn_seq = 0usize;
 
@@ -229,15 +224,19 @@ proptest! {
                     })).map(|id| committed_leaves.push(id));
                 }
                 StoreOp::TearTail { cut_last_line_ratio, strip_newline_only } => {
-                    drop(store);
-                    tear_last_jsonl_line(&path, cut_last_line_ratio, strip_newline_only);
-                    // Read-only scan must tolerate torn tail without mutating bytes on disk.
-                    let before = fs::read(&path).unwrap();
-                    let _doc = SessionStore::read(&path).unwrap();
-                    prop_assert_eq!(&fs::read(&path).unwrap(), &before);
+                    let encoded = store.encode_jsonl().unwrap();
+                    let torn = tear_last_jsonl_line(
+                        encoded.as_bytes(),
+                        cut_last_line_ratio,
+                        strip_newline_only,
+                    );
+                    let raw: Arc<[u8]> = Arc::from(torn);
+                    // Read-only decode must tolerate torn tail and produce a valid document.
+                    let decoded = decode_jsonl_bytes(Arc::clone(&raw)).unwrap();
+                    let _doc = decode_jsonl_bytes(raw).unwrap().into_document();
 
-                    // Reopen repairs the tail so subsequent appends produce valid JSONL.
-                    store = SessionStore::open_handle(&path).unwrap();
+                    // Reopen from decoded state so subsequent appends produce valid JSONL.
+                    store = SessionStore::from_decoded(decoded, 0.0, None).unwrap();
                     let post_repair_id = store
                         .append_message(custom_wire_message(json!({
                             "role": "user",
@@ -247,6 +246,10 @@ proptest! {
                         })))
                         .unwrap();
                     committed_leaves.push(post_repair_id);
+                    let repaired_encoded = store.encode_jsonl().unwrap();
+                    let repaired_decoded =
+                        decode_jsonl_bytes(Arc::from(repaired_encoded.into_bytes())).unwrap();
+                    prop_assert_eq!(repaired_decoded.tail_repair, JsonlTailRepair::None);
                 }
             }
 
@@ -256,10 +259,9 @@ proptest! {
         }
 
         // Verify fork preserves valid pairing and unknown wire extensions.
-        let fork_path = dir.path().join("forked.jsonl");
         let mut fork_header = SessionHeader::new("forked-session");
         fork_header.parent_session_id = Some(store.id().to_string());
-        let forked = store.fork(&fork_path, fork_header, &ForkOptions::default()).unwrap();
+        let forked = store.fork(fork_header, &ForkOptions::default()).unwrap();
         let forked_ctx = forked.context().unwrap();
         assert_strict_projected_tool_pairing(&forked_ctx.provider_messages());
         assert_strict_projected_tool_pairing(&forked_ctx.runtime_messages());
@@ -294,10 +296,7 @@ impl pi_plugin::ProviderPlugin for Catalog {
 
 #[tokio::test]
 async fn crashed_mid_tool_batch_reduces_idempotently_and_never_leaves_dangling_tool_calls() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("interrupted.jsonl");
-
-    {
+    let complete_bytes = {
         let plugin = ScriptedProviderPlugin::scripted([
             ScriptedTurn::ToolCalls(vec![ToolCall::new(
                 "call-1",
@@ -312,9 +311,8 @@ async fn crashed_mid_tool_batch_reduces_idempotently_and_never_leaves_dangling_t
             .plugin(pi_test_support::TestToolsPlugin::new())
             .build()
             .unwrap();
-        let session = AgentSession::create(
+        let session = AgentSession::create_ephemeral(
             runtime,
-            &path,
             AgentSessionOptions::default().retry(AutoRetrySettings {
                 enabled: false,
                 ..AutoRetrySettings::default()
@@ -323,10 +321,11 @@ async fn crashed_mid_tool_batch_reduces_idempotently_and_never_leaves_dangling_t
         .await
         .unwrap();
         session.prompt("run tool").await.unwrap();
+        let encoded = session.history().encode_jsonl().unwrap().into_bytes();
         session.shutdown().await;
-    }
+        encoded
+    };
 
-    let complete_bytes = fs::read(&path).unwrap();
     let newline_positions: Vec<usize> = complete_bytes
         .iter()
         .enumerate()
@@ -334,12 +333,11 @@ async fn crashed_mid_tool_batch_reduces_idempotently_and_never_leaves_dangling_t
         .collect();
     assert!(newline_positions.len() >= 4);
 
-    for (cut_idx, &boundary) in newline_positions.iter().enumerate().skip(1) {
-        let case_path = dir.path().join(format!("cut-{cut_idx}.jsonl"));
-        fs::write(&case_path, &complete_bytes[..boundary]).unwrap();
-        let mut f = OpenOptions::new().append(true).open(&case_path).unwrap();
-        f.write_all(br#"{"seq":999999,"kind":"entry"#).unwrap();
-        drop(f);
+    for &boundary in newline_positions.iter().skip(1) {
+        let mut truncated = complete_bytes[..boundary].to_vec();
+        truncated.extend_from_slice(br#"{"seq":999999,"kind":"entry"#);
+        let decoded = decode_jsonl_bytes(Arc::from(truncated)).unwrap();
+        let store = SessionStore::from_decoded(decoded, 0.0, None).unwrap();
 
         let build_runtime = || {
             PiRuntime::builder()
@@ -353,7 +351,7 @@ async fn crashed_mid_tool_batch_reduces_idempotently_and_never_leaves_dangling_t
         };
 
         let reopened =
-            AgentSession::open(build_runtime(), &case_path, AgentSessionOptions::default())
+            AgentSession::open_store(build_runtime(), store, AgentSessionOptions::default())
                 .await
                 .unwrap();
         assert_strict_projected_tool_pairing(&reopened.snapshot().agent.messages);
@@ -361,10 +359,12 @@ async fn crashed_mid_tool_batch_reduces_idempotently_and_never_leaves_dangling_t
         // Follow-up prompt after crash recovery must succeed cleanly.
         reopened.prompt("continue after crash").await.unwrap();
         assert_strict_projected_tool_pairing(&reopened.snapshot().agent.messages);
+        let recovered_jsonl = reopened.history().encode_jsonl().unwrap();
         reopened.shutdown().await;
 
         // Reopening a second time must observe zero open operations (idempotent recovery).
-        let store = SessionStore::open_handle(&case_path).unwrap();
+        let decoded_again = decode_jsonl_bytes(Arc::from(recovered_jsonl.into_bytes())).unwrap();
+        let store = SessionStore::from_decoded(decoded_again, 0.0, None).unwrap();
         assert!(
             store
                 .find_open_operations(MAIN_LANE, None)

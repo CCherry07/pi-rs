@@ -58,7 +58,6 @@ impl Plugin for BlockingCompactionNotification {
 
 #[tokio::test]
 async fn abort_during_compaction_notification_prevents_the_overflow_retry() {
-    let directory = tempfile::tempdir().unwrap();
     let entered = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
     let provider = ScriptedProviderPlugin::scripted([
@@ -75,9 +74,8 @@ async fn abort_during_compaction_notification_prevents_the_overflow_retry() {
         })
         .build()
         .unwrap();
-    let session = AgentSession::create(
+    let session = AgentSession::create_ephemeral(
         runtime,
-        directory.path().join("session.jsonl"),
         AgentSessionOptions::default().compaction(CompactionSettings {
             keep_recent_tokens: 1,
             ..CompactionSettings::default()

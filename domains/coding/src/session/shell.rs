@@ -138,9 +138,9 @@ mod tests {
             shell_command_prefix: Some("configured_value=from-settings".to_string()),
             ..pi_settings::SettingsValues::default()
         };
-        let session = AgentSession::create(
+        let session = AgentSession::create_with_spec(
             runtime(directory.path(), [ScriptedTurn::Text("done".to_string())]),
-            &path,
+            pi_session_jsonl::JsonlJournalBackend::deferred_spec(&path),
             crate::host::settings::session_options(
                 &settings,
                 InitialModelRequest::default(),
@@ -186,9 +186,13 @@ mod tests {
         session.prompt("hello").await.unwrap();
         session.shutdown().await;
         drop(session);
-        let reopened = AgentSession::open(runtime(directory.path(), []), &path, Default::default())
-            .await
-            .unwrap();
+        let reopened = AgentSession::open_store(
+            runtime(directory.path(), []),
+            pi_session_jsonl::open_jsonl_handle(&path).unwrap(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             std::fs::read_to_string(directory.path().join("executions")).unwrap(),
             "x"

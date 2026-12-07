@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use pi::runtime::{AgentOptions, PiRuntime};
 use pi::session::{
     AgentSession, CompactionEntry, CompactionReason, CompactionSettings, ModelChangeEntry,
-    SessionEntry, SessionHeader, SessionStore,
+    SessionEntry, SessionHeader,
 };
 use pi_core::{
     AssistantMessage, Message, ModelId, ModelSpec, PluginId, ProviderId, ResponseMetadata,
@@ -103,7 +103,7 @@ fn options(root: &Path, compaction: Value) -> AgentSessionOptions {
 
 fn seed(path: &Path, total_tokens: u64, model: &str) {
     use crate::SessionHeaderWorkspaceExt;
-    let store = SessionStore::create(
+    let store = pi_session_jsonl::create_jsonl(
         path,
         SessionHeader::new("compaction-settings")
             .with_cwd(path.parent().unwrap())
@@ -181,9 +181,9 @@ async fn model_overrides_reach_manual_pre_prompt_post_run_and_overflow_preparati
             "post-run" => vec![answer(&"z".repeat(8000), 2500)],
             _ => vec![answer("done", 10)],
         };
-        let session = AgentSession::open(
+        let session = AgentSession::open_store(
             runtime(root.path(), turns, preparations.clone()),
-            &path,
+            pi_session_jsonl::open_jsonl_handle(&path).unwrap(),
             options(
                 root.path(),
                 json!({
@@ -238,7 +238,7 @@ async fn selected_model_changes_budget_and_policy_without_mutating_ordinary_sett
         json!({"reserveTokens":10, "keepRecentTokens":20000,
         "modelOverrides":{"scripted/family/big":{"reserveTokens":8000,"keepRecentTokens":150}}}),
     );
-    let session = AgentSession::open(
+    let session = AgentSession::open_store(
         runtime(
             root.path(),
             vec![
@@ -248,7 +248,7 @@ async fn selected_model_changes_budget_and_policy_without_mutating_ordinary_sett
             ],
             preparations.clone(),
         ),
-        &path,
+        pi_session_jsonl::open_jsonl_handle(&path).unwrap(),
         options.clone(),
     )
     .await
@@ -289,9 +289,9 @@ async fn resumed_model_resolves_its_override_not_the_runtime_bootstrap_model() {
     let path = root.path().join("session.jsonl");
     seed(&path, 2500, "family/big");
     let preparations: Preparations = Arc::default();
-    let session = AgentSession::open(
+    let session = AgentSession::open_store(
         runtime(root.path(), vec![], preparations.clone()),
-        &path,
+        pi_session_jsonl::open_jsonl_handle(&path).unwrap(),
         options(
             root.path(),
             json!({"enabled":false, "reserveTokens":10,
@@ -314,9 +314,9 @@ async fn invalid_selected_model_settings_fail_lazily_and_toggles_still_work() {
     let path = root.path().join("session.jsonl");
     seed(&path, 650, "small");
     let preparations: Preparations = Arc::default();
-    let session = AgentSession::open(
+    let session = AgentSession::open_store(
         runtime(root.path(), vec![], preparations.clone()),
-        &path,
+        pi_session_jsonl::open_jsonl_handle(&path).unwrap(),
         options(
             root.path(),
             json!({"keepRecentTokens":150,

@@ -20,8 +20,9 @@ use pi_plugin::{
 use pi_runtime::PiRuntime;
 use pi_session::{
     AgentSessionOptions, AutoRetrySettings, CompactionEntry, CompactionSettings,
-    CreateSessionOptions, MultiSessionManager, PluginError, PreparedSessionGeneration,
-    SessionError, SessionGenerationFactory, SessionGenerationRequest, SessionStore,
+    CreateSessionOptions, InMemorySessionRepository, MultiSessionManager, PluginError,
+    PreparedSessionGeneration, SessionError, SessionGenerationFactory, SessionGenerationRequest,
+    SessionRepository, decode_jsonl_bytes,
 };
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 use serde_json::json;
@@ -268,8 +269,7 @@ async fn long_running_session_with_tool_panics_compactions_and_reloads_does_not_
         .unwrap_or(100)
         .max(30);
 
-    let dir = tempfile::tempdir().unwrap();
-    let session_path = dir.path().join("soak.jsonl");
+    let repo = InMemorySessionRepository::new();
     let generations_built = Arc::new(AtomicUsize::new(0));
     let compactions = Arc::new(AtomicUsize::new(0));
 
@@ -280,7 +280,9 @@ async fn long_running_session_with_tool_panics_compactions_and_reloads_does_not_
     });
 
     let session = manager
-        .create_session(CreateSessionOptions::jsonl(&session_path))
+        .create_session(CreateSessionOptions::backend_spec(
+            repo.create_backend_spec("soak").unwrap(),
+        ))
         .await
         .unwrap();
 
@@ -315,9 +317,15 @@ async fn long_running_session_with_tool_panics_compactions_and_reloads_does_not_
     assert_paired_messages(&live_snapshot.agent.messages);
     manager.close_session(&session).await.unwrap();
 
-    // Reopen persisted journal from disk and confirm clean state + zero dangling tool calls.
-    let reopened = SessionStore::open_handle(&session_path).unwrap();
+    // Reopen persisted journal and verify both repository state and JSONL replay have zero dangling tool calls.
+    let reopened = repo.open("soak").unwrap();
     let ctx = reopened.context().unwrap();
     assert_paired_messages(&ctx.provider_messages());
     assert_paired_messages(&ctx.runtime_messages());
+    let decoded = decode_jsonl_bytes(Arc::from(reopened.encode_jsonl().unwrap().into_bytes()))
+        .unwrap()
+        .into_document();
+    let decoded_ctx = decoded.context().unwrap();
+    assert_paired_messages(&decoded_ctx.provider_messages());
+    assert_paired_messages(&decoded_ctx.runtime_messages());
 }

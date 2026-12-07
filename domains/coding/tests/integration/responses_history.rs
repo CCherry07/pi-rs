@@ -9,7 +9,7 @@ use pi_core::{Message, ModelSpec, StopReason, SystemMessage, ThinkingLevel, Usag
 use pi_plugin::{PluginId, ProviderPlugin, ProviderRegisterContext};
 use pi_plugin_openai::{OpenAiCompatibleConfig, OpenAiResponsesCompatibleProvider};
 use pi_runtime::PiRuntime;
-use pi_session::{AgentSession, AgentSessionOptions, SessionHeader, SessionStore};
+use pi_session::{AgentSession, AgentSessionOptions, SessionHeader};
 use serde_json::{Value, json};
 
 struct FixtureProvider(String);
@@ -92,9 +92,13 @@ async fn resume_preserves_system_positions_effort_and_signed_output_without_prov
     });
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("history.jsonl");
-    let session = AgentSession::create(runtime(&base), &path, AgentSessionOptions::default())
-        .await
-        .unwrap();
+    let session = AgentSession::create_with_spec(
+        runtime(&base),
+        pi_coding::JsonlJournalBackend::deferred_spec(&path),
+        AgentSessionOptions::default(),
+    )
+    .await
+    .unwrap();
     session
         .run_messages(vec![
             Message::System(SystemMessage::text("base instruction", 1)),
@@ -105,9 +109,13 @@ async fn resume_preserves_system_positions_effort_and_signed_output_without_prov
     session.shutdown().await;
     drop(session);
 
-    let session = AgentSession::open(runtime(&base), &path, AgentSessionOptions::default())
-        .await
-        .unwrap();
+    let session = AgentSession::open_store(
+        runtime(&base),
+        pi_coding::session_jsonl::open_jsonl_handle(&path).unwrap(),
+        AgentSessionOptions::default(),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         requests.lock().unwrap().len(),
         1,
@@ -202,7 +210,7 @@ async fn resume_keeps_successful_tool_pairs_after_an_interrupted_turn() {
     {
         let path = directory.path().join(format!("history-{index}.jsonl"));
         let runtime = runtime(&base);
-        let store = SessionStore::create(
+        let store = pi_coding::session_jsonl::create_jsonl(
             &path,
             pi_coding::SessionHeaderWorkspaceExt::with_cwd(
                 SessionHeader::new(format!("history-{index}")),
@@ -227,9 +235,13 @@ async fn resume_keeps_successful_tool_pairs_after_an_interrupted_turn() {
         }
         drop(store);
 
-        let session = AgentSession::open(runtime, &path, AgentSessionOptions::default())
-            .await
-            .unwrap();
+        let session = AgentSession::open_store(
+            runtime,
+            pi_coding::session_jsonl::open_jsonl_handle(&path).unwrap(),
+            AgentSessionOptions::default(),
+        )
+        .await
+        .unwrap();
         assert_eq!(requests.lock().unwrap().len(), index);
         session.prompt("continue").await.unwrap();
         session.shutdown().await;

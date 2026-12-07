@@ -126,3 +126,83 @@ async fn credential_compare_and_swap_uses_the_private_revision() {
         "rotated-access"
     );
 }
+
+#[test]
+fn custom_credential_repository_drives_oauth_store_without_filesystem() {
+    struct CustomRepo {
+        id: String,
+        blob: Mutex<Option<Vec<u8>>>,
+    }
+
+    impl McpCredentialRepository for CustomRepo {
+        fn label(&self) -> String {
+            format!("custom:{}", self.id)
+        }
+
+        fn source_identity(&self) -> Option<String> {
+            Some(format!("custom:{}", self.id))
+        }
+
+        fn load_json(&self) -> Result<Option<Vec<u8>>, String> {
+            Ok(self.blob.lock().unwrap().clone())
+        }
+
+        fn transact_json(&self, update: McpCredentialTransaction<'_>) -> Result<(), String> {
+            let mut guard = self.blob.lock().unwrap();
+            if let Some(next) = update(guard.as_deref())? {
+                *guard = Some(next);
+            }
+            Ok(())
+        }
+    }
+
+    let repo = Arc::new(CustomRepo {
+        id: "sqlite-mock".to_string(),
+        blob: Mutex::new(None),
+    });
+    let store = McpOAuthCredentialStore::from_repository(repo.clone());
+    assert!(
+        !store
+            .has_credentials("alpha", "https://server.example/mcp")
+            .unwrap()
+    );
+    store
+        .save_tokens(
+            "alpha",
+            "https://server.example/mcp",
+            "client-1",
+            McpOAuthTokens {
+                access_token: "token-1".into(),
+                token_type: "Bearer".into(),
+                refresh_token: Some("refresh-1".into()),
+                expires_in: Some(3600),
+                scope: Some("read".into()),
+            },
+        )
+        .unwrap();
+    assert!(
+        store
+            .has_credentials("alpha", "https://server.example/mcp")
+            .unwrap()
+    );
+    let cloned = McpOAuthCredentialStore::from_repository(Arc::new(CustomRepo {
+        id: "sqlite-mock".to_string(),
+        blob: Mutex::new(repo.blob.lock().unwrap().clone()),
+    }));
+    let config = crate::McpServerConfig::http("alpha", "https://server.example/mcp");
+    assert!(
+        McpClientAuth::default()
+            .with_oauth_store(store.clone())
+            .same_source(&McpClientAuth::default().with_oauth_store(cloned), &config)
+    );
+    assert!(
+        store
+            .sign_out("alpha", "https://server.example/mcp")
+            .unwrap()
+    );
+    assert!(
+        !store
+            .has_credentials("alpha", "https://server.example/mcp")
+            .unwrap()
+    );
+}

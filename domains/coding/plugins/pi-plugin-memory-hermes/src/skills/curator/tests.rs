@@ -292,13 +292,12 @@ fn explicit_usage_keeps_the_matching_skill_active_without_adopting_it() {
     use pi_plugin_skills::{SkillActivityObserver, SkillInfo};
     let (_temp, c) = fixture();
     let dir = skill(&c, "workflow", 0, false);
-    ActivityObserver(vec![c.root.clone()]).used(&SkillInfo {
-        name: "workflow".into(),
-        description: String::new(),
-        content: String::new(),
-        file_path: dir.join("SKILL.md"),
-        disable_model_invocation: false,
-    });
+    ActivityObserver(vec![c.root.clone()]).used(&SkillInfo::from_file(
+        "workflow",
+        "",
+        dir.join("SKILL.md"),
+        "",
+    ));
     let m = Metadata::read(&dir).unwrap();
     assert_eq!(m.use_count, 1);
     assert!(!m.curator_managed);
@@ -316,13 +315,12 @@ fn project_activity_updates_only_the_matching_package() {
     let external_skill = skill(&external, "workflow", 0, true);
     let observer = activity_observer(vec![global.root.clone(), project.root.clone()]);
     for path in [&project_skill, &external_skill] {
-        observer.used(&SkillInfo {
-            name: "workflow".into(),
-            description: String::new(),
-            content: String::new(),
-            file_path: path.join("SKILL.md"),
-            disable_model_invocation: false,
-        });
+        observer.used(&SkillInfo::from_file(
+            "workflow",
+            "",
+            path.join("SKILL.md"),
+            "",
+        ));
         for root in [&global.root, &project.root] {
             observe_read(root, &path.join("SKILL.md"));
         }

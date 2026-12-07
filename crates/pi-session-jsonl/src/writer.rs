@@ -4,16 +4,16 @@ use std::path::Path;
 use std::time::SystemTime;
 
 /// One shared journal writer. Reading a store does not acquire write access.
-pub(super) struct JournalWriter {
+pub(crate) struct JournalWriter {
     file: Option<File>,
     identity: same_file::Handle,
     stamp: FileStamp,
     pending_tail_repair: PendingTailRepair,
     retired: bool,
     #[cfg(test)]
-    pub(super) append_opens: usize,
+    pub(crate) append_opens: usize,
     #[cfg(test)]
-    pub(super) fail_sync: bool,
+    pub(crate) fail_sync: bool,
 }
 
 #[derive(PartialEq, Eq)]
@@ -31,7 +31,7 @@ struct FileStamp {
 // changes ctime even when its identity, contents and access mode are unchanged.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum PendingTailRepair {
+pub(crate) enum PendingTailRepair {
     None,
     AppendNewline,
     TruncateTo(u64),
@@ -55,11 +55,11 @@ impl FileStamp {
 }
 
 impl JournalWriter {
-    pub(super) fn unopened(path: &Path) -> io::Result<Self> {
+    pub(crate) fn unopened(path: &Path) -> io::Result<Self> {
         Self::unopened_with_tail_repair(path, PendingTailRepair::None)
     }
 
-    pub(super) fn unopened_with_tail_repair(
+    pub(crate) fn unopened_with_tail_repair(
         path: &Path,
         pending_tail_repair: PendingTailRepair,
     ) -> io::Result<Self> {
@@ -72,7 +72,7 @@ impl JournalWriter {
     }
 
     /// The supplied file must have been opened in append mode.
-    pub(super) fn created(file: File) -> io::Result<Self> {
+    pub(crate) fn created(file: File) -> io::Result<Self> {
         let identity = same_file::Handle::from_file(file.try_clone()?)?;
         let metadata = file.metadata()?;
         Ok(Self::new(
@@ -85,7 +85,7 @@ impl JournalWriter {
 
     /// Constructs the writer from the create-only staging handle after proving
     /// it is the same filesystem object retained by publication ownership.
-    pub(super) fn created_with_identity_and_tail_repair(
+    pub(crate) fn created_with_identity_and_tail_repair(
         file: File,
         expected: &same_file::Handle,
         pending_tail_repair: PendingTailRepair,
@@ -122,12 +122,12 @@ impl JournalWriter {
         }
     }
 
-    pub(super) fn retire(&mut self) {
+    pub(crate) fn retire(&mut self) {
         self.file = None;
         self.retired = true;
     }
 
-    pub(super) fn validate_staged_identity(
+    pub(crate) fn validate_staged_identity(
         &self,
         path: &Path,
         expected: &same_file::Handle,
@@ -146,7 +146,7 @@ impl JournalWriter {
         Ok(())
     }
 
-    pub(super) fn append(&mut self, path: &Path, encoded: &[u8]) -> io::Result<()> {
+    pub(crate) fn append(&mut self, path: &Path, encoded: &[u8]) -> io::Result<()> {
         if self.retired {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
@@ -192,9 +192,6 @@ impl JournalWriter {
             self.pending_tail_repair = PendingTailRepair::None;
         }
 
-        // Non-Unix append descriptors are reopened for every mutation, but
-        // the retained same-file handle still proves they identify the store
-        // that was prepared rather than a pathname replacement.
         #[cfg(not(unix))]
         {
             self.file = None;
@@ -250,7 +247,7 @@ impl JournalWriter {
     }
 
     #[cfg(test)]
-    pub(super) fn has_handle(&self) -> bool {
+    pub(crate) fn has_handle(&self) -> bool {
         self.file.is_some()
     }
 }

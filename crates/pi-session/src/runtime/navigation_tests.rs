@@ -36,15 +36,7 @@ impl Plugin for TreeHook {
     }
 }
 
-async fn tree_fixture(
-    block: bool,
-) -> (
-    tempfile::TempDir,
-    Arc<AgentSession>,
-    Arc<tokio::sync::Notify>,
-    String,
-) {
-    let directory = tempfile::tempdir().unwrap();
+async fn tree_fixture(block: bool) -> (Arc<AgentSession>, Arc<tokio::sync::Notify>, String) {
     let entered = Arc::new(tokio::sync::Notify::new());
     let runtime = PiRuntime::builder()
         .plugin(TreeHook {
@@ -58,22 +50,18 @@ async fn tree_fixture(
         ]))
         .build()
         .unwrap();
-    let session = AgentSession::create(
-        runtime,
-        directory.path().join("session.jsonl"),
-        Default::default(),
-    )
-    .await
-    .unwrap();
+    let session = AgentSession::create_ephemeral(runtime, Default::default())
+        .await
+        .unwrap();
     session.prompt("first").await.unwrap();
     let target = session.store().leaf_id().unwrap();
     session.prompt("second").await.unwrap();
-    (directory, session, entered, target)
+    (session, entered, target)
 }
 
 #[tokio::test]
 async fn tree_hook_replaces_summary_before_provider_and_publishes_immutable_history() {
-    let (_directory, session, _, target) = tree_fixture(false).await;
+    let (session, _, target) = tree_fixture(false).await;
     let mut events = session.subscribe();
     let id = session
         .summarize_branch_and_checkout(&target, Some("focus".into()), false, None)
@@ -109,8 +97,8 @@ async fn tree_hook_replaces_summary_before_provider_and_publishes_immutable_hist
 
 #[tokio::test]
 async fn aborting_tree_preparation_preserves_history_and_excludes_other_mutations() {
-    let (_directory, session, entered, target) = tree_fixture(true).await;
-    let before = std::fs::read(session.store().path()).unwrap();
+    let (session, entered, target) = tree_fixture(true).await;
+    let before = session.store().encode_jsonl().unwrap();
     let leaf = session.store().leaf_id();
     let task = {
         let session = session.clone();
@@ -134,6 +122,6 @@ async fn aborting_tree_preparation_preserves_history_and_excludes_other_mutation
         Err(SessionError::Cancelled(_))
     ));
     assert_eq!(session.store().leaf_id(), leaf);
-    assert_eq!(std::fs::read(session.store().path()).unwrap(), before);
+    assert_eq!(session.store().encode_jsonl().unwrap(), before);
     assert!(session.is_idle());
 }

@@ -1113,9 +1113,9 @@ pub(in crate::tui) async fn run_effect(
         return Ok(format!("Session name set: {requested}"));
     }
     if input == "/session" {
-        let metadata = session
+        let summary = session
             .history()
-            .metadata()
+            .summary()
             .map_err(|error| error.to_string())?;
         let stats = session.history().stats();
         let document = session
@@ -1129,10 +1129,16 @@ pub(in crate::tui) async fn run_effect(
             .map(|name| format!("Name: {name}\n"))
             .unwrap_or_default();
         let context = context_budget_text(session.context_budget().as_ref());
+        let file = summary
+            .session_file
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .or_else(|| summary.storage_key.clone())
+            .unwrap_or_else(|| "ephemeral (in-memory)".to_string());
         return Ok(format!(
             "Session Info\n\n{name}File: {}\nID: {}\nMessages: {}\nTokens: {} total ({} cached, {} uncached)\nCost: ${:.3}{context}",
-            metadata.path.display(),
-            metadata.id,
+            file,
+            summary.id,
             stats.message_count,
             usage.total_tokens,
             usage.cache_read,
@@ -1154,7 +1160,7 @@ pub(in crate::tui) async fn run_effect(
                 .await
                 .map_err(|error| error.to_string())?
         } else {
-            let mut options = pi_session::CreateSessionOptions::jsonl(requested);
+            let mut options = pi_coding::jsonl_session_options(requested);
             if let Some(workspace) = session.catalog().env().workspace() {
                 options = options
                     .with_workspace(workspace.spec())
@@ -1167,7 +1173,12 @@ pub(in crate::tui) async fn run_effect(
         };
         return match next {
             pi_session::AgentSessionReplacement::Replaced => {
-                Ok(format!("Created {}", session_handle.path().display()))
+                let target = session_handle
+                    .session_file()
+                    .map(|path| path.display().to_string())
+                    .or_else(|| session_handle.storage_key())
+                    .unwrap_or_else(|| session_handle.id());
+                Ok(format!("Created {target}"))
             }
             pi_session::AgentSessionReplacement::Cancelled => {
                 Ok("New session cancelled".to_string())

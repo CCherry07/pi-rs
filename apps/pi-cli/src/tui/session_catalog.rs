@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use pi_core::Message;
-use pi_session::{AgentSession, EntryOrder, EntryQuery, SessionEntry, SessionStore};
+use pi_session::{AgentSession, EntryOrder, EntryQuery, SessionEntry};
 
 use super::transcript::user_text;
 use crate::modes::assistant_text;
@@ -207,7 +207,7 @@ pub(in crate::tui) fn rename_session_file(
     path: &Path,
     new_name: Option<String>,
 ) -> Result<(), String> {
-    let store = SessionStore::open(path).map_err(|error| error.to_string())?;
+    let store = pi_session_jsonl::open_jsonl(path).map_err(|error| error.to_string())?;
     store
         .0
         .set_name(new_name)

@@ -1,4 +1,3 @@
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -14,7 +13,10 @@ use pi_plugin::{
     ToolUpdateSink,
 };
 use pi_runtime::{PiRuntime, PreparedSystemPrompt, PromptContext, PromptOutput, SystemPrompt};
-use pi_session::{AgentSession, AgentSessionOptions, CompactionSettings, SessionEntry};
+use pi_session::{
+    AgentSession, AgentSessionOptions, CompactionSettings, HistoryError, InMemorySessionRepository,
+    SessionEntry, SessionHeader, SessionJournalBackend, SessionMutation, SessionRepository,
+};
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
@@ -162,7 +164,7 @@ fn fixture(patch_result: bool, result_error: bool) -> DiscoveryPlugin {
     }
 }
 
-fn runtime(_cwd: &Path, plugin: DiscoveryPlugin, provider: ScriptedProviderPlugin) -> PiRuntime {
+fn runtime(plugin: DiscoveryPlugin, provider: ScriptedProviderPlugin) -> PiRuntime {
     PiRuntime::builder()
         .plugin(plugin)
         .provider(provider)
@@ -235,8 +237,7 @@ fn discovery_catalog_and_activation_respect_frozen_execution_scopes() {
 
 #[tokio::test]
 async fn final_discoveries_change_next_request_and_persist_normal_loadouts() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("discovery.jsonl");
+    let repo = InMemorySessionRepository::new();
     let plugin = fixture(true, false);
     let observed = Arc::clone(&plugin.observed);
     let provider = ScriptedProviderPlugin::scripted([
@@ -250,8 +251,14 @@ async fn final_discoveries_change_next_request_and_persist_normal_loadouts() {
         ScriptedTurn::Text("another prompt".into()),
     ]);
     let requests = provider.provider();
-    let built = runtime(directory.path(), plugin, provider);
-    let session = AgentSession::create(built, &path, options()).await.unwrap();
+    let built = runtime(plugin, provider);
+    let session = AgentSession::create_with_spec(
+        built,
+        repo.create_backend_spec("discovery").unwrap(),
+        options(),
+    )
+    .await
+    .unwrap();
     session.prompt("discover").await.unwrap();
     assert_eq!(session.snapshot().agent.active_tools, ["discover", "beta"]);
     assert_eq!(session.snapshot().agent.system_prompt, "discover,beta");
@@ -287,13 +294,9 @@ async fn final_discoveries_change_next_request_and_persist_normal_loadouts() {
     assert_eq!(requests.requests()[3].system_prompt, "discover,beta:hook");
     session.shutdown().await;
 
-    let reopened = AgentSession::open(
-        runtime(
-            directory.path(),
-            fixture(false, false),
-            ScriptedProviderPlugin::scripted([]),
-        ),
-        &path,
+    let reopened = AgentSession::open_store(
+        runtime(fixture(false, false), ScriptedProviderPlugin::scripted([])),
+        repo.open("discovery").unwrap(),
         options(),
     )
     .await
@@ -301,13 +304,9 @@ async fn final_discoveries_change_next_request_and_persist_normal_loadouts() {
     assert_eq!(reopened.snapshot().agent.active_tools, ["discover", "beta"]);
     reopened.set_active_tools(["discover"]).unwrap();
     reopened.shutdown().await;
-    let reopened = AgentSession::open(
-        runtime(
-            directory.path(),
-            fixture(false, false),
-            ScriptedProviderPlugin::scripted([]),
-        ),
-        &path,
+    let reopened = AgentSession::open_store(
+        runtime(fixture(false, false), ScriptedProviderPlugin::scripted([])),
+        repo.open("discovery").unwrap(),
         options(),
     )
     .await
@@ -321,9 +320,7 @@ async fn final_discoveries_change_next_request_and_persist_normal_loadouts() {
 
 #[tokio::test]
 async fn failed_results_do_not_activate_deferred_tools() {
-    let directory = tempfile::tempdir().unwrap();
     let runtime = runtime(
-        directory.path(),
         fixture(false, true),
         ScriptedProviderPlugin::scripted([
             ScriptedTurn::ToolCalls(vec![ToolCall::new(
@@ -334,7 +331,7 @@ async fn failed_results_do_not_activate_deferred_tools() {
             ScriptedTurn::Text("failed".into()),
         ]),
     );
-    let session = AgentSession::create(runtime, directory.path().join("failed.jsonl"), options())
+    let session = AgentSession::create_ephemeral(runtime, options())
         .await
         .unwrap();
     session.prompt("discover").await.unwrap();
@@ -354,11 +351,9 @@ async fn failed_results_do_not_activate_deferred_tools() {
 
 #[tokio::test]
 async fn sequential_searches_see_prior_discoveries_in_the_same_batch() {
-    let directory = tempfile::tempdir().unwrap();
     let plugin = fixture(false, false);
     let observed = Arc::clone(&plugin.observed);
     let runtime = runtime(
-        directory.path(),
         plugin,
         ScriptedProviderPlugin::scripted([
             ScriptedTurn::ToolCalls(vec![
@@ -368,7 +363,7 @@ async fn sequential_searches_see_prior_discoveries_in_the_same_batch() {
             ScriptedTurn::Text("done".into()),
         ]),
     );
-    let session = AgentSession::create(runtime, directory.path().join("batch.jsonl"), options())
+    let session = AgentSession::create_ephemeral(runtime, options())
         .await
         .unwrap();
     session.prompt("discover twice").await.unwrap();
@@ -393,9 +388,39 @@ async fn sequential_searches_see_prior_discoveries_in_the_same_batch() {
     );
 }
 
+struct FaultyJournalBackend {
+    fail_writes: Arc<AtomicBool>,
+    materialized: bool,
+}
+
+impl SessionJournalBackend for FaultyJournalBackend {
+    fn append_mutations(&mut self, _mutations: &[SessionMutation]) -> Result<(), HistoryError> {
+        if self.fail_writes.load(Ordering::SeqCst) {
+            return Err(HistoryError::Io(std::io::Error::other(
+                "simulated journal write failure",
+            )));
+        }
+        Ok(())
+    }
+
+    fn materialize(&mut self, _header: &SessionHeader) -> Result<bool, HistoryError> {
+        if self.fail_writes.load(Ordering::SeqCst) {
+            return Err(HistoryError::Io(std::io::Error::other(
+                "simulated journal materialize failure",
+            )));
+        }
+        let newly_materialized = !self.materialized;
+        self.materialized = true;
+        Ok(newly_materialized)
+    }
+
+    fn is_materialized(&self) -> bool {
+        self.materialized
+    }
+}
+
 struct BreakJournal {
-    path: std::path::PathBuf,
-    backup: std::path::PathBuf,
+    fail_writes: Arc<AtomicBool>,
 }
 
 #[pi_plugin::plugin]
@@ -410,8 +435,7 @@ impl Plugin for BreakJournal {
         event: ToolResultEvent,
     ) -> Result<ToolResultPatch, PluginError> {
         if event.tool_call.name == "discover" {
-            std::fs::rename(&self.path, &self.backup).unwrap();
-            std::fs::create_dir(&self.path).unwrap();
+            self.fail_writes.store(true, Ordering::SeqCst);
         }
         Ok(ToolResultPatch::default())
     }
@@ -419,9 +443,7 @@ impl Plugin for BreakJournal {
 
 #[tokio::test]
 async fn failed_discovery_write_restores_the_saved_selection_before_settlement() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("failed-write.jsonl");
-    let backup = directory.path().join("saved.jsonl");
+    let fail_writes = Arc::new(AtomicBool::new(false));
     let provider = ScriptedProviderPlugin::scripted([
         ScriptedTurn::ToolCalls(vec![ToolCall::new(
             "search",
@@ -434,8 +456,7 @@ async fn failed_discovery_write_restores_the_saved_selection_before_settlement()
     let runtime = PiRuntime::builder()
         .plugin(fixture(false, false))
         .plugin(BreakJournal {
-            path: path.clone(),
-            backup: backup.clone(),
+            fail_writes: Arc::clone(&fail_writes),
         })
         .provider(provider)
         .agent_options(AgentOptions {
@@ -444,9 +465,16 @@ async fn failed_discovery_write_restores_the_saved_selection_before_settlement()
         })
         .build()
         .unwrap();
-    let session = AgentSession::create(runtime, &path, options())
-        .await
-        .unwrap();
+    let session = AgentSession::create_with_backend(
+        runtime,
+        Box::new(FaultyJournalBackend {
+            fail_writes,
+            materialized: false,
+        }),
+        options(),
+    )
+    .await
+    .unwrap();
     assert!(session.prompt("discover").await.is_err());
     assert_eq!(requests.requests().len(), 1);
     assert_eq!(session.snapshot().agent.active_tools, ["discover"]);
@@ -461,13 +489,10 @@ async fn failed_discovery_write_restores_the_saved_selection_before_settlement()
             .count(),
         0
     );
-    std::fs::remove_dir(&path).unwrap();
-    std::fs::rename(&backup, &path).unwrap();
 }
 
 #[tokio::test]
 async fn a_failed_discovery_prompt_refresh_is_retried_before_the_next_provider_request() {
-    let directory = tempfile::tempdir().unwrap();
     let fail_render = Arc::new(AtomicBool::new(true));
     let provider = ScriptedProviderPlugin::scripted([
         ScriptedTurn::ToolCalls(vec![ToolCall::new(
@@ -509,7 +534,7 @@ async fn a_failed_discovery_prompt_refresh_is_retried_before_the_next_provider_r
         }))
         .build()
         .unwrap();
-    let session = AgentSession::create(runtime, directory.path().join("render.jsonl"), options())
+    let session = AgentSession::create_ephemeral(runtime, options())
         .await
         .unwrap();
     assert!(

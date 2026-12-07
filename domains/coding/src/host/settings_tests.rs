@@ -223,7 +223,7 @@ fn generation_settings_retains_global_proxy_scoped_roots_and_diagnostics() {
     assert_eq!(resolved.diagnostics.len(), snapshot.diagnostics().len());
     for (actual, original) in resolved.diagnostics.iter().zip(snapshot.diagnostics()) {
         assert_eq!(actual.kind, pi::runtime::DiagnosticKind::Warning);
-        assert_eq!(actual.path, original.path);
+        assert_eq!(actual.path.as_deref(), Some(original.path.as_path()));
         assert_eq!(actual.message, original.message);
     }
     assert_eq!(config.features, crate::Features::none());

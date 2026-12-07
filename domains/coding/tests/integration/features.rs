@@ -115,7 +115,7 @@ async fn create_session(config: Config) -> (Pi, PiSession) {
         .create_session(pi_session::CreateSessionOptions {
             generation_overlay: overlay,
             ..pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_session::CreateSessionOptions::jsonl(path),
+                pi_coding::jsonl_session_options(path),
                 cwd,
             )
             .unwrap()
@@ -411,7 +411,7 @@ async fn disabled_memory_skips_invalid_configuration_on_create_and_reload() {
             .sessions()
             .create_session(
                 pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                    pi_session::CreateSessionOptions::jsonl(&config.session_path),
+                    pi_coding::jsonl_session_options(&config.session_path),
                     &config.cwd,
                 )
                 .unwrap(),
@@ -603,9 +603,7 @@ async fn settings_features_can_be_reenabled_without_mutating_other_sessions_or_d
         .sessions()
         .create_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_session::CreateSessionOptions::jsonl(
-                    pi.agent_dir().join("sessions/other.jsonl"),
-                ),
+                pi_coding::jsonl_session_options(pi.agent_dir().join("sessions/other.jsonl")),
                 &cwd,
             )
             .unwrap(),
@@ -653,9 +651,7 @@ async fn settings_features_can_be_reenabled_without_mutating_other_sessions_or_d
         .sessions()
         .create_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_session::CreateSessionOptions::jsonl(
-                    pi.agent_dir().join("sessions/fresh.jsonl"),
-                ),
+                pi_coding::jsonl_session_options(pi.agent_dir().join("sessions/fresh.jsonl")),
                 &cwd,
             )
             .unwrap(),
@@ -807,9 +803,7 @@ async fn default_tools_and_features_recompute_independently_across_reload_and_pr
         .sessions()
         .create_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_session::CreateSessionOptions::jsonl(
-                    pi.agent_dir().join("sessions/empty-base.jsonl"),
-                ),
+                pi_coding::jsonl_session_options(pi.agent_dir().join("sessions/empty-base.jsonl")),
                 &config.cwd,
             )
             .unwrap(),

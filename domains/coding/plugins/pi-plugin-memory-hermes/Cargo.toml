@@ -37,4 +37,5 @@ pi-plugin-read.workspace = true
 pi-plugin-write.workspace = true
 pi-agent.workspace = true
 pi-runtime.workspace = true
+pi-session-jsonl.workspace = true
 pi-test-support.workspace = true

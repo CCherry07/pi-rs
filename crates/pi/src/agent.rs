@@ -1,5 +1,4 @@
 use std::fmt;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use pi_core::{
@@ -337,7 +336,7 @@ impl Agent {
     }
 
     /// Configures and opens a multi-turn [`AgentSessionHandle`] (ephemeral in-memory by default,
-    /// or backed by a custom [`SessionJournalBackend`] / `.jsonl` path).
+    /// or backed by a custom [`SessionJournalBackend`] / [`pi_session::SessionBackendSpec`]).
     pub fn session(&self) -> SessionBuilder<'_> {
         SessionBuilder {
             agent: self,
@@ -364,27 +363,18 @@ pub struct SessionBuilder<'a> {
 }
 
 impl<'a> SessionBuilder<'a> {
-    /// Attaches a custom [`SessionJournalBackend`] (e.g. Postgres, Redis, or object store).
-    pub fn journal<F, B>(mut self, factory: F) -> Self
+    /// Attaches a custom [`SessionJournalBackend`] (e.g. SQLite, Postgres, Redis, or S3).
+    pub fn journal<F, B>(self, factory: F) -> Self
     where
         F: Fn() -> Result<B, HistoryError> + Send + Sync + 'static,
         B: SessionJournalBackend + 'static,
     {
-        let mut next = CreateSessionOptions::backend(factory);
-        next.session_id = self.options.session_id;
-        next.parent_session = self.options.parent_session;
-        next.parent_session_id = self.options.parent_session_id;
-        next.parent_reference = self.options.parent_reference;
-        next.metadata = self.options.metadata;
-        next.wire_fields = self.options.wire_fields;
-        next.generation_overlay = self.options.generation_overlay;
-        self.options = next;
-        self
+        self.journal_spec(pi_session::SessionBackendSpec::new(factory))
     }
 
-    /// Persists the session as a local deferred Pi v4 `.jsonl` file.
-    pub fn jsonl_path(mut self, path: impl Into<PathBuf>) -> Self {
-        self.options = self.options.jsonl_path(path);
+    /// Attaches a preconfigured [`pi_session::SessionBackendSpec`].
+    pub fn journal_spec(mut self, spec: pi_session::SessionBackendSpec) -> Self {
+        self.options = self.options.with_backend_spec(spec);
         self
     }
 

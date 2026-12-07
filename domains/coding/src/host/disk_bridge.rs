@@ -443,11 +443,11 @@ pub(crate) fn load_coding_workspace_for_generation(
                                 global_path.clone(),
                                 serde_json::Map::new(),
                             ));
-                            diagnostics.push(ResourceDiagnostic {
-                                kind: DiagnosticKind::Warning,
-                                message: error.to_string(),
-                                path: global_path.clone(),
-                            });
+                            diagnostics.push(ResourceDiagnostic::for_path(
+                                DiagnosticKind::Warning,
+                                global_path.clone(),
+                                error.to_string(),
+                            ));
                         }
                     }
                 }
@@ -466,14 +466,14 @@ pub(crate) fn load_coding_workspace_for_generation(
                         global_path.clone(),
                         serde_json::Map::new(),
                     ));
-                    diagnostics.push(ResourceDiagnostic {
-                        kind: DiagnosticKind::Warning,
-                        message: format!(
+                    diagnostics.push(ResourceDiagnostic::for_path(
+                        DiagnosticKind::Warning,
+                        global_path.clone(),
+                        format!(
                             "workspace '{preset_name}' not found because {} does not exist; retaining saved workspace",
                             global_path.display()
                         ),
-                        path: global_path.clone(),
-                    });
+                    ));
                 }
             }
             Err(error) => {
@@ -488,11 +488,11 @@ pub(crate) fn load_coding_workspace_for_generation(
                         serde_json::Map::new(),
                     ));
                 }
-                diagnostics.push(ResourceDiagnostic {
-                    kind: DiagnosticKind::Warning,
-                    message: error.to_string(),
-                    path: global_path.clone(),
-                });
+                diagnostics.push(ResourceDiagnostic::for_path(
+                    DiagnosticKind::Warning,
+                    global_path.clone(),
+                    error.to_string(),
+                ));
             }
         }
     }

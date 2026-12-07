@@ -9,12 +9,7 @@ fn history_projection_preserves_compaction_metadata_and_retain_none_identity() {
     ))
     .unwrap();
     let raw = &fixture["imported"]["entry"];
-    let directory = tempfile::tempdir().unwrap();
-    let store = SessionStore::create(
-        directory.path().join("session.jsonl"),
-        SessionHeader::new("fixture"),
-    )
-    .unwrap();
+    let store = SessionStore::ephemeral(SessionHeader::new("fixture")).unwrap();
     let payload: CompactionEntry = serde_json::from_value(raw.clone()).unwrap();
     // Preserve the imported record identity: its retain-none marker is self-referential.
     let record = store

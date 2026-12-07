@@ -46,9 +46,10 @@ pi-plugin-tool-search.workspace = true
 pi-plugin-workspace.workspace = true
 pi-plugin-write.workspace = true
 pi-runtime.workspace = true
+pi-session-jsonl.workspace = true
 pi-settings.workspace = true
 pi-shell.workspace = true
-pi-telemetry.workspace = true
+pi-telemetry = { workspace = true, features = ["flight-recorder"] }
 pi-utils.workspace = true
 pi-workspace = { workspace = true, features = ["plugin", "session"] }
 serde.workspace = true

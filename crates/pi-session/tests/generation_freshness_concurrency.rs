@@ -7,8 +7,8 @@ use pi_plugin::{
 };
 use pi_runtime::PiRuntime;
 use pi_session::{
-    AgentSessionOptions, CreateSessionOptions, MultiSessionManager, PreparedSessionGeneration,
-    SessionError, SessionGenerationRequest,
+    AgentSessionOptions, CreateSessionOptions, InMemorySessionRepository, MultiSessionManager,
+    PreparedSessionGeneration, SessionError, SessionGenerationRequest, SessionRepository,
 };
 use pi_test_support::{ScriptedProvider, ScriptedProviderPlugin, ScriptedTurn};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -108,12 +108,13 @@ fn user(text: &str) -> Vec<Message> {
 
 #[tokio::test]
 async fn abort_while_preparing_a_refresh_never_submits_the_cancelled_input() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("draft.jsonl");
+    let repo = InMemorySessionRepository::new();
     let control = Arc::new(Control::default());
     let manager = manager(control.clone());
     let session = manager
-        .create_session(CreateSessionOptions::jsonl(&path))
+        .create_session(CreateSessionOptions::backend_spec(
+            repo.create_backend_spec("draft").unwrap(),
+        ))
         .await
         .unwrap();
     control.revision.store(1, Ordering::SeqCst);
@@ -135,14 +136,15 @@ async fn abort_while_preparing_a_refresh_never_submits_the_cancelled_input() {
             .iter()
             .all(|provider| provider.requests().is_empty())
     );
-    assert!(!path.exists());
+    assert!(!session.current().history().is_materialized());
+    assert!(repo.list().unwrap().is_empty());
     session
         .current()
         .prompt("retry after cancel")
         .await
         .unwrap();
     assert_eq!(control.builds.load(Ordering::SeqCst), 2);
-    let journal = std::fs::read_to_string(path).unwrap();
+    let journal = repo.open("draft").unwrap().encode_jsonl().unwrap();
     assert!(!journal.contains("cancel this input"));
     assert!(journal.contains("retry after cancel"));
     manager.shutdown().await.unwrap();
@@ -150,13 +152,10 @@ async fn abort_while_preparing_a_refresh_never_submits_the_cancelled_input() {
 
 #[tokio::test]
 async fn concurrent_submitters_share_one_fresh_candidate_and_are_each_admitted_once() {
-    let directory = tempfile::tempdir().unwrap();
     let control = Arc::new(Control::default());
     let manager = manager(control.clone());
     let session = manager
-        .create_session(CreateSessionOptions::jsonl(
-            directory.path().join("draft.jsonl"),
-        ))
+        .create_session(CreateSessionOptions::ephemeral())
         .await
         .unwrap();
     let before = session.current();
@@ -191,13 +190,10 @@ async fn concurrent_submitters_share_one_fresh_candidate_and_are_each_admitted_o
 
 #[tokio::test]
 async fn a_waiting_submission_rechecks_freshness_after_the_active_input_without_aborting_it() {
-    let directory = tempfile::tempdir().unwrap();
     let control = Arc::new(Control::default());
     let manager = manager(control.clone());
     let session = manager
-        .create_session(CreateSessionOptions::jsonl(
-            directory.path().join("draft.jsonl"),
-        ))
+        .create_session(CreateSessionOptions::ephemeral())
         .await
         .unwrap();
     let before = session.current();
@@ -233,13 +229,10 @@ async fn a_waiting_submission_rechecks_freshness_after_the_active_input_without_
 
 #[tokio::test]
 async fn queued_inputs_keep_their_order_across_freshness_replacement() {
-    let directory = tempfile::tempdir().unwrap();
     let control = Arc::new(Control::default());
     let manager = manager(control.clone());
     let session = manager
-        .create_session(CreateSessionOptions::jsonl(
-            directory.path().join("draft.jsonl"),
-        ))
+        .create_session(CreateSessionOptions::ephemeral())
         .await
         .unwrap();
     let before = session.current();

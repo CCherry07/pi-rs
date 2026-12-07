@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
 use pi_session::{
-    CompactionEntry, CustomEntry, ProvisionedEntry, SessionEntry, SessionHeader, SessionStore,
+    CompactionEntry, CustomEntry, InMemorySessionRepository, ProvisionedEntry, SessionEntry,
+    SessionHeader, SessionRepository, decode_jsonl_bytes,
 };
 use serde_json::json;
 
@@ -22,15 +23,14 @@ fn metadata() -> SessionEntry {
 
 #[test]
 fn compaction_boundary_must_be_on_selected_branch_before_single_or_batch_append() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("session.jsonl");
-    let store = SessionStore::create(&path, SessionHeader::new("provenance")).unwrap();
+    let repo = InMemorySessionRepository::new();
+    let store = repo.create_store(SessionHeader::new("provenance")).unwrap();
     let root = store.append_session_record(metadata()).unwrap();
     let foreign = store.append_session_record(metadata()).unwrap();
     store.branch(Some(&root.id)).unwrap();
     store.append_session_record(metadata()).unwrap();
     for id in [&foreign.id, "missing"] {
-        let before = std::fs::read(&path).unwrap();
+        let before = repo.open("provenance").unwrap().encode_jsonl().unwrap();
         let count = store.load().unwrap().entries.len();
         let error = store
             .append_session_record(SessionEntry::Compaction(checkpoint(Some(id))))
@@ -41,7 +41,10 @@ fn compaction_boundary_must_be_on_selected_branch_before_single_or_batch_append(
             .unwrap_err();
         assert!(error.to_string().contains("not an ancestor"), "{error}");
         assert_eq!(store.load().unwrap().entries.len(), count);
-        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(
+            repo.open("provenance").unwrap().encode_jsonl().unwrap(),
+            before
+        );
     }
     store
         .append_batch([
@@ -49,11 +52,17 @@ fn compaction_boundary_must_be_on_selected_branch_before_single_or_batch_append(
             SessionEntry::Compaction(checkpoint(Some(&root.id))),
         ])
         .unwrap();
-    let before = std::fs::read(&path).unwrap();
-    let (_, replayed) = SessionStore::open(&path).unwrap();
+    let before = repo.open("provenance").unwrap().encode_jsonl().unwrap();
+    let replayed = decode_jsonl_bytes(Arc::from(before.clone().into_bytes()))
+        .unwrap()
+        .into_document();
     assert_eq!(replayed.entries, store.load().unwrap().entries);
     assert_eq!(
-        std::fs::read(&path).unwrap(),
+        repo.read_document("provenance").unwrap().entries,
+        store.load().unwrap().entries
+    );
+    assert_eq!(
+        repo.open("provenance").unwrap().encode_jsonl().unwrap(),
         before,
         "replay must not rewrite history"
     );
@@ -61,9 +70,8 @@ fn compaction_boundary_must_be_on_selected_branch_before_single_or_batch_append(
 
 #[test]
 fn old_checkpoint_omission_and_imported_retain_none_self_identity_are_lossless() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("session.jsonl");
-    let store = SessionStore::create(&path, SessionHeader::new("provenance")).unwrap();
+    let repo = InMemorySessionRepository::new();
+    let store = repo.create_store(SessionHeader::new("provenance")).unwrap();
     let old: CompactionEntry = serde_json::from_value(json!({
         "summary":"old", "retainedTail":[], "tokensBefore":5,
     }))
@@ -112,7 +120,10 @@ fn old_checkpoint_omission_and_imported_retain_none_self_identity_are_lossless()
             )
             .is_err()
     );
-    let (_, replayed) = SessionStore::open(&path).unwrap();
+    let encoded = repo.open("provenance").unwrap().encode_jsonl().unwrap();
+    let replayed = decode_jsonl_bytes(Arc::from(encoded.into_bytes()))
+        .unwrap()
+        .into_document();
     assert_eq!(
         serde_json::to_value(replayed.entries.last().unwrap()).unwrap()["firstKeptEntryId"],
         "self"

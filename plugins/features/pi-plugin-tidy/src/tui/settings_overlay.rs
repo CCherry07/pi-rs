@@ -16,7 +16,6 @@ use pi_plugin::ratatui::widgets::clear::Clear;
 use pi_plugin::ratatui::{
     ThemeToken, TuiHost, TuiKeyCode, TuiKeyEvent, TuiOverlay, TuiOverlayUpdate, Widget,
 };
-use pi_plugin::{PluginSettingsScopeInfo, apply_namespace_patch, merge_settings_values};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::command::{ResolvedTidyScopes, TidySettingsScopeEntry};
@@ -24,6 +23,7 @@ use crate::config::{
     TidyAlign, TidyCollapseTurns, TidyConfig, TidyConfigPatch, TidyHeaderStyle, TidyStyle,
     TidySurfaceStyle,
 };
+use crate::store::{TidySettingsScopeInfo, apply_settings_patch, merge_settings_values};
 
 use super::state::TidyUiState;
 
@@ -562,7 +562,7 @@ impl TidySettingsOverlay {
         let initial = ui_state.config();
         let location = settings_path_label.unwrap_or_else(|| "~/.pi/agent/settings.json".into());
         let entry = TidySettingsScopeEntry {
-            info: PluginSettingsScopeInfo::writable("default", "default")
+            info: TidySettingsScopeInfo::writable("default", "default")
                 .with_location(location)
                 .with_default(true),
             raw_namespace: None,
@@ -654,7 +654,7 @@ impl TidySettingsOverlay {
         let mut merged: Option<serde_json::Value> = None;
         for (idx, scope) in self.scopes.iter().enumerate() {
             let layer = if idx == self.active_scope_idx && !diff.patch.is_empty() {
-                apply_namespace_patch(scope.raw_namespace.as_ref(), patch_json.clone(), "tidy")
+                apply_settings_patch(scope.raw_namespace.as_ref(), patch_json.clone())
                     .ok()
                     .flatten()
             } else {

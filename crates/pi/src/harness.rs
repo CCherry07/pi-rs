@@ -12,6 +12,7 @@ use pi_session::{
     AgentSessionOptions, InitialModelRequest, MultiSessionManager, PiPluginContext, PiSession,
     PluginContextBinding, PreparedSessionGeneration, RestoredToolSelection, SessionError,
     SessionGenerationFactory, SessionGenerationOverlay, SessionGenerationRequest,
+    SessionRepository, SessionStore,
 };
 
 type PluginFactory = Arc<dyn Fn() -> Result<Arc<dyn Plugin>, String> + Send + Sync>;
@@ -38,6 +39,7 @@ pub struct AgentHarnessBuilder {
     session_options: AgentSessionOptions,
     plugins: Vec<PluginFactory>,
     providers: Vec<ProviderFactory>,
+    session_repository: Option<Arc<dyn SessionRepository>>,
     binding: PluginContextBinding,
 }
 
@@ -56,6 +58,7 @@ impl AgentHarness {
             session_options: AgentSessionOptions::default(),
             plugins: Vec::new(),
             providers: Vec::new(),
+            session_repository: None,
             binding: PluginContextBinding::new(),
         }
     }
@@ -196,6 +199,16 @@ impl AgentHarnessBuilder {
         self
     }
 
+    /// Attaches a [`SessionRepository`] so locator-based `open_session`, `resume_session`,
+    /// and parent-session lookup resolve directly against that repository.
+    pub fn session_repository<R>(mut self, repository: R) -> Self
+    where
+        R: SessionRepository + 'static,
+    {
+        self.session_repository = Some(Arc::new(repository));
+        self
+    }
+
     /// Assembly is lazy: factories run only when a session generation is prepared.
     /// Registration errors are returned from session creation, resume, or reload.
     pub fn build(self) -> AgentHarness {
@@ -281,6 +294,31 @@ impl AgentHarnessBuilder {
 impl SessionGenerationFactory for AgentHarnessBuilder {
     fn session_registered(&self, session: &PiSession) {
         self.binding.bind(session.clone());
+    }
+
+    fn open_session_store(&self, locator: &str) -> Result<SessionStore, SessionError> {
+        let Some(repository) = &self.session_repository else {
+            return Err(SessionError::Runtime(format!(
+                "no session repository configured on AgentHarness to open locator: {locator}"
+            )));
+        };
+        repository.open(locator).map_err(Into::into)
+    }
+
+    fn normalize_storage_key(&self, locator: &str) -> String {
+        self.session_repository.as_ref().map_or_else(
+            || locator.to_string(),
+            |repo| repo.normalize_locator(locator),
+        )
+    }
+
+    fn resolve_parent_session_id(&self, locator: &str) -> Result<String, SessionError> {
+        let Some(repository) = &self.session_repository else {
+            return Err(SessionError::Runtime(format!(
+                "no session repository configured on AgentHarness to resolve parent: {locator}"
+            )));
+        };
+        Ok(repository.read_document(locator)?.header.id)
     }
 
     async fn prepare_generation(

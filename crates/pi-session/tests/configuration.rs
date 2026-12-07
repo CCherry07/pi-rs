@@ -1,5 +1,5 @@
-use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use pi_agent::AgentOptions;
@@ -13,9 +13,11 @@ use pi_runtime::{
 };
 use pi_session::{
     ActiveToolsEntry, AgentSession, AgentSessionEvent, AgentSessionOptions, AgentSessionSnapshot,
-    CompactionSettings, ModelChangeEntry, MultiSessionManager, PreparedSessionGeneration,
+    CompactionSettings, HistoryError, InMemorySessionRepository, LoadedSessionJournal,
+    ModelChangeEntry, MultiSessionManager, PreparedSessionGeneration, RepositorySessionFactory,
     SessionDocument, SessionEntry, SessionError, SessionGenerationRequest, SessionHeader,
-    SessionStore, ThinkingLevelEntry,
+    SessionJournalBackend, SessionMutation, SessionRepository, SessionStore, ThinkingLevelEntry,
+    encode_session_jsonl,
 };
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn, TestToolsPlugin};
 use serde_json::json;
@@ -36,7 +38,7 @@ impl ProviderPlugin for ConfigurationCatalog {
     }
 }
 
-fn runtime_builder(_cwd: &Path, provider: ScriptedProviderPlugin) -> PiRuntimeBuilder {
+fn runtime_builder(provider: ScriptedProviderPlugin) -> PiRuntimeBuilder {
     PiRuntime::builder()
         .provider(provider)
         .provider(ConfigurationCatalog)
@@ -75,8 +77,8 @@ fn options() -> AgentSessionOptions {
     })
 }
 
-fn saved_log(path: &Path, _cwd: &Path, id: &str) {
-    let log = SessionStore::create(path, SessionHeader::new(id)).unwrap();
+fn saved_log(repo: &InMemorySessionRepository, id: &str) {
+    let log = repo.create_store(SessionHeader::new(id)).unwrap();
     log.append_batch([
         SessionEntry::ModelChange(ModelChangeEntry {
             provider: ProviderId::new("scripted"),
@@ -94,12 +96,10 @@ fn saved_log(path: &Path, _cwd: &Path, id: &str) {
 
 #[tokio::test]
 async fn initial_tool_selection_survives_resume_without_a_synthetic_history_change() {
-    let directory = tempfile::tempdir().unwrap();
+    let repo = InMemorySessionRepository::new();
     for (name, selected) in [("empty", vec![]), ("selected", vec!["delay".to_string()])] {
-        let path = directory.path().join(format!("{name}.jsonl"));
-        let runtime = runtime_builder(
-            directory.path(),
-            ScriptedProviderPlugin::scripted([ScriptedTurn::Events(vec![
+        let runtime = runtime_builder(ScriptedProviderPlugin::scripted([ScriptedTurn::Events(
+            vec![
                 StreamEvent::Start {
                     metadata: ResponseMetadata::new(
                         ProviderId::new("scripted"),
@@ -121,14 +121,18 @@ async fn initial_tool_selection_survives_resume_without_a_synthetic_history_chan
                     reason: StopReason::Stop,
                     usage: Usage::default(),
                 },
-            ])]),
-        )
+            ],
+        )]))
         .build()
         .unwrap();
         runtime.set_active_tools(selected.clone()).unwrap();
-        let session = AgentSession::create(runtime, &path, options())
-            .await
-            .unwrap();
+        let session = AgentSession::create_with_spec(
+            runtime,
+            repo.create_backend_spec(name).unwrap(),
+            options(),
+        )
+        .await
+        .unwrap();
         let initial = session.history().load().unwrap();
         assert_eq!(
             initial.entries.len(),
@@ -146,18 +150,20 @@ async fn initial_tool_selection_survives_resume_without_a_synthetic_history_chan
             Some(selected.clone())
         );
         assert!(
-            !path.exists(),
+            !session.history().is_materialized(),
             "initial configuration keeps persistence lazy"
         );
 
         session.prompt("hello").await.unwrap();
         let before = session.history().load().unwrap();
         session.shutdown().await;
-        let runtime = runtime_builder(directory.path(), ScriptedProviderPlugin::scripted([]))
+        let runtime = runtime_builder(ScriptedProviderPlugin::scripted([]))
             .build()
             .unwrap();
         assert_eq!(runtime.active_tools(), ["echo"]);
-        let resumed = AgentSession::open(runtime, &path, options()).await.unwrap();
+        let resumed = AgentSession::open_store(runtime, repo.open(name).unwrap(), options())
+            .await
+            .unwrap();
         assert_eq!(resumed.snapshot().agent.active_tools, selected);
         let after = resumed.history().load().unwrap();
         assert_eq!(
@@ -221,13 +227,17 @@ impl Observation {
 
 #[tokio::test]
 async fn invalid_selection_or_prompt_render_leaves_configuration_journal_and_events_unchanged() {
-    let directory = tempfile::tempdir().unwrap();
-    let runtime = runtime_builder(directory.path(), ScriptedProviderPlugin::scripted([]))
+    let repo = InMemorySessionRepository::new();
+    let runtime = runtime_builder(ScriptedProviderPlugin::scripted([]))
         .build()
         .unwrap();
-    let session = AgentSession::create(runtime, directory.path().join("session.jsonl"), options())
-        .await
-        .unwrap();
+    let session = AgentSession::create_with_spec(
+        runtime,
+        repo.create_backend_spec("session").unwrap(),
+        options(),
+    )
+    .await
+    .unwrap();
     let before = Observation::capture(&session);
     let mut events = session.subscribe().events;
 
@@ -263,21 +273,87 @@ async fn invalid_selection_or_prompt_render_leaves_configuration_journal_and_eve
     );
 }
 
+struct FaultyInMemoryBackend {
+    header: SessionHeader,
+    mutations: Arc<Mutex<Vec<SessionMutation>>>,
+    fail_writes: Arc<AtomicBool>,
+}
+
+impl SessionJournalBackend for FaultyInMemoryBackend {
+    fn append_mutations(&mut self, mutations: &[SessionMutation]) -> Result<(), HistoryError> {
+        if self.fail_writes.load(Ordering::SeqCst) {
+            return Err(HistoryError::Io(std::io::Error::other(
+                "simulated journal write failure",
+            )));
+        }
+        self.mutations
+            .lock()
+            .unwrap()
+            .extend(mutations.iter().cloned());
+        Ok(())
+    }
+
+    fn load(&mut self) -> Result<LoadedSessionJournal, HistoryError> {
+        Ok(LoadedSessionJournal {
+            header: self.header.clone(),
+            mutations: self.mutations.lock().unwrap().clone(),
+            modified_at_ms: Some(self.header.created_at as f64),
+        })
+    }
+
+    fn storage_key(&self) -> Option<String> {
+        Some(format!("memory://faulty/{}", self.header.id))
+    }
+}
+
 #[tokio::test]
 async fn journal_open_failure_rolls_back_every_configuration_setter_and_releases_guards() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("session.jsonl");
-    saved_log(&path, directory.path(), "configuration-write");
-    let runtime = runtime_builder(directory.path(), ScriptedProviderPlugin::scripted([]))
+    let header = SessionHeader::new("configuration-write");
+    let mutations = Arc::new(Mutex::new(Vec::new()));
+    let fail_writes = Arc::new(AtomicBool::new(false));
+    let seed_store = SessionStore::with_backend(
+        header.clone(),
+        Box::new(FaultyInMemoryBackend {
+            header: header.clone(),
+            mutations: Arc::clone(&mutations),
+            fail_writes: Arc::clone(&fail_writes),
+        }),
+    )
+    .unwrap();
+    seed_store
+        .append_batch([
+            SessionEntry::ModelChange(ModelChangeEntry {
+                provider: ProviderId::new("scripted"),
+                model_id: ModelId::new("reasoning"),
+            }),
+            SessionEntry::ThinkingLevelChange(ThinkingLevelEntry {
+                thinking_level: "high".into(),
+            }),
+            SessionEntry::ActiveToolsChange(ActiveToolsEntry {
+                active_tool_names: vec!["echo".into()],
+            }),
+        ])
+        .unwrap();
+    drop(seed_store);
+
+    let runtime = runtime_builder(ScriptedProviderPlugin::scripted([]))
         .build()
         .unwrap();
-    let session = AgentSession::open(runtime, &path, options()).await.unwrap();
+    let session = AgentSession::open_backend(
+        runtime,
+        Box::new(FaultyInMemoryBackend {
+            header: header.clone(),
+            mutations: Arc::clone(&mutations),
+            fail_writes: Arc::clone(&fail_writes),
+        }),
+        options(),
+    )
+    .await
+    .unwrap();
     let before = Observation::capture(&session);
     let mut events = session.subscribe().events;
-    let original_bytes = std::fs::read(&path).unwrap();
-    let backup = directory.path().join("session-backup.jsonl");
-    std::fs::rename(&path, &backup).unwrap();
-    std::fs::create_dir(&path).unwrap();
+    let original_bytes = encode_session_jsonl(&header, &mutations.lock().unwrap()).unwrap();
+    fail_writes.store(true, Ordering::SeqCst);
 
     assert!(matches!(
         session.set_model(ProviderId::new("scripted"), ModelId::new("plain")),
@@ -296,10 +372,12 @@ async fn journal_open_failure_rolls_back_every_configuration_setter_and_releases
     before.assert_unchanged(&session);
     assert!(events.try_recv().is_err());
     assert!(session.is_idle());
-    assert_eq!(std::fs::read(&backup).unwrap(), original_bytes);
+    assert_eq!(
+        encode_session_jsonl(&header, &mutations.lock().unwrap()).unwrap(),
+        original_bytes
+    );
 
-    std::fs::remove_dir(&path).unwrap();
-    std::fs::rename(&backup, &path).unwrap();
+    fail_writes.store(false, Ordering::SeqCst);
     session
         .set_model(ProviderId::new("scripted"), ModelId::new("plain"))
         .unwrap();
@@ -310,25 +388,33 @@ async fn journal_open_failure_rolls_back_every_configuration_setter_and_releases
         session.history().load().unwrap().entries.len(),
         before.document.entries.len() + 2
     );
+    let reopened = SessionStore::open_backend(Box::new(FaultyInMemoryBackend {
+        header,
+        mutations,
+        fail_writes,
+    }))
+    .unwrap();
     assert_eq!(
-        SessionStore::read(&path).unwrap().entries.len(),
+        reopened.load().unwrap().entries.len(),
         before.document.entries.len() + 2
     );
 }
 
 #[tokio::test]
 async fn model_and_thinking_commit_in_order_with_immediate_snapshot_reload_and_resume() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("session.jsonl");
-    saved_log(&path, directory.path(), "configuration-reload");
-    let manager = MultiSessionManager::new(|_request: SessionGenerationRequest| async move {
-        let runtime = runtime_builder(Path::new("."), ScriptedProviderPlugin::scripted([]))
-            .build()
-            .unwrap();
-        Ok(PreparedSessionGeneration::new(runtime, options()))
-    });
+    let repo = InMemorySessionRepository::new();
+    saved_log(&repo, "configuration-reload");
+    let manager = MultiSessionManager::new(RepositorySessionFactory::new(
+        repo.clone(),
+        |_request: SessionGenerationRequest| async move {
+            let runtime = runtime_builder(ScriptedProviderPlugin::scripted([]))
+                .build()
+                .unwrap();
+            Ok(PreparedSessionGeneration::new(runtime, options()))
+        },
+    ));
     let managed = manager
-        .open_session(&path, Default::default())
+        .open_session("configuration-reload", Default::default())
         .await
         .unwrap();
     let session = managed.current();
@@ -403,10 +489,16 @@ async fn model_and_thinking_commit_in_order_with_immediate_snapshot_reload_and_r
     );
     manager.shutdown().await.unwrap();
 
-    let runtime = runtime_builder(directory.path(), ScriptedProviderPlugin::scripted([]))
+    let runtime = runtime_builder(ScriptedProviderPlugin::scripted([]))
         .build()
         .unwrap();
-    let resumed = AgentSession::open(runtime, &path, options()).await.unwrap();
+    let resumed = AgentSession::open_store(
+        runtime,
+        repo.open("configuration-reload").unwrap(),
+        options(),
+    )
+    .await
+    .unwrap();
     assert_eq!(resumed.snapshot().agent.model_id, expected.model_id);
     assert_eq!(
         resumed.snapshot().agent.thinking_level,
@@ -421,11 +513,10 @@ async fn model_and_thinking_commit_in_order_with_immediate_snapshot_reload_and_r
 
 #[tokio::test]
 async fn streaming_accepts_model_selection_and_closed_sessions_reject_configuration() {
-    let directory = tempfile::tempdir().unwrap();
     let provider = ScriptedProviderPlugin::scripted([ScriptedTurn::WaitForAbort]);
     let requests = provider.provider();
-    let runtime = runtime_builder(directory.path(), provider).build().unwrap();
-    let session = AgentSession::create(runtime, directory.path().join("session.jsonl"), options())
+    let runtime = runtime_builder(provider).build().unwrap();
+    let session = AgentSession::create_ephemeral(runtime, options())
         .await
         .unwrap();
     let running = session.clone();

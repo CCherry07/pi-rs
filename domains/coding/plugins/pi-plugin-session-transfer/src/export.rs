@@ -76,7 +76,7 @@ pub fn export_jsonl(
 
 /// Exports the active branch from an existing materialized session file.
 pub fn export_jsonl_file(source: &Path, destination: &Path) -> Result<PathBuf, String> {
-    let (store, _) = SessionStore::open(source).map_err(|error| error.to_string())?;
+    let (store, _) = pi_session_jsonl::open_jsonl(source).map_err(|error| error.to_string())?;
     export_branch(&store, destination).map_err(|error| error.to_string())
 }
 
@@ -84,7 +84,7 @@ pub fn export_jsonl_file(source: &Path, destination: &Path) -> Result<PathBuf, S
 pub fn export_branch(store: &SessionStore, destination: &Path) -> Result<PathBuf, SessionError> {
     export_snapshot(
         store.is_materialized(),
-        store.path(),
+        store.session_file(),
         store.header(),
         || store.main_branch_snapshot().map_err(Into::into),
         destination,
@@ -97,7 +97,7 @@ fn export_history(
 ) -> Result<PathBuf, SessionError> {
     export_snapshot(
         history.is_materialized(),
-        history.path(),
+        history.session_file(),
         history.header(),
         || history.main_branch_snapshot(),
         destination,
@@ -106,7 +106,7 @@ fn export_history(
 
 fn export_snapshot(
     materialized: bool,
-    source: &Path,
+    source: Option<&Path>,
     mut header: pi_session::SessionHeader,
     snapshot: impl FnOnce() -> Result<Vec<pi_session::SessionMutation>, SessionError>,
     destination: &Path,
@@ -116,10 +116,11 @@ fn export_snapshot(
             "nothing to export yet; wait for the first assistant response".to_string(),
         ));
     }
-    if destination == source
-        || std::fs::canonicalize(destination)
-            .is_ok_and(|path| std::fs::canonicalize(source).is_ok_and(|source| source == path))
-    {
+    if source.is_some_and(|source| {
+        destination == source
+            || std::fs::canonicalize(destination)
+                .is_ok_and(|path| std::fs::canonicalize(source).is_ok_and(|source| source == path))
+    }) {
         return Err(SessionError::Storage(
             "cannot export over the active session file".to_string(),
         ));
@@ -175,8 +176,7 @@ pub fn export_html_to(session: &AgentSession, destination: &Path) -> Result<Path
 
 /// Renders an existing materialized session file as standalone HTML.
 pub fn export_html_file(source: &Path, destination: &Path) -> Result<PathBuf, String> {
-    let (_, document) =
-        pi_session::SessionStore::open(source).map_err(|error| error.to_string())?;
+    let (_, document) = pi_session_jsonl::open_jsonl(source).map_err(|error| error.to_string())?;
     let rendered = render_document_html(&document).map_err(|error| error.to_string())?;
     atomic_write(destination, rendered.as_bytes()).map_err(|error| error.to_string())?;
     Ok(destination.to_path_buf())
@@ -576,7 +576,7 @@ fn home_directory() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use pi_core::{AssistantMessage, StopReason, Usage, UserMessage};
-    use pi_session::{SessionHeader, SessionStore};
+    use pi_session::SessionHeader;
     use pi_test_support::raw_json_value;
 
     use super::*;
@@ -586,7 +586,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let source = directory.path().join("source.jsonl");
         let destination = directory.path().join("portable.jsonl");
-        let log = SessionStore::create_deferred(
+        let log = pi_session_jsonl::create_deferred_jsonl(
             &source,
             SessionHeader::new("source")
                 .with_cwd(directory.path())
@@ -610,7 +610,7 @@ mod tests {
             .with_cwd(directory.path())
             .unwrap();
         source_header.parent_session_id = Some("parent-session".to_string());
-        let log = SessionStore::create(&source_path, source_header).unwrap();
+        let log = pi_session_jsonl::create_jsonl(&source_path, source_header).unwrap();
         let root = log
             .append_message(Message::User(UserMessage::text("root", 1)))
             .unwrap();
@@ -627,7 +627,7 @@ mod tests {
 
         assert_eq!(export_branch(&log, &export_path).unwrap(), export_path);
 
-        let (_, document) = SessionStore::open(&export_path).unwrap();
+        let (_, document) = pi_session_jsonl::open_jsonl(&export_path).unwrap();
         assert_eq!(document.header.id, log.header().id);
         assert_eq!(document.header.parent_session_id, None);
         assert_eq!(document.name.as_deref(), Some("portable name"));
@@ -647,7 +647,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let source_path = directory.path().join("source.jsonl");
         let export_path = directory.path().join("portable.jsonl");
-        let log = SessionStore::create(
+        let log = pi_session_jsonl::create_jsonl(
             &source_path,
             SessionHeader::new("source")
                 .with_cwd(directory.path())
@@ -665,7 +665,7 @@ mod tests {
 
         assert_eq!(export_branch(&log, &export_path).unwrap(), export_path);
 
-        let (_, document) = SessionStore::open(&export_path).unwrap();
+        let (_, document) = pi_session_jsonl::open_jsonl(&export_path).unwrap();
         assert!(document.entries.iter().any(|entry| entry.id == custom));
         assert_eq!(document.branch().unwrap().len(), 2);
     }
@@ -674,7 +674,7 @@ mod tests {
     fn export_rejects_the_active_session_path() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("session.jsonl");
-        let log = SessionStore::create(
+        let log = pi_session_jsonl::create_jsonl(
             &path,
             SessionHeader::new("source")
                 .with_cwd(directory.path())
@@ -685,13 +685,13 @@ mod tests {
         let error = export_branch(&log, &path).unwrap_err();
 
         assert!(error.to_string().contains("active session file"));
-        assert!(SessionStore::open(path).is_ok());
+        assert!(pi_session_jsonl::open_jsonl(path).is_ok());
     }
 
     #[test]
     fn html_export_renders_markdown_and_escapes_active_content() {
         let directory = tempfile::tempdir().unwrap();
-        let log = SessionStore::create(
+        let log = pi_session_jsonl::create_jsonl(
             directory.path().join("session.jsonl"),
             SessionHeader::new("html")
                 .with_cwd(directory.path())

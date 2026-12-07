@@ -1,43 +1,96 @@
 //! Acquisition options for managed sessions.
+
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::Serialize;
 use serde_json::value::RawValue;
 
+pub use pi_session_store::{SessionBackendFactory, SessionBackendSpec};
+
 use crate::{
     HistoryError, SessionGenerationOverlay, SessionHeader, SessionJournalBackend, SessionStore,
 };
 
-/// Factory producing a fresh [`SessionJournalBackend`] for a newly created session.
-pub type SessionBackendFactory =
-    Arc<dyn Fn() -> Result<Box<dyn SessionJournalBackend>, HistoryError> + Send + Sync>;
+/// Conversion into a session storage locator string (such as a file path,
+/// `"sqlite://sessions/1"`, or `"memory://session-1"`).
+pub trait IntoSessionLocator {
+    fn into_session_locator(self) -> String;
+}
+
+impl IntoSessionLocator for String {
+    fn into_session_locator(self) -> String {
+        self
+    }
+}
+
+impl IntoSessionLocator for &str {
+    fn into_session_locator(self) -> String {
+        self.to_string()
+    }
+}
+
+impl IntoSessionLocator for &String {
+    fn into_session_locator(self) -> String {
+        self.clone()
+    }
+}
+
+impl IntoSessionLocator for PathBuf {
+    fn into_session_locator(self) -> String {
+        self.to_string_lossy().into_owned()
+    }
+}
+
+impl IntoSessionLocator for &Path {
+    fn into_session_locator(self) -> String {
+        self.to_string_lossy().into_owned()
+    }
+}
+
+impl IntoSessionLocator for &PathBuf {
+    fn into_session_locator(self) -> String {
+        self.to_string_lossy().into_owned()
+    }
+}
 
 /// Persistence target for a newly created session.
 ///
-/// By default ([`Self::Ephemeral`]), sessions run purely in memory without requiring a
-/// filesystem path or toggling a disk/memory boolean.
+/// By default ([`Self::Ephemeral`]), sessions run purely in memory without external
+/// storage or filesystem I/O. Hosts attach any [`SessionJournalBackend`] (for example
+/// local JSONL via `pi-session-jsonl`, SQLite, Postgres, S3, or [`crate::InMemorySessionRepository`])
+/// through [`Self::Backend`].
 #[derive(Clone, Default)]
 pub enum SessionPersistenceConfig {
-    /// Pure programmable session: history lives in memory with no file path or disk I/O.
+    /// Pure programmable session: history lives in memory with zero external I/O.
     #[default]
     Ephemeral,
-    /// Non-persistent session that retains a logical route path (used by CLI `--no-session`).
-    EphemeralAt(PathBuf),
-    /// Deferred Pi v4 `.jsonl` file that materializes on the first user or assistant message.
-    Jsonl(PathBuf),
-    /// Caller-supplied custom persistence backend (e.g. Postgres, Redis, or object storage).
-    Custom(SessionBackendFactory),
+    /// Caller-supplied persistence backend specification.
+    Backend(SessionBackendSpec),
 }
 
 impl std::fmt::Debug for SessionPersistenceConfig {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Ephemeral => formatter.write_str("Ephemeral"),
-            Self::EphemeralAt(path) => formatter.debug_tuple("EphemeralAt").field(path).finish(),
-            Self::Jsonl(path) => formatter.debug_tuple("Jsonl").field(path).finish(),
-            Self::Custom(_) => formatter.write_str("Custom(..)"),
+            Self::Backend(spec) => formatter.debug_tuple("Backend").field(spec).finish(),
+        }
+    }
+}
+
+impl SessionPersistenceConfig {
+    pub fn storage_key(&self) -> Option<&str> {
+        match self {
+            Self::Ephemeral => None,
+            Self::Backend(spec) => spec.storage_key(),
+        }
+    }
+
+    pub fn session_file(&self) -> Option<&Path> {
+        match self {
+            Self::Ephemeral => None,
+            Self::Backend(spec) => spec.session_file(),
         }
     }
 }
@@ -47,7 +100,7 @@ impl std::fmt::Debug for SessionPersistenceConfig {
 pub struct CreateSessionOptions {
     pub persistence: SessionPersistenceConfig,
     pub session_id: Option<String>,
-    pub parent_session: Option<PathBuf>,
+    pub parent_locator: Option<String>,
     pub parent_session_id: Option<String>,
     pub parent_reference: Option<String>,
     pub metadata: Option<serde_json::Map<String, serde_json::Value>>,
@@ -64,25 +117,17 @@ impl Default for CreateSessionOptions {
 }
 
 impl CreateSessionOptions {
-    /// Creates a pure ephemeral session with no filesystem paths or external persistence.
+    /// Creates a pure ephemeral session with no external persistence or disk I/O.
     pub fn ephemeral() -> Self {
         Self {
             persistence: SessionPersistenceConfig::Ephemeral,
             session_id: None,
-            parent_session: None,
+            parent_locator: None,
             parent_session_id: None,
             parent_reference: None,
             metadata: None,
             wire_fields: BTreeMap::new(),
             generation_overlay: SessionGenerationOverlay::default(),
-        }
-    }
-
-    /// Creates a session backed by a deferred Pi v4 `.jsonl` file at `path`.
-    pub fn jsonl(path: impl Into<PathBuf>) -> Self {
-        Self {
-            persistence: SessionPersistenceConfig::Jsonl(path.into()),
-            ..Self::ephemeral()
         }
     }
 
@@ -92,29 +137,25 @@ impl CreateSessionOptions {
         F: Fn() -> Result<B, HistoryError> + Send + Sync + 'static,
         B: SessionJournalBackend + 'static,
     {
+        Self::backend_spec(SessionBackendSpec::new(factory))
+    }
+
+    /// Creates a session backed by a [`SessionBackendSpec`].
+    pub fn backend_spec(spec: SessionBackendSpec) -> Self {
         Self {
-            persistence: SessionPersistenceConfig::Custom(Arc::new(move || {
-                factory().map(|backend| Box::new(backend) as Box<dyn SessionJournalBackend>)
-            })),
+            persistence: SessionPersistenceConfig::Backend(spec),
             ..Self::ephemeral()
         }
     }
 
-    pub fn jsonl_path(mut self, path: impl Into<PathBuf>) -> Self {
-        self.persistence = SessionPersistenceConfig::Jsonl(path.into());
+    pub fn with_backend_spec(mut self, spec: SessionBackendSpec) -> Self {
+        self.persistence = SessionPersistenceConfig::Backend(spec);
         self
     }
 
-    /// Suppresses external persistence while preserving any logical route path.
+    /// Drops any attached persistence backend so the session runs purely in memory.
     pub fn without_persistence(mut self) -> Self {
-        self.persistence = match self.persistence {
-            SessionPersistenceConfig::Jsonl(path) | SessionPersistenceConfig::EphemeralAt(path) => {
-                SessionPersistenceConfig::EphemeralAt(path)
-            }
-            SessionPersistenceConfig::Ephemeral | SessionPersistenceConfig::Custom(_) => {
-                SessionPersistenceConfig::Ephemeral
-            }
-        };
+        self.persistence = SessionPersistenceConfig::Ephemeral;
         self
     }
 
@@ -131,8 +172,8 @@ impl CreateSessionOptions {
         self
     }
 
-    pub fn parent_session(mut self, path: impl Into<PathBuf>) -> Self {
-        self.parent_session = Some(path.into());
+    pub fn parent_locator(mut self, locator: impl IntoSessionLocator) -> Self {
+        self.parent_locator = Some(locator.into_session_locator());
         self
     }
 
@@ -192,17 +233,52 @@ impl CreateSessionOptions {
     }
 }
 
-/// A saved path or a history store the caller has already prepared and validated.
-/// Passing a store avoids parsing its JSONL file a second time.
+/// A storage locator or a history store the caller has already prepared and validated.
 #[derive(Debug, Clone)]
 pub enum SessionSource {
-    Path(PathBuf),
+    Locator(String),
     Store(SessionStore),
 }
 
-impl<P: Into<PathBuf>> From<P> for SessionSource {
-    fn from(path: P) -> Self {
-        Self::Path(path.into())
+impl From<SessionStore> for SessionSource {
+    fn from(store: SessionStore) -> Self {
+        Self::Store(store)
+    }
+}
+
+impl From<String> for SessionSource {
+    fn from(locator: String) -> Self {
+        Self::Locator(locator)
+    }
+}
+
+impl From<&str> for SessionSource {
+    fn from(locator: &str) -> Self {
+        Self::Locator(locator.to_string())
+    }
+}
+
+impl From<&String> for SessionSource {
+    fn from(locator: &String) -> Self {
+        Self::Locator(locator.clone())
+    }
+}
+
+impl From<PathBuf> for SessionSource {
+    fn from(path: PathBuf) -> Self {
+        Self::Locator(path.to_string_lossy().into_owned())
+    }
+}
+
+impl From<&Path> for SessionSource {
+    fn from(path: &Path) -> Self {
+        Self::Locator(path.to_string_lossy().into_owned())
+    }
+}
+
+impl From<&PathBuf> for SessionSource {
+    fn from(path: &PathBuf) -> Self {
+        Self::Locator(path.to_string_lossy().into_owned())
     }
 }
 

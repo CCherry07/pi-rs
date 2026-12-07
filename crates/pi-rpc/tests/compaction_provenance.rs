@@ -4,8 +4,8 @@ use pi_core::{ModelId, ProviderId};
 use pi_rpc::json_wire::{session_document_entries_json, session_event_json};
 use pi_runtime::PiRuntime;
 use pi_session::{
-    AgentMessage, AgentSession, AgentSessionEvent, AgentSessionOptions, ForkOptions, SessionEntry,
-    SessionHeader, SessionRecord, SessionStore,
+    AgentMessage, AgentSession, AgentSessionEvent, AgentSessionOptions, ForkOptions,
+    InMemorySessionRepository, SessionEntry, SessionHeader, SessionRecord, SessionRepository,
 };
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn, raw_json_value};
 use serde_json::{Value, json};
@@ -36,9 +36,8 @@ async fn current_oracle_invisible_cut_survives_live_persisted_rpc_replay_and_for
             .unwrap();
         let boundary = summary["firstKeptEntryId"].as_str().unwrap();
         assert_eq!(summary["persistedFirstKeptEntryId"], boundary);
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("session.jsonl");
-        let store = SessionStore::create(&path, SessionHeader::new(name)).unwrap();
+        let repo = InMemorySessionRepository::new();
+        let store = repo.create_store(SessionHeader::new(name)).unwrap();
         let records: Vec<SessionRecord> =
             serde_json::from_str(&serde_json::to_string(&case["rustEntries"]).unwrap()).unwrap();
         for mut record in records {
@@ -71,9 +70,9 @@ async fn current_oracle_invisible_cut_survives_live_persisted_rpc_replay_and_for
             })
             .build()
             .unwrap();
-        let session = AgentSession::open(
+        let session = AgentSession::open_store(
             runtime,
-            &path,
+            repo.open(name).unwrap(),
             AgentSessionOptions::default()
                 .compaction(serde_json::from_value(case["settings"].clone()).unwrap()),
         )
@@ -113,7 +112,8 @@ async fn current_oracle_invisible_cut_survives_live_persisted_rpc_replay_and_for
         );
         session.shutdown().await;
 
-        let (replayed, document) = SessionStore::open(&path).unwrap();
+        let replayed = repo.open(name).unwrap();
+        let document = replayed.load().unwrap();
         assert_eq!(replayed.context().unwrap().messages, live_context);
         assert_eq!(
             session_document_entries_json(&document)
@@ -134,11 +134,7 @@ async fn current_oracle_invisible_cut_survives_live_persisted_rpc_replay_and_for
         .enumerate()
         {
             let fork = replayed
-                .fork(
-                    directory.path().join(format!("fork-{index}.jsonl")),
-                    SessionHeader::new(format!("fork-{index}")),
-                    &options,
-                )
+                .fork(SessionHeader::new(format!("fork-{index}")), &options)
                 .unwrap();
             let document = fork.load().unwrap();
             assert_eq!(fork.context().unwrap().messages, live_context);

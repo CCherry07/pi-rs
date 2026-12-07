@@ -1,6 +1,5 @@
 //! Live ownership identity is independent of persisted paths and executable generations.
 use std::collections::HashSet;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -9,9 +8,10 @@ use pi_agent::AgentOptions;
 use pi_core::{Message, ModelId, ProviderId, UserMessage};
 use pi_runtime::PiRuntime;
 use pi_session::{
-    AgentSessionOptions, CreateSessionOptions, ForkPosition, LiveRuntimeScopeId,
-    MultiSessionManager, PreparedSessionGeneration, SessionError, SessionGenerationFactory,
-    SessionGenerationRequest, SessionHeader, SessionStartReason, SessionStore,
+    AgentSessionOptions, CreateSessionOptions, ForkPosition, InMemorySessionRepository,
+    LiveRuntimeScopeId, MultiSessionManager, PreparedSessionGeneration, RepositorySessionFactory,
+    SessionError, SessionGenerationFactory, SessionGenerationRequest, SessionHeader,
+    SessionRepository, SessionStartReason,
 };
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 use tokio::sync::Notify;
@@ -19,7 +19,7 @@ use tokio::sync::Notify;
 #[derive(Clone, Debug)]
 struct Request {
     scope: LiveRuntimeScopeId,
-    path: PathBuf,
+    storage_key: Option<String>,
     reason: SessionStartReason,
 }
 
@@ -38,14 +38,17 @@ struct Gate {
 }
 
 impl Factory {
-    fn manager(self: &Arc<Self>) -> MultiSessionManager {
+    fn manager(self: &Arc<Self>, repo: &InMemorySessionRepository) -> MultiSessionManager {
         // Multiple managers deliberately forward into the very same factory,
         // rather than relying on independent state in factory clones.
         let factory = self.clone();
-        MultiSessionManager::new(move |request| {
-            let factory = factory.clone();
-            async move { factory.prepare_generation(request).await }
-        })
+        MultiSessionManager::new(RepositorySessionFactory::new(
+            repo.clone(),
+            move |request: SessionGenerationRequest| {
+                let factory = factory.clone();
+                async move { factory.prepare_generation(request).await }
+            },
+        ))
     }
 
     fn requests(&self) -> Vec<Request> {
@@ -65,7 +68,7 @@ impl SessionGenerationFactory for Factory {
     ) -> Result<PreparedSessionGeneration, SessionError> {
         self.requests.lock().unwrap().push(Request {
             scope: request.runtime_scope,
-            path: request.session_path,
+            storage_key: request.storage_key,
             reason: request.reason,
         });
         let gate = self.gate.lock().unwrap().take();
@@ -133,19 +136,20 @@ fn runtime_scope_allocation_is_unique_under_concurrency() {
 
 #[tokio::test]
 async fn shared_factory_same_saved_path_isolates_managers_and_reopen() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("shared.jsonl");
-    drop(SessionStore::create(&path, SessionHeader::new("saved")).unwrap());
+    let repo = InMemorySessionRepository::new();
+    let store = repo.create_store(SessionHeader::new("saved")).unwrap();
+    let key = store.storage_key().unwrap().to_owned();
+    drop(store);
     let factory = Arc::new(Factory::default());
-    let first_manager = factory.manager();
-    let second_manager = factory.manager();
+    let first_manager = factory.manager(&repo);
+    let second_manager = factory.manager(&repo);
     let first = first_manager
-        .open_session(&path, Default::default())
+        .open_session(&key, Default::default())
         .await
         .unwrap();
     let first_scope = factory.last_scope();
     let second = second_manager
-        .open_session(&path, Default::default())
+        .open_session(&key, Default::default())
         .await
         .unwrap();
     let second_scope = factory.last_scope();
@@ -155,7 +159,7 @@ async fn shared_factory_same_saved_path_isolates_managers_and_reopen() {
         factory
             .requests()
             .iter()
-            .all(|request| request.path == path)
+            .all(|request| request.storage_key.as_deref() == Some(key.as_str()))
     );
 
     first.reload().await.unwrap();
@@ -164,12 +168,12 @@ async fn shared_factory_same_saved_path_isolates_managers_and_reopen() {
     assert_eq!(factory.last_scope(), second_scope);
     first_manager.close_session(&first).await.unwrap();
     let reopened = first_manager
-        .open_session(&path, Default::default())
+        .open_session(&key, Default::default())
         .await
         .unwrap();
     assert_ne!(factory.last_scope(), first_scope);
     assert_ne!(factory.last_scope(), second_scope);
-    assert_eq!(reopened.path(), path);
+    assert_eq!(reopened.storage_key().as_deref(), Some(key.as_str()));
     second.reload().await.unwrap();
     assert_eq!(factory.last_scope(), second_scope);
     first_manager.shutdown().await.unwrap();
@@ -178,19 +182,21 @@ async fn shared_factory_same_saved_path_isolates_managers_and_reopen() {
 
 #[tokio::test]
 async fn reload_and_automatic_refresh_preserve_scope_without_new_wire_records() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("draft.jsonl");
+    let repo = InMemorySessionRepository::new();
+    let key = InMemorySessionRepository::storage_key_for("draft");
     let factory = Arc::new(Factory::default());
-    let manager = factory.manager();
+    let manager = factory.manager(&repo);
     let session = manager
-        .create_session(CreateSessionOptions::jsonl(&path))
+        .create_session(CreateSessionOptions::backend_spec(
+            repo.create_backend_spec("draft").unwrap(),
+        ))
         .await
         .unwrap();
     let scope = factory.last_scope();
     let conversation = session.id();
     session.reload().await.unwrap();
     assert_eq!(factory.last_scope(), scope);
-    assert!(!path.exists());
+    assert!(repo.read_document(&key).is_err());
 
     factory.revision.fetch_add(1, Ordering::AcqRel);
     session
@@ -207,29 +213,29 @@ async fn reload_and_automatic_refresh_preserve_scope_without_new_wire_records() 
             .all(|request| request.scope == scope)
     );
     assert_eq!(factory.requests()[2].reason, SessionStartReason::Reload);
-    let bytes = std::fs::read(&path).unwrap();
-    let journal = std::str::from_utf8(&bytes).unwrap();
+    let journal = repo.open(&key).unwrap().encode_jsonl().unwrap();
     assert!(!journal.contains("runtime_scope"));
     assert!(!journal.contains("runtimeScope"));
     assert!(!journal.contains("LiveRuntimeScopeId"));
-    assert_eq!(SessionStore::read(&path).unwrap().header.version, 4);
+    assert_eq!(repo.read_document(&key).unwrap().header.version, 4);
     session.reload().await.unwrap();
-    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert_eq!(repo.open(&key).unwrap().encode_jsonl().unwrap(), journal);
     manager.shutdown().await.unwrap();
 
-    let resumed = manager_for_replay(&factory, &path).await;
+    let resumed = manager_for_replay(&factory, &repo, &key).await;
     assert_ne!(resumed.1, scope);
-    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert_eq!(repo.open(&key).unwrap().encode_jsonl().unwrap(), journal);
     resumed.0.shutdown().await.unwrap();
 }
 
 async fn manager_for_replay(
     factory: &Arc<Factory>,
-    path: &std::path::Path,
+    repo: &InMemorySessionRepository,
+    locator: &str,
 ) -> (MultiSessionManager, LiveRuntimeScopeId) {
-    let manager = factory.manager();
+    let manager = factory.manager(repo);
     manager
-        .open_session(path, Default::default())
+        .open_session(locator, Default::default())
         .await
         .unwrap();
     (manager, factory.last_scope())
@@ -237,29 +243,33 @@ async fn manager_for_replay(
 
 #[tokio::test]
 async fn new_resume_same_path_and_forks_allocate_fresh_scopes() {
-    let directory = tempfile::tempdir().unwrap();
-    let first_path = directory.path().join("first.jsonl");
-    let second_path = directory.path().join("second.jsonl");
+    let repo = InMemorySessionRepository::new();
+    let first_key = InMemorySessionRepository::storage_key_for("first");
+    let second_key = InMemorySessionRepository::storage_key_for("second");
     let factory = Arc::new(Factory::default());
-    let manager = factory.manager();
+    let manager = factory.manager(&repo);
     let session = manager
-        .create_session(CreateSessionOptions::jsonl(&first_path))
+        .create_session(CreateSessionOptions::backend_spec(
+            repo.create_backend_spec("first").unwrap(),
+        ))
         .await
         .unwrap();
     let mut scopes = HashSet::from([factory.last_scope()]);
     session
-        .replace_session(CreateSessionOptions::jsonl(&second_path))
+        .replace_session(CreateSessionOptions::backend_spec(
+            repo.create_backend_spec("second").unwrap(),
+        ))
         .await
         .unwrap();
     assert!(scopes.insert(factory.last_scope()));
-    assert!(!first_path.exists());
-    assert!(!second_path.exists());
+    assert!(repo.read_document(&first_key).is_err());
+    assert!(repo.read_document(&second_key).is_err());
     let id = session.id();
-    session.resume_session(&second_path).await.unwrap();
+    session.resume_session(&second_key).await.unwrap();
     assert_eq!(session.id(), id);
     assert!(scopes.insert(factory.last_scope()));
     assert!(
-        !second_path.exists(),
+        repo.read_document(&second_key).is_err(),
         "same-path resume must keep the unsaved store"
     );
 
@@ -276,7 +286,7 @@ async fn new_resume_same_path_and_forks_allocate_fresh_scopes() {
         session.reload().await.unwrap();
         assert_eq!(factory.last_scope(), scope);
     }
-    session.resume_session(&second_path).await.unwrap();
+    session.resume_session(&second_key).await.unwrap();
     assert!(scopes.insert(factory.last_scope()));
     assert_eq!(scopes.len(), 6);
     manager.shutdown().await.unwrap();
@@ -284,12 +294,14 @@ async fn new_resume_same_path_and_forks_allocate_fresh_scopes() {
 
 #[tokio::test]
 async fn failed_preparation_and_post_factory_validation_keep_published_scope() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("current.jsonl");
+    let repo = InMemorySessionRepository::new();
+    let key = InMemorySessionRepository::storage_key_for("current");
     let factory = Arc::new(Factory::default());
-    let manager = factory.manager();
+    let manager = factory.manager(&repo);
     let session = manager
-        .create_session(CreateSessionOptions::jsonl(&path))
+        .create_session(CreateSessionOptions::backend_spec(
+            repo.create_backend_spec("current").unwrap(),
+        ))
         .await
         .unwrap();
     let scope = factory.last_scope();
@@ -305,12 +317,12 @@ async fn failed_preparation_and_post_factory_validation_keep_published_scope() {
             factory.failure.store(failure, Ordering::Release);
             let result = match transition {
                 0 => session
-                    .replace_session(CreateSessionOptions::jsonl(
-                        directory.path().join("new.jsonl"),
+                    .replace_session(CreateSessionOptions::backend_spec(
+                        repo.create_backend_spec("new").unwrap(),
                     ))
                     .await
                     .map(|_| ()),
-                1 => session.resume_session(&path).await.map(|_| ()),
+                1 => session.resume_session(&key).await.map(|_| ()),
                 2 => session
                     .fork_session(&user, ForkPosition::At)
                     .await
@@ -336,14 +348,15 @@ async fn failed_preparation_and_post_factory_validation_keep_published_scope() {
 
 #[tokio::test]
 async fn concurrent_replacements_publish_scopes_only_after_preparation() {
-    let directory = tempfile::tempdir().unwrap();
-    let first_path = directory.path().join("first.jsonl");
-    let second_path = directory.path().join("second.jsonl");
-    let third_path = directory.path().join("third.jsonl");
+    let repo = InMemorySessionRepository::new();
+    let first_key = InMemorySessionRepository::storage_key_for("first");
+    let third_key = InMemorySessionRepository::storage_key_for("third");
     let factory = Arc::new(Factory::default());
-    let manager = factory.manager();
+    let manager = factory.manager(&repo);
     let session = manager
-        .create_session(CreateSessionOptions::jsonl(&first_path))
+        .create_session(CreateSessionOptions::backend_spec(
+            repo.create_backend_spec("first").unwrap(),
+        ))
         .await
         .unwrap();
     let original = session.current();
@@ -351,28 +364,29 @@ async fn concurrent_replacements_publish_scopes_only_after_preparation() {
     *factory.gate.lock().unwrap() = Some(gate.clone());
     let first = tokio::spawn({
         let session = session.clone();
+        let second_spec = repo.create_backend_spec("second").unwrap();
         async move {
             session
-                .replace_session(CreateSessionOptions::jsonl(second_path))
+                .replace_session(CreateSessionOptions::backend_spec(second_spec))
                 .await
         }
     });
     gate.entered.notified().await;
     assert!(Arc::ptr_eq(&original, &session.current()));
-    assert_eq!(session.path(), first_path);
+    assert_eq!(session.storage_key().as_deref(), Some(first_key.as_str()));
     let second = tokio::spawn({
         let session = session.clone();
-        let third_path = third_path.clone();
+        let third_spec = repo.create_backend_spec("third").unwrap();
         async move {
             session
-                .replace_session(CreateSessionOptions::jsonl(third_path))
+                .replace_session(CreateSessionOptions::backend_spec(third_spec))
                 .await
         }
     });
     gate.release.notify_one();
     first.await.unwrap().unwrap();
     second.await.unwrap().unwrap();
-    assert_eq!(session.path(), third_path);
+    assert_eq!(session.storage_key().as_deref(), Some(third_key.as_str()));
     let requests = factory.requests();
     assert_eq!(requests.len(), 3);
     assert_eq!(
@@ -385,32 +399,36 @@ async fn concurrent_replacements_publish_scopes_only_after_preparation() {
     );
     session.reload().await.unwrap();
     assert_eq!(factory.last_scope(), requests[2].scope);
-    assert!(!first_path.exists());
-    assert!(!third_path.exists());
+    assert!(repo.read_document(&first_key).is_err());
+    assert!(repo.read_document(&third_key).is_err());
     manager.shutdown().await.unwrap();
 }
 
 #[tokio::test]
 async fn abrupt_slot_drop_then_same_path_creation_never_reuses_scope() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("draft.jsonl");
+    let repo = InMemorySessionRepository::new();
+    let key = InMemorySessionRepository::storage_key_for("draft");
     let factory = Arc::new(Factory::default());
-    let manager = factory.manager();
+    let manager = factory.manager(&repo);
     let session = manager
-        .create_session(CreateSessionOptions::jsonl(&path))
+        .create_session(CreateSessionOptions::backend_spec(
+            repo.create_backend_spec("draft").unwrap(),
+        ))
         .await
         .unwrap();
     let scope = factory.last_scope();
     let retained_executable = session.current().runtime().clone();
     drop(session);
     drop(manager);
-    let manager = factory.manager();
+    let manager = factory.manager(&repo);
     let session = manager
-        .create_session(CreateSessionOptions::jsonl(&path))
+        .create_session(CreateSessionOptions::backend_spec(
+            repo.create_backend_spec("draft").unwrap(),
+        ))
         .await
         .unwrap();
     assert_ne!(factory.last_scope(), scope);
-    assert!(!path.exists());
+    assert!(repo.read_document(&key).is_err());
     session.reload().await.unwrap();
     assert_ne!(factory.last_scope(), scope);
     drop(retained_executable);

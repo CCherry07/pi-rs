@@ -2,10 +2,8 @@ use super::*;
 
 #[tokio::test]
 async fn queue_copies_accepted_deep_user_values_on_the_default_stack() {
-    let directory = tempfile::tempdir().unwrap();
-    let session = AgentSession::create(
+    let session = AgentSession::create_ephemeral(
         scripted_runtime([ScriptedTurn::Text("unused".into())]),
-        directory.path().join("deep-queue.jsonl"),
         Default::default(),
     )
     .await
@@ -54,11 +52,10 @@ async fn queue_copies_accepted_deep_user_values_on_the_default_stack() {
 async fn started_delivery_keeps_its_journal_identity_until_commit_and_restores_only_if_uncommitted()
 {
     for commit in [false, true] {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("in-flight.jsonl");
-        let session = AgentSession::create(
+        let repo = InMemorySessionRepository::new();
+        let session = AgentSession::create_with_spec(
             scripted_runtime([ScriptedTurn::Text("saved".into())]),
-            &path,
+            repo.create_backend_spec("in-flight").unwrap(),
             Default::default(),
         )
         .await
@@ -160,9 +157,13 @@ async fn started_delivery_keeps_its_journal_identity_until_commit_and_restores_o
         }
         session.shutdown().await;
         drop(session);
-        let reopened = AgentSession::open(scripted_runtime([]), &path, Default::default())
-            .await
-            .unwrap();
+        let reopened = AgentSession::open_store(
+            scripted_runtime([]),
+            repo.open("in-flight").unwrap(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
         assert_eq!(reopened.snapshot().queue.follow_up, expected);
         assert!(
             reopened
@@ -177,8 +178,7 @@ async fn started_delivery_keeps_its_journal_identity_until_commit_and_restores_o
 
 #[tokio::test]
 async fn aborted_follow_up_waits_for_an_explicit_prompt_then_keeps_its_delivery_mode() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("aborted-follow-up.jsonl");
+    let repo = InMemorySessionRepository::new();
     let plugin = ScriptedProviderPlugin::scripted([
         ScriptedTurn::WaitForAbort,
         ScriptedTurn::Text("resumed answer".into()),
@@ -186,11 +186,13 @@ async fn aborted_follow_up_waits_for_an_explicit_prompt_then_keeps_its_delivery_
     ]);
     let provider = plugin.provider();
     let runtime = PiRuntime::builder().provider(plugin).build().unwrap();
-    let session = Arc::new(
-        AgentSession::create(runtime, &path, Default::default())
-            .await
-            .unwrap(),
-    );
+    let session = AgentSession::create_with_spec(
+        runtime,
+        repo.create_backend_spec("aborted-follow-up").unwrap(),
+        Default::default(),
+    )
+    .await
+    .unwrap();
     let mut events = session.subscribe();
     let running = {
         let session = session.clone();
@@ -307,9 +309,13 @@ async fn aborted_follow_up_waits_for_an_explicit_prompt_then_keeps_its_delivery_
     );
     session.shutdown().await;
     drop(session);
-    let reopened = AgentSession::open(scripted_runtime([]), &path, Default::default())
-        .await
-        .unwrap();
+    let reopened = AgentSession::open_store(
+        scripted_runtime([]),
+        repo.open("aborted-follow-up").unwrap(),
+        Default::default(),
+    )
+    .await
+    .unwrap();
     assert!(
         reopened.snapshot().queue.items.is_empty(),
         "delivered input must not replay on resume"
@@ -319,23 +325,20 @@ async fn aborted_follow_up_waits_for_an_explicit_prompt_then_keeps_its_delivery_
 #[tokio::test]
 async fn aborted_live_queues_keep_modes_in_either_arrival_order_without_admitting_next_run() {
     for steer_first in [true, false] {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("aborted-mixed-queue.jsonl");
+        let repo = InMemorySessionRepository::new();
         let plugin = ScriptedProviderPlugin::scripted([
             ScriptedTurn::WaitForAbort,
             ScriptedTurn::Text("resumed answer".into()),
             ScriptedTurn::Text("follow-up answer".into()),
         ]);
         let provider = plugin.provider();
-        let session = Arc::new(
-            AgentSession::create(
-                PiRuntime::builder().provider(plugin).build().unwrap(),
-                &path,
-                Default::default(),
-            )
-            .await
-            .unwrap(),
-        );
+        let session = AgentSession::create_with_spec(
+            PiRuntime::builder().provider(plugin).build().unwrap(),
+            repo.create_backend_spec("aborted-mixed-queue").unwrap(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
         let running = {
             let session = session.clone();
             tokio::spawn(async move { session.prompt("first").await.unwrap() })
@@ -421,12 +424,12 @@ async fn aborted_live_queues_keep_modes_in_either_arrival_order_without_admittin
         drop(session);
         let replay_plugin = ScriptedProviderPlugin::scripted([ScriptedTurn::Text("fresh".into())]);
         let replay_provider = replay_plugin.provider();
-        let reopened = AgentSession::open(
+        let reopened = AgentSession::open_store(
             PiRuntime::builder()
                 .provider(replay_plugin)
                 .build()
                 .unwrap(),
-            &path,
+            repo.open("aborted-mixed-queue").unwrap(),
             Default::default(),
         )
         .await
@@ -441,14 +444,13 @@ async fn aborted_live_queues_keep_modes_in_either_arrival_order_without_admittin
 #[tokio::test]
 async fn idle_user_queues_keep_delivery_modes_and_join_the_next_explicit_prompt() {
     use pi_plugin::InputStreamingBehavior;
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("idle-queue.jsonl");
-    let session = AgentSession::create(
+    let repo = InMemorySessionRepository::new();
+    let session = AgentSession::create_with_spec(
         scripted_runtime([
             ScriptedTurn::Text("answer".into()),
             ScriptedTurn::Text("follow-up answer".into()),
         ]),
-        &path,
+        repo.create_backend_spec("idle-queue").unwrap(),
         Default::default(),
     )
     .await
@@ -477,8 +479,17 @@ async fn idle_user_queues_keep_delivery_modes_and_join_the_next_explicit_prompt(
             })
             .all(|(queue, run_id)| queue == QueueKind::NextRun && run_id.is_none())
     );
-    assert!(!path.exists(), "idle queue does not materialize a session");
+    assert!(
+        !session.history().is_materialized(),
+        "idle queue does not materialize a session"
+    );
+    assert!(
+        repo.open("idle-queue").is_err(),
+        "idle queue does not materialize a session"
+    );
     session.prompt("start explicitly").await.unwrap();
+    assert!(session.history().is_materialized());
+    assert!(repo.open("idle-queue").is_ok());
     assert!(session.snapshot().queue.items.is_empty());
     let user_texts = session
         .snapshot()
@@ -503,9 +514,13 @@ async fn idle_user_queues_keep_delivery_modes_and_join_the_next_explicit_prompt(
     assert_eq!(settled, [false]);
     session.shutdown().await;
     drop(session);
-    let reopened = AgentSession::open(scripted_runtime([]), &path, Default::default())
-        .await
-        .unwrap();
+    let reopened = AgentSession::open_store(
+        scripted_runtime([]),
+        repo.open("idle-queue").unwrap(),
+        Default::default(),
+    )
+    .await
+    .unwrap();
     assert!(
         reopened.snapshot().queue.items.is_empty(),
         "consumed idle input must not reappear during recovery"
@@ -515,11 +530,10 @@ async fn idle_user_queues_keep_delivery_modes_and_join_the_next_explicit_prompt(
 #[tokio::test]
 async fn idle_user_queue_clear_and_recovery_keep_v4_next_run_semantics() {
     use pi_plugin::InputStreamingBehavior;
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("idle-recovery.jsonl");
-    let session = AgentSession::create(
+    let repo = InMemorySessionRepository::new();
+    let session = AgentSession::create_with_spec(
         scripted_runtime([ScriptedTurn::Text("saved".into())]),
-        &path,
+        repo.create_backend_spec("idle-recovery").unwrap(),
         Default::default(),
     )
     .await
@@ -542,9 +556,13 @@ async fn idle_user_queue_clear_and_recovery_keep_v4_next_run_semantics() {
         .unwrap();
     session.shutdown().await;
     drop(session);
-    let reopened = AgentSession::open(scripted_runtime([]), &path, Default::default())
-        .await
-        .unwrap();
+    let reopened = AgentSession::open_store(
+        scripted_runtime([]),
+        repo.open("idle-recovery").unwrap(),
+        Default::default(),
+    )
+    .await
+    .unwrap();
     assert_eq!(reopened.snapshot().queue.follow_up, ["recover explicitly"]);
     assert!(
         reopened
@@ -569,11 +587,10 @@ async fn idle_user_queue_clear_and_recovery_keep_v4_next_run_semantics() {
 
 #[tokio::test]
 async fn next_run_queue_edits_survive_resume_and_execute_only_on_request() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("queue.jsonl");
-    let session = AgentSession::create(
+    let repo = InMemorySessionRepository::new();
+    let session = AgentSession::create_with_spec(
         scripted_runtime([ScriptedTurn::Text("saved".into())]),
-        &path,
+        repo.create_backend_spec("queue").unwrap(),
         Default::default(),
     )
     .await
@@ -603,9 +620,9 @@ async fn next_run_queue_edits_survive_resume_and_execute_only_on_request() {
     );
     let history_len = session.history().load().unwrap().entries.len();
     drop(session);
-    let reopened = AgentSession::open(
+    let reopened = AgentSession::open_store(
         scripted_runtime([ScriptedTurn::Text("explicit queued response".into())]),
-        &path,
+        repo.open("queue").unwrap(),
         Default::default(),
     )
     .await
@@ -625,9 +642,13 @@ async fn next_run_queue_edits_survive_resume_and_execute_only_on_request() {
     );
     assert_eq!(reopened.snapshot().queue.items, expected[1..]);
     drop(reopened);
-    let reopened = AgentSession::open(scripted_runtime([]), &path, Default::default())
-        .await
-        .unwrap();
+    let reopened = AgentSession::open_store(
+        scripted_runtime([]),
+        repo.open("queue").unwrap(),
+        Default::default(),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         reopened.snapshot().queue.items,
         expected[1..],
@@ -637,20 +658,18 @@ async fn next_run_queue_edits_survive_resume_and_execute_only_on_request() {
 
 #[tokio::test]
 async fn live_queue_edits_keep_distinct_ids_and_publish_only_after_persistence() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("live.jsonl");
-    let session = Arc::new(
-        AgentSession::create(
-            scripted_runtime([
-                ScriptedTurn::Text("saved".into()),
-                ScriptedTurn::WaitForAbort,
-            ]),
-            &path,
-            Default::default(),
-        )
-        .await
-        .unwrap(),
-    );
+    let repo = InMemorySessionRepository::new();
+    let fail_writes = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let session = AgentSession::create_with_spec(
+        scripted_runtime([
+            ScriptedTurn::Text("saved".into()),
+            ScriptedTurn::WaitForAbort,
+        ]),
+        fail_toggle_backend_spec(&repo, "live", Arc::clone(&fail_writes)),
+        Default::default(),
+    )
+    .await
+    .unwrap();
     session.prompt("save").await.unwrap();
     let running = {
         let session = session.clone();
@@ -677,9 +696,7 @@ async fn live_queue_edits_keep_distinct_ids_and_publish_only_after_persistence()
         matches!(&agent_queue[0], Message::User(user) if matches!(&user.content[0], ContentBlock::Text(text) if text.text == "last"))
     );
     let before = session.snapshot();
-    let moved = directory.path().join("original.jsonl");
-    std::fs::rename(&path, &moved).unwrap();
-    std::fs::write(&path, "foreign file\n").unwrap();
+    fail_writes.store(true, Ordering::Release);
     assert!(
         session
             .cancel_queued(&before.queue.items[0].entry_id)
@@ -691,8 +708,7 @@ async fn live_queue_edits_keep_distinct_ids_and_publish_only_after_persistence()
         session.runtime().agent().peek_queued_messages(),
         agent_queue
     );
-    std::fs::remove_file(&path).unwrap();
-    std::fs::rename(&moved, &path).unwrap();
+    fail_writes.store(false, Ordering::Release);
     session.abort();
     running.await.unwrap().unwrap();
     assert!(
@@ -705,9 +721,13 @@ async fn live_queue_edits_keep_distinct_ids_and_publish_only_after_persistence()
         "the live queue retains its mode for the next explicit prompt"
     );
     drop(session);
-    let reopened = AgentSession::open(scripted_runtime([]), &path, Default::default())
-        .await
-        .unwrap();
+    let reopened = AgentSession::open_store(
+        scripted_runtime([]),
+        repo.open("live").unwrap(),
+        Default::default(),
+    )
+    .await
+    .unwrap();
     assert_eq!(reopened.snapshot().queue.follow_up, ["last", "same"]);
     assert!(
         reopened

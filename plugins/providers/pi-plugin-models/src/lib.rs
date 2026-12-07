@@ -33,10 +33,10 @@ type CredentialSourceFactory =
 
 #[derive(Clone)]
 pub struct ModelsPluginOptions {
-    pub path: PathBuf,
+    pub path: Option<PathBuf>,
     pub runtime_api_keys: BTreeMap<ProviderId, String>,
     pub extension_provider_configs: BTreeMap<ProviderId, serde_json::Value>,
-    models_document: Option<(PathBuf, String)>,
+    models_document: Option<(String, String)>,
     base_provider_configs: BTreeMap<ProviderId, serde_json::Value>,
     credential_sources: BTreeMap<ProviderId, ModelCredentialSource>,
     credential_source_factory: Option<Arc<CredentialSourceFactory>>,
@@ -70,7 +70,7 @@ impl std::fmt::Debug for ModelsPluginOptions {
 impl ModelsPluginOptions {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self {
-            path: path.into(),
+            path: Some(path.into()),
             runtime_api_keys: BTreeMap::new(),
             extension_provider_configs: BTreeMap::new(),
             models_document: None,
@@ -82,13 +82,21 @@ impl ModelsPluginOptions {
 
     /// Creates programmable options that perform no filesystem reads.
     pub fn programmatic() -> Self {
-        Self::new(PathBuf::new())
+        Self {
+            path: None,
+            runtime_api_keys: BTreeMap::new(),
+            extension_provider_configs: BTreeMap::new(),
+            models_document: None,
+            base_provider_configs: BTreeMap::new(),
+            credential_sources: BTreeMap::new(),
+            credential_source_factory: None,
+        }
     }
 
     /// Supplies raw `models.json` text already loaded by a caller or host.
     pub fn with_models_document(
         mut self,
-        source_label: impl Into<PathBuf>,
+        source_label: impl Into<String>,
         content: impl Into<String>,
     ) -> Self {
         self.models_document = Some((source_label.into(), content.into()));
@@ -178,10 +186,16 @@ pub enum ModelsPluginError {
         #[source]
         source: std::io::Error,
     },
-    #[error("failed to parse models.json at {path}: {message}")]
-    Parse { path: PathBuf, message: String },
-    #[error("invalid models.json at {path}: {message}")]
-    Invalid { path: PathBuf, message: String },
+    #[error("failed to parse models.json at {source_label}: {message}")]
+    Parse {
+        source_label: String,
+        message: String,
+    },
+    #[error("invalid models.json at {source_label}: {message}")]
+    Invalid {
+        source_label: String,
+        message: String,
+    },
     #[error("invalid JavaScript provider registration for {provider}: {message}")]
     InvalidExtension {
         provider: ProviderId,
@@ -219,11 +233,12 @@ impl ModelsPlugin {
         options: ModelsPluginOptions,
         transport: Arc<dyn HttpTransport>,
     ) -> std::result::Result<Self, ModelsPluginError> {
-        let file_providers = match &options.models_document {
-            Some((label, content)) => {
+        let file_providers = match (&options.models_document, &options.path) {
+            (Some((label, content)), _) => {
                 compile_models_document(label, content, &options.runtime_api_keys)?
             }
-            None => load_models_file(&options.path, &options.runtime_api_keys)?,
+            (None, Some(path)) => load_models_file(path, &options.runtime_api_keys)?,
+            (None, None) => Vec::new(),
         };
         let mut providers = BTreeMap::<ProviderId, PreparedProviderLayers>::new();
         for provider in file_providers {

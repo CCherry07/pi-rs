@@ -6,7 +6,7 @@ use pi_coding::{AuthCheckOptions, AuthCheckStatus, ProjectTrustService, check_au
 use pi_plugin::native::{BUILD_FINGERPRINT, NATIVE_PLUGIN_ABI_VERSION};
 use pi_plugin_manager::HOST_TARGET;
 use pi_plugin_manager::loader::{NativePluginLoader, NativePluginLoaderOptions};
-use pi_session::{JsonlSessionRepo, SessionStore};
+use pi_session_jsonl::JsonlSessionRepo;
 use pi_settings::SettingsManager;
 use serde::Serialize;
 
@@ -334,7 +334,7 @@ fn check_recent_sessions(agent_dir: &Path, cwd: &Path) -> DoctorCheck {
             let mut details = Vec::new();
             let mut status = CheckLevel::Ok;
             for path in files.iter().take(3) {
-                if let Err(error) = SessionStore::read(path) {
+                if let Err(error) = pi_session_jsonl::read_jsonl(path) {
                     status = CheckLevel::Error;
                     details.push(format!(
                         "session {} failed validation: {error}",

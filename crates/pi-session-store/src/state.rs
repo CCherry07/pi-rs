@@ -1,14 +1,14 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use crate::history::{
+use crate::{
     BranchQuery, EntryOrder, EntryQuery, ForkOptions, ForkPosition, HistoryError, LanePointer,
     LaneRecord, LaneRecordEntry, LogItem, MAIN_LANE, RecordQuery, SessionContext, SessionDocument,
     SessionEntry, SessionFact, SessionHeader, SessionMutation, SessionRecord, SessionStats,
     SessionUsage, SharedLaneRecord, SharedSessionRecord, UsageAttribution,
 };
 
-use super::validation::{
+use crate::validation::{
     needs_ancestry_validation, validate_entry_ancestry, validate_record_query,
 };
 
@@ -34,6 +34,7 @@ enum StoredLogItem {
     Entry {
         seq: u64,
         entry_index: usize,
+        lane: Option<String>,
     },
     Record {
         seq: u64,
@@ -62,7 +63,9 @@ impl StoredLogItem {
 
     fn materialize(&self, state: &SessionState) -> LogItem {
         match self {
-            Self::Entry { seq, entry_index } => LogItem::Entry {
+            Self::Entry {
+                seq, entry_index, ..
+            } => LogItem::Entry {
                 seq: *seq,
                 entry: state.entries[*entry_index].clone(),
             },
@@ -401,21 +404,25 @@ impl SessionState {
         if matches!(record.entry.as_ref(), SessionEntry::Message(_)) {
             self.stats.message_count = self.stats.message_count.saturating_add(1);
         }
-        if let Some(usage) = super::usage::session_entry_usage(record.entry.as_ref()) {
+        if let Some(usage) = crate::usage::session_entry_usage(record.entry.as_ref()) {
             self.add_usage(&SessionUsage::from(usage));
         }
         let entry_index = self.entries.len();
         let entry_id = record.id.clone();
-        if let Some(lane) = lane {
+        if let Some(lane) = &lane {
             self.lanes
                 .iter_mut()
-                .find(|pointer| pointer.lane == lane)
+                .find(|pointer| pointer.lane == *lane)
                 .expect("validated mutation lane must remain present")
                 .leaf_id = Some(entry_id.clone());
         }
         self.entries.push(record);
         self.entries_by_id.insert(entry_id, entry_index);
-        self.log.push(StoredLogItem::Entry { seq, entry_index });
+        self.log.push(StoredLogItem::Entry {
+            seq,
+            entry_index,
+            lane,
+        });
     }
 
     fn apply_record(&mut self, seq: u64, record: SharedLaneRecord) {
@@ -607,7 +614,7 @@ impl SessionState {
             None => Vec::new(),
         };
         path.reverse();
-        crate::history::projection::build_default_session_context_from_refs(&path)
+        crate::projection::build_default_session_context_from_refs(&path)
     }
 
     pub(crate) fn find_records(
@@ -679,6 +686,32 @@ impl SessionState {
         self.stats.clone()
     }
 
+    pub(crate) fn mutations(&self) -> Vec<SessionMutation> {
+        self.log
+            .iter()
+            .map(|item| match item {
+                StoredLogItem::Entry {
+                    entry_index, lane, ..
+                } => SessionMutation::Entry {
+                    lane: lane.clone(),
+                    record: Arc::clone(&self.entries[*entry_index]),
+                },
+                StoredLogItem::Record { record_index, .. } => SessionMutation::Record {
+                    record: Arc::clone(&self.records[*record_index]),
+                },
+                StoredLogItem::Lane { seq, lane, leaf_id } => SessionMutation::Lane {
+                    seq: *seq,
+                    lane: lane.clone(),
+                    leaf_id: leaf_id.clone(),
+                },
+                StoredLogItem::Fact { seq, fact } => SessionMutation::Fact {
+                    seq: *seq,
+                    fact: fact.clone(),
+                },
+            })
+            .collect()
+    }
+
     pub(crate) fn document(&self, header: SessionHeader) -> SessionDocument {
         SessionDocument {
             header,
@@ -695,11 +728,11 @@ impl SessionState {
     pub(crate) fn into_transcript(
         self,
         header: SessionHeader,
-    ) -> Result<crate::history::SessionTranscript, HistoryError> {
+    ) -> Result<crate::SessionTranscript, HistoryError> {
         let context = header.with_initial_tools(self.default_context_for_lane(MAIN_LANE)?)?;
         let branch = self.branch_entries_for_lane(MAIN_LANE)?;
-        let usage = super::usage::aggregate_usage(&self.entries, &self.records);
-        Ok(crate::history::SessionTranscript {
+        let usage = crate::usage::aggregate_usage(&self.entries, &self.records);
+        Ok(crate::SessionTranscript {
             header,
             name: self.name,
             branch,
@@ -1014,7 +1047,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::history::CustomEntry;
+    use crate::CustomEntry;
 
     fn payload_pointer(record: &SessionRecord) -> usize {
         let SessionEntry::Custom(custom) = record.entry.as_ref() else {

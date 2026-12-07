@@ -4,7 +4,7 @@ use std::sync::Arc;
 use pi_core::{AssistantMessage, DeferredHandle, Message, StopReason, ToolCall};
 use serde::{Deserialize, Serialize};
 
-use crate::history::{
+use crate::{
     CompactionReason, LaneRecord, LaneRecordEntry, OperationIntent, OperationKind,
     ProvisionedEntry, QueueKind, SessionEntry, SessionEntryType, SessionModel, SessionRecord,
     SharedLaneRecord, SharedSessionRecord, StepKind, UsageAttribution,
@@ -1146,7 +1146,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::history::{
+    use crate::{
         ActiveToolsEntry, AgentMessage, MessageEntry, ModelChangeEntry, OperationOutcome,
         ToolReplay,
     };

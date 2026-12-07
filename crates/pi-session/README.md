@@ -7,14 +7,15 @@ extensions. These features require a session; a standalone `Agent` has no durabl
 
 ## Module ownership
 
-| Module | Location | Responsibility |
+| Module / Crate | Location | Responsibility |
 | --- | --- | --- |
-| Session History | [`src/history/`](src/history/README.md) | durable v4 values, JSONL, tree/lanes, projection and pure recovery reduction |
+| Session Store | [`../pi-session-store/`](../pi-session-store/README.md) | zero-disk v4 values, pure JSONL codec, tree/lanes, projection, pure recovery reduction, `SessionJournalBackend`, `SessionRepository`, `InMemorySessionRepository` |
 | Session Runtime | `src/runtime/` | `AgentSession`, activity, delivery, configuration, context, compaction and events |
-| Session Management | `src/management/` | `MultiSessionManager` / `PiSession`, replacement, child lifetime and observation |
+| Session Management | `src/management/` | `MultiSessionManager` / `PiSession`, `RepositorySessionFactory`, replacement, child lifetime and observation |
 | Plugin Adapter | `src/plugin/` | `PiPluginContext`, generation binding and model/session/UI capabilities |
+| Local JSONL Adapter | [`../pi-session-jsonl/`](../pi-session-jsonl/README.md) | Optional local `.jsonl` `JsonlJournalBackend`, `JsonlSessionRepo`, and atomic `stage_session_import` |
 
-These modules live inside the same `pi-session` crate. Runtime depends on History and executable
+`pi-session` is strictly zero-disk and re-exports `pi-session-store` via `pi_session::history`. Runtime depends on `pi-session-store` and executable
 `pi-plugin` contracts. Management composes Runtime;
 the Plugin Adapter translates capabilities to Runtime/Management operations. Runtime does not
 import either Management or the concrete adapter. The actual dependency diagram and invariants
@@ -30,13 +31,14 @@ through its plugin/session re-exports. Neither change alters serialized v4 or pl
 
 Product hosts create sessions with `MultiSessionManager::create_session(CreateSessionOptions)`
 and open them with `open_session(source, OpenSessionOptions)`. Creation options choose the
-persistence target (`ephemeral`, `jsonl`, `backend`), optional ID, durable header `metadata`,
+persistence target (`ephemeral`, `backend`, `backend_spec`), optional ID, durable header `metadata`,
 top-level header `wire_fields` (e.g., Pi v4 `"cwd"` supplied by Coding via `pi-workspace`), and
 transient generation overlay. Live session transitions via `PiSession::new_session(NewSessionOptions)`
 delegate storage and header allocation through `SessionGenerationFactory::allocate_new_session`
-(mirroring `SessionJournalBackend`'s externalized port design), while explicit-target replacement
-uses `PiSession::replace_session(CreateSessionOptions)`. Opening
-accepts a path or `SessionSource::Store` for an already-replayed journal. An already-active path
+(defaulting to `SessionJournalBackend::allocate_sibling_backend_spec`), while explicit-target replacement
+uses `PiSession::replace_session(CreateSessionOptions)`. Opening accepts any locator (`String`, `&str`,
+`PathBuf`, etc., resolved by `SessionGenerationFactory::open_session_store` / `RepositorySessionFactory`)
+or `SessionSource::Store` for an already-replayed journal. An already-active storage key
 returns its existing handle; opening options apply only when constructing a new one.
 The Manager owns generation preparation, capability binding, activation, and replacement.
 
@@ -47,8 +49,10 @@ or `Queued`. While a durable run accepts messages, unhandled input is queued as 
 waits for the full `AgentLoopOutcome`, including settled callbacks. `steer` and `follow_up`
 retain their explicit delivery timing.
 
-Independent runtime embeddings can use `AgentSession::create(runtime, path, options)` or
-`AgentSession::open(runtime, path, options)`; both return activated sessions. Deferred
+Independent runtime embeddings can use `AgentSession::create_ephemeral(runtime, options)`,
+`AgentSession::create_with_spec(runtime, spec, options)`, `AgentSession::create_with_backend(runtime, backend, options)`,
+`AgentSession::open_store(runtime, store, options)`, or `AgentSession::open_backend(runtime, backend, options)`;
+all return activated sessions. Deferred
 preparation and activation are private. Generation factories use
 `PreparedSessionGeneration::bind_session` when capabilities must be ready before `session_start`.
 
@@ -174,4 +178,4 @@ appended or replaced input that has not reached a provider, including when metad
 
 Native plugins return `BoundaryResult` from `Plugin::turn_end` or
 `Plugin::agent_before_settle`. `TurnEndEvent::boundary` is populated for sessions. The current
-contract is native ABI 40; rebuild native plugins with the current SDK and constructor symbols.
+contract is native ABI 43; rebuild native plugins with the current SDK and constructor symbols.

@@ -197,7 +197,7 @@ impl Fixture {
             .sessions()
             .create_session(
                 pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                    pi_session::CreateSessionOptions::jsonl(agent.join("session.jsonl")),
+                    pi_coding::jsonl_session_options(agent.join("session.jsonl")),
                     &project,
                 )
                 .unwrap(),
@@ -317,7 +317,7 @@ async fn ready_deferred_mcp_search_preserves_loaded_selection_across_tree_reload
     super::mcp_test_support::wait_for_tools(&fixture.session, &[SEARCH, UNUSED]).await;
     assert!(fixture.remote_calls.lock().unwrap().is_empty());
     assert!(fixture.script.lock().unwrap().requests.is_empty());
-    assert!(!fixture.session.path().exists());
+    assert!(!fixture.session.session_file().unwrap().exists());
     fixture.assert_active("tool_search", true);
     fixture.assert_active(SEARCH, false);
     fixture.assert_active(UNUSED, false);
@@ -430,7 +430,7 @@ async fn ready_deferred_mcp_search_preserves_loaded_selection_across_tree_reload
     assert_eq!(fixture.remote_calls.lock().unwrap().len(), 1);
 
     let current = fixture.session.current();
-    let session_path = current.history().path().to_path_buf();
+    let session_path = current.history().session_file().unwrap().to_path_buf();
     let last = current.history().leaf_id().unwrap();
     let first_user = current
         .history()
@@ -629,14 +629,14 @@ async fn auto_codemode_is_active_at_startup_and_executes_ready_mcp_without_decla
     let current = fixture.session.current();
     assert_eq!(current.snapshot().agent.active_tools, ["read", "codemode"]);
     assert!(
-        !current.history().path().exists(),
+        !current.history().session_file().unwrap().exists(),
         "startup selection must remain lazily persisted"
     );
     super::mcp_test_support::wait_for_tools(&fixture.session, &[SEARCH, UNUSED]).await;
     assert!(fixture.script.lock().unwrap().requests.is_empty());
     assert!(fixture.remote_calls.lock().unwrap().is_empty());
     let current = fixture.session.current();
-    assert!(!current.history().path().exists());
+    assert!(!current.history().session_file().unwrap().exists());
     fixture.set_script([(
         "codemode",
         json!({"code":
@@ -654,7 +654,7 @@ async fn auto_codemode_is_active_at_startup_and_executes_ready_mcp_without_decla
         Message::ToolResult(result) if result.tool_name == "codemode" && !result.is_error
             && result.content.iter().any(|content| matches!(content, ContentBlock::Text(text) if text.text.contains("automatic guide")))
     )));
-    assert!(current.history().path().exists());
+    assert!(current.history().session_file().unwrap().exists());
     assert_eq!(fixture.remote_calls.lock().unwrap().len(), 1);
     let budget = current.context_budget().unwrap();
     assert!(
@@ -831,7 +831,15 @@ async fn auto_codemode_reload_and_resume_apply_policy_to_restored_selection() {
     fixture.set_auto_enable(json!(true));
     fixture.session.reload().await.unwrap();
     fixture.assert_active("codemode", true);
-    assert!(!fixture.session.current().history().path().exists());
+    assert!(
+        !fixture
+            .session
+            .current()
+            .history()
+            .session_file()
+            .unwrap()
+            .exists()
+    );
 
     fixture.set_auto_enable(json!(false));
     fixture.session.reload().await.unwrap();
@@ -850,7 +858,13 @@ async fn auto_codemode_reload_and_resume_apply_policy_to_restored_selection() {
         .prompt("Save this session.")
         .await
         .unwrap();
-    let path = fixture.session.current().history().path().to_path_buf();
+    let path = fixture
+        .session
+        .current()
+        .history()
+        .session_file()
+        .unwrap()
+        .to_path_buf();
     fixture
         .pi
         .sessions()
@@ -1020,7 +1034,7 @@ async fn ready_mcp_child_discovery_respects_grants_across_reload_and_restore() {
                 assert_eq!(fixture.remote_calls.lock().unwrap().len(), 1);
                 child.current().set_active_tools(["read"]).unwrap();
             }
-            let path = child.path();
+            let path = child.session_file().unwrap();
             fixture.pi.sessions().close_session(&child).await.unwrap();
             let restored_id = fixture
                 .session
@@ -1032,7 +1046,7 @@ async fn ready_mcp_child_discovery_respects_grants_across_reload_and_restore() {
                 .sessions()
                 .sessions()
                 .into_iter()
-                .find(|session| session.path() == path)
+                .find(|session| session.session_file().as_deref() == Some(path.as_path()))
                 .unwrap();
             assert_eq!(
                 restored

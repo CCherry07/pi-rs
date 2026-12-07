@@ -181,7 +181,7 @@ impl McpFixture {
             .sessions()
             .create_session(
                 pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                    pi_session::CreateSessionOptions::jsonl(agent.join("session.jsonl")),
+                    pi_coding::jsonl_session_options(agent.join("session.jsonl")),
                     &project,
                 )
                 .unwrap(),
@@ -634,7 +634,7 @@ async fn mcp_reload_isolates_an_unavailable_sibling_and_reuses_the_healthy_conne
             .any(|tool| tool.name.starts_with("mcp__unavailable__"))
     );
     assert!(fixture.requests.read().unwrap().is_empty());
-    assert!(!fixture.session.path().exists());
+    assert!(!fixture.session.session_file().unwrap().exists());
     fixture.invoke("mcp__fixture__echo", "echo").await;
     fixture.assert_discoveries(1);
     fixture.shutdown().await;
@@ -644,7 +644,13 @@ async fn mcp_reload_isolates_an_unavailable_sibling_and_reuses_the_healthy_conne
 async fn mcp_removal_allows_resuming_a_session_that_used_the_old_tool() {
     let mut fixture = McpFixture::new(true).await;
     fixture.assert_tool("mcp__fixture__echo", true);
-    let path = fixture.session.current().history().path().to_path_buf();
+    let path = fixture
+        .session
+        .current()
+        .history()
+        .session_file()
+        .unwrap()
+        .to_path_buf();
     // Persist a real local-provider turn using the MCP tool before removing it.
     let pi_session::PromptOutcome::Agent(outcome) = fixture
         .session

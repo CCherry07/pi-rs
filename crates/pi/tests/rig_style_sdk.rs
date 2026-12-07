@@ -135,8 +135,12 @@ async fn catalog_router_and_custom_session_journal_operate_purely_in_memory() {
     }
 
     impl SessionJournalBackend for MemoryJournal {
-        fn append_encoded(&mut self, encoded_lines: &[u8]) -> Result<(), HistoryError> {
-            let text = std::str::from_utf8(encoded_lines).unwrap();
+        fn append_mutations(
+            &mut self,
+            mutations: &[pi::session::SessionMutation],
+        ) -> Result<(), HistoryError> {
+            let encoded = pi::session::encode_mutations_jsonl(mutations)?;
+            let text = std::str::from_utf8(&encoded).unwrap();
             self.lines
                 .lock()
                 .unwrap()

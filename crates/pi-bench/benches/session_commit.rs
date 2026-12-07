@@ -87,7 +87,7 @@ struct DeferredCommitFixture {
 impl DeferredCommitFixture {
     fn create(initial_entries: usize, payload_bytes: usize) -> BenchResult<Self> {
         let directory = tempfile::tempdir()?;
-        let log = SessionStore::create_deferred(
+        let log = pi_session_jsonl::create_deferred_jsonl(
             directory.path().join("session.jsonl"),
             SessionHeader::new("bench-commit"),
         )?;

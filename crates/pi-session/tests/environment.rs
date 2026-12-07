@@ -10,8 +10,9 @@ use pi_plugin::{
 };
 use pi_runtime::PiRuntime;
 use pi_session::{
-    AgentSessionOptions, CreateSessionOptions, MultiSessionManager, PreparedSessionGeneration,
-    SessionError, SessionGenerationRequest, SessionHeader, SessionStore,
+    AgentSessionOptions, CreateSessionOptions, InMemorySessionRepository, MultiSessionManager,
+    PreparedSessionGeneration, RepositorySessionFactory, SessionError, SessionGenerationRequest,
+    SessionHeader, SessionRepository,
 };
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 use serde_json::{json, value::RawValue};
@@ -166,47 +167,50 @@ fn decode_tenant(request: &SessionGenerationRequest) -> TenantContext {
 
 #[tokio::test]
 async fn environment_and_header_extensions_survive_execution_reload_resume_and_fork() {
-    let root = tempfile::tempdir().unwrap();
+    let repo = InMemorySessionRepository::new();
     let probe = Probe(Arc::default());
     let recorded = probe.0.clone();
     let fail = Arc::new(AtomicBool::new(false));
     let failure = fail.clone();
-    let manager = MultiSessionManager::new(move |request: SessionGenerationRequest| {
-        let probe = probe.clone();
-        let failure = failure.clone();
-        async move {
-            if failure.load(Ordering::SeqCst) {
-                return Err(SessionError::Runtime("failed candidate".into()));
+    let manager = MultiSessionManager::new(RepositorySessionFactory::new(
+        repo.clone(),
+        move |request: SessionGenerationRequest| {
+            let probe = probe.clone();
+            let failure = failure.clone();
+            async move {
+                if failure.load(Ordering::SeqCst) {
+                    return Err(SessionError::Runtime("failed candidate".into()));
+                }
+                let tenant = decode_tenant(&request);
+                let runtime = request
+                    .generation_overlay
+                    .apply_to(PiRuntime::builder())
+                    .env(env_for_tenant(&tenant))
+                    .agent_options(AgentOptions {
+                        active_tools: vec!["probe".into()],
+                        ..Default::default()
+                    })
+                    .prepare_plugin::<Probe>(ProbeOptions {
+                        observations: probe.0,
+                    })
+                    .provider(ScriptedProviderPlugin::scripted([
+                        ScriptedTurn::ToolCalls(vec![ToolCall {
+                            id: ToolCallId::new("call"),
+                            name: "probe".into(),
+                            arguments: raw_json(json!({})),
+                            namespace: None,
+                            thought_signature: None,
+                        }]),
+                        ScriptedTurn::Text("complete".into()),
+                    ]))
+                    .build()?;
+                Ok(PreparedSessionGeneration::new(
+                    runtime,
+                    AgentSessionOptions::default(),
+                ))
             }
-            let tenant = decode_tenant(&request);
-            let runtime = request
-                .generation_overlay
-                .apply_to(PiRuntime::builder())
-                .env(env_for_tenant(&tenant))
-                .agent_options(AgentOptions {
-                    active_tools: vec!["probe".into()],
-                    ..Default::default()
-                })
-                .prepare_plugin::<Probe>(ProbeOptions {
-                    observations: probe.0,
-                })
-                .provider(ScriptedProviderPlugin::scripted([
-                    ScriptedTurn::ToolCalls(vec![ToolCall {
-                        id: ToolCallId::new("call"),
-                        name: "probe".into(),
-                        arguments: raw_json(json!({})),
-                        namespace: None,
-                        thought_signature: None,
-                    }]),
-                    ScriptedTurn::Text("complete".into()),
-                ]))
-                .build()?;
-            Ok(PreparedSessionGeneration::new(
-                runtime,
-                AgentSessionOptions::default(),
-            ))
-        }
-    });
+        },
+    ));
 
     let tenant_a = TenantContext {
         tenant: "acme".into(),
@@ -216,10 +220,9 @@ async fn environment_and_header_extensions_survive_execution_reload_resume_and_f
         tenant: "globex".into(),
         region: "eu-central".into(),
     };
-    let path = root.path().join("a.jsonl");
     let first = manager
         .create_session(
-            CreateSessionOptions::jsonl(&path)
+            CreateSessionOptions::backend_spec(repo.create_backend_spec("env-session").unwrap())
                 .session_id("env-session".to_string())
                 .metadata_entry(TENANT_METADATA_KEY, &tenant_a)
                 .unwrap()
@@ -236,7 +239,7 @@ async fn environment_and_header_extensions_survive_execution_reload_resume_and_f
         .unwrap();
     let second = manager
         .create_session(
-            CreateSessionOptions::jsonl(root.path().join("b.jsonl"))
+            CreateSessionOptions::backend_spec(repo.create_backend_spec("second").unwrap())
                 .metadata_entry(TENANT_METADATA_KEY, &tenant_b)
                 .unwrap()
                 .wire_field(WIRE_ROUTING_KEY, &"shard-b")
@@ -245,14 +248,16 @@ async fn environment_and_header_extensions_survive_execution_reload_resume_and_f
         .await
         .unwrap();
 
-    assert!(!path.exists());
+    assert!(!first.current().history().is_materialized());
+    assert!(repo.list().unwrap().is_empty());
     assert_eq!(first.id(), "env-session");
     assert_eq!(
         first.current().catalog().execution_origin(),
         pi_plugin::SessionExecutionOrigin::Subagent
     );
     first.reload().await.unwrap();
-    assert!(!path.exists());
+    assert!(!first.current().history().is_materialized());
+    assert!(repo.list().unwrap().is_empty());
     assert_eq!(first.id(), "env-session");
 
     let first_current = first.current();
@@ -260,9 +265,9 @@ async fn environment_and_header_extensions_survive_execution_reload_resume_and_f
     let (a, b) = tokio::join!(first_current.prompt("a"), second_current.prompt("b"));
     a.unwrap();
     b.unwrap();
-    assert!(path.exists());
+    assert!(first.current().history().is_materialized());
 
-    let persisted_header = SessionStore::read(&path).unwrap().header;
+    let persisted_header = repo.read_document("env-session").unwrap().header;
     assert_eq!(
         persisted_header
             .wire_field_as::<String>(WIRE_ROUTING_KEY)
@@ -311,7 +316,7 @@ async fn environment_and_header_extensions_survive_execution_reload_resume_and_f
         serde_json::from_str(fork_header.metadata.as_ref().unwrap().get()).unwrap();
     assert_eq!(fork_metadata["unrelated"], json!({"preserve": true}));
 
-    first.resume_session(&path).await.unwrap();
+    first.resume_session("env-session").await.unwrap();
     assert_eq!(
         first.current().catalog().env().get::<TenantContext>(),
         Some(&tenant_a)
@@ -362,32 +367,35 @@ fn session_header_round_trips_unknown_wire_fields_and_rejects_reserved_keys() {
 
 #[tokio::test]
 async fn replace_session_and_new_session_preserve_or_replace_metadata_and_wire_fields() {
-    let root = tempfile::tempdir().unwrap();
+    let repo = InMemorySessionRepository::new();
     let observed_metadata: Arc<Mutex<Vec<Option<serde_json::Value>>>> =
         Arc::new(Mutex::new(Vec::new()));
     let observed_clone = Arc::clone(&observed_metadata);
 
-    let manager = MultiSessionManager::new(move |request: SessionGenerationRequest| {
-        let observed = Arc::clone(&observed_clone);
-        async move {
-            let parsed = request
-                .header_metadata
-                .as_deref()
-                .map(|raw| serde_json::from_str::<serde_json::Value>(raw.get()).unwrap());
-            observed.lock().unwrap().push(parsed);
-            let tenant = decode_tenant(&request);
-            let runtime = PiRuntime::builder()
-                .env(env_for_tenant(&tenant))
-                .provider(ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
-                    "ok".into(),
-                )]))
-                .build()?;
-            Ok(PreparedSessionGeneration::new(
-                runtime,
-                AgentSessionOptions::default(),
-            ))
-        }
-    });
+    let manager = MultiSessionManager::new(RepositorySessionFactory::new(
+        repo.clone(),
+        move |request: SessionGenerationRequest| {
+            let observed = Arc::clone(&observed_clone);
+            async move {
+                let parsed = request
+                    .header_metadata
+                    .as_deref()
+                    .map(|raw| serde_json::from_str::<serde_json::Value>(raw.get()).unwrap());
+                observed.lock().unwrap().push(parsed);
+                let tenant = decode_tenant(&request);
+                let runtime = PiRuntime::builder()
+                    .env(env_for_tenant(&tenant))
+                    .provider(ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
+                        "ok".into(),
+                    )]))
+                    .build()?;
+                Ok(PreparedSessionGeneration::new(
+                    runtime,
+                    AgentSessionOptions::default(),
+                ))
+            }
+        },
+    ));
 
     let tenant_a = TenantContext {
         tenant: "a".into(),
@@ -400,7 +408,7 @@ async fn replace_session_and_new_session_preserve_or_replace_metadata_and_wire_f
 
     let session = manager
         .create_session(
-            CreateSessionOptions::jsonl(root.path().join("a.jsonl"))
+            CreateSessionOptions::backend_spec(repo.create_backend_spec("a").unwrap())
                 .metadata_entry(TENANT_METADATA_KEY, &tenant_a)
                 .unwrap()
                 .metadata_entry("oldOnly", &true)
@@ -435,10 +443,9 @@ async fn replace_session_and_new_session_preserve_or_replace_metadata_and_wire_f
     assert_eq!(merged_meta["extraFlag"], json!("kept"));
 
     // replace_session swaps metadata and wire fields cleanly without leaking old keys.
-    let b_path = root.path().join("b.jsonl");
     session
         .replace_session(
-            CreateSessionOptions::jsonl(&b_path)
+            CreateSessionOptions::backend_spec(repo.create_backend_spec("b").unwrap())
                 .metadata_entry(TENANT_METADATA_KEY, &tenant_b)
                 .unwrap()
                 .wire_field(WIRE_ROUTING_KEY, &"shard-b")
@@ -451,9 +458,9 @@ async fn replace_session_and_new_session_preserve_or_replace_metadata_and_wire_f
         Some(&tenant_b)
     );
     session.current().prompt("hello b").await.unwrap();
-    assert!(b_path.exists());
+    assert!(session.current().history().is_materialized());
 
-    let reopened = SessionStore::open_handle(&b_path).unwrap();
+    let reopened = repo.open("b").unwrap();
     assert_eq!(
         reopened
             .header()

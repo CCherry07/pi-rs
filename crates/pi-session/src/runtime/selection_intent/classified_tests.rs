@@ -9,14 +9,17 @@ fn classified(availability: crate::ToolSelectionAvailability) -> AgentSessionOpt
 #[tokio::test]
 async fn registered_names_distinguish_temporary_unresolved_and_denied() {
     for availability in [TemporarilyUnavailable, UnresolvedUntilInventory, Denied] {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("session.jsonl");
-        saved(dir.path(), &path, &["later", "known"]);
-        let original_leaf = SessionStore::open_handle(&path).unwrap().leaf_id().unwrap();
-        let (generation, provider) = runtime(dir.path(), true);
-        let session = AgentSession::open(generation, &path, classified(availability))
-            .await
-            .unwrap();
+        let repo = InMemorySessionRepository::new();
+        let key = saved(&repo, &["later", "known"]);
+        let original_leaf = repo.open(&key).unwrap().leaf_id().unwrap();
+        let (generation, provider) = runtime(true);
+        let session = AgentSession::open_store(
+            generation,
+            repo.open(&key).unwrap(),
+            classified(availability),
+        )
+        .await
+        .unwrap();
         let expected_desired = if availability == Denied {
             vec!["known"]
         } else {
@@ -78,9 +81,10 @@ async fn registered_names_distinguish_temporary_unresolved_and_denied() {
             expected_effective
         );
         session.shutdown().await;
-        let ready = AgentSession::open(runtime(dir.path(), true).0, &path, options(false))
-            .await
-            .unwrap();
+        let ready =
+            AgentSession::open_store(runtime(true).0, repo.open(&key).unwrap(), options(false))
+                .await
+                .unwrap();
         assert_eq!(ready.snapshot().agent.active_tools, expected_desired);
         ready.shutdown().await;
     }
@@ -89,13 +93,16 @@ async fn registered_names_distinguish_temporary_unresolved_and_denied() {
 #[tokio::test]
 async fn fresh_header_never_publishes_unresolved_or_denied_registered_names() {
     for availability in [UnresolvedUntilInventory, Denied] {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("draft.jsonl");
-        let (generation, _) = runtime(dir.path(), true);
+        let repo = InMemorySessionRepository::new();
+        let (generation, _) = runtime(true);
         generation.set_active_tools(["later", "known"]).unwrap();
-        let session = AgentSession::create(generation, &path, classified(availability))
-            .await
-            .unwrap();
+        let session = AgentSession::create_with_spec(
+            generation,
+            repo.create_backend_spec("draft").unwrap(),
+            classified(availability),
+        )
+        .await
+        .unwrap();
         assert_eq!(session.snapshot().agent.active_tools, ["known"]);
         assert_eq!(
             session.desired_active_tools().unwrap(),
@@ -105,7 +112,8 @@ async fn fresh_header_never_publishes_unresolved_or_denied_registered_names() {
                 vec!["later", "known"]
             }
         );
-        assert!(!path.exists());
+        assert!(!session.history().is_materialized());
+        assert!(repo.open("draft").is_err());
         session.shutdown().await;
     }
 }
@@ -113,13 +121,16 @@ async fn fresh_header_never_publishes_unresolved_or_denied_registered_names() {
 #[tokio::test]
 async fn unresolved_registered_selection_stays_withheld_during_explicit_set_and_failed_run_repair()
 {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("session.jsonl");
-    saved(dir.path(), &path, &["known"]);
-    let (generation, provider) = runtime(dir.path(), true);
-    let session = AgentSession::open(generation, &path, classified(UnresolvedUntilInventory))
-        .await
-        .unwrap();
+    let repo = InMemorySessionRepository::new();
+    let key = saved(&repo, &["known"]);
+    let (generation, provider) = runtime(true);
+    let session = AgentSession::open_store(
+        generation,
+        repo.open(&key).unwrap(),
+        classified(UnresolvedUntilInventory),
+    )
+    .await
+    .unwrap();
     session.set_active_tools(["later", "known"]).unwrap();
     assert_eq!(session.snapshot().agent.active_tools, ["known"]);
     session

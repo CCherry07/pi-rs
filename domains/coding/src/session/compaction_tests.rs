@@ -361,7 +361,7 @@ fn coding_compaction_tracks_nested_calls_and_ignores_empty_paths() {
 #[tokio::test]
 async fn current_oracle_live_summary_requests_match_initial_split_and_incremental_prompts() {
     use pi::runtime::AgentOptions;
-    use pi_session::{AgentSession, AgentSessionOptions, SessionHeader, SessionStore};
+    use pi_session::{AgentSession, AgentSessionOptions, SessionHeader};
     use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 
     let fixture: Value = serde_json::from_str(include_str!(
@@ -377,7 +377,7 @@ async fn current_oracle_live_summary_requests_match_initial_split_and_incrementa
             .unwrap();
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("session.jsonl");
-        let store = SessionStore::create(
+        let store = pi_session_jsonl::create_jsonl(
             &path,
             crate::SessionHeaderWorkspaceExt::with_cwd(
                 SessionHeader::new("oracle"),
@@ -423,9 +423,9 @@ async fn current_oracle_live_summary_requests_match_initial_split_and_incrementa
             .build()
             .unwrap();
         let settings = serde_json::from_value(case["settings"].clone()).unwrap();
-        let session = AgentSession::open(
+        let session = AgentSession::open_store(
             runtime,
-            &path,
+            pi_session_jsonl::open_jsonl_handle(&path).unwrap(),
             AgentSessionOptions::default()
                 .compaction(settings)
                 .compaction_policy(std::sync::Arc::new(CodingCompactionPolicy)),
@@ -457,12 +457,12 @@ async fn current_oracle_live_summary_requests_match_initial_split_and_incrementa
 #[tokio::test]
 async fn branch_metadata_includes_first_over_budget_tool_call_but_not_its_prompt() {
     use pi::runtime::AgentOptions;
-    use pi_session::{AgentSession, AgentSessionOptions, SessionHeader, SessionStore};
+    use pi_session::{AgentSession, AgentSessionOptions, SessionHeader};
     use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("session.jsonl");
-    let store = SessionStore::create(
+    let store = pi_session_jsonl::create_jsonl(
         &path,
         crate::SessionHeaderWorkspaceExt::with_cwd(
             SessionHeader::new("branch-budget"),
@@ -504,9 +504,9 @@ async fn branch_metadata_includes_first_over_budget_tool_call_but_not_its_prompt
         })
         .build()
         .unwrap();
-    let session = AgentSession::open(
+    let session = AgentSession::open_store(
         runtime,
-        &path,
+        pi_session_jsonl::open_jsonl_handle(&path).unwrap(),
         AgentSessionOptions::default()
             .context_window(100)
             .branch_summary_reserve_tokens(98)
@@ -580,9 +580,11 @@ async fn coding_branch_summary_uses_file_tracking_and_the_legacy_wrapper() {
         })
         .build()
         .unwrap();
-    let session = AgentSession::create(
+    let session = AgentSession::create_with_spec(
         runtime,
-        directory.path().join("session.jsonl"),
+        pi_session_jsonl::JsonlJournalBackend::deferred_spec(
+            directory.path().join("session.jsonl"),
+        ),
         AgentSessionOptions::default()
             .compaction_policy(std::sync::Arc::new(CodingCompactionPolicy)),
     )
@@ -668,9 +670,15 @@ async fn coding_session_configuration_preserves_file_metadata_in_compaction() {
         InitialModelRequest::default(),
         directory.path(),
     );
-    let session = AgentSession::create(runtime, directory.path().join("session.jsonl"), options)
-        .await
-        .unwrap();
+    let session = AgentSession::create_with_spec(
+        runtime,
+        pi_session_jsonl::JsonlJournalBackend::deferred_spec(
+            directory.path().join("session.jsonl"),
+        ),
+        options,
+    )
+    .await
+    .unwrap();
     session
         .prompt("Read context.txt before completing the task.")
         .await

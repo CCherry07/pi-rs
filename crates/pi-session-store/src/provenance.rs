@@ -3,7 +3,7 @@
 use pi_core::Message;
 use serde::{Deserialize, Serialize};
 
-use crate::history::{AgentMessage, SessionEntry, SharedSessionRecord};
+use crate::{AgentMessage, SessionEntry, SharedSessionRecord};
 
 pub const CUSTOM_TYPE: &str = "pi.isolated_context";
 pub const ORIGIN_CUSTOM_TYPE: &str = "pi.isolated_origin";
@@ -28,11 +28,9 @@ pub struct InheritedSessionContext {
     pub messages: Vec<AgentMessage>,
 }
 
-impl crate::history::SessionDocument {
+impl crate::SessionDocument {
     /// Immediate parent identity for an isolated session, including fresh children.
-    pub fn isolated_parent_session_id(
-        &self,
-    ) -> Result<Option<String>, crate::history::HistoryError> {
+    pub fn isolated_parent_session_id(&self) -> Result<Option<String>, crate::HistoryError> {
         Ok(self.branch()?.into_iter().find_map(|record| {
             if let Some(seed) = read_seed(record.entry.as_ref()) {
                 return Some(seed.parent_session_id);
@@ -48,7 +46,7 @@ impl crate::history::SessionDocument {
 
     pub fn inherited_context(
         &self,
-    ) -> Result<Option<InheritedSessionContext>, crate::history::HistoryError> {
+    ) -> Result<Option<InheritedSessionContext>, crate::HistoryError> {
         Ok(self.branch()?.into_iter().find_map(|record| {
             let seed = read_seed(record.entry.as_ref())?;
             Some(InheritedSessionContext {
@@ -124,14 +122,9 @@ mod tests {
 
     #[test]
     fn older_seed_without_parent_boundary_keeps_the_snapshot() {
-        let directory = tempfile::tempdir().unwrap();
-        let log = crate::history::SessionStore::create(
-            directory.path().join("child.jsonl"),
-            crate::history::SessionHeader::new("child"),
-        )
-        .unwrap();
+        let log = crate::SessionStore::ephemeral(crate::SessionHeader::new("child")).unwrap();
         let record = log
-            .append_session_record(SessionEntry::Custom(crate::history::CustomEntry {
+            .append_session_record(SessionEntry::Custom(crate::CustomEntry {
                 custom_type: CUSTOM_TYPE.into(),
                 data: Some(crate::test_raw_json(serde_json::json!({
                     "parentSessionId": "parent",

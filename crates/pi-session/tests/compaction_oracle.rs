@@ -3,8 +3,9 @@ use std::sync::Arc;
 
 use pi_core::Message;
 use pi_session::{
-    AgentMessage, BranchSummaryEntry, CompactionEntry, SessionContextBuildOptions, SessionEntry,
-    SessionRecord, SharedSessionRecord, build_session_context,
+    AgentMessage, BranchSummaryEntry, CompactionEntry, InMemorySessionRepository,
+    SessionContextBuildOptions, SessionEntry, SessionRecord, SessionRepository,
+    SharedSessionRecord, build_session_context,
 };
 use serde::Deserialize;
 use serde_json::{Value, value::RawValue};
@@ -116,10 +117,10 @@ fn compaction_replay_matches_legacy_system_snapshot_summary_and_retained_tail() 
 
 #[tokio::test]
 async fn live_compaction_captures_the_current_system_snapshot_at_its_committed_timestamp() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("session.jsonl");
-    let store =
-        pi_session::SessionStore::create(&path, pi_session::SessionHeader::new("live")).unwrap();
+    let repo = InMemorySessionRepository::new();
+    let store = repo
+        .create_store(pi_session::SessionHeader::new("live"))
+        .unwrap();
     let fixture = corpus();
     for message in fixture["systemFold"]["messages"].as_array().unwrap() {
         store
@@ -141,9 +142,13 @@ async fn live_compaction_captures_the_current_system_snapshot_at_its_committed_t
         })
         .build()
         .unwrap();
-    let session = pi_session::AgentSession::open(runtime, &path, Default::default())
-        .await
-        .unwrap();
+    let session = pi_session::AgentSession::open_store(
+        runtime,
+        repo.open("live").unwrap(),
+        Default::default(),
+    )
+    .await
+    .unwrap();
     let mut events = session.subscribe();
     session
         .append_compaction(CompactionEntry {

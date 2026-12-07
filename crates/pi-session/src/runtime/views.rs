@@ -8,9 +8,9 @@ use pi_plugin::{CommandSpec, ContextUsage, PluginDiagnostic, ProviderStatus};
 use pi_runtime::{PiRuntime, ResourceDiagnostic};
 
 use crate::{
-    BranchQuery, EntryQuery, HistoryError, JsonlSessionMetadata, SessionContext, SessionDocument,
-    SessionError, SessionHeader, SessionStats, SessionStore, SharedLaneRecord, SharedSessionRecord,
-    build_context_entries, current_session_context_tokens,
+    BranchQuery, EntryQuery, HistoryError, SessionContext, SessionDocument, SessionError,
+    SessionHeader, SessionStats, SessionStore, SessionSummary, SharedLaneRecord,
+    SharedSessionRecord, build_context_entries, current_session_context_tokens,
 };
 
 impl super::AgentSession {
@@ -224,8 +224,12 @@ impl<'a> SessionHistory<'a> {
         self.store.id()
     }
 
-    pub fn path(&self) -> &'a Path {
-        self.store.path()
+    pub fn storage_key(&self) -> Option<&'a str> {
+        self.store.storage_key()
+    }
+
+    pub fn session_file(&self) -> Option<&'a Path> {
+        self.store.session_file()
     }
 
     pub fn materialized_file_path(&self) -> Option<std::path::PathBuf> {
@@ -236,8 +240,12 @@ impl<'a> SessionHistory<'a> {
         self.store.header()
     }
 
-    pub fn metadata(&self) -> Result<JsonlSessionMetadata, SessionError> {
-        self.store.metadata().map_err(Into::into)
+    pub fn summary(&self) -> Result<SessionSummary, SessionError> {
+        self.store.summary().map_err(Into::into)
+    }
+
+    pub fn encode_jsonl(&self) -> Result<String, SessionError> {
+        self.store.encode_jsonl().map_err(Into::into)
     }
 
     pub fn is_materialized(&self) -> bool {

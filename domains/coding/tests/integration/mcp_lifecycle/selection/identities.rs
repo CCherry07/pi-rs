@@ -60,7 +60,7 @@ async fn saved_from_inventory(
         .prompt("materialize the selected tool")
         .await
         .unwrap();
-    let path = session.path().to_owned();
+    let path = session.session_file().unwrap();
     assert!(path.exists());
     manager.shutdown().await.unwrap();
     fixture.http.deleted(&["connection-1"]).await;

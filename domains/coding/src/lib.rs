@@ -32,6 +32,11 @@ pub use pi_plugin_memory_hermes::curator;
 pub use pi_plugin_workspace::{
     WorkspacePlugin, parse_workspace_preset_metadata, workspace_session_directory_name,
 };
+pub use pi_session_jsonl as session_jsonl;
+pub use pi_session_jsonl::{
+    ExactSessionIdResolution, JsonlJournalBackend, JsonlSessionMetadata, JsonlSessionRepo,
+    NewSessionTarget, StagedSessionImport, stage_session_import,
+};
 pub use pi_workspace::{
     AGENT_DIR_ENV_KEY, CodingContextExt, CodingHostContext, CreateSessionOptionsWorkspaceExt,
     MissingWorkspaceError, PROJECT_TRUSTED_ENV_KEY, SessionHeaderWorkspaceExt,
@@ -40,6 +45,13 @@ pub use pi_workspace::{
     coding_environment, coding_prepare_context, workspace_environment,
 };
 pub use session::{CodingCompactionPolicy, CodingShellExecutor};
+
+/// Returns [`pi::CreateSessionOptions`] configured for deferred local JSONL persistence at `path`.
+pub fn jsonl_session_options(path: impl Into<std::path::PathBuf>) -> pi::CreateSessionOptions {
+    pi::CreateSessionOptions::backend_spec(pi_session_jsonl::JsonlJournalBackend::deferred_spec(
+        path,
+    ))
+}
 
 /// Returns an immutable [`pi::plugin::PresentationRegistry`] populated with all first-party
 /// built-in coding and feature tool presenters (`read`, `write`, `edit`, `hashline_edit`, `bash`,

@@ -11,6 +11,7 @@ pi-plugin.workspace = true
 async-trait.workspace = true
 pi-core.workspace = true
 pi-session.workspace = true
+pi-session-jsonl.workspace = true
 pi-utils.workspace = true
 pi-workspace = { workspace = true, features = ["plugin", "session"] }
 pulldown-cmark = "0.13"

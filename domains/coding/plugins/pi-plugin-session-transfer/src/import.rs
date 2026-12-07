@@ -1,11 +1,11 @@
 //! Current-format re-exports for the session-history import owner.
 //!
 //! The first-party `/import` command remains in this plugin, while validation,
-//! exact-copy staging, and rollback ownership live in `pi-session`.
+//! exact-copy staging, and rollback ownership live in `pi-session-jsonl`.
 
 use std::path::Path;
 
-pub use pi_session::{StagedSessionImport, stage_session_import};
+pub use pi_session_jsonl::{StagedSessionImport, stage_session_import};
 
 pub(crate) struct PreparedImport(StagedSessionImport);
 

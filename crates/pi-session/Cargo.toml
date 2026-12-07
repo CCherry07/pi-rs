@@ -14,19 +14,19 @@ pi-agent.workspace = true
 pi-core.workspace = true
 pi-plugin-macros.workspace = true
 pi-runtime.workspace = true
+pi-session-store.workspace = true
 pi-shell.workspace = true
 pi-telemetry.workspace = true
 pi-utils.workspace = true
 regex = "1"
-same-file = "1.0.6"
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value", "unbounded_depth"] }
 serde_stacker.workspace = true
 thiserror.workspace = true
-tempfile = "3.21.0"
 tokio.workspace = true
 uuid = { version = "1.18.1", features = ["v7"] }
 
 [dev-dependencies]
 pi-test-support.workspace = true
 proptest.workspace = true
+tempfile = "3.21.0"

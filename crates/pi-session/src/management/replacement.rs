@@ -15,7 +15,6 @@ use super::generation::{
     SessionGenerationRequest, SessionPersistenceSnapshot,
 };
 use super::options::SessionPersistenceConfig;
-use super::paths::comparable_path;
 use crate::runtime::SessionRecoveryPlan;
 use crate::{
     AgentSession, AgentSessionInitialState, ForkOptions, ForkPosition, PreparedAgentSession,
@@ -34,7 +33,8 @@ pub(crate) enum SessionTarget {
         session_id: Option<String>,
     },
     Open {
-        source: PathBuf,
+        locator: String,
+        storage_key: String,
     },
     Reuse {
         store: SessionStore,
@@ -42,9 +42,10 @@ pub(crate) enum SessionTarget {
 }
 
 impl SessionTarget {
-    pub(crate) fn open(path: impl Into<PathBuf>) -> Self {
+    pub(crate) fn open(locator: impl Into<String>, storage_key: impl Into<String>) -> Self {
         Self::Open {
-            source: path.into(),
+            locator: locator.into(),
+            storage_key: storage_key.into(),
         }
     }
 
@@ -52,23 +53,19 @@ impl SessionTarget {
         Self::Reuse { store }
     }
 
-    pub(crate) fn route_path(&self) -> Option<&Path> {
+    pub(crate) fn storage_key(&self) -> Option<&str> {
         match self {
-            Self::Create {
-                persistence:
-                    SessionPersistenceConfig::Jsonl(path) | SessionPersistenceConfig::EphemeralAt(path),
-                ..
-            } => (!path.as_os_str().is_empty()).then_some(path.as_path()),
-            Self::Create {
-                persistence:
-                    SessionPersistenceConfig::Ephemeral | SessionPersistenceConfig::Custom(_),
-                ..
-            } => None,
-            Self::Open { source } => (!source.as_os_str().is_empty()).then_some(source.as_path()),
-            Self::Reuse { store } => {
-                let path = store.path();
-                (!path.as_os_str().is_empty()).then_some(path)
-            }
+            Self::Create { persistence, .. } => persistence.storage_key(),
+            Self::Open { storage_key, .. } => (!storage_key.is_empty()).then_some(storage_key),
+            Self::Reuse { store } => store.storage_key(),
+        }
+    }
+
+    pub(crate) fn session_file(&self) -> Option<&Path> {
+        match self {
+            Self::Create { persistence, .. } => persistence.session_file(),
+            Self::Open { .. } => None,
+            Self::Reuse { store } => store.session_file(),
         }
     }
 }
@@ -89,7 +86,8 @@ pub(crate) enum ResolvedSessionTransition {
         target: SessionTarget,
     },
     Resume {
-        path: PathBuf,
+        locator: String,
+        storage_key: String,
         store: Option<SessionStore>,
         publication: Option<Box<dyn pi_plugin::PreparedSessionSwitch>>,
     },
@@ -203,31 +201,22 @@ impl PreparedSessionCandidate {
 fn snapshot_for_persistence(persistence: &SessionPersistenceConfig) -> SessionPersistenceSnapshot {
     match persistence {
         SessionPersistenceConfig::Ephemeral => SessionPersistenceSnapshot::Ephemeral,
-        SessionPersistenceConfig::EphemeralAt(path) => {
-            SessionPersistenceSnapshot::EphemeralAt(path.clone())
-        }
-        SessionPersistenceConfig::Jsonl(path) => SessionPersistenceSnapshot::Jsonl(path.clone()),
-        SessionPersistenceConfig::Custom(factory) => {
-            SessionPersistenceSnapshot::Custom(Some(Arc::clone(factory)))
+        SessionPersistenceConfig::Backend(spec) => {
+            SessionPersistenceSnapshot::Backend(Some(spec.clone()))
         }
     }
 }
 
 fn snapshot_for_existing_store(
     store: &SessionStore,
-    prior_custom: Option<&SessionPersistenceSnapshot>,
+    prior_persistence: Option<&SessionPersistenceSnapshot>,
 ) -> SessionPersistenceSnapshot {
-    let path = store.path();
     if store.is_persistent() {
-        if !path.as_os_str().is_empty() {
-            SessionPersistenceSnapshot::Jsonl(path.to_path_buf())
-        } else if let Some(SessionPersistenceSnapshot::Custom(factory)) = prior_custom {
-            SessionPersistenceSnapshot::Custom(factory.clone())
+        if let Some(SessionPersistenceSnapshot::Backend(spec)) = prior_persistence {
+            SessionPersistenceSnapshot::Backend(spec.clone())
         } else {
-            SessionPersistenceSnapshot::Custom(None)
+            SessionPersistenceSnapshot::Backend(None)
         }
-    } else if !path.as_os_str().is_empty() {
-        SessionPersistenceSnapshot::EphemeralAt(path.to_path_buf())
     } else {
         SessionPersistenceSnapshot::Ephemeral
     }
@@ -235,6 +224,7 @@ fn snapshot_for_existing_store(
 
 impl ResolvedSessionTarget {
     fn resolve(
+        factory: &dyn SessionGenerationFactory,
         target: SessionTarget,
         reason: SessionStartReason,
         generation_overlay: SessionGenerationOverlay,
@@ -256,16 +246,12 @@ impl ResolvedSessionTarget {
                 session_id,
             } => {
                 let snapshot = snapshot_for_persistence(&persistence);
-                let session_path = match &persistence {
-                    SessionPersistenceConfig::Jsonl(path)
-                    | SessionPersistenceConfig::EphemeralAt(path) => path.clone(),
-                    SessionPersistenceConfig::Ephemeral | SessionPersistenceConfig::Custom(_) => {
-                        PathBuf::new()
-                    }
-                };
+                let storage_key = persistence.storage_key().map(str::to_owned);
+                let session_file = persistence.session_file().map(Path::to_path_buf);
                 let request = SessionGenerationRequest {
                     runtime_scope,
-                    session_path,
+                    storage_key,
+                    session_file,
                     reason,
                     generation_overlay,
                     initial_state,
@@ -287,8 +273,8 @@ impl ResolvedSessionTarget {
                     snapshot,
                 ))
             }
-            SessionTarget::Open { source } => {
-                let store = SessionStore::open_handle(&source)?;
+            SessionTarget::Open { locator, .. } => {
+                let store = factory.open_session_store(&locator)?;
                 Self::resolve_existing(
                     store,
                     reason,
@@ -321,7 +307,8 @@ impl ResolvedSessionTarget {
         let snapshot = snapshot_for_existing_store(&store, prior_persistence);
         let request = SessionGenerationRequest {
             runtime_scope,
-            session_path: store.path().to_path_buf(),
+            storage_key: store.storage_key().map(str::to_owned),
+            session_file: store.session_file().map(Path::to_path_buf),
             reason,
             generation_overlay,
             initial_state: None,
@@ -533,9 +520,12 @@ impl SessionSlot {
                 reason: SessionSwitchReason::New,
                 target_session_file: None,
             },
-            ResolvedSessionTransition::Resume { path, .. } => SessionBeforeSwitchEvent {
+            ResolvedSessionTransition::Resume { locator, store, .. } => SessionBeforeSwitchEvent {
                 reason: SessionSwitchReason::Resume,
-                target_session_file: Some(path.clone()),
+                target_session_file: store
+                    .as_ref()
+                    .and_then(|store| store.session_file().map(Path::to_path_buf))
+                    .or_else(|| (!locator.is_empty()).then(|| PathBuf::from(locator))),
             },
             ResolvedSessionTransition::Fork { .. }
             | ResolvedSessionTransition::Reload
@@ -551,11 +541,11 @@ impl SessionSlot {
             return Ok(AgentSessionReplacement::Cancelled);
         }
 
-        let previous_session_file = current.store().path().to_path_buf();
+        let previous_session_file = current.store().session_file().map(Path::to_path_buf);
         let (target, start_reason, shutdown_reason, target_session_file, publication) =
             match transition {
                 ResolvedSessionTransition::New { target } => {
-                    let target_session_file = target.route_path().map(Path::to_path_buf);
+                    let target_session_file = target.session_file().map(Path::to_path_buf);
                     (
                         target,
                         SessionStartReason::New,
@@ -565,24 +555,27 @@ impl SessionSlot {
                     )
                 }
                 ResolvedSessionTransition::Resume {
-                    path,
+                    locator,
+                    storage_key,
                     store,
                     publication,
                 } => {
+                    let target_session_file = store
+                        .as_ref()
+                        .and_then(|store| store.session_file().map(Path::to_path_buf))
+                        .or_else(|| (!locator.is_empty()).then(|| PathBuf::from(&locator)));
                     let target = if let Some(store) = store {
                         SessionTarget::reuse_store(store)
-                    } else if !previous_session_file.as_os_str().is_empty()
-                        && comparable_path(&previous_session_file) == comparable_path(&path)
-                    {
+                    } else if current.store().storage_key() == Some(storage_key.as_str()) {
                         SessionTarget::reuse_store(current.store().clone())
                     } else {
-                        SessionTarget::open(&path)
+                        SessionTarget::open(locator, storage_key)
                     };
                     (
                         target,
                         SessionStartReason::Resume,
                         SessionShutdownReason::Resume,
-                        Some(path),
+                        target_session_file,
                         publication,
                     )
                 }
@@ -598,7 +591,7 @@ impl SessionSlot {
             SessionReplacementEvents {
                 start: SessionStartEvent {
                     reason: start_reason,
-                    previous_session_file: Some(previous_session_file),
+                    previous_session_file,
                 },
                 shutdown: SessionShutdownEvent {
                     reason: shutdown_reason,
@@ -638,43 +631,36 @@ impl SessionSlot {
         let _session_transition = current.begin_replacement().await?;
         let source = current.store().header();
         let id = uuid::Uuid::now_v7().to_string();
-        let path = current
-            .store()
-            .path()
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join(format!("{id}.jsonl"));
         let mut header = SessionHeader::new(id);
         header.metadata = source.metadata;
         header.extra = source.extra;
-        if current.store().is_persistent() {
-            let parent = current.store().path().to_string_lossy().into_owned();
-            if !parent.is_empty() {
-                header.set_metadata_value("pi.coding-agent.parentSession", Some(&parent))?;
-            } else {
-                header.set_metadata_value::<String>("pi.coding-agent.parentSession", None)?;
-            }
+        if let Some(parent) = current
+            .store()
+            .session_file()
+            .map(|path| path.to_string_lossy().into_owned())
+            .or_else(|| current.store().storage_key().map(str::to_owned))
+        {
+            header.set_metadata_value("pi.coding-agent.parentSession", Some(&parent))?;
         } else {
             header.set_metadata_value::<String>("pi.coding-agent.parentSession", None)?;
         }
         header.parent_session_id = Some(source.id);
-        let fork = current.store().fork(
-            &path,
+        let (fork, fork_rollback) = current.store().fork_staged(
             header,
             &ForkOptions::Branch {
                 entry_id: Some(entry_id),
                 position: Some(position),
             },
         )?;
-        let persistent_fork = fork.is_persistent();
-        let previous_session_file = current.store().path().to_path_buf();
+        let target_session_file = fork.session_file().map(Path::to_path_buf);
+        let previous_session_file = current.store().session_file().map(Path::to_path_buf);
         let start_event = SessionStartEvent {
             reason: SessionStartReason::Fork,
-            previous_session_file: Some(previous_session_file),
+            previous_session_file,
         };
         let runtime_scope = LiveRuntimeScopeId::new();
         let prior_persistence = self.persistence_snapshot();
-        let candidate = match Self::prepare_session(
+        let candidate = Self::prepare_session(
             self.factory.as_ref(),
             SessionTarget::reuse_store(fork),
             start_event.reason,
@@ -684,16 +670,7 @@ impl SessionSlot {
             runtime_scope,
             Some(&prior_persistence),
         )
-        .await
-        {
-            Ok(candidate) => candidate,
-            Err(error) => {
-                if persistent_fork {
-                    let _ = std::fs::remove_file(&path);
-                }
-                return Err(error);
-            }
-        };
+        .await?;
         let PreparedSessionCandidate {
             session: prepared,
             persistence,
@@ -701,10 +678,11 @@ impl SessionSlot {
         current
             .shutdown_with(SessionShutdownEvent {
                 reason: SessionShutdownReason::Fork,
-                target_session_file: Some(path),
+                target_session_file,
             })
             .await;
         let next = prepared.activate(start_event).await;
+        fork_rollback.commit();
         self.publish(next, runtime_scope, persistence);
         Ok(AgentSessionReplacement::Replaced)
     }
@@ -841,6 +819,7 @@ impl SessionSlot {
         prior_persistence: Option<&SessionPersistenceSnapshot>,
     ) -> Result<PreparedSessionCandidate, SessionError> {
         let (target, mut request, persistence_snapshot) = ResolvedSessionTarget::resolve(
+            factory,
             target,
             reason,
             generation_overlay,

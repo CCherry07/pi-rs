@@ -2,7 +2,8 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
-use pi_session::{AgentMessage, HistoryError, SessionHeader, SessionStore, stage_session_import};
+use pi_session_jsonl::{StagedSessionImport, create_jsonl, read_jsonl, stage_session_import};
+use pi_session_store::{AgentMessage, HistoryError, SessionHeader};
 use serde_json::{Value, json};
 
 fn custom_message(value: Value) -> AgentMessage {
@@ -10,7 +11,7 @@ fn custom_message(value: Value) -> AgentMessage {
 }
 
 fn create_current_session(path: &Path, _cwd: &Path) {
-    let store = SessionStore::create(path, SessionHeader::new("native-session")).unwrap();
+    let store = create_jsonl(path, SessionHeader::new("native-session")).unwrap();
     store
         .append_message(custom_message(json!({
             "role": "user",
@@ -31,7 +32,7 @@ fn staging_api_returns_history_error() {
 
     assert_eq!(
         std::any::type_name_of_val(&result),
-        std::any::type_name::<Result<pi_session::StagedSessionImport, HistoryError>>()
+        std::any::type_name::<Result<StagedSessionImport, HistoryError>>()
     );
 }
 
@@ -93,7 +94,7 @@ fn v4_stage_preserves_a_missing_final_newline_until_the_first_append() {
     let mut expected_prefix = original.clone();
     expected_prefix.push(b'\n');
     assert!(repaired.starts_with(&expected_prefix));
-    assert_eq!(SessionStore::read(&destination).unwrap().entries.len(), 2);
+    assert_eq!(read_jsonl(&destination).unwrap().entries.len(), 2);
     assert_eq!(fs::read(&source).unwrap(), original);
     staged.commit();
 }
@@ -128,7 +129,7 @@ fn v4_stage_preserves_a_torn_tail_until_the_first_append() {
     {
         serde_json::from_slice::<Value>(line).unwrap();
     }
-    assert_eq!(SessionStore::read(&destination).unwrap().entries.len(), 2);
+    assert_eq!(read_jsonl(&destination).unwrap().entries.len(), 2);
     assert_eq!(fs::read(&source).unwrap(), original);
     staged.commit();
 }

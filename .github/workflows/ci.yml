@@ -135,8 +135,8 @@ jobs:
       - name: Test session import filesystem behavior
         shell: bash
         run: |
-          cargo test --locked -p pi-session --lib history::import::tests::
-          cargo test --locked -p pi-session --test current_import
+          cargo test --locked -p pi-session-jsonl --lib import::tests::
+          cargo test --locked -p pi-session-jsonl --test current_import
 
   node-host:
     runs-on: ubuntu-24.04

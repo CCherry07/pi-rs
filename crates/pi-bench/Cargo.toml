@@ -56,6 +56,7 @@ pi-plugin-grep.workspace = true
 pi-plugin-skills.workspace = true
 pi-runtime.workspace = true
 pi-session.workspace = true
+pi-session-jsonl.workspace = true
 pi-test-support.workspace = true
 serde.workspace = true
 serde_json.workspace = true

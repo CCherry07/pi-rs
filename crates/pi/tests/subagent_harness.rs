@@ -34,8 +34,7 @@ fn tool_details(result: &ToolResult) -> Value {
 
 #[tokio::test]
 async fn generic_sdk_harness_supports_subagents_without_custom_session_registered() {
-    let directory = tempfile::tempdir().unwrap();
-    let parent_path = directory.path().join("sdk-root.jsonl");
+    let repo = pi::InMemorySessionRepository::new();
     let subagents = SubagentRuntime::default();
     let profile = SubagentProfile::new("reviewer", "Reviewer", "Ping parent");
     let generation_index = Arc::new(AtomicUsize::new(0));
@@ -43,6 +42,7 @@ async fn generic_sdk_harness_supports_subagents_without_custom_session_registere
         ModelSelection::new("scripted", "test"),
         "SDK orchestrator prompt",
     )
+    .session_repository(repo.clone())
     .provider_factory({
         let generation_index = Arc::clone(&generation_index);
         move || {
@@ -71,9 +71,11 @@ async fn generic_sdk_harness_supports_subagents_without_custom_session_registere
     })
     .build();
 
+    let root_spec = pi::SessionRepository::create_backend_spec(&repo, "sdk-root").unwrap();
+    let parent_key = root_spec.storage_key().unwrap().to_string();
     let root = harness
         .sessions()
-        .create_session(CreateSessionOptions::jsonl(&parent_path))
+        .create_session(CreateSessionOptions::backend_spec(root_spec))
         .await
         .unwrap();
     root.current().prompt("seed sdk parent").await.unwrap();
@@ -137,6 +139,7 @@ async fn generic_sdk_harness_supports_subagents_without_custom_session_registere
         ModelSelection::new("scripted", "test"),
         "SDK orchestrator prompt",
     )
+    .session_repository(repo.clone())
     .provider_factory(|| {
         ScriptedProviderPlugin::scripted([ScriptedTurn::Text("sdk turn two done".into())])
     })
@@ -149,7 +152,7 @@ async fn generic_sdk_harness_supports_subagents_without_custom_session_registere
     .build();
     let reopened = harness
         .sessions()
-        .open_session(&parent_path, Default::default())
+        .open_session(&parent_key, Default::default())
         .await
         .unwrap();
     let probe_runtime = PiRuntime::builder()

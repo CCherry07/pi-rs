@@ -1106,7 +1106,12 @@ impl SubagentRuntime {
             .sessions
             .get(&id)
             .and_then(|registered| registered.path.clone())
-            .or_else(|| session.path().ok());
+            .or_else(|| {
+                session
+                    .path()
+                    .ok()
+                    .filter(|path| !path.as_os_str().is_empty())
+            });
         state.sessions.insert(id, OwnerSession { session, path });
         drop(state);
         self.wake();
@@ -1117,7 +1122,7 @@ impl SubagentRuntime {
             id,
             OwnerSession {
                 session,
-                path: Some(path),
+                path: (!path.as_os_str().is_empty()).then_some(path),
             },
         );
         self.wake();
@@ -1354,7 +1359,13 @@ impl SubagentRuntime {
             registered
                 .path
                 .clone()
-                .or_else(|| registered.session.path().ok())
+                .or_else(|| {
+                    registered
+                        .session
+                        .path()
+                        .ok()
+                        .filter(|path| !path.as_os_str().is_empty())
+                })
                 .or_else(|| {
                     registered
                         .session

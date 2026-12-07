@@ -12,28 +12,33 @@ use pi_plugin::{
 use pi_runtime::PiRuntime;
 use pi_session::{
     AgentMessage, AgentSession, AgentSessionOptions, BranchSummaryEntry, CompactionEntry,
-    CompactionSettings, ContextEditEntry, ContextEditReplacement, SessionEntry, SessionHeader,
-    SessionStore,
+    CompactionSettings, ContextEditEntry, ContextEditReplacement, InMemorySessionRepository,
+    SessionEntry, SessionHeader, SessionRepository, SessionStore,
 };
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 
 #[tokio::test]
 async fn session_stream_snapshots_share_history_and_context_edits_preserve_old_views() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("session.jsonl");
-    let log = SessionStore::create(&path, SessionHeader::new("snapshot-test")).unwrap();
+    let repo = InMemorySessionRepository::new();
+    let log = repo
+        .create_store(SessionHeader::new("snapshot-test"))
+        .unwrap();
     let original_id = log
         .append_message(Message::User(UserMessage::text("seed", 0)))
         .unwrap();
-    let session_runtime = runtime(directory.path(), [streamed_turn(32)]);
+    let session_runtime = runtime([streamed_turn(32)]);
     let agent = session_runtime.agent().clone();
     let options = AgentSessionOptions::default().compaction(CompactionSettings {
         enabled: false,
         ..CompactionSettings::default()
     });
-    let session = AgentSession::open(session_runtime, &path, options.clone())
-        .await
-        .unwrap();
+    let session = AgentSession::open_store(
+        session_runtime,
+        repo.open("snapshot-test").unwrap(),
+        options.clone(),
+    )
+    .await
+    .unwrap();
     let mut subscription = session.subscribe();
     let snapshots = Arc::new(Mutex::new(Vec::new()));
     agent.subscribe(Arc::new({
@@ -83,12 +88,13 @@ async fn session_stream_snapshots_share_history_and_context_edits_preserve_old_v
         revision = event.revision;
     }
     assert_eq!(revision, edited.revision);
-    let reopened = AgentSession::open(runtime(directory.path(), []), path, options)
-        .await
-        .unwrap();
+    let reopened =
+        AgentSession::open_store(runtime([]), repo.open("snapshot-test").unwrap(), options)
+            .await
+            .unwrap();
     assert_eq!(reopened.snapshot().agent.messages, edited.agent.messages);
     assert_eq!(
-        SessionStore::read(log.path())
+        repo.read_document("snapshot-test")
             .unwrap()
             .entries
             .iter()
@@ -98,7 +104,7 @@ async fn session_stream_snapshots_share_history_and_context_edits_preserve_old_v
     );
 }
 
-fn runtime(_cwd: &std::path::Path, turns: impl IntoIterator<Item = ScriptedTurn>) -> PiRuntime {
+fn runtime(turns: impl IntoIterator<Item = ScriptedTurn>) -> PiRuntime {
     PiRuntime::builder()
         .provider(ScriptedProviderPlugin::scripted(turns))
         .agent_options(AgentOptions {
@@ -139,14 +145,10 @@ fn streamed_turn(deltas: usize) -> ScriptedTurn {
 
 #[tokio::test]
 async fn a_lagged_stream_subscription_recovers_from_the_current_snapshot() {
-    let directory = tempfile::tempdir().unwrap();
-    let session = AgentSession::create(
-        runtime(directory.path(), [streamed_turn(2_048)]),
-        directory.path().join("lagged.jsonl"),
-        Default::default(),
-    )
-    .await
-    .unwrap();
+    let session =
+        AgentSession::create_ephemeral(runtime([streamed_turn(2_048)]), Default::default())
+            .await
+            .unwrap();
     let mut subscription = session.subscribe();
     session
         .prompt("stream past the receiver capacity")
@@ -212,15 +214,13 @@ async fn a_lagged_stream_subscription_recovers_from_the_current_snapshot() {
 
 #[tokio::test]
 async fn navigation_compaction_and_branch_summary_refresh_the_public_snapshot() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("navigation.jsonl");
-    let log = SessionStore::create(&path, SessionHeader::new("navigation")).unwrap();
+    let log = SessionStore::ephemeral(SessionHeader::new("navigation")).unwrap();
     let root = log
         .append_message(Message::User(UserMessage::text("root", 0)))
         .unwrap();
     let tail = Message::User(UserMessage::text("tail", 1));
     let leaf = log.append_message(tail.clone()).unwrap();
-    let session = AgentSession::open(runtime(directory.path(), []), path, Default::default())
+    let session = AgentSession::open_store(runtime([]), log, Default::default())
         .await
         .unwrap();
     let original = session.snapshot();
@@ -366,9 +366,7 @@ impl Plugin for FinalContextEdit {
 #[tokio::test]
 async fn boundary_edits_without_continuation_are_visible_before_settled_callbacks_finish() {
     for before_settle in [false, true] {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("boundary.jsonl");
-        let log = SessionStore::create(&path, SessionHeader::new("boundary-snapshot")).unwrap();
+        let log = SessionStore::ephemeral(SessionHeader::new("boundary-snapshot")).unwrap();
         let original = Message::User(UserMessage::text("original input", 0));
         let target_id = log.append_message(original.clone()).unwrap();
         let settled = Arc::new(tokio::sync::Notify::new());
@@ -389,7 +387,7 @@ async fn boundary_edits_without_continuation_are_visible_before_settled_callback
             })
             .build()
             .unwrap();
-        let session = AgentSession::open(runtime, &path, Default::default())
+        let session = AgentSession::open_store(runtime, log, Default::default())
             .await
             .unwrap();
         let old = session.snapshot();

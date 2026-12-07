@@ -534,6 +534,19 @@ mod tests {
             self.binding.bind(session.clone());
         }
 
+        fn open_session_store(
+            &self,
+            locator: &str,
+        ) -> Result<pi_session::SessionStore, SessionError> {
+            pi_session_jsonl::open_jsonl_handle(locator).map_err(SessionError::from)
+        }
+
+        fn normalize_storage_key(&self, locator: &str) -> String {
+            pi_session_jsonl::comparable_path(Path::new(locator))
+                .to_string_lossy()
+                .into_owned()
+        }
+
         async fn prepare_generation(
             &self,
             request: SessionGenerationRequest,
@@ -636,7 +649,7 @@ mod tests {
             lifecycle: lifecycle.clone(),
         });
         let initial_path = session_directory.join("current.jsonl");
-        let initial_log = pi_session::SessionStore::create(
+        let initial_log = pi_session_jsonl::create_jsonl(
             &initial_path,
             pi_session::SessionHeader::new("transfer-fixture")
                 .with_cwd(&workspace)
@@ -698,7 +711,7 @@ mod tests {
                 .contains("portable conversation")
         );
 
-        let previous_path = handle.path();
+        let previous_path = handle.session_file().unwrap();
         let import = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             current.prompt(format!("/import \"{}\"", jsonl.display())),
@@ -707,8 +720,9 @@ mod tests {
         .expect("plugin import should not deadlock")
         .unwrap();
         assert!(matches!(import, PromptOutcome::Handled));
-        assert_ne!(handle.path(), previous_path);
-        assert!(handle.path().starts_with(&session_directory));
+        let imported_path = handle.session_file().unwrap();
+        assert_ne!(imported_path, previous_path);
+        assert!(imported_path.starts_with(&session_directory));
         assert!(jsonl.exists(), "import keeps the portable source file");
         assert_eq!(
             handle.current().history().load().unwrap().messages().len(),
@@ -754,7 +768,7 @@ mod tests {
                 )
                 .unwrap();
             } else {
-                pi_session::SessionStore::create(
+                pi_session_jsonl::create_jsonl(
                     &source,
                     pi_session::SessionHeader::new("portable")
                         .with_cwd(directory.path())
@@ -775,8 +789,10 @@ mod tests {
             let handle = sessions
                 .create_session(
                     pi_workspace::CreateSessionOptionsWorkspaceExt::with_cwd(
-                        pi_session::CreateSessionOptions::jsonl(
-                            session_directory.join("current.jsonl"),
+                        pi_session::CreateSessionOptions::backend_spec(
+                            pi_session_jsonl::JsonlJournalBackend::deferred_spec(
+                                session_directory.join("current.jsonl"),
+                            ),
                         ),
                         directory.path(),
                     )
@@ -815,7 +831,7 @@ mod tests {
         let session_directory = directory.path().join("sessions");
         std::fs::create_dir(&session_directory).unwrap();
         let source = directory.path().join("portable.jsonl");
-        pi_session::SessionStore::create(
+        pi_session_jsonl::create_jsonl(
             &source,
             pi_session::SessionHeader::new("portable")
                 .with_cwd(directory.path())
@@ -836,8 +852,10 @@ mod tests {
         let handle = sessions
             .create_session(
                 pi_workspace::CreateSessionOptionsWorkspaceExt::with_cwd(
-                    pi_session::CreateSessionOptions::jsonl(
-                        session_directory.join("current.jsonl"),
+                    pi_session::CreateSessionOptions::backend_spec(
+                        pi_session_jsonl::JsonlJournalBackend::deferred_spec(
+                            session_directory.join("current.jsonl"),
+                        ),
                     ),
                     directory.path(),
                 )
@@ -883,9 +901,12 @@ mod tests {
             .await
             .expect("detached replacement did not publish")
             .unwrap();
-        assert_eq!(handle.path(), staged_path);
+        assert_eq!(
+            handle.session_file().as_deref(),
+            Some(staged_path.as_path())
+        );
         assert!(staged_path.exists());
-        pi_session::SessionStore::open_handle(&staged_path)
+        pi_session_jsonl::open_jsonl_handle(&staged_path)
             .unwrap()
             .append_message(Message::User(UserMessage::text("still writable", 2)))
             .unwrap();
@@ -899,7 +920,7 @@ mod tests {
         let session_directory = directory.path().join("sessions");
         std::fs::create_dir(&session_directory).unwrap();
         let source = directory.path().join("portable.jsonl");
-        pi_session::SessionStore::create(
+        pi_session_jsonl::create_jsonl(
             &source,
             pi_session::SessionHeader::new("portable")
                 .with_cwd(directory.path())
@@ -923,8 +944,10 @@ mod tests {
         let handle = sessions
             .create_session(
                 pi_workspace::CreateSessionOptionsWorkspaceExt::with_cwd(
-                    pi_session::CreateSessionOptions::jsonl(
-                        session_directory.join("current.jsonl"),
+                    pi_session::CreateSessionOptions::backend_spec(
+                        pi_session_jsonl::JsonlJournalBackend::deferred_spec(
+                            session_directory.join("current.jsonl"),
+                        ),
                     ),
                     directory.path(),
                 )
@@ -974,7 +997,7 @@ mod tests {
                 .unwrap()
                 .starts_with(&expected_prefix)
         );
-        let document = pi_session::SessionStore::read(&staged_path).unwrap();
+        let document = pi_session_jsonl::read_jsonl(&staged_path).unwrap();
         assert_eq!(document.name.as_deref(), Some("continued"));
         sessions.shutdown().await.unwrap();
     }
@@ -985,7 +1008,7 @@ mod tests {
         let session_directory = directory.path().join("sessions");
         std::fs::create_dir(&session_directory).unwrap();
         let source = directory.path().join("portable.jsonl");
-        pi_session::SessionStore::create(
+        pi_session_jsonl::create_jsonl(
             &source,
             pi_session::SessionHeader::new("portable")
                 .with_cwd(directory.path())
@@ -1008,8 +1031,10 @@ mod tests {
         let handle = sessions
             .create_session(
                 pi_workspace::CreateSessionOptionsWorkspaceExt::with_cwd(
-                    pi_session::CreateSessionOptions::jsonl(
-                        session_directory.join("current.jsonl"),
+                    pi_session::CreateSessionOptions::backend_spec(
+                        pi_session_jsonl::JsonlJournalBackend::deferred_spec(
+                            session_directory.join("current.jsonl"),
+                        ),
                     ),
                     directory.path(),
                 )
@@ -1037,7 +1062,7 @@ mod tests {
         let session_directory = directory.path().join("sessions");
         std::fs::create_dir(&session_directory).unwrap();
         let source = directory.path().join("portable.jsonl");
-        pi_session::SessionStore::create(
+        pi_session_jsonl::create_jsonl(
             &source,
             pi_session::SessionHeader::new("portable")
                 .with_cwd(directory.path())
@@ -1058,8 +1083,10 @@ mod tests {
         let handle = sessions
             .create_session(
                 pi_workspace::CreateSessionOptionsWorkspaceExt::with_cwd(
-                    pi_session::CreateSessionOptions::jsonl(
-                        session_directory.join("current.jsonl"),
+                    pi_session::CreateSessionOptions::backend_spec(
+                        pi_session_jsonl::JsonlJournalBackend::deferred_spec(
+                            session_directory.join("current.jsonl"),
+                        ),
                     ),
                     directory.path(),
                 )
@@ -1142,8 +1169,10 @@ mod tests {
         let handle = sessions
             .create_session(
                 pi_workspace::CreateSessionOptionsWorkspaceExt::with_cwd(
-                    pi_session::CreateSessionOptions::jsonl(
-                        session_directory.join("current.jsonl"),
+                    pi_session::CreateSessionOptions::backend_spec(
+                        pi_session_jsonl::JsonlJournalBackend::deferred_spec(
+                            session_directory.join("current.jsonl"),
+                        ),
                     ),
                     &workspace,
                 )
@@ -1151,7 +1180,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let original = handle.path();
+        let original = handle.session_file();
 
         assert!(matches!(
             handle
@@ -1161,7 +1190,7 @@ mod tests {
                 .unwrap(),
             PromptOutcome::Handled
         ));
-        assert_eq!(handle.path(), original);
+        assert_eq!(handle.session_file(), original);
         assert_eq!(std::fs::read(&source).unwrap(), source_bytes);
         assert_eq!(
             std::fs::read_dir(&session_directory)

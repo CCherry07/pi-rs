@@ -12,7 +12,7 @@ use pi_plugin_manager::loader::NativePlugins;
 use pi_settings::{QueueModeSetting, ThinkingLevelSetting};
 
 use super::super::composition::{
-    CodingPluginSettingsStore, GenerationComponents, RuntimeBuildInput, additional_active_tools,
+    CodingTidySettingsStore, GenerationComponents, RuntimeBuildInput, additional_active_tools,
     prepare_memory,
 };
 use crate::Config;
@@ -62,7 +62,7 @@ fn build_runtime_with_codex_credentials(
             pi_settings::SettingsContext::new(&config.cwd, project_trusted),
             config.features,
         ),
-        plugin_settings: Arc::new(CodingPluginSettingsStore::new(
+        tidy_settings: Arc::new(CodingTidySettingsStore::new(
             pi_settings::SettingsManager::new(&config.agent_dir),
             pi_settings::SettingsContext::new(&config.cwd, project_trusted),
         )),
@@ -108,7 +108,7 @@ async fn build_runtime_with_first_party_memory(
             pi_settings::SettingsContext::new(&config.cwd, false),
             config.features,
         ),
-        plugin_settings: Arc::new(CodingPluginSettingsStore::new(
+        tidy_settings: Arc::new(CodingTidySettingsStore::new(
             pi_settings::SettingsManager::new(&config.agent_dir),
             pi_settings::SettingsContext::new(&config.cwd, false),
         )),
@@ -162,7 +162,7 @@ async fn prepared_memory_is_retained_by_both_runtime_and_session_registrations()
                     pi_settings::SettingsContext::new(&config.cwd, false),
                     config.features,
                 ),
-                plugin_settings: Arc::new(CodingPluginSettingsStore::new(
+                tidy_settings: Arc::new(CodingTidySettingsStore::new(
                     pi_settings::SettingsManager::new(&config.agent_dir),
                     pi_settings::SettingsContext::new(&config.cwd, false),
                 )),
@@ -1028,7 +1028,7 @@ async fn explicit_model_wins_over_the_model_saved_in_a_resumed_session() {
     let path = directory.path().join("resume.jsonl");
     let settings = GenerationSettings::default();
 
-    pi_session::SessionStore::create(
+    pi_session_jsonl::create_jsonl(
         &path,
         crate::SessionHeaderWorkspaceExt::with_cwd(
             pi_session::SessionHeader::new("resume"),
@@ -1037,7 +1037,7 @@ async fn explicit_model_wins_over_the_model_saved_in_a_resumed_session() {
         .unwrap(),
     )
     .unwrap();
-    let original = AgentSession::open(
+    let original = AgentSession::open_store(
         build_test_runtime(
             &app_config(directory.path(), None),
             &settings,
@@ -1047,7 +1047,7 @@ async fn explicit_model_wins_over_the_model_saved_in_a_resumed_session() {
             None,
         )
         .unwrap(),
-        &path,
+        pi_session_jsonl::open_jsonl_handle(&path).unwrap(),
         Default::default(),
     )
     .await
@@ -1058,7 +1058,7 @@ async fn explicit_model_wins_over_the_model_saved_in_a_resumed_session() {
     original.shutdown().await;
 
     let config = app_config(directory.path(), Some("alpha"));
-    let resumed = AgentSession::open(
+    let resumed = AgentSession::open_store(
         build_test_runtime(
             &config,
             &settings,
@@ -1068,7 +1068,7 @@ async fn explicit_model_wins_over_the_model_saved_in_a_resumed_session() {
             None,
         )
         .unwrap(),
-        &path,
+        pi_session_jsonl::open_jsonl_handle(&path).unwrap(),
         AgentSessionOptions::default().initial_model(initial_model_request(
             config.requested_provider.as_deref(),
             config.model.as_deref(),
@@ -1252,7 +1252,7 @@ fn cli_tool_flags_bound_active_tools_even_when_features_and_plugin_tools_are_ena
                 pi_settings::SettingsContext::new(&config.cwd, false),
                 config.features,
             ),
-            plugin_settings: Arc::new(CodingPluginSettingsStore::new(
+            tidy_settings: Arc::new(CodingTidySettingsStore::new(
                 pi_settings::SettingsManager::new(&config.agent_dir),
                 pi_settings::SettingsContext::new(&config.cwd, false),
             )),

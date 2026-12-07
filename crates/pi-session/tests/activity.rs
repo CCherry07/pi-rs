@@ -11,18 +11,18 @@ use pi_plugin::{
 };
 use pi_runtime::PiRuntime;
 use pi_session::{
-    AgentSession, AgentSessionEvent, AgentSessionOptions, LaneRecordEntry, MultiSessionManager,
-    PiPluginContext, PluginContextBinding, PreparedSessionGeneration, PromptOutcome,
-    SessionGenerationRequest,
+    AgentSession, AgentSessionEvent, AgentSessionOptions, InMemorySessionRepository,
+    LaneRecordEntry, MultiSessionManager, PiPluginContext, PluginContextBinding,
+    PreparedSessionGeneration, PromptOutcome, SessionGenerationRequest, SessionRepository,
 };
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 use tokio::sync::Notify;
 
 async fn session(
-    path: &std::path::Path,
     provider: ScriptedProviderPlugin,
     plugin: impl Plugin + 'static,
 ) -> (MultiSessionManager, Arc<AgentSession>) {
+    let repo = InMemorySessionRepository::new();
     let access = Arc::new(PiPluginContext::new(
         PresentationMode::Print,
         PluginContextBinding::new(),
@@ -34,7 +34,9 @@ async fn session(
         .plugin_context(context)
         .build()
         .unwrap();
-    let options = pi_session::CreateSessionOptions::jsonl(path);
+    let options = pi_session::CreateSessionOptions::backend_spec(
+        repo.create_backend_spec("session").unwrap(),
+    );
     let manager = MultiSessionManager::new(move |_: SessionGenerationRequest| {
         let runtime = runtime.clone();
         let access = access.clone();
@@ -91,11 +93,9 @@ impl Plugin for BlockingSettlement {
 #[tokio::test]
 async fn session_and_plugin_wait_cover_both_settlement_phases() {
     for before in [true, false] {
-        let directory = tempfile::tempdir().unwrap();
         let entered = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
         let (_manager, session) = session(
-            &directory.path().join("session.jsonl"),
             ScriptedProviderPlugin::scripted([ScriptedTurn::Text("done".into())]),
             BlockingSettlement {
                 before,
@@ -198,7 +198,6 @@ impl Plugin for BoundaryDelivery {
 
 #[tokio::test]
 async fn plugin_messages_during_before_settle_continue_the_current_activity() {
-    let directory = tempfile::tempdir().unwrap();
     let provider = ScriptedProviderPlugin::scripted([
         ScriptedTurn::Text("initial".into()),
         ScriptedTurn::Text("steered".into()),
@@ -207,7 +206,6 @@ async fn plugin_messages_during_before_settle_continue_the_current_activity() {
     let requests = provider.provider();
     let settled = Arc::new(AtomicUsize::new(0));
     let (_manager, session) = session(
-        &directory.path().join("session.jsonl"),
         provider,
         BoundaryDelivery {
             calls: AtomicUsize::new(0),
@@ -233,13 +231,11 @@ async fn plugin_messages_during_before_settle_continue_the_current_activity() {
 
 #[tokio::test]
 async fn custom_delivery_waits_for_activity_and_busy_user_delivery_is_rejected() {
-    let directory = tempfile::tempdir().unwrap();
     let entered = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
     let provider = ScriptedProviderPlugin::scripted([ScriptedTurn::Text("done".into())]);
     let requests = provider.provider();
     let (manager, session) = session(
-        &directory.path().join("delivery.jsonl"),
         provider,
         BlockingSettlement {
             before: true,
@@ -306,10 +302,8 @@ async fn custom_delivery_waits_for_activity_and_busy_user_delivery_is_rejected()
 
 #[tokio::test]
 async fn background_delivery_reports_failure_when_its_generation_closes() {
-    let directory = tempfile::tempdir().unwrap();
     let entered = Arc::new(Notify::new());
     let (manager, session) = session(
-        &directory.path().join("retired-delivery.jsonl"),
         ScriptedProviderPlugin::scripted([ScriptedTurn::Text("done".into())]),
         CancelBoundary(entered.clone()),
     )
@@ -380,16 +374,10 @@ impl Plugin for ImageInputProbe {
 
 #[tokio::test]
 async fn preprocessed_plugin_user_delivery_preserves_images_through_history_and_provider() {
-    let directory = tempfile::tempdir().unwrap();
     let images = Arc::new(std::sync::Mutex::new(Vec::new()));
     let provider = ScriptedProviderPlugin::scripted([ScriptedTurn::Text("seen".into())]);
     let requests = provider.provider();
-    let (manager, session) = session(
-        &directory.path().join("images.jsonl"),
-        provider,
-        ImageInputProbe(images.clone()),
-    )
-    .await;
+    let (manager, session) = session(provider, ImageInputProbe(images.clone())).await;
     let image = pi_core::ImageContent {
         data: "aW1hZ2U=".into(),
         mime_type: "image/png".into(),
@@ -450,10 +438,8 @@ impl Plugin for CountSettlement {
 
 #[tokio::test]
 async fn prompt_and_structured_messages_share_completion_and_release_failed_admission() {
-    let directory = tempfile::tempdir().unwrap();
     let settled = Arc::new(AtomicUsize::new(0));
     let (_manager, session) = session(
-        &directory.path().join("session.jsonl"),
         ScriptedProviderPlugin::scripted((0..3).map(|_| ScriptedTurn::Text("done".into()))),
         CountSettlement(settled.clone()),
     )
@@ -537,7 +523,6 @@ impl Plugin for CancelBoundary {
 
 #[tokio::test]
 async fn reload_cancels_the_product_activity_after_the_agent_has_finished() {
-    let directory = tempfile::tempdir().unwrap();
     let entered = Arc::new(Notify::new());
     let provider = Arc::new(ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
         "done".into(),
@@ -559,9 +544,7 @@ async fn reload_cancels_the_product_activity_after_the_agent_has_finished() {
         }
     });
     let managed = manager
-        .create_session(pi_session::CreateSessionOptions::jsonl(
-            directory.path().join("session.jsonl"),
-        ))
+        .create_session(pi_session::CreateSessionOptions::ephemeral())
         .await
         .unwrap();
     let old = managed.current();
@@ -606,13 +589,11 @@ impl Plugin for BlockingInput {
 
 #[tokio::test]
 async fn abort_during_preparation_does_not_start_a_provider_run() {
-    let directory = tempfile::tempdir().unwrap();
     let entered = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
     let provider = ScriptedProviderPlugin::scripted([]);
     let requests = provider.provider();
     let (_manager, session) = session(
-        &directory.path().join("session.jsonl"),
         provider,
         BlockingInput {
             entered: entered.clone(),
@@ -742,7 +723,6 @@ impl Plugin for CrossSourceCommandPlugin {
 
 #[tokio::test]
 async fn cross_source_extension_and_prompt_commands_follow_pi_precedence() {
-    let directory = tempfile::tempdir().unwrap();
     let ext_invocations = Arc::new(AtomicUsize::new(0));
     let provider = ScriptedProviderPlugin::scripted([
         ScriptedTurn::Text("first".into()),
@@ -750,7 +730,6 @@ async fn cross_source_extension_and_prompt_commands_follow_pi_precedence() {
     ]);
     let requests = provider.provider();
     let (_manager, session) = session(
-        &directory.path().join("session.jsonl"),
         provider,
         CrossSourceCommandPlugin {
             ext_invocations: Arc::clone(&ext_invocations),

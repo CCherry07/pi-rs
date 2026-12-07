@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use pi_plugin::ProviderPlugin;
@@ -99,24 +98,18 @@ impl BuiltinProviderSet {
             )
             .map_err(|error| RuntimeError::Build(error.to_string()))?,
         );
-        let diagnostic_path = config.models_document.as_ref().map_or_else(
-            || PathBuf::from("<programmatic:models>"),
-            |(label, _)| PathBuf::from(label),
-        );
+        let make_diagnostic = |message: String| match config.models_document.as_ref() {
+            Some((label, _)) => {
+                ResourceDiagnostic::for_source(DiagnosticKind::Warning, label.clone(), message)
+            }
+            None => ResourceDiagnostic::for_source(DiagnosticKind::Warning, "models", message),
+        };
         let mut diagnostics = Vec::new();
         if let Err(message) = providers.refresh_openrouter(config).await {
-            diagnostics.push(ResourceDiagnostic {
-                kind: DiagnosticKind::Warning,
-                message,
-                path: diagnostic_path.clone(),
-            });
+            diagnostics.push(make_diagnostic(message));
         }
         for message in providers.refresh_radius_catalogs(config).await {
-            diagnostics.push(ResourceDiagnostic {
-                kind: DiagnosticKind::Warning,
-                message,
-                path: diagnostic_path.clone(),
-            });
+            diagnostics.push(make_diagnostic(message));
         }
         Ok((providers, diagnostics))
     }

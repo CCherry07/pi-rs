@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "flight-recorder")]
 mod recorder;
 
 use std::future::Future;
@@ -10,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+#[cfg(feature = "flight-recorder")]
 pub use recorder::{
     DEFAULT_MAX_LOG_FILE_BYTES, DEFAULT_RING_CAPACITY, FlightRecorderConfig, FlightRecorderEntry,
     FlightRecorderSink, GatedTelemetrySink, TELEMETRY_LOG_ENV, env_telemetry_log_override,

@@ -23,7 +23,7 @@ async fn invalid_reload_keeps_previous_generation_and_acp_mode_skips_files() {
         .sessions()
         .create_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_session::CreateSessionOptions::jsonl(agent.join("test.jsonl")),
+                pi_coding::jsonl_session_options(agent.join("test.jsonl")),
                 &project,
             )
             .unwrap(),
@@ -55,7 +55,7 @@ async fn invalid_reload_keeps_previous_generation_and_acp_mode_skips_files() {
         .sessions()
         .create_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_session::CreateSessionOptions::jsonl(agent.join("acp.jsonl")),
+                pi_coding::jsonl_session_options(agent.join("acp.jsonl")),
                 &project,
             )
             .unwrap(),
@@ -121,7 +121,7 @@ async fn local_value_helpers_run_once_per_open_not_unchanged_reload_metadata_or_
         .sessions()
         .create_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_session::CreateSessionOptions::jsonl(&path),
+                pi_coding::jsonl_session_options(&path),
                 &project,
             )
             .unwrap(),
@@ -166,7 +166,7 @@ async fn local_value_helpers_run_once_per_open_not_unchanged_reload_metadata_or_
         .sessions()
         .create_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_session::CreateSessionOptions::jsonl(agent.join("acp.jsonl")),
+                pi_coding::jsonl_session_options(agent.join("acp.jsonl")),
                 &project,
             )
             .unwrap(),

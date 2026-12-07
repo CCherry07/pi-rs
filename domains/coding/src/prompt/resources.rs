@@ -209,11 +209,11 @@ fn read_text(path: &Path, diagnostics: &mut Vec<ResourceDiagnostic>) -> Option<S
             )
         }
         Err(error) => {
-            diagnostics.push(ResourceDiagnostic {
-                kind: DiagnosticKind::Warning,
-                message: format!("Could not read {}: {error}", path.display()),
-                path: path.to_path_buf(),
-            });
+            diagnostics.push(ResourceDiagnostic::for_path(
+                DiagnosticKind::Warning,
+                path.to_path_buf(),
+                format!("Could not read {}: {error}", path.display()),
+            ));
             None
         }
     }

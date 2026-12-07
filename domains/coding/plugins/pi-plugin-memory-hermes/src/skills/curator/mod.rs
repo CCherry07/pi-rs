@@ -384,7 +384,7 @@ pub(crate) fn observe_read(root: &Path, path: &Path) {
 
 impl pi_plugin_skills::SkillActivityObserver for ActivityObserver {
     fn used(&self, skill: &pi_plugin_skills::SkillInfo) {
-        let Some(directory) = skill.file_path.parent() else {
+        let Some(directory) = skill.file_path().and_then(Path::parent) else {
             return;
         };
         let Some(root) = self.0.iter().find(|root| owns_path(root, directory)) else {

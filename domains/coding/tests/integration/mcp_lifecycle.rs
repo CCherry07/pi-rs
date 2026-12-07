@@ -20,10 +20,10 @@ use pi_plugin::{
 use pi_plugin_mcp::{McpLibrary, McpSupervisor};
 use pi_runtime::PiRuntime;
 use pi_session::{
-    AgentSessionEvent, AgentSessionOptions, CreateSessionOptions, ForkPosition,
-    MultiSessionManager, PiSession, PreparedSessionGeneration, SessionError,
-    SessionGenerationFactory, SessionGenerationOverlay, SessionGenerationRequest, SessionHeader,
-    SessionStore,
+    AgentSessionEvent, AgentSessionOptions, AllocatedSessionTarget, CreateSessionOptions,
+    ForkPosition, MultiSessionManager, NewSessionAllocationRequest, PiSession,
+    PreparedSessionGeneration, SessionError, SessionGenerationFactory, SessionGenerationOverlay,
+    SessionGenerationRequest, SessionHeader, SessionStore,
 };
 use pi_settings::{DefaultProjectTrust, SettingsManager};
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
@@ -335,7 +335,7 @@ impl ProductFixture {
         manager
             .create_session(
                 pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                    CreateSessionOptions::jsonl(self.agent.join(name)),
+                    pi_coding::jsonl_session_options(self.agent.join(name)),
                     &self.project,
                 )
                 .unwrap(),
@@ -356,6 +356,25 @@ impl SessionGenerationFactory for SharedProductFactory {
         request: SessionGenerationRequest,
     ) -> Result<PreparedSessionGeneration, SessionError> {
         self.0.prepare_generation(request).await
+    }
+
+    async fn allocate_new_session(
+        &self,
+        request: NewSessionAllocationRequest<'_>,
+    ) -> Result<AllocatedSessionTarget, SessionError> {
+        self.0.allocate_new_session(request).await
+    }
+
+    fn open_session_store(&self, locator: &str) -> Result<SessionStore, SessionError> {
+        self.0.open_session_store(locator)
+    }
+
+    fn normalize_storage_key(&self, locator: &str) -> String {
+        self.0.normalize_storage_key(locator)
+    }
+
+    fn resolve_parent_session_id(&self, locator: &str) -> Result<String, SessionError> {
+        self.0.resolve_parent_session_id(locator)
     }
 
     fn session_registered(&self, session: &PiSession) {
@@ -415,7 +434,7 @@ async fn invoke(session: &PiSession, expected_connection: &str) {
 async fn shared_product_factory_same_saved_path_has_independent_connections_and_shutdown() {
     let fixture = ProductFixture::new(false).await;
     let path = fixture.agent.join("shared.jsonl");
-    SessionStore::create(
+    pi_coding::session_jsonl::create_jsonl(
         &path,
         pi_coding::SessionHeaderWorkspaceExt::with_cwd(
             SessionHeader::new("shared"),
@@ -463,7 +482,7 @@ async fn reload_reuses_transport_but_new_same_path_resume_and_fork_replace_it() 
     assert!(!Arc::ptr_eq(&retained_original, &session.current()));
     invoke(&session, "connection-1").await;
     assert!(
-        !session.path().exists(),
+        !session.session_file().unwrap().exists(),
         "ephemeral invocation must not materialize the journal"
     );
     assert!(fixture.http.snapshot().deleted.is_empty());
@@ -472,7 +491,7 @@ async fn reload_reuses_transport_but_new_same_path_resume_and_fork_replace_it() 
     session
         .replace_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                CreateSessionOptions::jsonl(&second_path),
+                pi_coding::jsonl_session_options(&second_path),
                 &fixture.project,
             )
             .unwrap(),
@@ -513,7 +532,7 @@ async fn reload_reuses_transport_but_new_same_path_resume_and_fork_replace_it() 
         .fork_session(user_id, ForkPosition::At)
         .await
         .unwrap();
-    assert_ne!(session.path(), second_path);
+    assert_ne!(session.session_file().unwrap(), second_path);
     fixture
         .http
         .deleted(&["connection-1", "connection-2", "connection-3"])
@@ -557,7 +576,7 @@ async fn late_registration_failure_preserves_published_owner_and_prior_tool() {
         .create_session(CreateSessionOptions {
             generation_overlay: overlay,
             ..pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                CreateSessionOptions::jsonl(&path),
+                pi_coding::jsonl_session_options(&path),
                 &fixture.project,
             )
             .unwrap()
@@ -599,7 +618,7 @@ async fn changed_connection_candidate_failure_keeps_the_original_transport_usabl
         .create_session(CreateSessionOptions {
             generation_overlay: overlay,
             ..pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                CreateSessionOptions::jsonl(fixture.agent.join("connection-rollback.jsonl")),
+                pi_coding::jsonl_session_options(fixture.agent.join("connection-rollback.jsonl")),
                 &fixture.project,
             )
             .unwrap()
@@ -664,7 +683,7 @@ async fn dropping_unsaved_product_manager_releases_owner_with_factory_and_contex
     let fixture = ProductFixture::new(false).await;
     let manager = fixture.manager();
     let session = fixture.create(&manager, "unsaved.jsonl").await;
-    let path = session.path();
+    let path = session.session_file().unwrap();
     let current = session.current();
     let weak_session = Arc::downgrade(&current);
     let context = current.plugin_context(PluginContextScope::Base);
@@ -725,7 +744,7 @@ async fn auth_only_fault_keeps_generation_and_control_plane_available() {
     );
     assert!(Arc::ptr_eq(&current, &session.current()));
     assert_eq!(fixture.http.snapshot().provider_requests, 0);
-    assert!(!session.path().exists());
+    assert!(!session.session_file().unwrap().exists());
     manager.shutdown().await.unwrap();
 }
 
@@ -786,7 +805,7 @@ async fn freshness_owner_drop_cancels_transport_despite_current_executable_snaps
     let session = manager
         .create_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                CreateSessionOptions::jsonl(&path),
+                pi_coding::jsonl_session_options(&path),
                 &fixture.project,
             )
             .unwrap(),
@@ -976,7 +995,7 @@ async fn observed_library_readiness_publishes_on_the_first_next_idle_submission(
     let session = manager
         .create_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                CreateSessionOptions::jsonl(fixture.agent.join("precise-idle.jsonl")),
+                pi_coding::jsonl_session_options(fixture.agent.join("precise-idle.jsonl")),
                 &fixture.project,
             )
             .unwrap(),

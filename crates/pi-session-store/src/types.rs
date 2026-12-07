@@ -238,7 +238,7 @@ struct InitialToolSelection {
 }
 
 impl SessionHeader {
-    pub(crate) fn initial_active_tools(&self) -> Result<Option<Vec<String>>, HistoryError> {
+    pub fn initial_active_tools(&self) -> Result<Option<Vec<String>>, HistoryError> {
         let Some(value) = self.metadata_field(INITIAL_TOOL_SELECTION)? else {
             return Ok(None);
         };
@@ -252,10 +252,7 @@ impl SessionHeader {
         Ok(Some(selection.active_tool_names))
     }
 
-    pub(crate) fn set_initial_active_tools(
-        &mut self,
-        tools: Vec<String>,
-    ) -> Result<(), HistoryError> {
+    pub fn set_initial_active_tools(&mut self, tools: Vec<String>) -> Result<(), HistoryError> {
         self.set_metadata_field(
             INITIAL_TOOL_SELECTION,
             Some(serialize_raw_value(
@@ -268,7 +265,7 @@ impl SessionHeader {
         )
     }
 
-    pub(crate) fn with_initial_tools(
+    pub fn with_initial_tools(
         &self,
         mut context: SessionContext,
     ) -> Result<SessionContext, HistoryError> {
@@ -283,7 +280,7 @@ impl SessionHeader {
             kind: HeaderKind::Header,
             version: SESSION_SCHEMA_VERSION,
             id: id.into(),
-            created_at: crate::history::now_ms(),
+            created_at: crate::now_ms(),
             parent_session_id: None,
             metadata: None,
             extra: BTreeMap::new(),
@@ -1203,7 +1200,7 @@ pub enum SessionMutation {
 impl<'de> Deserialize<'de> for SessionMutation {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = Arc::<RawValue>::deserialize(deserializer)?;
-        crate::history::journal::decode_mutation_raw(raw).map_err(serde::de::Error::custom)
+        crate::decode_mutation_raw(raw).map_err(serde::de::Error::custom)
     }
 }
 
@@ -1328,29 +1325,41 @@ pub struct SessionTranscript {
     pub usage: Usage,
 }
 
+/// Backend-agnostic summary metadata for one session.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct JsonlSessionMetadata {
+pub struct SessionSummary {
     pub id: String,
     pub created_at: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cwd: Option<PathBuf>,
-    pub path: PathBuf,
     pub modified_at: f64,
     pub source_format: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_file: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Arc<RawValue>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub wire_fields: BTreeMap<String, Arc<RawValue>>,
 }
 
-impl PartialEq for JsonlSessionMetadata {
+impl PartialEq for SessionSummary {
     fn eq(&self, other: &Self) -> bool {
         self.id == other.id
             && self.created_at == other.created_at
-            && self.cwd == other.cwd
-            && self.path == other.path
             && self.modified_at == other.modified_at
             && self.source_format == other.source_format
+            && self.storage_key == other.storage_key
+            && self.session_file == other.session_file
             && self.parent_session_id == other.parent_session_id
             && optional_raw_eq(&self.metadata, &other.metadata)
+            && self.wire_fields.len() == other.wire_fields.len()
+            && self
+                .wire_fields
+                .iter()
+                .zip(other.wire_fields.iter())
+                .all(|((lk, lv), (rk, rv))| lk == rk && lv.get() == rv.get())
     }
 }
 

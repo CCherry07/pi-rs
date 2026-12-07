@@ -1,6 +1,6 @@
 //! Operations on a stable managed session handle and its owned children.
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use pi_core::{CustomMessageContent, CustomMessageInput, Message, ModelSelection};
@@ -11,7 +11,7 @@ use pi_plugin::{
 use tokio::sync::watch;
 
 use super::IsolatedSessionObservation;
-use super::paths::comparable_path;
+use super::options::IntoSessionLocator;
 use super::replacement::SessionTarget;
 use super::{
     AgentSessionReplacement, CreateSessionOptions, ExistingSessionPolicy,
@@ -53,8 +53,15 @@ impl PiSession {
         self.current().store().id().to_owned()
     }
 
-    pub fn path(&self) -> PathBuf {
-        self.current().store().path().to_path_buf()
+    pub fn storage_key(&self) -> Option<String> {
+        self.current().store().storage_key().map(str::to_owned)
+    }
+
+    pub fn session_file(&self) -> Option<PathBuf> {
+        self.current()
+            .store()
+            .session_file()
+            .map(std::path::Path::to_path_buf)
     }
 
     pub(crate) fn registration_id(&self) -> &str {
@@ -116,18 +123,21 @@ impl PiSession {
         let allowed_tools = isolated_tool_scope(&parent, &initial_state.active_tools);
         let parent_header = parent.store().header();
         let parent_session_id = parent.store().id().to_owned();
-        let owner_path = self.path();
-        let persistence = if parent.store().is_persistent() && !owner_path.as_os_str().is_empty() {
-            SessionPersistenceConfig::Jsonl(isolated_session_path(&owner_path))
-        } else {
-            SessionPersistenceConfig::Ephemeral
+        let child_session_id = uuid::Uuid::now_v7().to_string();
+        let persistence = match parent
+            .store()
+            .spawn_isolated_backend_spec(&child_session_id)
+            .map_err(SessionError::from)?
+        {
+            Some(spec) => SessionPersistenceConfig::Backend(spec),
+            None => SessionPersistenceConfig::Ephemeral,
         };
         let target = SessionTarget::Create {
             persistence,
             metadata: parent_header.metadata,
             wire_fields: parent_header.extra,
             parent_session_id: None,
-            session_id: None,
+            session_id: Some(child_session_id),
         };
         let acquired = Arc::clone(&manager)
             .acquire_with_guard(
@@ -178,21 +188,26 @@ impl PiSession {
     /// Reattaches one persisted direct child as an idle isolated session.
     ///
     /// This never starts or replays a model turn. The target must live in this
-    /// owner's isolated-session directory and carry durable provenance naming
+    /// owner's isolated-session namespace and carry durable provenance naming
     /// the current owner session.
     pub async fn restore_isolated_session(
         &self,
-        path: impl Into<PathBuf>,
+        locator: impl IntoSessionLocator,
     ) -> Result<IsolatedSessionId, MultiSessionManagerError> {
-        let path = path.into();
-        let expected_directory = comparable_path(&isolated_session_directory(&self.path()));
-        let comparable = comparable_path(&path);
-        if comparable.parent() != Some(expected_directory.as_path()) {
-            return Err(MultiSessionManagerError::InvalidIsolatedRequest(format!(
-                "restored child path must be directly inside {}",
-                expected_directory.display()
-            )));
-        }
+        self.restore_isolated_session_with_id(locator, None).await
+    }
+
+    pub(crate) async fn restore_isolated_session_with_id(
+        &self,
+        locator: impl IntoSessionLocator,
+        expected_session_id: Option<&str>,
+    ) -> Result<IsolatedSessionId, MultiSessionManagerError> {
+        let locator = locator.into_session_locator();
+        let parent_generation = self.current();
+        let storage_key = parent_generation
+            .store()
+            .validate_isolated_child_locator(&locator)
+            .map_err(|error| MultiSessionManagerError::InvalidIsolatedRequest(error.to_string()))?;
 
         let manager = self.manager()?;
         let operation = Arc::clone(&manager.operation_gate).read_owned().await;
@@ -200,15 +215,36 @@ impl PiSession {
         manager.ensure_managed(self)?;
         let parent_session_id = self.id();
 
-        if let Some(active) = manager.session_at_path(&comparable) {
+        if let Some(active) = manager.session_by_storage_key(&storage_key) {
+            if let Some(expected) = expected_session_id
+                && active.id() != expected
+            {
+                return Err(MultiSessionManagerError::InvalidIsolatedRequest(format!(
+                    "restored child id {:?} does not match checkpoint {:?}",
+                    active.id(),
+                    expected
+                )));
+            }
             validate_isolated_parent(&active, &parent_session_id)?;
             return manager
                 .isolated_sessions
                 .restored_id(self.registration_id(), &active)
-                .ok_or(MultiSessionManagerError::SessionAlreadyActive(comparable));
+                .ok_or(MultiSessionManagerError::SessionAlreadyActive(storage_key));
         }
 
-        let store = crate::SessionStore::open_handle(&path).map_err(SessionError::from)?;
+        let store = parent_generation
+            .store()
+            .open_isolated_child(&locator)
+            .map_err(SessionError::from)?;
+        if let Some(expected) = expected_session_id
+            && store.id() != expected
+        {
+            return Err(MultiSessionManagerError::InvalidIsolatedRequest(format!(
+                "restored child id {:?} does not match checkpoint {:?}",
+                store.id(),
+                expected
+            )));
+        }
         let document = store.shared_document().map_err(SessionError::from)?;
         let actual_parent = document
             .isolated_parent_session_id()
@@ -444,16 +480,18 @@ impl PiSession {
         &self,
         options: CreateSessionOptions,
     ) -> Result<AgentSessionReplacement, MultiSessionManagerError> {
-        self.replace(SessionReplacementRequest::Replace { options })
-            .await
+        self.replace(SessionReplacementRequest::Replace {
+            options: Box::new(options),
+        })
+        .await
     }
 
     pub async fn resume_session(
         &self,
-        path: impl Into<PathBuf>,
+        locator: impl IntoSessionLocator,
     ) -> Result<AgentSessionReplacement, MultiSessionManagerError> {
         self.replace(SessionReplacementRequest::Resume {
-            path: path.into(),
+            locator: locator.into_session_locator(),
             store: None,
             publication: None,
         })
@@ -474,14 +512,14 @@ impl PiSession {
                 )
             })?
             .clone();
-        if store.path() != path {
+        if store.session_file() != Some(path.as_path()) {
             return Err(SessionError::Runtime(
                 "prepared session switch path does not match its SessionStore".to_string(),
             )
             .into());
         }
         self.replace(SessionReplacementRequest::Resume {
-            path,
+            locator: path.to_string_lossy().into_owned(),
             store: Some(store),
             publication: Some(publication),
         })
@@ -650,22 +688,6 @@ fn resolve_isolated_initial_state(
             .unwrap_or(parent_state.thinking_level),
         active_tools,
     })
-}
-
-fn isolated_session_path(owner: &Path) -> PathBuf {
-    isolated_session_directory(owner).join(format!("{}.jsonl", uuid::Uuid::now_v7()))
-}
-
-fn isolated_session_directory(owner: &Path) -> PathBuf {
-    let stem = owner
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .unwrap_or("session");
-    owner
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join(stem)
-        .join("isolated")
 }
 
 fn validate_isolated_parent(

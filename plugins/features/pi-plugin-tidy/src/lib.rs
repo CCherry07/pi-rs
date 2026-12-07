@@ -4,7 +4,7 @@
 //! First-party tidy presentation plugin for `pi-rs`.
 //!
 //! - **Default build (`default = []`, zero Ratatui dependencies):** provides semantic configuration,
-//!   `/tidy` command backed by [`pi_plugin::PluginSettingsStore`], box-border copy cleaner,
+//!   `/tidy` command backed by an optional [`TidySettingsStore`], box-border copy cleaner,
 //!   bash highlighter, diff context trimmer, Nerd Font icons, and headless `Presentation` IR
 //!   presenters.
 //! - **TUI build (`features = ["ratatui"]`):** implements [`pi_plugin::ratatui::TuiPlugin`],
@@ -26,6 +26,7 @@ pub mod icons;
 mod icons_data;
 pub mod nested_calls;
 mod presenter;
+mod store;
 
 #[cfg(feature = "ratatui")]
 pub(crate) mod tui;
@@ -33,7 +34,7 @@ pub(crate) mod tui;
 use std::sync::Arc;
 
 use pi_core::PluginId;
-use pi_plugin::{Plugin, PrepareContext, PrepareError, PrepareResult, RegisterContext};
+use pi_plugin::{Plugin, PrepareContext, PrepareResult, RegisterContext};
 
 pub use config::{
     TidyAlign, TidyCollapseTurns, TidyConfig, TidyConfigPatch, TidyHeaderStyle, TidyMaxWidth,
@@ -42,11 +43,13 @@ pub use config::{
 pub use presenter::{
     TidyMessagePresenter, TidyToolPresenter, clean_copy_text, is_latex_path, is_markdown_path,
 };
+pub use store::{InMemoryTidySettingsStore, TidySettingsScopeInfo, TidySettingsStore};
 
 /// Built-in generation-reloadable plugin delivering Pi-tidy presentation styling and `/tidy`.
 #[derive(Clone)]
 pub struct TidyPlugin {
     config: TidyConfig,
+    store: Option<Arc<dyn TidySettingsStore>>,
     #[cfg(feature = "ratatui")]
     pub(crate) ui_state: Arc<tui::state::TidyUiState>,
 }
@@ -58,11 +61,29 @@ impl Default for TidyPlugin {
 }
 
 impl TidyPlugin {
+    /// Creates a pure in-memory [`TidyPlugin`] with no external persistence attached.
     pub fn new(config: TidyConfig) -> Self {
+        Self::with_optional_store(config, None)
+    }
+
+    /// Creates a [`TidyPlugin`] backed by an external [`TidySettingsStore`] adapter.
+    pub fn with_store(config: TidyConfig, store: Arc<dyn TidySettingsStore>) -> Self {
+        Self::with_optional_store(config, Some(store))
+    }
+
+    /// Loads effective tidy settings from `store` and creates a store-backed [`TidyPlugin`].
+    pub fn from_store(store: Arc<dyn TidySettingsStore>) -> Result<Self, String> {
+        let raw = store.get_effective()?;
+        let config = TidyConfig::from_settings(raw.as_ref());
+        Ok(Self::with_store(config, store))
+    }
+
+    fn with_optional_store(config: TidyConfig, store: Option<Arc<dyn TidySettingsStore>>) -> Self {
         #[cfg(feature = "ratatui")]
         let ui_state = Arc::new(tui::state::TidyUiState::new(config.clone()));
         Self {
             config,
+            store,
             #[cfg(feature = "ratatui")]
             ui_state,
         }
@@ -77,13 +98,8 @@ impl TidyPlugin {
 impl Plugin for TidyPlugin {
     type Options = ();
 
-    fn prepare(context: &PrepareContext, _options: ()) -> PrepareResult<Option<Self>> {
-        let raw = context
-            .settings()
-            .get_namespace("tidy")
-            .map_err(|error| PrepareError::initialization(error.to_string()))?;
-        let config = TidyConfig::from_settings(raw.as_ref());
-        Ok(Some(Self::new(config)))
+    fn prepare(_context: &PrepareContext, _options: ()) -> PrepareResult<Option<Self>> {
+        Ok(Some(Self::new(TidyConfig::from_settings(None))))
     }
 
     fn id(&self) -> PluginId {
@@ -102,7 +118,10 @@ impl Plugin for TidyPlugin {
                     .with_ui_state(Arc::clone(&self.ui_state)),
             ));
             context.register_command_with_completions(
-                Arc::new(command::TidyCommand::new(Arc::clone(&self.ui_state))),
+                Arc::new(command::TidyCommand::new(
+                    Arc::clone(&self.ui_state),
+                    self.store.clone(),
+                )),
                 command::tidy_completions(),
             )?;
         }
@@ -118,7 +137,10 @@ impl Plugin for TidyPlugin {
                 }
             }
             context.register_command_with_completions(
-                Arc::new(command::TidyCommand::new(self.config.clone())),
+                Arc::new(command::TidyCommand::new(
+                    self.config.clone(),
+                    self.store.clone(),
+                )),
                 command::tidy_completions(),
             )?;
         }

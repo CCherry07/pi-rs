@@ -9,11 +9,13 @@ pub use serde_json::Value as PluginOptionsValue;
 
 /// Version of the trusted Rust-ABI plugin contract.
 ///
-/// ABI 42 adds generic [`crate::PluginSettingsStore`] on `PrepareContext` and `CommandContext`,
-/// trims legacy Ratatui-specific IR variants from [`crate::Presentation`], extends
+/// ABI 43 removes `PluginSettingsStore` from `PrepareContext`, `CommandContext`, and `CoreError`
+/// so `pi-plugin` stays free of host settings persistence concepts; plugins that persist settings
+/// inject their own optional store adapter at construction/host wiring time.
+/// ABI 42 trims legacy Ratatui-specific IR variants from [`crate::Presentation`], extends
 /// [`NativePluginDescriptorV1`] with layout-invariant `ratatui_abi_version` and
-/// `ratatui_fingerprint` fields, and adds the companion `pi_plugin_create_tui_v42` dual-handle
-/// constructor for `#[pi_plugin::native_plugin(ratatui)]` libraries.
+/// `ratatui_fingerprint` fields, and adds the companion dual-handle Ratatui constructor for
+/// `#[pi_plugin::native_plugin(ratatui)]` libraries.
 /// ABI 41 extended the semantic [`crate::Presentation`] IR.
 /// ABI 40 adds frontend-agnostic semantic [`crate::Presentation`] IR, composable
 /// [`crate::ToolPresenter`]/[`crate::MessagePresenter`] middleware registration on
@@ -65,7 +67,7 @@ pub use serde_json::Value as PluginOptionsValue;
 /// tool argument preparation.
 /// Hosts must reject older artifacts before resolving their Rust-ABI
 /// constructors.
-pub const NATIVE_PLUGIN_ABI_VERSION: u32 = 42;
+pub const NATIVE_PLUGIN_ABI_VERSION: u32 = 43;
 pub const RATATUI_PLUGIN_ABI_VERSION: u32 = 1;
 pub const BUILD_FINGERPRINT: &str = env!("PI_PLUGIN_BUILD_FINGERPRINT");
 /// Exact Ratatui ABI build fingerprint when `feature = "ratatui"` is enabled; empty otherwise.
@@ -172,7 +174,7 @@ pub struct NativePluginDescriptorV1 {
     pub id: NativeBytes,
     pub version: NativeBytes,
     pub build_fingerprint: NativeBytes,
-    /// Non-zero (`RATATUI_PLUGIN_ABI_VERSION`) when the library exports `pi_plugin_create_tui_v42`;
+    /// Non-zero (`RATATUI_PLUGIN_ABI_VERSION`) when the library exports `pi_plugin_create_tui_v43`;
     /// `0` for non-Ratatui plugins. Always present to keep descriptor layout identical across features.
     pub ratatui_abi_version: u32,
     /// Exact Ratatui ABI build fingerprint when `ratatui_abi_version != 0`; empty otherwise.
@@ -191,17 +193,17 @@ unsafe impl Sync for NativePluginDescriptorV1 {}
 pub type PluginDescriptorFnV1 = unsafe extern "C" fn() -> *const NativePluginDescriptorV1;
 pub type PluginOptionsSchemaFnV1 = unsafe fn() -> String;
 
-pub type PluginCreateV42 =
+pub type PluginCreateV43 =
     fn(&PrepareContext, &PluginOptionsValue) -> Result<Option<Arc<dyn Plugin>>, PrepareError>;
 
 #[cfg(feature = "ratatui")]
-pub type PluginCreateTuiV42 =
+pub type PluginCreateTuiV43 =
     fn(
         &PrepareContext,
         &PluginOptionsValue,
     ) -> Result<Option<(Arc<dyn Plugin>, Arc<dyn crate::ratatui::TuiPlugin>)>, PrepareError>;
 
-pub type ProviderPluginCreateV42 = fn(
+pub type ProviderPluginCreateV43 = fn(
     &PrepareContext,
     &PluginOptionsValue,
 ) -> Result<Option<Arc<dyn ProviderPlugin>>, PrepareError>;

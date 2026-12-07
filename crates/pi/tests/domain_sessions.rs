@@ -3,7 +3,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use pi::{AgentHarness, AgentSessionOptions, CreateSessionOptions};
+use pi::{
+    AgentHarness, AgentSessionOptions, CreateSessionOptions, InMemorySessionRepository,
+    SessionRepository,
+};
 use pi_core::{
     ContentBlock, Message, ModelId, ModelSelection, PluginId, ProviderId, ToolCall, ToolCallId,
     ToolExecutionMode, ToolResult, ToolSpec,
@@ -32,6 +35,7 @@ struct LookupObservation {
 
 #[derive(Clone, Default)]
 struct Fixture {
+    repo: InMemorySessionRepository,
     fail: Arc<AtomicBool>,
     instances: Arc<AtomicUsize>,
     providers: Arc<Mutex<Vec<Arc<ScriptedProvider>>>>,
@@ -43,6 +47,7 @@ impl Fixture {
         let orders = self.clone();
         let providers = Arc::clone(&self.providers);
         AgentHarness::builder(ModelSelection::new("scripted", "test"), PROMPT)
+            .session_repository(self.repo.clone())
             .try_plugin(move || {
                 if orders.fail.load(Ordering::SeqCst) {
                     return Err("order service configuration is invalid");
@@ -187,18 +192,21 @@ async fn order_tool_continues_and_resumes_without_coding_resources() {
     .unwrap();
     let fixture = Fixture::default();
     let harness = fixture.harness();
-    let path = directory.path().join("sessions/order.jsonl");
+    let session_key = "order-session";
     let session = harness
         .sessions()
         .create_session(
-            CreateSessionOptions::jsonl(&path)
-                .metadata_entry(ORDER_DOMAIN_KEY, &domain)
-                .unwrap(),
+            CreateSessionOptions::backend_spec(
+                fixture.repo.create_backend_spec(session_key).unwrap(),
+            )
+            .metadata_entry(ORDER_DOMAIN_KEY, &domain)
+            .unwrap(),
         )
         .await
         .unwrap();
     let id = session.current().history().id().to_owned();
-    assert!(!path.exists());
+    assert!(!session.current().history().is_materialized());
+    assert!(fixture.repo.open(session_key).is_err());
     assert!(
         session
             .current()
@@ -208,9 +216,10 @@ async fn order_tool_continues_and_resumes_without_coding_resources() {
             .to_string()
             .contains("shell execution is not configured")
     );
-    assert!(!path.exists());
+    assert!(!session.current().history().is_materialized());
     session.current().prompt("Where is ORD-42?").await.unwrap();
-    assert!(path.exists());
+    assert!(session.current().history().is_materialized());
+    assert!(fixture.repo.open(session_key).is_ok());
     let requests = fixture.provider(0).requests();
     assert_eq!(requests.len(), 2);
     for request in &requests {
@@ -239,7 +248,7 @@ async fn order_tool_continues_and_resumes_without_coding_resources() {
     let resumed_harness = fixture.harness();
     let resumed = resumed_harness
         .sessions()
-        .open_session(&path, Default::default())
+        .open_session(session_key, Default::default())
         .await
         .unwrap();
     assert_eq!(resumed.current().history().id(), id);
@@ -274,9 +283,11 @@ async fn reload_rebuilds_plugins_and_retains_model_environment_and_conversation(
     let session = harness
         .sessions()
         .create_session(
-            CreateSessionOptions::jsonl(directory.path().join("session.jsonl"))
-                .metadata_entry(ORDER_DOMAIN_KEY, &domain)
-                .unwrap(),
+            CreateSessionOptions::backend_spec(
+                fixture.repo.create_backend_spec("reload-session").unwrap(),
+            )
+            .metadata_entry(ORDER_DOMAIN_KEY, &domain)
+            .unwrap(),
         )
         .await
         .unwrap();
@@ -316,7 +327,7 @@ async fn reload_rebuilds_plugins_and_retains_model_environment_and_conversation(
 
     fixture.fail.store(true, Ordering::SeqCst);
     let previous = session.current();
-    let saved = std::fs::read(previous.history().path()).unwrap();
+    let saved = previous.history().encode_jsonl().unwrap();
     assert!(
         session
             .reload()
@@ -326,7 +337,7 @@ async fn reload_rebuilds_plugins_and_retains_model_environment_and_conversation(
             .contains("order service configuration")
     );
     assert!(Arc::ptr_eq(&previous, &session.current()));
-    assert_eq!(std::fs::read(previous.history().path()).unwrap(), saved);
+    assert_eq!(previous.history().encode_jsonl().unwrap(), saved);
     session.current().prompt("Continue.").await.unwrap();
     assert_eq!(fixture.provider(1).requests().len(), 3);
     harness.sessions().shutdown().await.unwrap();
@@ -337,13 +348,12 @@ async fn unsaved_reload_stays_in_memory_and_sessions_have_distinct_capabilities(
     let directory = tempfile::tempdir().unwrap();
     let fixture = Fixture::default();
     let harness = fixture.harness();
-    let path = directory.path().join("first.jsonl");
     let first_domain = order_domain(directory.path(), "first");
     let second_domain = order_domain(directory.path(), "second");
     let first = harness
         .sessions()
         .create_session(
-            CreateSessionOptions::jsonl(&path)
+            CreateSessionOptions::backend_spec(fixture.repo.create_backend_spec("first").unwrap())
                 .metadata_entry(ORDER_DOMAIN_KEY, &first_domain)
                 .unwrap(),
         )
@@ -351,12 +361,13 @@ async fn unsaved_reload_stays_in_memory_and_sessions_have_distinct_capabilities(
         .unwrap();
     let id = first.current().history().id().to_owned();
     first.reload().await.unwrap();
-    assert!(!path.exists());
+    assert!(!first.current().history().is_materialized());
+    assert!(fixture.repo.open("first").is_err());
     assert_eq!(first.current().history().id(), id);
     let second = harness
         .sessions()
         .create_session(
-            CreateSessionOptions::jsonl(directory.path().join("second.jsonl"))
+            CreateSessionOptions::backend_spec(fixture.repo.create_backend_spec("second").unwrap())
                 .metadata_entry(ORDER_DOMAIN_KEY, &second_domain)
                 .unwrap(),
         )
@@ -374,13 +385,15 @@ async fn unsaved_reload_stays_in_memory_and_sessions_have_distinct_capabilities(
 
 #[tokio::test]
 async fn missing_provider_fails_before_creating_a_resume_entry() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("never-created.jsonl");
-    let harness =
-        AgentHarness::builder(ModelSelection::new("missing", "model"), "Explicit prompt").build();
+    let repo = InMemorySessionRepository::new();
+    let harness = AgentHarness::builder(ModelSelection::new("missing", "model"), "Explicit prompt")
+        .session_repository(repo.clone())
+        .build();
     let result = harness
         .sessions()
-        .create_session(CreateSessionOptions::jsonl(&path))
+        .create_session(CreateSessionOptions::backend_spec(
+            repo.create_backend_spec("never-created").unwrap(),
+        ))
         .await;
     assert!(
         result
@@ -389,13 +402,12 @@ async fn missing_provider_fails_before_creating_a_resume_entry() {
             .to_string()
             .contains("provider missing is not registered")
     );
-    assert!(!path.exists());
+    assert!(repo.list().unwrap().is_empty());
     assert!(harness.sessions().sessions().is_empty());
 }
 
 #[tokio::test]
 async fn explicit_tool_selection_and_later_changes_survive_reload() {
-    let directory = tempfile::tempdir().unwrap();
     let harness = AgentHarness::builder(ModelSelection::new("scripted", "test"), PROMPT)
         .plugin_factory(|| OrdersPlugin {
             generation: 1,
@@ -406,9 +418,7 @@ async fn explicit_tool_selection_and_later_changes_survive_reload() {
         .build();
     let session = harness
         .sessions()
-        .create_session(CreateSessionOptions::jsonl(
-            directory.path().join("empty.jsonl"),
-        ))
+        .create_session(CreateSessionOptions::ephemeral())
         .await
         .unwrap();
     assert!(session.current().snapshot().agent.active_tools.is_empty());
@@ -428,10 +438,11 @@ async fn explicit_tool_selection_and_later_changes_survive_reload() {
 
 #[tokio::test]
 async fn initial_model_options_apply_before_the_first_request_and_reload_keeps_live_selection() {
-    let directory = tempfile::tempdir().unwrap();
+    let repo = InMemorySessionRepository::new();
     let providers = Arc::new(Mutex::new(Vec::new()));
     let recorded = Arc::clone(&providers);
     let harness = AgentHarness::builder(ModelSelection::new("scripted", "fallback"), PROMPT)
+        .session_repository(repo.clone())
         .session_options(AgentSessionOptions::default().initial_model(
             pi_session::InitialModelRequest::default().requested("scripted", "requested"),
         ))
@@ -441,17 +452,19 @@ async fn initial_model_options_apply_before_the_first_request_and_reload_keeps_l
             plugin
         })
         .build();
-    let path = directory.path().join("requested.jsonl");
     let session = harness
         .sessions()
-        .create_session(CreateSessionOptions::jsonl(&path))
+        .create_session(CreateSessionOptions::backend_spec(
+            repo.create_backend_spec("requested").unwrap(),
+        ))
         .await
         .unwrap();
     assert_eq!(
         session.current().snapshot().agent.model_id.as_str(),
         "requested"
     );
-    assert!(!path.exists());
+    assert!(!session.current().history().is_materialized());
+    assert!(repo.open("requested").is_err());
     session.current().prompt("first turn").await.unwrap();
     assert_eq!(
         providers.lock().unwrap()[0].requests()[0].model.as_str(),

@@ -830,12 +830,7 @@ mod tests {
 
     #[test]
     fn session_entry_wire_keeps_v3_tree_identity_and_iso_timestamp() {
-        let directory = tempfile::tempdir().unwrap();
-        let log = SessionStore::create(
-            directory.path().join("session.jsonl"),
-            SessionHeader::new("session"),
-        )
-        .unwrap();
+        let log = SessionStore::ephemeral(SessionHeader::new("session")).unwrap();
         let message: AgentMessage = serde_json::from_value(json!({
             "role": "user",
             "content": [{"type": "text", "text": "hello"}],

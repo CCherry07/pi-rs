@@ -27,8 +27,9 @@ pub use supervisor::{
 };
 
 pub use auth::{
-    McpClientAuth, McpOAuthCredentialStore, McpOAuthError, McpOAuthRedirect, McpOAuthSignIn,
-    McpOAuthTokens, McpProviderTokenResolver,
+    FileMcpCredentialRepository, InMemoryMcpCredentialRepository, McpClientAuth,
+    McpCredentialRepository, McpCredentialTransaction, McpOAuthCredentialStore, McpOAuthError,
+    McpOAuthRedirect, McpOAuthSignIn, McpOAuthTokens, McpProviderTokenResolver,
 };
 pub use client::{
     McpAuthorizationRequired, McpError, McpOAuthClientRegistration, McpOAuthConfig,

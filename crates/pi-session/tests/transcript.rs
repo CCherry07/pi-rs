@@ -3,8 +3,9 @@ use std::sync::Arc;
 use pi_core::{CustomMessageContent, Message, Usage, UserMessage};
 use pi_session::{
     ActiveToolsEntry, AgentMessage, CompactionEntry, CustomMessageEntry, ForkOptions, ForkPosition,
-    ISOLATED_CONTEXT_TYPE, MAIN_LANE, SessionContextBuildOptions, SessionEntry, SessionHeader,
-    SessionStore, aggregate_document_usage,
+    ISOLATED_CONTEXT_TYPE, InMemorySessionRepository, MAIN_LANE, SessionContextBuildOptions,
+    SessionEntry, SessionHeader, SessionRepository, SessionStore, aggregate_document_usage,
+    decode_jsonl_bytes, decode_jsonl_transcript_bytes,
 };
 use serde_json::{Value, json};
 
@@ -12,9 +13,12 @@ fn raw_json(value: Value) -> Arc<serde_json::value::RawValue> {
     Arc::from(serde_json::value::to_raw_value(&value).unwrap())
 }
 
-fn assert_projection_matches(path: &std::path::Path) {
-    let full = SessionStore::read(path).unwrap();
-    let transcript = SessionStore::read_transcript(path).unwrap();
+fn assert_projection_matches_bytes(bytes: &[u8]) {
+    let raw: Arc<[u8]> = Arc::from(bytes);
+    let full = decode_jsonl_bytes(Arc::clone(&raw))
+        .unwrap()
+        .into_document();
+    let transcript = decode_jsonl_transcript_bytes(raw).unwrap();
     assert_eq!(transcript.header, full.header);
     assert_eq!(transcript.name, full.name);
     assert_eq!(transcript.context, full.context().unwrap());
@@ -33,44 +37,50 @@ fn assert_projection_matches(path: &std::path::Path) {
     );
 }
 
+fn assert_projection_matches(store: &SessionStore) {
+    let encoded = store.encode_jsonl().unwrap();
+    assert_projection_matches_bytes(encoded.as_bytes());
+}
+
 #[test]
 fn initial_tools_preserve_absence_empty_and_selection_across_projection_and_fork() {
-    let dir = tempfile::tempdir().unwrap();
+    let repo = InMemorySessionRepository::new();
     for (name, initial) in [
         ("old-v4", None),
         ("empty", Some(vec![])),
         ("restricted", Some(vec!["read".to_string()])),
     ] {
-        let path = dir.path().join(format!("{name}.jsonl"));
         let mut header = SessionHeader::new(name);
         if let Some(tools) = &initial {
             header.metadata = Some(raw_json(json!({
                 "pi-rs.initialToolSelection": {"schemaVersion": 1, "activeToolNames": tools}
             })));
         }
-        let store = SessionStore::create(&path, header).unwrap();
+        let store = repo.create_store(header).unwrap();
         let root = store
             .append_message(Message::User(UserMessage::text("hello", 1)))
             .unwrap();
-        let original = std::fs::read(&path).unwrap();
+        let original = store.encode_jsonl().unwrap();
+        let original_bytes: Arc<[u8]> = Arc::from(original.as_bytes());
         assert_eq!(store.context().unwrap().active_tool_names, initial);
         assert_eq!(
-            SessionStore::read_transcript(&path)
+            decode_jsonl_transcript_bytes(Arc::clone(&original_bytes))
                 .unwrap()
                 .context
                 .active_tool_names,
             initial
         );
         assert_eq!(
-            SessionStore::read(&path)
+            decode_jsonl_bytes(original_bytes)
                 .unwrap()
+                .into_document()
                 .context()
                 .unwrap()
                 .active_tool_names,
             initial
         );
         assert_eq!(
-            std::fs::read(&path).unwrap(),
+            store.encode_jsonl().unwrap(),
             original,
             "read never upgrades old journals"
         );
@@ -82,7 +92,7 @@ fn initial_tools_preserve_absence_empty_and_selection_across_projection_and_fork
                 }))
                 .unwrap();
             assert_eq!(store.context().unwrap().active_tool_names, Some(tools));
-            assert_projection_matches(&path);
+            assert_projection_matches(&store);
         }
         assert_eq!(
             store
@@ -110,13 +120,8 @@ fn initial_tools_preserve_absence_empty_and_selection_across_projection_and_fork
             ),
             ("tree", ForkOptions::Tree, Some(vec![])),
         ] {
-            let fork_path = dir.path().join(format!("{name}-{kind}.jsonl"));
             let fork = store
-                .fork(
-                    &fork_path,
-                    SessionHeader::new(format!("{name}-{kind}")),
-                    &options,
-                )
+                .fork(SessionHeader::new(format!("{name}-{kind}")), &options)
                 .unwrap();
             assert_eq!(fork.context().unwrap().active_tool_names, expected);
             assert_eq!(
@@ -125,14 +130,13 @@ fn initial_tools_preserve_absence_empty_and_selection_across_projection_and_fork
                     .active_tool_names,
                 initial
             );
-            assert_projection_matches(&fork_path);
+            assert_projection_matches(&fork);
         }
     }
 }
 
 #[test]
 fn malformed_initial_tool_metadata_is_rejected_without_rewriting_the_journal() {
-    let dir = tempfile::tempdir().unwrap();
     for (index, value) in [
         json!(null),
         json!({"schemaVersion": 2, "activeToolNames": []}),
@@ -143,22 +147,19 @@ fn malformed_initial_tool_metadata_is_rejected_without_rewriting_the_journal() {
     .into_iter()
     .enumerate()
     {
-        let path = dir.path().join(format!("invalid-{index}.jsonl"));
         let mut header = SessionHeader::new(format!("invalid-{index}"));
         header.metadata = Some(raw_json(json!({"pi-rs.initialToolSelection": value})));
         let bytes = format!("{}\n", serde_json::to_string(&header).unwrap());
-        std::fs::write(&path, &bytes).unwrap();
-        assert!(SessionStore::open_handle(&path).is_err());
-        assert!(SessionStore::read_transcript(&path).is_err());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes);
+        let raw: Arc<[u8]> = Arc::from(bytes.as_bytes());
+        assert!(SessionStore::ephemeral(header).is_err());
+        assert!(decode_jsonl_bytes(Arc::clone(&raw)).is_err());
+        assert!(decode_jsonl_transcript_bytes(raw).is_err());
     }
 }
 
 #[test]
 fn transcript_omits_opaque_state_but_preserves_displayed_messages_and_wire_extensions() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("session.jsonl");
-    let store = SessionStore::create(&path, SessionHeader::new("test")).unwrap();
+    let store = SessionStore::ephemeral(SessionHeader::new("test")).unwrap();
     let opaque = json!({"instructions": "large state ".repeat(100_000)});
     store
         .append_custom_entry("extension.state", Some(raw_json(opaque.clone())))
@@ -180,10 +181,11 @@ fn transcript_omits_opaque_state_but_preserves_displayed_messages_and_wire_exten
         }))
         .unwrap();
     store.set_name(Some("saved name".into())).unwrap();
-    let before = std::fs::read(&path).unwrap();
+    let before = store.encode_jsonl().unwrap();
 
-    assert_projection_matches(&path);
-    let transcript = SessionStore::read_transcript(&path).unwrap();
+    assert_projection_matches(&store);
+    let raw: Arc<[u8]> = Arc::from(before.as_bytes());
+    let transcript = decode_jsonl_transcript_bytes(Arc::clone(&raw)).unwrap();
     assert!(
         matches!(transcript.branch[0].entry.as_ref(), SessionEntry::Custom(entry) if entry.data.is_none())
     );
@@ -192,8 +194,8 @@ fn transcript_omits_opaque_state_but_preserves_displayed_messages_and_wire_exten
         wire
     );
     assert_eq!(transcript.context.runtime_messages().len(), 2);
-    assert_eq!(std::fs::read(&path).unwrap(), before);
-    let full = SessionStore::read(&path).unwrap();
+    assert_eq!(store.encode_jsonl().unwrap(), before);
+    let full = decode_jsonl_bytes(raw).unwrap().into_document();
     assert!(
         matches!(full.entries[0].entry.as_ref(), SessionEntry::Custom(entry) if entry.data.as_ref().is_some_and(|data| serde_json::from_str::<Value>(data.get()).unwrap() == opaque))
     );
@@ -201,9 +203,7 @@ fn transcript_omits_opaque_state_but_preserves_displayed_messages_and_wire_exten
 
 #[test]
 fn transcript_preserves_branch_compaction_and_native_inherited_context() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("session.jsonl");
-    let store = SessionStore::create(&path, SessionHeader::new("test")).unwrap();
+    let store = SessionStore::ephemeral(SessionHeader::new("test")).unwrap();
     let seed = store.append_custom_entry(ISOLATED_CONTEXT_TYPE, Some(raw_json(json!({
         "parentSessionId": "parent", "messages": [{"role": "user", "content": "inherited", "timestamp": 1}]
     })))).unwrap();
@@ -214,9 +214,9 @@ fn transcript_preserves_branch_compaction_and_native_inherited_context() {
     store
         .append_message(Message::User(UserMessage::text("selected branch", 3)))
         .unwrap();
-    assert_projection_matches(&path);
+    assert_projection_matches(&store);
     assert_eq!(
-        SessionStore::read_transcript(&path)
+        decode_jsonl_transcript_bytes(Arc::from(store.encode_jsonl().unwrap().into_bytes()))
             .unwrap()
             .context
             .runtime_messages()
@@ -270,9 +270,9 @@ fn transcript_preserves_branch_compaction_and_native_inherited_context() {
             )),
         })
         .unwrap();
-    assert_projection_matches(&path);
+    assert_projection_matches(&store);
     assert_eq!(
-        SessionStore::read_transcript(&path)
+        decode_jsonl_transcript_bytes(Arc::from(store.encode_jsonl().unwrap().into_bytes()))
             .unwrap()
             .usage
             .total_tokens,
@@ -282,8 +282,6 @@ fn transcript_preserves_branch_compaction_and_native_inherited_context() {
 
 #[test]
 fn transcript_validates_custom_entry_structure_and_ignores_only_a_torn_final_append() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("session.jsonl");
     let header = serde_json::to_string(&SessionHeader::new("test")).unwrap();
     // Sorted keys also exercise alternate field ordering in the fast reader.
     let valid = json!({"kind": "entry", "type": "custom", "customType": "extension.state",
@@ -303,30 +301,26 @@ fn transcript_validates_custom_entry_structure_and_ignores_only_a_torn_final_app
             .unwrap()
             .extend(change.as_object().unwrap().clone());
         let bytes = format!("{header}\n{invalid}\n");
-        std::fs::write(&path, &bytes).unwrap();
-        assert!(SessionStore::read(&path).is_err(), "{change}");
-        assert!(SessionStore::read_transcript(&path).is_err(), "{change}");
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes);
+        let raw: Arc<[u8]> = Arc::from(bytes.into_bytes());
+        assert!(decode_jsonl_bytes(Arc::clone(&raw)).is_err(), "{change}");
+        assert!(decode_jsonl_transcript_bytes(raw).is_err(), "{change}");
     }
     for tail in ["", "\n", "\n{\"kind\":\"entry\",\"data\":{"] {
         let bytes = format!("{header}\n{valid}{tail}");
-        std::fs::write(&path, &bytes).unwrap();
-        assert_projection_matches(&path);
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes);
+        assert_projection_matches_bytes(bytes.as_bytes());
     }
     let duplicate = format!("{header}\n{valid}\n{valid}\n");
-    std::fs::write(&path, duplicate).unwrap();
-    assert!(SessionStore::read_transcript(&path).is_err());
+    assert!(decode_jsonl_transcript_bytes(Arc::from(duplicate.into_bytes())).is_err());
     let invalid_middle = format!("{header}\n{{\"data\":{{\n{valid}\n");
-    std::fs::write(&path, invalid_middle).unwrap();
-    assert!(SessionStore::read_transcript(&path).is_err());
+    assert!(decode_jsonl_transcript_bytes(Arc::from(invalid_middle.into_bytes())).is_err());
 }
 
 #[test]
 fn transcript_preserves_context_edits_and_configuration_across_parallel_replay() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("session.jsonl");
-    let store = SessionStore::create_deferred(&path, SessionHeader::new("test")).unwrap();
+    let repo = InMemorySessionRepository::new();
+    let spec = repo.create_backend_spec("test").unwrap();
+    let store =
+        SessionStore::with_backend(SessionHeader::new("test"), spec.build().unwrap()).unwrap();
     let target = store
         .append_message(Message::User(UserMessage::text("original", 1)))
         .unwrap();
@@ -367,8 +361,10 @@ fn transcript_preserves_context_edits_and_configuration_across_parallel_replay()
         ))
         .unwrap();
     store.materialize().unwrap();
-    assert_projection_matches(&path);
-    let transcript = SessionStore::read_transcript(&path).unwrap();
+    assert_projection_matches(&store);
+    let transcript =
+        decode_jsonl_transcript_bytes(Arc::from(store.encode_jsonl().unwrap().into_bytes()))
+            .unwrap();
     assert!(
         transcript
             .branch

@@ -20,8 +20,8 @@ use pi_plugin::{
 use pi_plugin_mcp::{McpLibrary, WeakMcpSupervisor};
 use pi_runtime::PiRuntime;
 use pi_session::{
-    AgentSessionOptions, CreateSessionOptions, MultiSessionManager, PreparedSessionGeneration,
-    SessionError, SessionGenerationRequest,
+    AgentSessionOptions, MultiSessionManager, PreparedSessionGeneration, SessionError,
+    SessionGenerationRequest,
 };
 use pi_test_support::{ScriptedProvider, ScriptedTurn};
 use serde_json::{Value, json};
@@ -391,7 +391,7 @@ async fn real_notification_refresh_publishes_once_at_first_observed_next_idle() 
     let session = manager
         .create_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                CreateSessionOptions::jsonl(agent.join("notification.jsonl")),
+                pi_coding::jsonl_session_options(agent.join("notification.jsonl")),
                 &project,
             )
             .unwrap(),

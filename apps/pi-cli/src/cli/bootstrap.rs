@@ -1,7 +1,8 @@
 use std::path::PathBuf;
 
 use pi_js_package_manager::PackageManager as JsPackageManager;
-use pi_session::{ExactSessionIdResolution, JsonlSessionRepo, SessionStore};
+use pi_session::SessionStore;
+use pi_session_jsonl::{ExactSessionIdResolution, JsonlSessionRepo};
 use pi_settings::SettingsManager;
 
 use super::Cli;
@@ -195,8 +196,8 @@ pub(crate) fn prepare_session_launch(
     }
     let session_exists = !cli.acp && !cli.no_session && config.session_path.exists();
     let resumed_store = if session_exists {
-        let store =
-            SessionStore::open_handle(&config.session_path).map_err(|error| error.to_string())?;
+        let store = pi_session_jsonl::open_jsonl_handle(&config.session_path)
+            .map_err(|error| error.to_string())?;
         use pi_coding::SessionHeaderWorkspaceExt;
         let header = store.header();
         let resumed_cwd = header
@@ -375,7 +376,7 @@ mod tests {
             agent_dir.to_str().unwrap(),
         ]);
         let mut config = resolve_app_config(&parsed).unwrap();
-        let target = pi_session::JsonlSessionRepo::new(agent_dir.join("sessions"))
+        let target = pi_session_jsonl::JsonlSessionRepo::new(agent_dir.join("sessions"))
             .allocate_new(&config.cwd)
             .unwrap();
 

@@ -8,7 +8,7 @@ use pi_core::{
 };
 use pi_session::{
     AgentMessage, EntryOrder, LaneRecordEntry, MAIN_LANE, NewLaneRecord, OperationIntent,
-    OperationOutcome, RecordQuery, SessionEntry, SessionHeader, SessionMutation, SessionStore,
+    OperationOutcome, RecordQuery, SessionEntry, SessionHeader, SessionMutation,
 };
 use pi_test_support::raw_json_value;
 use tempfile::TempDir;
@@ -81,7 +81,8 @@ impl SessionFixture {
     fn create(name: &str, turns: usize, payload_bytes: usize) -> BenchResult<Self> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join(format!("{name}.jsonl"));
-        let log = SessionStore::create(&path, SessionHeader::new(format!("bench-{name}")))?;
+        let log =
+            pi_session_jsonl::create_jsonl(&path, SessionHeader::new(format!("bench-{name}")))?;
         let payload = "x".repeat(payload_bytes);
         let mut entries = Vec::with_capacity(turns * 3);
         for turn in 0..turns {
@@ -148,8 +149,10 @@ impl SessionFixture {
     fn create_mixed(name: &str, turns: usize, payload_bytes: usize) -> BenchResult<Self> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join(format!("{name}.jsonl"));
-        let log =
-            SessionStore::create_deferred(&path, SessionHeader::new(format!("bench-{name}")))?;
+        let log = pi_session_jsonl::create_deferred_jsonl(
+            &path,
+            SessionHeader::new(format!("bench-{name}")),
+        )?;
         let payload = "x".repeat(payload_bytes);
         for turn in 0..turns {
             let source_leaf_id = log.leaf_id();
@@ -239,7 +242,8 @@ impl SessionFixture {
     }
 
     fn verify(&self) -> Result<(), String> {
-        let (_, document) = SessionStore::open(&self.path).map_err(|error| error.to_string())?;
+        let (_, document) =
+            pi_session_jsonl::open_jsonl(&self.path).map_err(|error| error.to_string())?;
         let branch = document.branch().map_err(|error| error.to_string())?;
         if branch.len() != self.expected_entries {
             return Err(format!(
@@ -289,8 +293,8 @@ impl SessionFixture {
             fixture_identity.clone(),
             parameters.clone(),
             || {
-                let log =
-                    SessionStore::open_handle(&self.path).map_err(|error| error.to_string())?;
+                let log = pi_session_jsonl::open_jsonl_handle(&self.path)
+                    .map_err(|error| error.to_string())?;
                 black_box(log);
                 Ok::<(), String>(())
             },
@@ -314,7 +318,8 @@ impl SessionFixture {
             },
         )?);
 
-        let log = SessionStore::open_handle(&self.path).map_err(|error| error.to_string())?;
+        let log =
+            pi_session_jsonl::open_jsonl_handle(&self.path).map_err(|error| error.to_string())?;
         self.measure_settled_recovery_scan(
             report,
             config,
@@ -419,7 +424,8 @@ impl SessionFixture {
             "session-recovery:v1:{}:{}:{}",
             self.expected_entries, self.expected_records, self.file_bytes
         ));
-        let log = SessionStore::open_handle(&self.path).map_err(|error| error.to_string())?;
+        let log =
+            pi_session_jsonl::open_jsonl_handle(&self.path).map_err(|error| error.to_string())?;
         report.push(measure(
             name,
             config,

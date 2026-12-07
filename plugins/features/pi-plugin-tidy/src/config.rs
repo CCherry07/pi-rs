@@ -399,7 +399,7 @@ impl TidyConfigPatch {
 
     /// Encodes only modified fields as a sparse JSON merge patch for the `"tidy"` namespace.
     ///
-    /// [`TidySurfaceStyle::FollowStyle`] emits `Value::Null` so `PluginSettingsStore::patch_namespace`
+    /// [`TidySurfaceStyle::FollowStyle`] emits `Value::Null` so [`crate::TidySettingsStore`]
     /// deletes the explicit override and falls back to `tidy.style`.
     pub fn to_json_patch(&self) -> serde_json::Value {
         use serde_json::{Map, Value};
@@ -543,7 +543,7 @@ impl TidyConfigPatch {
 }
 
 impl TidyConfig {
-    /// Decodes the `"tidy"` namespace JSON value from [`pi_plugin::PluginSettingsStore`].
+    /// Decodes the tidy JSON settings object from [`crate::TidySettingsStore`].
     ///
     /// When the namespace is absent (or `enabled` is unset), `enabled` defaults to `false` so
     /// stock Pi presentation remains the clean default until opted in via `tidy.enabled = true`

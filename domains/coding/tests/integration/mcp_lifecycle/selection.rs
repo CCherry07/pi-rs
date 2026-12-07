@@ -21,7 +21,7 @@ fn pending_entry(fixture: &ProductFixture) -> Value {
 
 fn saved(fixture: &ProductFixture, file: &str) -> PathBuf {
     let path = fixture.agent.join(file);
-    let store = SessionStore::create(
+    let store = pi_coding::session_jsonl::create_jsonl(
         &path,
         pi_coding::SessionHeaderWorkspaceExt::with_cwd(SessionHeader::new(file), &fixture.project)
             .unwrap(),
@@ -168,7 +168,7 @@ async fn historical_branch_intent_is_available_without_selecting_it_on_current_b
     let fixture = ProductFixture::new(false).await;
     configure(&fixture, Some(pending_entry(&fixture)));
     let path = saved(&fixture, "branch-selection.jsonl");
-    let store = SessionStore::open_handle(&path).unwrap();
+    let store = pi_coding::session_jsonl::open_jsonl_handle(&path).unwrap();
     let selected_entry = store
         .append(SessionEntry::ActiveToolsChange(ActiveToolsEntry {
             active_tool_names: vec![SLOW_TOOL.into()],

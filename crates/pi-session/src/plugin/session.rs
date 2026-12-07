@@ -77,15 +77,12 @@ impl SessionContextAccess for PiPluginContext {
                     })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let path = session.store().path();
+        let path = session.store().session_file();
         let directory = path
-            .parent()
+            .and_then(std::path::Path::parent)
             .unwrap_or_else(|| std::path::Path::new(""))
             .to_path_buf();
-        let file = session
-            .store()
-            .is_materialized()
-            .then(|| path.to_path_buf());
+        let file = session.store().materialized_file_path();
         let raw_header = value(&document.header)?;
 
         Ok(SessionSnapshot::new(
@@ -154,8 +151,8 @@ impl SessionContextAccess for PiPluginContext {
         Ok(self
             .session()?
             .store()
-            .path()
-            .parent()
+            .session_file()
+            .and_then(std::path::Path::parent)
             .unwrap_or_else(|| std::path::Path::new(""))
             .to_path_buf())
     }
@@ -170,7 +167,13 @@ impl SessionContextAccess for PiPluginContext {
     }
 
     fn session_path(&self) -> Result<PathBuf, PluginContextError> {
-        Ok(self.session()?.store().path().to_path_buf())
+        let session = self.session()?;
+        let store = session.store();
+        Ok(store
+            .session_file()
+            .map(std::path::Path::to_path_buf)
+            .or_else(|| store.storage_key().map(PathBuf::from))
+            .unwrap_or_default())
     }
 
     fn session_leaf_id(&self) -> Result<Option<String>, PluginContextError> {
@@ -521,16 +524,8 @@ impl SessionContextAccess for PiPluginContext {
         expected_session_id: String,
     ) -> Result<IsolatedSessionId, PluginContextError> {
         let pi_session = self.wait_for_pi_session().await?;
-        let (_, document) = crate::SessionStore::open(&path)
-            .map_err(|error| PluginContextError::Failed(error.to_string()))?;
-        if document.header.id != expected_session_id {
-            return Err(PluginContextError::Failed(format!(
-                "restored child id {:?} does not match checkpoint {:?}",
-                document.header.id, expected_session_id
-            )));
-        }
         pi_session
-            .restore_isolated_session(&path)
+            .restore_isolated_session_with_id(&path, Some(&expected_session_id))
             .await
             .map_err(context_failed)
     }

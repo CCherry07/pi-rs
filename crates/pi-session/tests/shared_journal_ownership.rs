@@ -9,7 +9,8 @@ use pi_session::{
     LogItem, MAIN_LANE, NewLaneRecord, OperationIntent, ProvisionedEntry, QueueKind,
     RecordLogCorruptionReason, RecordLogSlice, RecordQuery, SessionContextBuildOptions,
     SessionEntry, SessionHeader, SessionMutation, SessionRecord, SessionStore, SharedSessionEntry,
-    SystemMessageSnapshot, ToolReplay, project_session_entries, validate_record_log,
+    SystemMessageSnapshot, ToolReplay, decode_jsonl_bytes, project_session_entries,
+    validate_record_log,
 };
 use pi_test_support::ScriptedProviderPlugin;
 use serde_json::{Map, Value, json};
@@ -40,17 +41,18 @@ fn deep_raw_object(depth: usize) -> Arc<serde_json::value::RawValue> {
 
 #[test]
 fn replay_preserves_deep_header_metadata_and_main_lane_custom_data() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("deep-open-json.jsonl");
     let deep = deep_raw_object(10_000);
     let mut header = SessionHeader::new("deep-open-json");
     header.metadata = Some(Arc::clone(&deep));
-    let store = SessionStore::create(&path, header).unwrap();
+    let store = SessionStore::ephemeral(header).unwrap();
     store
         .append_custom_entry("deep", Some(Arc::clone(&deep)))
         .unwrap();
 
-    let replayed = SessionStore::read(&path).unwrap();
+    let encoded = store.encode_jsonl().unwrap();
+    let replayed = decode_jsonl_bytes(Arc::from(encoded.into_bytes()))
+        .unwrap()
+        .into_document();
     assert_eq!(replayed.header.metadata.unwrap().get(), deep.get());
     let entry = replayed
         .entries
@@ -75,8 +77,7 @@ fn custom_entry(custom_type: &str, data: Value) -> SharedSessionEntry {
     }))
 }
 
-async fn in_memory_session() -> (tempfile::TempDir, Arc<AgentSession>) {
-    let directory = tempfile::tempdir().unwrap();
+async fn in_memory_session() -> Arc<AgentSession> {
     let runtime = PiRuntime::builder()
         .provider(ScriptedProviderPlugin::scripted([]))
         .agent_options(AgentOptions {
@@ -86,19 +87,14 @@ async fn in_memory_session() -> (tempfile::TempDir, Arc<AgentSession>) {
         })
         .build()
         .unwrap();
-    let session = AgentSession::create(
-        runtime,
-        directory.path().join("memory.jsonl"),
-        AgentSessionOptions::default(),
-    )
-    .await
-    .unwrap();
-    (directory, session)
+    AgentSession::create_ephemeral(runtime, AgentSessionOptions::default())
+        .await
+        .unwrap()
 }
 
 #[tokio::test]
 async fn append_shares_one_record_across_mutation_state_document_query_projection_and_event() {
-    let (_directory, session) = in_memory_session().await;
+    let session = in_memory_session().await;
     let mut events = session.subscribe().events;
 
     let committed = session
@@ -177,9 +173,7 @@ async fn append_shares_one_record_across_mutation_state_document_query_projectio
 
 #[test]
 fn lane_append_shares_one_record_across_mutation_state_document_and_query() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("lane.jsonl");
-    let store = SessionStore::create(&path, SessionHeader::new("lane")).unwrap();
+    let store = SessionStore::ephemeral(SessionHeader::new("lane")).unwrap();
     let assistant = AgentMessage::custom(raw_json(json!({
         "role": "assistant",
         "content": [{"type": "toolCall", "id": "call-1", "name": "deep", "arguments": {}}],
@@ -253,7 +247,10 @@ fn lane_append_shares_one_record_across_mutation_state_document_and_query() {
         .unwrap();
     assert!(Arc::ptr_eq(&committed, &from_query));
 
-    let replayed = SessionStore::read(&path).unwrap();
+    let encoded = store.encode_jsonl().unwrap();
+    let replayed = decode_jsonl_bytes(Arc::from(encoded.into_bytes()))
+        .unwrap()
+        .into_document();
     let replayed_run = replayed
         .records
         .iter()
@@ -288,12 +285,7 @@ fn lane_append_shares_one_record_across_mutation_state_document_and_query() {
 
 #[test]
 fn fork_renumbers_envelopes_but_shares_ordinary_entries() {
-    let directory = tempfile::tempdir().unwrap();
-    let source = SessionStore::create(
-        directory.path().join("source.jsonl"),
-        SessionHeader::new("source"),
-    )
-    .unwrap();
+    let source = SessionStore::ephemeral(SessionHeader::new("source")).unwrap();
     source
         .append_entry(
             ProvisionedEntry {
@@ -321,11 +313,7 @@ fn fork_renumbers_envelopes_but_shares_ordinary_entries() {
     let source_entries = source.branch_entries().unwrap();
 
     let fork = source
-        .fork(
-            directory.path().join("fork.jsonl"),
-            SessionHeader::new("fork"),
-            &ForkOptions::Tree,
-        )
+        .fork(SessionHeader::new("fork"), &ForkOptions::Tree)
         .unwrap();
     let fork_entries = fork.branch_entries().unwrap();
     assert_eq!(fork_entries.len(), source_entries.len());
@@ -338,17 +326,17 @@ fn fork_renumbers_envelopes_but_shares_ordinary_entries() {
 
 #[test]
 fn fork_detaches_replay_backing_without_mutating_the_source() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("source.jsonl");
-    let store = SessionStore::create(&path, SessionHeader::new("source")).unwrap();
+    let store = SessionStore::ephemeral(SessionHeader::new("source")).unwrap();
     store
         .append_message(pi_core::Message::User(pi_core::UserMessage::text(
             "hello", 1,
         )))
         .unwrap();
+    let encoded = store.encode_jsonl().unwrap();
     drop(store);
 
-    let source = SessionStore::open_handle(&path).unwrap();
+    let decoded = decode_jsonl_bytes(Arc::from(encoded.into_bytes())).unwrap();
+    let source = SessionStore::from_decoded(decoded, 0.0, None).unwrap();
     let source_record = source.branch_entries().unwrap().pop().unwrap();
     let SessionEntry::Message(source_entry) = source_record.entry.as_ref() else {
         panic!("expected message")
@@ -361,11 +349,7 @@ fn fork_detaches_replay_backing_without_mutating_the_source() {
     );
 
     let fork = source
-        .fork(
-            directory.path().join("fork.jsonl"),
-            SessionHeader::new("fork"),
-            &ForkOptions::Tree,
-        )
+        .fork(SessionHeader::new("fork"), &ForkOptions::Tree)
         .unwrap();
     let fork_record = fork.branch_entries().unwrap().pop().unwrap();
     let SessionEntry::Message(fork_entry) = fork_record.entry.as_ref() else {
@@ -391,12 +375,7 @@ fn fork_detaches_replay_backing_without_mutating_the_source() {
 
 #[test]
 fn queued_compaction_timestamp_binding_keeps_the_draft_immutable() {
-    let directory = tempfile::tempdir().unwrap();
-    let store = SessionStore::create(
-        directory.path().join("compaction.jsonl"),
-        SessionHeader::new("compaction"),
-    )
-    .unwrap();
+    let store = SessionStore::ephemeral(SessionHeader::new("compaction")).unwrap();
     let snapshot = SystemMessageSnapshot::new(
         AgentMessage::custom(raw_json(
             json!({"role":"system", "content":"system", "timestamp":7}),

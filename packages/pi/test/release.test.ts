@@ -99,6 +99,7 @@ test("release builds discover every crate inheriting the workspace version", () 
       "pi-plugin-workspace",
       "pi-provider-catalog",
       "pi-rpc",
+      "pi-session-jsonl",
       "pi-settings",
     ]),
   );

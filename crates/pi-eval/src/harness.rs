@@ -159,7 +159,7 @@ impl EvalRunner {
             let session = target
                 .manager
                 .create_session(
-                    pi_session::CreateSessionOptions::jsonl(&session_path)
+                    pi_session::CreateSessionOptions::ephemeral()
                         .wire_field("cwd", &workspace)
                         .map_err(|error| EvalError::Runtime(error.to_string()))?
                         .metadata_entry("eval.workspace", &workspace)
@@ -300,26 +300,30 @@ impl EvalRunner {
                 .collect::<Vec<_>>();
             let passed = execution_outcome == EvalExecutionOutcome::Completed
                 && grades.iter().all(|grade| !grade.required || grade.passed);
-            Ok(EvalRun {
-                schema_version: EVAL_RUN_SCHEMA_VERSION,
-                run_id: uuid::Uuid::now_v7().to_string(),
-                case_id: case.id.clone(),
-                variant: variant.name,
-                provider: target.provider,
-                model: target.model,
-                repetition,
-                started_at_ms,
-                duration_ms: 0,
-                execution_outcome,
-                passed,
-                observation,
-                grades,
-                artifacts: Vec::new(),
-            })
+            let session_jsonl = current.history().encode_jsonl().ok();
+            Ok((
+                EvalRun {
+                    schema_version: EVAL_RUN_SCHEMA_VERSION,
+                    run_id: uuid::Uuid::now_v7().to_string(),
+                    case_id: case.id.clone(),
+                    variant: variant.name,
+                    provider: target.provider,
+                    model: target.model,
+                    repetition,
+                    started_at_ms,
+                    duration_ms: 0,
+                    execution_outcome,
+                    passed,
+                    observation,
+                    grades,
+                    artifacts: Vec::new(),
+                },
+                session_jsonl,
+            ))
         }
         .await;
         let (_temporary, shutdown) = cleanup.finish().await?;
-        let mut run = match (result, shutdown) {
+        let (mut run, session_jsonl) = match (result, shutdown) {
             (Ok(run), Ok(())) => run,
             (Err(error), Ok(())) => return Err(error),
             (Ok(_), Err(error)) => {
@@ -334,7 +338,6 @@ impl EvalRunner {
             }
         };
         run.duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let session_jsonl = std::fs::read_to_string(&session_path).ok();
         self.artifacts
             .persist_run(&mut run, session_jsonl.as_deref())?;
         Ok(run)
@@ -693,15 +696,12 @@ mod tests {
             }
         }
 
-        let directory = tempfile::tempdir().unwrap();
         let harness = AgentHarness::builder(ModelSelection::new("scripted", "test"), "test")
             .provider_factory(|| pi_test_support::ScriptedProviderPlugin::scripted([]))
             .build();
         let session = harness
             .sessions()
-            .create_session(pi_session::CreateSessionOptions::jsonl(
-                directory.path().join("session.jsonl"),
-            ))
+            .create_session(pi_session::CreateSessionOptions::ephemeral())
             .await
             .unwrap();
         let cleaned = Arc::new(AtomicBool::new(false));

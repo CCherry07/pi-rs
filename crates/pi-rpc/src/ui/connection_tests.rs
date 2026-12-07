@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -67,16 +67,11 @@ impl Plugin for StartupBurst {
     }
 }
 
-async fn managed(
-    cwd: &Path,
-    bridge: Arc<RpcUiBridge>,
-    burst: usize,
-) -> (MultiSessionManager, PiSession) {
-    managed_with_turns(cwd, bridge, burst, vec![], None).await
+async fn managed(bridge: Arc<RpcUiBridge>, burst: usize) -> (MultiSessionManager, PiSession) {
+    managed_with_turns(bridge, burst, vec![], None).await
 }
 
 async fn managed_with_turns(
-    cwd: &Path,
     bridge: Arc<RpcUiBridge>,
     burst: usize,
     turns: Vec<ScriptedTurn>,
@@ -111,7 +106,7 @@ async fn managed_with_turns(
             )
         }
     });
-    let options = CreateSessionOptions::jsonl(cwd.join("memory.jsonl")).without_persistence();
+    let options = CreateSessionOptions::ephemeral();
     let session = manager.create_session(options).await.unwrap();
     (manager, session)
 }
@@ -142,7 +137,6 @@ async fn startup_hook_failure_is_published_once_before_later_hooks_continue() {
             Err(PluginError::Failure("fixture failure".into()))
         }
     }
-    let directory = tempfile::tempdir().unwrap();
     let (connection, _input, mut output) = connection(4096);
     let bridge = connection.ui_bridge();
     let manager = MultiSessionManager::new(move |_request: SessionGenerationRequest| {
@@ -173,9 +167,7 @@ async fn startup_hook_failure_is_published_once_before_later_hooks_continue() {
         }
     });
     let session = manager
-        .create_session(CreateSessionOptions::jsonl(
-            directory.path().join("memory.jsonl"),
-        ))
+        .create_session(CreateSessionOptions::ephemeral())
         .await
         .unwrap();
     let error = record(&mut output).await;
@@ -207,16 +199,9 @@ async fn prompt_preflight_response_precedes_agent_events_and_is_not_repeated_on_
         ScriptedTurn::Text("done".into()),
         ScriptedTurn::Error("fixture failure".into()),
     ] {
-        let directory = tempfile::tempdir().unwrap();
         let (connection, mut input, mut output) = connection(1);
-        let (manager, session) = managed_with_turns(
-            directory.path(),
-            connection.ui_bridge(),
-            0,
-            vec![turn],
-            None,
-        )
-        .await;
+        let (manager, session) =
+            managed_with_turns(connection.ui_bridge(), 0, vec![turn], None).await;
         let mut native = session.current().subscribe();
         let running = tokio::spawn(crate::rpc::run_connection(session, export_html, connection));
         input
@@ -282,9 +267,8 @@ async fn prompt_preflight_response_precedes_agent_events_and_is_not_repeated_on_
 
 #[tokio::test]
 async fn clear_queue_event_is_queued_before_its_response() {
-    let directory = tempfile::tempdir().unwrap();
     let (connection, mut input, mut output) = connection(32);
-    let (manager, session) = managed(directory.path(), connection.ui_bridge(), 0).await;
+    let (manager, session) = managed(connection.ui_bridge(), 0).await;
     let running = tokio::spawn(crate::rpc::run_connection(session, export_html, connection));
     input
         .write_all(b"{\"id\":\"clear\",\"type\":\"clear_queue\"}\n")
@@ -309,9 +293,8 @@ async fn clear_queue_event_is_queued_before_its_response() {
 
 #[tokio::test]
 async fn response_preserves_the_validated_request_id_lexeme() {
-    let directory = tempfile::tempdir().unwrap();
     let (connection, mut input, mut output) = connection(4096);
-    let (manager, session) = managed(directory.path(), connection.ui_bridge(), 0).await;
+    let (manager, session) = managed(connection.ui_bridge(), 0).await;
     let running = tokio::spawn(crate::rpc::run_connection(session, export_html, connection));
     input
         .write_all(b"{\"id\":1e+02,\"type\":\"get_state\"}\n")
@@ -338,10 +321,8 @@ async fn response_preserves_the_validated_request_id_lexeme() {
 
 #[tokio::test]
 async fn queue_retiming_without_a_wire_frame_still_acknowledges_abort_and_prompt_fences() {
-    let directory = tempfile::tempdir().unwrap();
     let (connection, mut input, mut output) = connection(1);
     let (manager, session) = managed_with_turns(
-        directory.path(),
         connection.ui_bridge(),
         0,
         vec![
@@ -464,9 +445,8 @@ async fn queue_retiming_without_a_wire_frame_still_acknowledges_abort_and_prompt
 
 #[tokio::test]
 async fn piped_query_still_enqueues_its_response_before_eof_cancels_handlers() {
-    let directory = tempfile::tempdir().unwrap();
     let (connection, mut input, mut output) = connection(32);
-    let (manager, session) = managed(directory.path(), connection.ui_bridge(), 0).await;
+    let (manager, session) = managed(connection.ui_bridge(), 0).await;
     input
         .write_all(b"{\"id\":\"last\",\"type\":\"get_last_assistant_text\"}\n")
         .await
@@ -487,16 +467,13 @@ async fn piped_query_still_enqueues_its_response_before_eof_cancels_handlers() {
 
 #[tokio::test]
 async fn synchronous_startup_burst_precedes_connection_ready_without_lag_or_deadlock() {
-    let directory = tempfile::tempdir().unwrap();
     let (connection, mut input, mut output) = connection(1);
     // No client is reading and run_connection has not started. This exceeds the
     // old broadcast buffer and exercises the explicitly supported synchronous queue.
-    let (manager, session) = tokio::time::timeout(
-        Duration::from_secs(5),
-        managed(directory.path(), connection.ui_bridge(), 600),
-    )
-    .await
-    .unwrap();
+    let (manager, session) =
+        tokio::time::timeout(Duration::from_secs(5), managed(connection.ui_bridge(), 600))
+            .await
+            .unwrap();
     let running = tokio::spawn(crate::rpc::run_connection(session, export_html, connection));
     input
         .write_all(b"{\"id\":\"ready\",\"type\":\"get_state\"}\n")
@@ -552,17 +529,10 @@ async fn replacement_tail(cancel: bool) {
             Ok(())
         }
     }
-    let directory = tempfile::tempdir().unwrap();
     let (connection, mut input, mut output) = connection(16 * 1024);
     let queued = Arc::new(Notify::new());
-    let (manager, session) = managed_with_turns(
-        directory.path(),
-        connection.ui_bridge(),
-        1,
-        vec![],
-        Some(queued.clone()),
-    )
-    .await;
+    let (manager, session) =
+        managed_with_turns(connection.ui_bridge(), 1, vec![], Some(queued.clone())).await;
     assert_eq!(record(&mut output).await["message"], "startup:0");
     let old = session.current();
     let (entered, entering) = std::sync::mpsc::channel();
@@ -765,7 +735,6 @@ async fn pending_ui_and_agent_writer_ack_retire_together_without_losing_the_old_
             Ok(())
         }
     }
-    let directory = tempfile::tempdir().unwrap();
     let (connection, mut input, mut output) = connection(1);
     let bridge = connection.ui_bridge();
     let factory_bridge = bridge.clone();
@@ -812,8 +781,7 @@ async fn pending_ui_and_agent_writer_ack_retire_together_without_losing_the_old_
             )
         }
     });
-    let options =
-        CreateSessionOptions::jsonl(directory.path().join("memory.jsonl")).without_persistence();
+    let options = CreateSessionOptions::ephemeral();
     let session = manager.create_session(options).await.unwrap();
     let old = session.current();
     let mut native = old.subscribe();

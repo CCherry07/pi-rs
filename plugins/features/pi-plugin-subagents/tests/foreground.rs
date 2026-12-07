@@ -12,8 +12,9 @@ use pi_plugin_read::ReadPlugin;
 use pi_plugin_subagents::{SubagentLoaderOptions, SubagentRuntime, SubagentsPlugin};
 use pi_runtime::PiRuntime;
 use pi_session::{
-    AgentSessionOptions, MultiSessionManager, PiPluginContext, PluginContextBinding,
-    PreparedSessionGeneration, SessionError, SessionGenerationFactory, SessionGenerationRequest,
+    AgentSessionOptions, InMemorySessionRepository, MultiSessionManager, PiPluginContext,
+    PluginContextBinding, PreparedSessionGeneration, RepositorySessionFactory, SessionError,
+    SessionGenerationFactory, SessionGenerationRequest, SessionRepository,
 };
 use pi_test_support::{ScriptedProvider, ScriptedProviderPlugin, ScriptedTurn, raw_json_value};
 use pi_workspace::{CreateSessionOptionsWorkspaceExt, WorkspaceSpec, workspace_environment};
@@ -100,9 +101,11 @@ impl SessionGenerationFactory for TestFactory {
         .unwrap_or_else(|| WorkspaceSpec::from_cwd("/"));
         let cwd = workspace.cwd().to_path_buf();
         let depth = request
-            .session_path
-            .components()
-            .filter(|component| component.as_os_str() == "isolated")
+            .storage_key
+            .as_deref()
+            .unwrap_or_default()
+            .split('/')
+            .filter(|component| *component == "isolated")
             .count();
         let turns = if depth == 0 {
             self.root_turns.clone()
@@ -241,15 +244,18 @@ fn tool_details(result: &ToolResult) -> Value {
     serde_json::from_str(result.details.as_ref().unwrap().get()).unwrap()
 }
 
-async fn root(
+async fn root_in_repo(
+    repo: &InMemorySessionRepository,
     factory: TestFactory,
     directory: &tempfile::TempDir,
-) -> (MultiSessionManager, TestSession) {
+) -> (MultiSessionManager, TestSession, String) {
     let runtimes = Arc::clone(&factory.runtimes);
-    let manager = MultiSessionManager::new(factory);
+    let manager = MultiSessionManager::new(RepositorySessionFactory::new(repo.clone(), factory));
+    let spec = repo.create_backend_spec("parent").unwrap();
+    let storage_key = spec.storage_key().unwrap().to_string();
     let root = manager
         .create_session(
-            pi_session::CreateSessionOptions::jsonl(directory.path().join("parent.jsonl"))
+            pi_session::CreateSessionOptions::backend_spec(spec)
                 .with_cwd(directory.path())
                 .unwrap(),
         )
@@ -261,7 +267,17 @@ async fn root(
             session: root,
             runtimes,
         },
+        storage_key,
     )
+}
+
+async fn root(
+    factory: TestFactory,
+    directory: &tempfile::TempDir,
+) -> (MultiSessionManager, TestSession) {
+    let repo = InMemorySessionRepository::new();
+    let (manager, session, _) = root_in_repo(&repo, factory, directory).await;
+    (manager, session)
 }
 
 fn assert_no_desktop_widgets(root: &pi_session::PiSession) {
@@ -401,9 +417,13 @@ async fn native_commands_reject_foreign_agents_and_reload_restores_ownership() {
         .to_string();
     let other = manager
         .create_session(
-            pi_session::CreateSessionOptions::jsonl(directory.path().join("other.jsonl"))
-                .with_cwd(directory.path())
-                .unwrap(),
+            pi_session::CreateSessionOptions::backend_spec(
+                InMemorySessionRepository::new()
+                    .create_backend_spec("other")
+                    .unwrap(),
+            )
+            .with_cwd(directory.path())
+            .unwrap(),
         )
         .await
         .unwrap();
@@ -1176,8 +1196,9 @@ async fn launches_over_the_root_concurrency_limit_queue_and_start_fifo() {
 #[tokio::test]
 async fn process_restart_reattaches_completed_agent_for_a_new_turn() {
     let directory = tempfile::tempdir().unwrap();
-    let parent_path = directory.path().join("parent.jsonl");
-    let (manager, root) = root(
+    let repo = InMemorySessionRepository::new();
+    let (manager, root, parent_key) = root_in_repo(
+        &repo,
         TestFactory::new([ScriptedTurn::Text("before restart".into())]),
         &directory,
     )
@@ -1216,10 +1237,10 @@ async fn process_restart_reattaches_completed_agent_for_a_new_turn() {
     let factory = TestFactory::new([ScriptedTurn::Text("after restart".into())]);
     let providers = factory.providers.clone();
     let runtimes = Arc::clone(&factory.runtimes);
-    let manager = MultiSessionManager::new(factory);
+    let manager = MultiSessionManager::new(RepositorySessionFactory::new(repo.clone(), factory));
     let root = TestSession {
         session: manager
-            .open_session(&parent_path, Default::default())
+            .open_session(&parent_key, Default::default())
             .await
             .unwrap(),
         runtimes,
@@ -1254,8 +1275,13 @@ async fn process_restart_reattaches_completed_agent_for_a_new_turn() {
 #[tokio::test]
 async fn process_restart_interrupts_running_turn_but_replays_queued_launches_only() {
     let directory = tempfile::tempdir().unwrap();
-    let parent_path = directory.path().join("parent.jsonl");
-    let (manager, root) = root(TestFactory::new([ScriptedTurn::WaitForAbort]), &directory).await;
+    let repo = InMemorySessionRepository::new();
+    let (manager, root, parent_key) = root_in_repo(
+        &repo,
+        TestFactory::new([ScriptedTurn::WaitForAbort]),
+        &directory,
+    )
+    .await;
     root.current()
         .prompt("initialize persisted parent")
         .await
@@ -1288,10 +1314,10 @@ async fn process_restart_interrupts_running_turn_but_replays_queued_launches_onl
     let factory = TestFactory::new([ScriptedTurn::Text("recovered queued task".into())]);
     let providers = factory.providers.clone();
     let runtimes = Arc::clone(&factory.runtimes);
-    let manager = MultiSessionManager::new(factory);
+    let manager = MultiSessionManager::new(RepositorySessionFactory::new(repo.clone(), factory));
     let root = TestSession {
         session: manager
-            .open_session(&parent_path, Default::default())
+            .open_session(&parent_key, Default::default())
             .await
             .unwrap(),
         runtimes,
@@ -1374,9 +1400,11 @@ async fn followup_task_preserves_narrowed_child_skills_across_turns_and_restart(
             .unwrap_or_else(|| WorkspaceSpec::from_cwd(&self.agent_dir));
             let cwd = workspace.cwd().to_path_buf();
             let depth = request
-                .session_path
-                .components()
-                .filter(|component| component.as_os_str() == "isolated")
+                .storage_key
+                .as_deref()
+                .unwrap_or_default()
+                .split('/')
+                .filter(|component| *component == "isolated")
                 .count();
             let turns = if depth == 0 {
                 vec![ScriptedTurn::Text("parent".into())]
@@ -1492,7 +1520,9 @@ async fn followup_task_preserves_narrowed_child_skills_across_turns_and_restart(
     )
     .unwrap();
 
-    let parent_path = directory.path().join("parent.jsonl");
+    let repo = InMemorySessionRepository::new();
+    let parent_spec = repo.create_backend_spec("skill-parent").unwrap();
+    let parent_key = parent_spec.storage_key().unwrap().to_string();
     let factory = SkillTestFactory {
         subagents: SubagentRuntime::default(),
         binding: PluginContextBinding::new(),
@@ -1506,11 +1536,11 @@ async fn followup_task_preserves_narrowed_child_skills_across_turns_and_restart(
     };
     let providers = Arc::clone(&factory.providers);
     let runtimes = Arc::clone(&factory.runtimes);
-    let manager = MultiSessionManager::new(factory);
+    let manager = MultiSessionManager::new(RepositorySessionFactory::new(repo.clone(), factory));
     let root = TestSession {
         session: manager
             .create_session(
-                pi_session::CreateSessionOptions::jsonl(&parent_path)
+                pi_session::CreateSessionOptions::backend_spec(parent_spec)
                     .with_cwd(directory.path())
                     .unwrap(),
             )
@@ -1579,10 +1609,11 @@ async fn followup_task_preserves_narrowed_child_skills_across_turns_and_restart(
     };
     let restart_providers = Arc::clone(&restart_factory.providers);
     let restart_runtimes = Arc::clone(&restart_factory.runtimes);
-    let manager = MultiSessionManager::new(restart_factory);
+    let manager =
+        MultiSessionManager::new(RepositorySessionFactory::new(repo.clone(), restart_factory));
     let root = TestSession {
         session: manager
-            .open_session(&parent_path, Default::default())
+            .open_session(&parent_key, Default::default())
             .await
             .unwrap(),
         runtimes: restart_runtimes,
@@ -1686,15 +1717,18 @@ async fn v2_checkpoints_omit_repeated_profile_bodies_and_read_legacy_v1_checkpoi
 
     // Verify legacy v1 full-snapshot checkpoints remain readable across restart.
     let legacy_dir = tempfile::tempdir().unwrap();
-    let legacy_path = legacy_dir.path().join("legacy-v1.jsonl");
-    let (legacy_manager, legacy_root) = root(
+    let legacy_repo = InMemorySessionRepository::new();
+    let (legacy_manager, legacy_root, _) = root_in_repo(
+        &legacy_repo,
         TestFactory::new([ScriptedTurn::Text("unused".into())]),
         &legacy_dir,
     )
     .await;
+    let legacy_spec = legacy_repo.create_backend_spec("legacy-v1").unwrap();
+    let legacy_key = legacy_spec.storage_key().unwrap().to_string();
     let legacy_session = legacy_manager
         .create_session(
-            pi_session::CreateSessionOptions::jsonl(&legacy_path)
+            pi_session::CreateSessionOptions::backend_spec(legacy_spec)
                 .with_cwd(legacy_dir.path())
                 .unwrap(),
         )
@@ -1740,10 +1774,13 @@ async fn v2_checkpoints_omit_repeated_profile_bodies_and_read_legacy_v1_checkpoi
 
     let reopen_factory = TestFactory::new([ScriptedTurn::Text("after v1".into())]);
     let reopen_runtimes = Arc::clone(&reopen_factory.runtimes);
-    let reopen_manager = MultiSessionManager::new(reopen_factory);
+    let reopen_manager = MultiSessionManager::new(RepositorySessionFactory::new(
+        legacy_repo.clone(),
+        reopen_factory,
+    ));
     let reopened = TestSession {
         session: reopen_manager
-            .open_session(&legacy_path, Default::default())
+            .open_session(&legacy_key, Default::default())
             .await
             .unwrap(),
         runtimes: reopen_runtimes,

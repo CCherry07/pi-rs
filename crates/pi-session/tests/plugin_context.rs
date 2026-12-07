@@ -424,12 +424,7 @@ fn metered_query_turn(tokens: u64) -> pi_test_support::ScriptedTurn {
 async fn history_query_session(
     options: AgentSessionOptions,
     turns: impl IntoIterator<Item = pi_test_support::ScriptedTurn>,
-) -> (
-    tempfile::TempDir,
-    Arc<pi_session::AgentSession>,
-    CommandContextParts,
-) {
-    let directory = tempfile::tempdir().unwrap();
+) -> (Arc<pi_session::AgentSession>, CommandContextParts) {
     let access = Arc::new(PiPluginContext::new(
         PresentationMode::Print,
         PluginContextBinding::new(),
@@ -444,16 +439,12 @@ async fn history_query_session(
         .plugin_context(access.clone())
         .build()
         .unwrap();
-    let session = pi_session::AgentSession::create(
-        runtime,
-        directory.path().join("history-queries.jsonl"),
-        options,
-    )
-    .await
-    .unwrap();
+    let session = pi_session::AgentSession::create_ephemeral(runtime, options)
+        .await
+        .unwrap();
     access.bind_generation_session(session.clone());
     let context = CommandContextParts::new(session.plugin_context(PluginContextScope::Command));
-    (directory, session, context)
+    (session, context)
 }
 
 fn read_history_queries(
@@ -487,7 +478,7 @@ async fn native_history_queries_preserve_usage_windows_and_compaction_checkpoint
                 ..Default::default()
             });
         options.context_window = window;
-        let (_directory, session, context) =
+        let (session, context) =
             history_query_session(options, [metered_query_turn(120), metered_query_turn(240)])
                 .await;
         let expected = |tokens: Option<u64>| {
@@ -599,8 +590,7 @@ async fn native_history_queries_keep_default_projection_with_custom_runtime_proj
             ]
         }),
     );
-    let (_directory, session, context) =
-        history_query_session(options, [metered_query_turn(120)]).await;
+    let (session, context) = history_query_session(options, [metered_query_turn(120)]).await;
     session.prompt("input").await.unwrap();
     session
         .append_custom_entry(
@@ -662,7 +652,6 @@ async fn native_history_queries_preserve_unbound_errors() {
 
 #[tokio::test]
 async fn pi_plugin_context_binds_the_direct_native_plugin_view() {
-    let directory = tempfile::tempdir().unwrap();
     let binding = PluginContextBinding::new();
     let ui_bridge = Arc::new(RecordingUiBridge::default());
     let access = Arc::new(
@@ -695,9 +684,7 @@ async fn pi_plugin_context_binds_the_direct_native_plugin_view() {
         }
     });
     let session = manager
-        .create_session(pi_session::CreateSessionOptions::jsonl(
-            directory.path().join("native-context.jsonl"),
-        ))
+        .create_session(pi_session::CreateSessionOptions::ephemeral())
         .await
         .unwrap()
         .current();

@@ -33,21 +33,47 @@ impl SubagentLoaderOptions {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubagentProfileOrigin {
+    Programmatic,
+    File(PathBuf),
+}
+
+impl std::fmt::Display for SubagentProfileOrigin {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Programmatic => formatter.write_str("<programmatic>"),
+            Self::File(path) => write!(formatter, "{}", path.display()),
+        }
+    }
+}
+
+impl From<PathBuf> for SubagentProfileOrigin {
+    fn from(path: PathBuf) -> Self {
+        Self::File(path)
+    }
+}
+
+impl From<&Path> for SubagentProfileOrigin {
+    fn from(path: &Path) -> Self {
+        Self::File(path.to_path_buf())
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum SubagentCatalogError {
     #[error("failed to load subagent configuration {}: {message}", path.display())]
     Configuration { path: PathBuf, message: String },
-    #[error("failed to load subagent definition {}: {message}", path.display())]
-    Definition { path: PathBuf, message: String },
-    #[error(
-        "duplicate subagent name {name:?} in one discovery root: {} and {}",
-        first.display(),
-        second.display()
-    )]
+    #[error("failed to load subagent definition {origin}: {message}")]
+    Definition {
+        origin: SubagentProfileOrigin,
+        message: String,
+    },
+    #[error("duplicate subagent name {name:?} in one discovery root: {first} and {second}")]
     Duplicate {
         name: String,
-        first: PathBuf,
-        second: PathBuf,
+        first: SubagentProfileOrigin,
+        second: SubagentProfileOrigin,
     },
     #[error("ambiguous subagent alias {alias:?} is declared by both {first:?} and {second:?}")]
     AmbiguousAlias {
@@ -79,8 +105,8 @@ impl SubagentCatalog {
             if !seen.insert(profile.name.clone()) {
                 return Err(SubagentCatalogError::Duplicate {
                     name: profile.name,
-                    first: PathBuf::from("<programmatic>"),
-                    second: PathBuf::from("<programmatic>"),
+                    first: SubagentProfileOrigin::Programmatic,
+                    second: SubagentProfileOrigin::Programmatic,
                 });
             }
             collected.push(profile);
@@ -174,34 +200,34 @@ impl SubagentCatalog {
 }
 
 fn validate_programmatic_profile(profile: &SubagentProfile) -> Result<(), SubagentCatalogError> {
-    let source = Path::new("<programmatic>");
+    let origin = SubagentProfileOrigin::Programmatic;
     if !valid_name(&profile.name) {
-        return Err(definition_error(
-            source,
-            "name must use lowercase letters, digits, hyphens, and optional dot-separated namespaces"
+        return Err(SubagentCatalogError::Definition {
+            origin,
+            message: "name must use lowercase letters, digits, hyphens, and optional dot-separated namespaces"
                 .to_string(),
-        ));
+        });
     }
     if profile.description.trim().is_empty() {
-        return Err(definition_error(
-            source,
-            "description must not be empty".to_string(),
-        ));
+        return Err(SubagentCatalogError::Definition {
+            origin,
+            message: "description must not be empty".to_string(),
+        });
     }
     if profile.instructions.trim().is_empty() {
-        return Err(definition_error(
-            source,
-            "system prompt body must not be empty".to_string(),
-        ));
+        return Err(SubagentCatalogError::Definition {
+            origin,
+            message: "system prompt body must not be empty".to_string(),
+        });
     }
     for alias in &profile.aliases {
         if !valid_name(alias) {
-            return Err(definition_error(
-                source,
-                format!(
+            return Err(SubagentCatalogError::Definition {
+                origin,
+                message: format!(
                     "alias {alias:?} must use lowercase letters, digits, hyphens, and optional dot-separated namespaces"
                 ),
-            ));
+            });
         }
     }
     Ok(())
@@ -243,8 +269,8 @@ fn merge_root(
         if let Some(first) = names.insert(profile.name.clone(), path.clone()) {
             return Err(SubagentCatalogError::Duplicate {
                 name: profile.name,
-                first,
-                second: path,
+                first: SubagentProfileOrigin::File(first),
+                second: SubagentProfileOrigin::File(path),
             });
         }
         if let Some(index) = profiles
@@ -634,7 +660,7 @@ fn nearest_project_agent_root(cwd: &Path) -> Option<PathBuf> {
 
 fn definition_error(path: &Path, message: String) -> SubagentCatalogError {
     SubagentCatalogError::Definition {
-        path: path.to_path_buf(),
+        origin: SubagentProfileOrigin::File(path.to_path_buf()),
         message,
     }
 }

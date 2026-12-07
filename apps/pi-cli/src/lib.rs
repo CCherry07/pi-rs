@@ -294,9 +294,12 @@ async fn run(
                 .await
         } else {
             use pi_coding::CreateSessionOptionsWorkspaceExt;
-            let mut options = pi_session::CreateSessionOptions::jsonl(&session_path)
-                .session_id(launch.create_session_id)
-                .persistent(!cli.no_session);
+            let mut options = if cli.no_session {
+                pi_session::CreateSessionOptions::ephemeral()
+            } else {
+                pi_coding::jsonl_session_options(&session_path)
+            }
+            .session_id(launch.create_session_id);
             if let Some(workspace) = initial_workspace {
                 options = options
                     .with_workspace(&workspace.spec)

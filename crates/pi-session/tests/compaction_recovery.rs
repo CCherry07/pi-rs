@@ -10,8 +10,8 @@ use pi_plugin::Plugin;
 use pi_runtime::PiRuntime;
 use pi_session::{
     AgentSession, AgentSessionOptions, AutoRetrySettings, CompactionEntry, CompactionReason,
-    CompactionSettings, PluginError, SessionBeforeCompactEvent, SessionBeforeCompactResult,
-    SessionEntry, SessionPluginContext,
+    CompactionSettings, InMemorySessionRepository, PluginError, SessionBeforeCompactEvent,
+    SessionBeforeCompactResult, SessionEntry, SessionPluginContext, SessionRepository,
 };
 use pi_test_support::{ScriptedProvider, ScriptedProviderPlugin, ScriptedTurn};
 
@@ -83,7 +83,7 @@ impl Plugin for SummaryHook {
 }
 
 struct Harness {
-    directory: tempfile::TempDir,
+    repo: InMemorySessionRepository,
     session: Arc<AgentSession>,
     provider: Arc<ScriptedProvider>,
     reasons: Arc<Mutex<Vec<(CompactionReason, bool)>>>,
@@ -91,7 +91,7 @@ struct Harness {
 
 impl Harness {
     async fn new(turns: impl IntoIterator<Item = ScriptedTurn>, cancel: bool) -> Self {
-        let directory = tempfile::tempdir().unwrap();
+        let repo = InMemorySessionRepository::new();
         let plugin = ScriptedProviderPlugin::scripted(turns);
         let provider = plugin.provider();
         let reasons = Arc::new(Mutex::new(Vec::new()));
@@ -105,9 +105,9 @@ impl Harness {
             })
             .build()
             .unwrap();
-        let session = AgentSession::create(
+        let session = AgentSession::create_with_spec(
             runtime,
-            directory.path().join("session.jsonl"),
+            repo.create_backend_spec("session").unwrap(),
             AgentSessionOptions::default()
                 .context_window(100_000)
                 .compaction(CompactionSettings {
@@ -123,7 +123,7 @@ impl Harness {
         .await
         .unwrap();
         Self {
-            directory,
+            repo,
             session,
             provider,
             reasons,
@@ -522,7 +522,6 @@ impl Plugin for PausedSummary {
 #[tokio::test]
 async fn steering_during_successful_or_cancelled_compaction_is_delivered_once() {
     for cancel in [false, true] {
-        let directory = tempfile::tempdir().unwrap();
         let plugin = ScriptedProviderPlugin::scripted([
             ScriptedTurn::Text("previous answer".into()),
             ScriptedTurn::Error("413".into()),
@@ -531,7 +530,7 @@ async fn steering_during_successful_or_cancelled_compaction_is_delivered_once() 
         let provider = plugin.provider();
         let entered = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
-        let session = AgentSession::create(
+        let session = AgentSession::create_ephemeral(
             PiRuntime::builder()
                 .provider(plugin)
                 .plugin(PausedSummary {
@@ -541,7 +540,6 @@ async fn steering_during_successful_or_cancelled_compaction_is_delivered_once() 
                 })
                 .build()
                 .unwrap(),
-            directory.path().join("session.jsonl"),
             AgentSessionOptions::default().compaction(CompactionSettings {
                 keep_recent_tokens: 1,
                 ..Default::default()
@@ -584,7 +582,6 @@ async fn steering_during_successful_or_cancelled_compaction_is_delivered_once() 
 
 #[tokio::test]
 async fn recovery_budget_resets_when_a_queued_user_message_starts() {
-    let directory = tempfile::tempdir().unwrap();
     let plugin = ScriptedProviderPlugin::scripted([
         ScriptedTurn::Text("previous answer".into()),
         response(
@@ -608,7 +605,7 @@ async fn recovery_budget_resets_when_a_queued_user_message_starts() {
     let provider = plugin.provider();
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
-    let session = AgentSession::create(
+    let session = AgentSession::create_ephemeral(
         PiRuntime::builder()
             .provider(plugin)
             .provider(Catalog)
@@ -619,7 +616,6 @@ async fn recovery_budget_resets_when_a_queued_user_message_starts() {
             })
             .build()
             .unwrap(),
-        directory.path().join("session.jsonl"),
         AgentSessionOptions::default().compaction(CompactionSettings {
             keep_recent_tokens: 1,
             ..Default::default()
@@ -670,11 +666,10 @@ async fn prompt_too_long_recovers_without_requiring_the_word_context() {
 
 #[tokio::test]
 async fn resumed_recovery_omits_the_failed_tool_call_and_its_result_before_the_new_prompt() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("session.jsonl");
-    let store =
-        pi_session::SessionStore::create(&path, pi_session::SessionHeader::new("resumed-recovery"))
-            .unwrap();
+    let repo = InMemorySessionRepository::new();
+    let store = repo
+        .create_store(pi_session::SessionHeader::new("resumed-recovery"))
+        .unwrap();
     store
         .append_message(Message::User(pi_core::UserMessage::text(
             "unfinished work",
@@ -695,7 +690,7 @@ async fn resumed_recovery_omits_the_failed_tool_call_and_its_result_before_the_n
     let result_id = store.append_message(result).unwrap();
     let plugin = ScriptedProviderPlugin::scripted([ScriptedTurn::Text("new answer".into())]);
     let provider = plugin.provider();
-    let session = AgentSession::open(
+    let session = AgentSession::open_store(
         PiRuntime::builder()
             .provider(plugin)
             .provider(Catalog)
@@ -708,7 +703,7 @@ async fn resumed_recovery_omits_the_failed_tool_call_and_its_result_before_the_n
             })
             .build()
             .unwrap(),
-        &path,
+        repo.open("resumed-recovery").unwrap(),
         AgentSessionOptions::default().compaction(CompactionSettings {
             keep_recent_tokens: 1,
             ..CompactionSettings::default()
@@ -743,16 +738,14 @@ async fn resumed_recovery_omits_the_failed_tool_call_and_its_result_before_the_n
 
 #[tokio::test]
 async fn failed_summary_does_not_resurrect_the_recovery_attempt() {
-    let directory = tempfile::tempdir().unwrap();
     let plugin = ScriptedProviderPlugin::scripted([
         ScriptedTurn::Text("previous answer".into()),
         ScriptedTurn::Error("413".into()),
         ScriptedTurn::Error("summary generator unavailable".into()),
     ]);
     let provider = plugin.provider();
-    let session = AgentSession::create(
+    let session = AgentSession::create_ephemeral(
         PiRuntime::builder().provider(plugin).build().unwrap(),
-        directory.path().join("session.jsonl"),
         AgentSessionOptions::default()
             .compaction(CompactionSettings {
                 keep_recent_tokens: 1,
@@ -840,12 +833,12 @@ async fn cancelled_recovery_omission_is_durable_even_without_a_summary() {
         Message::Assistant(message) if message.stop_reason == StopReason::Error))
     );
     harness.session.shutdown().await;
-    let reopened = AgentSession::open(
+    let reopened = AgentSession::open_store(
         PiRuntime::builder()
             .provider(ScriptedProviderPlugin::scripted([]))
             .build()
             .unwrap(),
-        harness.directory.path().join("session.jsonl"),
+        harness.repo.open("session").unwrap(),
         AgentSessionOptions::default(),
     )
     .await

@@ -918,11 +918,11 @@ async fn real_subagents_plugin_publishes_live_activities_via_isolated_progress_b
             &self,
             request: SessionGenerationRequest,
         ) -> Result<PreparedSessionGeneration, SessionError> {
-            let depth = request
-                .session_path
-                .components()
-                .filter(|component| component.as_os_str() == "isolated")
-                .count();
+            let depth = request.session_file.as_deref().map_or(0, |path| {
+                path.components()
+                    .filter(|component| component.as_os_str() == "isolated")
+                    .count()
+            });
             let turns = if depth == 0 {
                 self.parent_turns.clone()
             } else {
@@ -1000,7 +1000,7 @@ async fn real_subagents_plugin_publishes_live_activities_via_isolated_progress_b
     let manager = MultiSessionManager::new(factory);
     let parent_handle = manager
         .create_session(
-            pi_session::CreateSessionOptions::jsonl(dir.path().join("parent.jsonl"))
+            pi_coding::jsonl_session_options(dir.path().join("parent.jsonl"))
                 .with_cwd(dir.path())
                 .unwrap(),
         )

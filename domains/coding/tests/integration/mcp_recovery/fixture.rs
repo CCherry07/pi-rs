@@ -105,7 +105,7 @@ impl Fixture {
         let session = manager
             .create_session(
                 pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                    CreateSessionOptions::jsonl(agent.join("recovery.jsonl")),
+                    pi_coding::jsonl_session_options(agent.join("recovery.jsonl")),
                     &project,
                 )
                 .unwrap(),
@@ -124,7 +124,10 @@ impl Fixture {
         };
         assert_eq!(fixture.snapshot().initializes, 1);
         assert_eq!(fixture.snapshot().lists, ["connection-1"]);
-        assert!(!fixture.session.path().exists(), "startup must remain lazy");
+        assert!(
+            !fixture.session.session_file().unwrap().exists(),
+            "startup must remain lazy"
+        );
         fixture
     }
 

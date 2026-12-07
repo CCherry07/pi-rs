@@ -36,6 +36,4 @@ pub enum CoreError {
     ToolNotFound(String),
     #[error("provider not found: {0}")]
     ProviderNotFound(String),
-    #[error("settings error: {0}")]
-    Settings(String),
 }

@@ -9,12 +9,12 @@ use std::sync::{Arc, Mutex, OnceLock};
 use libloading::{Library, Symbol};
 
 use pi_plugin::native::{
-    BUILD_FINGERPRINT, NATIVE_PLUGIN_ABI_VERSION, NativePluginKind, PluginCreateV42,
-    PluginDescriptorFnV1, PluginOptionsValue, ProviderPluginCreateV42,
+    BUILD_FINGERPRINT, NATIVE_PLUGIN_ABI_VERSION, NativePluginKind, PluginCreateV43,
+    PluginDescriptorFnV1, PluginOptionsValue, ProviderPluginCreateV43,
 };
 #[cfg(feature = "ratatui")]
 use pi_plugin::native::{
-    PluginCreateTuiV42, RATATUI_BUILD_FINGERPRINT, RATATUI_LAYOUT_HASH, RATATUI_PLUGIN_ABI_VERSION,
+    PluginCreateTuiV43, RATATUI_BUILD_FINGERPRINT, RATATUI_LAYOUT_HASH, RATATUI_PLUGIN_ABI_VERSION,
 };
 use pi_plugin::{Plugin, PrepareContext, ProviderPlugin};
 use pi_runtime::PiRuntimeBuilder;
@@ -22,10 +22,10 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 const DESCRIPTOR_SYMBOL: &[u8] = b"pi_plugin_descriptor_v1\0";
-const PLUGIN_CONSTRUCTOR_SYMBOL: &[u8] = b"pi_plugin_create_v42\0";
+const PLUGIN_CONSTRUCTOR_SYMBOL: &[u8] = b"pi_plugin_create_v43\0";
 #[cfg(feature = "ratatui")]
-const PLUGIN_TUI_CONSTRUCTOR_SYMBOL: &[u8] = b"pi_plugin_create_tui_v42\0";
-const PROVIDER_CONSTRUCTOR_SYMBOL: &[u8] = b"pi_provider_plugin_create_v42\0";
+const PLUGIN_TUI_CONSTRUCTOR_SYMBOL: &[u8] = b"pi_plugin_create_tui_v43\0";
+const PROVIDER_CONSTRUCTOR_SYMBOL: &[u8] = b"pi_provider_plugin_create_v43\0";
 const MANIFEST_FILE_NAME: &str = "pi-plugin.toml";
 
 #[derive(Debug, thiserror::Error)]
@@ -252,9 +252,9 @@ struct FactoryCommon {
 #[derive(Clone)]
 pub struct NativePluginFactory {
     common: Arc<FactoryCommon>,
-    create: PluginCreateV42,
+    create: PluginCreateV43,
     #[cfg(feature = "ratatui")]
-    create_tui: Option<PluginCreateTuiV42>,
+    create_tui: Option<PluginCreateTuiV43>,
 }
 
 impl NativePluginFactory {
@@ -305,7 +305,7 @@ pub type NativeTuiPluginPair = (Arc<dyn Plugin>, Arc<dyn pi_plugin::ratatui::Tui
 #[derive(Clone)]
 pub struct NativeProviderPluginFactory {
     common: Arc<FactoryCommon>,
-    create: ProviderPluginCreateV42,
+    create: ProviderPluginCreateV43,
 }
 
 impl NativeProviderPluginFactory {
@@ -538,11 +538,11 @@ fn load_library(
             // SAFETY: The exact build fingerprint was verified before resolving
             // this Rust-ABI constructor, and the library remains pinned.
             let create = unsafe {
-                load_symbol::<PluginCreateV42>(
+                load_symbol::<PluginCreateV43>(
                     &pinned._library,
                     &package.artifact,
                     PLUGIN_CONSTRUCTOR_SYMBOL,
-                    "pi_plugin_create_v42",
+                    "pi_plugin_create_v43",
                 )?
             };
             #[cfg(feature = "ratatui")]
@@ -550,11 +550,11 @@ fn load_library(
                 // SAFETY: Both the base build fingerprint and the Ratatui ABI version
                 // and fingerprint matched before resolving the Ratatui constructor.
                 Some(unsafe {
-                    load_symbol::<PluginCreateTuiV42>(
+                    load_symbol::<PluginCreateTuiV43>(
                         &pinned._library,
                         &package.artifact,
                         PLUGIN_TUI_CONSTRUCTOR_SYMBOL,
-                        "pi_plugin_create_tui_v42",
+                        "pi_plugin_create_tui_v43",
                     )?
                 })
             } else {
@@ -570,11 +570,11 @@ fn load_library(
         NativePluginKind::Provider => {
             // SAFETY: See the agent constructor branch above.
             let create = unsafe {
-                load_symbol::<ProviderPluginCreateV42>(
+                load_symbol::<ProviderPluginCreateV43>(
                     &pinned._library,
                     &package.artifact,
                     PROVIDER_CONSTRUCTOR_SYMBOL,
-                    "pi_provider_plugin_create_v42",
+                    "pi_provider_plugin_create_v43",
                 )?
             };
             Ok(LoadedFactory::Provider(NativeProviderPluginFactory {

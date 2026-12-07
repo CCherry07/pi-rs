@@ -94,7 +94,7 @@ fn upsert_tool(tools: &mut Vec<Arc<RawValue>>, tool: Arc<RawValue>) -> Result<()
     Ok(())
 }
 
-pub(crate) fn current_system_snapshot(
+pub fn current_system_snapshot(
     messages: &[AgentMessage],
 ) -> Result<Option<SystemMessageSnapshot>, HistoryError> {
     let mut content = Vec::new();
@@ -173,7 +173,7 @@ mod tests {
     #[test]
     fn system_snapshot_matches_actual_legacy_fold() {
         let fixture: Value = serde_json::from_str(include_str!(
-            "../../tests/fixtures/rpc-compaction-oracle.json"
+            "../../pi-session/tests/fixtures/rpc-compaction-oracle.json"
         ))
         .unwrap();
         let messages: Vec<AgentMessage> =

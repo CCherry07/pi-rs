@@ -148,7 +148,7 @@ mod tests {
         let first = host
             .sessions()
             .create_session(
-                pi::CreateSessionOptions::jsonl(&first_path)
+                crate::jsonl_session_options(&first_path)
                     .with_cwd(directory.path())
                     .unwrap(),
             )
@@ -158,7 +158,7 @@ mod tests {
         let second = host
             .sessions()
             .create_session(
-                pi::CreateSessionOptions::jsonl(&second_path)
+                crate::jsonl_session_options(&second_path)
                     .with_cwd(directory.path())
                     .unwrap(),
             )
@@ -195,7 +195,7 @@ mod tests {
         let session = tokio::spawn(async move {
             sessions
                 .create_session(
-                    pi::CreateSessionOptions::jsonl(cwd.join("task.jsonl"))
+                    crate::jsonl_session_options(cwd.join("task.jsonl"))
                         .with_cwd(&cwd)
                         .unwrap(),
                 )
@@ -224,7 +224,7 @@ mod tests {
                 .iter()
                 .any(|command| command.name.contains("desktop-probe"))
         );
-        assert!(!handle.path().exists());
+        assert!(!handle.session_file().unwrap().exists());
         host.sessions().shutdown().await.unwrap();
     }
 }

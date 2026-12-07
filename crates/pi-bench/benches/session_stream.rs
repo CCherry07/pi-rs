@@ -9,7 +9,7 @@ use pi_core::{
 use pi_runtime::PiRuntime;
 use pi_session::{
     AgentMessage, AgentSession, AgentSessionOptions, CompactionSettings, SessionEntry,
-    SessionHeader, SessionStore,
+    SessionHeader,
 };
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 use tempfile::TempDir;
@@ -67,7 +67,7 @@ impl Fixture {
     async fn new(history_messages: usize, delta_count: usize) -> BenchResult<Self> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("session.jsonl");
-        let log = SessionStore::create(&path, SessionHeader::new("bench-stream"))?;
+        let log = pi_session_jsonl::create_jsonl(&path, SessionHeader::new("bench-stream"))?;
         let payload = "x".repeat(PAYLOAD_BYTES);
         log.append_batch((0..history_messages).map(|index| {
             session_entry(Message::User(UserMessage::text(
@@ -106,9 +106,9 @@ impl Fixture {
             )]))
             .agent_options(AgentOptions::default())
             .build()?;
-        let session = AgentSession::open(
+        let session = AgentSession::open_store(
             runtime,
-            path,
+            pi_session_jsonl::open_jsonl_handle(&path)?,
             AgentSessionOptions::default().compaction(CompactionSettings {
                 enabled: false,
                 ..CompactionSettings::default()

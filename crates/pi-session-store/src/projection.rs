@@ -8,8 +8,8 @@ use pi_core::{
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{json, value::RawValue};
 
-use crate::history::ProjectedSessionEntry;
-use crate::history::{
+use crate::ProjectedSessionEntry;
+use crate::{
     AgentMessage, CustomEntry, HistoryError, MAIN_LANE, SessionDocument, SessionEntry,
     SessionRecord, SharedSessionRecord,
 };
@@ -136,9 +136,8 @@ fn session_entry_to_context_messages_inner(
                 .map_err(HistoryError::from)?,
             ]
         }
-        SessionEntry::Custom(_) if crate::history::provenance::is_seed(&record.entry) => {
-            crate::history::provenance::read_seed(&record.entry)
-                .map_or_else(Vec::new, |seed| seed.messages)
+        SessionEntry::Custom(_) if crate::provenance::is_seed(&record.entry) => {
+            crate::provenance::read_seed(&record.entry).map_or_else(Vec::new, |seed| seed.messages)
         }
         SessionEntry::Custom(custom) => {
             let messages = entries
@@ -246,7 +245,7 @@ pub fn build_session_context(
 
 /// Reads provenance and context from the same projection. Callers using custom,
 /// potentially stateful projectors must preserve their existing invocation order.
-pub(crate) fn build_session_context_and_entries(
+pub fn build_session_context_and_entries(
     path: &[SharedSessionRecord],
     options: &SessionContextBuildOptions,
 ) -> Result<(SessionContext, Vec<ProjectedSessionEntry>), HistoryError> {
@@ -442,7 +441,7 @@ fn restore_invisible_retained_entries(
                 .get(source.id.as_str())
                 .is_some_and(|edit| edit.replacement.is_none()),
             SessionEntry::Custom(custom) => {
-                !crate::history::provenance::is_seed(source.entry.as_ref())
+                !crate::provenance::is_seed(source.entry.as_ref())
                     && !options.entry_projectors.contains_key(&custom.custom_type)
             }
             SessionEntry::BranchSummary(_) => false,
@@ -463,7 +462,7 @@ fn restore_invisible_retained_entries(
 }
 
 fn retained_entry_ids(
-    compaction: &crate::history::CompactionEntry,
+    compaction: &crate::CompactionEntry,
     path: &[SharedSessionRecord],
     options: &SessionContextBuildOptions,
 ) -> Result<Vec<Option<String>>, HistoryError> {
@@ -502,7 +501,7 @@ fn retained_entry_ids(
 }
 
 pub fn annotate_compaction(
-    compaction: &mut crate::history::CompactionEntry,
+    compaction: &mut crate::CompactionEntry,
     path: &[SharedSessionRecord],
     options: &SessionContextBuildOptions,
 ) -> Result<(), HistoryError> {
@@ -537,7 +536,7 @@ pub fn annotate_compaction(
 }
 
 pub fn validate_context_edit(
-    edit: &crate::history::ContextEditEntry,
+    edit: &crate::ContextEditEntry,
     path: &[SharedSessionRecord],
 ) -> Result<(), HistoryError> {
     let target = path
@@ -602,7 +601,7 @@ impl SessionContext {
     }
 }
 
-pub(crate) fn is_interrupted_assistant(message: &Message) -> bool {
+pub fn is_interrupted_assistant(message: &Message) -> bool {
     matches!(
         message,
         Message::Assistant(assistant)
@@ -933,7 +932,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::history::{
+    use crate::{
         CompactionEntry, CustomEntry, CustomMessageEntry, MessageEntry, ModelChangeEntry,
         SessionEntry, ThinkingLevelEntry,
     };
@@ -1027,8 +1026,7 @@ mod tests {
                 SessionEntry::message(current.clone()),
             ),
         ];
-        let first =
-            crate::history::provenance::fork_entries(&entries, current.as_standard()).to_vec();
+        let first = crate::provenance::fork_entries(&entries, current.as_standard()).to_vec();
         entries.push(record(
             "result",
             3,
@@ -1048,7 +1046,7 @@ mod tests {
                 .into(),
             ))),
         ));
-        let second = crate::history::provenance::fork_entries(&entries, current.as_standard());
+        let second = crate::provenance::fork_entries(&entries, current.as_standard());
         assert_eq!(first, second);
         assert_eq!(
             build_session_context(second, &Default::default())
@@ -1056,14 +1054,11 @@ mod tests {
                 .provider_messages(),
             vec![Message::User(UserMessage::text("current request", 1))]
         );
-        assert_eq!(
-            crate::history::provenance::fork_entries(&entries, None),
-            entries
-        );
+        assert_eq!(crate::provenance::fork_entries(&entries, None), entries);
         // A message_end hook may run before the current assistant reaches the log.
         let not_persisted = assistant_tool_call("next-batch", "subagent");
         assert_eq!(
-            crate::history::provenance::fork_entries(&entries, not_persisted.as_standard()),
+            crate::provenance::fork_entries(&entries, not_persisted.as_standard()),
             entries
         );
     }

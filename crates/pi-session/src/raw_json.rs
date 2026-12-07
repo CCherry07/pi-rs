@@ -11,7 +11,3 @@ where
         .map(Arc::from)
         .map_err(|error| error.to_string())
 }
-
-pub(crate) fn document_from_bytes(bytes: Vec<u8>) -> Result<Arc<RawValue>, String> {
-    pi_core::json::parse_raw_value(&bytes).map_err(|error| error.to_string())
-}

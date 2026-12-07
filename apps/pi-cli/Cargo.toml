@@ -43,8 +43,9 @@ pi-js-package-manager.workspace = true
 pi-js-plugin.workspace = true
 pi-runtime = { workspace = true, features = ["ratatui"] }
 pi-session.workspace = true
+pi-session-jsonl.workspace = true
 pi-settings.workspace = true
-pi-telemetry.workspace = true
+pi-telemetry = { workspace = true, features = ["flight-recorder"] }
 pi-coding = { workspace = true, features = ["ratatui"] }
 pi-plugin-openai.workspace = true
 pi-plugin-xai.workspace = true

@@ -313,7 +313,7 @@ impl Fixture {
             .create_session(pi_session::CreateSessionOptions {
                 generation_overlay: overlay,
                 ..pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                    pi_session::CreateSessionOptions::jsonl(agent.join("session.jsonl")),
+                    pi_coding::jsonl_session_options(agent.join("session.jsonl")),
                     &cwd,
                 )
                 .unwrap()
@@ -553,7 +553,7 @@ async fn ready_mcp_objects_remain_inside_script_and_hidden_tools_remain_unavaila
     super::mcp_test_support::wait_for_tools(&fixture.session, &["mcp__docs__lookup"]).await;
     assert!(fixture.remote_calls.lock().unwrap().is_empty());
     assert!(fixture.script.lock().unwrap().requests.is_empty());
-    assert!(!fixture.session.path().exists());
+    assert!(!fixture.session.session_file().unwrap().exists());
     let result = fixture
         .run(
             r#"
@@ -646,7 +646,13 @@ async fn only_successful_store_writes_survive_branch_navigation_reload_and_resum
     assert_eq!(fixture.store_entries(), entries_before_failure);
     fixture.session.reload().await.unwrap();
     assert!(output(&fixture.run("text(load('value')); ").await).contains("side"));
-    let path = fixture.session.current().history().path().to_path_buf();
+    let path = fixture
+        .session
+        .current()
+        .history()
+        .session_file()
+        .unwrap()
+        .to_path_buf();
     fixture
         .pi
         .sessions()
@@ -713,7 +719,13 @@ async fn depth_limit_store_values_survive_selected_branch_reload_and_disk_resume
     assert!(!result.is_error, "{}", output(&result));
     assert!(output(&result).contains(r#"{"depth":512,"leaf":"base"}"#));
 
-    let path = fixture.session.current().history().path().to_path_buf();
+    let path = fixture
+        .session
+        .current()
+        .history()
+        .session_file()
+        .unwrap()
+        .to_path_buf();
     fixture
         .pi
         .sessions()

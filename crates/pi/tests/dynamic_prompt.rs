@@ -3,8 +3,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use pi::{
-    AgentHarness, AgentHarnessBuilder, CreateSessionOptions, Environment, ModelSelection,
-    PreparedSystemPrompt, PromptContext, PromptOutput, SystemPrompt,
+    AgentHarness, AgentHarnessBuilder, CreateSessionOptions, Environment,
+    InMemorySessionRepository, ModelSelection, PreparedSystemPrompt, PromptContext, PromptOutput,
+    SessionRepository, SystemPrompt,
 };
 use pi_test_support::{
     ScriptedProvider, ScriptedProviderPlugin, ScriptedTurn, TestToolsPlugin, raw_json_value,
@@ -121,9 +122,11 @@ fn policy(root: &Path, content: &str) {
 
 fn create_in_policy_dir(
     policy_dir: &Path,
-    session_path: impl Into<PathBuf>,
+    repo: &InMemorySessionRepository,
+    id: &str,
 ) -> CreateSessionOptions {
-    CreateSessionOptions::jsonl(session_path)
+    CreateSessionOptions::backend_spec(repo.create_backend_spec(id).unwrap())
+        .session_id(id.to_string())
         .metadata_entry(POLICY_DIR_KEY, &policy_dir)
         .unwrap()
 }
@@ -144,18 +147,16 @@ async fn first_render_uses_registered_tools_or_the_exact_explicit_selection() {
         None,
         Some(vec!["echo".into(), "delay".into(), "echo".into()]),
     ] {
+        let repo = InMemorySessionRepository::new();
         let domain = Domain::default();
-        let builder = domain.builder();
+        let builder = domain.builder().session_repository(repo.clone());
         let harness = match selection {
             Some(tools) => builder.active_tools(tools).build(),
             None => builder.build(),
         };
         let session = harness
             .sessions()
-            .create_session(create_in_policy_dir(
-                directory.path(),
-                directory.path().join("session.jsonl"),
-            ))
+            .create_session(create_in_policy_dir(directory.path(), &repo, "session"))
             .await
             .unwrap();
         let expected = session.current().snapshot().agent.active_tools;
@@ -185,18 +186,19 @@ async fn first_render_uses_registered_tools_or_the_exact_explicit_selection() {
             expected
         );
         harness.sessions().shutdown().await.unwrap();
-        std::fs::remove_file(directory.path().join("session.jsonl")).unwrap();
     }
 
     policy(directory.path(), "allow-empty");
+    let repo = InMemorySessionRepository::new();
     let domain = Domain::default();
-    let harness = domain.builder().active_tools(Vec::new()).build();
+    let harness = domain
+        .builder()
+        .session_repository(repo.clone())
+        .active_tools(Vec::new())
+        .build();
     let session = harness
         .sessions()
-        .create_session(create_in_policy_dir(
-            directory.path(),
-            directory.path().join("empty.jsonl"),
-        ))
+        .create_session(create_in_policy_dir(directory.path(), &repo, "empty"))
         .await
         .unwrap();
     assert!(session.current().snapshot().agent.active_tools.is_empty());
@@ -208,14 +210,12 @@ async fn first_render_uses_registered_tools_or_the_exact_explicit_selection() {
 async fn frozen_prompt_inputs_survive_tool_changes_and_turns_until_reload() {
     let directory = tempfile::tempdir().unwrap();
     policy(directory.path(), "version-1");
+    let repo = InMemorySessionRepository::new();
     let domain = Domain::default();
-    let harness = domain.builder().build();
+    let harness = domain.builder().session_repository(repo.clone()).build();
     let session = harness
         .sessions()
-        .create_session(create_in_policy_dir(
-            directory.path(),
-            directory.path().join("session.jsonl"),
-        ))
+        .create_session(create_in_policy_dir(directory.path(), &repo, "session"))
         .await
         .unwrap();
     session.current().prompt("First question.").await.unwrap();
@@ -264,24 +264,24 @@ async fn frozen_prompt_inputs_survive_tool_changes_and_turns_until_reload() {
 async fn failed_preparation_or_render_preserves_the_live_session_and_journal() {
     let directory = tempfile::tempdir().unwrap();
     policy(directory.path(), "version-1");
+    let repo = InMemorySessionRepository::new();
     let domain = Domain::default();
-    let harness = domain.builder().build();
-    let path = directory.path().join("session.jsonl");
+    let harness = domain.builder().session_repository(repo.clone()).build();
     let session = harness
         .sessions()
-        .create_session(create_in_policy_dir(directory.path(), &path))
+        .create_session(create_in_policy_dir(directory.path(), &repo, "session"))
         .await
         .unwrap();
     session.current().prompt("Start.").await.unwrap();
     session.current().set_active_tools(["echo"]).unwrap();
     for invalid in ["invalid-prepare", "invalid-render"] {
         let previous = session.current();
-        let saved = std::fs::read(&path).unwrap();
+        let saved = repo.open("session").unwrap().encode_jsonl().unwrap();
         let prompt = previous.snapshot().agent.system_prompt.clone();
         policy(directory.path(), invalid);
         assert!(session.reload().await.is_err());
         assert!(Arc::ptr_eq(&previous, &session.current()));
-        assert_eq!(std::fs::read(&path).unwrap(), saved);
+        assert_eq!(repo.open("session").unwrap().encode_jsonl().unwrap(), saved);
         assert_eq!(session.current().snapshot().agent.system_prompt, prompt);
         assert_eq!(session.current().snapshot().agent.active_tools, ["echo"]);
         session
@@ -300,16 +300,16 @@ async fn failed_preparation_or_render_preserves_the_live_session_and_journal() {
 
     policy(directory.path(), "echo-only");
     let domain = Domain::default();
-    let harness = domain.builder().build();
+    let harness = domain.builder().session_repository(repo.clone()).build();
     let session = harness
         .sessions()
-        .open_session(&path, Default::default())
+        .open_session("session", Default::default())
         .await
         .unwrap();
-    let saved = std::fs::read(&path).unwrap();
+    let saved = repo.open("session").unwrap().encode_jsonl().unwrap();
     let prompt = session.current().snapshot().agent.system_prompt.clone();
     assert!(session.current().set_active_tools(["delay"]).is_err());
-    assert_eq!(std::fs::read(&path).unwrap(), saved);
+    assert_eq!(repo.open("session").unwrap().encode_jsonl().unwrap(), saved);
     assert_eq!(session.current().snapshot().agent.system_prompt, prompt);
     assert_eq!(session.current().snapshot().agent.active_tools, ["echo"]);
     harness.sessions().shutdown().await.unwrap();
@@ -321,12 +321,12 @@ async fn resume_prepares_current_domain_resources_in_the_saved_environment_and_r
     let orders = directory.path().join("orders");
     std::fs::create_dir(&orders).unwrap();
     policy(&orders, "version-1");
-    let path = directory.path().join("session.jsonl");
+    let repo = InMemorySessionRepository::new();
     let domain = Domain::default();
-    let harness = domain.builder().build();
+    let harness = domain.builder().session_repository(repo.clone()).build();
     let session = harness
         .sessions()
-        .create_session(create_in_policy_dir(&orders, &path))
+        .create_session(create_in_policy_dir(&orders, &repo, "session"))
         .await
         .unwrap();
     let id = session.current().history().id().to_owned();
@@ -340,10 +340,13 @@ async fn resume_prepares_current_domain_resources_in_the_saved_environment_and_r
 
     policy(&orders, "echo-only");
     let current_domain = Domain::default();
-    let resumed_harness = current_domain.builder().build();
+    let resumed_harness = current_domain
+        .builder()
+        .session_repository(repo.clone())
+        .build();
     let resumed = resumed_harness
         .sessions()
-        .open_session(&path, Default::default())
+        .open_session("session", Default::default())
         .await
         .unwrap();
     assert_eq!(resumed.current().history().id(), id);
@@ -383,34 +386,36 @@ async fn resume_prepares_current_domain_resources_in_the_saved_environment_and_r
 async fn unknown_explicit_tools_fail_before_first_render_and_persistence() {
     let directory = tempfile::tempdir().unwrap();
     policy(directory.path(), "version-1");
+    let repo = InMemorySessionRepository::new();
     let domain = Domain::default();
     let harness = domain
         .builder()
+        .session_repository(repo.clone())
         .active_tools(vec!["unknown".into()])
         .build();
-    let path = directory.path().join("session.jsonl");
     let result = harness
         .sessions()
-        .create_session(create_in_policy_dir(directory.path(), &path))
+        .create_session(create_in_policy_dir(directory.path(), &repo, "session"))
         .await;
     assert!(result.err().unwrap().to_string().contains("unknown"));
     assert!(domain.rendered.lock().unwrap().is_empty());
-    assert!(!path.exists());
+    assert!(repo.open("session").is_err());
 }
 
 #[tokio::test]
 async fn legacy_journal_without_tool_selection_renders_defaults_and_additions_together() {
     let directory = tempfile::tempdir().unwrap();
     policy(directory.path(), "requires-delay");
-    let path = directory.path().join("legacy.jsonl");
-    let log =
-        pi_session::SessionStore::create(&path, legacy_header("legacy-tools", directory.path()))
-            .unwrap();
+    let repo = InMemorySessionRepository::new();
+    let log = repo
+        .create_store(legacy_header("legacy-tools", directory.path()))
+        .unwrap();
     assert!(log.context().unwrap().active_tool_names.is_none());
     drop(log);
     let domain = Domain::default();
     let harness = domain
         .builder()
+        .session_repository(repo.clone())
         .active_tools(vec!["echo".into()])
         .session_options(
             pi_session::AgentSessionOptions::default()
@@ -419,7 +424,7 @@ async fn legacy_journal_without_tool_selection_renders_defaults_and_additions_to
         .build();
     let session = harness
         .sessions()
-        .open_session(&path, Default::default())
+        .open_session("legacy-tools", Default::default())
         .await
         .unwrap();
     assert_eq!(
@@ -454,15 +459,16 @@ async fn legacy_journal_without_tool_selection_renders_defaults_and_additions_to
 async fn legacy_journal_keeps_explicit_caller_tools_strict_before_first_render() {
     let directory = tempfile::tempdir().unwrap();
     policy(directory.path(), "requires-delay");
-    let path = directory.path().join("legacy.jsonl");
-    let log =
-        pi_session::SessionStore::create(&path, legacy_header("legacy-unknown", directory.path()))
-            .unwrap();
+    let repo = InMemorySessionRepository::new();
+    let log = repo
+        .create_store(legacy_header("legacy-unknown", directory.path()))
+        .unwrap();
+    let saved = log.encode_jsonl().unwrap();
     drop(log);
-    let saved = std::fs::read(&path).unwrap();
     let domain = Domain::default();
     let harness = domain
         .builder()
+        .session_repository(repo.clone())
         .active_tools(vec!["unknown-explicit".into()])
         .session_options(
             pi_session::AgentSessionOptions::default()
@@ -471,7 +477,7 @@ async fn legacy_journal_keeps_explicit_caller_tools_strict_before_first_render()
         .build();
     let result = harness
         .sessions()
-        .open_session(&path, Default::default())
+        .open_session("legacy-unknown", Default::default())
         .await;
     assert!(
         result
@@ -481,7 +487,10 @@ async fn legacy_journal_keeps_explicit_caller_tools_strict_before_first_render()
             .contains("unknown-explicit")
     );
     assert!(domain.rendered.lock().unwrap().is_empty());
-    assert_eq!(std::fs::read(&path).unwrap(), saved);
+    assert_eq!(
+        repo.open("legacy-unknown").unwrap().encode_jsonl().unwrap(),
+        saved
+    );
     harness.sessions().shutdown().await.unwrap();
 }
 
@@ -493,12 +502,10 @@ async fn accepted_recovery_writes_determine_first_render_without_mutating_a_reje
     };
 
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("interrupted.jsonl");
-    let log = pi_session::SessionStore::create(
-        &path,
-        legacy_header("interrupted-tools", directory.path()),
-    )
-    .unwrap();
+    let repo = InMemorySessionRepository::new();
+    let log = repo
+        .create_store(legacy_header("interrupted-tools", directory.path()))
+        .unwrap();
     let anchor = log
         .append_session_record(SessionEntry::ActiveToolsChange(ActiveToolsEntry {
             active_tool_names: vec!["echo".into()],
@@ -535,22 +542,28 @@ async fn accepted_recovery_writes_determine_first_render_without_mutating_a_reje
         .into(),
     })
     .unwrap();
-    let saved = std::fs::read(&path).unwrap();
+    let saved = log.encode_jsonl().unwrap();
     drop(log);
 
     policy(directory.path(), "invalid-render");
     let domain = Domain::default();
-    let harness = domain.builder().build();
+    let harness = domain.builder().session_repository(repo.clone()).build();
     assert!(
         harness
             .sessions()
-            .open_session(&path, Default::default())
+            .open_session("interrupted-tools", Default::default())
             .await
             .is_err()
     );
-    assert_eq!(std::fs::read(&path).unwrap(), saved);
+    assert_eq!(
+        repo.open("interrupted-tools")
+            .unwrap()
+            .encode_jsonl()
+            .unwrap(),
+        saved
+    );
     assert!(harness.sessions().sessions().is_empty());
-    let unchanged = pi_session::SessionStore::open_handle(&path).unwrap();
+    let unchanged = repo.open("interrupted-tools").unwrap();
     assert!(unchanged.get_entry("recovered-selection").is_none());
     assert_eq!(
         unchanged
@@ -564,7 +577,7 @@ async fn accepted_recovery_writes_determine_first_render_without_mutating_a_reje
     policy(directory.path(), "delay-only");
     let session = harness
         .sessions()
-        .open_session(&path, Default::default())
+        .open_session("interrupted-tools", Default::default())
         .await
         .unwrap();
     assert_eq!(session.current().snapshot().agent.active_tools, ["delay"]);

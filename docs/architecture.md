@@ -114,9 +114,10 @@ state so the next loadout render cannot silently undo it. This is not a new plug
 claim that optional Rust product extensions or every provider request are identical to Pi.
 
 `crates/pi/tests/dependency_graph.rs` enforces the production dependency boundary for
-`pi-core`, `pi-plugin`, `pi-agent`, `pi-runtime`, `pi-session`, `pi-eval`, and `pi` (verifying zero
-`domains/apps/bindings/packages` edges under `--all-features` and zero `plugins/` edges under
-`--no-default-features`). It walks Cargo's
+`pi-core`, `pi-plugin`, `pi-agent`, `pi-runtime`, `pi-session-store`, `pi-session`, `pi-eval`, and `pi` (verifying zero
+`domains/apps/bindings/packages` edges under `--all-features`, zero `plugins/` edges under
+`--no-default-features`, zero `same-file`/`tempfile`/`pi-session-jsonl` edges in `pi-session-store`,
+and zero `same-file`/`pi-session-jsonl` or direct `tempfile` edges in `pi-session`). It walks Cargo's
 resolved normal/build dependency graph with all features and targets, rejecting direct or
 transitive dependencies into repository `domains/`, `apps/`, `plugins/`, `bindings/`, or
 `packages/`. A second rule automatically includes every workspace package under `crates/` and
@@ -127,7 +128,9 @@ guard runs in both the workspace suite and `scripts/test-core.sh` and reports th
 when an edge violates either rule.
 
 `pi-session` owns operation admission, cancellation, event ordering and persistence/compaction
-cut points; its internal `history` module owns durable mutations and storage.
+cut points; it delegates durable v4 history/reducer state to the zero-disk `pi-session-store` crate
+and re-exports its public history API through `pi_session::history`. Optional local `.jsonl` file
+persistence lives in its own adapter crate (`crates/pi-session-jsonl`, crate `pi-session-jsonl`).
 `EntryAppendOrigin` is transient event provenance: automatic agent persistence and configuration
 updates remain visible to native observers/history while the Pi RPC projector omits their redundant
 `entry_appended` frames. Explicit custom/context appends keep that notification. Provenance is not
@@ -154,55 +157,71 @@ absence of implicit Coding resources. It needs no model credentials or network.
 
 ## Session modules
 
-Session behavior has four owners inside the `pi-session` crate. The first three are domain Modules;
-the Plugin Adapter binds executable capability contracts to them. The arrows below show the main
-call/dependency direction.
+Session persistence and execution are split across three crates so generic SDK hosts can run
+completely diskless or plug in arbitrary storage backends (SQLite, Postgres, S3, CBOR, in-memory)
+without pulling local `.jsonl` file I/O:
+
+1. **`crates/pi-session-store`** (`pi-session-store`): pure zero-disk v4 `SessionStore`,
+   `SessionDocument`, `SessionMutation`, pure v4 JSONL codec, context projection, recovery reducer,
+   structured `SessionJournalBackend` (`append_mutations(&mut self, &[SessionMutation])`),
+   `SessionBackendSpec`, `SessionRepository`, and `InMemorySessionRepository`. Zero `std::fs`,
+   `same-file`, `tempfile`, or `tokio` in `[dependencies]`.
+2. **`crates/pi-session`** (`pi-session`): domain-neutral, zero-disk session runtime and lifecycle
+   (`AgentSession`, `MultiSessionManager`, `PiSession`, `RepositorySessionFactory`,
+   `PiPluginContext`), re-exporting `pi-session-store`.
+3. **`crates/pi-session-jsonl`** (`pi-session-jsonl`): optional local `.jsonl` adapter crate
+   owning `JsonlJournalBackend`, `JournalWriter`, `JsonlSessionRepo` (implementing
+   `SessionRepository`), `stage_session_import`, `StagedSessionImport`, and `same_file` handle
+   verification.
 
 ```mermaid
 flowchart TD
     Frontends["CLI / TUI / RPC / ACP / Desktop / SDK"] --> Management
     Frontends --> Runtime
-    subgraph Session["pi-session"]
+    Jsonl["crates/pi-session-jsonl<br/>JsonlJournalBackend / JsonlSessionRepo / stage_session_import"] --> Store
+    subgraph Session["pi-session (zero-disk)"]
         Adapter["Plugin Adapter<br/>PiPluginContext · plugin/"] --> Management
         Adapter --> Runtime
         Management["Session Management<br/>MultiSessionManager / PiSession<br/>management/"] --> Runtime
-        Management --> History
-        Runtime["Session Runtime<br/>AgentSession · runtime/"] --> History
-        History["Session History<br/>history/<br/>SessionStore / SessionDocument / projection / reducer"]
+        Management --> Store
+        Runtime["Session Runtime<br/>AgentSession · runtime/"] --> Store
     end
+    Store["pi-session-store (zero-disk)<br/>SessionStore / SessionJournalBackend / SessionRepository / codec / reducer"] --> Core["pi-core / pi-utils"]
     Runtime --> Agent["PiRuntime / Agent<br/>immutable generations and Agent loop"]
-    History --> Core["pi-core / pi-utils"]
 ```
 
-| Module | Owns | Does not own |
+| Crate / Module | Owns | Does not own |
 | --- | --- | --- |
-| Session History | v4 JSONL, one mutation sequence, trees/lanes, queries, context projection, isolated provenance, pure recovery reduction | Agent execution, plugin capability contracts, shell execution, frontends |
-| Session Runtime | one generation's input, activity, queues, delivery, retry, compaction, context activation, configuration, semantic events | generation replacement, managed child ownership, product discovery/defaults |
-| Session Management | stable handles, unique active paths, generation preparation/publication, isolated child lifetime, cross-generation observation | transcript reduction, input delivery policy, terminal/UI rendering |
-| Plugin Adapter | generation-bound native/JS capabilities, model/session/UI adaptation, typed/wire conversion | durable state, run admission and timing, a second runtime lifecycle |
+| `pi-session-store` | v4 state & pure codec, one mutation sequence, trees/lanes, queries, context projection, isolated provenance, pure recovery reduction, `SessionJournalBackend` & `SessionRepository` ports, `InMemorySessionRepository` | local `.jsonl` filesystem I/O, Agent execution, plugin capability contracts, shell execution |
+| `pi-session` Runtime | one generation's input, activity, queues, delivery, retry, compaction, context activation, configuration, semantic events | generation replacement, managed child ownership, product discovery/defaults, `.jsonl` I/O |
+| `pi-session` Management | stable handles, unique active storage keys, generation preparation/publication, `RepositorySessionFactory`, isolated child lifetime, cross-generation observation | transcript reduction, input delivery policy, terminal/UI rendering, `.jsonl` path layout |
+| `pi-session` Plugin Adapter | generation-bound native/JS capabilities, model/session/UI adaptation, typed/wire conversion | durable state, run admission and timing, a second runtime lifecycle |
+| `crates/pi-session-jsonl` | `JsonlJournalBackend`, `JsonlSessionRepo`, local `.jsonl` file open/create/fork/read helpers, `stage_session_import` / `StagedSessionImport` | generic runtime/session loop, non-file backends |
 
 `AgentSession` remains the runtime object; no public `SessionRuntime` wrapper is added around
 `PiRuntime`. The private `SessionSlot` replaces the old internal `AgentSessionRuntime` name and
 owns the current generation plus its factory. `SessionGenerationFactory` remains the injected
-product seam, implemented by the generic SDK and Coding composition. Runtime initial/restored
+product seam, implemented by the generic SDK (`AgentHarnessBuilder`, optionally configured with
+`.session_repository(...)`) and Coding composition (`ProductSessionFactory` wired to
+`pi-session-jsonl`). Runtime initial/restored
 configuration values live in `runtime/options`, so Session Runtime does not import Management or
 the concrete Plugin Adapter. It dispatches only `pi-plugin` contracts.
 
-History lives in `crates/pi-session/src/history/`; it uses `pi-core` and `pi-utils` values without
-importing Runtime, Management or plugin contracts. Its implementation modules are private, and
-`pi-session` re-exports its public values. This is an internal module seam within one crate;
-Cargo dependency checks apply to `pi-session` as a whole.
+Pure history types and storage ports live in `crates/pi-session-store`, which depends only on
+`pi-core` and `pi-utils` (zero `std::fs`, zero `same-file`, zero `tempfile`, zero `tokio`), and
+`pi-session` re-exports its public surface.
 
-Session History also owns native v4 import staging. `stage_session_import` creates an exclusive
-destination, copies the source byte-for-byte, validates the created handle as v4 storage, and returns
-a `StagedSessionImport` rollback owner. The source is opened read-only. Dropping an uncommitted
-stage retires the shared journal writer and removes only the filesystem identity created by that
-stage. The session-transfer plugin wraps the stage and its prepared `SessionStore` as an erased
-`PreparedSessionSwitch`, so managed replacement reuses the exact validated store, performs the last
-fallible identity check before lifecycle transition, publishes, and commits afterward.
+Native v4 `.jsonl` import staging lives in `crates/pi-session-jsonl`. `stage_session_import`
+creates an exclusive destination, copies the source byte-for-byte, validates the created handle as
+v4 storage, and returns a `StagedSessionImport` rollback owner. The source is opened read-only.
+Dropping an uncommitted stage retires the shared journal writer (via `SessionStore::retire_for_rollback`
+and `SessionJournalBackend::as_any` downcast for `same_file::Handle` identity checks) and removes
+only the filesystem identity created by that stage. The session-transfer plugin wraps the stage and
+its prepared `SessionStore` as an erased `PreparedSessionSwitch`, so managed replacement reuses the
+exact validated store, performs the last fallible identity check before lifecycle transition,
+publishes, and commits afterward.
 `SessionStore` is the mutable history owner, `SessionHistory` is its read-only view, and
-`SessionDocument` is a complete history snapshot. Rust callers use `pi_session::SessionStore` in
-place of `SessionLog` and pass prepared stores with `SessionSource::Store`. Direct storage operations
+`SessionDocument` is a complete history snapshot. Direct storage operations
 return `HistoryError`; runtime and managed operations use `SessionError` with explicit
 variant-preserving conversion. `ForkPosition` is a shared `pi-core` value re-exported through its
 existing plugin/session paths. These are Rust Interface changes, with no v4 schema or plugin-wire
@@ -257,14 +276,34 @@ reload, shutdown-hook checkpoint writes, ordered lifecycle hooks, and assistant/
 pairing before the next provider request. History performs pure interrupted-state reduction;
 Session Runtime applies accepted recovery writes. It does not replay external tool side effects.
 
-`SessionStore` decouples v4 history/reducer state from external storage via `SessionJournalBackend`.
-Without an attached backend (`CreateSessionOptions::ephemeral()` or `CreateSessionOptions::without_persistence()`,
-exposed by the CLI as `--no-session`), sessions run purely in memory with no file path or disk/memory
-boolean. `JsonlJournalBackend` implements Pi's deferred local `.jsonl` file storage, while server
-embedders can attach custom `SessionJournalBackend` implementations (`CreateSessionOptions::with_backend(...)`).
+`SessionStore` decouples v4 history/reducer state from external storage via the structured
+`SessionJournalBackend` trait (`append_mutations(&mut self, &[SessionMutation])`, `materialize`,
+`load`, `fork_staged`, `allocate_sibling_backend_spec`, `spawn_isolated_backend_spec`,
+`validate_isolated_child_locator`, `open_isolated_child`, `retire_for_rollback`) and
+`SessionRepository` (`list`, `create_backend_spec`, `open`, `read_document`, `normalize_locator`,
+`delete`). Without an attached backend (`CreateSessionOptions::ephemeral()` or
+`CreateSessionOptions::without_persistence()`, exposed by the CLI as `--no-session`), sessions run
+purely in memory with no file path or disk/memory boolean. `InMemorySessionRepository` provides a
+full zero-disk reference repository; `pi-session-jsonl::JsonlJournalBackend` and `JsonlSessionRepo`
+implement Pi's deferred local `.jsonl` file storage in `crates/pi-session-jsonl`; server
+embedders can attach custom SQLite/Postgres/S3/CBOR `SessionJournalBackend` and `SessionRepository`
+implementations via `CreateSessionOptions::backend_spec(...)` and
+`AgentHarnessBuilder::session_repository(...)` (or `RepositorySessionFactory`).
 New-session replacements, reloads and forks preserve non-persistent mode. Explicitly opening saved
 history selects its persistent store. A deferred persistent draft still cannot be forked until it
 materializes on its first user or assistant message.
+
+Cross-domain plugins likewise avoid dual memory/disk enums or fake path sentinels:
+- `pi-plugin-mcp` abstracts OAuth credential storage behind `McpCredentialRepository`
+  (`InMemoryMcpCredentialRepository` and `FileMcpCredentialRepository`, wired via
+  `McpOAuthCredentialStore::from_repository`).
+- `pi-plugin-skills` (`SkillOrigin::{Inline, File}`) and `pi-plugin-prompts`
+  (`PromptTemplateOrigin::{Inline, File}`) distinguish programmatic inline resources from local
+  files via typed enums instead of empty `PathBuf`s.
+- `pi-plugin-subagents` (`SubagentProfileOrigin::{Programmatic, File}`), `pi-plugin-models`
+  (`ModelsPluginOptions.path: Option<PathBuf>`), and `pi-runtime` (`ResourceDiagnostic` with
+  optional `path` and `source`) represent programmatic diagnostics and sources without fake
+  `"<programmatic>"` paths.
 
 ## Environment and Workspace
 
@@ -278,8 +317,8 @@ concepts. Instead:
 - `PrepareContext`, execution contexts (`ToolContext`, `CommandContext`, `AgentPluginContext`,
   `InputContext`, `SessionPluginContext`, `ProviderPluginContext`, `ProviderCallContext`),
   `SessionCatalog`, `PromptContext`, and `SystemPromptFactory::prepare` propagate `&Environment`
-  (`env()`). Native plugins use **ABI 42** (`PluginCreateV42`, `PluginCreateTuiV42`, and
-  `ProviderPluginCreateV42`).
+  (`env()`). Native plugins use **ABI 43** (`PluginCreateV43`, `PluginCreateTuiV43`, and
+  `ProviderPluginCreateV43`).
 - `SessionHeader` keeps durable Pi v4 compatibility through an open `extra: BTreeMap<String, Arc<RawValue>>`
   top-level wire-field map (preserving unknown wire fields losslessly while emitting no `"cwd"` for
   pure non-Coding SDK sessions). `SessionGenerationFactory::allocate_new_session` externalizes
@@ -4588,7 +4627,7 @@ Runtime fault isolation, transport resilience, and diagnostic observability are 
 
 - **Panic containment and terminal recovery:** `pi-plugin` wraps synchronous and polled asynchronous Agent, Session, Boundary, and Provider callbacks in `catch_unwind` (`PluginDiagnostic`), `ToolScheduler` converts panics in `prepare_arguments`, `validate_arguments`, and `execute` into structured `ToolResult` errors while preserving `tool_call`/`tool_result` pairing, `pi-runtime` isolates panicking slash commands as `RuntimeError::Command`, and `apps/pi-cli` installs a process-wide atomic panic hook that restores raw/alternate-screen terminal state before delegating to the panic printer.
 - **Transport timeouts and generative invariants:** `ReqwestTransportConfig` separates TCP connect timeout (default 30s), OS TCP keepalive (default 30s), initial header timeout, and per-chunk `stream_idle_timeout` (`PI_HTTP_STREAM_IDLE_TIMEOUT_SECS`, default 90s remote when `timeout` is unset). Property-based (`proptest`) suites verify arbitrary chunk splits in `SseDecoder`, interrupted/malformed tool-argument events in `StreamAssembler`, and arbitrary torn-tail/branch/compact/fork sequences in `SessionStore` and `AgentSession`, alongside a 1,000-turn `MultiSessionManager` soak and file-descriptor leak gate (`soak_stability`).
-- **Flight-recorder telemetry and `pi doctor`:** `pi-telemetry::FlightRecorderSink` maintains a bounded in-memory ring buffer and lazily writes size-rotated, credential-scrubbed JSONL spans below `<agent-dir>/logs/telemetry.jsonl`. `ProductSessionFactory` gates the recorder off until `bind_session` confirms `session.history().is_persistent()` (unless overridden by `PI_TELEMETRY_LOG=1`), keeping `--no-session` runs strictly disk-free. `pi doctor [--json]` inspects host native ABI/build fingerprints, storage locks, installed native plugins, offline auth readiness, workspace session integrity, and recent error spans without network calls or secret exposure.
+- **Flight-recorder telemetry and `pi doctor`:** `pi-telemetry` keeps its default feature set strictly zero-disk; opting into the `flight-recorder` feature (enabled by `pi-coding` and `pi-cli`) adds `FlightRecorderSink`, which maintains a bounded in-memory ring buffer and lazily writes size-rotated, credential-scrubbed JSONL spans below `<agent-dir>/logs/telemetry.jsonl`. `ProductSessionFactory` gates the recorder off until `bind_session` confirms `session.history().is_persistent()` (unless overridden by `PI_TELEMETRY_LOG=1`), keeping `--no-session` runs strictly disk-free. `pi doctor [--json]` inspects host native ABI/build fingerprints, storage locks, installed native plugins, offline auth readiness, workspace session integrity, and recent error spans without network calls or secret exposure.
 
 ## Next milestones
 
@@ -4798,12 +4837,12 @@ multiline editing and notifications.
 The CLI TUI is currently the renderer for declarative surfaces and Pi terminal components;
 other frontends need their own surface adapter before enabling those operations.
 
-### Semantic transcript Presentation IR, First-Class Ratatui TUI Plugin SDK, and Activity channel (ABI 40 / ABI 42)
+### Semantic transcript Presentation IR, First-Class Ratatui TUI Plugin SDK, and Activity channel (ABI 40 / ABI 43)
 
 Complementing the interactive `UiSurfaceFrame` protocol above (which serves mounted JS widgets,
 dialogs, overlays, and legacy Pi JS components), **ABI 40** introduced a stateless,
 frontend-agnostic transcript presentation layer and generic background activity channel, and
-**ABI 42** established a two-tier UI plugin architecture separating cross-frontend semantic IR
+**ABI 42 / ABI 43** established a two-tier UI plugin architecture separating cross-frontend semantic IR
 from first-class Rust Ratatui TUI plugins:
 
 - **Stateless `Presentation` IR (`pi-plugin::presentation`):** Plugins describe tool cards and
@@ -4839,18 +4878,17 @@ from first-class Rust Ratatui TUI plugins:
   - Host services (`TuiHost`) expose host theme tokens, width-aware cached entry/tool rendering,
     Markdown, unified/split diffs, syntax highlighting, and LaTeX math rendering using `ratatui-core`
     types exclusively.
-- **Generic Plugin Settings Namespaces (`pi-plugin::PluginSettingsStore`):** `PrepareContext` and
-  `CommandContext` expose `settings()` (`PluginSettingsStore`) so each plugin reads/writes its own
-  top-level namespace in `settings.json` (`get_namespace` / `patch_namespace`, plus layered scope
-  discovery via `scopes()` returning `PluginSettingsScopeInfo` and per-scope
-  `get_namespace_in_scope` / `patch_namespace_in_scope`) without hardcoding plugin-specific fields
-  in `pi-settings` or `pi-coding::Features` and without leaking `Project`/`Workspace` types into
-  `pi-plugin`. `CodingPluginSettingsStore` maps Coding's `Global < Project (trusted) < Workspace`
-  layers onto this contract, enforcing project-trust and workspace-read-only boundaries.
-- **Native `cdylib` Ratatui Plugins (ABI 42):** External dynamic-library plugins enable
+- **Plugin-Owned Optional Settings Ports (ABI 43):** `pi-plugin` stays free of host settings
+  persistence (`PrepareContext` and `CommandContext` carry only domain-neutral `Environment`).
+  Plugins that support persistent preferences (such as `pi-plugin-tidy`'s optional
+  `TidySettingsStore`) define their own domain-neutral port and work purely in memory when no store
+  is injected; Coding attaches a thin host adapter (`CodingTidySettingsStore`) onto
+  `pi-settings::SettingsManager`, enforcing `Global < Project (trusted) < Workspace` boundaries
+  without leaking settings concepts into `pi-plugin`.
+- **Native `cdylib` Ratatui Plugins (ABI 43):** External dynamic-library plugins enable
   `pi-plugin = { ..., features = ["native", "ratatui"] }` and annotate `impl Plugin` with
-  `#[pi_plugin::native_plugin(ratatui)]`, emitting both `pi_plugin_create_v42` (headless fallback)
-  and `pi_plugin_create_tui_v42` (constructing `(Arc<dyn Plugin>, Arc<dyn TuiPlugin>)` from one
+  `#[pi_plugin::native_plugin(ratatui)]`, emitting both `pi_plugin_create_v43` (headless fallback)
+  and `pi_plugin_create_tui_v43` (constructing `(Arc<dyn Plugin>, Arc<dyn TuiPlugin>)` from one
   shared `Arc<Self>`). `NativePluginDescriptorV1` carries layout-invariant `ratatui_abi_version`
   and `ratatui_fingerprint` fields verified by `pi-plugin-manager` before resolving the Ratatui
   constructor; plain native `cdylib` plugins without `ratatui` load cleanly in TUI hosts, and

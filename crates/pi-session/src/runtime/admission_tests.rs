@@ -30,7 +30,6 @@ impl Plugin for BlockingFirstResponse {
 
 #[tokio::test]
 async fn live_model_and_thinking_changes_reach_the_next_request_and_preserve_streamed_history() {
-    let directory = tempfile::tempdir().unwrap();
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let scripted = ScriptedProviderPlugin::scripted([
@@ -69,13 +68,9 @@ async fn live_model_and_thinking_changes_reach_the_next_request_and_preserve_str
         .provider(scripted)
         .build()
         .unwrap();
-    let session = AgentSession::create(
-        runtime,
-        directory.path().join("session.jsonl"),
-        Default::default(),
-    )
-    .await
-    .unwrap();
+    let session = AgentSession::create_ephemeral(runtime, Default::default())
+        .await
+        .unwrap();
     let generation = session.runtime().generation();
     let running = {
         let session = session.clone();
@@ -211,7 +206,6 @@ impl Command for InputOrderCommand {
 #[tokio::test]
 async fn resource_commands_expand_after_input_hooks_across_submission_paths() {
     use pi_plugin::InputStreamingBehavior;
-    let directory = tempfile::tempdir().unwrap();
     let inputs = Arc::new(Mutex::new(Vec::new()));
     let runtime = PiRuntime::builder()
         .plugin(InputOrderPlugin(inputs.clone()))
@@ -262,13 +256,9 @@ async fn resource_commands_expand_after_input_hooks_across_submission_paths() {
         ]
     );
     inputs.lock().unwrap().clear();
-    let session = AgentSession::create(
-        runtime,
-        directory.path().join("session.jsonl"),
-        Default::default(),
-    )
-    .await
-    .unwrap();
+    let session = AgentSession::create_ephemeral(runtime, Default::default())
+        .await
+        .unwrap();
     session.prompt("/order-extension session").await.unwrap();
     session.prompt("/skill:order session").await.unwrap();
     assert!(matches!(
@@ -349,7 +339,6 @@ impl Plugin for RpcInputProbe {
 #[tokio::test]
 async fn explicit_streaming_policy_runs_commands_and_rpc_input_hooks_before_rejection() {
     use pi_plugin::{InputSource, InputStreamingBehavior};
-    let directory = tempfile::tempdir().unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
     let inputs = Arc::new(Mutex::new(Vec::new()));
     let runtime = PiRuntime::builder()
@@ -360,13 +349,9 @@ async fn explicit_streaming_policy_runs_commands_and_rpc_input_hooks_before_reje
         ]))
         .build()
         .unwrap();
-    let session = AgentSession::create(
-        runtime,
-        directory.path().join("session.jsonl"),
-        Default::default(),
-    )
-    .await
-    .unwrap();
+    let session = AgentSession::create_ephemeral(runtime, Default::default())
+        .await
+        .unwrap();
     let mut events = session.subscribe();
     let (sender, started) = tokio::sync::oneshot::channel();
     let running = {
@@ -462,7 +447,6 @@ async fn explicit_streaming_policy_runs_commands_and_rpc_input_hooks_before_reje
 
 #[tokio::test]
 async fn abort_waits_for_settled_callbacks_before_acknowledging_idle() {
-    let directory = tempfile::tempdir().unwrap();
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let runtime = PiRuntime::builder()
@@ -475,13 +459,9 @@ async fn abort_waits_for_settled_callbacks_before_acknowledging_idle() {
         ]))
         .build()
         .unwrap();
-    let session = AgentSession::create(
-        runtime,
-        directory.path().join("session.jsonl"),
-        Default::default(),
-    )
-    .await
-    .unwrap();
+    let session = AgentSession::create_ephemeral(runtime, Default::default())
+        .await
+        .unwrap();
     let (sender, started) = tokio::sync::oneshot::channel();
     let running = {
         let session = session.clone();
@@ -510,7 +490,6 @@ async fn abort_waits_for_settled_callbacks_before_acknowledging_idle() {
 #[tokio::test]
 async fn summarization_retries_publish_progress_and_use_the_current_session_policy() {
     for branch in [false, true] {
-        let directory = tempfile::tempdir().unwrap();
         let runtime = scripted_runtime([
             ScriptedTurn::Text("first answer".into()),
             ScriptedTurn::Text("abandoned answer".into()),
@@ -518,9 +497,8 @@ async fn summarization_retries_publish_progress_and_use_the_current_session_poli
             ScriptedTurn::Text("summary recovered".into()),
             ScriptedTurn::Text("retained turn summary".into()),
         ]);
-        let session = AgentSession::create(
+        let session = AgentSession::create_ephemeral(
             runtime,
-            directory.path().join("session.jsonl"),
             AgentSessionOptions::default()
                 .compaction(CompactionSettings {
                     keep_recent_tokens: 1,
@@ -591,13 +569,11 @@ async fn summarization_retries_publish_progress_and_use_the_current_session_poli
 
 #[tokio::test]
 async fn aborting_summarization_backoff_finishes_retry_progress_without_another_attempt() {
-    let directory = tempfile::tempdir().unwrap();
-    let session = AgentSession::create(
+    let session = AgentSession::create_ephemeral(
         scripted_runtime([
             ScriptedTurn::Text("answer".into()),
             ScriptedTurn::Error("Connection closed.".into()),
         ]),
-        directory.path().join("session.jsonl"),
         AgentSessionOptions::default()
             .compaction(CompactionSettings {
                 keep_recent_tokens: 1,
@@ -660,15 +636,13 @@ async fn aborting_summarization_backoff_finishes_retry_progress_without_another_
 
 #[tokio::test]
 async fn manual_compaction_aborts_the_active_turn_before_summarizing() {
-    let directory = tempfile::tempdir().unwrap();
-    let session = AgentSession::create(
+    let session = AgentSession::create_ephemeral(
         scripted_runtime([
             ScriptedTurn::Text("saved answer".into()),
             ScriptedTurn::WaitForAbort,
             ScriptedTurn::Text("summary".into()),
             ScriptedTurn::Text("turn summary".into()),
         ]),
-        directory.path().join("session.jsonl"),
         AgentSessionOptions::default().compaction(CompactionSettings {
             keep_recent_tokens: 1,
             ..Default::default()
@@ -717,14 +691,9 @@ async fn manual_compaction_aborts_the_active_turn_before_summarizing() {
 
 #[tokio::test]
 async fn manual_compaction_reports_empty_and_already_compacted_with_terminal_events() {
-    let directory = tempfile::tempdir().unwrap();
-    let session = AgentSession::create(
-        scripted_runtime([]),
-        directory.path().join("session.jsonl"),
-        Default::default(),
-    )
-    .await
-    .unwrap();
+    let session = AgentSession::create_ephemeral(scripted_runtime([]), Default::default())
+        .await
+        .unwrap();
     for (already, expected) in [
         (false, "Nothing to compact (session too small)"),
         (true, "Already compacted"),
@@ -780,7 +749,6 @@ async fn manual_compaction_reports_empty_and_already_compacted_with_terminal_eve
 
 #[tokio::test]
 async fn prompt_receipt_follows_admission_and_precedes_provider_execution() {
-    let directory = tempfile::tempdir().unwrap();
     let plugin = ScriptedProviderPlugin::scripted([ScriptedTurn::WaitForAbort]);
     let provider = plugin.provider();
     let runtime = PiRuntime::builder()
@@ -792,13 +760,9 @@ async fn prompt_receipt_follows_admission_and_precedes_provider_execution() {
         })
         .build()
         .unwrap();
-    let session = AgentSession::create(
-        runtime,
-        directory.path().join("session.jsonl"),
-        Default::default(),
-    )
-    .await
-    .unwrap();
+    let session = AgentSession::create_ephemeral(runtime, Default::default())
+        .await
+        .unwrap();
     let (sender, receiver) = tokio::sync::oneshot::channel();
     let running = {
         let session = Arc::clone(&session);
@@ -833,11 +797,9 @@ async fn prompt_receipt_follows_admission_and_precedes_provider_execution() {
 
 #[tokio::test]
 async fn prompt_receipt_reports_handled_input_and_omits_failed_preparation() {
-    let directory = tempfile::tempdir().unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
-    let session = AgentSession::create(
+    let session = AgentSession::create_ephemeral(
         explicit_command_runtime(Arc::clone(&calls), ScriptedTurn::WaitForAbort),
-        directory.path().join("session.jsonl"),
         Default::default(),
     )
     .await

@@ -251,11 +251,8 @@ async fn domain_target_continues_after_tools_reloads_factories_and_persists_arti
 
 async fn assert_manager_closed(manager: &MultiSessionManager) {
     assert!(manager.sessions().is_empty());
-    let directory = tempfile::tempdir().unwrap();
     let result = manager
-        .create_session(pi_session::CreateSessionOptions::jsonl(
-            directory.path().join("closed.jsonl"),
-        ))
+        .create_session(pi_session::CreateSessionOptions::ephemeral())
         .await;
     assert!(matches!(
         result,

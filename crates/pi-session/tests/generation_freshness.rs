@@ -6,8 +6,8 @@ use pi_agent::AgentOptions;
 use pi_core::{ModelId, ProviderId};
 use pi_runtime::PiRuntime;
 use pi_session::{
-    AgentSessionOptions, CreateSessionOptions, MultiSessionManager, PreparedSessionGeneration,
-    SessionError, SessionGenerationRequest,
+    AgentSessionOptions, CreateSessionOptions, InMemorySessionRepository, MultiSessionManager,
+    PreparedSessionGeneration, SessionError, SessionGenerationRequest, SessionRepository,
 };
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 
@@ -42,22 +42,24 @@ fn manager(revision: Arc<AtomicUsize>, fail: Arc<AtomicBool>) -> MultiSessionMan
 
 #[tokio::test]
 async fn external_change_publishes_before_provider_submission_without_materializing_a_draft() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("draft.jsonl");
+    let repo = InMemorySessionRepository::new();
     let revision = Arc::new(AtomicUsize::new(0));
     let manager = manager(revision.clone(), Arc::new(AtomicBool::new(false)));
     let session = manager
-        .create_session(CreateSessionOptions::jsonl(&path))
+        .create_session(CreateSessionOptions::backend_spec(
+            repo.create_backend_spec("draft").unwrap(),
+        ))
         .await
         .unwrap();
     let before = session.current();
     let identity = session.id();
-    assert!(!path.exists());
+    assert!(!before.history().is_materialized());
+    assert!(repo.list().unwrap().is_empty());
     revision.store(1, Ordering::SeqCst);
     before.prompt("use fresh generation").await.unwrap();
     assert!(!Arc::ptr_eq(&before, &session.current()));
     assert_eq!(session.id(), identity);
-    let journal = std::fs::read_to_string(&path).unwrap();
+    let journal = repo.open("draft").unwrap().encode_jsonl().unwrap();
     assert!(journal.contains("fresh revision 1"), "{journal}");
     assert!(!journal.contains("fresh revision 0"));
     assert!(!journal.contains("generation_freshness"));
@@ -66,13 +68,14 @@ async fn external_change_publishes_before_provider_submission_without_materializ
 
 #[tokio::test]
 async fn failed_freshness_preparation_preserves_old_generation_and_retries_without_a_journal() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("draft.jsonl");
+    let repo = InMemorySessionRepository::new();
     let revision = Arc::new(AtomicUsize::new(0));
     let fail = Arc::new(AtomicBool::new(false));
     let manager = manager(revision.clone(), fail.clone());
     let session = manager
-        .create_session(CreateSessionOptions::jsonl(&path))
+        .create_session(CreateSessionOptions::backend_spec(
+            repo.create_backend_spec("draft").unwrap(),
+        ))
         .await
         .unwrap();
     let before = session.current();
@@ -82,11 +85,12 @@ async fn failed_freshness_preparation_preserves_old_generation_and_retries_witho
     assert!(error.to_string().contains("fixture candidate rejected"));
     assert!(Arc::ptr_eq(&before, &session.current()));
     assert!(before.is_idle());
-    assert!(!path.exists());
+    assert!(!before.history().is_materialized());
+    assert!(repo.list().unwrap().is_empty());
     fail.store(false, Ordering::SeqCst);
     before.prompt("retry").await.unwrap();
     assert!(!Arc::ptr_eq(&before, &session.current()));
-    let journal = std::fs::read_to_string(&path).unwrap();
+    let journal = repo.open("draft").unwrap().encode_jsonl().unwrap();
     assert!(!journal.contains("not admitted"));
     assert!(journal.contains("fresh revision 1"));
     manager.shutdown().await.unwrap();

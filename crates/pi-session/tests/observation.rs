@@ -8,9 +8,10 @@ use pi_plugin::{Plugin, PluginError, SessionPluginContext};
 use pi_runtime::PiRuntime;
 use pi_session::{
     AgentSessionEvent, AgentSessionOptions, AgentSessionReplacement, CreateSessionOptions,
-    MultiSessionManager, NoticeLevel, PreparedSessionGeneration, SessionBeforeSwitchEvent,
-    SessionBeforeSwitchResult, SessionError, SessionGenerationFactory, SessionGenerationRequest,
-    SessionObservation, SessionResetReason, SessionStartEvent, SessionStartReason, SessionUpdate,
+    InMemorySessionRepository, MultiSessionManager, NoticeLevel, PreparedSessionGeneration,
+    SessionBeforeSwitchEvent, SessionBeforeSwitchResult, SessionError, SessionGenerationFactory,
+    SessionGenerationRequest, SessionObservation, SessionRepository, SessionResetReason,
+    SessionStartEvent, SessionStartReason, SessionUpdate,
 };
 use pi_test_support::ScriptedProviderPlugin;
 use tokio::sync::Notify;
@@ -90,12 +91,9 @@ async fn next(observation: &mut SessionObservation) -> SessionUpdate {
 
 #[tokio::test]
 async fn replacements_coalesce_and_never_relabel_old_generation_events() {
-    let directory = tempfile::tempdir().unwrap();
     let manager = MultiSessionManager::new(Factory(Arc::default()));
     let handle = manager
-        .create_session(CreateSessionOptions::jsonl(
-            directory.path().join("first.jsonl"),
-        ))
+        .create_session(CreateSessionOptions::ephemeral())
         .await
         .unwrap();
     let mut observation = handle.observe();
@@ -132,9 +130,7 @@ async fn replacements_coalesce_and_never_relabel_old_generation_events() {
     );
 
     handle
-        .replace_session(CreateSessionOptions::jsonl(
-            directory.path().join("second.jsonl"),
-        ))
+        .replace_session(CreateSessionOptions::ephemeral())
         .await
         .unwrap();
     assert!(matches!(
@@ -151,12 +147,12 @@ async fn replacements_coalesce_and_never_relabel_old_generation_events() {
 
 #[tokio::test]
 async fn failed_and_cancelled_replacements_keep_the_current_epoch_and_stream() {
-    let directory = tempfile::tempdir().unwrap();
+    let repo = InMemorySessionRepository::new();
     let fixture = Arc::new(Fixture::default());
     let manager = MultiSessionManager::new(Factory(Arc::clone(&fixture)));
     let handle = manager
-        .create_session(CreateSessionOptions::jsonl(
-            directory.path().join("first.jsonl"),
+        .create_session(CreateSessionOptions::backend_spec(
+            repo.create_backend_spec("first").unwrap(),
         ))
         .await
         .unwrap();
@@ -168,8 +164,8 @@ async fn failed_and_cancelled_replacements_keep_the_current_epoch_and_stream() {
     fixture.cancel.store(true, Ordering::Release);
     assert_eq!(
         handle
-            .replace_session(CreateSessionOptions::jsonl(
-                directory.path().join("cancelled.jsonl"),
+            .replace_session(CreateSessionOptions::backend_spec(
+                repo.create_backend_spec("cancelled").unwrap(),
             ))
             .await
             .unwrap(),
@@ -184,19 +180,16 @@ async fn failed_and_cancelled_replacements_keep_the_current_epoch_and_stream() {
     );
     assert!(Arc::ptr_eq(&observation.current(), &first));
     assert!(!first.is_closed());
-    assert!(!directory.path().join("cancelled.jsonl").exists());
+    assert!(repo.open("cancelled").is_err());
     manager.shutdown().await.unwrap();
 }
 
 #[tokio::test]
 async fn retired_generation_during_reload_is_not_final_closure() {
-    let directory = tempfile::tempdir().unwrap();
     let fixture = Arc::new(Fixture::default());
     let manager = MultiSessionManager::new(Factory(Arc::clone(&fixture)));
     let handle = manager
-        .create_session(CreateSessionOptions::jsonl(
-            directory.path().join("session.jsonl"),
-        ))
+        .create_session(CreateSessionOptions::ephemeral())
         .await
         .unwrap();
     let mut observation = handle.observe();
@@ -228,12 +221,9 @@ async fn retired_generation_during_reload_is_not_final_closure() {
 
 #[tokio::test]
 async fn lag_resets_state_and_then_resumes_after_the_snapshot_revision() {
-    let directory = tempfile::tempdir().unwrap();
     let manager = MultiSessionManager::new(Factory(Arc::default()));
     let handle = manager
-        .create_session(CreateSessionOptions::jsonl(
-            directory.path().join("session.jsonl"),
-        ))
+        .create_session(CreateSessionOptions::ephemeral())
         .await
         .unwrap();
     let mut observation = handle.observe();
@@ -277,12 +267,9 @@ async fn lag_resets_state_and_then_resumes_after_the_snapshot_revision() {
 
 #[tokio::test]
 async fn close_drains_final_events_and_terminates_even_when_handles_are_retained() {
-    let directory = tempfile::tempdir().unwrap();
     let manager = MultiSessionManager::new(Factory(Arc::default()));
     let handle = manager
-        .create_session(CreateSessionOptions::jsonl(
-            directory.path().join("session.jsonl"),
-        ))
+        .create_session(CreateSessionOptions::ephemeral())
         .await
         .unwrap();
     let mut observation = handle.observe();

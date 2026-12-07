@@ -147,7 +147,7 @@ async fn image_attachments_reach_provider_and_storage_in_each_frontend() {
         let handle = sessions
             .create_session(
                 pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                    pi_session::CreateSessionOptions::jsonl(&path),
+                    pi_coding::jsonl_session_options(&path),
                     directory.path(),
                 )
                 .unwrap(),
@@ -228,7 +228,7 @@ async fn name_and_session_commands_use_the_active_session_log() {
     let runtime = sessions
         .create_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_session::CreateSessionOptions::jsonl(directory.path().join("session.jsonl")),
+                pi_coding::jsonl_session_options(directory.path().join("session.jsonl")),
                 directory.path(),
             )
             .unwrap(),
@@ -353,7 +353,7 @@ async fn slash_commands_do_not_show_working_before_agent_execution() {
     let handle = sessions
         .create_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_session::CreateSessionOptions::jsonl(directory.path().join("session.jsonl")),
+                pi_coding::jsonl_session_options(directory.path().join("session.jsonl")),
                 directory.path(),
             )
             .unwrap(),
@@ -764,13 +764,12 @@ async fn app_reads_skill_commands_from_the_active_runtime_generation() {
             .unwrap(),
         )
         .plugin(pi_plugin_skills::SkillsPlugin::from_skills([
-            pi_plugin_skills::SkillInfo {
-                name: "runtime-skill".to_string(),
-                description: "Loaded by the active runtime".to_string(),
-                file_path: directory.path().join("runtime-skill/SKILL.md"),
-                content: "runtime body".to_string(),
-                disable_model_invocation: false,
-            },
+            pi_plugin_skills::SkillInfo::from_file(
+                "runtime-skill",
+                "Loaded by the active runtime",
+                directory.path().join("runtime-skill/SKILL.md"),
+                "runtime body",
+            ),
         ]))
         .agent_options(pi_agent::AgentOptions {
             provider_id: pi_core::ProviderId::new("openai-compatible"),
@@ -778,9 +777,11 @@ async fn app_reads_skill_commands_from_the_active_runtime_generation() {
         })
         .build()
         .unwrap();
-    let session = AgentSession::create(
+    let session = AgentSession::create_with_spec(
         runtime,
-        directory.path().join("session.jsonl"),
+        pi_session_jsonl::JsonlJournalBackend::deferred_spec(
+            directory.path().join("session.jsonl"),
+        ),
         Default::default(),
     )
     .await
@@ -1129,7 +1130,7 @@ fn live_usage_counts_entries_and_detached_adjustments_once() {
 async fn resumed_app_restores_all_entry_usage_and_unknown_compacted_context() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("session.jsonl");
-    let log = SessionStore::create(
+    let log = pi_session_jsonl::create_jsonl(
         &path,
         pi_coding::SessionHeaderWorkspaceExt::with_cwd(
             SessionHeader::new("usage-resume"),
@@ -1202,9 +1203,13 @@ async fn resumed_app_restores_all_entry_usage_and_unknown_compacted_context() {
         .system_prompt(pi_runtime::SystemPrompt::Final("test".to_string()))
         .build()
         .unwrap();
-    let session = AgentSession::open(runtime, &path, Default::default())
-        .await
-        .unwrap();
+    let session = AgentSession::open_store(
+        runtime,
+        pi_session_jsonl::open_jsonl_handle(&path).unwrap(),
+        Default::default(),
+    )
+    .await
+    .unwrap();
 
     let mut app = App::new(&session, &session.snapshot());
 
@@ -1253,9 +1258,11 @@ async fn model_command_opens_models_from_the_active_runtime_registry() {
         .system_prompt(pi_runtime::SystemPrompt::Final("test".to_string()))
         .build()
         .unwrap();
-    let session = AgentSession::create(
+    let session = AgentSession::create_with_spec(
         runtime,
-        directory.path().join("session.jsonl"),
+        pi_session_jsonl::JsonlJournalBackend::deferred_spec(
+            directory.path().join("session.jsonl"),
+        ),
         Default::default(),
     )
     .await
@@ -1288,7 +1295,7 @@ fn resume_catalog_discovers_session_information_for_the_current_cwd() {
     std::fs::create_dir_all(&other_cwd).unwrap();
 
     let current_path = sessions.join("current.jsonl");
-    let current = pi_session::SessionStore::create(
+    let current = pi_session_jsonl::create_jsonl(
         &current_path,
         pi_coding::SessionHeaderWorkspaceExt::with_cwd(
             pi_session::SessionHeader::new("current"),
@@ -1305,7 +1312,7 @@ fn resume_catalog_discovers_session_information_for_the_current_cwd() {
         .unwrap();
 
     let previous_path = sessions.join("previous.jsonl");
-    let previous = pi_session::SessionStore::create(
+    let previous = pi_session_jsonl::create_jsonl(
         &previous_path,
         pi_coding::SessionHeaderWorkspaceExt::with_cwd(
             pi_session::SessionHeader::new("previous"),
@@ -1324,7 +1331,7 @@ fn resume_catalog_discovers_session_information_for_the_current_cwd() {
         .set_name(Some("Resume polish".to_string()))
         .unwrap();
 
-    pi_session::SessionStore::create(
+    pi_session_jsonl::create_jsonl(
         sessions.join("other.jsonl"),
         pi_coding::SessionHeaderWorkspaceExt::with_cwd(
             pi_session::SessionHeader::new("other"),
@@ -1381,7 +1388,7 @@ fn resume_session_catalog_isolates_same_cwd_workspace_presets_and_shows_all_on_t
                 .set_metadata_field("pi-rs.workspace-preset", Some(encoded))
                 .unwrap();
         }
-        drop(pi_session::SessionStore::create(path, header).unwrap());
+        drop(pi_session_jsonl::create_jsonl(path, header).unwrap());
     };
     write_session(&review_path, "s-review", Some("review"));
     write_session(&impl_path, "s-impl", Some("impl"));
@@ -1582,7 +1589,7 @@ async fn pi_hotkeys_theme_preview_and_settings_picker_persist_and_revert_cleanly
     let session_handle = sessions
         .create_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_session::CreateSessionOptions::jsonl(cwd.join("session.jsonl")),
+                pi_coding::jsonl_session_options(cwd.join("session.jsonl")),
                 &cwd,
             )
             .unwrap(),
@@ -1706,7 +1713,7 @@ fn resume_scanner_handles_multibyte_cjk_at_128_and_256_byte_boundaries() {
     // both the `message_start + 128` slice boundary and the `256` head slice boundary.
     for pad in 0..80 {
         let candidate_path = sessions.join(format!("cjk-{pad}.jsonl"));
-        let store = pi_session::SessionStore::create(
+        let store = pi_session_jsonl::create_jsonl(
             &candidate_path,
             pi_coding::SessionHeaderWorkspaceExt::with_cwd(
                 pi_session::SessionHeader::new(format!("cjk-{pad}")),
@@ -1881,7 +1888,7 @@ async fn execute_app_action_dispatches_model_thinking_and_tools_actions() {
     let handle = sessions
         .create_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_session::CreateSessionOptions::jsonl(directory.path().join("session.jsonl")),
+                pi_coding::jsonl_session_options(directory.path().join("session.jsonl")),
                 directory.path(),
             )
             .unwrap(),

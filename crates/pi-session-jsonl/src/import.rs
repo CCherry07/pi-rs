@@ -1,9 +1,12 @@
-//! Non-destructive staging for native v4 session journals.
+//! Non-destructive staging for native v4 `.jsonl` session journals.
 
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 
-use crate::history::{HistoryError, SessionStore};
+use pi_session_store::{HistoryError, SessionStore};
+
+use crate::backend::JsonlJournalBackend;
+use crate::store::open_created_handle_preserving_bytes;
 
 #[derive(Debug)]
 struct OwnedDestination {
@@ -35,9 +38,6 @@ impl OwnedDestination {
         let identity = match file.try_clone().and_then(identify) {
             Ok(identity) => identity,
             Err(error) => {
-                // The identity probe consumed only a clone. Use the original
-                // handle for one fail-closed cleanup attempt; if even that
-                // identity read fails, never remove an unverified pathname.
                 if let Ok(identity) = same_file::Handle::from_file(file) {
                     let _ = remove_file_if_owned(path, identity);
                 }
@@ -77,10 +77,6 @@ impl Drop for OwnedDestination {
 struct QuarantinedDestination {
     original: PathBuf,
     quarantine: PathBuf,
-    // Keep the expected, public-name, and quarantine observations alive
-    // through the namespace operation. They do not turn pathname unlink into
-    // a portable conditional unlink, but they prevent cleanup from authorizing
-    // removal after any identity mismatch we can observe.
     identities: Vec<same_file::Handle>,
 }
 
@@ -100,10 +96,6 @@ impl QuarantinedDestination {
     }
 
     fn remove(self) -> std::io::Result<()> {
-        // POSIX exposes no portable unlink-if-inode-matches primitive. The
-        // final retained-handle check below is paired with this unguessable,
-        // transaction-private sibling name; callers with directory-write
-        // access must not mutate that private namespace.
         std::fs::remove_file(&self.quarantine)
     }
 
@@ -114,11 +106,6 @@ fn remove_file_if_owned(path: &Path, expected: same_file::Handle) -> std::io::Re
     remove_file_if_owned_with(path, expected, || {}, || {})
 }
 
-// The first identity check avoids disturbing an obvious replacement but does
-// not authorize deletion. Move the public name out of the way and recheck it:
-// once the no-replace rename succeeds, a replacement installed at `path`
-// cannot be touched by cleanup; only the transaction-unique quarantine name
-// is eligible for removal.
 fn remove_file_if_owned_with(
     path: &Path,
     expected: same_file::Handle,
@@ -161,9 +148,6 @@ fn remove_file_if_owned_with(
     let owned_before_final_check = current == *quarantined.expected_identity();
     quarantined.retain_identity(current);
     if !owned_before_final_check {
-        // This replacement came from the public name between the first check
-        // and quarantine rename. Put it back without clobbering any newer
-        // public replacement.
         quarantined.restore()?;
         return Ok(false);
     }
@@ -185,8 +169,6 @@ fn remove_file_if_owned_with(
     let owned_at_operation = final_observed == *quarantined.expected_identity();
     quarantined.retain_identity(final_observed);
     if !owned_at_operation {
-        // A private-name replacement is unrelated. Leave it untouched at the
-        // quarantine path and keep the requested destination available.
         quarantined.preserve();
         return Ok(false);
     }
@@ -200,10 +182,6 @@ fn quarantine_path(path: &Path) -> PathBuf {
 }
 
 fn rename_noreplace(source: &Path, destination: &Path) -> std::io::Result<()> {
-    // `TempPath::persist_noclobber` uses renameat2/renameatx where available,
-    // a create-only hard-link fallback elsewhere, and MoveFileExW *without*
-    // MOVEFILE_REPLACE_EXISTING on Windows. On failure, reclaim the arbitrary
-    // source path so TempPath's cleanup cannot remove the owned quarantine.
     let source = tempfile::TempPath::try_from_path(source.to_path_buf())?;
     match source.persist_noclobber(destination) {
         Ok(()) => Ok(()),
@@ -227,10 +205,6 @@ fn rename_noreplace(source: &Path, destination: &Path) -> std::io::Result<()> {
 }
 
 /// A validated v4 destination that is deleted unless explicitly committed.
-///
-/// The store can be cloned into generation preparation while this guard retains
-/// publication ownership. Committing consumes the guard and leaves the
-/// destination in place; every other exit removes the staged file.
 #[derive(Debug)]
 pub struct StagedSessionImport {
     store: SessionStore,
@@ -254,7 +228,17 @@ impl StagedSessionImport {
         let identity = self.destination_identity.as_ref().ok_or_else(|| {
             HistoryError::Storage("staged session import is no longer publication-owned".into())
         })?;
-        self.store.validate_staged_identity(identity)
+        self.store.inspect_backend(|backend| {
+            let Some(jsonl) = backend
+                .and_then(|backend| backend.as_any())
+                .and_then(|any| any.downcast_ref::<JsonlJournalBackend>())
+            else {
+                return Err(HistoryError::Storage(
+                    "staged session writer is not backed by a materialized JSONL file".to_string(),
+                ));
+            };
+            jsonl.validate_staged_identity(identity)
+        })
     }
 
     pub fn commit(mut self) {
@@ -265,16 +249,13 @@ impl StagedSessionImport {
 impl Drop for StagedSessionImport {
     fn drop(&mut self) {
         if let Some(identity) = self.destination_identity.take() {
-            self.store.close_writer_for_staged_rollback();
+            self.store.retire_for_rollback();
             let _ = remove_file_if_owned(&self.destination, identity);
         }
     }
 }
 
 /// Copies a native v4 source into a new validated destination.
-///
-/// The source remains read-only. The destination must not exist and is removed
-/// when validation or staged ownership ends without a commit.
 pub fn stage_session_import(
     source: &Path,
     destination: &Path,
@@ -293,11 +274,7 @@ fn stage_session_import_with(
     let (mut file, ownership) = OwnedDestination::create(destination)?;
     copy_v4(source, &mut file)?;
     after_bytes_written();
-    let store = SessionStore::open_created_handle_preserving_bytes(
-        destination,
-        file,
-        ownership.identity(),
-    )?;
+    let store = open_created_handle_preserving_bytes(destination, file, ownership.identity())?;
     Ok(StagedSessionImport {
         store,
         destination: destination.to_path_buf(),
@@ -317,14 +294,15 @@ mod tests {
     use std::cell::RefCell;
     use std::fs;
 
-    use crate::{SessionHeader, SessionStore};
+    use pi_session_store::SessionHeader;
 
     use super::*;
+    use crate::store::create_jsonl;
 
     fn create_source(path: &Path, cwd: &Path, id: &str) {
         let mut header = SessionHeader::new(id);
         header.set_wire_field_value("cwd", Some(&cwd)).unwrap();
-        SessionStore::create(path, header).unwrap();
+        create_jsonl(path, header).unwrap();
     }
 
     #[cfg(unix)]
@@ -360,11 +338,8 @@ mod tests {
         let (mut actual_file, actual) = OwnedDestination::create(&actual_path).unwrap();
         copy_v4(&source, &mut actual_file).unwrap();
 
-        let store = SessionStore::open_created_handle_preserving_bytes(
-            &actual_path,
-            actual_file,
-            expected.identity(),
-        );
+        let store =
+            open_created_handle_preserving_bytes(&actual_path, actual_file, expected.identity());
 
         assert!(store.is_err());
         drop(actual);

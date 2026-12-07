@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -12,11 +12,11 @@ use pi_runtime::{PiRuntime, PiRuntimeBuilder};
 use serde_json::{Map, Value, value::RawValue};
 
 use super::LiveRuntimeScopeId;
-use super::options::{SessionBackendFactory, SessionPersistenceConfig};
+use super::options::{SessionBackendSpec, SessionPersistenceConfig};
 use crate::runtime::RestoredSessionConfiguration;
 use crate::{
     AgentSession, AgentSessionInitialState, AgentSessionOptions, PiSession, SessionError,
-    SessionHeader, SessionStartReason,
+    SessionHeader, SessionStartReason, SessionStore,
 };
 
 type OverlayPluginFactory = Arc<dyn Fn() -> Arc<dyn Plugin> + Send + Sync>;
@@ -99,10 +99,13 @@ impl SessionGenerationOverlay {
 
 #[derive(Debug, Clone)]
 pub struct SessionGenerationRequest {
-    /// Live ownership scope, independent of journal path and session ID. Only
+    /// Live ownership scope, independent of storage key and session ID. Only
     /// reload/automatic refresh reuse it; other replacements prepare a fresh scope.
     pub runtime_scope: LiveRuntimeScopeId,
-    pub session_path: PathBuf,
+    /// Canonical storage key of the target session when backed by persistence.
+    pub storage_key: Option<String>,
+    /// Optional local file path when backed by a file-oriented journal.
+    pub session_file: Option<PathBuf>,
     pub reason: SessionStartReason,
     pub generation_overlay: SessionGenerationOverlay,
     /// Complete initial state for a fresh runtime. Product factories must
@@ -110,15 +113,12 @@ pub struct SessionGenerationRequest {
     /// before constructing the session so persistence and provider state agree.
     pub initial_state: Option<AgentSessionInitialState>,
     /// Settled selection restored from the current conversation when the
-    /// generation is being rebuilt for reload. Product policy may use this to
-    /// avoid reapplying startup-only model arguments.
+    /// generation is being rebuilt for reload.
     pub reload_model: Option<ModelSelection>,
     /// Tool names registered in the live generation being reloaded, including
-    /// inactive tools. Product policy may enable newly available tools without
-    /// re-enabling tools the user deselected. Absent for other transitions.
+    /// inactive tools.
     pub reload_registered_tools: Option<Vec<String>>,
     /// Read-only projection of an existing journal after accepted recovery writes.
-    /// Present for every existing journal, including those without configuration entries.
     pub restored_configuration: Option<RestoredSessionConfiguration>,
     /// Optional raw JSON object from the target session header's `metadata` field.
     pub header_metadata: Option<Arc<RawValue>>,
@@ -132,21 +132,14 @@ pub struct SessionGenerationRequest {
 #[derive(Clone)]
 pub enum SessionPersistenceSnapshot {
     Ephemeral,
-    EphemeralAt(PathBuf),
-    Jsonl(PathBuf),
-    Custom(Option<SessionBackendFactory>),
+    Backend(Option<SessionBackendSpec>),
 }
 
 impl std::fmt::Debug for SessionPersistenceSnapshot {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Ephemeral => formatter.write_str("Ephemeral"),
-            Self::EphemeralAt(path) => formatter.debug_tuple("EphemeralAt").field(path).finish(),
-            Self::Jsonl(path) => formatter.debug_tuple("Jsonl").field(path).finish(),
-            Self::Custom(factory) => formatter
-                .debug_tuple("Custom")
-                .field(&factory.is_some())
-                .finish(),
+            Self::Backend(spec) => formatter.debug_tuple("Backend").field(spec).finish(),
         }
     }
 }
@@ -155,6 +148,7 @@ impl std::fmt::Debug for SessionPersistenceSnapshot {
 /// live session transitions to a fresh session via [`PiSession::new_session`].
 #[derive(Debug, Clone)]
 pub struct NewSessionAllocationRequest<'a> {
+    pub current_store: &'a SessionStore,
     pub current_header: &'a SessionHeader,
     pub current_env: &'a Environment,
     pub current_persistence: SessionPersistenceSnapshot,
@@ -172,21 +166,12 @@ pub struct AllocatedSessionTarget {
 }
 
 impl AllocatedSessionTarget {
-    pub(crate) fn route_path(&self) -> Option<&Path> {
-        match &self.persistence {
-            SessionPersistenceConfig::Jsonl(path) | SessionPersistenceConfig::EphemeralAt(path) => {
-                (!path.as_os_str().is_empty()).then_some(path.as_path())
-            }
-            SessionPersistenceConfig::Ephemeral | SessionPersistenceConfig::Custom(_) => None,
-        }
+    pub(crate) fn storage_key(&self) -> Option<&str> {
+        self.persistence.storage_key()
     }
 }
 
 /// Product state that commits atomically with a prepared session generation.
-///
-/// Implementations should own rollback-on-drop guards as the cancellation
-/// fallback. `rollback` is called when session construction returns an error
-/// so adapters can preserve any more specific rollback diagnostics.
 pub trait SessionGenerationActivation: Send {
     fn commit(self: Box<Self>);
 
@@ -217,8 +202,6 @@ impl PreparedSessionGeneration {
         }
     }
 
-    /// Binds generation-scoped capabilities after the session is constructed
-    /// and before its `session_start` hooks run.
     pub fn bind_session(
         mut self,
         binding: impl FnOnce(Arc<AgentSession>) + Send + 'static,
@@ -227,7 +210,6 @@ impl PreparedSessionGeneration {
         self
     }
 
-    /// Stages generation-external state for the same activation transaction.
     pub fn with_activation(
         mut self,
         activation: impl SessionGenerationActivation + 'static,
@@ -258,11 +240,6 @@ pub trait SessionGenerationFactory: Send + Sync {
 
     /// Allocate persistence target, header metadata, and top-level wire fields
     /// when transitioning to a fresh session via [`PiSession::new_session`].
-    ///
-    /// The default implementation preserves the current persistence kind
-    /// (ephemeral, custom backend factory, or sibling `.jsonl` path), merges any
-    /// requested metadata onto the current header metadata (clearing any stale
-    /// `pi.coding-agent.parentSession`), and carries forward `current_header.extra`.
     async fn allocate_new_session(
         &self,
         request: NewSessionAllocationRequest<'_>,
@@ -270,10 +247,29 @@ pub trait SessionGenerationFactory: Send + Sync {
         default_allocate_new_session(request)
     }
 
+    /// Opens a persisted session identified by a storage locator (for example a
+    /// `.jsonl` file path, SQLite session ID, or in-memory repository key).
+    ///
+    /// Called by [`crate::MultiSessionManager::open_session`] for locator sources
+    /// and by [`PiSession::resume_session`].
+    fn open_session_store(&self, locator: &str) -> Result<SessionStore, SessionError> {
+        Err(SessionError::Runtime(format!(
+            "no session storage opener configured for locator: {locator}"
+        )))
+    }
+
+    /// Normalizes a storage locator into its canonical active-session deduplication key.
+    fn normalize_storage_key(&self, locator: &str) -> String {
+        locator.to_string()
+    }
+
+    /// Reads the session ID for a parent-session locator without activating a live session.
+    fn resolve_parent_session_id(&self, locator: &str) -> Result<String, SessionError> {
+        Ok(self.open_session_store(locator)?.id().to_owned())
+    }
+
     /// Observe a stable frontend handle after the multi-session manager has
-    /// registered it and after each replacement has been published. Product
-    /// adapters use this lifecycle seam to rebind outer capabilities without
-    /// requiring callers to perform a second setup step.
+    /// registered it and after each replacement has been published.
     fn session_registered(&self, _session: &PiSession) {}
 }
 
@@ -282,18 +278,21 @@ pub trait SessionGenerationFactory: Send + Sync {
 pub fn default_allocate_new_session(
     request: NewSessionAllocationRequest<'_>,
 ) -> Result<AllocatedSessionTarget, SessionError> {
-    let persistence = match request.current_persistence {
-        SessionPersistenceSnapshot::Ephemeral => SessionPersistenceConfig::Ephemeral,
-        SessionPersistenceSnapshot::EphemeralAt(path) => {
-            SessionPersistenceConfig::EphemeralAt(sibling_session_path(&path))
+    let (persistence, session_id) = if request.current_store.is_persistent() {
+        let new_id = uuid::Uuid::now_v7().to_string();
+        if let Some(spec) = request
+            .current_store
+            .allocate_sibling_backend_spec(&new_id)?
+        {
+            (SessionPersistenceConfig::Backend(spec), Some(new_id))
+        } else if let SessionPersistenceSnapshot::Backend(Some(spec)) = request.current_persistence
+        {
+            (SessionPersistenceConfig::Backend(spec), None)
+        } else {
+            (SessionPersistenceConfig::Ephemeral, None)
         }
-        SessionPersistenceSnapshot::Jsonl(path) => {
-            SessionPersistenceConfig::Jsonl(sibling_session_path(&path))
-        }
-        SessionPersistenceSnapshot::Custom(Some(factory)) => {
-            SessionPersistenceConfig::Custom(factory)
-        }
-        SessionPersistenceSnapshot::Custom(None) => SessionPersistenceConfig::Ephemeral,
+    } else {
+        (SessionPersistenceConfig::Ephemeral, None)
     };
 
     let mut metadata = request.current_header.metadata.clone();
@@ -310,17 +309,69 @@ pub fn default_allocate_new_session(
 
     Ok(AllocatedSessionTarget {
         persistence,
-        session_id: None,
+        session_id,
         metadata,
         wire_fields: request.current_header.extra.clone(),
     })
 }
 
-fn sibling_session_path(current: &Path) -> PathBuf {
-    let filename = format!("{}.jsonl", uuid::Uuid::now_v7());
-    match current.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.join(filename),
-        _ => PathBuf::from(filename),
+/// Composes any [`SessionGenerationFactory`] with a [`crate::SessionRepository`]
+/// so locator-based open, resume, storage-key normalization, and parent-session
+/// lookup delegate directly to that repository.
+#[derive(Debug, Clone)]
+pub struct RepositorySessionFactory<R, F> {
+    repository: R,
+    inner: F,
+}
+
+impl<R, F> RepositorySessionFactory<R, F> {
+    pub fn new(repository: R, inner: F) -> Self {
+        Self { repository, inner }
+    }
+
+    pub fn repository(&self) -> &R {
+        &self.repository
+    }
+
+    pub fn inner(&self) -> &F {
+        &self.inner
+    }
+}
+
+#[async_trait]
+impl<R, F> SessionGenerationFactory for RepositorySessionFactory<R, F>
+where
+    R: crate::SessionRepository + 'static,
+    F: SessionGenerationFactory + 'static,
+{
+    async fn prepare_generation(
+        &self,
+        request: SessionGenerationRequest,
+    ) -> Result<PreparedSessionGeneration, SessionError> {
+        self.inner.prepare_generation(request).await
+    }
+
+    async fn allocate_new_session(
+        &self,
+        request: NewSessionAllocationRequest<'_>,
+    ) -> Result<AllocatedSessionTarget, SessionError> {
+        self.inner.allocate_new_session(request).await
+    }
+
+    fn open_session_store(&self, locator: &str) -> Result<SessionStore, SessionError> {
+        self.repository.open(locator).map_err(Into::into)
+    }
+
+    fn normalize_storage_key(&self, locator: &str) -> String {
+        self.repository.normalize_locator(locator)
+    }
+
+    fn resolve_parent_session_id(&self, locator: &str) -> Result<String, SessionError> {
+        Ok(self.repository.read_document(locator)?.header.id)
+    }
+
+    fn session_registered(&self, session: &PiSession) {
+        self.inner.session_registered(session);
     }
 }
 

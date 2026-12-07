@@ -63,7 +63,7 @@ Execution contexts and `PrepareContext` expose `env()` as an immutable, domain-n
 boundaries) and zero-cost in-process typed extensions. Coding plugins and hosts layer
 `WorkspaceSnapshot`, `cwd`, `agent_dir`, and `project_trusted` onto `Environment` through
 `pi-workspace` (`CodingContextExt`, `coding_environment`, and metadata keys `"pi-rs.workspace"`,
-`"pi-rs.agent-dir"`, `"pi-rs.project-trusted"`). Rebuild native plugins against this SDK: ABI 42
+`"pi-rs.agent-dir"`, `"pi-rs.project-trusted"`). Rebuild native plugins against this SDK: ABI 43
 and the exact-build fingerprint reject artifacts with previous context layouts.
 
 Native callbacks receive Pi plugin capabilities directly on their context. There is no `pi()`
@@ -272,13 +272,13 @@ The same pattern applies to `#[pi_plugin::native_plugin(factory)] impl Plugin`.
 The `factory` option requires an explicit `prepare`; without it, the macro supplies unit options
 and prepares through `Default`. Adding `ratatui` (`#[pi_plugin::native_plugin(ratatui)]` or
 `#[pi_plugin::native_plugin(factory, ratatui)]`) requires `pi-plugin = { ..., features = ["native", "ratatui"] }`
-and a companion `impl TuiPlugin for MyPlugin`; the macro emits both `pi_plugin_create_v42` (for
-headless hosts) and `pi_plugin_create_tui_v42` (returning `(Arc<dyn Plugin>, Arc<dyn TuiPlugin>)`
+and a companion `impl TuiPlugin for MyPlugin`; the macro emits both `pi_plugin_create_v43` (for
+headless hosts) and `pi_plugin_create_tui_v43` (returning `(Arc<dyn Plugin>, Arc<dyn TuiPlugin>)`
 from the same `Arc<Self>` instance) and populates `ratatui_abi_version` + `ratatui_fingerprint` on
 `NativePluginDescriptorV1`. Both native constructors call the owning trait's `prepare`.
 This replaces the separate `PluginFactory` author interface. Rebuild native plugins against the
-updated SDK: ABI 42 uses `PluginCreateV42`, `PluginCreateTuiV42`, and `ProviderPluginCreateV42`
-(`pi_plugin_create_v42`, `pi_plugin_create_tui_v42`, `pi_provider_plugin_create_v42`) and keeps
+updated SDK: ABI 43 uses `PluginCreateV43`, `PluginCreateTuiV43`, and `ProviderPluginCreateV43`
+(`pi_plugin_create_v43`, `pi_plugin_create_tui_v43`, `pi_provider_plugin_create_v43`) and keeps
 `NativePluginDescriptorV1` layout-invariant across `--features native` and `--features native,ratatui`.
 See `crates/pi-plugin/examples/native-ratatui.rs` for a complete Ratatui `cdylib` example.
 
@@ -298,7 +298,7 @@ registries, sessions and provider credentials are also unavailable during prepar
 Direct callers use `PrepareContext::new(environment)` (or `pi_workspace::coding_prepare_context`
 for Coding); runtime callers configure `.env(environment)` on `PiRuntime::builder()` and register
 `prepare_plugin::<P>(options)`. Native loaders use the same resolved trust for discovery and
-preparation. Rebuild native libraries against this SDK: ABI 42 and the exact-build fingerprint
+preparation. Rebuild native libraries against this SDK: ABI 43 and the exact-build fingerprint
 reject artifacts using previous context layouts.
 
 ## Local loading / 本地加载
@@ -346,14 +346,15 @@ unchanged content reuses one pinned handle, while a rebuilt artifact gets a new 
 The SDK also pins the `serde_json::Value` map representation used by constructor options, so feature
 unification in a host workspace cannot silently change that Rust-ABI type's layout.
 
-The current contract is native **ABI 42**. ABI 42 adds generic `PluginSettingsStore` namespaces on
-`PrepareContext` and `CommandContext`, trims Ratatui-specific variants from the semantic
-`Presentation` IR (moving direct terminal rendering onto the opt-in `pi-plugin` `ratatui` feature),
-extends `NativePluginDescriptorV1` with layout-invariant `ratatui_abi_version` and
-`ratatui_fingerprint` fields, and adds `PluginCreateTuiV42` / `pi_plugin_create_tui_v42` for
-`#[pi_plugin::native_plugin(ratatui)]` plugins while keeping `PluginCreateV42` (`pi_plugin_create_v42`)
-and `ProviderPluginCreateV42` (`pi_provider_plugin_create_v42`) compatible across headless and TUI
-hosts. Previously, ABI 40/41 introduced the frontend-agnostic semantic
+The current contract is native **ABI 43**. ABI 43 removes the host-level `PluginSettingsStore`
+contract from `pi-plugin` (`PrepareContext` / `CommandContext`) so plugins own any optional
+settings-persistence port themselves (for example `TidySettingsStore` in `pi-plugin-tidy`, wired to
+`settings.json` only by `domains/coding`), and uses `PluginCreateV43` (`pi_plugin_create_v43`),
+`PluginCreateTuiV43` (`pi_plugin_create_tui_v43`), and `ProviderPluginCreateV43`
+(`pi_provider_plugin_create_v43`). Previously, ABI 42 trimmed Ratatui-specific variants from the
+semantic `Presentation` IR (moving direct terminal rendering onto the opt-in `pi-plugin` `ratatui`
+feature) and extended `NativePluginDescriptorV1` with layout-invariant `ratatui_abi_version` and
+`ratatui_fingerprint` fields; ABI 40/41 introduced the frontend-agnostic semantic
 `Presentation` IR (`ToolPresenter` / `MessagePresenter` middleware registration on
 `RegisterContext`), plugin-published background `ActivitySnapshot`s (`publish_activity` /
 `clear_activity` on `SessionContext`), and read-only `IsolatedSessionHandle::subscribe_progress`,
@@ -366,11 +367,11 @@ exposed `send_message`, `append_entry_with_receipt`, `path`, and `restore_isolat
 `SessionEntryView`, while ABI 37 switched open JSON values to `Arc<serde_json::value::RawValue>`.
 The stable descriptor entry point remains `pi_plugin_descriptor_v1` / `PluginDescriptorFnV1`.
 
-The loader reads `abi_version` at offset 0 first, verifies ABI 42 before dereferencing the full
+The loader reads `abi_version` at offset 0 first, verifies ABI 43 before dereferencing the full
 `NativePluginDescriptorV1`, and checks the exact-build fingerprint (plus `ratatui_abi_version` and
 `ratatui_fingerprint` in TUI hosts when `ratatui_abi_version != 0`) before resolving any Rust
 constructor symbol. Plain native `cdylib` plugins without `ratatui` load cleanly in TUI hosts, and
-Ratatui native `cdylib` plugins load cleanly in headless hosts via `pi_plugin_create_v42`.
+Ratatui native `cdylib` plugins load cleanly in headless hosts via `pi_plugin_create_v43`.
 Rebuild native plugins against this SDK after any public contract or fingerprint input changes. The
 RawValue migration changes Rust layouts throughout both native plugin traits and their event values,
 and the exact-build fingerprint rejects artifacts compiled against the former JSON contracts.

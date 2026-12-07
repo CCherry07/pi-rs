@@ -160,7 +160,7 @@ async fn resource_only_mcp_is_callable_and_hidden_reload_preserves_its_history()
         .sessions()
         .create_session(
             pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_session::CreateSessionOptions::jsonl(&session_path),
+                pi_coding::jsonl_session_options(&session_path),
                 &cwd,
             )
             .unwrap(),

@@ -9,8 +9,6 @@
 mod permissions;
 
 use std::collections::{BTreeMap, HashMap};
-use std::fs::File;
-use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -28,8 +26,8 @@ use pi_plugin_mcp::{
     McpClientAuth, McpError, McpOAuthCredentialStore, McpServerConfig, McpToolSet,
 };
 use pi_session::{
-    AgentSessionEvent, MultiSessionManager, PiSession, SessionEntry, SessionGenerationOverlay,
-    SessionHeader,
+    AgentSessionEvent, InMemorySessionRepository, MultiSessionManager, PiSession, SessionEntry,
+    SessionGenerationOverlay, SessionHeader, SessionRepository, SessionSource,
 };
 use pi_utils::time::unix_timestamp_ms as now_ms;
 use serde_json::{Value, value::RawValue};
@@ -45,9 +43,9 @@ const THINKING_CONFIG_ID: &str = "thought_level";
 const LIST_PAGE_SIZE: usize = 100;
 
 /// Process-level ACP configuration.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AcpOptions {
-    pub sessions_dir: PathBuf,
+    pub session_repository: Arc<dyn SessionRepository>,
     pub agent_name: String,
     pub agent_version: String,
     /// Request permission for every tool call in an ACP prompt when set.
@@ -58,15 +56,37 @@ pub struct AcpOptions {
     pub mcp_oauth_store: Option<McpOAuthCredentialStore>,
 }
 
+impl std::fmt::Debug for AcpOptions {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AcpOptions")
+            .field("agent_name", &self.agent_name)
+            .field("agent_version", &self.agent_version)
+            .field("tool_permission_timeout", &self.tool_permission_timeout)
+            .field("has_mcp_oauth_store", &self.mcp_oauth_store.is_some())
+            .finish()
+    }
+}
+
+impl Default for AcpOptions {
+    fn default() -> Self {
+        Self::in_memory()
+    }
+}
+
 impl AcpOptions {
-    pub fn new(sessions_dir: impl Into<PathBuf>) -> Self {
+    pub fn new(session_repository: Arc<dyn SessionRepository>) -> Self {
         Self {
-            sessions_dir: sessions_dir.into(),
+            session_repository,
             agent_name: "pi-rs".to_string(),
             agent_version: env!("CARGO_PKG_VERSION").to_string(),
             tool_permission_timeout: None,
             mcp_oauth_store: None,
         }
+    }
+
+    pub fn in_memory() -> Self {
+        Self::new(Arc::new(InMemorySessionRepository::new()))
     }
 
     pub fn mcp_oauth_store(mut self, store: McpOAuthCredentialStore) -> Self {
@@ -266,8 +286,10 @@ struct ManagedSession {
 
 #[derive(Debug, Clone)]
 struct StoredSession {
-    header: SessionHeader,
-    path: PathBuf,
+    id: String,
+    created_at: i64,
+    cwd: Option<PathBuf>,
+    storage_key: String,
 }
 
 impl AcpState {
@@ -309,14 +331,17 @@ impl AcpState {
         .await?;
         let (overlay, permission_requests) =
             PermissionGate::attach(overlay, self.options.tool_permission_timeout);
-        let path = self
+        let session_id = uuid::Uuid::now_v7().to_string();
+        let spec = self
             .options
-            .sessions_dir
-            .join(format!("{}.jsonl", uuid::Uuid::now_v7()));
+            .session_repository
+            .create_backend_spec(&session_id)
+            .map_err(internal_error)?;
         let session = match self
             .manager
             .create_session(
-                pi_session::CreateSessionOptions::jsonl(path)
+                pi_session::CreateSessionOptions::backend_spec(spec)
+                    .session_id(session_id)
                     .wire_field("cwd", &cwd)
                     .map_err(internal_error)?
                     .overlay(overlay),
@@ -400,8 +425,7 @@ impl AcpState {
             .find_stored_session(session_id)
             .await?
             .ok_or_else(|| invalid_params(format!("unknown session: {session_id}")))?;
-        if header_cwd(&stored.header).as_deref().map(comparable_path) != Some(comparable_path(&cwd))
-        {
+        if stored.cwd.as_deref().map(comparable_path) != Some(comparable_path(&cwd)) {
             return Err(invalid_params(
                 "session cwd does not match the stored session",
             ));
@@ -410,10 +434,16 @@ impl AcpState {
             generation_overlay(mcp_servers, &cwd, self.options.mcp_oauth_store.as_ref()).await?;
         let (overlay, permission_requests) =
             PermissionGate::attach(overlay, self.options.tool_permission_timeout);
+        let repository = Arc::clone(&self.options.session_repository);
+        let locator = stored.storage_key.clone();
+        let store = tokio::task::spawn_blocking(move || repository.open(&locator))
+            .await
+            .map_err(internal_error)?
+            .map_err(internal_error)?;
         let session = match self
             .manager
             .open_session(
-                &stored.path,
+                SessionSource::Store(store),
                 pi_session::OpenSessionOptions {
                     generation_overlay: overlay,
                 },
@@ -458,21 +488,21 @@ impl AcpState {
         let active = self.sessions.lock().await;
         for managed in active.values() {
             let header = managed.session.current().history().header();
-            sessions.entry(header.id.clone()).or_insert(StoredSession {
-                header,
-                path: managed.session.path(),
+            let id = header.id.clone();
+            let storage_key = managed.session.storage_key().unwrap_or_else(|| id.clone());
+            sessions.entry(id.clone()).or_insert(StoredSession {
+                id,
+                created_at: header.created_at,
+                cwd: header_cwd(&header),
+                storage_key,
             });
         }
         let mut sessions = sessions.into_values().collect::<Vec<_>>();
-        sessions.sort_by_key(|stored| std::cmp::Reverse(stored.header.created_at));
+        sessions.sort_by_key(|stored| std::cmp::Reverse(stored.created_at));
         if let Some(cwd) = cwd {
             let expected = comparable_path(&cwd);
             sessions.retain(|stored| {
-                header_cwd(&stored.header)
-                    .as_deref()
-                    .map(comparable_path)
-                    .as_ref()
-                    == Some(&expected)
+                stored.cwd.as_deref().map(comparable_path).as_ref() == Some(&expected)
             });
         }
         let next_offset = offset.saturating_add(LIST_PAGE_SIZE);
@@ -482,13 +512,10 @@ impl AcpState {
             .take(LIST_PAGE_SIZE)
             .map(|stored| {
                 let title = active
-                    .get(&stored.header.id)
+                    .get(&stored.id)
                     .and_then(|managed| managed.session.current().snapshot().name);
-                acp::SessionInfo::new(
-                    stored.header.id.clone(),
-                    header_cwd(&stored.header).unwrap_or_default(),
-                )
-                .title(title)
+                acp::SessionInfo::new(stored.id.clone(), stored.cwd.clone().unwrap_or_default())
+                    .title(title)
             })
             .collect::<Vec<_>>();
         let mut response = acp::ListSessionsResponse::new(page);
@@ -691,11 +718,29 @@ impl AcpState {
     }
 
     async fn scan_sessions(&self) -> agent_client_protocol::Result<HashMap<String, StoredSession>> {
-        let root = self.options.sessions_dir.clone();
-        tokio::task::spawn_blocking(move || scan_session_dir(&root))
+        let repository = Arc::clone(&self.options.session_repository);
+        let summaries = tokio::task::spawn_blocking(move || repository.list())
             .await
             .map_err(internal_error)?
-            .map_err(internal_error)
+            .map_err(internal_error)?;
+        let mut sessions = HashMap::with_capacity(summaries.len());
+        for summary in summaries {
+            let cwd = summary
+                .wire_fields
+                .get("cwd")
+                .and_then(|raw| serde_json::from_str::<PathBuf>(raw.get()).ok());
+            let storage_key = summary.storage_key.unwrap_or_else(|| summary.id.clone());
+            sessions.insert(
+                summary.id.clone(),
+                StoredSession {
+                    id: summary.id,
+                    created_at: summary.created_at,
+                    cwd,
+                    storage_key,
+                },
+            );
+        }
+        Ok(sessions)
     }
 
     async fn shutdown(&self) -> Result<(), AcpError> {
@@ -825,44 +870,6 @@ fn canonical_session_cwd(path: &Path) -> agent_client_protocol::Result<PathBuf> 
         )));
     }
     Ok(cwd)
-}
-
-fn scan_session_dir(root: &Path) -> std::io::Result<HashMap<String, StoredSession>> {
-    let mut sessions = HashMap::new();
-    let mut pending = vec![root.to_path_buf()];
-    while let Some(directory) = pending.pop() {
-        let entries = match std::fs::read_dir(&directory) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
-        };
-        for entry in entries {
-            let entry = entry?;
-            let file_type = entry.file_type()?;
-            if file_type.is_dir() {
-                pending.push(entry.path());
-                continue;
-            }
-            let path = entry.path();
-            if !file_type.is_file()
-                || path.extension().and_then(|value| value.to_str()) != Some("jsonl")
-            {
-                continue;
-            }
-            let Some(header) = read_session_header(&path) else {
-                continue;
-            };
-            sessions.insert(header.id.clone(), StoredSession { header, path });
-        }
-    }
-    Ok(sessions)
-}
-
-fn read_session_header(path: &Path) -> Option<SessionHeader> {
-    let file = File::open(path).ok()?;
-    let mut line = String::new();
-    BufReader::new(file).read_line(&mut line).ok()?;
-    serde_json::from_str(&line).ok()
 }
 
 fn replay_transcript(
@@ -1292,7 +1299,7 @@ mod tests {
     async fn stable_v1_round_trip_covers_prompt_config_and_session_lifecycle() {
         let directory = tempfile::tempdir().unwrap();
         let manager = test_manager(ScriptedTurn::Text("hello from pi".to_string()));
-        let server = AcpServer::new(manager.clone(), AcpOptions::new(directory.path()));
+        let server = AcpServer::new(manager.clone(), AcpOptions::in_memory());
         let updates = Arc::new(StdMutex::new(Vec::<acp::SessionUpdate>::new()));
         let received = Arc::clone(&updates);
 
@@ -1425,7 +1432,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let manager = test_manager(ScriptedTurn::WaitForAbort);
         let observed_manager = manager.clone();
-        let server = AcpServer::new(manager.clone(), AcpOptions::new(directory.path()));
+        let server = AcpServer::new(manager.clone(), AcpOptions::in_memory());
 
         let (client_writer, server_reader) = tokio::io::duplex(64 * 1024);
         let (server_writer, client_reader) = tokio::io::duplex(64 * 1024);

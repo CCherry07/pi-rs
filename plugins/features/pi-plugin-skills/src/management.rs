@@ -68,7 +68,7 @@ impl SkillLibrary {
         catalog
             .skills()
             .iter()
-            .map(|skill| skill.file_path.clone())
+            .filter_map(|skill| skill.file_path().map(Path::to_path_buf))
             .chain(
                 catalog
                     .diagnostics()

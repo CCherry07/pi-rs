@@ -12,8 +12,8 @@ use pi_plugin::{
 };
 use pi_runtime::PiRuntime;
 use pi_session::{
-    AgentSessionOptions, MultiSessionManager, PiSession, PreparedSessionGeneration,
-    SessionGenerationRequest,
+    AgentSessionOptions, InMemorySessionRepository, MultiSessionManager, PiSession,
+    PreparedSessionGeneration, SessionGenerationRequest, SessionRepository,
 };
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 use tokio::sync::Notify;
@@ -124,9 +124,9 @@ fn manager_with_prepare_gate(
         let prepare_gate = prepare_gate.clone();
         async move {
             if request
-                .session_path
-                .components()
-                .any(|component| component.as_os_str() == "isolated")
+                .storage_key
+                .as_deref()
+                .is_some_and(|key| key.contains("/isolated/"))
                 && let Some(gate) = prepare_gate
             {
                 if gate.started.fetch_add(1, Ordering::SeqCst) + 1 == 2 {
@@ -168,10 +168,11 @@ async fn bounded<T>(future: impl Future<Output = T>) -> T {
         .expect("isolated lifecycle must settle")
 }
 
-async fn owner(manager: &MultiSessionManager, directory: &tempfile::TempDir) -> PiSession {
+async fn owner(manager: &MultiSessionManager) -> PiSession {
+    let repo = InMemorySessionRepository::new();
     manager
-        .create_session(pi_session::CreateSessionOptions::jsonl(
-            directory.path().join("owner.jsonl"),
+        .create_session(pi_session::CreateSessionOptions::backend_spec(
+            repo.create_backend_spec("owner").unwrap(),
         ))
         .await
         .unwrap()
@@ -179,7 +180,6 @@ async fn owner(manager: &MultiSessionManager, directory: &tempfile::TempDir) -> 
 
 #[tokio::test]
 async fn parallel_isolated_launches_prepare_concurrently() {
-    let directory = tempfile::tempdir().unwrap();
     let gate = PrepareGate {
         started: Arc::new(AtomicUsize::new(0)),
         both_started: Arc::new(Notify::new()),
@@ -187,7 +187,7 @@ async fn parallel_isolated_launches_prepare_concurrently() {
     };
     let probe = LifecycleProbe::default();
     let manager = manager_with_prepare_gate(probe.clone(), Some(gate.clone()));
-    let owner = owner(&manager, &directory).await;
+    let owner = owner(&manager).await;
     let first = tokio::spawn({
         let owner = owner.clone();
         async move { owner.launch_isolated_session(request()).await }
@@ -231,12 +231,11 @@ async fn parallel_isolated_launches_prepare_concurrently() {
 
 #[tokio::test]
 async fn isolated_prompt_panic_publishes_a_repeatable_terminal_failure() {
-    let directory = tempfile::tempdir().unwrap();
     let manager = manager(LifecycleProbe {
         panic_on_start: true,
         ..LifecycleProbe::default()
     });
-    let owner = owner(&manager, &directory).await;
+    let owner = owner(&manager).await;
     let id = bounded(owner.launch_isolated_session(request()))
         .await
         .unwrap();
@@ -257,10 +256,9 @@ async fn isolated_prompt_panic_publishes_a_repeatable_terminal_failure() {
 
 #[tokio::test]
 async fn cancelled_isolated_launch_drains_the_started_prompt_before_finishing() {
-    let directory = tempfile::tempdir().unwrap();
     let probe = LifecycleProbe::default();
     let manager = manager(probe.clone());
-    let owner = owner(&manager, &directory).await;
+    let owner = owner(&manager).await;
     let mut launch = Box::pin(owner.launch_isolated_session(request()));
     // On this current-thread runtime the spawned prompt cannot run until this
     // first poll returns. Keep launch pending even after its child starts.
@@ -287,10 +285,9 @@ async fn cancelled_isolated_launch_drains_the_started_prompt_before_finishing() 
 
 #[tokio::test]
 async fn isolated_abort_waits_for_prompt_cleanup_and_preserves_the_terminal_outcome() {
-    let directory = tempfile::tempdir().unwrap();
     let probe = LifecycleProbe::default();
     let manager = manager(probe.clone());
-    let owner = owner(&manager, &directory).await;
+    let owner = owner(&manager).await;
     let id = bounded(owner.launch_isolated_session(request()))
         .await
         .unwrap();
@@ -316,10 +313,9 @@ async fn isolated_abort_waits_for_prompt_cleanup_and_preserves_the_terminal_outc
 
 #[tokio::test]
 async fn isolated_shutdown_drains_cleanup_before_returning() {
-    let directory = tempfile::tempdir().unwrap();
     let probe = LifecycleProbe::default();
     let manager = manager(probe.clone());
-    let owner = owner(&manager, &directory).await;
+    let owner = owner(&manager).await;
     let id = bounded(owner.launch_isolated_session(request()))
         .await
         .unwrap();
@@ -340,10 +336,9 @@ async fn isolated_shutdown_drains_cleanup_before_returning() {
 
 #[tokio::test]
 async fn isolated_shutdown_signals_every_child_before_draining_any_prompt() {
-    let directory = tempfile::tempdir().unwrap();
     let probe = LifecycleProbe::default();
     let manager = manager(probe.clone());
-    let owner = owner(&manager, &directory).await;
+    let owner = owner(&manager).await;
     let first = bounded(owner.launch_isolated_session(request()))
         .await
         .unwrap();
@@ -374,10 +369,9 @@ async fn isolated_shutdown_signals_every_child_before_draining_any_prompt() {
 
 #[tokio::test]
 async fn cancelled_isolated_shutdown_retains_the_task_for_a_second_drain() {
-    let directory = tempfile::tempdir().unwrap();
     let probe = LifecycleProbe::default();
     let manager = manager(probe.clone());
-    let owner = owner(&manager, &directory).await;
+    let owner = owner(&manager).await;
     let id = bounded(owner.launch_isolated_session(request()))
         .await
         .unwrap();
@@ -408,10 +402,9 @@ async fn cancelled_isolated_shutdown_retains_the_task_for_a_second_drain() {
 
 #[tokio::test]
 async fn closing_an_isolated_owner_drains_prompt_cleanup() {
-    let directory = tempfile::tempdir().unwrap();
     let probe = LifecycleProbe::default();
     let manager = manager(probe.clone());
-    let owner = owner(&manager, &directory).await;
+    let owner = owner(&manager).await;
     let id = bounded(owner.launch_isolated_session(request()))
         .await
         .unwrap();
@@ -444,10 +437,9 @@ async fn closing_an_isolated_owner_drains_prompt_cleanup() {
 
 #[tokio::test]
 async fn dropping_the_isolated_manager_cancels_rather_than_detaches_tasks() {
-    let directory = tempfile::tempdir().unwrap();
     let probe = LifecycleProbe::default();
     let manager = manager(probe.clone());
-    let owner = owner(&manager, &directory).await;
+    let owner = owner(&manager).await;
     let id = bounded(owner.launch_isolated_session(request()))
         .await
         .unwrap();
@@ -467,7 +459,6 @@ async fn dropping_the_isolated_manager_cancels_rather_than_detaches_tasks() {
 
 #[tokio::test]
 async fn isolated_launch_succeeds_when_child_generation_becomes_stale_before_first_turn() {
-    let directory = tempfile::tempdir().unwrap();
     let revision = Arc::new(AtomicUsize::new(0));
     let child_builds = Arc::new(AtomicUsize::new(0));
     let probe = LifecycleProbe::default();
@@ -481,9 +472,9 @@ async fn isolated_launch_succeeds_when_child_generation_becomes_stale_before_fir
             let probe = probe.clone();
             async move {
                 let is_isolated = request
-                    .session_path
-                    .components()
-                    .any(|component| component.as_os_str() == "isolated");
+                    .storage_key
+                    .as_deref()
+                    .is_some_and(|key| key.contains("/isolated/"));
                 let baseline = revision.load(Ordering::SeqCst);
                 if is_isolated && child_builds.fetch_add(1, Ordering::SeqCst) == 0 {
                     // Simulate background MCP readiness advancing between child
@@ -515,7 +506,7 @@ async fn isolated_launch_succeeds_when_child_generation_becomes_stale_before_fir
         })
     };
 
-    let owner = owner(&manager, &directory).await;
+    let owner = owner(&manager).await;
     let id = bounded(owner.launch_isolated_session(request()))
         .await
         .unwrap();
@@ -535,7 +526,6 @@ async fn isolated_launch_succeeds_when_child_generation_becomes_stale_before_fir
 
 #[tokio::test]
 async fn isolated_follow_up_tracks_generation_refresh_before_turn_admission() {
-    let directory = tempfile::tempdir().unwrap();
     let revision = Arc::new(AtomicUsize::new(0));
     let child_builds = Arc::new(AtomicUsize::new(0));
     let probe = LifecycleProbe::default();
@@ -549,9 +539,9 @@ async fn isolated_follow_up_tracks_generation_refresh_before_turn_admission() {
             let probe = probe.clone();
             async move {
                 let is_isolated = request
-                    .session_path
-                    .components()
-                    .any(|component| component.as_os_str() == "isolated");
+                    .storage_key
+                    .as_deref()
+                    .is_some_and(|key| key.contains("/isolated/"));
                 let baseline = revision.load(Ordering::SeqCst);
                 let build_index = if is_isolated {
                     child_builds.fetch_add(1, Ordering::SeqCst)
@@ -586,7 +576,7 @@ async fn isolated_follow_up_tracks_generation_refresh_before_turn_admission() {
         })
     };
 
-    let owner = owner(&manager, &directory).await;
+    let owner = owner(&manager).await;
     let id = bounded(owner.launch_isolated_session(request()))
         .await
         .unwrap();
@@ -622,7 +612,6 @@ async fn activity_publish_and_clear_update_snapshot_and_broadcast_events() {
     };
     use pi_session::{AgentSessionEvent, PiPluginContext, PluginContextBinding};
 
-    let directory = tempfile::tempdir().unwrap();
     let binding = PluginContextBinding::new();
     let manager = MultiSessionManager::new({
         let binding = binding.clone();
@@ -653,7 +642,7 @@ async fn activity_publish_and_clear_update_snapshot_and_broadcast_events() {
             }
         }
     });
-    let owner = owner(&manager, &directory).await;
+    let owner = owner(&manager).await;
     binding.bind(owner.clone());
     let session = owner.current();
     let mut subscription = session.subscribe();

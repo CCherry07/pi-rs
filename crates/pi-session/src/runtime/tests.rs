@@ -39,9 +39,10 @@ use super::shell::SessionShellExecutor;
 use super::{AgentSession, PromptOutcome, SessionInput, ShellExecutionOptions};
 use crate::{
     ActiveToolsEntry, AgentMessage, CompactionEntry, CompactionSettings, CustomEntry,
-    LaneRecordEntry, MAIN_LANE, ModelChangeEntry, NewLaneRecord, QueueKind,
-    SessionBeforeCompactEvent, SessionBeforeTreeEvent, SessionCompactEvent, SessionEntry,
-    SessionError, SessionShutdownEvent, SessionStore, ThinkingLevelEntry, now_ms,
+    InMemorySessionRepository, LaneRecordEntry, MAIN_LANE, ModelChangeEntry, NewLaneRecord,
+    QueueKind, SessionBeforeCompactEvent, SessionBeforeTreeEvent, SessionCompactEvent,
+    SessionEntry, SessionError, SessionRepository, SessionShutdownEvent, SessionStore,
+    ThinkingLevelEntry, now_ms,
 };
 use crate::{
     AgentSessionEvent, AgentSessionOptions, EntryOrder, EntryQuery, GenericCompactionPolicy,
@@ -200,14 +201,106 @@ impl Plugin for PersistMessageEndReplacement {
     }
 }
 
-fn scripted_runtime(turns: impl IntoIterator<Item = ScriptedTurn>) -> PiRuntime {
-    scripted_runtime_in(turns, std::path::Path::new("."))
+struct ToggleableFailBackend {
+    inner: Box<dyn crate::SessionJournalBackend>,
+    fail_writes: Arc<std::sync::atomic::AtomicBool>,
 }
 
-fn scripted_runtime_in(
-    turns: impl IntoIterator<Item = ScriptedTurn>,
-    _cwd: &std::path::Path,
-) -> PiRuntime {
+impl crate::SessionJournalBackend for ToggleableFailBackend {
+    fn append_mutations(
+        &mut self,
+        mutations: &[crate::SessionMutation],
+    ) -> Result<(), crate::HistoryError> {
+        if self.fail_writes.load(Ordering::Acquire) {
+            return Err(crate::HistoryError::Storage(
+                "injected write failure".to_string(),
+            ));
+        }
+        self.inner.append_mutations(mutations)
+    }
+
+    fn materialize(&mut self, header: &SessionHeader) -> Result<bool, crate::HistoryError> {
+        self.inner.materialize(header)
+    }
+
+    fn is_materialized(&self) -> bool {
+        self.inner.is_materialized()
+    }
+
+    fn load(&mut self) -> Result<crate::LoadedSessionJournal, crate::HistoryError> {
+        self.inner.load()
+    }
+
+    fn storage_key(&self) -> Option<String> {
+        self.inner.storage_key()
+    }
+
+    fn session_file(&self) -> Option<&std::path::Path> {
+        self.inner.session_file()
+    }
+
+    fn modified_at_ms(&self) -> Result<Option<f64>, crate::HistoryError> {
+        self.inner.modified_at_ms()
+    }
+
+    fn fork_staged(
+        &self,
+        header: &SessionHeader,
+        mutations: &[crate::SessionMutation],
+    ) -> Result<Option<crate::StagedSessionFork>, crate::HistoryError> {
+        self.inner.fork_staged(header, mutations)
+    }
+
+    fn allocate_sibling_backend_spec(
+        &self,
+        new_session_id: &str,
+    ) -> Result<Option<crate::SessionBackendSpec>, crate::HistoryError> {
+        self.inner.allocate_sibling_backend_spec(new_session_id)
+    }
+
+    fn spawn_isolated_backend_spec(
+        &self,
+        child_session_id: &str,
+    ) -> Result<Option<crate::SessionBackendSpec>, crate::HistoryError> {
+        self.inner.spawn_isolated_backend_spec(child_session_id)
+    }
+
+    fn open_isolated_child(&self, locator: &str) -> Result<SessionStore, crate::HistoryError> {
+        self.inner.open_isolated_child(locator)
+    }
+
+    fn validate_isolated_child_locator(
+        &self,
+        locator: &str,
+    ) -> Result<String, crate::HistoryError> {
+        self.inner.validate_isolated_child_locator(locator)
+    }
+
+    fn retire_for_rollback(&mut self) {
+        self.inner.retire_for_rollback();
+    }
+}
+
+fn fail_toggle_backend_spec(
+    repo: &InMemorySessionRepository,
+    session_id: &str,
+    fail_writes: Arc<std::sync::atomic::AtomicBool>,
+) -> crate::SessionBackendSpec {
+    let base = repo.create_backend_spec(session_id).unwrap();
+    let storage_key = base.storage_key().map(str::to_owned);
+    let mut spec = crate::SessionBackendSpec::new(move || {
+        Ok(ToggleableFailBackend {
+            inner: base.build()?,
+            fail_writes: Arc::clone(&fail_writes),
+        })
+    });
+    if let Some(key) = storage_key {
+        spec = spec.with_storage_key(key);
+    }
+    spec
+}
+
+fn scripted_runtime(turns: impl IntoIterator<Item = ScriptedTurn>) -> PiRuntime {
     PiRuntime::builder()
         .provider(ScriptedProviderPlugin::scripted(turns))
         .agent_options(AgentOptions {
@@ -222,11 +315,12 @@ fn scripted_runtime_in(
 
 #[tokio::test]
 async fn settled_open_restores_the_selected_context() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("settled-session.jsonl");
-    let runtime = scripted_runtime_in([], directory.path());
+    let repo = InMemorySessionRepository::new();
+    let runtime = scripted_runtime([]);
     let state = runtime.agent().state();
-    let store = SessionStore::create(&path, SessionHeader::new("settled-session")).unwrap();
+    let store = repo
+        .create_store(SessionHeader::new("settled-session"))
+        .unwrap();
     store
         .append_batch([
             SessionEntry::ModelChange(ModelChangeEntry {
@@ -244,9 +338,13 @@ async fn settled_open_restores_the_selected_context() {
         .unwrap();
     drop(store);
 
-    let session = AgentSession::open(runtime, &path, Default::default())
-        .await
-        .unwrap();
+    let session = AgentSession::open_store(
+        runtime,
+        repo.open("settled-session").unwrap(),
+        Default::default(),
+    )
+    .await
+    .unwrap();
 
     assert_eq!(session.runtime().agent().state().messages.len(), 1);
     assert_eq!(
@@ -262,10 +360,8 @@ async fn settled_open_restores_the_selected_context() {
 
 #[tokio::test]
 async fn initial_model_fallback_is_reported_to_the_frontend() {
-    let directory = tempfile::tempdir().unwrap();
-    let session = AgentSession::create(
+    let session = AgentSession::create_ephemeral(
         scripted_runtime([]),
-        directory.path().join("session.jsonl"),
         AgentSessionOptions::default()
             .initial_model_fallback_message(Some("using fallback model".to_string())),
     )
@@ -285,8 +381,7 @@ async fn initial_model_fallback_is_reported_to_the_frontend() {
 
 #[tokio::test]
 async fn extension_messages_and_entries_update_live_and_resumed_session_state() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("session.jsonl");
+    let repo = InMemorySessionRepository::new();
     let provider_plugin =
         ScriptedProviderPlugin::scripted([ScriptedTurn::Text("done".to_string())]);
     let provider = provider_plugin.provider();
@@ -300,9 +395,13 @@ async fn extension_messages_and_entries_update_live_and_resumed_session_state() 
         .system_prompt(generic_system_prompt())
         .build()
         .unwrap();
-    let session = AgentSession::create(runtime, &path, Default::default())
-        .await
-        .unwrap();
+    let session = AgentSession::create_with_spec(
+        runtime,
+        repo.create_backend_spec("session").unwrap(),
+        Default::default(),
+    )
+    .await
+    .unwrap();
     let custom = CustomMessage {
         custom_type: "fixture-context".to_string(),
         content: CustomMessageContent::Text("remember this".to_string()),
@@ -372,9 +471,13 @@ async fn extension_messages_and_entries_update_live_and_resumed_session_state() 
         .provider(resumed_plugin)
         .build()
         .unwrap();
-    let reopened = AgentSession::open(resumed_runtime, &path, Default::default())
-        .await
-        .unwrap();
+    let reopened = AgentSession::open_store(
+        resumed_runtime,
+        repo.open("session").unwrap(),
+        Default::default(),
+    )
+    .await
+    .unwrap();
     assert_eq!(reopened.snapshot().queue.follow_up, vec!["next run"]);
     reopened.prompt("continue again").await.unwrap();
     let requests = resumed_provider.requests();
@@ -387,7 +490,6 @@ async fn extension_messages_and_entries_update_live_and_resumed_session_state() 
 
 #[tokio::test]
 async fn session_preserves_an_explicit_agent_message_converter() {
-    let directory = tempfile::tempdir().unwrap();
     let plugin = ScriptedProviderPlugin::scripted([ScriptedTurn::Text("done".to_string())]);
     let provider = plugin.provider();
     let runtime = PiRuntime::builder()
@@ -403,13 +505,9 @@ async fn session_preserves_an_explicit_agent_message_converter() {
         })
         .build()
         .unwrap();
-    let session = AgentSession::create(
-        runtime,
-        directory.path().join("explicit-converter.jsonl"),
-        Default::default(),
-    )
-    .await
-    .unwrap();
+    let session = AgentSession::create_ephemeral(runtime, Default::default())
+        .await
+        .unwrap();
     let custom = CustomMessage {
         custom_type: "notification".to_string(),
         content: CustomMessageContent::Text("internal notification".to_string()),
@@ -429,11 +527,10 @@ async fn session_preserves_an_explicit_agent_message_converter() {
 
 #[tokio::test]
 async fn new_session_options_preserve_the_parent_session_id() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("child.jsonl");
-    let session = AgentSession::create(
+    let repo = InMemorySessionRepository::new();
+    let session = AgentSession::create_with_spec(
         scripted_runtime([]),
-        &path,
+        repo.create_backend_spec("child").unwrap(),
         AgentSessionOptions {
             parent_session_id: Some("parent-id".to_string()),
             ..AgentSessionOptions::default()
@@ -446,16 +543,16 @@ async fn new_session_options_preserve_the_parent_session_id() {
         session.store().header().parent_session_id.as_deref(),
         Some("parent-id")
     );
-    assert!(!path.exists());
+    assert!(!session.history().is_materialized());
+    assert!(repo.open("child").is_err());
 }
 
 #[tokio::test]
 async fn new_session_options_preserve_an_exact_session_id_without_materializing() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("exact-id.jsonl");
-    let session = AgentSession::create(
+    let repo = InMemorySessionRepository::new();
+    let session = AgentSession::create_with_spec(
         scripted_runtime([]),
-        &path,
+        repo.create_backend_spec("botmux-session").unwrap(),
         AgentSessionOptions {
             session_id: Some("botmux-session".to_string()),
             ..AgentSessionOptions::default()
@@ -470,12 +567,12 @@ async fn new_session_options_preserve_an_exact_session_id_without_materializing(
         .await
         .unwrap();
     assert_eq!(session.store().name().as_deref(), Some("BotMux task"));
-    assert!(!path.exists());
+    assert!(!session.history().is_materialized());
+    assert!(repo.open("botmux-session").is_err());
 }
 
 #[tokio::test]
 async fn summarized_tree_navigation_uses_a_standalone_provider_completion() {
-    let directory = tempfile::tempdir().unwrap();
     let plugin = ScriptedProviderPlugin::scripted([
         ScriptedTurn::Text("root answer".to_string()),
         ScriptedTurn::Text("branch answer".to_string()),
@@ -491,13 +588,9 @@ async fn summarized_tree_navigation_uses_a_standalone_provider_completion() {
         })
         .build()
         .unwrap();
-    let session = AgentSession::create(
-        runtime,
-        directory.path().join("session.jsonl"),
-        Default::default(),
-    )
-    .await
-    .unwrap();
+    let session = AgentSession::create_ephemeral(runtime, Default::default())
+        .await
+        .unwrap();
     session.prompt("root").await.unwrap();
     let target = session.store().leaf_id().unwrap();
     session.prompt("branch work").await.unwrap();
@@ -542,14 +635,12 @@ async fn truncated_branch_summary_is_rejected_without_changing_the_branch() {
             *reason = StopReason::Length;
         }
     }
-    let directory = tempfile::tempdir().unwrap();
-    let session = AgentSession::create(
+    let session = AgentSession::create_ephemeral(
         scripted_runtime([
             ScriptedTurn::Text("root answer".to_string()),
             ScriptedTurn::Text("branch answer".to_string()),
             ScriptedTurn::Events(events),
         ]),
-        directory.path().join("session.jsonl"),
         Default::default(),
     )
     .await
@@ -584,12 +675,8 @@ struct BeforeStartInjectionPlugin;
 
 #[test]
 fn tree_preparation_collects_only_the_abandoned_branch_in_chronological_order() {
-    let directory = tempfile::tempdir().unwrap();
-    let store = SessionStore::create(
-        directory.path().join("session.jsonl"),
-        SessionHeader::new("session"),
-    )
-    .unwrap();
+    let repo = InMemorySessionRepository::new();
+    let store = repo.create_store(SessionHeader::new("session")).unwrap();
     let root = store
         .append_message(Message::User(UserMessage::text("root", 1)))
         .unwrap();
@@ -633,11 +720,7 @@ fn tree_preparation_collects_only_the_abandoned_branch_in_chronological_order() 
     );
     assert!(preparation.user_wants_summary);
 
-    let empty_log = SessionStore::create(
-        directory.path().join("empty.jsonl"),
-        SessionHeader::new("empty"),
-    )
-    .unwrap();
+    let empty_log = repo.create_store(SessionHeader::new("empty")).unwrap();
     empty_log.create_lane("target", None).unwrap();
     let only_target = empty_log
         .append_to_lane(
@@ -710,8 +793,7 @@ impl Plugin for ExpandingCommandPlugin {
 
 #[tokio::test]
 async fn before_agent_start_custom_messages_follow_the_user_and_persist_as_custom_entries() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("before-start.jsonl");
+    let repo = InMemorySessionRepository::new();
     let scripted = ScriptedProviderPlugin::scripted([ScriptedTurn::Text("done".to_string())]);
     let provider = scripted.provider();
     let runtime = PiRuntime::builder()
@@ -725,9 +807,13 @@ async fn before_agent_start_custom_messages_follow_the_user_and_persist_as_custo
         .system_prompt(generic_system_prompt())
         .build()
         .unwrap();
-    let session = AgentSession::create(runtime, &path, Default::default())
-        .await
-        .unwrap();
+    let session = AgentSession::create_with_spec(
+        runtime,
+        repo.create_backend_spec("before-start").unwrap(),
+        Default::default(),
+    )
+    .await
+    .unwrap();
 
     session.prompt("hello").await.unwrap();
 
@@ -740,7 +826,7 @@ async fn before_agent_start_custom_messages_follow_the_user_and_persist_as_custo
                 && matches!(&injected.content[0], ContentBlock::Text(text) if text.text == "injected context")
     ));
 
-    let (_, document) = SessionStore::open(&path).unwrap();
+    let document = repo.read_document("before-start").unwrap();
     let branch = document.branch().unwrap();
     let conversation = branch
         .into_iter()
@@ -772,8 +858,7 @@ async fn before_agent_start_custom_messages_follow_the_user_and_persist_as_custo
 
 #[tokio::test]
 async fn session_input_images_reach_the_provider_and_persist() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("multimodal.jsonl");
+    let repo = InMemorySessionRepository::new();
     let scripted = ScriptedProviderPlugin::scripted([ScriptedTurn::Text("done".to_string())]);
     let provider = scripted.provider();
     let runtime = PiRuntime::builder()
@@ -786,9 +871,13 @@ async fn session_input_images_reach_the_provider_and_persist() {
         .system_prompt(generic_system_prompt())
         .build()
         .unwrap();
-    let session = AgentSession::create(runtime, &path, Default::default())
-        .await
-        .unwrap();
+    let session = AgentSession::create_with_spec(
+        runtime,
+        repo.create_backend_spec("multimodal").unwrap(),
+        Default::default(),
+    )
+    .await
+    .unwrap();
     let image = ImageContent {
         data: "aW1hZ2U=".to_string(),
         mime_type: "image/png".to_string(),
@@ -805,7 +894,7 @@ async fn session_input_images_reach_the_provider_and_persist() {
             if matches!(&user.content[..], [ContentBlock::Text(text), ContentBlock::Image(actual)]
                 if text.text == "inspect" && actual == &image)
     ));
-    let document = session.store().load().unwrap();
+    let document = repo.read_document("multimodal").unwrap();
     assert!(matches!(
         document.messages()[0].as_standard(),
         Some(Message::User(user))
@@ -816,8 +905,7 @@ async fn session_input_images_reach_the_provider_and_persist() {
 
 #[tokio::test]
 async fn message_end_replacements_are_the_messages_persisted_and_restored() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("session.jsonl");
+    let repo = InMemorySessionRepository::new();
     let runtime = PiRuntime::builder()
         .plugin(PersistMessageEndReplacement)
         .provider(ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
@@ -831,14 +919,18 @@ async fn message_end_replacements_are_the_messages_persisted_and_restored() {
         .system_prompt(generic_system_prompt())
         .build()
         .unwrap();
-    let session = AgentSession::create(runtime, &path, Default::default())
-        .await
-        .unwrap();
+    let session = AgentSession::create_with_spec(
+        runtime,
+        repo.create_backend_spec("session").unwrap(),
+        Default::default(),
+    )
+    .await
+    .unwrap();
 
     session.prompt("submitted user").await.unwrap();
     drop(session);
 
-    let (_, document) = SessionStore::open(&path).unwrap();
+    let document = repo.read_document("session").unwrap();
     let messages = document.context().unwrap().runtime_messages();
     assert!(matches!(&messages[0], Message::User(user)
         if matches!(&user.content[0], ContentBlock::Text(text)
@@ -847,9 +939,13 @@ async fn message_end_replacements_are_the_messages_persisted_and_restored() {
         if matches!(&assistant.content[0], ContentBlock::Text(text)
             if text.text == "persisted assistant")));
 
-    let reopened = AgentSession::open(scripted_runtime([]), &path, Default::default())
-        .await
-        .unwrap();
+    let reopened = AgentSession::open_store(
+        scripted_runtime([]),
+        repo.open("session").unwrap(),
+        Default::default(),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         reopened.runtime().agent().state().messages.as_ref(),
         &messages
@@ -858,8 +954,6 @@ async fn message_end_replacements_are_the_messages_persisted_and_restored() {
 
 #[tokio::test]
 async fn agent_settled_hooks_finish_before_the_product_event_and_isolate_failures() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("agent-settled.jsonl");
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let runtime = PiRuntime::builder()
@@ -879,7 +973,7 @@ async fn agent_settled_hooks_finish_before_the_product_event_and_isolate_failure
         .system_prompt(generic_system_prompt())
         .build()
         .unwrap();
-    let session = AgentSession::create(runtime, &path, Default::default())
+    let session = AgentSession::create_ephemeral(runtime, Default::default())
         .await
         .unwrap();
     let mut subscription = session.subscribe();
@@ -977,11 +1071,9 @@ fn explicit_command_runtime(calls: Arc<AtomicUsize>, turn: ScriptedTurn) -> PiRu
 
 #[tokio::test]
 async fn explicit_commands_run_immediately_during_active_turn_without_queuing_or_prompting() {
-    let directory = tempfile::tempdir().unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
-    let session = AgentSession::create(
+    let session = AgentSession::create_ephemeral(
         explicit_command_runtime(Arc::clone(&calls), ScriptedTurn::WaitForAbort),
-        directory.path().join("session.jsonl"),
         Default::default(),
     )
     .await
@@ -1035,11 +1127,11 @@ async fn explicit_commands_run_immediately_during_active_turn_without_queuing_or
 
 #[tokio::test]
 async fn explicit_command_transform_runs_once_and_unknown_idle_command_is_not_model_input() {
-    let directory = tempfile::tempdir().unwrap();
+    let repo = InMemorySessionRepository::new();
     let calls = Arc::new(AtomicUsize::new(0));
-    let session = AgentSession::create(
+    let session = AgentSession::create_with_spec(
         explicit_command_runtime(Arc::clone(&calls), ScriptedTurn::Text("done".into())),
-        directory.path().join("session.jsonl"),
+        repo.create_backend_spec("session").unwrap(),
         Default::default(),
     )
     .await
@@ -1051,11 +1143,14 @@ async fn explicit_command_transform_runs_once_and_unknown_idle_command_is_not_mo
             .is_err()
     );
     assert!(session.snapshot().agent.messages.is_empty());
-    assert!(!session.store().path().exists());
+    assert!(!session.history().is_materialized());
+    assert!(repo.open("session").is_err());
     session
         .invoke_command("ui-action", "transform")
         .await
         .unwrap();
+    assert!(session.history().is_materialized());
+    assert!(repo.open("session").is_ok());
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     let document = session.store().load().unwrap();
     let user = document
@@ -1093,8 +1188,7 @@ impl Command for ExpandingCommand {
 
 #[tokio::test]
 async fn transformed_command_persists_model_text_and_original_display_text() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("session.jsonl");
+    let repo = InMemorySessionRepository::new();
     let runtime = PiRuntime::builder()
         .plugin(ExpandingCommandPlugin)
         .provider(ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
@@ -1108,13 +1202,17 @@ async fn transformed_command_persists_model_text_and_original_display_text() {
         .system_prompt(generic_system_prompt())
         .build()
         .unwrap();
-    let session = AgentSession::create(runtime, &path, Default::default())
-        .await
-        .unwrap();
+    let session = AgentSession::create_with_spec(
+        runtime,
+        repo.create_backend_spec("session").unwrap(),
+        Default::default(),
+    )
+    .await
+    .unwrap();
 
     session.prompt("/review accessibility").await.unwrap();
 
-    let (_, document) = SessionStore::open(&path).unwrap();
+    let document = repo.read_document("session").unwrap();
     let user = document
         .messages()
         .into_iter()
@@ -1131,7 +1229,6 @@ async fn transformed_command_persists_model_text_and_original_display_text() {
 
 #[tokio::test]
 async fn transformed_command_publishes_the_original_text_to_product_frontends() {
-    let directory = tempfile::tempdir().unwrap();
     let runtime = PiRuntime::builder()
         .plugin(ExpandingCommandPlugin)
         .provider(ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
@@ -1145,13 +1242,9 @@ async fn transformed_command_publishes_the_original_text_to_product_frontends() 
         .system_prompt(generic_system_prompt())
         .build()
         .unwrap();
-    let session = AgentSession::create(
-        runtime,
-        directory.path().join("session.jsonl"),
-        Default::default(),
-    )
-    .await
-    .unwrap();
+    let session = AgentSession::create_ephemeral(runtime, Default::default())
+        .await
+        .unwrap();
     let mut subscription = session.subscribe();
 
     session.prompt("/review accessibility").await.unwrap();
@@ -1181,8 +1274,7 @@ async fn transformed_command_publishes_the_original_text_to_product_frontends() 
 
 #[tokio::test]
 async fn queued_command_restores_the_original_text_after_process_recovery() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("queued-command.jsonl");
+    let repo = InMemorySessionRepository::new();
     let runtime = PiRuntime::builder()
         .plugin(ExpandingCommandPlugin)
         .provider(ScriptedProviderPlugin::scripted([
@@ -1196,9 +1288,13 @@ async fn queued_command_restores_the_original_text_after_process_recovery() {
         .system_prompt(generic_system_prompt())
         .build()
         .unwrap();
-    let session = AgentSession::create(runtime, &path, Default::default())
-        .await
-        .unwrap();
+    let session = AgentSession::create_with_spec(
+        runtime,
+        repo.create_backend_spec("queued-command").unwrap(),
+        Default::default(),
+    )
+    .await
+    .unwrap();
     let running = {
         let session = Arc::clone(&session);
         tokio::spawn(async move { session.prompt("first").await })
@@ -1221,9 +1317,13 @@ async fn queued_command_restores_the_original_text_after_process_recovery() {
     session.shutdown().await;
     drop(session);
 
-    let reopened = AgentSession::open(scripted_runtime([]), &path, Default::default())
-        .await
-        .unwrap();
+    let reopened = AgentSession::open_store(
+        scripted_runtime([]),
+        repo.open("queued-command").unwrap(),
+        Default::default(),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         reopened.snapshot().queue.follow_up,
         vec!["/review accessibility".to_string()]
@@ -1232,24 +1332,23 @@ async fn queued_command_restores_the_original_text_after_process_recovery() {
 
 #[tokio::test]
 async fn new_session_is_saved_only_after_the_first_conversation_message() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("sessions/session.jsonl");
-    let session = AgentSession::create(
+    let repo = InMemorySessionRepository::new();
+    let session = AgentSession::create_with_spec(
         scripted_runtime([ScriptedTurn::Text("first answer".to_string())]),
-        &path,
+        repo.create_backend_spec("session").unwrap(),
         AgentSessionOptions::default().shell_executor(Arc::new(FixtureShellExecutor)),
     )
     .await
     .unwrap();
 
-    assert!(!path.exists());
-    assert!(!session.store().is_materialized());
+    assert!(!session.history().is_materialized());
+    assert!(repo.open("session").is_err());
     session
         .execute_shell("printf shell-only", ShellExecutionOptions::default())
         .await
         .unwrap();
-    assert!(!path.exists());
-    assert!(!session.store().is_materialized());
+    assert!(!session.history().is_materialized());
+    assert!(repo.open("session").is_err());
     assert_eq!(
         session.snapshot().agent.messages.as_ref(),
         &session.history().context().unwrap().runtime_messages()
@@ -1257,19 +1356,19 @@ async fn new_session_is_saved_only_after_the_first_conversation_message() {
     assert!(!session.snapshot().agent.messages.is_empty());
 
     // Materializes on the first user message (matching Legacy Pi PR #10000) so the prompt
-    // survives on disk even if the first turn never finishes.
+    // survives in persistence even if the first turn never finishes.
     session
         .activity
         .message_ended(&Message::User(UserMessage::text("user first", 1)), None)
         .unwrap();
-    assert!(path.exists());
-    assert!(session.store().is_materialized());
+    assert!(session.history().is_materialized());
+    assert!(repo.open("session").is_ok());
 
     session.prompt("hello").await.unwrap();
 
-    assert!(path.exists());
-    assert!(session.store().is_materialized());
-    let (_, document) = SessionStore::open(&path).unwrap();
+    assert!(session.history().is_materialized());
+    assert!(repo.open("session").is_ok());
+    let document = repo.read_document("session").unwrap();
     assert!(document.messages().iter().any(|message| {
         matches!(
             message.as_standard(),
@@ -1290,11 +1389,14 @@ async fn new_session_is_saved_only_after_the_first_conversation_message() {
 
 #[tokio::test]
 async fn generic_session_requires_an_explicit_shell_executor() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("session.jsonl");
-    let session = AgentSession::create(scripted_runtime([]), &path, Default::default())
-        .await
-        .unwrap();
+    let repo = InMemorySessionRepository::new();
+    let session = AgentSession::create_with_spec(
+        scripted_runtime([]),
+        repo.create_backend_spec("session").unwrap(),
+        Default::default(),
+    )
+    .await
+    .unwrap();
     let before = session.store().load().unwrap().entries.len();
     let error = session
         .execute_shell("ignored", ShellExecutionOptions::default())
@@ -1307,7 +1409,8 @@ async fn generic_session_requires_an_explicit_shell_executor() {
     );
     assert_eq!(session.store().load().unwrap().entries.len(), before);
     assert!(session.snapshot().bash.is_none());
-    assert!(!path.exists());
+    assert!(!session.history().is_materialized());
+    assert!(repo.open("session").is_err());
 }
 
 struct FixtureShellExecutor;
@@ -1440,7 +1543,7 @@ impl Plugin for LifecyclePlugin {
 
 #[tokio::test]
 async fn isolated_seed_is_deferred_and_does_not_bill_ancestor_responses() {
-    let directory = tempfile::tempdir().unwrap();
+    let repo = InMemorySessionRepository::new();
     let runtime = |tokens| {
         PiRuntime::builder()
             .provider(ScriptedProviderPlugin::scripted([text_turn_with_usage(
@@ -1454,18 +1557,17 @@ async fn isolated_seed_is_deferred_and_does_not_bill_ancestor_responses() {
             .build()
             .unwrap()
     };
-    let parent = AgentSession::create(
+    let parent = AgentSession::create_with_spec(
         runtime(100),
-        directory.path().join("parent.jsonl"),
+        repo.create_backend_spec("parent").unwrap(),
         Default::default(),
     )
     .await
     .unwrap();
     parent.prompt("parent request").await.unwrap();
-    let small_path = directory.path().join("too-small.jsonl");
-    let small = AgentSession::prepare_create(
+    let small = AgentSession::prepare_create_with_persistence(
         runtime(7),
-        &small_path,
+        crate::SessionPersistenceConfig::Backend(repo.create_backend_spec("too-small").unwrap()),
         AgentSessionOptions {
             context_window: Some(1),
             ..Default::default()
@@ -1481,7 +1583,8 @@ async fn isolated_seed_is_deferred_and_does_not_bill_ancestor_responses() {
             .to_string()
             .contains("compact the parent or use fresh")
     );
-    assert!(!small_path.exists());
+    assert!(!small.session().history().is_materialized());
+    assert!(repo.open("too-small").is_err());
     assert!(
         small
             .session()
@@ -1505,14 +1608,18 @@ async fn isolated_seed_is_deferred_and_does_not_bill_ancestor_responses() {
             .messages
             .is_empty()
     );
-    let path = directory.path().join("child.jsonl");
-    let prepared =
-        AgentSession::prepare_create(runtime(7), &path, AgentSessionOptions::default()).unwrap();
+    let prepared = AgentSession::prepare_create_with_persistence(
+        runtime(7),
+        crate::SessionPersistenceConfig::Backend(repo.create_backend_spec("child").unwrap()),
+        AgentSessionOptions::default(),
+    )
+    .unwrap();
     let child = prepared.session();
     child
         .initialize_isolated_context(parent.isolated_context_seed(None).unwrap())
         .unwrap();
-    assert!(!path.exists());
+    assert!(!child.history().is_materialized());
+    assert!(repo.open("child").is_err());
     assert_eq!(
         crate::aggregate_document_usage(&child.store().load().unwrap()).total_tokens,
         0
@@ -1550,8 +1657,9 @@ async fn isolated_seed_is_deferred_and_does_not_bill_ancestor_responses() {
         panic!("expected an agent run");
     };
     assert_eq!(outcome.new_messages.len(), 2);
-    assert!(path.exists());
-    let document = crate::SessionStore::open(&path).unwrap().1;
+    assert!(child.history().is_materialized());
+    assert!(repo.open("child").is_ok());
+    let document = repo.read_document("child").unwrap();
     let context = document.context().unwrap();
     let preparation = prepare_compaction(
         &document.entries,
@@ -1586,8 +1694,7 @@ async fn isolated_seed_is_deferred_and_does_not_bill_ancestor_responses() {
 
 #[tokio::test]
 async fn create_records_only_v4_configuration_and_messages() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("session.jsonl");
+    let repo = InMemorySessionRepository::new();
     let runtime = PiRuntime::builder()
         .provider(ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
             "done".to_string(),
@@ -1601,9 +1708,13 @@ async fn create_records_only_v4_configuration_and_messages() {
         .system_prompt(generic_system_prompt())
         .build()
         .unwrap();
-    let session = AgentSession::create(runtime, &path, Default::default())
-        .await
-        .unwrap();
+    let session = AgentSession::create_with_spec(
+        runtime,
+        repo.create_backend_spec("session").unwrap(),
+        Default::default(),
+    )
+    .await
+    .unwrap();
 
     let pi_session::PromptOutcome::Agent(outcome) = session.prompt("hello").await.unwrap() else {
         panic!("expected an agent run");
@@ -1614,7 +1725,10 @@ async fn create_records_only_v4_configuration_and_messages() {
     assert_eq!(document.messages().len(), 2);
     assert_eq!(document.context().unwrap().thinking_level, "high");
 
-    let values = std::fs::read_to_string(path)
+    let values = repo
+        .open("session")
+        .unwrap()
+        .encode_jsonl()
         .unwrap()
         .lines()
         .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
@@ -1635,7 +1749,6 @@ async fn create_records_only_v4_configuration_and_messages() {
 
 #[tokio::test]
 async fn prompt_emits_typed_product_run_and_provider_request_spans() {
-    let directory = tempfile::tempdir().unwrap();
     let sink = Arc::new(pi_telemetry::InMemoryTelemetrySink::default());
     let runtime = PiRuntime::builder()
         .provider(ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
@@ -1648,13 +1761,9 @@ async fn prompt_emits_typed_product_run_and_provider_request_spans() {
         .system_prompt(generic_system_prompt())
         .build()
         .unwrap();
-    let session = AgentSession::create(
-        runtime,
-        directory.path().join("telemetry.jsonl"),
-        Default::default(),
-    )
-    .await
-    .unwrap();
+    let session = AgentSession::create_ephemeral(runtime, Default::default())
+        .await
+        .unwrap();
 
     session.prompt("trace me").await.unwrap();
 
@@ -1686,17 +1795,14 @@ async fn prompt_emits_typed_product_run_and_provider_request_spans() {
 
 #[tokio::test]
 async fn durable_queue_revisions_survive_abort_and_process_recovery() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("queued-session.jsonl");
-    let session = Arc::new(
-        AgentSession::create(
-            scripted_runtime([ScriptedTurn::WaitForAbort]),
-            &path,
-            Default::default(),
-        )
-        .await
-        .unwrap(),
-    );
+    let repo = InMemorySessionRepository::new();
+    let session = AgentSession::create_with_spec(
+        scripted_runtime([ScriptedTurn::WaitForAbort]),
+        repo.create_backend_spec("queued-session").unwrap(),
+        Default::default(),
+    )
+    .await
+    .unwrap();
     let mut subscription = session.subscribe();
     let running = {
         let session = Arc::clone(&session);
@@ -1769,9 +1875,13 @@ async fn durable_queue_revisions_survive_abort_and_process_recovery() {
     session.shutdown().await;
     drop(session);
 
-    let reopened = AgentSession::open(scripted_runtime([]), &path, Default::default())
-        .await
-        .unwrap();
+    let reopened = AgentSession::open_store(
+        scripted_runtime([]),
+        repo.open("queued-session").unwrap(),
+        Default::default(),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         reopened.snapshot().queue.follow_up,
         vec!["keep this draft".to_string()]
@@ -1795,11 +1905,11 @@ async fn durable_queue_revisions_survive_abort_and_process_recovery() {
 #[tokio::test]
 async fn clearing_multiple_queue_items_is_durable_and_failed_clears_publish_no_update() {
     for fail in [false, true] {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("queue.jsonl");
-        let session = AgentSession::create(
+        let repo = InMemorySessionRepository::new();
+        let fail_writes = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let session = AgentSession::create_with_spec(
             scripted_runtime([ScriptedTurn::Text("saved".into())]),
-            &path,
+            fail_toggle_backend_spec(&repo, "queue", Arc::clone(&fail_writes)),
             Default::default(),
         )
         .await
@@ -1814,16 +1924,11 @@ async fn clearing_multiple_queue_items_is_durable_and_failed_clears_publish_no_u
                 .unwrap();
         }
         let before = session.snapshot().queue.clone();
-        let before_clear = std::fs::read(&path).unwrap();
+        let before_clear = session.store().encode_jsonl().unwrap().into_bytes();
         let mut updates = session.subscribe();
-        let recovery_path = if fail {
-            let moved = directory.path().join("original.jsonl");
-            std::fs::rename(&path, &moved).unwrap();
-            std::fs::write(&path, "replacement\n").unwrap();
-            moved
-        } else {
-            path.clone()
-        };
+        if fail {
+            fail_writes.store(true, Ordering::Release);
+        }
         let result = session.clear_queue();
         let queue_updates = std::iter::from_fn(|| updates.events.try_recv().ok())
             .filter(|update| matches!(update.event, crate::AgentSessionEvent::QueueUpdate { .. }))
@@ -1857,7 +1962,7 @@ async fn clearing_multiple_queue_items_is_durable_and_failed_clears_publish_no_u
             );
             // One write is not a filesystem transaction. Recovery must accept
             // only the complete records preceding a torn batch suffix.
-            let committed = std::fs::read(&path).unwrap();
+            let committed = session.store().encode_jsonl().unwrap().into_bytes();
             let mut prefix = before_clear;
             prefix.extend(
                 committed[prefix.len()..]
@@ -1866,10 +1971,14 @@ async fn clearing_multiple_queue_items_is_durable_and_failed_clears_publish_no_u
                     .flatten(),
             );
             prefix.extend_from_slice(b"{\"kind\":\"record\",\"seq\":");
-            let partial_path = directory.path().join("partial-clear.jsonl");
-            std::fs::write(&partial_path, prefix).unwrap();
+            let decoded = crate::decode_jsonl_bytes(Arc::from(prefix)).unwrap();
+            assert!(matches!(
+                decoded.tail_repair,
+                crate::JsonlTailRepair::TruncateTo(_)
+            ));
+            let partial_store = SessionStore::from_decoded(decoded, 0.0, None).unwrap();
             let partial =
-                AgentSession::open(scripted_runtime([]), &partial_path, Default::default())
+                AgentSession::open_store(scripted_runtime([]), partial_store, Default::default())
                     .await
                     .unwrap();
             assert_eq!(partial.snapshot().queue.follow_up, before.follow_up[2..]);
@@ -1879,9 +1988,13 @@ async fn clearing_multiple_queue_items_is_durable_and_failed_clears_publish_no_u
             );
             partial.shutdown().await;
         }
-        let restored = AgentSession::open(scripted_runtime([]), &recovery_path, Default::default())
-            .await
-            .unwrap();
+        let restored = AgentSession::open_store(
+            scripted_runtime([]),
+            repo.open("queue").unwrap(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             restored.snapshot().queue.follow_up.len(),
             if fail { 4 } else { 0 }
@@ -1893,9 +2006,10 @@ async fn clearing_multiple_queue_items_is_durable_and_failed_clears_publish_no_u
 
 #[tokio::test]
 async fn open_reconciles_interrupted_run_from_reducer_without_replaying_side_effects() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("interrupted-session.jsonl");
-    let store = SessionStore::create(&path, SessionHeader::new("interrupted-session")).unwrap();
+    let repo = InMemorySessionRepository::new();
+    let store = repo
+        .create_store(SessionHeader::new("interrupted-session"))
+        .unwrap();
     let user = agent_message(Message::User(UserMessage::text("recover me", 1)));
     let initial = ProvisionedEntry {
         id: "initial-user".to_string(),
@@ -1934,9 +2048,9 @@ async fn open_reconciles_interrupted_run_from_reducer_without_replaying_side_eff
         .unwrap();
     drop(store);
 
-    let reopened = AgentSession::open(
-        scripted_runtime_in([], directory.path()),
-        &path,
+    let reopened = AgentSession::open_store(
+        scripted_runtime([]),
+        repo.open("interrupted-session").unwrap(),
         Default::default(),
     )
     .await
@@ -1977,9 +2091,9 @@ async fn open_reconciles_interrupted_run_from_reducer_without_replaying_side_eff
     reopened.shutdown().await;
     drop(reopened);
 
-    let reopened_again = AgentSession::open(
-        scripted_runtime_in([], directory.path()),
-        &path,
+    let reopened_again = AgentSession::open_store(
+        scripted_runtime([]),
+        repo.open("interrupted-session").unwrap(),
         Default::default(),
     )
     .await
@@ -2007,8 +2121,7 @@ async fn open_reconciles_interrupted_run_from_reducer_without_replaying_side_eff
 
 #[tokio::test]
 async fn open_and_checkout_restore_the_selected_v4_branch() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("session.jsonl");
+    let repo = InMemorySessionRepository::new();
     let runtime = PiRuntime::builder()
         .plugin(TestToolsPlugin::new())
         .provider(ScriptedProviderPlugin::scripted([
@@ -2022,9 +2135,13 @@ async fn open_and_checkout_restore_the_selected_v4_branch() {
         .system_prompt(generic_system_prompt())
         .build()
         .unwrap();
-    let session = AgentSession::create(runtime, &path, Default::default())
-        .await
-        .unwrap();
+    let session = AgentSession::create_with_spec(
+        runtime,
+        repo.create_backend_spec("session").unwrap(),
+        Default::default(),
+    )
+    .await
+    .unwrap();
     session.prompt("first").await.unwrap();
     let first_assistant = session
         .store()
@@ -2070,9 +2187,10 @@ async fn open_and_checkout_restore_the_selected_v4_branch() {
         .system_prompt(generic_system_prompt())
         .build()
         .unwrap();
-    let reopened = AgentSession::open(runtime, &path, Default::default())
-        .await
-        .unwrap();
+    let reopened =
+        AgentSession::open_store(runtime, repo.open("session").unwrap(), Default::default())
+            .await
+            .unwrap();
     assert_eq!(reopened.runtime().agent().state().messages.len(), 3);
     assert_eq!(
         reopened.store().leaf_id().as_deref(),
@@ -2082,18 +2200,13 @@ async fn open_and_checkout_restore_the_selected_v4_branch() {
 
 #[tokio::test]
 async fn compaction_uses_persisted_retained_tail() {
-    let directory = tempfile::tempdir().unwrap();
     let runtime = PiRuntime::builder()
         .provider(ScriptedProviderPlugin::scripted([]))
         .build()
         .unwrap();
-    let session = AgentSession::create(
-        runtime,
-        directory.path().join("session.jsonl"),
-        Default::default(),
-    )
-    .await
-    .unwrap();
+    let session = AgentSession::create_ephemeral(runtime, Default::default())
+        .await
+        .unwrap();
     session
         .store()
         .append_message(Message::User(UserMessage::text("old", 1)))
@@ -2122,8 +2235,6 @@ async fn compaction_uses_persisted_retained_tail() {
 
 #[tokio::test]
 async fn lifecycle_hooks_can_replace_compaction_and_cancel_tree_navigation() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("session.jsonl");
     let builder = PiRuntime::builder().provider(ScriptedProviderPlugin::scripted([]));
     let contexts = Arc::new(Mutex::new(Vec::new()));
     let events = Arc::new(Mutex::new(Vec::new()));
@@ -2137,7 +2248,7 @@ async fn lifecycle_hooks_can_replace_compaction_and_cancel_tree_navigation() {
         })
         .build()
         .unwrap();
-    let session = AgentSession::create(runtime, &path, AgentSessionOptions::default())
+    let session = AgentSession::create_ephemeral(runtime, AgentSessionOptions::default())
         .await
         .unwrap();
     let leaf = session
@@ -2206,7 +2317,6 @@ async fn new_session_preserves_a_custom_model_outside_the_catalog() {
         }
     }
 
-    let directory = tempfile::tempdir().unwrap();
     let runtime = PiRuntime::builder()
         .provider(ScriptedProviderPlugin::scripted([]))
         .provider(Catalog)
@@ -2218,13 +2328,9 @@ async fn new_session_preserves_a_custom_model_outside_the_catalog() {
         .build()
         .unwrap();
 
-    let session = AgentSession::create(
-        runtime,
-        directory.path().join("session.jsonl"),
-        Default::default(),
-    )
-    .await
-    .unwrap();
+    let session = AgentSession::create_ephemeral(runtime, Default::default())
+        .await
+        .unwrap();
     let state = session.runtime().agent().state();
 
     assert_eq!(state.provider_id.as_str(), "scripted");
@@ -2254,7 +2360,6 @@ async fn active_context_window_tracks_catalog_model_switches() {
         }
     }
 
-    let directory = tempfile::tempdir().unwrap();
     let runtime = PiRuntime::builder()
         .provider(ScriptedProviderPlugin::scripted([]))
         .provider(Catalog)
@@ -2265,13 +2370,9 @@ async fn active_context_window_tracks_catalog_model_switches() {
         })
         .build()
         .unwrap();
-    let session = AgentSession::create(
-        runtime,
-        directory.path().join("session.jsonl"),
-        Default::default(),
-    )
-    .await
-    .unwrap();
+    let session = AgentSession::create_ephemeral(runtime, Default::default())
+        .await
+        .unwrap();
 
     assert_eq!(session.active_context_window(), Some(100));
     session
@@ -2309,7 +2410,6 @@ async fn thinking_changes_and_model_switches_clamp_to_catalog_capabilities() {
         }
     }
 
-    let directory = tempfile::tempdir().unwrap();
     let runtime = PiRuntime::builder()
         .provider(ScriptedProviderPlugin::scripted([]))
         .provider(Catalog)
@@ -2321,13 +2421,9 @@ async fn thinking_changes_and_model_switches_clamp_to_catalog_capabilities() {
         })
         .build()
         .unwrap();
-    let session = AgentSession::create(
-        runtime,
-        directory.path().join("session.jsonl"),
-        Default::default(),
-    )
-    .await
-    .unwrap();
+    let session = AgentSession::create_ephemeral(runtime, Default::default())
+        .await
+        .unwrap();
 
     session.set_thinking_level(ThinkingLevel::Low).unwrap();
     assert_eq!(
@@ -2356,7 +2452,6 @@ async fn thinking_changes_and_model_switches_clamp_to_catalog_capabilities() {
 
 #[tokio::test]
 async fn manual_compaction_uses_an_isolated_tool_free_completion() {
-    let directory = tempfile::tempdir().unwrap();
     let provider_plugin = ScriptedProviderPlugin::scripted([
         ScriptedTurn::Text("answer".to_string()),
         ScriptedTurn::Text("## Original Request\nKeep going".to_string()),
@@ -2371,9 +2466,8 @@ async fn manual_compaction_uses_an_isolated_tool_free_completion() {
         })
         .build()
         .unwrap();
-    let session = AgentSession::create(
+    let session = AgentSession::create_ephemeral(
         runtime,
-        directory.path().join("session.jsonl"),
         AgentSessionOptions::default().compaction(CompactionSettings {
             keep_recent_tokens: 1,
             ..CompactionSettings::default()
@@ -2424,7 +2518,6 @@ async fn manual_compaction_uses_active_model_reasoning_without_a_reserve_based_o
         }
     }
 
-    let directory = tempfile::tempdir().unwrap();
     let provider_plugin = ScriptedProviderPlugin::scripted([
         ScriptedTurn::Text("answer".to_string()),
         ScriptedTurn::Text("## Original Request\nKeep going".to_string()),
@@ -2441,9 +2534,8 @@ async fn manual_compaction_uses_active_model_reasoning_without_a_reserve_based_o
         })
         .build()
         .unwrap();
-    let session = AgentSession::create(
+    let session = AgentSession::create_ephemeral(
         runtime,
-        directory.path().join("session.jsonl"),
         AgentSessionOptions::default().compaction(CompactionSettings {
             reserve_tokens: 1_000,
             keep_recent_tokens: 1,
@@ -2464,7 +2556,6 @@ async fn manual_compaction_uses_active_model_reasoning_without_a_reserve_based_o
 
 #[tokio::test]
 async fn threshold_compaction_runs_after_a_completed_turn() {
-    let directory = tempfile::tempdir().unwrap();
     let provider_plugin = ScriptedProviderPlugin::scripted([
         text_turn_with_usage("large answer", 200),
         ScriptedTurn::Text("threshold summary".to_string()),
@@ -2484,9 +2575,8 @@ async fn threshold_compaction_runs_after_a_completed_turn() {
         keep_recent_tokens: 1,
         ..CompactionSettings::default()
     };
-    let session = AgentSession::create(
+    let session = AgentSession::create_ephemeral(
         runtime,
-        directory.path().join("session.jsonl"),
         AgentSessionOptions::default()
             .compaction(settings)
             .context_window(100),
@@ -2519,7 +2609,6 @@ async fn threshold_compaction_runs_after_a_completed_turn() {
 
 #[tokio::test]
 async fn overflow_compaction_drops_the_failed_assistant_and_retries_once() {
-    let directory = tempfile::tempdir().unwrap();
     let agent_ends = Arc::new(AtomicUsize::new(0));
     let agent_settled = Arc::new(AtomicUsize::new(0));
     let provider_plugin = ScriptedProviderPlugin::scripted([
@@ -2543,9 +2632,8 @@ async fn overflow_compaction_drops_the_failed_assistant_and_retries_once() {
         })
         .build()
         .unwrap();
-    let session = AgentSession::create(
+    let session = AgentSession::create_ephemeral(
         runtime,
-        directory.path().join("session.jsonl"),
         AgentSessionOptions::default().compaction(CompactionSettings {
             keep_recent_tokens: 1,
             ..CompactionSettings::default()
@@ -2586,7 +2674,6 @@ async fn overflow_compaction_drops_the_failed_assistant_and_retries_once() {
 
 #[tokio::test]
 async fn transient_provider_failure_retries_without_reprojecting_failed_assistant() {
-    let directory = tempfile::tempdir().unwrap();
     let provider_plugin = ScriptedProviderPlugin::scripted([
         ScriptedTurn::Error("Connection closed.".to_string()),
         ScriptedTurn::Text("recovered".to_string()),
@@ -2601,9 +2688,8 @@ async fn transient_provider_failure_retries_without_reprojecting_failed_assistan
         })
         .build()
         .unwrap();
-    let session = AgentSession::create(
+    let session = AgentSession::create_ephemeral(
         runtime,
-        directory.path().join("session.jsonl"),
         AgentSessionOptions::default().retry(AutoRetrySettings {
             enabled: true,
             max_retries: 3,
@@ -2690,7 +2776,6 @@ async fn invalid_key_with_status_digits_in_request_id_is_not_retried() {
 }
 
 async fn assert_failure_is_not_retried(message: &str) {
-    let directory = tempfile::tempdir().unwrap();
     let provider_plugin =
         ScriptedProviderPlugin::scripted([ScriptedTurn::Error(message.to_string())]);
     let provider = provider_plugin.provider();
@@ -2703,9 +2788,8 @@ async fn assert_failure_is_not_retried(message: &str) {
         })
         .build()
         .unwrap();
-    let session = AgentSession::create(
+    let session = AgentSession::create_ephemeral(
         runtime,
-        directory.path().join("session.jsonl"),
         AgentSessionOptions::default().retry(AutoRetrySettings {
             enabled: true,
             max_retries: 3,
@@ -2738,7 +2822,6 @@ async fn assert_failure_is_not_retried(message: &str) {
 
 #[tokio::test]
 async fn abort_cancels_retry_backoff_without_starting_another_provider_call() {
-    let directory = tempfile::tempdir().unwrap();
     let provider_plugin = ScriptedProviderPlugin::scripted([
         ScriptedTurn::Error("connection lost".to_string()),
         ScriptedTurn::Text("must not run".to_string()),
@@ -2753,9 +2836,8 @@ async fn abort_cancels_retry_backoff_without_starting_another_provider_call() {
         })
         .build()
         .unwrap();
-    let session = AgentSession::create(
+    let session = AgentSession::create_ephemeral(
         runtime,
-        directory.path().join("session.jsonl"),
         AgentSessionOptions::default().retry(AutoRetrySettings {
             enabled: true,
             max_retries: 3,
@@ -2801,7 +2883,6 @@ async fn abort_cancels_retry_backoff_without_starting_another_provider_call() {
 
 #[tokio::test]
 async fn manual_compaction_can_be_aborted_without_waiting_for_the_operation_gate() {
-    let directory = tempfile::tempdir().unwrap();
     let provider_plugin = ScriptedProviderPlugin::scripted([
         ScriptedTurn::Text("answer".to_string()),
         ScriptedTurn::WaitForAbort,
@@ -2816,9 +2897,8 @@ async fn manual_compaction_can_be_aborted_without_waiting_for_the_operation_gate
         })
         .build()
         .unwrap();
-    let session = AgentSession::create(
+    let session = AgentSession::create_ephemeral(
         runtime,
-        directory.path().join("session.jsonl"),
         AgentSessionOptions::default().compaction(CompactionSettings {
             keep_recent_tokens: 1,
             ..CompactionSettings::default()
@@ -2859,12 +2939,11 @@ async fn manual_compaction_can_be_aborted_without_waiting_for_the_operation_gate
 
 #[tokio::test]
 async fn context_budget_uses_session_limits_and_clears_after_compaction_and_restore() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("context-budget.jsonl");
-    let runtime = scripted_runtime_in([ScriptedTurn::Text("answer".into())], directory.path());
-    let session = AgentSession::create(
+    let repo = InMemorySessionRepository::new();
+    let runtime = scripted_runtime([ScriptedTurn::Text("answer".into())]);
+    let session = AgentSession::create_with_spec(
         runtime,
-        &path,
+        repo.create_backend_spec("context-budget").unwrap(),
         AgentSessionOptions {
             context_window: Some(100_000),
             compaction: CompactionSettings {
@@ -2877,8 +2956,11 @@ async fn context_budget_uses_session_limits_and_clears_after_compaction_and_rest
     .await
     .unwrap();
     assert!(session.context_budget().is_none());
-    assert!(!path.exists());
+    assert!(!session.history().is_materialized());
+    assert!(repo.open("context-budget").is_err());
     session.prompt("hello").await.unwrap();
+    assert!(session.history().is_materialized());
+    assert!(repo.open("context-budget").is_ok());
     let budget = session.context_budget().unwrap();
     assert_eq!(budget.context_window, Some(100_000));
     assert_eq!(budget.reserve_tokens, 7_000);
@@ -2911,9 +2993,9 @@ async fn context_budget_uses_session_limits_and_clears_after_compaction_and_rest
         .unwrap();
     assert!(session.context_budget().is_none());
     session.shutdown().await;
-    let reopened = AgentSession::open(
-        scripted_runtime_in([], directory.path()),
-        &path,
+    let reopened = AgentSession::open_store(
+        scripted_runtime([]),
+        repo.open("context-budget").unwrap(),
         Default::default(),
     )
     .await
@@ -2924,9 +3006,10 @@ async fn context_budget_uses_session_limits_and_clears_after_compaction_and_rest
 
 #[tokio::test]
 async fn reopened_aborted_assistant_is_kept_in_history_and_omitted_from_next_provider_request() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("aborted-reopen.jsonl");
-    let store = SessionStore::create(&path, SessionHeader::new("aborted-reopen")).unwrap();
+    let repo = InMemorySessionRepository::new();
+    let store = repo
+        .create_store(SessionHeader::new("aborted-reopen"))
+        .unwrap();
     store
         .append_session_record(SessionEntry::message(
             AgentMessage::from_message(Message::User(UserMessage::text("first question", 1)))
@@ -2972,9 +3055,13 @@ async fn reopened_aborted_assistant_is_kept_in_history_and_omitted_from_next_pro
         })
         .build()
         .unwrap();
-    let session = AgentSession::open(runtime, &path, AgentSessionOptions::default())
-        .await
-        .unwrap();
+    let session = AgentSession::open_store(
+        runtime,
+        repo.open("aborted-reopen").unwrap(),
+        AgentSessionOptions::default(),
+    )
+    .await
+    .unwrap();
 
     session.prompt("continue after interruption").await.unwrap();
 

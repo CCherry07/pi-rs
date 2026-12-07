@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 use pi_bench::{
     BenchConfig, BenchResult, BenchmarkReport, fixture_hash, measure_with_setup, parameter_map,
 };
-use pi_coding::{Config, Pi};
+use pi_coding::{Config, JsonlSessionRepo, Pi};
 use pi_plugin::PresentationMode;
-use pi_session::{CreateSessionOptions, JsonlSessionRepo, SessionHeader};
+use pi_session::SessionHeader;
 use serde_json::json;
 use tempfile::TempDir;
 
@@ -89,12 +89,12 @@ fn main() -> BenchResult {
             use pi_coding::CreateSessionOptionsWorkspaceExt;
             let session = executor.block_on(
                 host.sessions().create_session(
-                    CreateSessionOptions::jsonl(&target.path)
+                    pi_coding::jsonl_session_options(&target.path)
                         .session_id(target.id)
                         .with_cwd(&fixture.cwd)?,
                 ),
             )?;
-            let path = session.path();
+            let path = session.session_file().ok_or("session missing jsonl file")?;
             black_box(&session);
             executor.block_on(host.sessions().shutdown())?;
             Ok(path)
@@ -118,7 +118,7 @@ fn run_create_session(
     use pi_coding::CreateSessionOptionsWorkspaceExt;
     let session = executor.block_on(
         host.sessions().create_session(
-            CreateSessionOptions::jsonl(target.path)
+            pi_coding::jsonl_session_options(target.path)
                 .session_id(target.id)
                 .with_cwd(&fixture.cwd)?,
         ),
@@ -137,7 +137,7 @@ fn run_create_session(
             );
         }
     }
-    let path = session.path();
+    let path = session.session_file().ok_or("session missing jsonl file")?;
     black_box(&live);
     executor.block_on(host.sessions().shutdown())?;
     Ok(path)

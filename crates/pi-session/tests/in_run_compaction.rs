@@ -9,9 +9,9 @@ use pi_core::{
 use pi_plugin::Plugin;
 use pi_runtime::{PiRuntime, SystemPrompt};
 use pi_session::{
-    AgentSession, AgentSessionOptions, CompactionEntry, CompactionSettings, PluginError,
-    SessionBeforeCompactEvent, SessionBeforeCompactResult, SessionEntry, SessionPluginContext,
-    SessionStore,
+    AgentSession, AgentSessionOptions, CompactionEntry, CompactionSettings,
+    InMemorySessionRepository, PluginError, SessionBeforeCompactEvent, SessionBeforeCompactResult,
+    SessionEntry, SessionPluginContext, SessionRepository,
 };
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn, TestToolsPlugin};
 use serde_json::json;
@@ -82,7 +82,7 @@ impl Plugin for DeterministicCompaction {
 
 #[tokio::test]
 async fn threshold_compaction_between_tool_turns_resumes_with_composed_turn_control() {
-    let directory = tempfile::tempdir().unwrap();
+    let repo = InMemorySessionRepository::new();
     let provider_plugin = ScriptedProviderPlugin::scripted([
         ScriptedTurn::Text("old answer".to_string()),
         ScriptedTurn::ToolCalls(vec![ToolCall::new(
@@ -94,16 +94,15 @@ async fn threshold_compaction_between_tool_turns_resumes_with_composed_turn_cont
     ]);
     let provider = provider_plugin.provider();
     let prepare_calls = Arc::new(AtomicUsize::new(0));
-    let session_path = directory.path().join("session.jsonl");
     let prior_turn_control = Arc::new(FnTurnControl::new().with_prepare_next_turn({
         let prepare_calls = Arc::clone(&prepare_calls);
-        let session_path = session_path.clone();
+        let repo = repo.clone();
         move |context, _signal| {
             let prepare_calls = Arc::clone(&prepare_calls);
-            let session_path = session_path.clone();
+            let repo = repo.clone();
             async move {
                 prepare_calls.fetch_add(1, Ordering::SeqCst);
-                let (_, document) = SessionStore::open(&session_path).unwrap();
+                let document = repo.read_document("session").unwrap();
                 assert!(document.entries.iter().any(|record| {
                     matches!(record.entry.as_ref(), SessionEntry::Compaction(_))
                 }));
@@ -130,9 +129,9 @@ async fn threshold_compaction_between_tool_turns_resumes_with_composed_turn_cont
         .system_prompt(generic_system_prompt())
         .build()
         .unwrap();
-    let session = AgentSession::create(
+    let session = AgentSession::create_with_spec(
         runtime,
-        &session_path,
+        repo.create_backend_spec("session").unwrap(),
         AgentSessionOptions::default()
             .compaction(CompactionSettings {
                 reserve_tokens: 100,
@@ -179,7 +178,6 @@ async fn threshold_compaction_between_tool_turns_resumes_with_composed_turn_cont
 
 #[tokio::test]
 async fn failed_in_run_compaction_is_best_effort_and_does_not_stop_the_agent() {
-    let directory = tempfile::tempdir().unwrap();
     let provider_plugin = ScriptedProviderPlugin::scripted([
         ScriptedTurn::Text("old answer".to_string()),
         ScriptedTurn::ToolCalls(vec![ToolCall::new(
@@ -203,9 +201,8 @@ async fn failed_in_run_compaction_is_best_effort_and_does_not_stop_the_agent() {
         .system_prompt(generic_system_prompt())
         .build()
         .unwrap();
-    let session = AgentSession::create(
+    let session = AgentSession::create_ephemeral(
         runtime,
-        directory.path().join("session.jsonl"),
         AgentSessionOptions::default()
             .compaction(CompactionSettings {
                 reserve_tokens: 100,
@@ -254,7 +251,6 @@ async fn failed_in_run_compaction_is_best_effort_and_does_not_stop_the_agent() {
 
 #[tokio::test]
 async fn permanent_turn_control_does_not_keep_a_dropped_session_alive() {
-    let directory = tempfile::tempdir().unwrap();
     let provider_plugin = ScriptedProviderPlugin::scripted([
         ScriptedTurn::ToolCalls(vec![ToolCall::new(
             "call-after-session-drop",
@@ -288,13 +284,9 @@ async fn permanent_turn_control_does_not_keep_a_dropped_session_alive() {
         .build()
         .unwrap();
     let agent = runtime.agent().clone();
-    let session = AgentSession::create(
-        runtime,
-        directory.path().join("session-lifetime.jsonl"),
-        Default::default(),
-    )
-    .await
-    .unwrap();
+    let session = AgentSession::create_ephemeral(runtime, Default::default())
+        .await
+        .unwrap();
     let weak_session = Arc::downgrade(&session);
 
     drop(session);

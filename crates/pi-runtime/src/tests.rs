@@ -2162,11 +2162,11 @@ async fn domain_prompt_updates_restore_and_reload_are_atomic() {
                 })
             });
             prompt.resource_options = Some(revision_options(revision));
-            prompt.diagnostics.push(ResourceDiagnostic {
-                kind: DiagnosticKind::Warning,
-                message: format!("domain diagnostic {revision}"),
-                path: cwd.join("policy.md"),
-            });
+            prompt.diagnostics.push(ResourceDiagnostic::for_path(
+                DiagnosticKind::Warning,
+                cwd.join("policy.md"),
+                format!("domain diagnostic {revision}"),
+            ));
             Ok(prompt)
         }))
         .build()
@@ -2177,8 +2177,8 @@ async fn domain_prompt_updates_restore_and_reload_are_atomic() {
         cwd.to_string_lossy()
     );
     assert_eq!(
-        runtime.resource_diagnostics()[0].path,
-        cwd.join("policy.md")
+        runtime.resource_diagnostics()[0].path.as_deref(),
+        Some(cwd.join("policy.md").as_path())
     );
 
     revision.store(2, Ordering::SeqCst);

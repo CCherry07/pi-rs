@@ -31,7 +31,7 @@ use crate::profiles::specialized_system_prompt;
 use crate::runtime::run_marker;
 use crate::tool::{AgentTool, AgentToolKind};
 
-pub use crate::catalog::{SubagentCatalogError, SubagentLoaderOptions};
+pub use crate::catalog::{SubagentCatalogError, SubagentLoaderOptions, SubagentProfileOrigin};
 pub use crate::profiles::{SubagentProfile, SystemPromptMode};
 pub use crate::runtime::SubagentRuntime;
 pub use crate::skills::SubagentSkillPromptProjector;

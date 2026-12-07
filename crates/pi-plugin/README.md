@@ -130,12 +130,11 @@ command vtables, exported descriptors and library-lifetime policy are unchanged.
 Native authors enable the `native` feature and use `pi_plugin::prelude` and `#[pi_plugin::native_plugin]`. Configured native plugins
 use `#[pi_plugin::native_plugin(factory)]` and additionally derive `schemars::JsonSchema` for options.
 Ratatui TUI plugins enable `features = ["native", "ratatui"]`, implement the companion `pi_plugin::ratatui::TuiPlugin` trait, and annotate their `impl Plugin` with `#[pi_plugin::native_plugin(ratatui)]` (combinable with `factory` and `id = "..."`).
-ABI 42 has two kinds (`plugin`, `provider`), passes domain-neutral `Environment` and generic
-`PluginSettingsStore` namespaces through `PrepareContext` and `CommandContext`, exposes the lean
-semantic `Presentation` IR plus background `ActivitySnapshot` publishing and isolated-session
-progress subscriptions, and adds layout-invariant Ratatui descriptor metadata plus dual-handle
-`pi_plugin_create_tui_v42` exports (while preserving headless loading via `pi_plugin_create_v42`);
-older native libraries must be rebuilt. The SDK owns
+ABI 43 has two kinds (`plugin`, `provider`), passes domain-neutral `Environment` through
+`PrepareContext` and `CommandContext`, exposes the lean semantic `Presentation` IR plus background
+`ActivitySnapshot` publishing and isolated-session progress subscriptions, and adds layout-invariant
+Ratatui descriptor metadata plus dual-handle `pi_plugin_create_tui_v43` exports (while preserving
+headless loading via `pi_plugin_create_v43`); older native libraries must be rebuilt. The SDK owns
 exports, macros generate their glue, and `pi-plugin-manager::loader` owns discovery and library lifetime.
 
 See the [native author guide](docs/native.md) and [host manager](../pi-plugin-manager/README.md).

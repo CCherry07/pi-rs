@@ -325,7 +325,7 @@ async fn check_history_after_plugin_change(version: PluginVersion, reload_first:
     let fixture = HistoryFixture::new().await;
     let host = fixture.host();
     let path = fixture.root.path().join("history.jsonl");
-    let log = pi_session::SessionStore::create(
+    let log = pi_coding::session_jsonl::create_jsonl(
         &path,
         pi_coding::SessionHeaderWorkspaceExt::with_cwd(
             pi_session::SessionHeader::new("history-fixture"),
