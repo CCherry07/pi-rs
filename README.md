@@ -102,8 +102,8 @@ Install launchers that keep `pi` and `pi-rs` on the artifacts built from this ch
 ```bash
 ./scripts/install-local-pi.sh
 
-# Build an optimized native binding before installing the launchers
-./scripts/install-local-pi.sh --release
+# Build a faster debug native binding for local iteration
+./scripts/install-local-pi.sh --debug
 ```
 
 The command rebuilds the TypeScript launcher and host-native NAPI binding, installs `pi-rs` in

@@ -335,8 +335,9 @@ permission to delete them. Workspace is a value, with no independent ID, registr
 or automatic worktree cleanup.
 
 `pi-plugin-workspace` (`domains/coding/plugins/pi-plugin-workspace`) owns `WorkspacePlugin`
-(`pi.workspace`), `<agent_dir>/workspaces.json` workspace arrays (including optional per-preset inline
-`settings` objects; when a workspace preset is active, `<cwd>/.pi/settings.json` is skipped and only `Global < Workspace` is merged), symlink-safe root confinement, repository context discovery, tiered SDK toolsets, and the
+(`pi.workspace`), `<agent_dir>/workspaces.json` workspace arrays (including optional per-preset
+`description`, cross-repo `instructions`/`instructionsFile`, per-root `description`, and inline
+`settings` objects; when a workspace preset is active, `<cwd>/.pi/settings.json` is skipped and only `Global < Workspace` is merged), symlink-safe root confinement, repository context discovery (both eager SDK mode and Coding-host just-in-time lazy `AGENTS.md`/`CLAUDE.md` injection via `tool_result` on first access to a supplemental root, reset on `session_compact`), tiered SDK toolsets, and the
 `/workspace` command. Native v4 headers retain `"cwd"` as a top-level wire field (via
 `SessionHeader.extra`) and store the complete versioned spec in `metadata["pi-rs.workspace"]`;
 runtime-only host facts (`"pi-rs.agent-dir"`, `"pi-rs.project-trusted"`) live strictly on

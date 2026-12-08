@@ -17,6 +17,7 @@ pub(crate) struct WorkspaceCommand {
     pub(crate) explicit_spec: Option<WorkspaceSpec>,
     pub(crate) confine_to_roots: bool,
     pub(crate) active_workspace_name: Option<String>,
+    pub(crate) active_workspace_description: Option<String>,
     pub(crate) active_workspace_settings: Option<serde_json::Map<String, serde_json::Value>>,
     pub(crate) workspaces_file: Option<PathBuf>,
     pub(crate) configured_workspaces: Vec<NamedWorkspacePreset>,
@@ -164,7 +165,11 @@ impl WorkspaceCommand {
         let spec = self.active_spec(context)?;
         let mut lines = Vec::new();
         if let Some(name) = &self.active_workspace_name {
-            lines.push(format!("Workspace: {name}"));
+            if let Some(description) = &self.active_workspace_description {
+                lines.push(format!("Workspace: {name} — {description}"));
+            } else {
+                lines.push(format!("Workspace: {name}"));
+            }
         }
         lines.push(format!("Working directory: {}", spec.cwd().display()));
         lines.push(format!(
@@ -182,11 +187,17 @@ impl WorkspaceCommand {
             } else {
                 ""
             };
+            let description_suffix = root
+                .description
+                .as_deref()
+                .map(|desc| format!(" — {desc}"))
+                .unwrap_or_default();
             lines.push(format!(
-                "  - {}{}: {}",
+                "  - {}{}: {}{}",
                 root.name,
                 marker,
-                root.path.display()
+                root.path.display(),
+                description_suffix
             ));
         }
         Ok(lines.join("\n"))
@@ -552,12 +563,12 @@ mod tests {
             serde_json::json!([
                 {
                     "name": "alpha",
-                    "cwd": repo_a,
+                    "primaryRoot": repo_a,
                     "default": true
                 },
                 {
                     "name": "beta",
-                    "cwd": repo_b,
+                    "primaryRoot": repo_b,
                     "roots": [
                         { "name": "shared", "path": "../shared" }
                     ],
@@ -566,7 +577,7 @@ mod tests {
                 },
                 {
                     "name": "Team Space",
-                    "cwd": repo_b
+                    "primaryRoot": repo_b
                 }
             ])
             .to_string(),

@@ -273,6 +273,7 @@ impl PluginManager {
         // the first download's initialization, even if its original caller is cancelled.
         let client = async {
             tokio::task::spawn_blocking(|| {
+                let _ = rustls::crypto::ring::default_provider().install_default();
                 reqwest::Client::builder()
                     .user_agent(concat!("pi-rs/", env!("CARGO_PKG_VERSION")))
                     .redirect(reqwest::redirect::Policy::limited(5))

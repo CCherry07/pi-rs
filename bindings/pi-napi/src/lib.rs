@@ -541,16 +541,6 @@ pub async fn run_pi(arguments: Vec<String>, dispatch: DispatchFunction) -> napi:
     finish_native_run(result, host.flush_retirements().await)
 }
 
-/// Starts the model-backed eval runner while Node owns JavaScript/TypeScript
-/// extension loading. `arguments` matches `process.argv.slice(2)`.
-#[napi]
-pub async fn run_pi_eval(arguments: Vec<String>, dispatch: DispatchFunction) -> napi::Result<()> {
-    dotenvy::dotenv().ok();
-    let host = native_host(dispatch);
-    let result = pi_eval_cli::run_with_js_host(arguments, host.clone()).await;
-    finish_native_run(result, host.flush_retirements().await)
-}
-
 fn finish_native_run<T>(
     result: Result<T, String>,
     cleanup: Result<(), JsCallbackError>,

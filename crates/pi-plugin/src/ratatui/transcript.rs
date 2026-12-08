@@ -238,6 +238,23 @@ pub struct TuiLayoutEnv<'a> {
     pub env: &'a Environment,
 }
 
+/// Coordinate transform applied to opaque host-owned media attachments
+/// (OSC 8 hyperlinks, inline images) when a plugin trims, clips, indents,
+/// or frames a host-rendered [`RenderedView`] or [`RenderedBlock`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AttachmentTransform {
+    /// Number of leading rows dropped from the source view before placement.
+    pub skip_rows: usize,
+    /// Optional maximum number of body rows kept after `skip_rows` (e.g. truncation).
+    pub max_rows: Option<usize>,
+    /// Optional maximum body column width kept before `col_offset` (e.g. frame clipping).
+    pub max_cols: Option<usize>,
+    /// Row offset added to each kept attachment in the destination block.
+    pub row_offset: usize,
+    /// Column offset added to each kept attachment in the destination block.
+    pub col_offset: usize,
+}
+
 /// Reusable rendering services exposed by the host TUI to Ratatui plugins.
 ///
 /// Every method signature uses [`ratatui_core`] types exclusively for cross-ABI invariance.
@@ -272,6 +289,26 @@ pub trait TuiHost {
     /// Optional status badges contributed by other UI extensions in the host (e.g. JS extensions).
     fn extension_statuses(&self) -> Vec<(String, String)> {
         Vec::new()
+    }
+
+    /// Shifts, trims, and clips opaque host-owned media attachments (OSC 8 hyperlinks, inline
+    /// images) to stay aligned after a plugin wraps or crops a host-rendered view.
+    fn transform_attachments(
+        &self,
+        attachments: Option<Arc<dyn Any + Send + Sync>>,
+        transform: AttachmentTransform,
+    ) -> Option<Arc<dyn Any + Send + Sync>> {
+        let _ = transform;
+        attachments
+    }
+
+    /// Merges multiple opaque host-owned media attachment bundles (already transformed into
+    /// shared block coordinates) into one bundle.
+    fn merge_attachments(
+        &self,
+        attachments: Vec<Arc<dyn Any + Send + Sync>>,
+    ) -> Option<Arc<dyn Any + Send + Sync>> {
+        attachments.into_iter().next()
     }
 }
 

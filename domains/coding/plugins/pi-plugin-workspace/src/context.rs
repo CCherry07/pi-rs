@@ -44,6 +44,65 @@ pub fn discover_workspace_context_files(spec: &WorkspaceSpec) -> Vec<WorkspaceCo
     files
 }
 
+/// Checks whether a root directory contains a top-level repository instruction file
+/// without reading its contents.
+pub(crate) fn find_root_context_file_name(root_path: &Path) -> Option<&'static str> {
+    CONTEXT_CANDIDATES
+        .iter()
+        .copied()
+        .find(|candidate| root_path.join(candidate).is_file())
+}
+
+/// Discovers repository instruction files along the directory chain from `root_path` down to
+/// `target_path` (inclusive of `root_path`), skipping `target_path` itself when it is an
+/// instruction file so reading `AGENTS.md` directly does not duplicate its content.
+pub(crate) fn discover_context_files_for_target(
+    target_path: &Path,
+    root_path: &Path,
+) -> Vec<WorkspaceContextFile> {
+    let root_canonical = canonical_or_lexical(root_path);
+    let target_canonical = canonical_or_lexical(target_path);
+    if !target_canonical.starts_with(&root_canonical) {
+        return Vec::new();
+    }
+
+    let start_dir = if target_canonical.is_dir() {
+        target_canonical.as_path()
+    } else {
+        target_canonical.parent().unwrap_or(&target_canonical)
+    };
+
+    let mut chain = Vec::new();
+    let mut cursor = Some(start_dir);
+    while let Some(dir) = cursor {
+        if !dir.starts_with(&root_canonical) {
+            break;
+        }
+        chain.push(dir.to_path_buf());
+        if dir == root_canonical {
+            break;
+        }
+        cursor = dir.parent();
+    }
+    chain.reverse();
+
+    let mut files = Vec::new();
+    let mut seen = HashSet::new();
+    for directory in chain {
+        if let Some(found) = load_first_candidate(&directory) {
+            let canonical = canonical_or_lexical(&found.path);
+            if canonical == target_canonical {
+                continue;
+            }
+            if seen.insert(canonical) {
+                files.push(found);
+            }
+        }
+    }
+
+    files
+}
+
 fn ancestor_chain_to_git_root(cwd: &Path) -> Vec<PathBuf> {
     let mut chain = Vec::new();
     let mut cursor = Some(cwd);
@@ -103,4 +162,35 @@ pub(crate) fn render_context_files(
     }
 
     (Some(blocks.join("\n\n")), contributions)
+}
+
+pub(crate) fn render_workspace_instructions(
+    file: &WorkspaceContextFile,
+) -> (String, PromptContribution) {
+    let display_path = file.path.to_string_lossy().replace('\\', "/");
+    let rendered = format!(
+        "<workspace_instructions path=\"{display_path}\">\n{}\n</workspace_instructions>",
+        file.content
+    );
+    let contribution = PromptContribution {
+        category: ContextCategory::MemoryFiles,
+        name: display_path,
+        text: rendered.clone(),
+    };
+    (rendered, contribution)
+}
+
+pub(crate) fn render_lazy_context_files(root_name: &str, files: &[WorkspaceContextFile]) -> String {
+    let mut blocks = Vec::with_capacity(files.len() + 1);
+    blocks.push(format!(
+        "Loaded repository instructions for workspace root \"{root_name}\":"
+    ));
+    for file in files {
+        let display_path = file.path.to_string_lossy().replace('\\', "/");
+        blocks.push(format!(
+            "<project_instructions path=\"{display_path}\">\n{}\n</project_instructions>",
+            file.content
+        ));
+    }
+    blocks.join("\n\n")
 }

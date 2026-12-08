@@ -20,8 +20,9 @@ use pi_plugin_mcp_session::{
 use pi_plugin_openai::CodexCredentials;
 use pi_plugin_workspace::{
     NamedWorkspacePreset, WORKSPACES_FILE_NAME, WORKSPACES_SCHEMA_FILE_NAME, WorkspaceConfig,
-    WorkspacePlugin, WorkspaceRootEntry, WorkspacesDocument, build_workspace_spec,
-    load_preset_settings, resolve_preset_cwd, workspace_preset_metadata, workspaces_json_schema,
+    WorkspaceContextFile, WorkspacePlugin, WorkspaceRootEntry, WorkspacesDocument,
+    build_workspace_spec, load_preset_settings, resolve_preset_cwd, resolve_preset_instructions,
+    workspace_preset_metadata, workspaces_json_schema,
 };
 use pi_settings::SettingsValues;
 
@@ -320,6 +321,8 @@ pub struct ResolvedCodingWorkspace {
     pub preset_confine_to_roots: bool,
     pub preset_settings: Option<pi_settings::WorkspaceSettingsOverlay>,
     pub active_workspace_name: Option<String>,
+    pub active_workspace_description: Option<String>,
+    pub workspace_instructions: Option<WorkspaceContextFile>,
     pub workspaces_file: Option<PathBuf>,
     pub configured_workspaces: Vec<NamedWorkspacePreset>,
     pub diagnostics: Vec<ResourceDiagnostic>,
@@ -334,8 +337,11 @@ impl ResolvedCodingWorkspace {
         WorkspacePlugin::from_config(WorkspaceConfig {
             workspace: Some(self.spec),
             confine_to_roots: self.confine_to_roots,
+            lazy_root_context_files: true,
             register_command: true,
             active_workspace_name: self.active_workspace_name,
+            active_workspace_description: self.active_workspace_description,
+            workspace_instructions: self.workspace_instructions,
             active_workspace_settings,
             workspaces_file: self.workspaces_file,
             configured_workspaces: self.configured_workspaces,
@@ -376,16 +382,19 @@ pub(crate) fn load_coding_workspace_for_generation(
     let mut preset_confine_to_roots = false;
     let mut preset_settings = None;
     let mut active_workspace_name = None;
+    let mut active_workspace_description = None;
+    let mut workspace_instructions = None;
     let mut workspaces_file = None;
     let mut configured_workspaces = Vec::new();
 
     if let Some(saved) = &config.workspace {
         for root in saved.roots() {
             if root.id != *saved.spec().primary_root_id() {
-                entries.push(WorkspaceRootEntry::new(
-                    root.name.clone(),
-                    root.path.clone(),
-                ));
+                let mut entry = WorkspaceRootEntry::new(root.name.clone(), root.path.clone());
+                if let Some(description) = &root.description {
+                    entry = entry.with_description(description.clone());
+                }
+                entries.push(entry);
             }
         }
     }
@@ -406,6 +415,17 @@ pub(crate) fn load_coding_workspace_for_generation(
                     match doc.resolve(preset_name) {
                         Ok(preset) => {
                             active_workspace_name = Some(preset.name.clone());
+                            active_workspace_description = preset.description.clone();
+                            let (resolved_instructions, instructions_warning) =
+                                resolve_preset_instructions(preset, &config.agent_dir);
+                            workspace_instructions = resolved_instructions;
+                            if let Some((path, message)) = instructions_warning {
+                                diagnostics.push(ResourceDiagnostic::for_path(
+                                    DiagnosticKind::Warning,
+                                    path,
+                                    format!("failed to read workspace instructionsFile: {message}"),
+                                ));
+                            }
                             let preset_base = {
                                 let expanded = expand_tilde_path(&preset.cwd.to_string_lossy());
                                 if expanded.is_absolute() {
@@ -430,6 +450,7 @@ pub(crate) fn load_coding_workspace_for_generation(
                                 entries.push(WorkspaceRootEntry {
                                     name: root.name.clone(),
                                     path: resolved,
+                                    description: root.description.clone(),
                                 });
                             }
                         }
@@ -514,6 +535,8 @@ pub(crate) fn load_coding_workspace_for_generation(
         preset_confine_to_roots,
         preset_settings,
         active_workspace_name,
+        active_workspace_description,
+        workspace_instructions,
         workspaces_file,
         configured_workspaces,
         diagnostics,
@@ -590,7 +613,7 @@ mod tests {
             serde_json::json!([
                 {
                     "name": "order-fullstack",
-                    "cwd": service_dir,
+                    "primaryRoot": service_dir,
                     "roots": [
                         { "name": "proto", "path": "../shared-proto" }
                     ],
@@ -677,7 +700,7 @@ mod tests {
                 "workspaces": [
                     {
                         "name": "fast",
-                        "cwd": canonical_service,
+                        "primaryRoot": canonical_service,
                         "default": true,
                         "settings": {
                             "defaultModel": "claude-haiku-4-5"
@@ -691,5 +714,73 @@ mod tests {
         let (name, cwd) = resolve_workspace_preset(&agent_dir, "default").unwrap();
         assert_eq!(name, "fast");
         assert_eq!(cwd, canonical_service);
+    }
+
+    #[test]
+    fn load_coding_workspace_propagates_descriptions_and_instructions_with_missing_file_warning() {
+        let root = tempfile::tempdir().unwrap();
+        let agent_dir = root.path().join("agent");
+        let web_dir = root.path().join("ad_web");
+        let idl_dir = root.path().join("oe_idl");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        std::fs::create_dir_all(&web_dir).unwrap();
+        std::fs::create_dir_all(&idl_dir).unwrap();
+
+        let canonical_web = std::fs::canonicalize(&web_dir).unwrap();
+        let canonical_idl = std::fs::canonicalize(&idl_dir).unwrap();
+
+        std::fs::write(
+            agent_dir.join("workspaces.json"),
+            serde_json::json!([
+                {
+                    "name": "ad-stack",
+                    "primaryRoot": canonical_web,
+                    "description": "Ad web + IDL",
+                    "instructions": "Always update IDL before backend.",
+                    "instructionsFile": "missing-overview.md",
+                    "roots": [
+                        {
+                            "name": "idl",
+                            "path": canonical_idl,
+                            "description": "Shared Thrift IDL"
+                        }
+                    ]
+                }
+            ])
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut config = Config::new(canonical_web, agent_dir);
+        config.workspace_preset = Some("ad-stack".into());
+        let resolved = load_coding_workspace(&config).unwrap();
+
+        assert_eq!(
+            resolved.active_workspace_description.as_deref(),
+            Some("Ad web + IDL")
+        );
+        assert_eq!(
+            resolved
+                .workspace_instructions
+                .as_ref()
+                .map(|file| file.content.as_str()),
+            Some("Always update IDL before backend.")
+        );
+        let idl_root = resolved
+            .spec
+            .roots()
+            .iter()
+            .find(|entry| entry.name == "idl")
+            .expect("idl root");
+        assert_eq!(idl_root.description.as_deref(), Some("Shared Thrift IDL"));
+        assert!(
+            resolved
+                .diagnostics
+                .iter()
+                .any(|diag| diag.message.contains("instructionsFile"))
+        );
+
+        let plugin = resolved.into_plugin();
+        assert!(plugin.config().lazy_root_context_files);
     }
 }

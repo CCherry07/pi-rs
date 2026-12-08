@@ -1,4 +1,4 @@
-export { PiEvalNodeHost, PiNodeHost, type PiNodeHostOptions } from "./host/node-host.js";
+export { PiNodeHost, type PiNodeHostOptions } from "./host/node-host.js";
 export { ExtensionHost } from "./runtime/extension-host.js";
 
 export type { NativeBinding, NativeExtensionContext } from "./protocol/native-types.js";

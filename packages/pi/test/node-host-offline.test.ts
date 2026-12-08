@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { PiEvalNodeHost, PiNodeHost } from '../src/index.js'
+import { PiNodeHost } from '../src/index.js'
 import type { NativeBinding } from '../src/host/native-binding.js'
 
 interface EnvironmentSnapshot {
@@ -33,15 +33,13 @@ function deferred(): { promise: Promise<void>; resolve: () => void } {
 
 function binding(options: {
   runPi?: NativeBinding['runPi']
-  runPiEval?: NativeBinding['runPiEval']
 }): NativeBinding {
   return {
     runPi: options.runPi ?? (async () => 0),
-    runPiEval: options.runPiEval ?? (async () => {}),
   }
 }
 
-test('normalizes offline variables for command and eval hosts then restores their prior values', async () => {
+test('normalizes offline variables for command host then restores their prior values', async () => {
   const environment = snapshotEnvironment()
   process.env.PI_OFFLINE = 'original-offline'
   process.env.PI_SKIP_VERSION_CHECK = 'original-skip'
@@ -61,15 +59,16 @@ test('normalizes offline variables for command and eval hosts then restores thei
     assert.equal(process.env.PI_SKIP_VERSION_CHECK, 'original-skip')
 
     process.env.PI_OFFLINE = 'yes'
-    const evaluation = new PiEvalNodeHost({
+    const envOffline = new PiNodeHost({
       nativeBinding: binding({
-        runPiEval: async () => {
+        runPi: async () => {
           assert.equal(process.env.PI_OFFLINE, '1')
           assert.equal(process.env.PI_SKIP_VERSION_CHECK, '1')
+          return 0
         },
       }),
     })
-    await evaluation.run()
+    await envOffline.run()
     assert.equal(process.env.PI_OFFLINE, 'yes')
     assert.equal(process.env.PI_SKIP_VERSION_CHECK, 'original-skip')
   } finally {

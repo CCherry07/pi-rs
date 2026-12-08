@@ -203,6 +203,9 @@ impl Default for MarkdownRenderOptions<'_> {
     }
 }
 
+/// Span annotated with an optional target hyperlink URL.
+type AnnotatedSpan = (Span<'static>, Option<String>);
+
 /// Clickable link span recorded during Markdown layout (row relative to block start).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RenderedLink {
@@ -1008,6 +1011,26 @@ impl<'a> Renderer<'a> {
         out
     }
 
+    fn push_rendered_link(&mut self, line: usize, col_start: usize, col_end: usize, url: &str) {
+        if col_end <= col_start {
+            return;
+        }
+        if let Some(last) = self.links.last_mut()
+            && last.line == line
+            && last.col_end == col_start
+            && last.url == url
+        {
+            last.col_end = col_end;
+            return;
+        }
+        self.links.push(RenderedLink {
+            line,
+            col_start,
+            col_end,
+            url: url.to_owned(),
+        });
+    }
+
     fn push_wrapped_table_row(
         &mut self,
         cells: &[Vec<InlineRun>],
@@ -1016,17 +1039,19 @@ impl<'a> Renderer<'a> {
         cell_base: Style,
         border_style: Style,
     ) {
-        let mut wrapped_cells: Vec<Vec<Vec<Span<'static>>>> = Vec::with_capacity(col_widths.len());
+        let mut wrapped_cells: Vec<Vec<Vec<AnnotatedSpan>>> = Vec::with_capacity(col_widths.len());
         let mut max_lines = 1usize;
         for (col_idx, &col_w) in col_widths.iter().enumerate() {
             let cell = cells.get(col_idx).map(Vec::as_slice).unwrap_or_default();
-            let raw_spans = self.inline_spans(cell, cell_base);
-            let wrapped = wrap_styled_spans(&raw_spans, col_w.max(1));
+            let raw_spans = self.inline_annotated_spans(cell, cell_base);
+            let wrapped = wrap_annotated_spans(&raw_spans, col_w.max(1));
             max_lines = max_lines.max(wrapped.len());
             wrapped_cells.push(wrapped);
         }
 
         for line_idx in 0..max_lines {
+            let out_line = self.lines.len();
+            let mut col = 1usize; // leading "│"
             let mut row_spans = vec![Span::styled("│", border_style)];
             for (col_idx, &col_w) in col_widths.iter().enumerate() {
                 let cell_line = wrapped_cells[col_idx]
@@ -1035,7 +1060,7 @@ impl<'a> Renderer<'a> {
                     .unwrap_or(&[]);
                 let used: usize = cell_line
                     .iter()
-                    .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
+                    .map(|(span, _)| UnicodeWidthStr::width(span.content.as_ref()))
                     .sum();
                 let padding = col_w.saturating_sub(used);
                 let (left_pad, right_pad) = match align.get(col_idx).copied().unwrap_or_default() {
@@ -1044,18 +1069,34 @@ impl<'a> Renderer<'a> {
                     TableAlign::Right => (padding, 0),
                 };
                 row_spans.push(Span::styled(" ".repeat(left_pad + 1), cell_base));
-                row_spans.extend(cell_line.iter().cloned());
+                col += left_pad + 1;
+                for (span, url) in cell_line {
+                    let w = UnicodeWidthStr::width(span.content.as_ref());
+                    if let Some(url) = url
+                        && w > 0
+                    {
+                        self.push_rendered_link(out_line, col, col + w, url);
+                    }
+                    col += w;
+                    row_spans.push(span.clone());
+                }
                 row_spans.push(Span::styled(" ".repeat(right_pad + 1), cell_base));
                 row_spans.push(Span::styled("│", border_style));
+                col += right_pad + 2;
             }
             self.lines.push(Line::from(row_spans));
         }
     }
 
-    fn inline_spans(&self, runs: &[InlineRun], base: Style) -> Vec<Span<'static>> {
+    fn inline_annotated_spans(
+        &self,
+        runs: &[InlineRun],
+        base: Style,
+    ) -> Vec<(Span<'static>, Option<String>)> {
         let mut spans = Vec::new();
         for run in runs {
             let style = inline_style(&run.style, base, self.theme);
+            let link_url = run.style.link.clone();
             let rendered_math = if run.style.math {
                 latex::render_inline_math(&run.text, self.streaming)
             } else {
@@ -1077,19 +1118,23 @@ impl<'a> Renderer<'a> {
                         hovered_spot: self.hovered_spot,
                         theme: host.theme(),
                     };
-                    spans.extend(reg.transform_markdown_inline(
-                        vec![Span::styled(text.to_owned(), style)],
-                        &ctx,
-                    ));
+                    for sw in reg
+                        .transform_markdown_inline(vec![Span::styled(text.to_owned(), style)], &ctx)
+                    {
+                        spans.push((sw, None));
+                    }
                 } else {
-                    spans.push(Span::styled(text.to_owned(), style));
+                    spans.push((Span::styled(text.to_owned(), style), link_url));
                 }
             }
             if !self.hyperlinks
                 && let Some(href) = run.style.link.as_deref()
                 && should_append_link_url(&run.text, href)
             {
-                spans.push(Span::styled(format!(" ({href})"), self.theme.link_url));
+                spans.push((
+                    Span::styled(format!(" ({href})"), self.theme.link_url),
+                    None,
+                ));
             }
         }
         spans
@@ -1166,12 +1211,7 @@ impl<'a> Renderer<'a> {
                     if let Some(url) = url
                         && w > 0
                     {
-                        self.links.push(RenderedLink {
-                            line: line_idx,
-                            col_start: col,
-                            col_end: col + w,
-                            url,
-                        });
+                        self.push_rendered_link(line_idx, col, col + w, &url);
                     }
                     col += w;
                     spans.push(span);
@@ -1658,5 +1698,44 @@ mod tests {
             ascii_lines.iter().any(|l| l == "        - deep"),
             "{ascii_lines:?}"
         );
+    }
+
+    #[test]
+    fn links_with_inline_code_and_table_cells_coalesce_exact_spans() {
+        let md_theme = MarkdownTheme::new(Appearance::Dark);
+        let rendered = render_with_options(
+            "[查看 Goofy 部署单 #38212465](https://goofy.example/38212465) · [查看 `ppe_tool_switch_r3` 频道](https://chat.example/ppe)\n\n| Item | Link |\n| --- | --- |\n| A | [Docs](https://docs.example) |",
+            false,
+            md_theme,
+            MarkdownRenderOptions {
+                hyperlinks: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(rendered.links.len(), 3, "links={:?}", rendered.links);
+        assert_eq!(rendered.links[0].line, 0);
+        assert_eq!(rendered.links[0].col_start, 0);
+        assert_eq!(
+            rendered.links[0].col_end,
+            UnicodeWidthStr::width("查看 Goofy 部署单 #38212465")
+        );
+        assert_eq!(rendered.links[0].url, "https://goofy.example/38212465");
+
+        let second_start = UnicodeWidthStr::width("查看 Goofy 部署单 #38212465 · ");
+        let second_width = UnicodeWidthStr::width("查看 ppe_tool_switch_r3 频道");
+        assert_eq!(rendered.links[1].line, 0);
+        assert_eq!(rendered.links[1].col_start, second_start);
+        assert_eq!(rendered.links[1].col_end, second_start + second_width);
+        assert_eq!(rendered.links[1].url, "https://chat.example/ppe");
+
+        let table_link = &rendered.links[2];
+        assert_eq!(table_link.url, "https://docs.example");
+        let table_line = rendered.lines[table_link.line].to_string();
+        let before = table_line
+            .split("Docs")
+            .next()
+            .expect("Docs rendered inside table row");
+        assert_eq!(table_link.col_start, UnicodeWidthStr::width(before));
+        assert_eq!(table_link.col_end, table_link.col_start + "Docs".len());
     }
 }

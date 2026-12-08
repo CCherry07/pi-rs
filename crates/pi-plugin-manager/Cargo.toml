@@ -9,7 +9,7 @@ build = "build.rs"
 
 [features]
 default = ["install", "loader"]
-install = ["dep:fs2", "dep:futures", "dep:reqwest", "dep:semver", "dep:tokio", "dep:url"]
+install = ["dep:fs2", "dep:futures", "dep:reqwest", "dep:rustls", "dep:semver", "dep:tokio", "dep:url"]
 loader = ["dep:libloading", "dep:pi-core", "dep:pi-runtime", "dep:pi-plugin", "pi-plugin/native"]
 ratatui = ["loader", "pi-plugin/ratatui", "pi-runtime/ratatui"]
 authoring = ["install", "loader", "dep:tempfile"]
@@ -21,9 +21,8 @@ libloading = { workspace = true, optional = true }
 pi-core = { workspace = true, optional = true }
 pi-plugin = { workspace = true, optional = true }
 pi-runtime = { workspace = true, optional = true }
-reqwest = { version = "0.12.23", default-features = false, optional = true, features = [
-  "json", "rustls-tls", "rustls-tls-native-roots", "stream",
-] }
+reqwest = { workspace = true, optional = true, features = ["stream"] }
+rustls = { workspace = true, optional = true }
 semver = { version = "1.0.26", features = ["serde"], optional = true }
 serde.workspace = true
 serde_json.workspace = true

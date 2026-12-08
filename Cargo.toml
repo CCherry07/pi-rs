@@ -39,8 +39,6 @@ members = [
     "plugins/features/pi-plugin-prompts",
     "plugins/features/pi-plugin-skills",
     "plugins/features/pi-plugin-subagents",
-    "plugins/features/pi-plugin-starline",
-    "plugins/features/pi-plugin-tidy",
     "plugins/providers/pi-plugin-models",
     "plugins/providers/pi-provider-catalog",
     "plugins/providers/pi-plugin-gateways",
@@ -69,6 +67,10 @@ members = [
     "domains/coding/plugins/pi-plugin-ls",
 ]
 resolver = "2"
+exclude = [
+    "plugins/community/tidy",
+    "plugins/community/starline",
+]
 
 [workspace.package]
 version = "2.0.0"
@@ -101,6 +103,8 @@ proptest = "1.11"
 similar = "2.7.0"
 ratatui-core = "0.1.2"
 ratatui-widgets = "0.3.2"
+reqwest = { version = "0.13.2", default-features = false, features = ["json", "rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 toml = "0.8.23"
 url = "2.5"
 
@@ -137,8 +141,6 @@ pi-plugin-tool-search = { path = "plugins/features/pi-plugin-tool-search" }
 pi-plugin-prompts = { path = "plugins/features/pi-plugin-prompts" }
 pi-plugin-skills = { path = "plugins/features/pi-plugin-skills" }
 pi-plugin-subagents = { path = "plugins/features/pi-plugin-subagents" }
-pi-plugin-starline = { path = "plugins/features/pi-plugin-starline" }
-pi-plugin-tidy = { path = "plugins/features/pi-plugin-tidy" }
 pi-plugin-gateways = { path = "plugins/providers/pi-plugin-gateways" }
 pi-plugin-models = { path = "plugins/providers/pi-plugin-models" }
 pi-provider-catalog = { path = "plugins/providers/pi-provider-catalog" }
@@ -166,3 +168,12 @@ pi-plugin-powershell = { path = "domains/coding/plugins/pi-plugin-powershell" }
 pi-plugin-grep = { path = "domains/coding/plugins/pi-plugin-grep" }
 pi-plugin-find = { path = "domains/coding/plugins/pi-plugin-find" }
 pi-plugin-ls = { path = "domains/coding/plugins/pi-plugin-ls" }
+
+[profile.release]
+# Optimize release artifacts for binary size while keeping default `panic = "unwind"`
+# because plugin isolation (`pi-plugin`, `pi-plugin-macros`), session observers,
+# MCP/subagent supervisors, and NAPI rely on `catch_unwind`.
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

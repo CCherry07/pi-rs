@@ -526,7 +526,7 @@ mod tests {
             serde_json::to_vec(&json!([
                 {
                     "name": "svc",
-                    "cwd": service_dir,
+                    "primaryRoot": service_dir,
                     "roots": []
                 }
             ]))
@@ -570,7 +570,7 @@ mod tests {
             serde_json::to_vec(&json!([
                 {
                     "name": "svc-fast",
-                    "cwd": service_dir,
+                    "primaryRoot": service_dir,
                     "settings": {
                         "hideThinkingBlock": true,
                         "enabledModels": ["anthropic/claude-haiku-4-5"],
@@ -579,7 +579,7 @@ mod tests {
                 },
                 {
                     "name": "svc-plain",
-                    "cwd": service_dir
+                    "primaryRoot": service_dir
                 }
             ]))
             .unwrap(),
@@ -632,12 +632,12 @@ mod tests {
             serde_json::to_vec(&json!([
                 {
                     "name": "review",
-                    "cwd": repo_dir,
+                    "primaryRoot": repo_dir,
                     "default": true
                 },
                 {
                     "name": "impl",
-                    "cwd": repo_dir
+                    "primaryRoot": repo_dir
                 }
             ]))
             .unwrap(),

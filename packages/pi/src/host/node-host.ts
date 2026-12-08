@@ -102,19 +102,3 @@ export class PiNodeHost {
     });
   }
 }
-
-export class PiEvalNodeHost extends PiNodeHost {
-  override async run(): Promise<void> {
-    await withNodeHostEnvironment(this.arguments, async () => {
-      const binding = this.nativeBinding ?? loadNativeBinding();
-      await binding.runPiEval(this.arguments, (operation, context) =>
-        this.extensionHost.dispatch(operation, context),
-      );
-    });
-  }
-
-  override async runWithExitCode(): Promise<number> {
-    await this.run();
-    return 0;
-  }
-}

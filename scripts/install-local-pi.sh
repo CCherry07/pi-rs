@@ -3,23 +3,24 @@ set -eu
 
 usage() {
   cat <<'EOF'
-Usage: ./scripts/install-local-pi.sh [--release]
+Usage: ./scripts/install-local-pi.sh [--release | --debug]
 
 Build the Node launcher and native binding from this checkout, then install
 pi-rs and pi launchers that use those exact local artifacts.
 
 Options:
-  --release   Build an optimized native binding instead of the default debug build.
+  --release   Build an optimized native binding (default).
+  --debug     Build an unoptimized debug native binding for faster local iteration.
 
 Environment:
   INSTALL_DIR Destination directory for pi and pi-rs (default: ~/.local/bin).
 EOF
 }
 
-PROFILE=debug
+PROFILE=release
 case "${1:-}" in
-  '') ;;
-  --release) PROFILE=release ;;
+  ''|--release) PROFILE=release ;;
+  --debug) PROFILE=debug ;;
   -h|--help)
     usage
     exit 0
@@ -79,6 +80,7 @@ if [ ! -f "$NATIVE_BINDING" ]; then
 fi
 
 VERSION=$(cd "$PACKAGE_DIR" && node -p "require('./package.json').version")
+NODE_BIN=$(node -e "process.stdout.write(require('fs').realpathSync(process.execPath))")
 mkdir -p "$INSTALL_DIR"
 
 PI_RS_LAUNCHER="$INSTALL_DIR/pi-rs"
@@ -100,6 +102,7 @@ shell_quote() {
 
 NODE_ENTRY_QUOTED=$(shell_quote "$NODE_ENTRY")
 NATIVE_BINDING_QUOTED=$(shell_quote "$NATIVE_BINDING")
+NODE_BIN_QUOTED=$(shell_quote "$NODE_BIN")
 VERSION_QUOTED=$(shell_quote "$VERSION")
 LAUNCHER_TMP=$(mktemp "$INSTALL_DIR/.pi-rs.XXXXXX")
 LINK_TMP="$INSTALL_DIR/.pi.link.$$"
@@ -115,6 +118,7 @@ set -eu
 
 pi_node_entry=$NODE_ENTRY_QUOTED
 pi_native_binding=$NATIVE_BINDING_QUOTED
+pi_node_bin=$NODE_BIN_QUOTED
 pi_version=$VERSION_QUOTED
 
 case "\${1:-}" in
@@ -124,7 +128,16 @@ case "\${1:-}" in
     ;;
 esac
 
-exec env PI_RS_NATIVE_BINDING="\$pi_native_binding" node "\$pi_node_entry" "\$@"
+node_bin="\${PI_NODE:-}"
+if [ -z "\$node_bin" ]; then
+  if [ -x "\$pi_node_bin" ]; then
+    node_bin="\$pi_node_bin"
+  else
+    node_bin="node"
+  fi
+fi
+
+exec env PI_RS_NATIVE_BINDING="\$pi_native_binding" "\$node_bin" "\$pi_node_entry" "\$@"
 EOF
 chmod 755 "$LAUNCHER_TMP"
 mv -f "$LAUNCHER_TMP" "$PI_RS_LAUNCHER"

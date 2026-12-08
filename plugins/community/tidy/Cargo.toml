@@ -1,0 +1,29 @@
+[package]
+name = "tidy"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["ratatui"]
+ratatui = ["pi-plugin/ratatui"]
+
+[dependencies]
+async-trait = "0.1.89"
+chrono = "0.4.42"
+pi-core = { path = "../../../crates/pi-core" }
+pi-plugin = { path = "../../../crates/pi-plugin", features = ["native", "ratatui"] }
+serde = { version = "1.0.219", features = ["derive", "rc"] }
+serde_json = { version = "1.0.143", features = ["preserve_order"] }
+tokio = { version = "1.47.1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+unicode-width = "0.2"
+
+[dev-dependencies]
+tokio = { version = "1.47.1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+
+[workspace]

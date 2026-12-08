@@ -29,13 +29,15 @@ pub enum WorkspaceAccessMode {
 
 /// Additional named directory root declared in code, CLI `--add-dir`, or `workspaces.json`.
 ///
-/// Accepts either `{ "name": "proto", "path": "../shared-proto" }` or a bare path string `"../shared-proto"`.
+/// Accepts either `{ "name": "proto", "path": "../shared-proto", "description": "..." }` or a bare path string `"../shared-proto"`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceRootEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
 }
 
 impl<'de> Deserialize<'de> for WorkspaceRootEntry {
@@ -49,6 +51,8 @@ impl<'de> Deserialize<'de> for WorkspaceRootEntry {
             #[serde(default)]
             name: Option<String>,
             path: PathBuf,
+            #[serde(default)]
+            description: Option<String>,
         }
 
         #[derive(Deserialize)]
@@ -59,10 +63,20 @@ impl<'de> Deserialize<'de> for WorkspaceRootEntry {
         }
 
         match RootRepr::deserialize(deserializer)? {
-            RootRepr::Path(path) => Ok(Self { name: None, path }),
+            RootRepr::Path(path) => Ok(Self {
+                name: None,
+                path,
+                description: None,
+            }),
             RootRepr::Object(object) => Ok(Self {
                 name: object.name,
                 path: object.path,
+                description: object
+                    .description
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|desc| !desc.is_empty())
+                    .map(str::to_owned),
             }),
         }
     }
@@ -74,6 +88,7 @@ impl WorkspaceRootEntry {
         Self {
             name: (!name.trim().is_empty()).then_some(name),
             path: path.into(),
+            description: None,
         }
     }
 
@@ -81,7 +96,15 @@ impl WorkspaceRootEntry {
         Self {
             name: None,
             path: path.into(),
+            description: None,
         }
+    }
+
+    pub fn with_description(mut self, description: impl Into<String>) -> Self {
+        let description = description.into();
+        let trimmed = description.trim();
+        self.description = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        self
     }
 }
 
@@ -97,6 +120,7 @@ pub struct WorkspaceContextFile {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct NamedWorkspacePreset {
     pub name: String,
+    #[serde(rename = "primaryRoot")]
     pub cwd: PathBuf,
     #[serde(default)]
     pub roots: Vec<WorkspaceRootEntry>,
@@ -106,6 +130,10 @@ pub struct NamedWorkspacePreset {
     pub default: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions_file: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings: Option<Map<String, Value>>,
 }
@@ -185,7 +213,7 @@ impl WorkspacesDocument {
             }
             if entry.cwd.as_os_str().is_empty() {
                 return Err(WorkspaceConfigError::InvalidWorkspacesJson(format!(
-                    "workspace '{}' cwd must not be empty",
+                    "workspace '{}' primaryRoot must not be empty",
                     entry.name
                 )));
             }
@@ -198,6 +226,16 @@ impl WorkspacesDocument {
                 .map(str::trim)
                 .filter(|desc| !desc.is_empty())
                 .map(str::to_owned);
+            entry.instructions = entry
+                .instructions
+                .as_deref()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned);
+            entry.instructions_file = entry
+                .instructions_file
+                .take()
+                .filter(|path| !path.as_os_str().is_empty());
         }
         if default_count > 1 {
             return Err(WorkspaceConfigError::InvalidWorkspacesJson(
@@ -411,9 +449,71 @@ pub fn resolve_preset_spec(
         entries.push(WorkspaceRootEntry {
             name: root.name.clone(),
             path: resolved,
+            description: root.description.clone(),
         });
     }
     build_workspace_spec(&cwd, &entries)
+}
+
+/// Resolves workspace-level `instructionsFile` and inline `instructions` for a [`NamedWorkspacePreset`].
+///
+/// Relative `instructionsFile` paths resolve against `base_dir` (typically `<agent_dir>`) after `~` expansion.
+/// Returns `(resolved_instructions, optional_read_warning)` so missing or unreadable files emit a diagnostic
+/// without aborting session startup.
+pub fn resolve_preset_instructions(
+    preset: &NamedWorkspacePreset,
+    base_dir: &Path,
+) -> (Option<WorkspaceContextFile>, Option<(PathBuf, String)>) {
+    let mut parts = Vec::new();
+    let mut source_path = None;
+    let mut warning = None;
+
+    if let Some(instructions_file) = &preset.instructions_file {
+        let expanded = expand_tilde_path(instructions_file);
+        let resolved = if expanded.is_absolute() {
+            expanded
+        } else {
+            base_dir.join(expanded)
+        };
+        match std::fs::read_to_string(&resolved) {
+            Ok(raw) => {
+                let content = raw
+                    .strip_prefix('\u{feff}')
+                    .unwrap_or(&raw)
+                    .trim()
+                    .to_owned();
+                if !content.is_empty() {
+                    source_path = Some(resolved);
+                    parts.push(content);
+                }
+            }
+            Err(error) => {
+                warning = Some((resolved, error.to_string()));
+            }
+        }
+    }
+
+    if let Some(inline) = preset
+        .instructions
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    {
+        parts.push(inline.to_owned());
+    }
+
+    if parts.is_empty() {
+        return (None, warning);
+    }
+
+    let path = source_path.unwrap_or_else(|| base_dir.join(WORKSPACES_FILE_NAME));
+    (
+        Some(WorkspaceContextFile {
+            path,
+            content: parts.join("\n\n"),
+        }),
+        warning,
+    )
 }
 
 /// Pure programmable configuration for [`crate::WorkspacePlugin`].
@@ -427,11 +527,17 @@ pub struct WorkspaceConfig {
     pub confine_to_roots: bool,
     pub enable_bash: bool,
     pub discover_context_files: bool,
+    /// Lazily injects supplemental root `AGENTS.md` / `CLAUDE.md` files on first tool access.
+    pub lazy_root_context_files: bool,
     pub inline_context_files: Vec<WorkspaceContextFile>,
     pub inject_single_root_cwd: bool,
     pub register_command: bool,
     /// Name of the active workspace preset (when loaded from `workspaces.json`).
     pub active_workspace_name: Option<String>,
+    /// Human-readable description of the active workspace preset, when present.
+    pub active_workspace_description: Option<String>,
+    /// Workspace-level cross-repo instructions loaded from `workspaces.json`.
+    pub workspace_instructions: Option<WorkspaceContextFile>,
     /// Inline `settings` snapshot of the active workspace preset, when present.
     pub active_workspace_settings: Option<Map<String, Value>>,
     /// Path to `<agent_dir>/workspaces.json` used by `/workspace` to list and switch presets.
@@ -450,10 +556,13 @@ impl Default for WorkspaceConfig {
             confine_to_roots: false,
             enable_bash: false,
             discover_context_files: false,
+            lazy_root_context_files: false,
             inline_context_files: Vec::new(),
             inject_single_root_cwd: false,
             register_command: false,
             active_workspace_name: None,
+            active_workspace_description: None,
+            workspace_instructions: None,
             active_workspace_settings: None,
             workspaces_file: None,
             configured_workspaces: Vec::new(),
@@ -489,7 +598,13 @@ impl WorkspaceConfig {
                 .roots()
                 .iter()
                 .filter(|root| root.id != *spec.primary_root_id())
-                .map(|root| WorkspaceRootEntry::new(root.name.clone(), root.path.clone()))
+                .map(|root| {
+                    let mut entry = WorkspaceRootEntry::new(root.name.clone(), root.path.clone());
+                    if let Some(description) = &root.description {
+                        entry = entry.with_description(description.clone());
+                    }
+                    entry
+                })
                 .collect();
             entries.extend(self.additional_roots.iter().cloned());
             return build_workspace_spec(spec.cwd(), &entries).map(Some);
@@ -514,13 +629,14 @@ pub fn build_workspace_spec(
         .unwrap_or("primary")
         .to_owned();
 
+    let primary_comparable = canonical_or_lexical(&base_cwd);
     let mut roots = vec![WorkspaceRoot::external(
         "primary",
         primary_name,
         base_cwd.clone(),
     )];
     let mut used_ids = HashSet::from(["primary".to_owned()]);
-    let mut seen_paths = HashSet::from([canonical_or_lexical(&base_cwd)]);
+    let mut seen_paths = HashSet::from([primary_comparable.clone()]);
 
     for (index, entry) in additional_roots.iter().enumerate() {
         if entry.path.as_os_str().is_empty() {
@@ -535,6 +651,24 @@ pub fn build_workspace_spec(
         };
         let comparable = canonical_or_lexical(&resolved);
         if !seen_paths.insert(comparable.clone()) {
+            if comparable == primary_comparable {
+                if let Some(name) = entry
+                    .name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                {
+                    roots[0].name = name.to_owned();
+                }
+                if let Some(description) = entry
+                    .description
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|desc| !desc.is_empty())
+                {
+                    roots[0].description = Some(description.to_owned());
+                }
+            }
             continue;
         }
         let default_label = comparable
@@ -558,11 +692,11 @@ pub fn build_workspace_spec(
             candidate_id = format!("{base_id}-{suffix}");
             suffix += 1;
         }
-        roots.push(WorkspaceRoot::external(
-            candidate_id,
-            display_name,
-            comparable,
-        ));
+        let mut root = WorkspaceRoot::external(candidate_id, display_name, comparable);
+        if let Some(description) = &entry.description {
+            root = root.with_description(description.clone());
+        }
+        roots.push(root);
     }
 
     WorkspaceSpec::new(roots, WorkspaceRootId::new("primary"), base_cwd)
@@ -666,7 +800,7 @@ mod tests {
             r#"[
                 {
                     "name": "  frontend  ",
-                    "cwd": "/repos/web",
+                    "primaryRoot": "/repos/web",
                     "roots": [
                         "../shared-ui",
                         { "name": "api", "path": "../api" }
@@ -677,7 +811,7 @@ mod tests {
                 },
                 {
                     "name": "backend",
-                    "cwd": "/repos/backend"
+                    "primaryRoot": "/repos/backend"
                 }
             ]"#,
         )
@@ -711,7 +845,7 @@ mod tests {
 
         // Empty name.
         assert!(
-            WorkspacesDocument::parse_json(r#"[{"name":"   ","cwd":"/tmp"}]"#)
+            WorkspacesDocument::parse_json(r#"[{"name":"   ","primaryRoot":"/tmp"}]"#)
                 .unwrap_err()
                 .to_string()
                 .contains("name must not be empty")
@@ -720,7 +854,7 @@ mod tests {
         // Duplicate name.
         assert!(
             WorkspacesDocument::parse_json(
-                r#"[{"name":"app","cwd":"/a"},{"name":"app","cwd":"/b"}]"#
+                r#"[{"name":"app","primaryRoot":"/a"},{"name":"app","primaryRoot":"/b"}]"#
             )
             .unwrap_err()
             .to_string()
@@ -730,18 +864,19 @@ mod tests {
         // Multiple defaults.
         assert!(
             WorkspacesDocument::parse_json(
-                r#"[{"name":"a","cwd":"/a","default":true},{"name":"b","cwd":"/b","default":true}]"#
+                r#"[{"name":"a","primaryRoot":"/a","default":true},{"name":"b","primaryRoot":"/b","default":true}]"#
             )
             .unwrap_err()
             .to_string()
             .contains("at most one workspace may be marked as default")
         );
 
-        // Unknown field.
+        // Unknown field (including legacy `cwd`).
         assert!(
-            WorkspacesDocument::parse_json(r#"[{"name":"a","cwd":"/a","unknownField":1}]"#)
+            WorkspacesDocument::parse_json(r#"[{"name":"a","primaryRoot":"/a","unknownField":1}]"#)
                 .is_err()
         );
+        assert!(WorkspacesDocument::parse_json(r#"[{"name":"a","cwd":"/a"}]"#).is_err());
     }
 
     #[test]
@@ -770,7 +905,7 @@ mod tests {
             r#"[
                 {
                     "name": "review",
-                    "cwd": "/repos/app",
+                    "primaryRoot": "/repos/app",
                     "default": true,
                     "settings": {
                         "defaultModel": "claude-haiku-4-5",
@@ -779,7 +914,7 @@ mod tests {
                 },
                 {
                     "name": "plain",
-                    "cwd": "/repos/app"
+                    "primaryRoot": "/repos/app"
                 }
             ]"#,
         )
@@ -808,9 +943,9 @@ mod tests {
         );
 
         for bad in [
-            r#"[{"name":"a","cwd":"/a","settings":[]}]"#,
-            r#"[{"name":"a","cwd":"/a","settings":"fast"}]"#,
-            r#"[{"name":"a","cwd":"/a","settings":42}]"#,
+            r#"[{"name":"a","primaryRoot":"/a","settings":[]}]"#,
+            r#"[{"name":"a","primaryRoot":"/a","settings":"fast"}]"#,
+            r#"[{"name":"a","primaryRoot":"/a","settings":42}]"#,
         ] {
             assert!(WorkspacesDocument::parse_json(bad).is_err());
         }
@@ -851,7 +986,7 @@ mod tests {
                 "workspaces": [
                     {
                         "name": "review",
-                        "cwd": "/repos/app",
+                        "primaryRoot": "/repos/app",
                         "default": true,
                         "settings": {
                             "defaultModel": "claude-haiku-4-5"
@@ -884,8 +1019,109 @@ mod tests {
         let ws_schema = crate::workspaces_json_schema();
         assert_eq!(ws_schema["$id"], crate::WORKSPACES_SCHEMA_FILE_NAME);
         assert_eq!(
+            ws_schema["$defs"]["WorkspacePreset"]["required"],
+            serde_json::json!(["name", "primaryRoot"])
+        );
+        assert!(
+            ws_schema["$defs"]["WorkspacePreset"]["properties"]
+                .get("primaryRoot")
+                .is_some()
+        );
+        assert_eq!(
             ws_schema["$defs"]["WorkspacePreset"]["properties"]["settings"]["$ref"],
             "./settings.schema.json"
+        );
+        assert!(
+            ws_schema["$defs"]["WorkspacePreset"]["properties"]
+                .get("instructions")
+                .is_some()
+        );
+        assert!(
+            ws_schema["$defs"]["WorkspacePreset"]["properties"]
+                .get("instructionsFile")
+                .is_some()
+        );
+        assert!(
+            ws_schema["$defs"]["WorkspaceRootEntry"]["oneOf"][1]["properties"]
+                .get("description")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn workspaces_json_parses_root_descriptions_and_preset_instructions() {
+        let dir = tempfile::tempdir().unwrap();
+        let notes_path = dir.path().join("workspace-notes.md");
+        std::fs::write(&notes_path, "  Cross-repo architecture notes.  ").unwrap();
+
+        let doc = WorkspacesDocument::parse_json(
+            r#"[
+                {
+                    "name": "fullstack",
+                    "primaryRoot": "/repos/web",
+                    "description": "Web + IDL",
+                    "instructions": "  Run codegen after editing IDL.  ",
+                    "instructionsFile": "workspace-notes.md",
+                    "roots": [
+                        {
+                            "name": "idl",
+                            "path": "../idl",
+                            "description": "  Thrift IDL definitions  "
+                        }
+                    ]
+                }
+            ]"#,
+        )
+        .unwrap();
+
+        let serialized = serde_json::to_value(&doc).unwrap();
+        assert_eq!(serialized[0]["primaryRoot"], "/repos/web");
+        assert!(serialized[0].get("cwd").is_none());
+
+        let preset = doc.resolve("fullstack").unwrap();
+        assert_eq!(
+            preset.roots[0].description.as_deref(),
+            Some("Thrift IDL definitions")
+        );
+        assert_eq!(
+            preset.instructions.as_deref(),
+            Some("Run codegen after editing IDL.")
+        );
+        assert_eq!(
+            preset.instructions_file.as_deref(),
+            Some(Path::new("workspace-notes.md"))
+        );
+
+        let (resolved, warning) = resolve_preset_instructions(preset, dir.path());
+        assert!(warning.is_none());
+        let file = resolved.expect("resolved workspace instructions");
+        assert_eq!(file.path, notes_path);
+        assert_eq!(
+            file.content,
+            "Cross-repo architecture notes.\n\nRun codegen after editing IDL."
+        );
+
+        // Missing instructionsFile returns a warning while retaining inline instructions.
+        let mut missing = preset.clone();
+        missing.instructions_file = Some(PathBuf::from("missing.md"));
+        let (fallback, warning) = resolve_preset_instructions(&missing, dir.path());
+        assert!(warning.is_some());
+        assert_eq!(fallback.unwrap().content, "Run codegen after editing IDL.");
+
+        // Repeating cwd in roots inherits its custom name and description onto the primary root.
+        let primary_dir = dir.path().join("ad_web");
+        std::fs::create_dir_all(&primary_dir).unwrap();
+        let spec = build_workspace_spec(
+            &primary_dir,
+            &[WorkspaceRootEntry::new("frontend", &primary_dir)
+                .with_description("Primary web app")],
+        )
+        .unwrap();
+        assert_eq!(spec.roots().len(), 1);
+        assert_eq!(spec.primary_root().name, "frontend");
+        assert_eq!(
+            spec.primary_root().description.as_deref(),
+            Some("Primary web app")
         );
     }
 }

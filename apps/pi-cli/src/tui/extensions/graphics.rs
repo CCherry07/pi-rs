@@ -250,22 +250,52 @@ impl Graphics {
 
 impl Paint {
     pub(in crate::tui) fn emit(self, backend: &mut super::super::TuiTerminal) -> io::Result<()> {
+        self.emit_to_backend(backend.backend_mut())
+    }
+
+    fn emit_to_backend<B: Backend<Error = io::Error> + io::Write>(
+        self,
+        output: &mut B,
+    ) -> io::Result<()> {
         if self.cells.is_empty() && self.images.is_empty() && self.removed_image_ids.is_empty() {
             return Ok(());
         }
-        let output = backend.backend_mut();
         queue!(output, SavePosition)?;
         for id in self.removed_image_ids {
             queue!(output, Print(format!("\x1b_Ga=d,d=I,i={id},q=2\x1b\\")))?;
         }
-        for (x, y, cell, link) in self.cells {
-            if let Some(link) = &link {
+        // Group contiguous cells on the same row sharing the same URL into one OSC 8 span so
+        // terminal emulators (VS Code/xterm.js, iTerm2, Kitty, Ghostty) treat the whole link
+        // label as a single clickable/hoverable hyperlink rather than per-cell fragments.
+        let mut idx = 0usize;
+        while idx < self.cells.len() {
+            let (start_x, y, ref first_cell, ref link) = self.cells[idx];
+            let mut end = idx + 1;
+            if link.is_some() {
+                let mut expected_x =
+                    start_x.saturating_add(first_cell.symbol().width().max(1) as u16);
+                while end < self.cells.len() {
+                    let (nx, ny, ref ncell, ref nlink) = self.cells[end];
+                    if ny == y && nx == expected_x && nlink == link {
+                        expected_x = nx.saturating_add(ncell.symbol().width().max(1) as u16);
+                        end += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if let Some(link) = link {
                 queue!(output, Print(format!("\x1b]8;;{link}\x1b\\")))?;
             }
-            output.draw(std::iter::once((x, y, &cell)))?;
+            output.draw(
+                self.cells[idx..end]
+                    .iter()
+                    .map(|(x, y, cell, _)| (*x, *y, cell)),
+            )?;
             if link.is_some() {
                 queue!(output, Print("\x1b]8;;\x1b\\"))?;
             }
+            idx = end;
         }
         for image in self.images {
             queue!(output, MoveTo(image.x, image.y), Print(image.data))?;
@@ -326,5 +356,54 @@ mod tests {
         let cleared = graphics.prepare(&buffer);
         assert_eq!(cleared.cells.len(), 2);
         assert!(cleared.cells.iter().all(|(_, _, _, link)| link.is_none()));
+    }
+    #[test]
+    fn osc8_hyperlink_runs_coalesce_adjacent_cells_and_split_distinct_links() {
+        let mut graphics = Graphics::default();
+        // Two links separated by " · " on row 1, including wide CJK graphemes.
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 32, 3));
+        buffer.set_string(3, 1, "查看 #1 · 查看 #2", ratatui::style::Style::default());
+        graphics.record_link("https://a.example", Rect::new(3, 1, 7, 1));
+        graphics.record_link("https://b.example", Rect::new(13, 1, 7, 1));
+
+        let paint = graphics.prepare(&buffer);
+        let mut out = Vec::new();
+        let mut backend = ratatui::backend::CrosstermBackend::new(&mut out);
+        paint.emit_to_backend(&mut backend).expect("emit paint");
+        let ansi = String::from_utf8(out).expect("valid utf8");
+
+        assert_eq!(
+            ansi.matches("\x1b]8;;https://a.example\x1b\\").count(),
+            1,
+            "first contiguous link should emit a single OSC 8 opener: {ansi:?}"
+        );
+        assert_eq!(
+            ansi.matches("\x1b]8;;https://b.example\x1b\\").count(),
+            1,
+            "second contiguous link should emit a single OSC 8 opener: {ansi:?}"
+        );
+        assert_eq!(
+            ansi.matches("\x1b]8;;\x1b\\").count(),
+            2,
+            "expected exactly two OSC 8 closers for two distinct links: {ansi:?}"
+        );
+        let first_span = ansi
+            .split_once("\x1b]8;;https://a.example\x1b\\")
+            .and_then(|(_, rest)| rest.split_once("\x1b]8;;\x1b\\"))
+            .map(|(inner, _)| inner)
+            .expect("first OSC 8 span");
+        assert!(
+            first_span.contains('查') && first_span.contains('看') && first_span.contains(" #1"),
+            "first OSC 8 span missing label chars: {first_span:?}"
+        );
+        let second_span = ansi
+            .split_once("\x1b]8;;https://b.example\x1b\\")
+            .and_then(|(_, rest)| rest.split_once("\x1b]8;;\x1b\\"))
+            .map(|(inner, _)| inner)
+            .expect("second OSC 8 span");
+        assert!(
+            second_span.contains('查') && second_span.contains('看') && second_span.contains(" #2"),
+            "second OSC 8 span missing label chars: {second_span:?}"
+        );
     }
 }

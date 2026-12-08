@@ -13,7 +13,7 @@ async-trait.workspace = true
 base64 = "0.22"
 futures.workspace = true
 rand = "0.8"
-reqwest = { version = "0.12.23", default-features = false, features = ["json", "rustls-tls"] }
+reqwest.workspace = true
 sha2 = "0.10"
 pi-core.workspace = true
 pi-provider.workspace = true

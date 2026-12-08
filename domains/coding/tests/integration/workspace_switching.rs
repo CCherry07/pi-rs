@@ -117,13 +117,13 @@ async fn workspaces_json_supports_interactive_and_direct_switching_and_reload_pr
         json!([
             {
                 "name": "alpha",
-                "cwd": ws_a,
+                "primaryRoot": ws_a,
                 "default": true,
                 "description": "Alpha project"
             },
             {
                 "name": "beta",
-                "cwd": ws_b,
+                "primaryRoot": ws_b,
                 "roots": [
                     { "name": "shared", "path": "../shared-beta" }
                 ],
@@ -239,8 +239,8 @@ async fn workspaces_json_supports_interactive_and_direct_switching_and_reload_pr
     fs::write(
         &workspaces_path,
         json!([
-            { "name": "alpha", "cwd": ws_a },
-            { "name": "gamma", "cwd": ws_c }
+            { "name": "alpha", "primaryRoot": ws_a },
+            { "name": "gamma", "primaryRoot": ws_c }
         ])
         .to_string(),
     )
@@ -366,7 +366,7 @@ async fn same_repo_workspace_presets_override_project_settings_across_switch_and
         json!([
             {
                 "name": "review",
-                "cwd": repo,
+                "primaryRoot": repo,
                 "default": true,
                 "settings": {
                     "defaultThinkingLevel": "high",
@@ -376,7 +376,7 @@ async fn same_repo_workspace_presets_override_project_settings_across_switch_and
             },
             {
                 "name": "implement",
-                "cwd": repo,
+                "primaryRoot": repo,
                 "settings": {
                     "defaultThinkingLevel": "minimal",
                     "defaultTools": ["read", "write", "edit"],
@@ -387,11 +387,11 @@ async fn same_repo_workspace_presets_override_project_settings_across_switch_and
             },
             {
                 "name": "plain",
-                "cwd": repo
+                "primaryRoot": repo
             },
             {
                 "name": "custom-dir",
-                "cwd": repo,
+                "primaryRoot": repo,
                 "settings": {
                     "sessionDir": "./custom-ws-sessions"
                 }
@@ -523,7 +523,7 @@ async fn same_repo_workspace_presets_override_project_settings_across_switch_and
         json!([
             {
                 "name": "implement",
-                "cwd": repo,
+                "primaryRoot": repo,
                 "settings": {
                     "defaultThinkingLevel": "medium",
                     "defaultTools": ["read", "ls"],
@@ -569,7 +569,7 @@ async fn same_repo_workspace_presets_override_project_settings_across_switch_and
         json!([
             {
                 "name": "implement",
-                "cwd": repo,
+                "primaryRoot": repo,
                 "settings": {
                     "defaultThinkingLevel": "medium",
                     "defaultTools": ["read"]

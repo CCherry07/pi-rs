@@ -350,7 +350,11 @@ The current contract is native **ABI 44** (with Ratatui companion **ABI 2**). AB
 `SessionContext::context_budget()` and `SessionContext::pending_messages()` on the domain-neutral
 session capability surface, and uses `PluginCreateV44` (`pi_plugin_create_v44`),
 `PluginCreateTuiV44` (`pi_plugin_create_tui_v44`), and `ProviderPluginCreateV44`
-(`pi_provider_plugin_create_v44`). Previously, ABI 43 removed the host-level `PluginSettingsStore`
+(`pi_provider_plugin_create_v44`). `TuiHost::transform_attachments` and
+`TuiHost::merge_attachments` (with `AttachmentTransform`) add default-implemented coordinate
+translation and merging for opaque host-owned media attachments (OSC 8 hyperlinks, inline images)
+across framing/railing wrappers, covered by the exact-build `ratatui_fingerprint` without bumping
+the descriptor ABI number. Previously, ABI 43 removed the host-level `PluginSettingsStore`
 contract from `pi-plugin` (`PrepareContext` / `CommandContext`) so plugins own any optional
 settings-persistence port themselves (for example `TidySettingsStore` in `pi-plugin-tidy` and
 `StarlineSettingsStore` in `pi-plugin-starline`, wired to `settings.json` only by

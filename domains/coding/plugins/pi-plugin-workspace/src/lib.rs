@@ -23,8 +23,8 @@ pub use config::{
     WORKSPACE_PRESET_METADATA_KEY, WORKSPACES_FILE_NAME, WorkspaceAccessMode, WorkspaceConfig,
     WorkspaceConfigError, WorkspaceContextFile, WorkspaceRootEntry, WorkspacesDocument,
     build_workspace_spec, load_preset_settings, parse_workspace_preset_metadata,
-    resolve_preset_cwd, resolve_preset_spec, workspace_preset_metadata,
-    workspace_session_directory_name,
+    resolve_preset_cwd, resolve_preset_instructions, resolve_preset_spec,
+    workspace_preset_metadata, workspace_session_directory_name,
 };
 pub use context::discover_workspace_context_files;
 pub use pi_workspace::{

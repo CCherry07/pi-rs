@@ -32,6 +32,7 @@ pub(crate) struct HttpMemoryProvider {
 
 impl HttpMemoryProvider {
     pub(crate) fn from_config(config: &ExternalProviderConfig) -> Result<Self, ProviderError> {
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let client = reqwest::Client::builder()
             .build()
             .map_err(|error| ProviderError::Unavailable(error.to_string()))?;

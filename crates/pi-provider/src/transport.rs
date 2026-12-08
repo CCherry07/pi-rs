@@ -184,6 +184,7 @@ impl ReqwestTransport {
     }
 
     pub fn with_config(config: ReqwestTransportConfig) -> Result<Self, TransportError> {
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let mut builder = reqwest::Client::builder();
         if let Some(user_agent) = &config.user_agent {
             let user_agent = HeaderValue::from_str(user_agent).map_err(|error| {

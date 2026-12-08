@@ -81,6 +81,7 @@ async fn run_with_exit_code(
     js_host: Option<Arc<dyn JsPluginHost>>,
     extension_flag_values: BTreeMap<String, serde_json::Value>,
 ) -> Result<i32, String> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     if let Some(CliCommand::Doctor { json }) = &cli.command {
         return commands::doctor::run(&cli, *json).await;
     }

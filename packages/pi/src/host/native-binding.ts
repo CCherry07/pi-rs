@@ -19,10 +19,6 @@ const nativeBindingSchema = z.looseObject({
     (value) => typeof value === "function",
     "runPi must be a function",
   ),
-  runPiEval: z.custom<NativeBinding["runPiEval"]>(
-    (value) => typeof value === "function",
-    "runPiEval must be a function",
-  ),
 });
 
 const require = createRequire(import.meta.url);

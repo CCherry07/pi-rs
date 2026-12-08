@@ -31,17 +31,17 @@ pub use theme::{
     rgb_to_ansi256,
 };
 pub use transcript::{
-    MessageWidgetRenderer, NextMessageWidget, NextToolWidget, NextTranscriptLayout, RenderedBlock,
-    RenderedView, ToolWidgetRenderer, TranscriptAssistantSegment, TranscriptEntry,
-    TranscriptEntryKind, TranscriptEntryMeta, TranscriptLayout, TranscriptMiddleware,
-    TranscriptShellState, TranscriptToolState, TuiHost, TuiLayoutEnv, TuiLifecycleEvent,
-    TuiResetReason,
+    AttachmentTransform, MessageWidgetRenderer, NextMessageWidget, NextToolWidget,
+    NextTranscriptLayout, RenderedBlock, RenderedView, ToolWidgetRenderer,
+    TranscriptAssistantSegment, TranscriptEntry, TranscriptEntryKind, TranscriptEntryMeta,
+    TranscriptLayout, TranscriptMiddleware, TranscriptShellState, TranscriptToolState, TuiHost,
+    TuiLayoutEnv, TuiLifecycleEvent, TuiResetReason,
 };
 
 /// Ergonomic imports for Ratatui TUI plugin authors.
 pub mod prelude {
     pub use super::{
-        DiffRenderRequest, MarkdownContext, MarkdownMiddleware, MarkdownOpts,
+        AttachmentTransform, DiffRenderRequest, MarkdownContext, MarkdownMiddleware, MarkdownOpts,
         MessageWidgetRenderer, NextMessageWidget, NextToolWidget, NextTranscriptLayout,
         RenderedBlock, RenderedView, StatefulWidget, ThemeBgToken, ThemeToken, ToolWidgetRenderer,
         TranscriptAssistantSegment, TranscriptEntry, TranscriptEntryKind, TranscriptEntryMeta,

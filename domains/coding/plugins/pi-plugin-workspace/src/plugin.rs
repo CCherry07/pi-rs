@@ -1,10 +1,13 @@
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use pi_core::{ContentBlock, TextContent};
 use pi_plugin::{
     AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, CoreError, Plugin,
-    PluginError, PluginId, RegisterContext, ToolCallEvent, ToolCallPatch,
+    PluginError, PluginId, RegisterContext, SessionCompactEvent, SessionPluginContext,
+    ToolCallEvent, ToolCallPatch, ToolResultEvent, ToolResultPatch,
 };
 use pi_plugin_bash::{BashPresenter, BashTool};
 use pi_plugin_edit::{EditPresenter, EditTool};
@@ -13,15 +16,20 @@ use pi_plugin_grep::{GrepPresenter, GrepTool};
 use pi_plugin_ls::{LsPresenter, LsTool};
 use pi_plugin_read::{ReadPresenter, ReadTool};
 use pi_plugin_write::{WritePresenter, WriteTool};
+use pi_tool_support::resolve_to_cwd;
 use pi_workspace::{CodingContextExt, WorkspaceSnapshot, WorkspaceSpec};
 
 use crate::command::WorkspaceCommand;
 use crate::config::{
     NamedWorkspacePreset, WorkspaceAccessMode, WorkspaceConfig, WorkspaceContextFile,
-    WorkspaceRootEntry,
+    WorkspaceRootEntry, canonical_or_lexical,
 };
 use crate::confinement::check_tool_call_confinement;
-use crate::context::{discover_workspace_context_files, render_context_files};
+use crate::context::{
+    discover_context_files_for_target, discover_workspace_context_files,
+    find_root_context_file_name, render_context_files, render_lazy_context_files,
+    render_workspace_instructions,
+};
 use crate::tools::{PathArgRequirement, WorkspaceBoundTool, WorkspacePathGuard};
 
 /// Programmable workspace plugin (`pi.workspace`) supporting path confinement,
@@ -30,6 +38,8 @@ use crate::tools::{PathArgRequirement, WorkspaceBoundTool, WorkspacePathGuard};
 #[derive(Debug, Clone, Default)]
 pub struct WorkspacePlugin {
     config: WorkspaceConfig,
+    /// Canonical paths of supplemental instruction files already injected in this generation.
+    injected_context_files: Arc<Mutex<HashSet<PathBuf>>>,
 }
 
 /// Compatibility alias retained for existing callers.
@@ -46,9 +56,11 @@ impl WorkspacePlugin {
         Self {
             config: WorkspaceConfig {
                 confine_to_roots,
+                lazy_root_context_files: true,
                 register_command: true,
                 ..WorkspaceConfig::default()
             },
+            injected_context_files: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -56,6 +68,7 @@ impl WorkspacePlugin {
     pub fn local(cwd: impl Into<PathBuf>) -> Self {
         Self {
             config: WorkspaceConfig::local(cwd),
+            injected_context_files: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -63,12 +76,16 @@ impl WorkspacePlugin {
     pub fn from_spec(spec: WorkspaceSpec) -> Self {
         Self {
             config: WorkspaceConfig::from_spec(spec),
+            injected_context_files: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
     /// Creates a plugin from an explicit [`WorkspaceConfig`].
     pub fn from_config(config: WorkspaceConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            injected_context_files: Arc::new(Mutex::new(HashSet::new())),
+        }
     }
 
     /// Appends an additional named workspace root.
@@ -123,12 +140,44 @@ impl WorkspacePlugin {
         self
     }
 
+    /// Lazily injects supplemental root `AGENTS.md` / `CLAUDE.md` files on first tool access.
+    pub fn lazy_root_context_files(mut self, enabled: bool) -> Self {
+        self.config.lazy_root_context_files = enabled;
+        self
+    }
+
     /// Attaches an inline repository instruction block without disk discovery.
     pub fn context_file(mut self, path: impl Into<PathBuf>, content: impl Into<String>) -> Self {
         self.config.inline_context_files.push(WorkspaceContextFile {
             path: path.into(),
             content: content.into(),
         });
+        self
+    }
+
+    /// Records the human-readable description of the active workspace preset.
+    pub fn active_workspace_description(mut self, description: impl Into<String>) -> Self {
+        let description = description.into();
+        let trimmed = description.trim();
+        self.config.active_workspace_description =
+            (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        self
+    }
+
+    /// Attaches workspace-level cross-repository instructions injected into the system prompt.
+    pub fn workspace_instructions(
+        mut self,
+        path: impl Into<PathBuf>,
+        content: impl Into<String>,
+    ) -> Self {
+        let content = content.into();
+        let trimmed = content.trim();
+        if !trimmed.is_empty() {
+            self.config.workspace_instructions = Some(WorkspaceContextFile {
+                path: path.into(),
+                content: trimmed.to_owned(),
+            });
+        }
         self
     }
 
@@ -241,6 +290,7 @@ impl Plugin for WorkspacePlugin {
                 explicit_spec,
                 confine_to_roots: self.config.confine_to_roots,
                 active_workspace_name: self.config.active_workspace_name.clone(),
+                active_workspace_description: self.config.active_workspace_description.clone(),
                 active_workspace_settings: self.config.active_workspace_settings.clone(),
                 workspaces_file: self.config.workspaces_file.clone(),
                 configured_workspaces: self.config.configured_workspaces.clone(),
@@ -273,26 +323,67 @@ impl Plugin for WorkspacePlugin {
         };
 
         let mut sections = Vec::new();
+        let mut contributions = Vec::new();
 
         if active_spec.roots().len() >= 2 {
             // Quote values so directory names and paths remain on one line even with newlines.
             let cwd = serde_json::to_string(active_spec.cwd())
                 .map_err(|error| PluginError::Failure(error.to_string()))?;
+            let show_lazy_hints =
+                self.config.lazy_root_context_files && !self.config.discover_context_files;
             let roots = active_spec
                 .roots()
                 .iter()
                 .map(|root| {
-                    Ok(format!(
-                        "- {}: {}",
+                    let is_primary = root.id == *active_spec.primary_root_id();
+                    let primary_tag = if is_primary { " (primary)" } else { "" };
+                    let mut line = format!(
+                        "- {}{}: {}",
                         serde_json::to_string(&root.name)?,
+                        primary_tag,
                         serde_json::to_string(&root.path)?
-                    ))
+                    );
+                    if let Some(description) = root.description.as_deref() {
+                        let single_line = description.replace(['\r', '\n'], " ");
+                        let trimmed = single_line.trim();
+                        if !trimmed.is_empty() {
+                            line.push_str(" — ");
+                            line.push_str(trimmed);
+                        }
+                    }
+                    if show_lazy_hints
+                        && !is_primary
+                        && let Some(filename) = find_root_context_file_name(&root.path)
+                    {
+                        line.push_str(&format!(" [{filename}]"));
+                    }
+                    Ok(line)
                 })
                 .collect::<Result<Vec<_>, serde_json::Error>>()
                 .map_err(|error| PluginError::Failure(error.to_string()))?
                 .join("\n");
+
+            let mut header_lines = Vec::new();
+            if let Some(name) = self.config.active_workspace_name.as_deref() {
+                let quoted_name = serde_json::to_string(name)
+                    .map_err(|error| PluginError::Failure(error.to_string()))?;
+                let mut ws_line = format!("Workspace: {quoted_name}");
+                if let Some(description) = self.config.active_workspace_description.as_deref() {
+                    let single_line = description.replace(['\r', '\n'], " ");
+                    let trimmed = single_line.trim();
+                    if !trimmed.is_empty() {
+                        ws_line.push_str(" — ");
+                        ws_line.push_str(trimmed);
+                    }
+                }
+                header_lines.push(ws_line);
+            }
+            header_lines.push(format!("Working directory: {cwd}"));
+            header_lines.push(format!("Workspace roots:\n{roots}"));
+
             let mut block = format!(
-                "Working directory: {cwd}\nWorkspace roots:\n{roots}\n\nRelative paths resolve from the working directory."
+                "{}\n\nRelative paths and default tool searches (grep, find, ls) resolve from the working directory. Pass an absolute path from the listed workspace roots to inspect or edit other repositories.",
+                header_lines.join("\n")
             );
             if self.config.confine_to_roots {
                 block.push_str(" File tool access is confined to the listed workspace roots.");
@@ -310,14 +401,21 @@ impl Plugin for WorkspacePlugin {
             sections.push(block);
         }
 
+        if let Some(instructions) = &self.config.workspace_instructions {
+            let (rendered, contribution) = render_workspace_instructions(instructions);
+            sections.push(rendered);
+            contributions.push(contribution);
+        }
+
         let mut context_files = self.config.inline_context_files.clone();
         if self.config.discover_context_files {
             context_files.extend(discover_workspace_context_files(&active_spec));
         }
-        let (rendered_context, contributions) = render_context_files(&context_files);
+        let (rendered_context, context_contributions) = render_context_files(&context_files);
         if let Some(rendered_context) = rendered_context {
             sections.push(rendered_context);
         }
+        contributions.extend(context_contributions);
 
         if sections.is_empty() {
             return Ok(BeforeAgentStartPatch::default());
@@ -343,6 +441,123 @@ impl Plugin for WorkspacePlugin {
         event: ToolCallEvent,
     ) -> Result<ToolCallPatch, PluginError> {
         check_tool_call_confinement(&self.config, &context, &event)
+    }
+
+    async fn tool_result(
+        &self,
+        context: AgentPluginContext,
+        event: ToolResultEvent,
+    ) -> Result<ToolResultPatch, PluginError> {
+        if !self.config.lazy_root_context_files
+            || self.config.discover_context_files
+            || event.result.is_error
+            || event.interrupted
+        {
+            return Ok(ToolResultPatch::default());
+        }
+
+        if !matches!(
+            event.tool_call.name.as_str(),
+            "read" | "write" | "edit" | "hashline_edit" | "grep" | "find" | "ls"
+        ) {
+            return Ok(ToolResultPatch::default());
+        }
+
+        let parsed: serde_json::Value =
+            serde_json::from_str(event.validated_args.get()).unwrap_or(serde_json::Value::Null);
+        let Some(requested) = parsed
+            .get("path")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+        else {
+            return Ok(ToolResultPatch::default());
+        };
+
+        let explicit_spec = self
+            .config
+            .resolve_explicit_spec()
+            .map_err(|error| PluginError::Failure(error.to_string()))?;
+        let active_spec: Cow<'_, WorkspaceSpec> = match explicit_spec.as_ref() {
+            Some(spec) => Cow::Borrowed(spec),
+            None => Cow::Owned(
+                context
+                    .require_workspace()
+                    .map_err(|error| PluginError::Failure(error.to_string()))?
+                    .spec()
+                    .clone(),
+            ),
+        };
+        if active_spec.roots().len() < 2 {
+            return Ok(ToolResultPatch::default());
+        }
+
+        let Ok(lexical) = resolve_to_cwd(active_spec.cwd(), requested) else {
+            return Ok(ToolResultPatch::default());
+        };
+        let resolved = canonical_or_lexical(&lexical);
+
+        // Match the deepest (longest-prefix) workspace root containing the accessed path.
+        let matched_root = active_spec
+            .roots()
+            .iter()
+            .filter_map(|root| {
+                let root_canonical = canonical_or_lexical(&root.path);
+                resolved
+                    .starts_with(&root_canonical)
+                    .then_some((root_canonical.components().count(), root))
+            })
+            .max_by_key(|(depth, _)| *depth)
+            .map(|(_, root)| root);
+
+        let Some(root) = matched_root else {
+            return Ok(ToolResultPatch::default());
+        };
+        if root.id == *active_spec.primary_root_id() {
+            return Ok(ToolResultPatch::default());
+        }
+
+        let discovered = discover_context_files_for_target(&resolved, &root.path);
+        if discovered.is_empty() {
+            return Ok(ToolResultPatch::default());
+        }
+
+        let new_files: Vec<WorkspaceContextFile> = {
+            let mut injected = self
+                .injected_context_files
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            discovered
+                .into_iter()
+                .filter(|file| injected.insert(canonical_or_lexical(&file.path)))
+                .collect()
+        };
+
+        if new_files.is_empty() {
+            return Ok(ToolResultPatch::default());
+        }
+
+        let mut content = event.result.content;
+        content.push(ContentBlock::Text(TextContent::new(
+            render_lazy_context_files(&root.name, &new_files),
+        )));
+
+        Ok(ToolResultPatch {
+            content: Some(content),
+            structured_content: event.result.structured_content,
+            ..ToolResultPatch::default()
+        })
+    }
+
+    async fn session_compact(
+        &self,
+        _context: &SessionPluginContext,
+        _event: &SessionCompactEvent,
+    ) -> Result<(), PluginError> {
+        if let Ok(mut injected) = self.injected_context_files.lock() {
+            injected.clear();
+        }
+        Ok(())
     }
 }
 
@@ -400,7 +615,7 @@ mod tests {
             let prompt = result.system_prompt.unwrap();
             assert_eq!(
                 prompt,
-                "base\n\nWorking directory: \"/app/src\"\nWorkspace roots:\n- \"app\": \"/app\"\n- \"shared\\nfiles\": \"/shared\"\n\nRelative paths resolve from the working directory."
+                "base\n\nWorking directory: \"/app/src\"\nWorkspace roots:\n- \"app\" (primary): \"/app\"\n- \"shared\\nfiles\": \"/shared\"\n\nRelative paths and default tool searches (grep, find, ls) resolve from the working directory. Pass an absolute path from the listed workspace roots to inspect or edit other repositories."
             );
         }
         assert_eq!(event.system_prompt, "base");

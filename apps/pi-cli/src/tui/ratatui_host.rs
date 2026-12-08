@@ -11,12 +11,12 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use pi_core::AbortSignal;
 use pi_plugin::ratatui::{
-    DiffRenderRequest, ErasedTuiOverlay, MarkdownOpts, RenderedBlock, RenderedView, ThemeBgToken,
-    ThemeToken, TranscriptAssistantSegment, TranscriptEntry, TranscriptEntryKind,
-    TranscriptEntryMeta, TranscriptShellState, TranscriptToolState, TuiAppearance, TuiCursor,
-    TuiEffect, TuiHost, TuiKeyCode, TuiKeyEvent, TuiKeyModifiers, TuiLayoutEnv, TuiMouseButton,
-    TuiMouseEvent, TuiMouseEventKind, TuiOverlayHost, TuiOverlayLauncher, TuiRegionPlacement,
-    TuiTheme, parse_hex_rgb,
+    AttachmentTransform, DiffRenderRequest, ErasedTuiOverlay, MarkdownOpts, RenderedBlock,
+    RenderedView, ThemeBgToken, ThemeToken, TranscriptAssistantSegment, TranscriptEntry,
+    TranscriptEntryKind, TranscriptEntryMeta, TranscriptShellState, TranscriptToolState,
+    TuiAppearance, TuiCursor, TuiEffect, TuiHost, TuiKeyCode, TuiKeyEvent, TuiKeyModifiers,
+    TuiLayoutEnv, TuiMouseButton, TuiMouseEvent, TuiMouseEventKind, TuiOverlayHost,
+    TuiOverlayLauncher, TuiRegionPlacement, TuiTheme, parse_hex_rgb,
 };
 use pi_plugin::{PluginContextError, PluginContextResult, SessionEntryKind, SessionEntryView};
 use pi_session::{AgentSession, PiSession, SessionEntry, SharedSessionRecord};
@@ -529,6 +529,111 @@ impl TuiHost for CliTuiHost<'_> {
 
     fn extension_statuses(&self) -> Vec<(String, String)> {
         self.app.extension_surface.extension_statuses()
+    }
+
+    fn transform_attachments(
+        &self,
+        attachments: Option<Arc<dyn std::any::Any + Send + Sync>>,
+        transform: AttachmentTransform,
+    ) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        let any = attachments?;
+        let host = any.downcast_ref::<HostBlockAttachments>()?;
+        if host.links.is_empty() && host.images.is_empty() {
+            return None;
+        }
+        if transform == AttachmentTransform::default() {
+            return Some(any);
+        }
+
+        let mut links = Vec::with_capacity(host.links.len());
+        for link in host.links.iter() {
+            if link.line < transform.skip_rows {
+                continue;
+            }
+            let rel_line = link.line - transform.skip_rows;
+            if transform.max_rows.is_some_and(|max| rel_line >= max) {
+                continue;
+            }
+            let col_start = link.col_start;
+            let mut col_end = link.col_end;
+            if let Some(max_cols) = transform.max_cols {
+                if col_start >= max_cols {
+                    continue;
+                }
+                col_end = col_end.min(max_cols);
+            }
+            if col_end <= col_start {
+                continue;
+            }
+            links.push(RenderedLink {
+                line: rel_line.saturating_add(transform.row_offset),
+                col_start: col_start.saturating_add(transform.col_offset),
+                col_end: col_end.saturating_add(transform.col_offset),
+                url: link.url.clone(),
+            });
+        }
+
+        let mut images = Vec::with_capacity(host.images.len());
+        for img in host.images.iter() {
+            if img.line < transform.skip_rows {
+                continue;
+            }
+            let rel_line = img.line - transform.skip_rows;
+            if transform.max_rows.is_some_and(|max| rel_line >= max) {
+                continue;
+            }
+            let mut height = img.height;
+            if let Some(max) = transform.max_rows {
+                let avail = u16::try_from(max.saturating_sub(rel_line)).unwrap_or(u16::MAX);
+                height = height.min(avail);
+                if height == 0 {
+                    continue;
+                }
+            }
+            images.push(RenderedImage {
+                line: rel_line.saturating_add(transform.row_offset),
+                height,
+                url: img.url.clone(),
+                alt: img.alt.clone(),
+            });
+        }
+
+        if links.is_empty() && images.is_empty() {
+            return None;
+        }
+        Some(Arc::new(HostBlockAttachments {
+            links: Arc::new(links),
+            images: Arc::new(images),
+        }))
+    }
+
+    fn merge_attachments(
+        &self,
+        attachments: Vec<Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        let mut iter = attachments.into_iter().filter(|any| {
+            any.downcast_ref::<HostBlockAttachments>()
+                .is_some_and(|h| !h.links.is_empty() || !h.images.is_empty())
+        });
+        let first = iter.next()?;
+        let Some(second) = iter.next() else {
+            return Some(first);
+        };
+        let mut links = Vec::new();
+        let mut images = Vec::new();
+        for any in [first, second].into_iter().chain(iter) {
+            if let Some(host) = any.downcast_ref::<HostBlockAttachments>() {
+                links.extend(host.links.iter().cloned());
+                images.extend(host.images.iter().cloned());
+            }
+        }
+        if links.is_empty() && images.is_empty() {
+            return None;
+        }
+        Some(Arc::new(HostBlockAttachments {
+            links: Arc::new(links),
+            images: Arc::new(images),
+        }))
     }
 }
 

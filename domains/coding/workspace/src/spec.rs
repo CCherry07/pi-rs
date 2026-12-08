@@ -41,6 +41,8 @@ pub struct WorkspaceRoot {
     pub id: WorkspaceRootId,
     pub name: String,
     pub path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     #[serde(default)]
     pub ownership: WorkspaceRootOwnership,
 }
@@ -55,8 +57,16 @@ impl WorkspaceRoot {
             id: WorkspaceRootId::new(id),
             name: name.into(),
             path: path.into(),
+            description: None,
             ownership: WorkspaceRootOwnership::External,
         }
+    }
+
+    pub fn with_description(mut self, description: impl Into<String>) -> Self {
+        let description = description.into();
+        let trimmed = description.trim();
+        self.description = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        self
     }
 }
 
@@ -269,5 +279,36 @@ mod tests {
                 spec
             );
         }
+    }
+
+    #[test]
+    fn root_description_round_trips_and_remains_backwards_compatible() {
+        let primary = WorkspaceRoot::external("app", "app", "/work/app")
+            .with_description("  Frontend web app  ");
+        let shared =
+            WorkspaceRoot::external("shared", "shared", "/work/shared").with_description("   ");
+        assert_eq!(primary.description.as_deref(), Some("Frontend web app"));
+        assert_eq!(shared.description, None);
+
+        let spec = WorkspaceSpec::new(
+            vec![primary, shared],
+            WorkspaceRootId::new("app"),
+            "/work/app",
+        )
+        .unwrap();
+        let encoded = serde_json::to_value(&spec).unwrap();
+        assert_eq!(encoded["roots"][0]["description"], "Frontend web app");
+        assert!(encoded["roots"][1].get("description").is_none());
+        let decoded: WorkspaceSpec = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, spec);
+
+        // Legacy v4 header without `description` field still deserializes cleanly.
+        let legacy = serde_json::json!({
+            "roots": [{ "id": "app", "name": "app", "path": "/work/app" }],
+            "primaryRoot": "app",
+            "executionDir": "/work/app"
+        });
+        let legacy_decoded: WorkspaceSpec = serde_json::from_value(legacy).unwrap();
+        assert_eq!(legacy_decoded.primary_root().description, None);
     }
 }

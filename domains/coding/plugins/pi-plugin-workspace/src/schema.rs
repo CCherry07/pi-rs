@@ -9,7 +9,7 @@ fn workspace_root_entry_schema() -> Value {
             {
                 "type": "string",
                 "minLength": 1,
-                "description": "Additional workspace root path (absolute, ~-prefixed, or relative to cwd)."
+                "description": "Additional workspace root path (absolute, ~-prefixed, or relative to primaryRoot)."
             },
             {
                 "type": "object",
@@ -24,6 +24,10 @@ fn workspace_root_entry_schema() -> Value {
                         "type": "string",
                         "minLength": 1,
                         "description": "Filesystem path to this workspace root."
+                    },
+                    "description": {
+                        "type": "string",
+                        "description": "Optional summary of this repository's role shown in the prompt and /workspace status."
                     }
                 }
             }
@@ -45,7 +49,7 @@ pub fn workspaces_json_schema() -> Value {
             "WorkspaceRootEntry": workspace_root_entry_schema(),
             "WorkspacePreset": {
                 "type": "object",
-                "required": ["name", "cwd"],
+                "required": ["name", "primaryRoot"],
                 "additionalProperties": false,
                 "properties": {
                     "name": {
@@ -53,10 +57,10 @@ pub fn workspaces_json_schema() -> Value {
                         "minLength": 1,
                         "description": "Unique workspace preset name used by --workspace <name> and /workspace <name>."
                     },
-                    "cwd": {
+                    "primaryRoot": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Primary working directory (absolute, ~-prefixed, or relative to <agent_dir>)."
+                        "description": "Primary root working directory (absolute, ~-prefixed, or relative to <agent_dir>)."
                     },
                     "roots": {
                         "type": "array",
@@ -67,7 +71,7 @@ pub fn workspaces_json_schema() -> Value {
                     "confineToRoots": {
                         "type": "boolean",
                         "default": false,
-                        "description": "When true, confines file tool access to cwd and declared roots."
+                        "description": "When true, confines file tool access to primaryRoot and declared roots."
                     },
                     "default": {
                         "type": "boolean",
@@ -76,7 +80,16 @@ pub fn workspaces_json_schema() -> Value {
                     },
                     "description": {
                         "type": "string",
-                        "description": "Human-readable summary displayed in /workspace."
+                        "description": "Human-readable summary displayed in /workspace and injected into the workspace prompt."
+                    },
+                    "instructions": {
+                        "type": "string",
+                        "description": "Optional inline cross-repository instructions injected into the system prompt."
+                    },
+                    "instructionsFile": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Optional path to a markdown file with workspace-wide instructions (absolute, ~-prefixed, or relative to <agent_dir>)."
                     },
                     "settings": {
                         "$ref": "./settings.schema.json",

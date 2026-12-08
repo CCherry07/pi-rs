@@ -92,6 +92,27 @@ impl TuiOverlayLauncher {
         self.available
     }
 
+    /// Opens `overlay` inside the host TUI without awaiting its completion (fire-and-forget).
+    ///
+    /// Safe to call synchronously from Ratatui event handlers across native `cdylib` boundaries
+    /// without spawning a Tokio task or worker thread.
+    pub fn open_overlay<O: TuiOverlay>(
+        &self,
+        overlay: O,
+        signal: AbortSignal,
+    ) -> PluginContextResult<()> {
+        if !self.available {
+            return Err(PluginContextError::Unavailable(
+                "interactive TUI overlay host is unavailable".to_string(),
+            ));
+        }
+        if signal.is_aborted() {
+            return Ok(());
+        }
+        let (erased, _rx) = erase_tui_overlay(overlay);
+        self.host.open_overlay(erased, signal)
+    }
+
     /// Opens `overlay` inside the host TUI and awaits its typed completion or cancellation (`None`).
     pub async fn run_overlay<O: TuiOverlay>(
         &self,

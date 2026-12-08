@@ -12,8 +12,7 @@ use pi_plugin_manager::loader::NativePlugins;
 use pi_settings::{QueueModeSetting, ThinkingLevelSetting};
 
 use super::super::composition::{
-    CodingStarlineSettingsStore, CodingTidySettingsStore, GenerationComponents, RuntimeBuildInput,
-    additional_active_tools, prepare_memory,
+    GenerationComponents, RuntimeBuildInput, additional_active_tools, prepare_memory,
 };
 use crate::Config;
 use crate::host::FeaturesPlugin;
@@ -62,14 +61,6 @@ fn build_runtime_with_codex_credentials(
             pi_settings::SettingsContext::new(&config.cwd, project_trusted),
             config.features,
         ),
-        tidy_settings: Arc::new(CodingTidySettingsStore::new(
-            pi_settings::SettingsManager::new(&config.agent_dir),
-            pi_settings::SettingsContext::new(&config.cwd, project_trusted),
-        )),
-        starline_settings: Arc::new(CodingStarlineSettingsStore::new(
-            pi_settings::SettingsManager::new(&config.agent_dir),
-            pi_settings::SettingsContext::new(&config.cwd, project_trusted),
-        )),
         workspace_plugin: crate::host::load_coding_workspace(config)
             .map_err(RuntimeError::Build)?
             .into_plugin(),
@@ -112,14 +103,6 @@ async fn build_runtime_with_first_party_memory(
             pi_settings::SettingsContext::new(&config.cwd, false),
             config.features,
         ),
-        tidy_settings: Arc::new(CodingTidySettingsStore::new(
-            pi_settings::SettingsManager::new(&config.agent_dir),
-            pi_settings::SettingsContext::new(&config.cwd, false),
-        )),
-        starline_settings: Arc::new(CodingStarlineSettingsStore::new(
-            pi_settings::SettingsManager::new(&config.agent_dir),
-            pi_settings::SettingsContext::new(&config.cwd, false),
-        )),
         workspace_plugin: crate::host::load_coding_workspace(config)
             .map_err(RuntimeError::Build)?
             .into_plugin(),
@@ -170,14 +153,6 @@ async fn prepared_memory_is_retained_by_both_runtime_and_session_registrations()
                     pi_settings::SettingsContext::new(&config.cwd, false),
                     config.features,
                 ),
-                tidy_settings: Arc::new(CodingTidySettingsStore::new(
-                    pi_settings::SettingsManager::new(&config.agent_dir),
-                    pi_settings::SettingsContext::new(&config.cwd, false),
-                )),
-                starline_settings: Arc::new(CodingStarlineSettingsStore::new(
-                    pi_settings::SettingsManager::new(&config.agent_dir),
-                    pi_settings::SettingsContext::new(&config.cwd, false),
-                )),
                 workspace_plugin: crate::host::load_coding_workspace(&config)
                     .unwrap()
                     .into_plugin(),
@@ -1264,14 +1239,6 @@ fn cli_tool_flags_bound_active_tools_even_when_features_and_plugin_tools_are_ena
                 pi_settings::SettingsContext::new(&config.cwd, false),
                 config.features,
             ),
-            tidy_settings: Arc::new(CodingTidySettingsStore::new(
-                pi_settings::SettingsManager::new(&config.agent_dir),
-                pi_settings::SettingsContext::new(&config.cwd, false),
-            )),
-            starline_settings: Arc::new(CodingStarlineSettingsStore::new(
-                pi_settings::SettingsManager::new(&config.agent_dir),
-                pi_settings::SettingsContext::new(&config.cwd, false),
-            )),
             workspace_plugin: crate::host::load_coding_workspace(config)
                 .unwrap()
                 .into_plugin(),
@@ -1382,167 +1349,4 @@ fn projects_skill_collision_as_startup_warning() {
     assert_eq!(projected_warning.message, "description is required");
     assert_eq!(projected_warning.winner, None);
     assert_eq!(projected_warning.loser.as_deref(), Some("/broken/SKILL.md"));
-}
-
-#[test]
-fn coding_starline_store_merges_legacy_starline_json_and_enforces_project_trust() {
-    use pi_plugin_starline::{StarlineConfig, StarlineIconMode, StarlineSettingsStore};
-
-    let dir = tempfile::tempdir().unwrap();
-    let agent_dir = dir.path().join("agent");
-    let cwd = dir.path().join("project");
-    std::fs::create_dir_all(&agent_dir).unwrap();
-    std::fs::create_dir_all(&cwd).unwrap();
-
-    // Legacy read-only ~/.pi/agent/starline.json provides icons.mode + colors.
-    let legacy_path = agent_dir.join("starline.json");
-    let legacy_raw = r##"{ "icons": { "mode": "ascii" }, "colors": { "model": "#ff8800" } }"##;
-    std::fs::write(&legacy_path, legacy_raw).unwrap();
-
-    let manager = pi_settings::SettingsManager::new(&agent_dir);
-    let untrusted = CodingStarlineSettingsStore::new(
-        manager.clone(),
-        pi_settings::SettingsContext::new(&cwd, false),
-    );
-
-    // Without settings.json override, legacy values load but `enabled` remains false by default.
-    let initial = StarlineConfig::from_settings(untrusted.get_effective().unwrap().as_ref());
-    assert!(!initial.enabled);
-    assert_eq!(initial.icon_mode, StarlineIconMode::Ascii);
-    assert_eq!(
-        initial.colors.get("model").map(String::as_str),
-        Some("#ff8800")
-    );
-
-    // Untrusted project scope refuses writes.
-    assert!(
-        untrusted
-            .patch_in_scope("project", serde_json::json!({ "enabled": true }))
-            .is_err()
-    );
-
-    // Patching default (global) writes settings.json, leaves starline.json untouched,
-    // and preserves legacy keys merged underneath.
-    untrusted
-        .patch_default(serde_json::json!({ "enabled": true }))
-        .unwrap();
-    assert_eq!(std::fs::read_to_string(&legacy_path).unwrap(), legacy_raw);
-
-    let after = StarlineConfig::from_settings(untrusted.get_effective().unwrap().as_ref());
-    assert!(after.enabled);
-    assert_eq!(after.icon_mode, StarlineIconMode::Ascii);
-    assert_eq!(
-        after.colors.get("model").map(String::as_str),
-        Some("#ff8800")
-    );
-}
-
-#[test]
-fn disabled_builtin_starline_and_tidy_yield_to_js_extension_commands_while_enabled_conflicts() {
-    use async_trait::async_trait;
-    use pi_js_plugin::{
-        JsAgentPluginManifest, JsCallbackDispatcher, JsCallbackError, JsCommandManifest,
-        JsGenerationManifest, JsInvocation,
-    };
-
-    struct NoopDispatcher;
-
-    #[async_trait]
-    impl JsCallbackDispatcher for NoopDispatcher {
-        async fn invoke(
-            &self,
-            _invocation: JsInvocation,
-            _context: pi::plugin::PluginContextHandle,
-        ) -> Result<serde_json::Value, JsCallbackError> {
-            Ok(serde_json::json!({ "action": "handled" }))
-        }
-    }
-
-    let js_generation = JsPluginGeneration::prepare(
-        JsGenerationManifest {
-            generation_id: "js-coexist-test".to_string(),
-            dynamic_hooks: false,
-            agent_plugins: vec![JsAgentPluginManifest {
-                id: "js:npm-starline-and-tidy".to_string(),
-                tools: Vec::new(),
-                commands: vec![
-                    JsCommandManifest {
-                        callback_id: "cb:starline".to_string(),
-                        name: "starline".to_string(),
-                        invocation_name: "starline".to_string(),
-                        description: "JS starline".to_string(),
-                        argument_hint: None,
-                        source_info: None,
-                    },
-                    JsCommandManifest {
-                        callback_id: "cb:tidy".to_string(),
-                        name: "tidy".to_string(),
-                        invocation_name: "tidy".to_string(),
-                        description: "JS tidy".to_string(),
-                        argument_hint: None,
-                        source_info: None,
-                    },
-                ],
-                hooks: Vec::new(),
-            }],
-            provider_plugins: Vec::new(),
-            provider_registrations: Vec::new(),
-            mcp_server_registrations: Vec::new(),
-            session_plugins: Vec::new(),
-            discovered_resources: Default::default(),
-            diagnostics: Vec::new(),
-        },
-        Arc::new(NoopDispatcher),
-    )
-    .expect("valid JS generation");
-
-    assert!(js_generation.has_command("starline"));
-    assert!(js_generation.has_command("tidy"));
-    assert!(!js_generation.has_command("other"));
-
-    let dir = tempfile::tempdir().unwrap();
-    let config = app_config(dir.path(), None);
-    std::fs::create_dir_all(&config.agent_dir).unwrap();
-    std::fs::create_dir_all(&config.cwd).unwrap();
-
-    // Built-in starline defaults to disabled; disabling built-in tidy lets both JS commands win.
-    std::fs::write(
-        config.agent_dir.join("settings.json"),
-        r#"{ "tidy": { "enabled": false }, "starline": { "enabled": false } }"#,
-    )
-    .unwrap();
-    let settings = GenerationSettings::default();
-    let runtime = build_test_runtime(
-        &config,
-        &settings,
-        false,
-        &NativePlugins::default(),
-        Some(&js_generation),
-        None,
-    )
-    .expect("disabled built-in starline/tidy should yield to JS extension commands");
-    let cmds = runtime.registries().command_specs();
-    assert!(cmds.iter().any(|c| c.name == "starline"));
-    assert!(cmds.iter().any(|c| c.name == "tidy"));
-
-    // Enabling built-in starline while JS also registers /starline must still fail fast.
-    std::fs::write(
-        config.agent_dir.join("settings.json"),
-        r#"{ "tidy": { "enabled": false }, "starline": { "enabled": true } }"#,
-    )
-    .unwrap();
-    let err = build_test_runtime(
-        &config,
-        &settings,
-        false,
-        &NativePlugins::default(),
-        Some(&js_generation),
-        None,
-    )
-    .err()
-    .expect("enabled built-in starline must fail fast against duplicate JS /starline");
-    assert!(
-        err.to_string().contains("duplicate command name: starline"),
-        "unexpected error: {err}"
-    );
 }

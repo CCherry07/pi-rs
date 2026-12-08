@@ -18,11 +18,4 @@ export interface NativeBinding {
       context?: NativeExtensionContext,
     ) => Promise<string>,
   ): Promise<number | void>;
-  runPiEval(
-    arguments_: string[],
-    dispatch: (
-      operation: string,
-      context?: NativeExtensionContext,
-    ) => Promise<string>,
-  ): Promise<void>;
 }

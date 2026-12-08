@@ -14,12 +14,8 @@ futures.workspace = true
 httpdate = "1.0.3"
 pi-core.workspace = true
 pi-utils.workspace = true
-reqwest = { version = "0.12.23", default-features = false, features = [
-  "json",
-  "rustls-tls",
-  "rustls-tls-native-roots",
-  "stream",
-] }
+reqwest = { workspace = true, features = ["stream"] }
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"

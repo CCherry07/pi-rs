@@ -165,7 +165,6 @@ export async function runOfflineEnvironmentChecks({ repositoryRoot }) {
             process.env.PI_OFFLINE === "1" && process.env.PI_SKIP_VERSION_CHECK === "1";
           return 0;
         },
-        async runPiEval() {},
       },
     });
     await successHost.run();
@@ -183,7 +182,6 @@ export async function runOfflineEnvironmentChecks({ repositoryRoot }) {
         async runPi() {
           throw new Error("simulated native failure");
         },
-        async runPiEval() {},
       },
     });
     try {
@@ -214,7 +212,6 @@ export async function runOfflineEnvironmentChecks({ repositoryRoot }) {
           await offlineGate;
           return 0;
         },
-        async runPiEval() {},
       },
     });
     const offlinePromise = activeOfflineHost.run();
@@ -227,7 +224,6 @@ export async function runOfflineEnvironmentChecks({ repositoryRoot }) {
         async runPi() {
           return 0;
         },
-        async runPiEval() {},
       },
     });
     try {
@@ -261,7 +257,6 @@ export async function runOfflineEnvironmentChecks({ repositoryRoot }) {
             activeOnline -= 1;
             return 0;
           },
-          async runPiEval() {},
         },
       });
     const p1 = makeOnlineHost().run();

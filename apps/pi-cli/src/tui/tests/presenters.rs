@@ -3048,3 +3048,192 @@ async fn popover_close_and_outside_dismiss_do_not_click_through_to_transcript_on
         "normal click after popover dismissal must still toggle transcript"
     );
 }
+
+#[test]
+fn framed_transcript_middleware_shifts_links_for_hover_click_and_osc8() {
+    use pi_plugin::ratatui::{
+        AttachmentTransform, MarkdownOpts, NextTranscriptLayout, RenderedBlock, TranscriptEntry,
+        TranscriptEntryKind, TranscriptLayout, TranscriptMiddleware, TuiHost, TuiLayoutEnv,
+        TuiPlugin, TuiRegisterContext, TuiRegistryBuilder,
+    };
+    use ratatui::text::{Line, Span};
+    use unicode_width::UnicodeWidthStr;
+
+    struct FramedReplyMiddleware;
+    impl TranscriptMiddleware for FramedReplyMiddleware {
+        fn layout(
+            &self,
+            entries: &[TranscriptEntry],
+            env: &TuiLayoutEnv<'_>,
+            host: &dyn TuiHost,
+            _next: NextTranscriptLayout<'_>,
+        ) -> TranscriptLayout {
+            let mut blocks = Vec::new();
+            for entry in entries {
+                if let TranscriptEntryKind::Assistant { text, .. } = &entry.kind {
+                    let rendered = host.render_markdown(
+                        text,
+                        MarkdownOpts {
+                            width: Some(env.width.saturating_sub(6).max(10)),
+                            padding_x: 0,
+                            padding_y: 0,
+                            code_block_indent: env.code_block_indent,
+                            default_style: None,
+                            hyperlinks: true,
+                            streaming: false,
+                            allow_mermaid: false,
+                            show_images: false,
+                            chip_prefix: None,
+                            run_middleware: false,
+                        },
+                    );
+                    let col_offset = env.pad + 2;
+                    let prefix = format!("{}│ ", " ".repeat(env.pad));
+                    let mut lines = vec![
+                        Line::from(format!("{}╭─ assistant ─╮", " ".repeat(env.pad))),
+                        Line::from(format!("{}│", " ".repeat(env.pad))),
+                    ];
+                    for mut body in rendered.lines {
+                        body.spans.insert(0, Span::raw(prefix.clone()));
+                        lines.push(body);
+                    }
+                    lines.push(Line::from(format!(
+                        "{}╰─────────────╯",
+                        " ".repeat(env.pad)
+                    )));
+                    let host_attachments = host.transform_attachments(
+                        rendered.host_attachments,
+                        AttachmentTransform {
+                            skip_rows: 0,
+                            max_rows: None,
+                            max_cols: Some(env.width.saturating_sub(6).max(10)),
+                            row_offset: 2,
+                            col_offset,
+                        },
+                    );
+                    blocks.push(RenderedBlock {
+                        transcript_index: Some(entry.index),
+                        extension_index: None,
+                        group_key: None,
+                        lines: Arc::new(lines),
+                        spots: Arc::new(Vec::new()),
+                        background_spans: Arc::new(Vec::new()),
+                        is_prompt_boundary: true,
+                        working: false,
+                        gap_before: Some(0),
+                        host_attachments,
+                    });
+                }
+            }
+            TranscriptLayout {
+                blocks,
+                next_repaint_in_ms: None,
+            }
+        }
+    }
+
+    struct FramedReplyPlugin;
+    impl TuiPlugin for FramedReplyPlugin {
+        fn register_tui(&self, ctx: &mut TuiRegisterContext<'_>) -> pi_plugin::Result<()> {
+            ctx.register_transcript_middleware(Arc::new(FramedReplyMiddleware));
+            Ok(())
+        }
+    }
+
+    let mut tui_builder = TuiRegistryBuilder::new();
+    tui_builder
+        .register_plugin(
+            pi_core::PluginId::new("framed-reply"),
+            &FramedReplyPlugin,
+            pi_plugin::ratatui::TuiOverlayLauncher::unavailable(),
+        )
+        .unwrap();
+    let mut regs = pi_plugin::RegistriesBuilder::new();
+    tui_builder.install_into(&mut regs);
+    let mut app = demo_app();
+    app.show_startup_header = false;
+    app.tui_registry = regs.freeze().tui_registry();
+    app.transcript = vec![TranscriptItem::Assistant {
+        thinking: String::new(),
+        text: "[查看 Goofy 部署单 #38212465](https://goofy.example/38212465) · [查看 `ppe_tool_switch_r3` 频道](https://chat.example/ppe)".to_string(),
+        segments: Vec::new(),
+        streaming: false,
+        error: None,
+    }];
+
+    let backend = TestBackend::new(96, 20);
+    let mut terminal = Terminal::new(backend).unwrap();
+    let palette = UiPalette::from_background(Some(RgbColor::new(18, 18, 24)));
+    let completed = terminal.draw(|frame| draw(frame, &app, palette)).unwrap();
+    let surface = ScreenTextSurface::capture(completed.buffer);
+    let area = app.last_transcript_area.get();
+    let content_width = super::components::scrollbar::transcript_content_width(
+        area.width,
+        app.ui_settings.fullscreen_scrollbar,
+    );
+    let layout = super::layout_cache::cached_transcript_layout(
+        &app,
+        content_width,
+        super::view::horizontal_gutter(area.width),
+        app.effective_appearance(),
+    );
+
+    let block = &layout.blocks[0];
+    assert_eq!(block.links.len(), 2, "links={:?}", block.links);
+    let expected_row = 2usize;
+    let body_text = block.lines[expected_row].to_string();
+    for (link, label, url) in [
+        (
+            &block.links[0],
+            "查看 Goofy 部署单 #38212465",
+            "https://goofy.example/38212465",
+        ),
+        (
+            &block.links[1],
+            "查看 ppe_tool_switch_r3 频道",
+            "https://chat.example/ppe",
+        ),
+    ] {
+        assert_eq!(link.line, expected_row);
+        assert_eq!(link.url, url);
+        let before = body_text
+            .split(label)
+            .next()
+            .expect("label rendered in framed body row");
+        assert_eq!(link.col_start, UnicodeWidthStr::width(before));
+        assert_eq!(link.col_end, link.col_start + UnicodeWidthStr::width(label));
+    }
+
+    let mut clipboard = RecordingClipboard::default();
+    let header_screen_row = area.y + u16::try_from(block.start).unwrap();
+    let link_screen_row = area.y + u16::try_from(block.start + expected_row).unwrap();
+    let link_screen_col = area.x + u16::try_from(block.links[0].col_start).unwrap();
+
+    // Hovering the top frame border at col 0 must NOT hit a ghost hyperlink.
+    handle_mouse_event(
+        MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: area.x,
+            row: header_screen_row,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut app,
+        &surface,
+        &mut clipboard,
+    );
+    assert_eq!(effective_pointer_shape(&app), PointerShape::Default);
+
+    // Hovering the actual framed link on row 2 yields PointerShape::Pointer.
+    handle_mouse_event(
+        MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: link_screen_col,
+            row: link_screen_row,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut app,
+        &surface,
+        &mut clipboard,
+    );
+    assert_eq!(effective_pointer_shape(&app), PointerShape::Pointer);
+}

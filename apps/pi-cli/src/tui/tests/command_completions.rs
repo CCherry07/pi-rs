@@ -196,8 +196,8 @@ async fn workspace_command_completions_and_rebind_update_tui_cwd_and_suggestions
     std::fs::write(
         agent_dir.join("workspaces.json"),
         serde_json::json!([
-            { "name": "alpha", "cwd": ws_a, "default": true },
-            { "name": "beta", "cwd": ws_b, "description": "Beta repo" }
+            { "name": "alpha", "primaryRoot": ws_a, "default": true },
+            { "name": "beta", "primaryRoot": ws_b, "description": "Beta repo" }
         ])
         .to_string(),
     )
