@@ -48,6 +48,7 @@ struct ResolvedRequestConfig {
     api_key: Option<String>,
     headers: BTreeMap<String, String>,
     provider_env: BTreeMap<String, String>,
+    enterprise_url: Option<String>,
 }
 
 impl ModelsJsonProvider {
@@ -158,6 +159,7 @@ impl ModelsJsonProvider {
             },
         };
         if api_key.is_none()
+            && self.configured.id.as_str() == "openai"
             && model.is_some_and(|model| model.spec.api == "openai-decisions")
             && credential_for_key
                 .as_ref()
@@ -167,6 +169,10 @@ impl ModelsJsonProvider {
                 "OpenAI Decisions requires an API key; OAuth is not supported".into(),
             ));
         }
+        let enterprise_url = credential_for_key
+            .as_ref()
+            .and_then(|value| value.metadata.get("enterpriseUrl"))
+            .and_then(|value| serde_json::from_str::<String>(value.get()).ok());
         if api_key.is_none() {
             api_key = credential_for_key
                 .map(|value| value.secret)
@@ -203,6 +209,7 @@ impl ModelsJsonProvider {
             api_key,
             headers,
             provider_env,
+            enterprise_url,
         })
     }
 
@@ -236,7 +243,7 @@ impl ModelsJsonProvider {
         id: &ModelId,
         context: &'a ProviderCallContext,
         signal: AbortSignal,
-    ) -> Result<crate::operations::OperationClient<'a>, ProviderError> {
+    ) -> Result<(crate::operations::OperationClient<'a>, Option<String>), ProviderError> {
         let prepared = self
             .configured
             .models
@@ -246,6 +253,18 @@ impl ModelsJsonProvider {
             .resolve_request_config(id, prepared, self.model_override(id), true, &signal)
             .await?;
         let key = resolved.api_key;
+        let copilot_endpoint = (self.configured.id.as_str() == "github-copilot")
+            .then(|| {
+                key.as_deref()
+                    .and_then(copilot_base_url_from_token)
+                    .or_else(|| {
+                        resolved
+                            .enterprise_url
+                            .as_deref()
+                            .and_then(copilot_enterprise_base_url)
+                    })
+            })
+            .flatten();
         // llama-server supports unauthenticated deployments. All remote API
         // protocols keep their existing API-key requirement.
         let optional_auth = prepared.is_some_and(|model| model.spec.api == "llama-cpp-classify");
@@ -263,13 +282,16 @@ impl ModelsJsonProvider {
         for (name, value) in resolved.headers {
             insert_header(&mut headers, name, value);
         }
-        Ok(crate::operations::OperationClient {
-            transport: self.transport.as_ref(),
-            context,
-            headers,
-            provider_env: resolved.provider_env,
-            signal,
-        })
+        Ok((
+            crate::operations::OperationClient {
+                transport: self.transport.as_ref(),
+                context,
+                headers,
+                provider_env: resolved.provider_env,
+                signal,
+            },
+            copilot_endpoint,
+        ))
     }
 
     fn apply_model_defaults(
@@ -423,9 +445,25 @@ impl Provider for ModelsJsonProvider {
                 }
             }
             let oauth = credential.as_ref().is_some_and(|value| value.kind == pi_provider::CredentialKind::OAuth);
-            // This protocol rejects subscription tokens even when the chat
-            // provider is available. Never leak those tokens into its catalog.
-            if !configured && oauth && matches!(model, pi_core::AnyModelSpec::Classifier(spec) if spec.api == "openai-decisions") {
+            // OpenAI's Decisions endpoint rejects ChatGPT subscription tokens even when
+            // the chat provider is available. Other providers (such as GitHub Copilot)
+            // serve decision models over their OAuth bearer tokens.
+            if !configured
+                && oauth
+                && self.configured.id.as_str() == "openai"
+                && matches!(model, pi_core::AnyModelSpec::Classifier(spec) if spec.api == "openai-decisions")
+            {
+                return false;
+            }
+            if !configured
+                && oauth
+                && model.model_type() == pi_core::ModelType::Classifier
+                && let Some(allowed) = credential
+                    .as_ref()
+                    .and_then(|value| value.metadata.get("availableClassifierModelIds"))
+                    .and_then(|value| serde_json::from_str::<Vec<String>>(value.get()).ok())
+                && !allowed.iter().any(|id| id == model.id().as_str())
+            {
                 return false;
             }
             if configured {
@@ -438,6 +476,9 @@ impl Provider for ModelsJsonProvider {
                     credential.as_ref().is_some_and(|value| !value.secret.trim().is_empty())
                 };
             }
+            if self.credentials.is_none() && self.fallback.is_some() {
+                return inherited.iter().any(|candidate| candidate.model_type() == model.model_type() && candidate.id() == model.id());
+            }
             credential.as_ref().is_some_and(|value| !value.secret.trim().is_empty()) || matches!(model, pi_core::AnyModelSpec::Classifier(spec)
                 if spec.api == "llama-cpp-classify" && spec.base_url.as_deref().is_some_and(|url| !url.is_empty()) && !self.configured.auth_header.unwrap_or(false))
         }).collect())
@@ -445,28 +486,43 @@ impl Provider for ModelsJsonProvider {
 
     async fn classify(
         &self,
-        model: pi_core::ClassifierModelSpec,
+        mut model: pi_core::ClassifierModelSpec,
         request: pi_core::ClassifierContext,
+        options: pi_core::ClassifierOptions,
         context: ProviderCallContext,
         signal: AbortSignal,
     ) -> Result<pi_core::ClassifierResult, ProviderError> {
-        let client = self
+        let (client, copilot_endpoint) = self
             .operation_client(pi_core::ModelType::Classifier, &model.id, &context, signal)
             .await?;
-        Ok(crate::operations::classify(model, request, client).await)
+        if self.configured.id.as_str() == "github-copilot" {
+            let default_copilot = "https://api.individual.githubcopilot.com";
+            let base = match model.base_url.as_deref().map(|u| u.trim_end_matches('/')) {
+                Some(url) if !url.is_empty() && url != default_copilot => url.to_owned(),
+                _ => copilot_endpoint.unwrap_or_else(|| default_copilot.to_owned()),
+            };
+            let trimmed = base.trim_end_matches('/');
+            model.base_url = Some(if trimmed.ends_with("/v1") {
+                trimmed.to_owned()
+            } else {
+                format!("{trimmed}/v1")
+            });
+        }
+        Ok(crate::operations::classify(model, request, options, client).await)
     }
 
     async fn generate_images(
         &self,
         model: pi_core::ImageModelSpec,
         request: pi_core::ImagesContext,
+        options: pi_core::ImagesOptions,
         context: ProviderCallContext,
         signal: AbortSignal,
     ) -> Result<pi_core::ImagesResult, ProviderError> {
-        let client = self
+        let (client, _) = self
             .operation_client(pi_core::ModelType::Image, &model.id, &context, signal)
             .await?;
-        Ok(crate::operations::generate_images(model, request, client).await)
+        Ok(crate::operations::generate_images(model, request, options, client).await)
     }
 
     async fn stream(
@@ -716,6 +772,41 @@ fn map_resolve_error(error: ResolveError) -> ProviderError {
         ResolveError::Aborted => ProviderError::Aborted,
         ResolveError::Failed(message) => ProviderError::Failure(message),
     }
+}
+
+fn copilot_base_url_from_token(token: &str) -> Option<String> {
+    let proxy_host = token
+        .split(';')
+        .find_map(|part| part.trim().strip_prefix("proxy-ep="))?;
+    let api_host = proxy_host.strip_prefix("proxy.").unwrap_or(proxy_host);
+    let url = url::Url::parse(&format!("https://api.{api_host}")).ok()?;
+    let host = url.host_str()?;
+    if url.scheme() != "https"
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !host.ends_with(".githubcopilot.com")
+    {
+        return None;
+    }
+    Some(format!("https://{host}"))
+}
+
+fn copilot_enterprise_base_url(enterprise: &str) -> Option<String> {
+    let trimmed = enterprise.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = if trimmed.contains("://") {
+        url::Url::parse(trimmed).ok()?
+    } else {
+        url::Url::parse(&format!("https://{trimmed}")).ok()?
+    };
+    let host = candidate.host_str()?;
+    if candidate.path() != "/" || candidate.query().is_some() || candidate.fragment().is_some() {
+        return None;
+    }
+    Some(format!("https://copilot-api.{host}"))
 }
 
 #[cfg(test)]

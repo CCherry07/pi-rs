@@ -74,6 +74,12 @@ pub struct HttpResponse {
     pub body: HttpBodyStream,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TransportRetryOverride<'a> {
+    pub max_retries: Option<u32>,
+    pub no_retry_statuses: &'a [u16],
+}
+
 #[async_trait]
 pub trait HttpTransport: Send + Sync {
     async fn post_json(
@@ -83,6 +89,18 @@ pub trait HttpTransport: Send + Sync {
         body: &Arc<RawValue>,
         signal: AbortSignal,
     ) -> Result<HttpResponse, TransportError>;
+
+    async fn post_json_with_retry_override(
+        &self,
+        url: &str,
+        headers: &BTreeMap<String, String>,
+        body: &Arc<RawValue>,
+        retry_override: TransportRetryOverride<'_>,
+        signal: AbortSignal,
+    ) -> Result<HttpResponse, TransportError> {
+        let _ = retry_override;
+        self.post_json(url, headers, body, signal).await
+    }
 }
 
 /// Executes one JSON HTTP request through the provider wire-hook lifecycle.
@@ -98,9 +116,30 @@ pub async fn post_json_with_provider_hooks(
     body: &Arc<RawValue>,
     signal: AbortSignal,
 ) -> Result<HttpResponse, TransportError> {
+    post_json_with_provider_hooks_and_retry_override(
+        transport,
+        context,
+        url,
+        headers,
+        body,
+        TransportRetryOverride::default(),
+        signal,
+    )
+    .await
+}
+
+pub async fn post_json_with_provider_hooks_and_retry_override(
+    transport: &dyn HttpTransport,
+    context: &ProviderCallContext,
+    url: &str,
+    headers: BTreeMap<String, String>,
+    body: &Arc<RawValue>,
+    retry_override: TransportRetryOverride<'_>,
+    signal: AbortSignal,
+) -> Result<HttpResponse, TransportError> {
     let headers = context.before_provider_headers(&signal, headers).await;
     let response = transport
-        .post_json(url, &headers, body, signal.clone())
+        .post_json_with_retry_override(url, &headers, body, retry_override, signal.clone())
         .await?;
     context
         .after_provider_response(
@@ -169,6 +208,10 @@ fn parse_env_duration(lookup: &crate::EnvLookup, name: &str) -> Option<Duration>
     lookup(name)
         .and_then(|value| value.trim().parse::<u64>().ok())
         .map(Duration::from_secs)
+}
+
+pub fn ensure_default_tls_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
 #[derive(Clone)]
@@ -271,6 +314,24 @@ impl HttpTransport for ReqwestTransport {
         body: &Arc<RawValue>,
         signal: AbortSignal,
     ) -> Result<HttpResponse, TransportError> {
+        self.post_json_with_retry_override(
+            url,
+            headers,
+            body,
+            TransportRetryOverride::default(),
+            signal,
+        )
+        .await
+    }
+
+    async fn post_json_with_retry_override(
+        &self,
+        url: &str,
+        headers: &BTreeMap<String, String>,
+        body: &Arc<RawValue>,
+        retry_override: TransportRetryOverride<'_>,
+        signal: AbortSignal,
+    ) -> Result<HttpResponse, TransportError> {
         if headers.len() > MAX_REQUEST_HEADERS {
             return Err(TransportError::InvalidConfiguration(format!(
                 "request exceeds the {MAX_REQUEST_HEADERS}-header limit"
@@ -294,6 +355,9 @@ impl HttpTransport for ReqwestTransport {
 
         signal.check().map_err(|_| TransportError::Aborted)?;
         let body = body.get().as_bytes().to_vec();
+        let max_retries = retry_override
+            .max_retries
+            .unwrap_or(self.config.max_retries);
         let mut retry_index = 0_u32;
         let response = loop {
             let send = async {
@@ -326,7 +390,10 @@ impl HttpTransport for ReqwestTransport {
             };
             match result {
                 Ok(response)
-                    if retry_index < self.config.max_retries
+                    if retry_index < max_retries
+                        && !retry_override
+                            .no_retry_statuses
+                            .contains(&response.status().as_u16())
                         && response_is_retryable(
                             response.status().as_u16(),
                             response.headers(),
@@ -339,7 +406,7 @@ impl HttpTransport for ReqwestTransport {
                 }
                 Ok(response) => break response,
                 Err(error)
-                    if retry_index < self.config.max_retries
+                    if retry_index < max_retries
                         && !matches!(
                             error,
                             TransportError::Aborted | TransportError::InvalidConfiguration(_)

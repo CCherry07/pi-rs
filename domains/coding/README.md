@@ -42,11 +42,12 @@ let session = pi.sessions()
   (`WorkspaceSpec`, `WorkspaceSnapshot`, `CodingHostContext`), Pi v4 `"cwd"` / `"pi-rs.workspace"`
   codecs, `CodingContextExt`, `SessionHeaderWorkspaceExt`, `CreateSessionOptionsWorkspaceExt`, and
   filesystem path/diff/mutation helpers shared by Coding tools and hosts.
-- `plugins/` (subcrates): Coding-specific plugins including `pi-plugin-workspace` (`WorkspacePlugin`
-  supporting `<agent_dir>/workspaces.json` workspace presets,
-  `--workspace` / `--add-dir`, interactive `/workspace` switching, symlink-safe `confineToRoots`, and tiered SDK toolsets),
-  local filesystem/shell tools (`read`, `write`, `edit`, `hashline-edit`, `grep`, `find`, `ls`,
-  `bash`, `powershell`), `codemode`, `memory-hermes`, `schedule`, and `session-transfer`.
+- `plugins/` (subcrates): Coding-specific plugins split into `plugins/core/` (local filesystem/shell
+  tools `read`, `write`, `edit`, `grep`, `find`, `ls`, `bash`, `powershell`) and `plugins/features/`
+  (`pi-plugin-workspace` supporting `<agent_dir>/workspaces.json` workspace presets,
+  `--workspace` / `--add-dir`, interactive `/workspace` switching, symlink-safe `confineToRoots`,
+  and tiered SDK toolsets, plus `hashline-edit`, `codemode`, `memory-hermes`, `schedule`, and
+  `session-transfer`).
 - `prompt`: system-prompt section rendering, project context (`AGENTS.md`/`CLAUDE.md`), and
   append-prompt discovery.
 - `generation`: candidate generation orchestration (`ProductSessionFactory`) assembling candidate

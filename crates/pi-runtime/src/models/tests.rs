@@ -93,6 +93,7 @@ impl Provider for FixtureProvider {
         &self,
         model: ClassifierModelSpec,
         _: ClassifierContext,
+        _: ClassifierOptions,
         context: ProviderCallContext,
         signal: AbortSignal,
     ) -> Result<ClassifierResult, ProviderError> {
@@ -111,6 +112,7 @@ impl Provider for FixtureProvider {
             )]
             .into_iter()
             .collect(),
+            response_id: Some("classifier-response".into()),
             usage: Some(Usage {
                 input: 3,
                 output: 2,
@@ -127,6 +129,7 @@ impl Provider for FixtureProvider {
         &self,
         model: ImageModelSpec,
         _: ImagesContext,
+        _: ImagesOptions,
         context: ProviderCallContext,
         signal: AbortSignal,
     ) -> Result<ImagesResult, ProviderError> {
@@ -254,14 +257,22 @@ async fn specialized_operations_resolve_canonical_models_and_generation_hooks() 
             catalog_copy.provider,
             catalog_copy.id,
             classifier_request(),
+            ClassifierOptions::default(),
             signal.clone(),
         )
         .await
         .unwrap();
     assert_eq!(result.stop_reason, ModelCallStopReason::Stop);
+    assert_eq!(result.response_id.as_deref(), Some("classifier-response"));
     assert_eq!(result.usage.unwrap().total_tokens, 5);
     let images = runtime
-        .generate_images(provider.clone(), id, image_request(), signal)
+        .generate_images(
+            provider.clone(),
+            id,
+            image_request(),
+            ImagesOptions::default(),
+            signal,
+        )
         .await
         .unwrap();
     assert_eq!(images.stop_reason, ModelCallStopReason::Stop);
@@ -301,7 +312,13 @@ async fn invalid_wrong_type_and_unsupported_image_requests_do_not_dispatch() {
     empty.questions.clear();
     assert!(matches!(
         runtime
-            .classify(provider.clone(), id.clone(), empty, signal.clone())
+            .classify(
+                provider.clone(),
+                id.clone(),
+                empty,
+                ClassifierOptions::default(),
+                signal.clone()
+            )
             .await,
         Err(RuntimeError::Input(_))
     ));
@@ -311,6 +328,7 @@ async fn invalid_wrong_type_and_unsupported_image_requests_do_not_dispatch() {
                 provider.clone(),
                 ModelId::new("only-image"),
                 classifier_request(),
+                ClassifierOptions::default(),
                 signal.clone()
             )
             .await,
@@ -322,6 +340,7 @@ async fn invalid_wrong_type_and_unsupported_image_requests_do_not_dispatch() {
                 provider.clone(),
                 id.clone(),
                 ImagesContext { input: vec![] },
+                ImagesOptions::default(),
                 signal.clone()
             )
             .await,
@@ -335,7 +354,13 @@ async fn invalid_wrong_type_and_unsupported_image_requests_do_not_dispatch() {
     request.images.push(image.clone());
     assert_eq!(
         runtime
-            .classify(provider.clone(), id.clone(), request, signal.clone())
+            .classify(
+                provider.clone(),
+                id.clone(),
+                request,
+                ClassifierOptions::default(),
+                signal.clone()
+            )
             .await
             .unwrap()
             .stop_reason,
@@ -349,6 +374,7 @@ async fn invalid_wrong_type_and_unsupported_image_requests_do_not_dispatch() {
                 ImagesContext {
                     input: vec![ContentBlock::Image(image)]
                 },
+                ImagesOptions::default(),
                 signal
             )
             .await
@@ -370,6 +396,7 @@ async fn provider_failures_and_cancellation_resolve_typed_results() {
             provider.clone(),
             id.clone(),
             classifier_request(),
+            ClassifierOptions::default(),
             signal.clone(),
         )
         .await
@@ -379,6 +406,7 @@ async fn provider_failures_and_cancellation_resolve_typed_results() {
             provider.clone(),
             id.clone(),
             image_request(),
+            ImagesOptions::default(),
             signal.clone(),
         )
         .await
@@ -398,6 +426,7 @@ async fn provider_failures_and_cancellation_resolve_typed_results() {
                 provider.clone(),
                 id.clone(),
                 classifier_request(),
+                ClassifierOptions::default(),
                 signal.clone()
             )
             .await
@@ -407,7 +436,13 @@ async fn provider_failures_and_cancellation_resolve_typed_results() {
     );
     assert_eq!(
         runtime
-            .generate_images(provider, id, image_request(), signal)
+            .generate_images(
+                provider,
+                id,
+                image_request(),
+                ImagesOptions::default(),
+                signal
+            )
             .await
             .unwrap()
             .stop_reason,
@@ -429,6 +464,7 @@ async fn classifier_pins_its_generation_while_reload_rebuilds_the_catalog() {
         ProviderId::new("typed"),
         ModelId::new("same"),
         classifier_request(),
+        ClassifierOptions::default(),
         signal,
     ));
     tokio::select! {
@@ -470,6 +506,7 @@ async fn external_abort_settles_a_running_specialized_provider() {
         ProviderId::new("typed"),
         ModelId::new("same"),
         image_request(),
+        ImagesOptions::default(),
         signal,
     );
     let (result, ()) = tokio::time::timeout(Duration::from_secs(1), async {

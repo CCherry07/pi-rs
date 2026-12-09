@@ -194,6 +194,23 @@ fn specialized_failures_use_pi_result_fields() {
             "stopReason": "aborted", "errorMessage": "cancelled", "timestamp": 123
         })
     );
+    let mut ok_result = ClassifierResult::failure(
+        &ClassifierModelSpec::new("provider", "judge", "Judge", "classifier"),
+        "unused".into(),
+        ModelCallStopReason::Stop,
+        123,
+    );
+    ok_result.error_message = None;
+    ok_result.response_id = Some("resp-1".into());
+    assert_eq!(
+        serde_json::to_value(&ok_result).unwrap()["responseId"],
+        json!("resp-1")
+    );
+    assert_eq!(
+        serde_json::from_value::<ClassifierResult>(serde_json::to_value(&ok_result).unwrap())
+            .unwrap(),
+        ok_result
+    );
     let result = ImagesResult::failure(
         &ImageModelSpec::new("provider", "artist", "Artist", "images"),
         "unavailable".into(),

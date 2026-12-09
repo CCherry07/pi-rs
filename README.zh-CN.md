@@ -87,7 +87,7 @@ pi
 `rust-toolchain.toml` 固定使用 Rust 1.98.0。
 
 ```bash
-git clone https://github.com/CCherry07/pi-rs.git
+git clone https://github.com/pi-rs-community/pi-rs.git
 cd pi-rs
 npm install --prefix packages/pi
 ./scripts/pi-dev
@@ -531,7 +531,7 @@ Agent 状态。Manager 会选择准确的 host target、保留声明顺序、校
 | `crates/pi-js-plugin` / `bindings/pi-napi` | 强类型 JS lifecycle adapter 与 Node/NAPI 边界                                |
 | `packages/pi`                              | Node 启动层、Pi extension 发现、Jiti loader 和 callback generations          |
 | `plugins/`                                 | 跨领域通用 Provider（`providers/*`）与通用编排能力（`skills`、`prompts`、`subagents`、`mcp`） |
-| `domains/coding/plugins/`                  | Coding 专属插件（`workspace`/Project、本地文件与终端工具、`codemode`、`memory-hermes`、`schedule`、`session-transfer`） |
+| `domains/coding/plugins/`                  | Coding 专属插件：基础插件 `core/`（本地文件与终端工具）与特性插件 `features/`（`workspace`/Project、`hashline-edit`、`codemode`、`memory-hermes`、`schedule`、`session-transfer`） |
 | `legacy/pi`                                | 当前 TypeScript Pi 行为参照                                                  |
 | `e2e`                                      | runtime acceptance、黑盒产品 E2E 与示例项目                                  |
 

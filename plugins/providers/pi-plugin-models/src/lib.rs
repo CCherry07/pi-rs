@@ -142,6 +142,13 @@ impl ModelsPluginOptions {
         self
     }
 
+    /// Removes any previously seeded default catalog for `provider` without
+    /// affecting user `models.json` or JavaScript extension overlays.
+    pub fn without_base_provider_config(mut self, provider: impl Into<ProviderId>) -> Self {
+        self.base_provider_configs.remove(&provider.into());
+        self
+    }
+
     /// Binds request-time credentials with a credential-blind availability snapshot.
     pub fn credential_source(
         mut self,

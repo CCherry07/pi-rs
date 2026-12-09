@@ -92,4 +92,4 @@ cargo run -p pi-order-agent-example
 ```
 
 The example uses a real `lookup_order` tool and a scripted local provider. It performs no
-network requests and requires no credentials. See [`examples/order-agent`](https://github.com/CCherry07/pi-rs/tree/HEAD/examples/order-agent).
+network requests and requires no credentials. See [`examples/order-agent`](https://github.com/pi-rs-community/pi-rs/tree/HEAD/examples/order-agent).

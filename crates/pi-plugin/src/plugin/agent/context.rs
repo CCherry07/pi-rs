@@ -180,6 +180,23 @@ impl<'a> RegisterContext<'a> {
             .register_tool_with_discovery(self.owner.clone(), tool, discovery)
     }
 
+    /// Registers a tool, replacing any previously registered tool with the same name.
+    pub fn register_tool_override(&mut self, tool: Arc<dyn crate::Tool>) {
+        self.registries
+            .register_tool_override(self.owner.clone(), tool);
+    }
+
+    /// Registers a tool and its discovery metadata, replacing any previously registered
+    /// tool with the same name.
+    pub fn register_tool_with_discovery_override(
+        &mut self,
+        tool: Arc<dyn crate::Tool>,
+        discovery: crate::ToolDiscovery,
+    ) {
+        self.registries
+            .register_tool_with_discovery_override(self.owner.clone(), tool, discovery);
+    }
+
     pub fn register_command(&mut self, command: Arc<dyn crate::Command>) -> Result<()> {
         self.registries
             .register_command(self.owner.clone(), command)

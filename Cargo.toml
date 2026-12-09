@@ -51,26 +51,22 @@ members = [
     "plugins/providers/pi-plugin-openrouter",
     "plugins/providers/pi-plugin-copilot",
     "plugins/providers/pi-plugin-bedrock",
-    "domains/coding/plugins/pi-plugin-workspace",
-    "domains/coding/plugins/pi-plugin-codemode",
-    "domains/coding/plugins/pi-plugin-session-transfer",
-    "domains/coding/plugins/pi-plugin-memory-hermes",
-    "domains/coding/plugins/pi-plugin-schedule",
-    "domains/coding/plugins/pi-plugin-read",
-    "domains/coding/plugins/pi-plugin-write",
-    "domains/coding/plugins/pi-plugin-edit",
-    "domains/coding/plugins/pi-plugin-hashline-edit",
-    "domains/coding/plugins/pi-plugin-bash",
-    "domains/coding/plugins/pi-plugin-powershell",
-    "domains/coding/plugins/pi-plugin-grep",
-    "domains/coding/plugins/pi-plugin-find",
-    "domains/coding/plugins/pi-plugin-ls",
+    "domains/coding/plugins/core/pi-plugin-read",
+    "domains/coding/plugins/core/pi-plugin-write",
+    "domains/coding/plugins/core/pi-plugin-edit",
+    "domains/coding/plugins/core/pi-plugin-bash",
+    "domains/coding/plugins/core/pi-plugin-powershell",
+    "domains/coding/plugins/core/pi-plugin-grep",
+    "domains/coding/plugins/core/pi-plugin-find",
+    "domains/coding/plugins/core/pi-plugin-ls",
+    "domains/coding/plugins/features/pi-plugin-workspace",
+    "domains/coding/plugins/features/pi-plugin-hashline-edit",
+    "domains/coding/plugins/features/pi-plugin-codemode",
+    "domains/coding/plugins/features/pi-plugin-session-transfer",
+    "domains/coding/plugins/features/pi-plugin-memory-hermes",
+    "domains/coding/plugins/features/pi-plugin-schedule",
 ]
 resolver = "2"
-exclude = [
-    "plugins/community/tidy",
-    "plugins/community/starline",
-]
 
 [workspace.package]
 version = "2.0.0"
@@ -154,20 +150,20 @@ pi-plugin-openrouter = { path = "plugins/providers/pi-plugin-openrouter" }
 pi-plugin-copilot = { path = "plugins/providers/pi-plugin-copilot" }
 pi-plugin-bedrock = { path = "plugins/providers/pi-plugin-bedrock" }
 pi-tool-support = { path = "domains/coding/tool-support" }
-pi-plugin-workspace = { path = "domains/coding/plugins/pi-plugin-workspace" }
-pi-plugin-codemode = { path = "domains/coding/plugins/pi-plugin-codemode" }
-pi-plugin-session-transfer = { path = "domains/coding/plugins/pi-plugin-session-transfer" }
-pi-plugin-memory-hermes = { path = "domains/coding/plugins/pi-plugin-memory-hermes" }
-pi-plugin-schedule = { path = "domains/coding/plugins/pi-plugin-schedule" }
-pi-plugin-read = { path = "domains/coding/plugins/pi-plugin-read" }
-pi-plugin-write = { path = "domains/coding/plugins/pi-plugin-write" }
-pi-plugin-edit = { path = "domains/coding/plugins/pi-plugin-edit" }
-pi-plugin-hashline-edit = { path = "domains/coding/plugins/pi-plugin-hashline-edit" }
-pi-plugin-bash = { path = "domains/coding/plugins/pi-plugin-bash" }
-pi-plugin-powershell = { path = "domains/coding/plugins/pi-plugin-powershell" }
-pi-plugin-grep = { path = "domains/coding/plugins/pi-plugin-grep" }
-pi-plugin-find = { path = "domains/coding/plugins/pi-plugin-find" }
-pi-plugin-ls = { path = "domains/coding/plugins/pi-plugin-ls" }
+pi-plugin-read = { path = "domains/coding/plugins/core/pi-plugin-read" }
+pi-plugin-write = { path = "domains/coding/plugins/core/pi-plugin-write" }
+pi-plugin-edit = { path = "domains/coding/plugins/core/pi-plugin-edit" }
+pi-plugin-bash = { path = "domains/coding/plugins/core/pi-plugin-bash" }
+pi-plugin-powershell = { path = "domains/coding/plugins/core/pi-plugin-powershell" }
+pi-plugin-grep = { path = "domains/coding/plugins/core/pi-plugin-grep" }
+pi-plugin-find = { path = "domains/coding/plugins/core/pi-plugin-find" }
+pi-plugin-ls = { path = "domains/coding/plugins/core/pi-plugin-ls" }
+pi-plugin-workspace = { path = "domains/coding/plugins/features/pi-plugin-workspace" }
+pi-plugin-hashline-edit = { path = "domains/coding/plugins/features/pi-plugin-hashline-edit" }
+pi-plugin-codemode = { path = "domains/coding/plugins/features/pi-plugin-codemode" }
+pi-plugin-session-transfer = { path = "domains/coding/plugins/features/pi-plugin-session-transfer" }
+pi-plugin-memory-hermes = { path = "domains/coding/plugins/features/pi-plugin-memory-hermes" }
+pi-plugin-schedule = { path = "domains/coding/plugins/features/pi-plugin-schedule" }
 
 [profile.release]
 # Optimize release artifacts for binary size while keeping default `panic = "unwind"`

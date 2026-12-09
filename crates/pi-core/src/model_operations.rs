@@ -296,6 +296,13 @@ pub enum ModelCallStopReason {
     Aborted,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClassifierOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClassifierResult {
@@ -303,6 +310,8 @@ pub struct ClassifierResult {
     pub provider: ProviderId,
     pub model: ModelId,
     pub answers: ClassifierAnswers,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
     pub stop_reason: ModelCallStopReason,
@@ -324,6 +333,7 @@ impl ClassifierResult {
             provider: model.provider.clone(),
             model: model.id.clone(),
             answers: IndexMap::new(),
+            response_id: None,
             usage: None,
             stop_reason: reason,
             error_message: Some(error),
@@ -350,6 +360,37 @@ impl ImagesContext {
             return Err("input must contain only text or image blocks".into());
         }
         Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImagesOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aspect_ratio: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metadata: BTreeMap<String, Arc<RawValue>>,
+}
+
+impl PartialEq for ImagesOptions {
+    fn eq(&self, other: &Self) -> bool {
+        self.aspect_ratio == other.aspect_ratio
+            && self.size == other.size
+            && self.session_id == other.session_id
+            && document_map_eq(&self.metadata, &other.metadata)
+    }
+}
+
+impl ImagesOptions {
+    pub fn is_empty(&self) -> bool {
+        self.aspect_ratio.is_none()
+            && self.size.is_none()
+            && self.session_id.is_none()
+            && self.metadata.is_empty()
     }
 }
 

@@ -249,10 +249,11 @@ pub trait Provider: Send + Sync {
         &self,
         model: crate::ClassifierModelSpec,
         request: crate::ClassifierContext,
+        options: crate::ClassifierOptions,
         context: ProviderCallContext,
         signal: AbortSignal,
     ) -> Result<crate::ClassifierResult, ProviderError> {
-        let _ = (model, request, context, signal);
+        let _ = (model, request, options, context, signal);
         Err(ProviderError::Protocol(
             "provider does not support classification".into(),
         ))
@@ -262,10 +263,11 @@ pub trait Provider: Send + Sync {
         &self,
         model: crate::ImageModelSpec,
         request: crate::ImagesContext,
+        options: crate::ImagesOptions,
         context: ProviderCallContext,
         signal: AbortSignal,
     ) -> Result<crate::ImagesResult, ProviderError> {
-        let _ = (model, request, context, signal);
+        let _ = (model, request, options, context, signal);
         Err(ProviderError::Protocol(
             "provider does not support image generation".into(),
         ))

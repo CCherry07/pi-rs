@@ -334,7 +334,7 @@ Root provenance describes externally managed directories or managed worktrees; i
 permission to delete them. Workspace is a value, with no independent ID, registry, handoff lifecycle,
 or automatic worktree cleanup.
 
-`pi-plugin-workspace` (`domains/coding/plugins/pi-plugin-workspace`) owns `WorkspacePlugin`
+`pi-plugin-workspace` (`domains/coding/plugins/features/pi-plugin-workspace`) owns `WorkspacePlugin`
 (`pi.workspace`), `<agent_dir>/workspaces.json` workspace arrays (including optional per-preset
 `description`, cross-repo `instructions`/`instructionsFile`, per-root `description`, and inline
 `settings` objects; when a workspace preset is active, `<cwd>/.pi/settings.json` is skipped and only `Global < Workspace` is merged), symlink-safe root confinement, repository context discovery (both eager SDK mode and Coding-host just-in-time lazy `AGENTS.md`/`CLAUDE.md` injection via `tool_result` on first access to a supplemental root, reset on `session_compact`), tiered SDK toolsets, and the
@@ -514,12 +514,12 @@ crates/pi-session               Pi v4 storage/runtime, SessionJournalBackend por
 crates/pi-macros                #[pi::tool] typed JSON-schema tool proc-macro
 crates/pi                       single-crate Rig-style programmable SDK (Client, Catalog, Agent, AgentHarness)
 domains/coding                 headless Coding product composition ({host,auth,prompt,generation,session})
-domains/coding/plugins/pi-plugin-workspace
+domains/coding/plugins/core/pi-plugin-{read,write,edit,bash,powershell,grep,find,ls}
+                                Coding core filesystem and local shell tool plugins
+domains/coding/plugins/features/pi-plugin-workspace
                                 WorkspacePlugin (`pi.workspace`), Project/worktree mapping, and locked ProjectStore
-domains/coding/plugins/pi-plugin-{read,write,edit,hashline-edit,bash,powershell,grep,find,ls}
-                                Coding filesystem and local shell tool plugins
-domains/coding/plugins/pi-plugin-{codemode,memory-hermes,schedule,session-transfer}
-                                Coding sandboxed script runtime, local memory, cron schedules, and session transfer
+domains/coding/plugins/features/pi-plugin-{hashline-edit,codemode,memory-hermes,schedule,session-transfer}
+                                Coding feature plugins: hashline edit, sandboxed script runtime, local memory, cron schedules, and session transfer
 domains/coding/src/prompt      private Coding prompt assembly, rendering, and project context discovery
 domains/coding/settings        pi-settings: current-format documents, snapshots, and safe writes
 domains/coding/eval            pi-coding-eval: Coding eval configuration and isolated product preparation
@@ -589,7 +589,7 @@ plugins/features/pi-plugin-skills
 plugins/features/pi-plugin-subagents
                      -> pi-core + pi-plugin + pi-plugin-skills
                         (profiled delegation, collaboration, and durable child-session recovery)
-domains/coding/plugins/pi-plugin-memory-hermes
+domains/coding/plugins/features/pi-plugin-memory-hermes
                      -> pi-plugin + filesystem locking
                         (default bounded, file-backed curated memory provider)
 plugins/providers/pi-plugin-models
@@ -1126,7 +1126,7 @@ configuration files or plugin ID conventions.
 
 1. Tools and commands are registered through `Plugin`. `ProviderPlugin` contributes provider implementations, routing overlays, model catalog entries, and provider request hooks. Agent code has no provider/tool name switches.
 2. Agent plugin hooks, provider plugin registration, and provider request hooks each execute in builder order. There is no numeric priority. Statically linked Rust plugin impls use one lifecycle attribute—`#[pi_plugin::plugin]` or `#[pi_plugin::provider_plugin]`—which expands async callbacks without a companion `#[async_trait]`. The agent attribute also derives hook interests. Native plugins get the corresponding behavior from `#[pi_plugin::native_plugin]` / `#[pi_plugin::native_provider]`. `PluginDriver` snapshots an immutable per-hook route when a generation is built. The generation's JavaScript coordinator advertises the supported adapter routes and obtains the active generation-local callback snapshot at each dispatch, so `pi.on()` can add and remove handlers without mutating the Rust route table. Registration still visits every agent plugin; native runtime hooks visit only their exact route, with no catch-all interest or `ALL` fallback.
-3. Duplicate IDs are rejected within each plugin system; duplicate tool, command, provider, or model IDs fail runtime construction. Before that strict registration seam, the JavaScript adapter applies Pi's tool and command collision policy and publishes only unique tool and command invocation names.
+3. Duplicate IDs are rejected within each plugin system; duplicate tool, command, provider, or model IDs fail runtime construction for ordinary registrations. Before that strict registration seam, the JavaScript adapter applies Pi's tool and command collision policy (deduplicating collisions among JavaScript extensions and publishing unique command invocation names), and registers JavaScript extension tools through `RegisterContext::register_tool_with_discovery_override` so extensions can override previously registered built-in tools (matching Pi's `pi.registerTool` override semantics) while preserving registration order.
 4. Registries are mutable only during registration and frozen before Agent construction.
 5. `tool_call` runs in order after prepared provider arguments are validated, chains argument patches without revalidation (matching Pi), and lets the first block decision win. It is the intentional fail-closed exception: a hook error fails that tool call. Every typed `Plugin` callback receives the same `Arc<AgentContext>` snapshot for the batch, including the current system prompt, transcript with the requesting assistant message, and active-tool names. The JavaScript extension Adapter projects Pi's narrower extension event and does not serialize this native context into Node.
 6. `input` receives text, images, source, and optional streaming behavior. Text/image replacements chain in registration order, `Handled` stops the submission, and a hook error is recorded as a generation-local plugin diagnostic before later hooks continue.
@@ -2948,12 +2948,13 @@ Asynchronous catalog registration remains future work. The script executor is de
 
 ## Codemode execution
 
-`plugins/features/pi-plugin-codemode` provides the independent `CodemodePlugin`. The coding product
+`domains/coding/plugins/features/pi-plugin-codemode` provides the independent `CodemodePlugin`. The coding product
 registers it through a generation factory as an optional ordinary built-in selectable via `defaultTools`
 or `--tools`; MCP's configured auto-activation may append it at session startup as described above.
 The tool accepts `{ "code": "..." }` (additional fields are ignored), or raw JavaScript through
-its provider grammar. Scripts run in a globally evaluated async arrow with `tools` and `console`
-parameters, top-level `await`/`return`, and ordinary non-strict JavaScript unless the script opts
+its provider grammar. Scripts run in a globally evaluated parameterless async arrow (`async () => { ... }`)
+with `tools` and `console` installed as protected globals (so local `const`/`let` declarations can shadow
+them cleanly), top-level `await`/`return`, and ordinary non-strict JavaScript unless the script opts
 into strict mode. Both standalone and Node delivery adapters use the same Rust host and embedded
 QuickJS engine. General JS/TS extensions still use the separate Node host.
 
@@ -3015,13 +3016,23 @@ existing selection callers. Coding credential checks reread local configuration 
 refresh, auth locks, credential-command execution or remote requests; refresh-capable custom
 `CredentialSource` implementations must override the read-only `check` seam. Credential addition,
 removal and account-filter changes take effect on the next query. Copilot availability filters no
-longer destructively narrow registration; OpenAI Decisions excludes OAuth-only credentials.
+longer destructively narrow registration (including `availableClassifierModelIds` for Copilot decision
+models); OpenAI Decisions on the `openai` provider excludes OAuth-only ChatGPT credentials, whereas
+OAuth-backed gateways such as GitHub Copilot and Radius remain eligible. Dynamic Radius `/v1/config`
+and `models-store.json` refreshes replace static Radius decision and image entries alongside chat models.
 Typed contexts preserve supported fields, including image text signatures, but reject malformed
 known metadata and do not forward arbitrary JavaScript properties. Catalog fixtures and fake-auth/
 transport regressions supplement the executable codemode facade oracle; none require real credentials.
 
-Codemode's `models.classify` and `models.generateImages` validate structured input, resolve only
-the supplied provider/id against canonical host metadata, and call those provider capabilities.
+Codemode's `models.classify` and `models.generateImages` validate structured input (including the
+optional `{ aspectRatio?, size? }` third argument to `generateImages`), attach the active session ID
+to `ClassifierOptions` / `ImagesOptions` when executing inside a session, resolve only
+the supplied provider/id against canonical host metadata, and call those provider capabilities
+(`typesafe-system-one`, `cloudflare-workers-ai-system-one`, `openai-decisions`, `llama-cpp-classify`,
+`pi-decision`, `openrouter-chat-images`, `openrouter-images`, and `pi-image`). Classifier and image
+results preserve provider `responseId` values when reported, split reasoning/image output tokens,
+and disable automatic transport retries on per-image billed OpenRouter endpoints (`maxRetries = 0`)
+and OpenAI Decisions `504` gateway timeouts.
 They do not register synthetic tools or trigger tool hooks. Provider wire hooks still run at the
 adapter's final-payload seam. Invalid arguments reject, whereas provider failures resolve typed
 error/aborted results. Four inference slots per script constrain parallel requests; queries do not
@@ -3052,7 +3063,7 @@ a temporary file exposed through `details.fullOutputPath`. Images do not consume
 image signatures determine MIME type and saved-path labels are added after truncation. On/Only
 loadout modes and TypeScript declarations share the same rendering policy as discovery.
 
-The executable oracle is fixed at legacy Pi `0ab23c37b074252d04e31f5cfb99491f0613fb80`, covering
+The executable oracle is fixed at legacy Pi `800bd82733d8ef7bbface0d9dc687b9bb857af19` (v1.8.0), covering
 coding-agent codemode and `packages/codemode`. Native session-store persistence, disk reopen/resume
 and selected-branch replay are tested separately; the standalone JavaScript durable sandbox API
 is not reproduced. Native QuickJS rather

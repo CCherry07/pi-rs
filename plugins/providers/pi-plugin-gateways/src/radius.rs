@@ -6,7 +6,10 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use pi_core::{ModelCost, ModelInput, ModelSpec, PluginId, ProviderId};
+use pi_core::{
+    AnyModelSpec, ClassifierModelSpec, ImageModelSpec, ModelCost, ModelInput, ModelSpec, PluginId,
+    ProviderId,
+};
 use pi_plugin::{Provider, ProviderError, ProviderPlugin, ProviderRegisterContext};
 use pi_provider::pi_messages::{PI_MESSAGES_API, PiMessagesConfig, PiMessagesProvider};
 use pi_provider::{CredentialProvider, CredentialSource, HttpTransport, ReqwestTransport};
@@ -134,6 +137,77 @@ fn parse_gateway_chat_model(provider_id: &str, base_url: &str, raw: &Value) -> O
     Some(spec)
 }
 
+fn parse_modalities(values: &[Value]) -> Vec<ModelInput> {
+    values
+        .iter()
+        .filter_map(|item| match item.as_str() {
+            Some("text") => Some(ModelInput::Text),
+            Some("image") => Some(ModelInput::Image),
+            _ => None,
+        })
+        .collect()
+}
+
+fn parse_gateway_classifier_model(
+    provider_id: &str,
+    base_url: &str,
+    raw: &Value,
+) -> Option<ClassifierModelSpec> {
+    let object = raw.as_object()?;
+    let id = object.get("id")?.as_str()?;
+    let name = object.get("name")?.as_str()?;
+    let context_window = object.get("contextWindow")?.as_u64()?;
+    let input_array = object.get("input")?.as_array()?;
+    let cost_val = object.get("cost")?;
+    if !cost_val.is_object() {
+        return None;
+    }
+    let cost: ModelCost = serde_json::from_value(cost_val.clone()).ok()?;
+    let mut spec = ClassifierModelSpec::new(provider_id, id, name, "pi-decision");
+    spec.base_url = Some(base_url.to_owned());
+    spec.input = parse_modalities(input_array);
+    spec.cost = cost;
+    spec.context_window = context_window;
+    if let Some(limits) = object.get("inputLimits")
+        && let Ok(parsed) = serde_json::from_value(limits.clone())
+    {
+        spec.input_limits = Some(parsed);
+    }
+    Some(spec)
+}
+
+fn parse_gateway_image_model(
+    provider_id: &str,
+    base_url: &str,
+    raw: &Value,
+) -> Option<ImageModelSpec> {
+    let object = raw.as_object()?;
+    let id = object.get("id")?.as_str()?;
+    let name = object.get("name")?.as_str()?;
+    let input_array = object.get("input")?.as_array()?;
+    let output_array = object.get("output")?.as_array()?;
+    let output = parse_modalities(output_array);
+    if !output.contains(&ModelInput::Image) {
+        return None;
+    }
+    let cost_val = object.get("cost")?;
+    if !cost_val.is_object() {
+        return None;
+    }
+    let cost: ModelCost = serde_json::from_value(cost_val.clone()).ok()?;
+    let mut spec = ImageModelSpec::new(provider_id, id, name, "pi-image");
+    spec.base_url = Some(base_url.to_owned());
+    spec.input = parse_modalities(input_array);
+    spec.output = output;
+    spec.cost = cost;
+    if let Some(limits) = object.get("inputLimits")
+        && let Ok(parsed) = serde_json::from_value(limits.clone())
+    {
+        spec.input_limits = Some(parsed);
+    }
+    Some(spec)
+}
+
 pub fn parse_radius_models_from_config(
     provider_id: &str,
     config: &RadiusGatewayConfig,
@@ -143,6 +217,112 @@ pub fn parse_radius_models_from_config(
         .iter()
         .filter_map(|raw| parse_gateway_chat_model(provider_id, &config.base_url, raw))
         .collect()
+}
+
+pub fn parse_radius_all_models_from_config(
+    provider_id: &str,
+    config: &RadiusGatewayConfig,
+) -> Vec<AnyModelSpec> {
+    let mut all = config
+        .models
+        .iter()
+        .filter_map(|raw| parse_gateway_chat_model(provider_id, &config.base_url, raw))
+        .map(AnyModelSpec::Chat)
+        .collect::<Vec<_>>();
+    all.extend(
+        config
+            .decision
+            .iter()
+            .filter_map(|raw| parse_gateway_classifier_model(provider_id, &config.base_url, raw))
+            .map(AnyModelSpec::Classifier),
+    );
+    all.extend(
+        config
+            .images
+            .iter()
+            .filter_map(|raw| parse_gateway_image_model(provider_id, &config.base_url, raw))
+            .map(AnyModelSpec::Image),
+    );
+    all
+}
+
+pub fn read_models_store_all_models(
+    agent_dir: &Path,
+    provider_id: &str,
+) -> Option<Vec<AnyModelSpec>> {
+    let path = agent_dir.join("models-store.json");
+    let content = std::fs::read_to_string(path).ok()?;
+    let content = content.strip_prefix('\u{feff}').unwrap_or(&content);
+    let store: BTreeMap<String, ModelsStoreEntry> = serde_json::from_str(content).ok()?;
+    let entry = store.get(provider_id)?;
+    let models = entry
+        .models
+        .iter()
+        .filter_map(|raw| serde_json::from_value::<AnyModelSpec>(raw.clone()).ok())
+        .filter(|model| model.provider().as_str() == provider_id)
+        .collect::<Vec<_>>();
+    Some(models)
+}
+
+pub fn write_models_store_all_models(
+    agent_dir: &Path,
+    provider_id: &str,
+    models: &[AnyModelSpec],
+) -> Result<(), String> {
+    std::fs::create_dir_all(agent_dir).map_err(|error| error.to_string())?;
+    let path = agent_dir.join("models-store.json");
+    let mut store: BTreeMap<String, ModelsStoreEntry> = match std::fs::read_to_string(&path) {
+        Ok(content) => {
+            let trimmed = content.strip_prefix('\u{feff}').unwrap_or(&content);
+            serde_json::from_str(trimmed).unwrap_or_default()
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+        Err(error) => return Err(error.to_string()),
+    };
+    let serialized_models = models
+        .iter()
+        .filter_map(|model| serde_json::to_value(model).ok())
+        .collect();
+    store.insert(
+        provider_id.to_owned(),
+        ModelsStoreEntry {
+            models: serialized_models,
+            checked_at: pi_utils::time::unix_timestamp_ms_u64(),
+        },
+    );
+    let encoded = serde_json::to_string_pretty(&store).map_err(|error| error.to_string())?;
+    let temp = agent_dir.join(format!(
+        ".models-store.json.tmp.{}.{}",
+        std::process::id(),
+        pi_utils::time::unix_timestamp_ms_u64()
+    ));
+    std::fs::write(&temp, format!("{encoded}\n")).map_err(|error| error.to_string())?;
+    std::fs::rename(&temp, &path).map_err(|error| {
+        let _ = std::fs::remove_file(&temp);
+        error.to_string()
+    })
+}
+
+/// Resolves dynamic Radius all-type models when a cached `models-store.json` entry or
+/// legacy OAuth `gatewayConfig` exists. Returns `None` when no dynamic catalog is known yet,
+/// allowing callers to keep the static baseline on the default gateway.
+pub fn resolve_radius_dynamic_all_models(
+    provider_id: &str,
+    cached: Option<Vec<AnyModelSpec>>,
+    legacy_gateway_config: Option<&Value>,
+) -> Option<Vec<AnyModelSpec>> {
+    if let Some(stored) = cached {
+        return Some(stored);
+    }
+    if let Some(legacy) = legacy_gateway_config
+        && let Ok(parsed) = serde_json::from_value::<RadiusGatewayConfig>(legacy.clone())
+    {
+        let all = parse_radius_all_models_from_config(provider_id, &parsed);
+        if !all.is_empty() {
+            return Some(all);
+        }
+    }
+    None
 }
 
 pub fn read_models_store_chat_models(
@@ -225,18 +405,18 @@ pub fn resolve_radius_models(
     radius_baseline_models_for(provider_id, gateway)
 }
 
-/// Fetches live Radius `/v1/config` models over HTTP without writing local cache files.
-/// Returns `(models, true)` when refreshed over the network, or `(fallback, false)` when
-/// skipped due to missing credentials or offline mode.
-pub async fn fetch_radius_catalog_models(
+/// Fetches live Radius `/v1/config` models (chat, decision, and image) over HTTP without writing
+/// local cache files. Returns `(Some(all_models), true)` when refreshed over the network, or
+/// `(fallback, false)` when skipped due to missing credentials or offline mode.
+pub async fn fetch_radius_catalog_all_models(
     provider_id: &str,
     gateway: &str,
     api_key: Option<&str>,
     headers: &BTreeMap<String, String>,
     proxy: Option<&str>,
     offline: bool,
-    fallback: Vec<ModelSpec>,
-) -> Result<(Vec<ModelSpec>, bool), String> {
+    fallback: Option<Vec<AnyModelSpec>>,
+) -> Result<(Option<Vec<AnyModelSpec>>, bool), String> {
     let gateway = normalize_radius_gateway_url(gateway);
     let Some(api_key) = api_key.map(str::trim).filter(|key| !key.is_empty()) else {
         return Ok((fallback, false));
@@ -245,6 +425,7 @@ pub async fn fetch_radius_catalog_models(
         return Ok((fallback, false));
     }
 
+    pi_provider::ensure_default_tls_provider();
     let mut builder = Client::builder().timeout(Duration::from_secs(15));
     if let Some(proxy) = proxy.map(str::trim).filter(|proxy| !proxy.is_empty()) {
         builder = builder.proxy(reqwest::Proxy::all(proxy).map_err(|error| error.to_string())?);
@@ -278,7 +459,47 @@ pub async fn fetch_radius_catalog_models(
     if config.base_url.trim().is_empty() {
         return Err(format!("Invalid Radius config from {gateway}"));
     }
-    Ok((parse_radius_models_from_config(provider_id, &config), true))
+    Ok((
+        Some(parse_radius_all_models_from_config(provider_id, &config)),
+        true,
+    ))
+}
+
+/// Fetches live Radius `/v1/config` models over HTTP without writing local cache files.
+/// Returns `(models, true)` when refreshed over the network, or `(fallback, false)` when
+/// skipped due to missing credentials or offline mode.
+pub async fn fetch_radius_catalog_models(
+    provider_id: &str,
+    gateway: &str,
+    api_key: Option<&str>,
+    headers: &BTreeMap<String, String>,
+    proxy: Option<&str>,
+    offline: bool,
+    fallback: Vec<ModelSpec>,
+) -> Result<(Vec<ModelSpec>, bool), String> {
+    match fetch_radius_catalog_all_models(
+        provider_id,
+        gateway,
+        api_key,
+        headers,
+        proxy,
+        offline,
+        None,
+    )
+    .await?
+    {
+        (Some(all), true) => {
+            let chats = all
+                .into_iter()
+                .filter_map(|m| match m {
+                    AnyModelSpec::Chat(chat) => Some(chat),
+                    _ => None,
+                })
+                .collect();
+            Ok((chats, true))
+        }
+        _ => Ok((fallback, false)),
+    }
 }
 
 pub fn initial_radius_models(
@@ -328,20 +549,28 @@ pub async fn refresh_radius_catalog(
     } = request;
     let gateway = normalize_radius_gateway_url(gateway);
     let fallback = initial_radius_models(agent_dir, provider_id, &gateway, legacy_gateway_config);
-    let (models, refreshed) = fetch_radius_catalog_models(
+    let (all_models, refreshed) = fetch_radius_catalog_all_models(
         provider_id,
         &gateway,
         api_key,
         headers,
         proxy,
         offline,
-        fallback,
+        None,
     )
     .await?;
-    if refreshed {
-        write_models_store_chat_models(agent_dir, provider_id, &models)?;
+    if let (Some(all_models), true) = (all_models, refreshed) {
+        write_models_store_all_models(agent_dir, provider_id, &all_models)?;
+        let chats = all_models
+            .into_iter()
+            .filter_map(|model| match model {
+                AnyModelSpec::Chat(chat) => Some(chat),
+                _ => None,
+            })
+            .collect();
+        return Ok(chats);
     }
-    Ok(models)
+    Ok(fallback)
 }
 
 pub struct RadiusPlugin {
@@ -487,6 +716,7 @@ pub mod oauth {
     }
 
     fn client() -> Client {
+        pi_provider::ensure_default_tls_provider();
         Client::builder()
             .timeout(REQUEST_TIMEOUT)
             .build()

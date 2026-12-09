@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use pi_core::{ModelSpec, ProviderId};
+use pi_core::{AnyModelSpec, ModelSpec, ProviderId};
 use pi_plugin_openai::{CodexCredentials, CodexTransportOptions};
 use pi_provider::{
     CredentialRepository, CredentialStore, EnvLookup, ReqwestTransportConfig, StoredCredential,
@@ -28,6 +28,7 @@ pub struct ProviderCatalogConfig {
     pub provider_model_configs: BTreeMap<ProviderId, Value>,
     pub codex_credentials: CodexCredentials,
     pub radius_cached_models: BTreeMap<String, Vec<ModelSpec>>,
+    pub radius_cached_all_models: BTreeMap<String, Vec<AnyModelSpec>>,
     pub env_lookup: Option<EnvLookup>,
     pub ambient_cloud_credentials: bool,
     pub transport_config: ReqwestTransportConfig,
@@ -78,6 +79,7 @@ impl ProviderCatalogConfig {
             provider_model_configs: BTreeMap::new(),
             codex_credentials: CodexCredentials::default(),
             radius_cached_models: BTreeMap::new(),
+            radius_cached_all_models: BTreeMap::new(),
             env_lookup: None,
             ambient_cloud_credentials: false,
             transport_config: ReqwestTransportConfig::default(),
@@ -173,6 +175,27 @@ impl ProviderCatalogConfig {
         cached_models: BTreeMap<String, Vec<ModelSpec>>,
     ) -> Self {
         self.radius_cached_models = cached_models;
+        self
+    }
+
+    pub fn with_radius_cached_all_models(
+        mut self,
+        cached_models: BTreeMap<String, Vec<AnyModelSpec>>,
+    ) -> Self {
+        self.radius_cached_models = cached_models
+            .iter()
+            .map(|(id, models)| {
+                let chats = models
+                    .iter()
+                    .filter_map(|m| match m {
+                        AnyModelSpec::Chat(chat) => Some(chat.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                (id.clone(), chats)
+            })
+            .collect();
+        self.radius_cached_all_models = cached_models;
         self
     }
 

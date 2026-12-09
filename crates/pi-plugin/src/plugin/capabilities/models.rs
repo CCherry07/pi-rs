@@ -7,8 +7,9 @@ use std::sync::Arc;
 use super::types::unbound;
 use super::{PluginContextHandle, PluginContextResult, PluginContextScope, ScopedModel};
 use crate::{
-    AbortSignal, AnyModelSpec, ClassifierContext, ClassifierResult, ImagesContext, ImagesResult,
-    ModelId, ModelSelection, ModelSpec, ModelType, ProviderId, ThinkingLevel,
+    AbortSignal, AnyModelSpec, ClassifierContext, ClassifierOptions, ClassifierResult,
+    ImagesContext, ImagesOptions, ImagesResult, ModelId, ModelSelection, ModelSpec, ModelType,
+    ProviderId, ThinkingLevel,
 };
 
 /// Model-catalogue and selection access implemented by the owning product layer.
@@ -66,6 +67,7 @@ pub trait ModelsContextAccess: Send + Sync {
         _provider: ProviderId,
         _model_id: ModelId,
         _request: ClassifierContext,
+        _options: ClassifierOptions,
         _signal: AbortSignal,
     ) -> PluginContextResult<ClassifierResult> {
         unbound()
@@ -76,6 +78,7 @@ pub trait ModelsContextAccess: Send + Sync {
         _provider: ProviderId,
         _model_id: ModelId,
         _request: ImagesContext,
+        _options: ImagesOptions,
         _signal: AbortSignal,
     ) -> PluginContextResult<ImagesResult> {
         unbound()
@@ -220,6 +223,7 @@ macro_rules! impl_models_context {
                 provider: ProviderId,
                 model_id: ModelId,
                 request: ClassifierContext,
+                options: ClassifierOptions,
                 signal: AbortSignal,
             ) -> PluginContextResult<ClassifierResult> {
                 let access = self.handle.access()?;
@@ -227,7 +231,7 @@ macro_rules! impl_models_context {
                     .validate()
                     .map_err(super::PluginContextError::Invalid)?;
                 access
-                    .classify_model(provider, model_id, request, signal)
+                    .classify_model(provider, model_id, request, options, signal)
                     .await
             }
 
@@ -236,6 +240,7 @@ macro_rules! impl_models_context {
                 provider: ProviderId,
                 model_id: ModelId,
                 request: ImagesContext,
+                options: ImagesOptions,
                 signal: AbortSignal,
             ) -> PluginContextResult<ImagesResult> {
                 let access = self.handle.access()?;
@@ -243,7 +248,7 @@ macro_rules! impl_models_context {
                     .validate()
                     .map_err(super::PluginContextError::Invalid)?;
                 access
-                    .generate_model_images(provider, model_id, request, signal)
+                    .generate_model_images(provider, model_id, request, options, signal)
                     .await
             }
 

@@ -91,7 +91,7 @@ Repository development requires Rust 1.98 or newer and Node.js 20 or newer. The 
 Rust 1.98.0 through `rust-toolchain.toml`.
 
 ```bash
-git clone https://github.com/CCherry07/pi-rs.git
+git clone https://github.com/pi-rs-community/pi-rs.git
 cd pi-rs
 npm install --prefix packages/pi
 ./scripts/pi-dev
@@ -665,7 +665,7 @@ Type `/` and use the arrow keys to select a command; press `Tab` to complete it.
 | `crates/pi-js-plugin` / `bindings/pi-napi` | Typed JS lifecycle adapters and the Node/NAPI boundary                                         |
 | `packages/pi`                              | Node launcher, Pi extension discovery, Jiti loader, and callback generations                   |
 | `plugins/`                                 | Cross-domain LLM providers (`providers/*`) and generic agent features (`skills`, `prompts`, `subagents`, `mcp`) |
-| `domains/coding/plugins/`                  | Coding-specific plugins (`workspace`/Projects, filesystem/shell tools, `codemode`, `memory-hermes`, `schedule`, `session-transfer`) |
+| `domains/coding/plugins/`                  | Coding-specific plugins split into `core/` (filesystem/shell tools) and `features/` (`workspace`/Projects, `hashline-edit`, `codemode`, `memory-hermes`, `schedule`, `session-transfer`) |
 | `legacy/pi`                                | Current TypeScript Pi behavioral oracle                                                        |
 | `e2e`                                      | In-process runtime acceptance and example projects                                             |
 

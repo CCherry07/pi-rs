@@ -68,6 +68,7 @@ fn trusted_url(value: &str) -> Option<String> {
 }
 
 fn client() -> Client {
+    pi_provider::ensure_default_tls_provider();
     Client::builder()
         .timeout(REQUEST_TIMEOUT)
         .build()

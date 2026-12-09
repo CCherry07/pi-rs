@@ -56,7 +56,7 @@ mirror is stale.
 The repository pins Rust 1.98.0 through `rust-toolchain.toml`.
 
 ```bash
-git clone https://github.com/CCherry07/pi-rs.git
+git clone https://github.com/pi-rs-community/pi-rs.git
 cd pi-rs
 npm install --prefix packages/pi
 ./scripts/pi-dev

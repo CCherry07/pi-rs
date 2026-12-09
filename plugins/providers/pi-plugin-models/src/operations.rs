@@ -2,18 +2,20 @@
 mod decisions;
 mod images;
 mod llama;
+mod pi_native;
 mod system_one;
 
 use std::collections::BTreeMap;
 
 use pi_core::{
-    AbortSignal, ClassifierContext, ClassifierModelSpec, ClassifierResult, ImageModelSpec,
-    ImagesContext, ImagesResult, ModelCallStopReason, ModelCost, Usage,
+    AbortSignal, ClassifierContext, ClassifierModelSpec, ClassifierOptions, ClassifierResult,
+    ImageModelSpec, ImagesContext, ImagesOptions, ImagesResult, ModelCallStopReason, ModelCost,
+    Usage,
 };
 use pi_plugin::{ProviderCallContext, ProviderError};
 use pi_provider::{
-    HttpTransport, collect_body_limited, insert_header, post_json_with_provider_hooks,
-    read_error_response,
+    HttpTransport, TransportRetryOverride, collect_body_limited, insert_header,
+    post_json_with_provider_hooks_and_retry_override, read_error_response,
 };
 use serde_json::Value;
 
@@ -26,6 +28,20 @@ mod raw_payload_adapter {
 
     pub(super) fn admit(encoded: Vec<u8>) -> Result<Arc<RawValue>, ProviderError> {
         parse_raw_value(&encoded).map_err(|error| ProviderError::Protocol(error.to_string()))
+    }
+}
+
+pub(super) struct OperationHttpError {
+    pub status: Option<u16>,
+    pub error: ProviderError,
+}
+
+impl From<ProviderError> for OperationHttpError {
+    fn from(error: ProviderError) -> Self {
+        Self {
+            status: None,
+            error,
+        }
     }
 }
 
@@ -66,6 +82,18 @@ impl OperationClient<'_> {
         payload: Value,
         observe: bool,
     ) -> Result<Value, ProviderError> {
+        self.post_with_retry(url, payload, observe, TransportRetryOverride::default())
+            .await
+            .map_err(|err| err.error)
+    }
+
+    async fn post_with_retry(
+        &self,
+        url: String,
+        payload: Value,
+        observe: bool,
+        retry_override: TransportRetryOverride<'_>,
+    ) -> Result<Value, OperationHttpError> {
         let result = async {
             let payload =
                 raw_payload_adapter::admit(serde_json::to_vec(&payload).map_err(|error| {
@@ -81,41 +109,56 @@ impl OperationClient<'_> {
                 payload
             };
             let response = if observe {
-                post_json_with_provider_hooks(
+                post_json_with_provider_hooks_and_retry_override(
                     self.transport,
                     self.context,
                     &url,
                     self.headers.clone(),
                     &payload,
+                    retry_override,
                     self.signal.clone(),
                 )
                 .await
             } else {
                 self.transport
-                    .post_json(&url, &self.headers, &payload, self.signal.clone())
+                    .post_json_with_retry_override(
+                        &url,
+                        &self.headers,
+                        &payload,
+                        retry_override,
+                        self.signal.clone(),
+                    )
                     .await
             }
             .map_err(|error| error.into_provider_error())?;
-            if !(200..300).contains(&response.status) {
-                return Err(ProviderError::Failure(
-                    read_error_response(response)
-                        .await
-                        .map_err(|e| e.into_provider_error())?,
-                ));
+            let status = response.status;
+            if !(200..300).contains(&status) {
+                let message = read_error_response(response)
+                    .await
+                    .map_err(|e| e.into_provider_error())?;
+                return Err(OperationHttpError {
+                    status: Some(status),
+                    error: ProviderError::Failure(message),
+                });
             }
             let body = collect_body_limited(response.body, 32 * 1024 * 1024)
                 .await
                 .map_err(|e| e.into_provider_error())?;
             serde_json::from_str(&body)
-                .map_err(|e| ProviderError::Protocol(format!("invalid model response: {e}")))
+                .map_err(|e| ProviderError::Protocol(format!("invalid model response: {e}")).into())
         };
-        tokio::select! { biased; _ = self.signal.wait() => Err(ProviderError::Aborted), result = result => result }
+        tokio::select! {
+            biased;
+            _ = self.signal.wait() => Err(ProviderError::Aborted.into()),
+            result = result => result,
+        }
     }
 }
 
 pub(crate) async fn classify(
     model: ClassifierModelSpec,
     input: ClassifierContext,
+    options: ClassifierOptions,
     mut client: OperationClient<'_>,
 ) -> ClassifierResult {
     let mut output = ClassifierResult {
@@ -123,6 +166,7 @@ pub(crate) async fn classify(
         provider: model.provider.clone(),
         model: model.id.clone(),
         answers: Default::default(),
+        response_id: None,
         usage: None,
         stop_reason: ModelCallStopReason::Stop,
         error_message: None,
@@ -141,7 +185,19 @@ pub(crate) async fn classify(
             })
             .await;
         }
-        let (url, payload) = match model.api.as_str() {
+        if model.api == "pi-decision" {
+            let payload = pi_native::decision_payload(&model, &input, &options)?;
+            let response = client.post(format!("{base}/decision"), payload, true).await?;
+            // Billed usage and responseId survive answer validation errors.
+            output.response_id = response
+                .get("responseId")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned);
+            output.usage = pi_native::parse_pi_usage(response.get("usage"), &model.cost);
+            return pi_native::parse_decision_response(&response, &input);
+        }
+        let (url, payload, retry_override) = match model.api.as_str() {
             "typesafe-system-one" | "cloudflare-workers-ai-system-one" => {
                 let (payload, opt_in) = system_one::payload(&model, &input)?;
                 if opt_in
@@ -157,22 +213,55 @@ pub(crate) async fn classify(
                 } else {
                     "run"
                 };
-                (format!("{base}/{endpoint}"), payload)
+                (
+                    format!("{base}/{endpoint}"),
+                    payload,
+                    TransportRetryOverride::default(),
+                )
             }
             "openai-decisions" => (
                 format!("{base}/decisions"),
                 decisions::payload(model.id.as_str(), &input)?,
+                TransportRetryOverride {
+                    max_retries: None,
+                    no_retry_statuses: &[504],
+                },
             ),
             api => return Err(invalid(format!("unsupported classifier API: {api}"))),
         };
-        let response = client.post(url, payload, true).await?;
+        let response = client
+            .post_with_retry(url, payload, true, retry_override)
+            .await
+            .map_err(|err| {
+                if model.api == "openai-decisions" && err.status == Some(504) {
+                    ProviderError::Failure(
+                        "OpenAI Decisions API error (504): the request timed out at the gateway. Very large inputs (above roughly 600K tokens) currently exceed its time limit.".into(),
+                    )
+                } else {
+                    err.error
+                }
+            })?;
         let body = if model.api == "cloudflare-workers-ai-system-one" {
             system_one::cloudflare_output(&response)?
         } else {
             &response
         };
+        if model.api != "openai-decisions" {
+            output.response_id = body
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned);
+        }
         // Billed usage survives malformed answers, as it does in Pi.
-        output.usage = classifier_usage(body.get("usage"), &model.cost);
+        let mut usage = classifier_usage(body.get("usage"), &model.cost);
+        if let Some(usage_ref) = &mut usage
+            && model.api == "typesafe-system-one"
+            && is_openrouter_model(model.provider.as_str(), &base)
+        {
+            images::apply_openrouter_reported_cost(usage_ref, body.get("usage"), false);
+        }
+        output.usage = usage;
         if model.api == "openai-decisions" {
             decisions::answers(body, &input)
         } else {
@@ -197,6 +286,7 @@ pub(crate) async fn classify(
 pub(crate) async fn generate_images(
     model: ImageModelSpec,
     input: ImagesContext,
+    options: ImagesOptions,
     client: OperationClient<'_>,
 ) -> ImagesResult {
     let mut output = ImagesResult {
@@ -211,31 +301,76 @@ pub(crate) async fn generate_images(
         timestamp_ms: now_ms(),
     };
     let call = async {
-        if model.api != "openrouter-images" {
-            return Err(invalid(format!("unsupported image API: {}", model.api)));
+        let base = client.base_url(
+            model
+                .base_url
+                .as_deref()
+                .ok_or_else(|| invalid("image model requires baseUrl"))?,
+        )?;
+        match model.api.as_str() {
+            "openrouter-chat-images" => {
+                // Image generation is billed per completed image, so default to no automatic retries.
+                let no_retry = TransportRetryOverride {
+                    max_retries: Some(0),
+                    no_retry_statuses: &[],
+                };
+                let response = client
+                    .post_with_retry(
+                        format!("{base}/chat/completions"),
+                        images::chat_payload(&model, &input, &options),
+                        true,
+                        no_retry,
+                    )
+                    .await
+                    .map_err(|err| err.error)?;
+                let parsed = images::parse_chat_response(&response, &model.cost);
+                output.response_id = parsed.response_id;
+                output.usage = parsed.usage;
+                if let Some(error_message) = parsed.error_message {
+                    output.stop_reason = ModelCallStopReason::Error;
+                    output.error_message = Some(error_message);
+                } else {
+                    output.output = parsed.output;
+                }
+            }
+            "openrouter-images" => {
+                let payload = images::endpoint_payload(&model, &input, &options)?;
+                let no_retry = TransportRetryOverride {
+                    max_retries: Some(0),
+                    no_retry_statuses: &[],
+                };
+                let response = client
+                    .post_with_retry(format!("{base}/images"), payload, true, no_retry)
+                    .await
+                    .map_err(|err| err.error)?;
+                let parsed = images::parse_endpoint_response(&response, &model.cost);
+                output.response_id = parsed.response_id;
+                output.usage = parsed.usage;
+                if let Some(error_message) = parsed.error_message {
+                    output.stop_reason = ModelCallStopReason::Error;
+                    output.error_message = Some(error_message);
+                } else {
+                    output.output = parsed.output;
+                }
+            }
+            "pi-image" => {
+                let payload = pi_native::image_payload(&model, &input, &options)?;
+                let response = client.post(format!("{base}/image"), payload, true).await?;
+                output.response_id = response
+                    .get("responseId")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned);
+                output.usage = pi_native::parse_pi_usage(response.get("usage"), &model.cost);
+                output.output = pi_native::parse_image_response(&response)?;
+            }
+            api => return Err(invalid(format!("unsupported image API: {api}"))),
         }
-        let base = model
-            .base_url
-            .as_deref()
-            .ok_or_else(|| invalid("image model requires baseUrl"))?
-            .trim_end_matches('/');
-        let response = client
-            .post(
-                format!("{base}/chat/completions"),
-                images::payload(&model, &input),
-                true,
-            )
-            .await?;
-        output.response_id = response
-            .get("id")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        output.usage = images::usage(response.get("usage"), &model.cost);
-        output.output = images::content(&response);
         Ok::<_, ProviderError>(())
     }
     .await;
     if let Err(error) = call {
+        output.output.clear();
         output.stop_reason = if client.signal.is_aborted() {
             ModelCallStopReason::Aborted
         } else {
@@ -246,24 +381,41 @@ pub(crate) async fn generate_images(
     output
 }
 
+fn is_openrouter_model(provider: &str, base_url: &str) -> bool {
+    provider == "openrouter" || base_url.contains("openrouter.ai")
+}
+
 fn classifier_usage(value: Option<&Value>, cost: &ModelCost) -> Option<Usage> {
     let value = value?.as_object()?;
     if !value.contains_key("input_tokens") && !value.contains_key("output_tokens") {
         return None;
     }
-    let input = count(value.get("input_tokens"));
+    let total_input = count(value.get("input_tokens"));
     let output = count(value.get("output_tokens"));
+    let details = value.get("input_tokens_details");
+    let cache_read = count(details.and_then(|d| d.get("cached_tokens"))).min(total_input);
+    let cache_write =
+        count(details.and_then(|d| d.get("cache_write_tokens"))).min(total_input - cache_read);
+    let input = total_input - cache_read - cache_write;
     let mut usage = Usage {
         input,
         output,
-        total_tokens: input.saturating_add(output),
+        cache_read,
+        cache_write,
+        total_tokens: total_input.saturating_add(output),
         ..Usage::default()
     };
     usage.cost = cost.calculate(&usage);
     Some(usage)
 }
 fn count(value: Option<&Value>) -> u64 {
-    value.and_then(Value::as_u64).unwrap_or(0)
+    if let Some(n) = value.and_then(Value::as_u64) {
+        return n;
+    }
+    value
+        .and_then(Value::as_f64)
+        .filter(|n| n.is_finite() && *n > 0.0)
+        .map_or(0, |n| n as u64)
 }
 fn invalid(message: impl Into<String>) -> ProviderError {
     ProviderError::Protocol(message.into())

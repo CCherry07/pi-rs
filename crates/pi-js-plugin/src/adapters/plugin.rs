@@ -693,13 +693,13 @@ impl Plugin for JsPlugin {
 
     fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
         for tool in &self.tools {
-            context.register_tool_with_discovery(
+            context.register_tool_with_discovery_override(
                 tool.clone(),
                 pi_plugin::ToolDiscovery {
                     namespace: tool.namespace.clone(),
                     ..Default::default()
                 },
-            )?;
+            );
         }
         for command in &self.commands {
             context.register_command(Arc::clone(command))?;

@@ -11,12 +11,16 @@ ROOT = Path(__file__).resolve().parents[1]
 LEGACY = ROOT / "legacy/pi"
 SOURCE = LEGACY / "packages/ai/src/providers/data"
 TARGET = ROOT / "plugins/providers/pi-plugin-models/src/data/specialized.json"
-ORACLE_HEAD = "2126569de40d5595dd3f41f7af126001f04c1de0"
+ORACLE_HEAD = "800bd82733d8ef7bbface0d9dc687b9bb857af19"
 PROVIDER_NAMES = {
+    "baseten": "Baseten",
     "cloudflare-workers-ai": "Cloudflare Workers AI",
+    "github-copilot": "GitHub Copilot",
     "openai": "OpenAI",
     "opencode": "OpenCode Zen",
+    "opencode-go": "OpenCode Go",
     "openrouter": "OpenRouter",
+    "radius": "Radius",
     "typesafe": "TypeSafe",
     "vercel-ai-gateway": "Vercel AI Gateway",
 }
@@ -36,7 +40,9 @@ SUPPORTED_FIELDS = {
     "headers",
     "compat",
 }
-SOURCE_ONLY_FIELDS = {"provider"}
+SOURCE_ONLY_FIELDS = {"provider", "enabled", "lab", "providers"}
+SUPPORTED_COST_FIELDS = {"input", "output", "cacheRead", "cacheWrite", "imageOutput", "tiers"}
+SOURCE_ONLY_COST_FIELDS = {"perImage"}
 
 
 def git_output(*args: str) -> str:
@@ -91,7 +97,19 @@ def generate() -> dict[str, object]:
                         f"{path.relative_to(ROOT)} model {source.get('id')!r} has provider "
                         f"{source.get('provider')!r}, expected {provider!r}"
                     )
-                models.append({key: value for key, value in source.items() if key in SUPPORTED_FIELDS})
+                projected = {key: value for key, value in source.items() if key in SUPPORTED_FIELDS}
+                cost = projected.get("cost")
+                if isinstance(cost, dict):
+                    unknown_cost = set(cost) - SUPPORTED_COST_FIELDS - SOURCE_ONLY_COST_FIELDS
+                    if unknown_cost:
+                        raise RuntimeError(
+                            f"{path.relative_to(ROOT)} model {source.get('id')!r} cost has unsupported fields: "
+                            + ", ".join(sorted(unknown_cost))
+                        )
+                    projected["cost"] = {
+                        key: value for key, value in cost.items() if key in SUPPORTED_COST_FIELDS
+                    }
+                models.append(projected)
         if models:
             name = PROVIDER_NAMES.get(provider)
             if name is None:

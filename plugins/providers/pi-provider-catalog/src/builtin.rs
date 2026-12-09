@@ -33,7 +33,9 @@ pub struct BuiltinProviderSet {
     pub(super) stored_credentials: BTreeMap<String, StoredCredential>,
     pub(super) openrouter_catalog: Vec<pi_core::ModelSpec>,
     pub(super) radius_catalogs: BTreeMap<String, (String, String, Vec<pi_core::ModelSpec>)>,
+    pub(super) radius_dynamic_all: BTreeMap<String, Option<Vec<pi_core::AnyModelSpec>>>,
     pub(super) refreshed_radius: BTreeMap<String, Vec<pi_core::ModelSpec>>,
+    pub(super) refreshed_radius_all: BTreeMap<String, Vec<pi_core::AnyModelSpec>>,
     pub(super) models_snapshot: Option<pi_plugin_models::ModelsPlugin>,
     provider_config: OpenAiCompatibleConfig,
     stored_copilot: Option<(String, GitHubCopilotStoredMetadata)>,
@@ -111,6 +113,21 @@ impl BuiltinProviderSet {
         for message in providers.refresh_radius_catalogs(config).await {
             diagnostics.push(make_diagnostic(message));
         }
+        if !providers.refreshed_radius_all.is_empty() {
+            let mut refreshed_options = providers.model_options(config);
+            if let Some(dynamic) = dynamic {
+                for (id, value) in dynamic.provider_configs() {
+                    refreshed_options = refreshed_options.extension_provider_config(id, value);
+                }
+            }
+            providers.models_snapshot = Some(
+                pi_plugin_models::ModelsPlugin::load_with_transport(
+                    refreshed_options,
+                    providers.transport.clone(),
+                )
+                .map_err(|error| RuntimeError::Build(error.to_string()))?,
+            );
+        }
         Ok((providers, diagnostics))
     }
 
@@ -165,14 +182,17 @@ impl BuiltinProviderSet {
                 .map(CodexCredentials::from_access_token)
                 .unwrap_or_else(|| config.codex_credentials.clone())
         });
-        let radius_catalogs = initial_radius_catalogs(config, &stored_credentials);
+        let (radius_catalogs, radius_dynamic_all) =
+            initial_radius_catalogs(config, &stored_credentials);
 
         Ok(Self {
             transport,
             codex_transport_options,
             openrouter_catalog: pi_plugin_openrouter::openrouter_models(),
             radius_catalogs,
+            radius_dynamic_all,
             refreshed_radius: BTreeMap::new(),
+            refreshed_radius_all: BTreeMap::new(),
             models_snapshot: None,
             stored_credentials,
             provider_config,
@@ -192,6 +212,11 @@ impl BuiltinProviderSet {
     /// Disk-backed hosts can persist these into `models-store.json`.
     pub fn refreshed_radius_models(&self) -> &BTreeMap<String, Vec<pi_core::ModelSpec>> {
         &self.refreshed_radius
+    }
+
+    /// Returns complete typed Radius catalogs (chat, classifier, and image) refreshed over HTTP.
+    pub fn refreshed_radius_all_models(&self) -> &BTreeMap<String, Vec<pi_core::AnyModelSpec>> {
+        &self.refreshed_radius_all
     }
 
     /// Builds `ModelsPluginOptions` from caller-supplied documents and programmatic configs.
@@ -221,6 +246,39 @@ impl BuiltinProviderSet {
                     None,
                 )
             });
+        for (id, (name, gateway, _)) in &self.radius_catalogs {
+            let dynamic = self.radius_dynamic_all.get(id).and_then(Option::as_ref);
+            let is_default_gateway =
+                pi_plugin_gateways::radius::normalize_radius_gateway_url(gateway)
+                    == pi_plugin_gateways::radius::DEFAULT_RADIUS_GATEWAY;
+            match dynamic {
+                Some(all) => {
+                    let specialized = all
+                        .iter()
+                        .filter(|m| m.model_type() != pi_core::ModelType::Chat)
+                        .filter_map(|m| {
+                            let mut val = serde_json::to_value(m).ok()?;
+                            if let Some(obj) = val.as_object_mut() {
+                                obj.remove("provider");
+                            }
+                            Some(val)
+                        })
+                        .collect::<Vec<_>>();
+                    if specialized.is_empty() {
+                        options = options.without_base_provider_config(id.as_str());
+                    } else {
+                        options = options.base_provider_config(
+                            id.as_str(),
+                            serde_json::json!({ "name": name, "models": specialized }),
+                        );
+                    }
+                }
+                None if !is_default_gateway => {
+                    options = options.without_base_provider_config(id.as_str());
+                }
+                None => {}
+            }
+        }
         for (id, value) in &config.provider_model_configs {
             options = options.extension_provider_config(id.clone(), value.clone());
         }
@@ -231,21 +289,35 @@ impl BuiltinProviderSet {
             radius_gateways,
             default_radius_gateway,
         ));
-        let mut environments = BTreeMap::from([
-            ("openai".to_owned(), vec!["OPENAI_API_KEY"]),
-            ("openrouter".to_owned(), vec!["OPENROUTER_API_KEY"]),
-            ("github-copilot".to_owned(), vec!["COPILOT_GITHUB_TOKEN"]),
-            ("typesafe".to_owned(), vec!["TYPESAFE_API_KEY"]),
-            ("radius".to_owned(), vec!["RADIUS_API_KEY"]),
+        let mut environments: BTreeMap<String, Vec<String>> = BTreeMap::from([
+            ("openai".to_owned(), vec!["OPENAI_API_KEY".to_owned()]),
+            (
+                "openrouter".to_owned(),
+                vec!["OPENROUTER_API_KEY".to_owned()],
+            ),
+            (
+                "github-copilot".to_owned(),
+                vec!["COPILOT_GITHUB_TOKEN".to_owned()],
+            ),
+            ("typesafe".to_owned(), vec!["TYPESAFE_API_KEY".to_owned()]),
+            ("radius".to_owned(), vec!["RADIUS_API_KEY".to_owned()]),
             (
                 "cloudflare-workers-ai".to_owned(),
-                vec!["CLOUDFLARE_API_KEY", "CLOUDFLARE_API_TOKEN"],
+                vec![
+                    "CLOUDFLARE_API_KEY".to_owned(),
+                    "CLOUDFLARE_API_TOKEN".to_owned(),
+                ],
             ),
         ]);
+        for gateway_def in pi_plugin_gateways::gateway_definitions() {
+            environments
+                .entry(gateway_def.id.clone())
+                .or_insert_with(|| gateway_def.environment.clone());
+        }
         for id in self.radius_catalogs.keys() {
             environments
                 .entry(id.clone())
-                .or_insert_with(|| vec!["RADIUS_API_KEY"]);
+                .or_insert_with(|| vec!["RADIUS_API_KEY".to_owned()]);
         }
         for id in self.stored_credentials.keys() {
             environments.entry(id.clone()).or_default();
@@ -258,11 +330,11 @@ impl BuiltinProviderSet {
             let available = explicit.as_ref().is_some_and(|key| !key.trim().is_empty())
                 || variables.iter().any(|key| config.lookup_env(key).is_some())
                 || self.stored_credentials.get(&id).is_some_and(|credential| {
-                    !credential.is_oauth() && credential.secret().is_some()
+                    (!credential.is_oauth() || id != "openai") && credential.secret().is_some()
                 });
             let environment = variables
                 .into_iter()
-                .map(|key| (key.to_owned(), CredentialKind::ApiKey))
+                .map(|key| (key, CredentialKind::ApiKey))
                 .collect();
             options = options.credential_source(
                 id.clone(),
@@ -909,11 +981,17 @@ fn register_gateway_and_cloud_providers<S: ProviderPluginSink>(
     })
 }
 
+type InitialRadiusCatalogs = (
+    BTreeMap<String, (String, String, Vec<pi_core::ModelSpec>)>,
+    BTreeMap<String, Option<Vec<pi_core::AnyModelSpec>>>,
+);
+
 fn initial_radius_catalogs(
     config: &ProviderCatalogConfig,
     stored_credentials: &BTreeMap<String, StoredCredential>,
-) -> BTreeMap<String, (String, String, Vec<pi_core::ModelSpec>)> {
+) -> InitialRadiusCatalogs {
     let mut catalogs = BTreeMap::new();
+    let mut dynamic_all = BTreeMap::new();
     let default_gateway = config
         .lookup_env(pi_plugin_gateways::radius::ENV_RADIUS_GATEWAY)
         .map_or_else(
@@ -927,10 +1005,16 @@ fn initial_radius_catalogs(
         config.radius_cached_models.get("radius").cloned(),
         default_legacy.as_ref(),
     );
+    let default_all = pi_plugin_gateways::radius::resolve_radius_dynamic_all_models(
+        "radius",
+        config.radius_cached_all_models.get("radius").cloned(),
+        default_legacy.as_ref(),
+    );
     catalogs.insert(
         "radius".to_owned(),
         ("Radius".to_owned(), default_gateway, default_models),
     );
+    dynamic_all.insert("radius".to_owned(), default_all);
     let mut model_options = pi_plugin_models::ModelsPluginOptions::programmatic();
     if let Some((label, content)) = &config.models_document {
         model_options = model_options.with_models_document(label, content);
@@ -948,10 +1032,16 @@ fn initial_radius_catalogs(
                 config.radius_cached_models.get(id.as_str()).cloned(),
                 legacy.as_ref(),
             );
+            let initial_all = pi_plugin_gateways::radius::resolve_radius_dynamic_all_models(
+                id.as_str(),
+                config.radius_cached_all_models.get(id.as_str()).cloned(),
+                legacy.as_ref(),
+            );
             catalogs.insert(id.to_string(), (name, gateway, initial));
+            dynamic_all.insert(id.to_string(), initial_all);
         }
     }
-    catalogs
+    (catalogs, dynamic_all)
 }
 
 fn is_dedicated_builtin_provider(

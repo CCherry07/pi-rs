@@ -1,7 +1,8 @@
 //! Non-chat model operations capture one immutable generation and never enter the chat loop.
 use pi_core::{
-    AbortSignal, AnyModelSpec, ClassifierContext, ClassifierResult, ImagesContext, ImagesResult,
-    ModelCallStopReason, ModelId, ModelInput, ModelType, ProviderId,
+    AbortSignal, AnyModelSpec, ClassifierContext, ClassifierOptions, ClassifierResult,
+    ImagesContext, ImagesOptions, ImagesResult, ModelCallStopReason, ModelId, ModelInput,
+    ModelType, ProviderId,
 };
 use pi_plugin::{ProviderCallContext, ProviderError};
 
@@ -65,6 +66,7 @@ impl PiRuntime {
         provider: ProviderId,
         model_id: ModelId,
         request: ClassifierContext,
+        options: ClassifierOptions,
         signal: AbortSignal,
     ) -> Result<ClassifierResult, RuntimeError> {
         request.validate().map_err(RuntimeError::Input)?;
@@ -100,7 +102,7 @@ impl PiRuntime {
         let result = tokio::select! {
             biased;
             () = signal.wait() => Err(ProviderError::Aborted),
-            result = implementation.classify(model.clone(), request, context, signal.clone()) => result,
+            result = implementation.classify(model.clone(), request, options, context, signal.clone()) => result,
         };
         Ok(result.unwrap_or_else(|error| {
             let reason = if matches!(error, ProviderError::Aborted) {
@@ -117,6 +119,7 @@ impl PiRuntime {
         provider: ProviderId,
         model_id: ModelId,
         request: ImagesContext,
+        options: ImagesOptions,
         signal: AbortSignal,
     ) -> Result<ImagesResult, RuntimeError> {
         request.validate().map_err(RuntimeError::Input)?;
@@ -157,7 +160,7 @@ impl PiRuntime {
         let result = tokio::select! {
             biased;
             () = signal.wait() => Err(ProviderError::Aborted),
-            result = implementation.generate_images(model.clone(), request, context, signal.clone()) => result,
+            result = implementation.generate_images(model.clone(), request, options, context, signal.clone()) => result,
         };
         Ok(result.unwrap_or_else(|error| {
             let reason = if matches!(error, ProviderError::Aborted) {

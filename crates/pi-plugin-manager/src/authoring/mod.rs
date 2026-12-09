@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 pub const SOURCE_REVISION: &str = env!("PI_PLUGIN_SOURCE_REVISION");
 pub const RUST_VERSION: &str = env!("PI_PLUGIN_RUST_VERSION");
 pub const RELEASE_FILE: &str = "pi-plugin-release.json";
-pub const SOURCE_REPOSITORY: &str = "https://github.com/CCherry07/pi-rs.git";
+pub const SOURCE_REPOSITORY: &str = "https://github.com/pi-rs-community/pi-rs.git";
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

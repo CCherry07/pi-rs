@@ -63,11 +63,21 @@ pub(crate) fn load_provider_catalog_config(
         }
     }
 
-    catalog.with_radius_cached_models(load_radius_models_cache(&config.agent_dir))
+    catalog.with_radius_cached_all_models(load_radius_models_cache(&config.agent_dir))
 }
 
 /// Persists any live-refreshed Radius catalogs back into `<agent_dir>/models-store.json`.
 pub(crate) fn persist_refreshed_catalog_caches(agent_dir: &Path, builtins: &BuiltinProviderSet) {
+    if !builtins.refreshed_radius_all_models().is_empty() {
+        for (provider_id, models) in builtins.refreshed_radius_all_models() {
+            let _ = pi_plugin_gateways::radius::write_models_store_all_models(
+                agent_dir,
+                provider_id,
+                models,
+            );
+        }
+        return;
+    }
     for (provider_id, models) in builtins.refreshed_radius_models() {
         let _ = pi_plugin_gateways::radius::write_models_store_chat_models(
             agent_dir,
@@ -95,11 +105,11 @@ pub(crate) fn configured_radius_gateways_on_disk(agent_dir: &Path) -> BTreeMap<S
     gateways
 }
 
-fn load_radius_models_cache(agent_dir: &Path) -> BTreeMap<String, Vec<pi_core::ModelSpec>> {
+fn load_radius_models_cache(agent_dir: &Path) -> BTreeMap<String, Vec<pi_core::AnyModelSpec>> {
     let mut cached = BTreeMap::new();
     for id in configured_radius_gateways_on_disk(agent_dir).into_keys() {
         if let Some(models) =
-            pi_plugin_gateways::radius::read_models_store_chat_models(agent_dir, &id)
+            pi_plugin_gateways::radius::read_models_store_all_models(agent_dir, &id)
         {
             cached.insert(id, models);
         }

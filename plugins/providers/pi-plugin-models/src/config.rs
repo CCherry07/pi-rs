@@ -1343,7 +1343,10 @@ fn normalize_api(provider: &str, model: Option<&str>, api: &str) -> Result<Strin
         | "cloudflare-workers-ai-system-one"
         | "openai-decisions"
         | "llama-cpp-classify"
-        | "openrouter-images" => api,
+        | "pi-decision"
+        | "openrouter-images"
+        | "openrouter-chat-images"
+        | "pi-image" => api,
         other => {
             let target = model.map_or_else(
                 || format!("provider {provider}"),
@@ -1934,8 +1937,9 @@ fn validate_model(model: &PreparedModel) -> Result<(), String> {
         "typesafe-system-one"
         | "cloudflare-workers-ai-system-one"
         | "openai-decisions"
-        | "llama-cpp-classify" => ModelType::Classifier,
-        "openrouter-images" => ModelType::Image,
+        | "llama-cpp-classify"
+        | "pi-decision" => ModelType::Classifier,
+        "openrouter-images" | "openrouter-chat-images" | "pi-image" => ModelType::Image,
         _ => ModelType::Chat,
     };
     if model.kind != kind {

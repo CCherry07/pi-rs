@@ -31,8 +31,14 @@ impl BuiltinProviderSet {
                 config.radius_cached_models.get(id.as_str()).cloned(),
                 legacy.as_ref(),
             );
+            let initial_all = pi_plugin_gateways::radius::resolve_radius_dynamic_all_models(
+                id.as_str(),
+                config.radius_cached_all_models.get(id.as_str()).cloned(),
+                legacy.as_ref(),
+            );
             self.radius_catalogs
                 .insert(id.to_string(), (name, gateway, initial));
+            self.radius_dynamic_all.insert(id.to_string(), initial_all);
         }
 
         let radius_gateways = self.radius_gateway_map();
@@ -49,10 +55,17 @@ impl BuiltinProviderSet {
             .radius_catalogs
             .iter()
             .map(|(id, (name, gateway, fallback))| {
-                (id.clone(), name.clone(), gateway.clone(), fallback.clone())
+                let fallback_all = self.radius_dynamic_all.get(id).cloned().flatten();
+                (
+                    id.clone(),
+                    name.clone(),
+                    gateway.clone(),
+                    fallback.clone(),
+                    fallback_all,
+                )
             })
             .collect::<Vec<_>>();
-        for (id, name, gateway, fallback) in entries {
+        for (id, name, gateway, fallback, fallback_all) in entries {
             let route = match models
                 .catalog_request_config(&pi_core::ProviderId::new(&id), &signal)
                 .await
@@ -82,22 +95,39 @@ impl BuiltinProviderSet {
                     }
                 },
             };
-            match pi_plugin_gateways::radius::fetch_radius_catalog_models(
+            match pi_plugin_gateways::radius::fetch_radius_catalog_all_models(
                 &id,
                 &gateway,
                 key.as_deref(),
                 &route.headers,
                 config.http_proxy.as_deref(),
                 offline,
-                fallback,
+                fallback_all,
             )
             .await
             {
-                Ok((models, did_refresh)) => {
-                    if did_refresh {
-                        self.refreshed_radius.insert(id.clone(), models.clone());
-                    }
-                    self.radius_catalogs.insert(id, (name, gateway, models));
+                Ok((Some(all_models), true)) => {
+                    let chat_models: Vec<pi_core::ModelSpec> = all_models
+                        .iter()
+                        .filter_map(|m| match m {
+                            pi_core::AnyModelSpec::Chat(chat) => Some(chat.clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    self.refreshed_radius
+                        .insert(id.clone(), chat_models.clone());
+                    self.refreshed_radius_all
+                        .insert(id.clone(), all_models.clone());
+                    self.radius_dynamic_all.insert(id.clone(), Some(all_models));
+                    self.radius_catalogs
+                        .insert(id, (name, gateway, chat_models));
+                }
+                Ok((fallback_all, false)) => {
+                    self.radius_dynamic_all.insert(id.clone(), fallback_all);
+                    self.radius_catalogs.insert(id, (name, gateway, fallback));
+                }
+                Ok((None, true)) => {
+                    self.radius_catalogs.insert(id, (name, gateway, fallback));
                 }
                 Err(error) => warnings.push(error),
             }

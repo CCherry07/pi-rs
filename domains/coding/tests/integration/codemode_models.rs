@@ -171,6 +171,47 @@ async fn images_response(
     .into_response()
 }
 
+async fn endpoint_images_response(
+    axum::extract::State(state): axum::extract::State<Arc<ServerState>>,
+    headers: HeaderMap,
+    axum::Json(request): axum::Json<Value>,
+) -> axum::response::Response {
+    state.requests.lock().unwrap().push(ModelRequest {
+        path: "images-endpoint",
+        body: request,
+        headers,
+    });
+    state.changed.notify_waiters();
+    axum::Json(json!({
+        "data": [{ "b64_json": TINY_PNG, "media_type": "image/png" }],
+        "usage": { "prompt_tokens": 50, "completion_tokens": 100, "cost": 0.04 }
+    }))
+    .into_response()
+}
+
+async fn pi_decision_response(
+    axum::extract::State(state): axum::extract::State<Arc<ServerState>>,
+    headers: HeaderMap,
+    axum::Json(request): axum::Json<Value>,
+) -> axum::response::Response {
+    state.requests.lock().unwrap().push(ModelRequest {
+        path: "pi-decision",
+        body: request,
+        headers,
+    });
+    state.changed.notify_waiters();
+    axum::Json(json!({
+        "responseId": "rad-resp-1",
+        "answers": {
+            "approved": { "type": "bool", "probability": 0.95 },
+            "kind": { "type": "choice", "choice": "good", "probabilities": { "good": 0.95, "bad": 0.05 }, "confidence": 0.95 },
+            "urgency": { "type": "score", "score": 1, "confidence": 0.9 }
+        },
+        "usage": { "input": 40, "output": 10, "cost": { "total": 0.001, "totalFromProvider": true } }
+    }))
+    .into_response()
+}
+
 struct Fixture {
     directory: tempfile::TempDir,
     base: String,
@@ -196,6 +237,14 @@ impl Fixture {
             .route(
                 "/images/chat/completions",
                 axum::routing::post(images_response),
+            )
+            .route(
+                "/images/images",
+                axum::routing::post(endpoint_images_response),
+            )
+            .route(
+                "/native/decision",
+                axum::routing::post(pi_decision_response),
             )
             .with_state(Arc::clone(&state));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -322,7 +371,7 @@ async fn stock_typed_catalogs_use_stored_credentials_without_replacing_chat_mode
             availableTypesafe: (await models.getAvailableOfType("classifier", "typesafe")).map(m => m.id),
             availableOpenai: (await models.getAvailableOfType("classifier", "openai")).map(m => m.id),
             headers: "headers" in model, apiKey: "apiKey" in model,
-            chatOnly: chats.every(m => m.type === "chat" && !["typesafe-system-one", "openai-decisions", "openrouter-images"].includes(m.api)),
+            chatOnly: chats.every(m => m.type === "chat" && !["typesafe-system-one", "openai-decisions", "openrouter-images", "openrouter-chat-images", "pi-decision", "pi-image"].includes(m.api)),
             typesafeChats: chats.filter(m => m.provider === "typesafe").length,
             openaiChats: chats.some(m => m.provider === "openai"),
             openrouterChats: chats.some(m => m.provider === "openrouter"),
@@ -347,9 +396,11 @@ async fn stock_typed_catalogs_use_stored_credentials_without_replacing_chat_mode
         assert!(classifiers.contains(&json!([id, "typesafe-system-one"])));
     }
     let images = value["images"].as_array().unwrap();
-    for id in ["google/gemini-3.1-flash-image", "openai/gpt-image-2"] {
-        assert!(images.contains(&json!([id, "openrouter-images"])));
-    }
+    assert!(images.contains(&json!([
+        "google/gemini-3.1-flash-image",
+        "openrouter-chat-images"
+    ])));
+    assert!(images.contains(&json!(["openai/gpt-image-2", "openrouter-images"])));
     assert_eq!(value["headers"], false);
     assert_eq!(value["apiKey"], false);
     assert_eq!(value["chatOnly"], true);
@@ -450,20 +501,26 @@ async fn availability_rereads_credentials_without_reloading_or_refreshing_oauth(
 
 #[tokio::test]
 async fn copilot_availability_updates_filters_without_removing_registered_models() {
-    let credentials = |ids: Value| {
+    let credentials = |ids: Value, classifier_ids: Value| {
         json!({"github-copilot": {
             "type":"oauth","access":"test-only-copilot","refresh":"must-not-refresh", "expires":0,
-            "availableModelIds":ids
+            "availableModelIds":ids,
+            "availableClassifierModelIds":classifier_ids
         }})
     };
     let fixture = Fixture::configured(
         |base| model_config(base, "judge"),
-        Some(credentials(json!(["gemini-3.8-flash"]))),
+        Some(credentials(
+            json!(["gemini-3.8-flash"]),
+            json!(["gpt-6-luna-decisions"]),
+        )),
     )
     .await;
     let code = r#"return {
         registered: (await models.getModelsOfType('chat','github-copilot')).map(m => m.id),
-        available: (await models.getAvailableOfType('chat','github-copilot')).map(m => m.id)
+        available: (await models.getAvailableOfType('chat','github-copilot')).map(m => m.id),
+        registeredClassifiers: (await models.getModelsOfType('classifier','github-copilot')).map(m => m.id),
+        availableClassifiers: (await models.getAvailableOfType('classifier','github-copilot')).map(m => m.id)
     };"#;
     let first = returned(&fixture.run(code).await);
     let registered: std::collections::BTreeSet<_> = first["registered"]
@@ -479,18 +536,39 @@ async fn copilot_availability_updates_filters_without_removing_registered_models
     assert_eq!(registered, expected);
     assert!(registered.contains("gpt-5.6-sol")); // Registered but denied by this account.
     assert_eq!(first["available"], json!(["gemini-3.8-flash"]));
+    assert_eq!(
+        first["registeredClassifiers"],
+        json!(["gpt-6-luna-decisions", "microsoft-decision-1"])
+    );
+    assert_eq!(
+        first["availableClassifiers"],
+        json!(["gpt-6-luna-decisions"])
+    );
     let path = fixture.directory.path().join("agent/auth.json");
-    fs::write(&path, credentials(json!([])).to_string()).unwrap();
+    fs::write(&path, credentials(json!([]), json!([])).to_string()).unwrap();
     let second = returned(&fixture.run(code).await);
     assert_eq!(second["registered"], first["registered"]);
     assert_eq!(second["available"], json!([]));
-    fs::write(&path, credentials(json!(null)).to_string()).unwrap();
+    assert_eq!(second["availableClassifiers"], json!([]));
+    fs::write(&path, credentials(json!(null), json!(null)).to_string()).unwrap();
     let third = returned(&fixture.run(code).await);
     assert_eq!(third["available"], third["registered"]);
-    fs::write(&path, credentials(json!(["gpt-5.6-sol"])).to_string()).unwrap();
+    assert_eq!(
+        third["availableClassifiers"],
+        third["registeredClassifiers"]
+    );
+    fs::write(
+        &path,
+        credentials(json!(["gpt-5.6-sol"]), json!(["microsoft-decision-1"])).to_string(),
+    )
+    .unwrap();
     let rotated = returned(&fixture.run(code).await);
     assert_eq!(rotated["registered"], first["registered"]);
     assert_eq!(rotated["available"], json!(["gpt-5.6-sol"]));
+    assert_eq!(
+        rotated["availableClassifiers"],
+        json!(["microsoft-decision-1"])
+    );
     fixture.session.reload().await.unwrap();
     assert_eq!(returned(&fixture.run(code).await), rotated);
     assert!(!path.with_extension("json.lock").exists());
@@ -506,9 +584,14 @@ fn model_config(base: &str, classifier_id: &str) -> Value {
             "headers":{"X-Provider-Route":"registered"},
             "models":[{"type":"classifier","id":classifier_id,"input":["text","image"],"contextWindow":100000,
                 "headers":{"X-Model-Route":"registered"},"cost":{"input":1,"output":2,"cacheRead":0,"cacheWrite":0}}]},
-        "painter":{"baseUrl":format!("{base}/images"),"api":"openrouter-images","apiKey":"image-fixture",
+        "painter":{"baseUrl":format!("{base}/images"),"api":"openrouter-chat-images","apiKey":"image-fixture",
             "models":[{"type":"image","id":"painter","input":["text","image"],"output":["image","text"],
                 "cost":{"input":1,"output":2,"cacheRead":0,"cacheWrite":0}}]},
+        "endpoint-painter":{"baseUrl":format!("{base}/images"),"api":"openrouter-images","apiKey":"image-fixture",
+            "models":[{"type":"image","id":"flux","input":["text","image"],"output":["image"],
+                "cost":{"input":1,"output":2,"cacheRead":0,"cacheWrite":0}}]},
+        "native-scorer":{"baseUrl":format!("{base}/native"),"api":"pi-decision","apiKey":"native-fixture",
+            "models":[{"type":"classifier","id":"rad-judge","input":["text"],"contextWindow":64000}]},
         "unavailable":{"baseUrl":format!("{base}/classifier"),"api":"typesafe-system-one",
             "models":[{"type":"classifier","id":"locked","input":["text"],"contextWindow":100000}]}
     }})
@@ -920,5 +1003,49 @@ async fn reload_refreshes_typed_models_without_changing_the_chat_selection() {
             .iter()
             .all(|request| request["model"] == "test")
     );
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn endpoint_images_options_and_session_id_forward_end_to_end() {
+    let fixture = Fixture::new().await;
+    let session_id = fixture.session.id().to_string();
+    let code = format!(
+        r#"
+        const tools = {{ localShadow: true }};
+        const imgModel = await models.getModelOfType("image", "endpoint-painter", "flux");
+        const decModel = await models.getModelOfType("classifier", "native-scorer", "rad-judge");
+        const imgRes = await models.generateImages(
+            imgModel,
+            {{ input: [{{ type: "text", text: "snowy mountain" }}] }},
+            {{ aspectRatio: " 16:9 ", size: " 2K " }}
+        );
+        for (const block of imgRes.output) if (block.type === "image") image(block);
+        const decRes = await models.classify(decModel, {{ state: {{ ok: tools.localShadow }}, questions: {QUESTIONS} }});
+        return {{
+            imgStop: imgRes.stopReason,
+            imgCost: imgRes.usage.cost.total,
+            decStop: decRes.stopReason,
+            decRespId: decRes.responseId
+        }};
+    "#
+    );
+    let result = fixture.run(&code).await;
+    let value = returned(&result);
+    assert_eq!(value["imgStop"], "stop");
+    assert_cost(value["imgCost"].as_f64().unwrap(), 0.04);
+    assert_eq!(value["decStop"], "stop");
+    assert_eq!(value["decRespId"], "rad-resp-1");
+    {
+        let requests = fixture.state.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].path, "images-endpoint");
+        assert_eq!(requests[0].body["aspect_ratio"], "16:9");
+        assert_eq!(requests[0].body["resolution"], "2K");
+        assert_eq!(requests[0].body["response_format"], "b64_json");
+        assert_eq!(requests[1].path, "pi-decision");
+        assert_eq!(requests[1].body["options"]["sessionId"], session_id);
+        assert_eq!(requests[1].body["context"]["state"]["ok"], true);
+    }
     fixture.shutdown().await;
 }

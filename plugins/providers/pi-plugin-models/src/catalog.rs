@@ -16,8 +16,8 @@ mod tests {
     use super::*;
     use async_trait::async_trait;
     use pi_core::{
-        AbortHandle, AnyModelSpec, ClassifierContext, ContentBlock, ImagesContext, ModelSpec,
-        ModelType, PluginId, TextContent,
+        AbortHandle, AnyModelSpec, ClassifierContext, ClassifierOptions, ContentBlock,
+        ImagesContext, ImagesOptions, ModelSpec, ModelType, PluginId, TextContent,
     };
     use pi_plugin::{
         Provider, ProviderCallContext, ProviderPlugin, ProviderRegisterContext, RegistriesBuilder,
@@ -65,9 +65,9 @@ mod tests {
         assert_eq!(runtime.models(), before.model_runtime().models());
         assert_eq!(
             runtime.models_of_type(ModelType::Classifier, None).len(),
-            46
+            104
         );
-        assert_eq!(runtime.models_of_type(ModelType::Image, None).len(), 63);
+        assert_eq!(runtime.models_of_type(ModelType::Image, None).len(), 75);
 
         let classifier = runtime
             .model_of_type(
@@ -102,6 +102,43 @@ mod tests {
                 )
                 .is_some()
         );
+        for (kind, provider, id, expected_api) in [
+            (
+                ModelType::Classifier,
+                "baseten",
+                "decision-models/baseten-bison-latest",
+                "typesafe-system-one",
+            ),
+            (
+                ModelType::Classifier,
+                "opencode-go",
+                "jev-1.14",
+                "typesafe-system-one",
+            ),
+            (
+                ModelType::Classifier,
+                "github-copilot",
+                "gpt-6-luna-decisions",
+                "openai-decisions",
+            ),
+            (ModelType::Classifier, "radius", "clef", "pi-decision"),
+            (
+                ModelType::Image,
+                "openrouter",
+                "google/gemini-3.1-flash-image",
+                "openrouter-chat-images",
+            ),
+        ] {
+            let found = runtime
+                .model_of_type(kind, &provider.into(), &id.into())
+                .unwrap_or_else(|| panic!("missing {provider}/{id}"));
+            let actual_api = match &found {
+                AnyModelSpec::Classifier(m) => m.api.as_str(),
+                AnyModelSpec::Image(m) => m.api.as_str(),
+                AnyModelSpec::Chat(m) => m.api.as_str(),
+            };
+            assert_eq!(actual_api, expected_api, "{provider}/{id}");
+        }
     }
 
     #[test]
@@ -149,6 +186,8 @@ mod tests {
             ));
             let response = if url.ends_with("/decisions") {
                 json!({"answers":[{"name":"approved","type":"predicate","probability":0.9}]})
+            } else if url.ends_with("/images") {
+                json!({"data":[{"b64_json":"cG5n","media_type":"image/png"}]})
             } else {
                 assert!(url.ends_with("/chat/completions"), "{url}");
                 json!({"id":"image-response","choices":[{"message":{"images":[
@@ -199,6 +238,7 @@ mod tests {
             .classify(
                 classifier.clone(),
                 classifier_context,
+                ClassifierOptions::default(),
                 ProviderCallContext::without_plugins(
                     classifier.provider.clone(),
                     classifier.id.clone(),
@@ -230,6 +270,7 @@ mod tests {
                 ImagesContext {
                     input: vec![ContentBlock::Text(TextContent::new("draw a tree"))],
                 },
+                ImagesOptions::default(),
                 ProviderCallContext::without_plugins(image.provider.clone(), image.id.clone()),
                 AbortHandle::new().1,
             )
@@ -244,11 +285,17 @@ mod tests {
         assert_eq!(requests[0].0, "https://api.openai.com/v1/decisions");
         assert_eq!(requests[0].1["model"], "gpt-6-luna");
         assert_eq!(requests[0].1["questions"][0]["name"], "approved");
-        assert_eq!(
-            requests[1].0,
-            "https://openrouter.ai/api/v1/chat/completions"
-        );
-        assert_eq!(requests[1].1["model"], "black-forest-labs/flux-3-image");
-        assert_eq!(requests[1].1["modalities"], json!(["image"]));
+        if image.api == "openrouter-images" {
+            assert_eq!(requests[1].0, "https://openrouter.ai/api/v1/images");
+            assert_eq!(requests[1].1["model"], "black-forest-labs/flux-3-image");
+            assert_eq!(requests[1].1["response_format"], "b64_json");
+        } else {
+            assert_eq!(
+                requests[1].0,
+                "https://openrouter.ai/api/v1/chat/completions"
+            );
+            assert_eq!(requests[1].1["model"], "black-forest-labs/flux-3-image");
+            assert_eq!(requests[1].1["modalities"], json!(["image"]));
+        }
     }
 }

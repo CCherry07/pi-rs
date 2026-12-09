@@ -37,8 +37,8 @@ pub use model::{
 };
 pub use model_operations::{
     AnyModelSpec, ClassifierAnswer, ClassifierAnswers, ClassifierBoolCriteria, ClassifierContext,
-    ClassifierModelSpec, ClassifierQuestion, ClassifierResult, ImageModelSpec, ImagesContext,
-    ImagesResult, ModelCallStopReason, ModelType,
+    ClassifierModelSpec, ClassifierOptions, ClassifierQuestion, ClassifierResult, ImageModelSpec,
+    ImagesContext, ImagesOptions, ImagesResult, ModelCallStopReason, ModelType,
 };
 pub use stream::{ContentMetadata, ResponseMetadataPatch, StreamEvent};
 pub use tool::{

@@ -55,7 +55,7 @@ For repository contributors with access, the project pins Rust 1.98.0 through
 `rust-toolchain.toml`:
 
 ```bash
-git clone https://github.com/CCherry07/pi-rs.git
+git clone https://github.com/pi-rs-community/pi-rs.git
 cd pi-rs
 npm install --prefix packages/pi
 ./scripts/pi-dev
@@ -438,7 +438,7 @@ this package provides the TypeScript launcher and Pi-compatible JavaScript exten
 Build the native bridge for the current machine, then start the complete Node-hosted product:
 
 ```bash
-git clone https://github.com/CCherry07/pi-rs.git
+git clone https://github.com/pi-rs-community/pi-rs.git
 cd pi-rs
 npm install --prefix packages/pi
 ./scripts/pi-dev --cwd .
@@ -536,7 +536,7 @@ validates each accepted publish against the exact staged tarball before publishi
 release. A rerun verifies an already-published version against registry metadata before accepting
 it. Trusted Publishing must
 be configured separately for the root package and all six platform packages, using repository
-`CCherry07/pi-rs`, workflow `release.yml`, and environment `npm-publish`. The complete pipeline is in
+`pi-rs-community/pi-rs`, workflow `release.yml`, and environment `npm-publish`. The complete pipeline is in
 `.github/workflows/release.yml`.
 
 Release artifacts currently use checksums and native smoke tests but are not

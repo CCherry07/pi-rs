@@ -201,6 +201,7 @@ async fn retired_model_operations_reject_before_validating_requests() {
                 ProviderId::new("test"),
                 ModelId::new("test"),
                 classifier,
+                crate::ClassifierOptions::default(),
                 signal.clone()
             )
             .await,
@@ -213,6 +214,7 @@ async fn retired_model_operations_reject_before_validating_requests() {
                 ProviderId::new("test"),
                 ModelId::new("test"),
                 crate::ImagesContext { input: vec![] },
+                crate::ImagesOptions::default(),
                 signal
             )
             .await,

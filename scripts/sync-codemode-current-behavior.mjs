@@ -13,7 +13,7 @@ process.env.PI_PACKAGE_DIR = "/pi";
 const { executeCodemode } = await import("../legacy/pi/packages/coding-agent/src/extensions/codemode/execute.ts");
 
 const root = fileURLToPath(new URL("../", import.meta.url));
-const target = new URL("../domains/coding/plugins/pi-plugin-codemode/tests/fixtures/current-behavior.json", import.meta.url);
+const target = new URL("../domains/coding/plugins/features/pi-plugin-codemode/tests/fixtures/current-behavior.json", import.meta.url);
 // The revision in the fixture must describe the code that actually executed.
 execFileSync("git", ["-C", `${root}/legacy/pi`, "diff", "--quiet", "HEAD", "--"]);
 const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
@@ -70,7 +70,8 @@ add("globals-isolated", "text([typeof process,typeof require,typeof fetch,typeof
 add("builtins-frozen", "Array.prototype.push=()=>0;const a=[];a.push(1);return a;");
 add("builtins-frozen-strict", "'use strict';try{Array.prototype.push=()=>0;text('changed')}catch(e){text(e.name)}");
 add("wrapper-lexical-scope", "return [this===globalThis,typeof arguments];");
-add("wrapper-parameter-redeclaration", "const tools={};return 1;", { normalizeStack: true });
+add("wrapper-parameter-redeclaration", "const tools={};return 1;");
+add("local-tools-and-console-declarations", "const tools={ok:'shadowed'};let console={log:()=>'custom'};return [tools.ok,console.log(),typeof globalThis.tools,typeof globalThis.console.log];");
 add("wrapper-sloppy-globals", "globalLeak=3;return globalThis.globalLeak;");
 add("source-extra-input-properties", "return 1;", { extraInput: { ignored: true } });
 add("error-subclass-overrides", "class MyError extends Error{constructor(){super('test');this.name='MyError'}}; const e=new MyError();text([e.name,e.message]);");
@@ -130,7 +131,7 @@ add("source-output-unsafe-integer", "// @options: {\"max_output_tokens\":1e20}\n
 
 add("tool-model-namespace-is-not-global", "return await tools.models_getModelsOfType({value:'ordinary tool'});", { tools: ["models.getModelsOfType"] });
 add("models-not-enabled", "return typeof models;");
-const addModel = (name, code) => add(name, code, { models: true });
+const addModel = (name, code, extra = {}) => add(name, code, { models: true, ...extra });
 addModel("models-catalog-order", "return (await models.getModelsOfType('classifier')).map(m=>m.id);");
 addModel("models-available-order", "return (await models.getAvailableOfType('classifier',null)).map(m=>m.id);");
 addModel("models-catalog-provider", "return [await models.getModelsOfType('classifier','absent'),(await models.getModelsOfType('classifier','fixture')).map(m=>m.id)];");
@@ -145,6 +146,10 @@ addModel("models-classifier-failure-is-value", "return await models.classify({pr
 addModel("models-images-success", `return await models.generateImages({provider:'fixture',id:'painter'},{input:[{type:'text',text:'fixture'},{type:'image',data:'${png}',mimeType:'image/png'}]});`);
 
 addModel("models-images-text-signature", "return await models.generateImages({provider:'fixture',id:'painter'},{input:[{type:'text',text:'fixture',textSignature:'sig-v1'}]});");
+addModel("models-images-options-validation", "const m={provider:'fixture',id:'painter'},c={input:[{type:'text',text:'ok'}]};for(const o of [[],'16:9',42,{apiKey:'x'},{aspect_ratio:'16:9'},{aspectRatio:''},{aspectRatio:'   '},{aspectRatio:1},{size:''},{size:'  '},{size:false}])try{await models.generateImages(m,c,o)}catch(e){text(e.message)}");
+addModel("models-images-options-forwarding", "const m={provider:'fixture',id:'painter'},c={input:[{type:'text',text:'ok'}]};text(await models.generateImages(m,c,undefined));text(await models.generateImages(m,c,null));text(await models.generateImages(m,c,{}));return await models.generateImages(m,c,{aspectRatio:' 16:9 ',size:' 2K '});");
+addModel("models-classifier-response-id", "return await models.classify({provider:'fixture',id:'z-classifier'},{state:{responseId:'gen-123'},questions:{q:{type:'bool',instructions:'ok',criteria:{true:'yes',false:'no'}}}});");
+addModel("models-session-id-forwarding", "const c=await models.classify({provider:'fixture',id:'z-classifier'},{state:{echoSessionId:true},questions:{q:{type:'bool',instructions:'ok',criteria:{true:'yes',false:'no'}}}});const i=await models.generateImages({provider:'fixture',id:'painter'},{input:[{type:'text',text:'echo-session'}]},{aspectRatio:'1:1'});return {c:c.responseId,i:i.output};", { sessionId: "sess-oracle-42" });
 
 function createModels() {
   const getModelsOfType = (type, provider) => modelDefinitions.filter((model) => model.type === type && (provider === undefined || model.provider === provider));
@@ -152,7 +157,7 @@ function createModels() {
     getModelsOfType,
     getAvailableOfType: async (...args) => getModelsOfType(...args),
     getModelOfType: (type, provider, id) => getModelsOfType(type, provider).find((model) => model.id === id),
-    classify: async (model, context) => {
+    classify: async (model, context, options) => {
       assert.equal(model.baseUrl, "https://fixture.invalid", "only canonical model identity is trusted");
       const answers = Object.fromEntries(Object.entries(context.questions).map(([id, question]) => {
         let answer;
@@ -163,9 +168,34 @@ function createModels() {
         else answer = { type: "bool", probability: 1 };
         return [id, answer];
       }));
-      return { api: model.api, provider: model.provider, model: model.id, answers, stopReason: context.state.fail ? "error" : "stop", ...(context.state.fail ? { errorMessage: "fixture model failure" } : {}), timestamp: 1 };
+      const responseId = typeof context.state.responseId === "string"
+        ? context.state.responseId
+        : (context.state.echoSessionId === true && options?.sessionId ? `session:${options.sessionId}` : undefined);
+      return {
+        api: model.api,
+        provider: model.provider,
+        model: model.id,
+        answers,
+        ...(responseId ? { responseId } : {}),
+        stopReason: context.state.fail ? "error" : "stop",
+        ...(context.state.fail ? { errorMessage: "fixture model failure" } : {}),
+        timestamp: 1,
+      };
     },
-    generateImages: async (model, context) => ({ api: model.api, provider: model.provider, model: model.id, output: context.input, stopReason: "stop", timestamp: 1 }),
+    generateImages: async (model, context, options) => {
+      const output = [...context.input];
+      if (options?.aspectRatio !== undefined || options?.size !== undefined || (options?.sessionId !== undefined && context.input.some((b) => b.type === "text" && b.text === "echo-session"))) {
+        output.push({
+          type: "text",
+          text: JSON.stringify({
+            aspectRatio: options?.aspectRatio ?? null,
+            size: options?.size ?? null,
+            sessionId: options?.sessionId ?? null,
+          }),
+        });
+      }
+      return { api: model.api, provider: model.provider, model: model.id, output, stopReason: "stop", timestamp: 1 };
+    },
   };
 }
 
@@ -195,7 +225,7 @@ async function evaluate(scenario) {
   const ctx = {
     tools: chosen,
     modelRegistry: createModels(),
-    sessionManager: { getBranch: () => [] },
+    sessionManager: { getBranch: () => [], getSessionId: () => scenario.sessionId },
     executeTool: async (name, args) => {
       const id = `oracle/${++count}`;
       const error = name === "fail" || name === "structured_fail";

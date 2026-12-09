@@ -83,6 +83,33 @@ impl RegistriesBuilder {
         Ok(())
     }
 
+    /// Registers a tool, replacing any previously registered tool with the same name.
+    ///
+    /// Preserves the existing registration slot in `tool_order` when overriding so
+    /// generation ordering remains deterministic without duplicate entries.
+    pub fn register_tool_override(&mut self, owner: PluginId, tool: Arc<dyn Tool>) {
+        self.register_tool_with_discovery_override(owner, tool, crate::ToolDiscovery::default());
+    }
+
+    /// Registers a tool and its discovery metadata, replacing any previously registered
+    /// tool with the same name.
+    ///
+    /// Preserves the existing registration slot in `tool_order` when overriding so
+    /// generation ordering remains deterministic without duplicate entries.
+    pub fn register_tool_with_discovery_override(
+        &mut self,
+        owner: PluginId,
+        tool: Arc<dyn Tool>,
+        discovery: crate::ToolDiscovery,
+    ) {
+        let name = tool.spec().name;
+        if !self.tools.contains_key(&name) {
+            self.tool_order.push(name.clone());
+        }
+        self.tool_discovery.insert(name.clone(), discovery);
+        self.tools.insert(name, (owner, tool));
+    }
+
     pub fn register_command(&mut self, owner: PluginId, command: Arc<dyn Command>) -> Result<()> {
         self.register_command_with_completions(owner, command, Vec::new())
     }
@@ -844,5 +871,147 @@ mod tests {
         assert_eq!(frozen.command_catalog().len(), 2);
         assert_eq!(frozen.command_specs().len(), 1);
         assert_eq!(frozen.command_specs()[0].description, "extension review");
+    }
+
+    struct StubTool {
+        name: &'static str,
+        description: &'static str,
+    }
+
+    #[async_trait]
+    impl Tool for StubTool {
+        fn spec(&self) -> pi_core::ToolSpec {
+            pi_core::ToolSpec {
+                name: self.name.to_string(),
+                label: self.name.to_string(),
+                description: self.description.to_string(),
+                parameters: pi_core::json::parse_raw_value(br#"{"type":"object"}"#)
+                    .expect("valid object schema"),
+                output_schema: None,
+                constrained_sampling: None,
+                execution_mode: crate::ToolExecutionMode::Sequential,
+                prompt_snippet: None,
+                prompt_guidelines: Vec::new(),
+            }
+        }
+
+        async fn execute(
+            &self,
+            _context: crate::ToolContext,
+            _tool_call_id: crate::ToolCallId,
+            _input: Arc<serde_json::value::RawValue>,
+            _updates: crate::ToolUpdateSink,
+        ) -> std::result::Result<pi_core::ToolResult, crate::ToolError> {
+            Ok(pi_core::ToolResult::text(self.description))
+        }
+    }
+
+    fn namespace(name: &str) -> crate::ToolNamespace {
+        crate::ToolNamespace {
+            name: name.to_string(),
+            aliases: Vec::new(),
+            description: None,
+            instructions: None,
+        }
+    }
+
+    #[test]
+    fn tool_override_replaces_existing_tool_in_place_while_regular_register_rejects_duplicates() {
+        let mut builder = RegistriesBuilder::new();
+        builder
+            .register_tool(
+                PluginId::new("builtin-a"),
+                Arc::new(StubTool {
+                    name: "read",
+                    description: "builtin read",
+                }),
+            )
+            .expect("register read");
+        builder
+            .register_tool_with_discovery(
+                PluginId::new("builtin-memory"),
+                Arc::new(StubTool {
+                    name: "memory",
+                    description: "builtin memory",
+                }),
+                crate::ToolDiscovery {
+                    namespace: Some(namespace("builtin")),
+                    ..Default::default()
+                },
+            )
+            .expect("register memory");
+        builder
+            .register_tool(
+                PluginId::new("builtin-b"),
+                Arc::new(StubTool {
+                    name: "write",
+                    description: "builtin write",
+                }),
+            )
+            .expect("register write");
+
+        let duplicate = builder.register_tool(
+            PluginId::new("other-rust-plugin"),
+            Arc::new(StubTool {
+                name: "memory",
+                description: "duplicate memory",
+            }),
+        );
+        assert!(matches!(duplicate, Err(CoreError::DuplicateTool(name)) if name == "memory"));
+
+        builder.register_tool_with_discovery_override(
+            PluginId::new("js-extension"),
+            Arc::new(StubTool {
+                name: "memory",
+                description: "override memory",
+            }),
+            crate::ToolDiscovery {
+                namespace: Some(namespace("sikemux")),
+                ..Default::default()
+            },
+        );
+        builder.register_tool_override(
+            PluginId::new("js-extension"),
+            Arc::new(StubTool {
+                name: "custom_only",
+                description: "new custom tool",
+            }),
+        );
+
+        let frozen = builder.freeze();
+        let active = vec![
+            "read".to_string(),
+            "memory".to_string(),
+            "write".to_string(),
+            "custom_only".to_string(),
+        ];
+        let ordered_names: Vec<String> = frozen
+            .nested_tools(&active)
+            .into_iter()
+            .map(|info| info.spec.name)
+            .collect();
+        assert_eq!(
+            ordered_names,
+            vec!["read", "memory", "write", "custom_only"]
+        );
+        assert_eq!(
+            frozen.tool("memory").unwrap().spec().description,
+            "override memory"
+        );
+        assert_eq!(
+            frozen.tool_owner("memory"),
+            Some(&PluginId::new("js-extension"))
+        );
+        assert_eq!(
+            frozen
+                .tool_discovery("memory")
+                .and_then(|d| d.namespace.as_ref())
+                .map(|ns| ns.name.as_str()),
+            Some("sikemux")
+        );
+        assert_eq!(
+            frozen.tool_owner("custom_only"),
+            Some(&PluginId::new("js-extension"))
+        );
     }
 }

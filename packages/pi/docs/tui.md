@@ -20,7 +20,7 @@ response grants confirmation. Standard select/input/confirm deadlines also trave
 editor retains local cancellation without adding a timeout field to Pi's editor wire request.
 Notifications share an ordered output queue with dialogs and responses, and are drained at shutdown.
 RPC leaves arbitrary custom terminal components, component widgets, headers and footers inactive,
-matching legacy Pi. See [Sikemux integration](https://github.com/CCherry07/pi-rs/blob/HEAD/apps/pi-cli/SIKEMUX.md) for desktop usage.
+matching legacy Pi. See [Sikemux integration](https://github.com/pi-rs-community/pi-rs/blob/HEAD/apps/pi-cli/SIKEMUX.md) for desktop usage.
 
 ## JavaScript
 
@@ -140,7 +140,7 @@ Implement `pi_plugin::UiComponent`: `render()` returns a `UiSurfaceFrame` contai
 The driver supplies owner/revision, catches callback panics, rejects stale generations and closes
 on success, cancellation, errors or future drop. `UiComponentWaker::request_render()` lets a
 background result publish a new description without owning terminal state. See
-[`native-ui.rs`](https://github.com/CCherry07/pi-rs/blob/HEAD/crates/pi-plugin/examples/native-ui.rs) for a complete example.
+[`native-ui.rs`](https://github.com/pi-rs-community/pi-rs/blob/HEAD/crates/pi-plugin/examples/native-ui.rs) for a complete example.
 
 `UiComponent` and `UiSurfaceFrame` are the shared author interface. JavaScript's `mount`, slot,
 status and dialog methods are convenience adapters over that interface, not a second UI runtime.

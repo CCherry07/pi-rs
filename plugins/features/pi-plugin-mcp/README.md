@@ -7,7 +7,7 @@ Current upstream Pi also provides MCP through its built-in extension. This Rust 
 uses generation-based connections and supports direct/codemode/deferred/hidden exposure. Omitted exposure
 means `codemode`, matching Pi. Set `"exposure": "direct"` explicitly to declare tools to the model.
 Codemode (including its `codemode-deferred` alias) is supported by the independent
-[`pi-plugin-codemode`](../../../domains/coding/plugins/pi-plugin-codemode/README.md) script runtime, included in the coding product.
+[`pi-plugin-codemode`](../../../domains/coding/plugins/features/pi-plugin-codemode/README.md) script runtime, included in the coding product.
 Top-level `autoEnableCodemode` controls automatic script-entry activation and defaults to `true`.
 HTTP `oauth` settings and global-only `auth.provider` are supported by the transport layer.
 Provider tokens use a host-injected resolver; Coding/CLI install their shared stored-first credential

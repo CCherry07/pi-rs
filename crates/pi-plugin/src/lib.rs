@@ -7,16 +7,17 @@ pub use pi_core::json::{JsonError, JsonErrorKind, JsonKind};
 pub use pi_core::{
     AbortError, AbortHandle, AbortSignal, AgentContext, AgentEvent, AnyModelSpec, AssistantMessage,
     AssistantStream, AssistantStreamId, AssistantStreamView, ClassifierAnswer,
-    ClassifierBoolCriteria, ClassifierContext, ClassifierModelSpec, ClassifierQuestion,
-    ClassifierResult, ConstrainedSampling, ContentBlock, ContentMetadata, ContextBudget,
-    ContextCategory, ContextCategoryUsage, ContextRequestUsage, ContextUsageItem, CustomMessage,
-    CustomMessageContent, CustomMessageInput, DeferredHandle, Environment, EnvironmentBuilder,
-    GrammarFormat, ImageContent, ImageModelSpec, ImagesContext, ImagesResult, Message,
-    ModelCallStopReason, ModelCost, ModelCostTier, ModelId, ModelInput, ModelSelection, ModelSpec,
-    ModelType, PluginId, PromptContribution, ProviderId, ResponseMetadata, ResponseMetadataPatch,
-    RunId, StopReason, StreamEvent, SystemMessage, TextContent, ThinkingBudgets, ThinkingContent,
-    ThinkingLevel, ToolCall, ToolCallId, ToolExecutionMode, ToolResult, ToolResultMessage,
-    ToolSchemaStrict, ToolSpec, ToolUpdate, Usage, UsageCost, UserMessage, session,
+    ClassifierBoolCriteria, ClassifierContext, ClassifierModelSpec, ClassifierOptions,
+    ClassifierQuestion, ClassifierResult, ConstrainedSampling, ContentBlock, ContentMetadata,
+    ContextBudget, ContextCategory, ContextCategoryUsage, ContextRequestUsage, ContextUsageItem,
+    CustomMessage, CustomMessageContent, CustomMessageInput, DeferredHandle, Environment,
+    EnvironmentBuilder, GrammarFormat, ImageContent, ImageModelSpec, ImagesContext, ImagesOptions,
+    ImagesResult, Message, ModelCallStopReason, ModelCost, ModelCostTier, ModelId, ModelInput,
+    ModelSelection, ModelSpec, ModelType, PluginId, PromptContribution, ProviderId,
+    ResponseMetadata, ResponseMetadataPatch, RunId, StopReason, StreamEvent, SystemMessage,
+    TextContent, ThinkingBudgets, ThinkingContent, ThinkingLevel, ToolCall, ToolCallId,
+    ToolExecutionMode, ToolResult, ToolResultMessage, ToolSchemaStrict, ToolSpec, ToolUpdate,
+    Usage, UsageCost, UserMessage, session,
 };
 mod activity;
 mod command;

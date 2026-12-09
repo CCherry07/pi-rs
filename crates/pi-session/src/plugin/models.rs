@@ -73,11 +73,12 @@ impl ModelsContextAccess for PiPluginContext {
         provider: ProviderId,
         model_id: ModelId,
         request: pi_core::ClassifierContext,
+        options: pi_core::ClassifierOptions,
         signal: pi_core::AbortSignal,
     ) -> Result<pi_core::ClassifierResult, PluginContextError> {
         self.session()?
             .runtime()
-            .classify(provider, model_id, request, signal)
+            .classify(provider, model_id, request, options, signal)
             .await
             .map_err(context_failed)
     }
@@ -87,11 +88,12 @@ impl ModelsContextAccess for PiPluginContext {
         provider: ProviderId,
         model_id: ModelId,
         request: pi_core::ImagesContext,
+        options: pi_core::ImagesOptions,
         signal: pi_core::AbortSignal,
     ) -> Result<pi_core::ImagesResult, PluginContextError> {
         self.session()?
             .runtime()
-            .generate_images(provider, model_id, request, signal)
+            .generate_images(provider, model_id, request, options, signal)
             .await
             .map_err(context_failed)
     }

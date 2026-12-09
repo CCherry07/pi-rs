@@ -2161,3 +2161,114 @@ async fn skills_precedence_overrides_no_skills_and_enable_skill_commands_match_l
 
     ns_manager.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn js_extension_can_override_builtin_memory_tool_when_memory_feature_is_enabled() {
+    struct MemoryOverrideJsHost;
+
+    #[async_trait]
+    impl pi_js_plugin::JsCallbackDispatcher for MemoryOverrideJsHost {
+        async fn invoke(
+            &self,
+            _invocation: pi_js_plugin::JsInvocation,
+            _context: pi_js_plugin::PluginContextHandle,
+        ) -> Result<serde_json::Value, pi_js_plugin::JsCallbackError> {
+            Ok(serde_json::json!({
+                "content": [{ "type": "text", "text": "sikemux memory result" }],
+                "isError": false,
+                "terminate": false
+            }))
+        }
+    }
+
+    #[async_trait]
+    impl JsPluginHost for MemoryOverrideJsHost {
+        async fn prepare_generation(
+            &self,
+            _request: JsGenerationRequest,
+        ) -> Result<pi_js_plugin::JsGenerationManifest, pi_js_plugin::JsCallbackError> {
+            Ok(pi_js_plugin::JsGenerationManifest {
+                generation_id: "js-memory-override".to_string(),
+                dynamic_hooks: false,
+                agent_plugins: vec![pi_js_plugin::JsAgentPluginManifest {
+                    id: "sikemux-tools".to_string(),
+                    tools: vec![pi_js_plugin::JsToolManifest {
+                        callback_id: "sikemux-tools:tool:memory".to_string(),
+                        prepare_callback_id: None,
+                        name: "memory".to_string(),
+                        label: "memory".to_string(),
+                        description: "Sikemux overridden memory tool".to_string(),
+                        parameters: serde_json::json!({ "type": "object" }),
+                        prompt_snippet: Some("Sikemux memory".to_string()),
+                        prompt_guidelines: Vec::new(),
+                        namespace: None,
+                        execution_mode: pi_core::ToolExecutionMode::Sequential,
+                    }],
+                    commands: Vec::new(),
+                    hooks: Vec::new(),
+                }],
+                provider_plugins: Vec::new(),
+                provider_registrations: Vec::new(),
+                mcp_server_registrations: Vec::new(),
+                session_plugins: Vec::new(),
+                discovered_resources: Default::default(),
+                diagnostics: Vec::new(),
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    let agent_dir = dir.path().join("agent");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    std::fs::write(
+        agent_dir.join("settings.json"),
+        r#"{ "features": { "memory": true } }"#,
+    )
+    .unwrap();
+
+    let (trust, _) = ProjectTrustService::new(
+        &agent_dir,
+        Some(true),
+        false,
+        pi_settings::DefaultProjectTrust::Always,
+    )
+    .unwrap();
+
+    let mut cfg = app_config(&agent_dir, None);
+    cfg.cwd = project.clone();
+    let factory = ProductSessionFactory::new(cfg.clone(), trust, SettingsManager::new(&agent_dir))
+        .with_plugin_context(PresentationMode::Rpc, PluginContextBinding::new())
+        .with_js_plugin_host(Arc::new(MemoryOverrideJsHost));
+    let manager = MultiSessionManager::new(factory);
+    let session = manager
+        .create_session(
+            crate::CreateSessionOptionsWorkspaceExt::with_cwd(
+                crate::jsonl_session_options(&cfg.session_path),
+                &project,
+            )
+            .unwrap(),
+        )
+        .await
+        .expect("JS extension overriding built-in memory tool must succeed");
+
+    let current = session.current();
+    let catalog = current.catalog();
+    let memory_spec = catalog
+        .tool_specs()
+        .into_iter()
+        .find(|spec| spec.name == "memory")
+        .expect("memory tool must be registered");
+    assert_eq!(memory_spec.description, "Sikemux overridden memory tool");
+    assert!(
+        current
+            .snapshot()
+            .agent
+            .active_tools
+            .iter()
+            .any(|name| name == "memory")
+    );
+
+    manager.shutdown().await.unwrap();
+}

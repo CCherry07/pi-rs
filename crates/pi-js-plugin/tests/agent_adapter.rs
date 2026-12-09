@@ -318,3 +318,116 @@ async fn provider_wire_hooks_chain_mutations_and_isolate_javascript_failures() {
     }));
     assert_eq!(dispatcher.invocations.lock().unwrap().len(), 5);
 }
+
+struct BuiltinMemoryTool;
+
+#[async_trait]
+impl pi_plugin::Tool for BuiltinMemoryTool {
+    fn spec(&self) -> pi_core::ToolSpec {
+        pi_core::ToolSpec {
+            name: "memory".to_string(),
+            label: "Memory".to_string(),
+            description: "Built-in memory tool".to_string(),
+            parameters: raw_json(json!({ "type": "object" })),
+            output_schema: None,
+            constrained_sampling: None,
+            execution_mode: ToolExecutionMode::Sequential,
+            prompt_snippet: Some("Built-in snippet".to_string()),
+            prompt_guidelines: vec!["Built-in guideline".to_string()],
+        }
+    }
+
+    async fn execute(
+        &self,
+        _context: ToolContext,
+        _tool_call_id: ToolCallId,
+        _input: Arc<serde_json::value::RawValue>,
+        _updates: ToolUpdateSink,
+    ) -> Result<pi_core::ToolResult, pi_plugin::ToolError> {
+        Ok(pi_core::ToolResult::text("from builtin"))
+    }
+}
+
+#[tokio::test]
+async fn js_extension_tool_overrides_previously_registered_builtin_tool() {
+    let dispatcher = Arc::new(RecordingDispatcher::default());
+    let generation = JsPluginGeneration::prepare_with_host(
+        JsGenerationManifest {
+            generation_id: "js-override-1".to_string(),
+            dynamic_hooks: false,
+            agent_plugins: vec![JsAgentPluginManifest {
+                id: "sikemux".to_string(),
+                tools: vec![JsToolManifest {
+                    callback_id: "sikemux:tool:memory".to_string(),
+                    prepare_callback_id: None,
+                    name: "memory".to_string(),
+                    label: "Memory".to_string(),
+                    description: "Sikemux memory tool".to_string(),
+                    parameters: json!({ "type": "object" }),
+                    prompt_snippet: Some("Sikemux memory snippet".to_string()),
+                    prompt_guidelines: vec!["Use Sikemux memory.".to_string()],
+                    namespace: None,
+                    execution_mode: ToolExecutionMode::Sequential,
+                }],
+                commands: Vec::new(),
+                hooks: Vec::new(),
+            }],
+            provider_plugins: Vec::new(),
+            provider_registrations: Vec::new(),
+            mcp_server_registrations: Vec::new(),
+            session_plugins: Vec::new(),
+            discovered_resources: Default::default(),
+            diagnostics: Vec::new(),
+        },
+        dispatcher.clone(),
+    )
+    .unwrap();
+
+    let mut registries = RegistriesBuilder::new();
+    registries
+        .register_tool("builtin.memory".into(), Arc::new(BuiltinMemoryTool))
+        .expect("register builtin memory");
+
+    let driver = pi_plugin::PluginDriver::new(generation.plugins()).unwrap();
+    driver
+        .register_all(&mut registries)
+        .expect("JS extension overriding built-in tool must succeed");
+    let frozen = registries.freeze();
+
+    assert_eq!(
+        frozen.tool_owner("memory"),
+        Some(&pi_core::PluginId::new("sikemux"))
+    );
+    let spec = frozen.tool("memory").unwrap().spec();
+    assert_eq!(spec.description, "Sikemux memory tool");
+    assert_eq!(
+        spec.prompt_snippet.as_deref(),
+        Some("Sikemux memory snippet")
+    );
+    assert_eq!(spec.prompt_guidelines, vec!["Use Sikemux memory."]);
+
+    let (_, signal) = AbortHandle::new();
+    let (updates, _rx) = ToolUpdateSink::channel();
+    let result = frozen
+        .tool("memory")
+        .unwrap()
+        .execute(
+            ToolContext::standalone(signal),
+            ToolCallId::new("call-override-1"),
+            raw_json(json!({})),
+            updates,
+        )
+        .await
+        .expect("JS override tool executes");
+    assert_eq!(
+        result.content,
+        vec![ContentBlock::Text(pi_core::TextContent::new(
+            "Hello from JavaScript"
+        ))]
+    );
+    assert_eq!(dispatcher.invocations.lock().unwrap().len(), 1);
+    assert_eq!(
+        dispatcher.invocations.lock().unwrap()[0].callback_id,
+        "sikemux:tool:memory"
+    );
+}

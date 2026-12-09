@@ -46,7 +46,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
-          repository: CCherry07/pi-rs
+          repository: pi-rs-community/pi-rs
           ref: __SDK_REVISION__
           path: pi-host
           persist-credentials: false
@@ -82,7 +82,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          repository: CCherry07/pi-rs
+          repository: pi-rs-community/pi-rs
           ref: __SDK_REVISION__
           path: pi-host
           persist-credentials: false

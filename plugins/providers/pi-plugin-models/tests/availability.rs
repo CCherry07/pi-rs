@@ -85,7 +85,7 @@ async fn cloudflare_queries_and_requests_use_current_account_without_mutating_th
     let runtime = registries.model_runtime();
     let provider_id = "cloudflare-workers-ai".into();
     let registered = runtime.models_of_type(ModelType::Classifier, Some(&provider_id));
-    assert_eq!(registered.len(), 3);
+    assert_eq!(registered.len(), 5);
     assert!(
         runtime
             .query_available_models_of_type(
@@ -134,6 +134,7 @@ async fn cloudflare_queries_and_requests_use_current_account_without_mutating_th
             .classify(
                 model,
                 input,
+                pi_core::ClassifierOptions::default(),
                 ProviderCallContext::without_plugins(provider_id.clone(), model_id.clone()),
                 AbortHandle::new().1,
             )
