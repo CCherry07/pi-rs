@@ -91,10 +91,27 @@ pub fn provider(args: TokenStream, item: TokenStream) -> TokenStream {
     export_plugin(args, item, PluginKind::Provider)
 }
 
+/// Expands async callbacks for a statically linked `ChannelPlugin`.
+#[proc_macro_attribute]
+pub fn channel_plugin(args: TokenStream, item: TokenStream) -> TokenStream {
+    expand_static_plugin(
+        args,
+        item,
+        PluginKind::Channel,
+        quote!(::pi_plugin::__plugin_async_trait),
+    )
+}
+
+#[proc_macro_attribute]
+pub fn channel(args: TokenStream, item: TokenStream) -> TokenStream {
+    export_plugin(args, item, PluginKind::Channel)
+}
+
 #[derive(Clone, Copy)]
 enum PluginKind {
     Plugin,
     Provider,
+    Channel,
 }
 
 fn expand_static_plugin(
@@ -147,6 +164,7 @@ impl PluginKind {
         match self {
             Self::Plugin => "Plugin",
             Self::Provider => "ProviderPlugin",
+            Self::Channel => "ChannelPlugin",
         }
     }
 }
@@ -182,7 +200,7 @@ fn expand_export(
             format!("this macro must annotate an impl of {}", kind.trait_name()),
         ));
     }
-    if args.ratatui && matches!(kind, PluginKind::Provider) {
+    if args.ratatui && !matches!(kind, PluginKind::Plugin) {
         return Err(syn::Error::new_spanned(
             trait_path,
             "the `ratatui` option is only supported on `#[pi_plugin::native_plugin]`",
@@ -210,6 +228,17 @@ fn expand_export(
             ::pi_plugin::PluginId::new(__PI_PLUGIN_ID)
         }
     }));
+    if matches!(kind, PluginKind::Channel)
+        && !implementation.items.iter().any(
+            |item| matches!(item, ImplItem::Fn(function) if function.sig.ident == "channel_id"),
+        )
+    {
+        implementation.items.push(ImplItem::Fn(parse_quote! {
+            fn channel_id(&self) -> &str {
+                __PI_PLUGIN_ID
+            }
+        }));
+    }
 
     if args.factory {
         if !implementation
@@ -245,23 +274,36 @@ fn expand_export(
     ensure_async_trait(implementation, quote!(::pi_plugin::__plugin_async_trait));
 
     let self_type = &implementation.self_ty;
-    let (kind_value, trait_type, constructor_name, constructor_alias) = match kind {
-        PluginKind::Plugin => (
-            quote!(::pi_plugin::native::NativePluginKind::Plugin as u32),
-            quote!(::pi_plugin::Plugin),
-            Ident::new("pi_plugin_create_v44", proc_macro2::Span::call_site()),
-            quote!(::pi_plugin::native::PluginCreateV44),
-        ),
-        PluginKind::Provider => (
-            quote!(::pi_plugin::native::NativePluginKind::Provider as u32),
-            quote!(::pi_plugin::ProviderPlugin),
-            Ident::new(
-                "pi_provider_plugin_create_v44",
-                proc_macro2::Span::call_site(),
+    let (kind_value, trait_type, constructor_name, constructor_alias, channel_abi_version) =
+        match kind {
+            PluginKind::Plugin => (
+                quote!(::pi_plugin::native::NativePluginKind::Plugin as u32),
+                quote!(::pi_plugin::Plugin),
+                Ident::new("pi_plugin_create_v45", proc_macro2::Span::call_site()),
+                quote!(::pi_plugin::native::PluginCreateV45),
+                quote!(0),
             ),
-            quote!(::pi_plugin::native::ProviderPluginCreateV44),
-        ),
-    };
+            PluginKind::Provider => (
+                quote!(::pi_plugin::native::NativePluginKind::Provider as u32),
+                quote!(::pi_plugin::ProviderPlugin),
+                Ident::new(
+                    "pi_provider_plugin_create_v45",
+                    proc_macro2::Span::call_site(),
+                ),
+                quote!(::pi_plugin::native::ProviderPluginCreateV45),
+                quote!(0),
+            ),
+            PluginKind::Channel => (
+                quote!(::pi_plugin::native::NativePluginKind::Channel as u32),
+                quote!(::pi_plugin::channel::ChannelPlugin),
+                Ident::new(
+                    "pi_channel_plugin_create_v45",
+                    proc_macro2::Span::call_site(),
+                ),
+                quote!(::pi_plugin::native::ChannelPluginCreateV45),
+                quote!(::pi_plugin::native::CHANNEL_PLUGIN_ABI_VERSION),
+            ),
+        };
 
     let construct = if args.factory {
         quote! {
@@ -294,7 +336,7 @@ fn expand_export(
             quote!(::pi_plugin::native::RATATUI_LAYOUT_HASH),
             quote! {
                 #[unsafe(no_mangle)]
-                pub fn pi_plugin_create_tui_v44(
+                pub fn pi_plugin_create_tui_v45(
                     context: &::pi_plugin::PrepareContext,
                     options: &::pi_plugin::native::PluginOptionsValue,
                 ) -> ::core::result::Result<
@@ -324,7 +366,7 @@ fn expand_export(
                     }
                 }
 
-                const _: ::pi_plugin::native::PluginCreateTuiV44 = pi_plugin_create_tui_v44;
+                const _: ::pi_plugin::native::PluginCreateTuiV45 = pi_plugin_create_tui_v45;
             },
         )
     } else {
@@ -351,6 +393,7 @@ fn expand_export(
                 ratatui_abi_version: #ratatui_abi_version,
                 ratatui_fingerprint: #ratatui_fingerprint,
                 ratatui_layout_hash: #ratatui_layout_hash,
+                channel_abi_version: #channel_abi_version,
             };
 
         #[unsafe(no_mangle)]

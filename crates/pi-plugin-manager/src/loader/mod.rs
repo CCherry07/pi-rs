@@ -8,13 +8,15 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use libloading::{Library, Symbol};
 
+use pi_plugin::channel::ChannelPlugin;
 use pi_plugin::native::{
-    BUILD_FINGERPRINT, NATIVE_PLUGIN_ABI_VERSION, NativePluginKind, PluginCreateV44,
-    PluginDescriptorFnV1, PluginOptionsValue, ProviderPluginCreateV44,
+    BUILD_FINGERPRINT, CHANNEL_PLUGIN_ABI_VERSION, ChannelPluginCreateV45,
+    NATIVE_PLUGIN_ABI_VERSION, NativePluginKind, PluginCreateV45, PluginDescriptorFnV1,
+    PluginOptionsValue, ProviderPluginCreateV45,
 };
 #[cfg(feature = "ratatui")]
 use pi_plugin::native::{
-    PluginCreateTuiV44, RATATUI_BUILD_FINGERPRINT, RATATUI_LAYOUT_HASH, RATATUI_PLUGIN_ABI_VERSION,
+    PluginCreateTuiV45, RATATUI_BUILD_FINGERPRINT, RATATUI_LAYOUT_HASH, RATATUI_PLUGIN_ABI_VERSION,
 };
 use pi_plugin::{Plugin, PrepareContext, ProviderPlugin};
 use pi_runtime::PiRuntimeBuilder;
@@ -22,10 +24,11 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 const DESCRIPTOR_SYMBOL: &[u8] = b"pi_plugin_descriptor_v1\0";
-const PLUGIN_CONSTRUCTOR_SYMBOL: &[u8] = b"pi_plugin_create_v44\0";
+const PLUGIN_CONSTRUCTOR_SYMBOL: &[u8] = b"pi_plugin_create_v45\0";
 #[cfg(feature = "ratatui")]
-const PLUGIN_TUI_CONSTRUCTOR_SYMBOL: &[u8] = b"pi_plugin_create_tui_v44\0";
-const PROVIDER_CONSTRUCTOR_SYMBOL: &[u8] = b"pi_provider_plugin_create_v44\0";
+const PLUGIN_TUI_CONSTRUCTOR_SYMBOL: &[u8] = b"pi_plugin_create_tui_v45\0";
+const PROVIDER_CONSTRUCTOR_SYMBOL: &[u8] = b"pi_provider_plugin_create_v45\0";
+const CHANNEL_CONSTRUCTOR_SYMBOL: &[u8] = b"pi_channel_plugin_create_v45\0";
 const MANIFEST_FILE_NAME: &str = "pi-plugin.toml";
 
 #[derive(Debug, thiserror::Error)]
@@ -82,6 +85,14 @@ pub enum NativePluginError {
         path: PathBuf,
         expected: String,
         actual: String,
+    },
+    #[error(
+        "native Channel plugin {path} uses Channel ABI {actual}; host requires Channel ABI {expected}"
+    )]
+    ChannelAbiMismatch {
+        path: PathBuf,
+        expected: u32,
+        actual: u32,
     },
     #[error("native plugin {path} has invalid descriptor field {field}: {message}")]
     InvalidDescriptor {
@@ -161,6 +172,7 @@ impl NativePluginLoader {
             match loaded {
                 LoadedFactory::Plugin(factory) => plugins.plugins.push(factory),
                 LoadedFactory::Provider(factory) => plugins.provider.push(factory),
+                LoadedFactory::Channel(factory) => plugins.channel.push(factory),
             }
         }
         Ok(plugins)
@@ -192,11 +204,14 @@ impl NativePluginLoader {
 pub struct NativePlugins {
     plugins: Vec<NativePluginFactory>,
     provider: Vec<NativeProviderPluginFactory>,
+    channel: Vec<NativeChannelPluginFactory>,
 }
+
+pub type LoadedNativePlugins = NativePlugins;
 
 impl NativePlugins {
     pub fn is_empty(&self) -> bool {
-        self.plugins.is_empty() && self.provider.is_empty()
+        self.plugins.is_empty() && self.provider.is_empty() && self.channel.is_empty()
     }
 
     pub fn descriptors(&self) -> Vec<NativePluginDescriptor> {
@@ -208,10 +223,19 @@ impl NativePlugins {
                     .iter()
                     .map(NativeProviderPluginFactory::descriptor),
             )
+            .chain(
+                self.channel
+                    .iter()
+                    .map(NativeChannelPluginFactory::descriptor),
+            )
             .cloned()
             .collect()
     }
 
+    /// Registers session/agent and provider plugins onto `builder`.
+    ///
+    /// Daemon-level [`NativeChannelPluginFactory`] entries are intentionally skipped here so
+    /// standalone `pi-cli` and per-session runtimes incur zero channel plugin construction or I/O.
     pub fn apply_runtime(&self, mut builder: PiRuntimeBuilder) -> PiRuntimeBuilder {
         for factory in &self.plugins {
             let factory = factory.clone();
@@ -237,6 +261,10 @@ impl NativePlugins {
     pub fn provider_factories(&self) -> &[NativeProviderPluginFactory] {
         &self.provider
     }
+
+    pub fn channel_factories(&self) -> &[NativeChannelPluginFactory] {
+        &self.channel
+    }
 }
 
 struct PinnedLibrary {
@@ -252,9 +280,9 @@ struct FactoryCommon {
 #[derive(Clone)]
 pub struct NativePluginFactory {
     common: Arc<FactoryCommon>,
-    create: PluginCreateV44,
+    create: PluginCreateV45,
     #[cfg(feature = "ratatui")]
-    create_tui: Option<PluginCreateTuiV44>,
+    create_tui: Option<PluginCreateTuiV45>,
 }
 
 impl NativePluginFactory {
@@ -305,7 +333,7 @@ pub type NativeTuiPluginPair = (Arc<dyn Plugin>, Arc<dyn pi_plugin::ratatui::Tui
 #[derive(Clone)]
 pub struct NativeProviderPluginFactory {
     common: Arc<FactoryCommon>,
-    create: ProviderPluginCreateV44,
+    create: ProviderPluginCreateV45,
 }
 
 impl NativeProviderPluginFactory {
@@ -326,9 +354,34 @@ impl NativeProviderPluginFactory {
     }
 }
 
+#[derive(Clone)]
+pub struct NativeChannelPluginFactory {
+    common: Arc<FactoryCommon>,
+    create: ChannelPluginCreateV45,
+}
+
+impl NativeChannelPluginFactory {
+    pub fn descriptor(&self) -> &NativePluginDescriptor {
+        &self.common.descriptor
+    }
+
+    pub fn create(
+        &self,
+        context: &PrepareContext,
+    ) -> Result<Option<Arc<dyn ChannelPlugin>>, NativePluginError> {
+        (self.create)(context, &self.common.options).map_err(|error| {
+            NativePluginError::Initialization {
+                id: self.common.descriptor.id.clone(),
+                message: error.to_string(),
+            }
+        })
+    }
+}
+
 enum LoadedFactory {
     Plugin(NativePluginFactory),
     Provider(NativeProviderPluginFactory),
+    Channel(NativeChannelPluginFactory),
 }
 
 impl LoadedFactory {
@@ -336,6 +389,7 @@ impl LoadedFactory {
         match self {
             Self::Plugin(factory) => factory.descriptor(),
             Self::Provider(factory) => factory.descriptor(),
+            Self::Channel(factory) => factory.descriptor(),
         }
     }
 }
@@ -391,7 +445,7 @@ fn resolve_manifest(path: &Path) -> Result<ResolvedPackage, NativePluginError> {
         parse_kind(&manifest.plugin.kind).ok_or_else(|| NativePluginError::ManifestParse {
             path: path.to_path_buf(),
             message: format!(
-                "unknown plugin kind {}; expected plugin or provider",
+                "unknown plugin kind {}; expected plugin, provider, or channel",
                 manifest.plugin.kind
             ),
         })?;
@@ -538,11 +592,11 @@ fn load_library(
             // SAFETY: The exact build fingerprint was verified before resolving
             // this Rust-ABI constructor, and the library remains pinned.
             let create = unsafe {
-                load_symbol::<PluginCreateV44>(
+                load_symbol::<PluginCreateV45>(
                     &pinned._library,
                     &package.artifact,
                     PLUGIN_CONSTRUCTOR_SYMBOL,
-                    "pi_plugin_create_v44",
+                    "pi_plugin_create_v45",
                 )?
             };
             #[cfg(feature = "ratatui")]
@@ -550,11 +604,11 @@ fn load_library(
                 // SAFETY: Both the base build fingerprint and the Ratatui ABI version
                 // and fingerprint matched before resolving the Ratatui constructor.
                 Some(unsafe {
-                    load_symbol::<PluginCreateTuiV44>(
+                    load_symbol::<PluginCreateTuiV45>(
                         &pinned._library,
                         &package.artifact,
                         PLUGIN_TUI_CONSTRUCTOR_SYMBOL,
-                        "pi_plugin_create_tui_v44",
+                        "pi_plugin_create_tui_v45",
                     )?
                 })
             } else {
@@ -570,14 +624,37 @@ fn load_library(
         NativePluginKind::Provider => {
             // SAFETY: See the agent constructor branch above.
             let create = unsafe {
-                load_symbol::<ProviderPluginCreateV44>(
+                load_symbol::<ProviderPluginCreateV45>(
                     &pinned._library,
                     &package.artifact,
                     PROVIDER_CONSTRUCTOR_SYMBOL,
-                    "pi_provider_plugin_create_v44",
+                    "pi_provider_plugin_create_v45",
                 )?
             };
             Ok(LoadedFactory::Provider(NativeProviderPluginFactory {
+                common,
+                create,
+            }))
+        }
+        NativePluginKind::Channel => {
+            if raw_descriptor.channel_abi_version != CHANNEL_PLUGIN_ABI_VERSION {
+                return Err(NativePluginError::ChannelAbiMismatch {
+                    path: package.artifact,
+                    expected: CHANNEL_PLUGIN_ABI_VERSION,
+                    actual: raw_descriptor.channel_abi_version,
+                });
+            }
+            // SAFETY: Both the base build fingerprint and the Channel ABI version
+            // matched before resolving the Channel constructor.
+            let create = unsafe {
+                load_symbol::<ChannelPluginCreateV45>(
+                    &pinned._library,
+                    &package.artifact,
+                    CHANNEL_CONSTRUCTOR_SYMBOL,
+                    "pi_channel_plugin_create_v45",
+                )?
+            };
+            Ok(LoadedFactory::Channel(NativeChannelPluginFactory {
                 common,
                 create,
             }))
@@ -765,6 +842,7 @@ fn parse_kind(kind: &str) -> Option<NativePluginKind> {
     match kind {
         "plugin" => Some(NativePluginKind::Plugin),
         "provider" => Some(NativePluginKind::Provider),
+        "channel" => Some(NativePluginKind::Channel),
         _ => None,
     }
 }
@@ -773,6 +851,7 @@ fn kind_name(kind: NativePluginKind) -> &'static str {
     match kind {
         NativePluginKind::Plugin => "plugin",
         NativePluginKind::Provider => "provider",
+        NativePluginKind::Channel => "channel",
     }
 }
 
@@ -989,5 +1068,190 @@ artifact = "plugin.dylib"
         assert_ne!(first, second);
         assert_eq!(std::fs::read(first).unwrap(), b"first build");
         assert_eq!(std::fs::read(second).unwrap(), b"second build");
+    }
+
+    #[tokio::test]
+    async fn loads_native_channel_plugin_for_daemon_while_skipping_it_in_session_runtime() {
+        use std::process::Command;
+        use std::time::Duration;
+
+        use pi_core::AbortHandle;
+        use pi_plugin::channel::{
+            ChannelPluginDriver, ChannelRuntimeContext, InboundEnvelope, InboxAdmitError,
+            InboxReceipt, InboxSink, LiveProgressTarget, OutboundDelivery, OutboundLevel,
+            RunProgressStage, RunProgressView, ThreadKey,
+        };
+        use pi_runtime::PiRuntime;
+
+        #[derive(Default)]
+        struct RecordingInbox {
+            envelopes: Mutex<Vec<InboundEnvelope>>,
+        }
+
+        #[pi_plugin::prelude::async_trait]
+        impl InboxSink for RecordingInbox {
+            async fn admit(
+                &self,
+                envelope: InboundEnvelope,
+            ) -> Result<InboxReceipt, InboxAdmitError> {
+                let mut guard = self.envelopes.lock().unwrap();
+                let id = format!("inbox-{}", guard.len() + 1);
+                guard.push(envelope);
+                Ok(InboxReceipt::accepted(id))
+            }
+        }
+
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("pi-plugin-manager must live under workspace root");
+        let cache_dir = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .and_then(Path::parent)
+            .unwrap()
+            .join("native-channel-example-cache");
+        let status = Command::new(env!("CARGO"))
+            .args([
+                "build",
+                "-p",
+                "pi-plugin",
+                "--example",
+                "native-channel",
+                "--features",
+                "native,channel",
+                "--locked",
+                "--quiet",
+            ])
+            .current_dir(workspace_root)
+            .arg("--target-dir")
+            .arg(&cache_dir)
+            .status()
+            .expect("spawn cargo build for native-channel example");
+        assert!(status.success(), "native-channel example must compile");
+
+        let dylib_name = format!(
+            "{}native_channel{}",
+            std::env::consts::DLL_PREFIX,
+            std::env::consts::DLL_SUFFIX
+        );
+        let built_dylib = cache_dir.join("debug/examples").join(&dylib_name);
+        assert!(built_dylib.is_file());
+
+        let temp = tempfile::tempdir().unwrap();
+        let agent_dir = temp.path().join("agent");
+        let pkg_dir = agent_dir.join("plugins/fixture-channel/0.1.0");
+        std::fs::create_dir_all(&pkg_dir).unwrap();
+        std::fs::copy(&built_dylib, pkg_dir.join(&dylib_name)).unwrap();
+        std::fs::write(
+            pkg_dir.join(MANIFEST_FILE_NAME),
+            format!(
+                r#"schema = 1
+[plugin]
+id = "fixture-channel"
+version = "{}"
+kind = "channel"
+artifact = "{}"
+
+[options]
+channel_id = "fixture-channel"
+greeting = "booted-from-cdylib"
+"#,
+                env!("CARGO_PKG_VERSION"),
+                dylib_name,
+            ),
+        )
+        .unwrap();
+
+        let loaded =
+            NativePluginLoader::new(NativePluginLoaderOptions::new(temp.path(), &agent_dir))
+                .discover()
+                .expect("discover native channel plugin");
+        assert_eq!(loaded.channel_factories().len(), 1);
+        assert_eq!(loaded.plugin_factories().len(), 0);
+        assert_eq!(loaded.provider_factories().len(), 0);
+        assert_eq!(loaded.descriptors()[0].kind, NativePluginKind::Channel);
+
+        // Standalone `pi-cli` session runtime ignores `Channel` plugins completely.
+        let session_runtime = loaded
+            .apply_runtime(PiRuntime::builder())
+            .build()
+            .expect("session runtime builds while ignoring channel plugins");
+        assert!(
+            session_runtime.plugin_driver().plugin_order().is_empty(),
+            "apply_runtime must register 0 session plugins for Channel libraries"
+        );
+
+        // Daemon host prepares and drives the native `ChannelPlugin` across the cdylib ABI boundary.
+        let prepare_ctx = PrepareContext::default();
+        let driver = ChannelPluginDriver::prepare(
+            &prepare_ctx,
+            loaded.channel_factories().iter().map(|factory| {
+                let factory = factory.clone();
+                move |ctx: &PrepareContext| {
+                    factory
+                        .create(ctx)
+                        .map_err(|err| pi_plugin::PrepareError::initialization(err.to_string()))
+                }
+            }),
+        )
+        .expect("daemon driver prepares native channel plugin");
+        assert_eq!(driver.channel_ids(), vec!["fixture-channel"]);
+
+        let inbox = Arc::new(RecordingInbox::default());
+        let runtime_ctx = ChannelRuntimeContext::new(Arc::clone(&inbox) as Arc<dyn InboxSink>);
+        driver.start_all(runtime_ctx).await;
+
+        // Wait briefly for the spawned `start` task to admit its greeting into `InboxSink`.
+        for _ in 0..50 {
+            if !inbox.envelopes.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(inbox.envelopes.lock().unwrap().len(), 1);
+
+        let (_abort, signal) = AbortHandle::new();
+        let receipt = driver
+            .deliver(
+                OutboundDelivery::new(
+                    "out-1",
+                    ThreadKey::new("fixture-channel", "conv-boot"),
+                    OutboundLevel::DirectReply,
+                    "reply across cdylib",
+                ),
+                signal.clone(),
+            )
+            .await
+            .expect("deliver across cdylib succeeds");
+        assert_eq!(
+            receipt.external_message_id.as_deref(),
+            Some("fixture-msg-1")
+        );
+
+        driver
+            .update_live_progress(
+                &LiveProgressTarget {
+                    thread: ThreadKey::new("fixture-channel", "conv-boot"),
+                    external_message_id: receipt.external_message_id,
+                    run_id: "run-1".to_string(),
+                },
+                &RunProgressView {
+                    stage: RunProgressStage::StreamingResponse,
+                    ..RunProgressView::default()
+                },
+                signal.clone(),
+            )
+            .await
+            .expect("live progress across cdylib succeeds");
+
+        let ctx_msgs = driver
+            .read_thread_context(&ThreadKey::new("fixture-channel", "conv-boot"), 10, signal)
+            .await
+            .expect("read_thread_context across cdylib succeeds");
+        assert_eq!(ctx_msgs.len(), 1);
+        assert_eq!(ctx_msgs[0].text, "reply across cdylib");
+
+        driver.shutdown(Duration::from_secs(1)).await;
     }
 }

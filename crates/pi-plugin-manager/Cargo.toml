@@ -10,7 +10,8 @@ build = "build.rs"
 [features]
 default = ["install", "loader"]
 install = ["dep:fs2", "dep:futures", "dep:reqwest", "dep:rustls", "dep:semver", "dep:tokio", "dep:url"]
-loader = ["dep:libloading", "dep:pi-core", "dep:pi-runtime", "dep:pi-plugin", "pi-plugin/native"]
+loader = ["dep:libloading", "dep:pi-core", "dep:pi-runtime", "dep:pi-plugin", "pi-plugin/native", "pi-plugin/channel"]
+channel = ["loader", "pi-plugin/channel"]
 ratatui = ["loader", "pi-plugin/ratatui", "pi-runtime/ratatui"]
 authoring = ["install", "loader", "dep:tempfile"]
 

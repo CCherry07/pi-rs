@@ -11,3 +11,9 @@ pub mod install;
 #[cfg(feature = "loader")]
 #[allow(unsafe_code)]
 pub mod loader;
+#[cfg(feature = "loader")]
+pub use loader::{
+    LoadedNativePlugins, NativeChannelPluginFactory, NativePluginDescriptor, NativePluginError,
+    NativePluginFactory, NativePluginLoader, NativePluginLoaderOptions, NativePlugins,
+    NativeProviderPluginFactory,
+};

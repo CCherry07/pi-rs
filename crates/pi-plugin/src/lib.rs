@@ -124,6 +124,14 @@ pub mod native;
 #[cfg(feature = "ratatui")]
 pub mod ratatui;
 
+/// Daemon-level external touchpoint contracts and atomic generation driver (zero network/vendor I/O).
+#[cfg(feature = "channel")]
+pub mod channel;
+#[cfg(feature = "channel")]
+pub use pi_plugin_macros::channel_plugin;
+
+#[cfg(all(feature = "native", feature = "channel"))]
+pub use pi_plugin_macros::{channel, channel as native_channel};
 #[cfg(feature = "native")]
 pub use pi_plugin_macros::{native_plugin, provider as native_provider};
 

@@ -1722,10 +1722,10 @@ fn intent_digest(intent: &PluginIntentFile) -> Result<String, PluginManagerError
 
 fn validate_identity(id: &str, kind: &str, source: &str) -> Result<(), PluginManagerError> {
     validate_plugin_id(id, source)?;
-    if !matches!(kind, "plugin" | "provider") {
+    if !matches!(kind, "plugin" | "provider" | "channel") {
         return Err(invalid_data(
             source,
-            "plugin kind must be plugin or provider",
+            "plugin kind must be plugin, provider, or channel",
         ));
     }
     Ok(())

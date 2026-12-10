@@ -9,6 +9,7 @@ license.workspace = true
 default = []
 native = ["dep:schemars", "serde_json/preserve_order"]
 ratatui = ["dep:ratatui-core", "dep:ratatui-widgets"]
+channel = ["tokio/rt", "tokio/time"]
 
 [dependencies]
 pi-core.workspace = true
@@ -43,6 +44,12 @@ name = "native-ratatui"
 path = "examples/native-ratatui.rs"
 crate-type = ["cdylib"]
 required-features = ["native", "ratatui"]
+
+[[example]]
+name = "native-channel"
+path = "examples/native-channel.rs"
+crate-type = ["cdylib"]
+required-features = ["native", "channel"]
 
 [dev-dependencies]
 futures.workspace = true

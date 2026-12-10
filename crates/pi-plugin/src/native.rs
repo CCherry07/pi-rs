@@ -9,6 +9,9 @@ pub use serde_json::Value as PluginOptionsValue;
 
 /// Version of the trusted Rust-ABI plugin contract.
 ///
+/// ABI 45 adds daemon-level `ChannelPlugin` support (`NativePluginKind::Channel = 3`,
+/// `CHANNEL_PLUGIN_ABI_VERSION = 1`, `NativePluginDescriptorV1::channel_abi_version`, and
+/// `ChannelPluginCreateV45`).
 /// ABI 44 exposes `SessionContext::context_budget()` and `SessionContext::pending_messages()`
 /// on the domain-neutral session capability surface.
 /// ABI 43 removes `PluginSettingsStore` from `PrepareContext`, `CommandContext`, and `CoreError`
@@ -69,7 +72,7 @@ pub use serde_json::Value as PluginOptionsValue;
 /// tool argument preparation.
 /// Hosts must reject older artifacts before resolving their Rust-ABI
 /// constructors.
-pub const NATIVE_PLUGIN_ABI_VERSION: u32 = 44;
+pub const NATIVE_PLUGIN_ABI_VERSION: u32 = 45;
 /// Ratatui companion plugin ABI version.
 ///
 /// ABI 2 adds interactive region pointer/lifecycle callbacks (`TuiRegionWidget::{hover_cursor,
@@ -77,6 +80,8 @@ pub const NATIVE_PLUGIN_ABI_VERSION: u32 = 44;
 /// `TuiEditorHint`, `TuiHost::extension_statuses`, and additional `TuiEffect` host actions
 /// (`OpenUrl`, `RunCommand`, `RequestRepaintAfterMs`).
 pub const RATATUI_PLUGIN_ABI_VERSION: u32 = 2;
+/// Daemon touchpoint channel plugin ABI version.
+pub const CHANNEL_PLUGIN_ABI_VERSION: u32 = 1;
 pub const BUILD_FINGERPRINT: &str = env!("PI_PLUGIN_BUILD_FINGERPRINT");
 /// Exact Ratatui ABI build fingerprint when `feature = "ratatui"` is enabled; empty otherwise.
 pub const RATATUI_BUILD_FINGERPRINT: &str = env!("PI_PLUGIN_RATATUI_FINGERPRINT");
@@ -132,6 +137,7 @@ pub const RATATUI_LAYOUT_HASH: u64 = 0;
 pub enum NativePluginKind {
     Plugin = 1,
     Provider = 2,
+    Channel = 3,
 }
 
 impl NativePluginKind {
@@ -139,6 +145,7 @@ impl NativePluginKind {
         match value {
             1 => Some(Self::Plugin),
             2 => Some(Self::Provider),
+            3 => Some(Self::Channel),
             _ => None,
         }
     }
@@ -182,7 +189,7 @@ pub struct NativePluginDescriptorV1 {
     pub id: NativeBytes,
     pub version: NativeBytes,
     pub build_fingerprint: NativeBytes,
-    /// Non-zero (`RATATUI_PLUGIN_ABI_VERSION`) when the library exports `pi_plugin_create_tui_v44`;
+    /// Non-zero (`RATATUI_PLUGIN_ABI_VERSION`) when the library exports `pi_plugin_create_tui_v45`;
     /// `0` for non-Ratatui plugins. Always present to keep descriptor layout identical across features.
     pub ratatui_abi_version: u32,
     /// Exact Ratatui ABI build fingerprint when `ratatui_abi_version != 0`; empty otherwise.
@@ -190,6 +197,10 @@ pub struct NativePluginDescriptorV1 {
     /// Layout signature over `ratatui-core` ABI-crossing types when `ratatui_abi_version != 0`;
     /// `0` otherwise. Always present to keep descriptor layout identical across features.
     pub ratatui_layout_hash: u64,
+    /// Non-zero (`CHANNEL_PLUGIN_ABI_VERSION`) when `kind == NativePluginKind::Channel as u32`
+    /// and the library exports `pi_channel_plugin_create_v45`; `0` otherwise.
+    /// Always present to keep descriptor layout identical across features.
+    pub channel_abi_version: u32,
 }
 
 // SAFETY: Every pointer field follows the same immutable-static invariant as
@@ -201,20 +212,27 @@ unsafe impl Sync for NativePluginDescriptorV1 {}
 pub type PluginDescriptorFnV1 = unsafe extern "C" fn() -> *const NativePluginDescriptorV1;
 pub type PluginOptionsSchemaFnV1 = unsafe fn() -> String;
 
-pub type PluginCreateV44 =
+pub type PluginCreateV45 =
     fn(&PrepareContext, &PluginOptionsValue) -> Result<Option<Arc<dyn Plugin>>, PrepareError>;
 
 #[cfg(feature = "ratatui")]
-pub type PluginCreateTuiV44 =
+pub type PluginCreateTuiV45 =
     fn(
         &PrepareContext,
         &PluginOptionsValue,
     ) -> Result<Option<(Arc<dyn Plugin>, Arc<dyn crate::ratatui::TuiPlugin>)>, PrepareError>;
 
-pub type ProviderPluginCreateV44 = fn(
+pub type ProviderPluginCreateV45 = fn(
     &PrepareContext,
     &PluginOptionsValue,
 ) -> Result<Option<Arc<dyn ProviderPlugin>>, PrepareError>;
+
+#[cfg(feature = "channel")]
+pub type ChannelPluginCreateV45 =
+    fn(
+        &PrepareContext,
+        &PluginOptionsValue,
+    ) -> Result<Option<Arc<dyn crate::channel::ChannelPlugin>>, PrepareError>;
 
 use crate::{PrepareContext, PrepareError};
 

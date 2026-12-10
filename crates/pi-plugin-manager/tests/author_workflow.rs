@@ -38,7 +38,11 @@ async fn scaffold_build_verify_install_and_construct_all_plugin_kinds() {
         toml::to_string(&config).unwrap(),
     )
     .unwrap();
-    for kind in [PluginKind::Plugin, PluginKind::Provider] {
+    for kind in [
+        PluginKind::Plugin,
+        PluginKind::Provider,
+        PluginKind::Channel,
+    ] {
         let name = format!("author-fixture-{}", kind.as_str());
         let project = root.path().join(&name);
         new_plugin(&NewOptions {
@@ -100,6 +104,13 @@ async fn scaffold_build_verify_install_and_construct_all_plugin_kinds() {
                 .as_str()
                 .to_string(),
             PluginKind::Provider => plugins.provider_factories()[0]
+                .create(&prepare_context)
+                .unwrap()
+                .unwrap()
+                .id()
+                .as_str()
+                .to_string(),
+            PluginKind::Channel => plugins.channel_factories()[0]
                 .create(&prepare_context)
                 .unwrap()
                 .unwrap()

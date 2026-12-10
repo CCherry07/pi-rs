@@ -92,20 +92,24 @@ fn abi39_exports_exact_current_constructor_symbol_set() {
         .filter(|token| {
             token.starts_with("PluginCreate")
                 || token.starts_with("ProviderPluginCreate")
+                || token.starts_with("ChannelPluginCreate")
                 || token.starts_with("pi_plugin_create")
                 || token.starts_with("pi_provider_plugin_create")
+                || token.starts_with("pi_channel_plugin_create")
         })
         .collect::<std::collections::BTreeSet<_>>();
 
     assert_eq!(
         constructors,
         std::collections::BTreeSet::from([
-            "PluginCreateTuiV44",
-            "PluginCreateV44",
-            "ProviderPluginCreateV44",
-            "pi_plugin_create_tui_v44",
-            "pi_plugin_create_v44",
-            "pi_provider_plugin_create_v44",
+            "ChannelPluginCreateV45",
+            "PluginCreateTuiV45",
+            "PluginCreateV45",
+            "ProviderPluginCreateV45",
+            "pi_channel_plugin_create_v45",
+            "pi_plugin_create_tui_v45",
+            "pi_plugin_create_v45",
+            "pi_provider_plugin_create_v45",
         ])
     );
     assert!(sources.contains("pub type PluginDescriptorFnV1"));

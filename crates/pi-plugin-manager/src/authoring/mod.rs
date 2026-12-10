@@ -41,6 +41,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum PluginKind {
     Plugin,
     Provider,
+    Channel,
 }
 
 impl PluginKind {
@@ -48,6 +49,7 @@ impl PluginKind {
         match self {
             Self::Plugin => "plugin",
             Self::Provider => "provider",
+            Self::Channel => "channel",
         }
     }
 }
@@ -58,7 +60,8 @@ impl std::str::FromStr for PluginKind {
         match value {
             "plugin" => Ok(Self::Plugin),
             "provider" => Ok(Self::Provider),
-            _ => Err("plugin kind must be plugin or provider".to_string()),
+            "channel" => Ok(Self::Channel),
+            _ => Err("plugin kind must be plugin, provider, or channel".to_string()),
         }
     }
 }

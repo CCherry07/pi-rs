@@ -113,6 +113,7 @@ pub fn package(options: &PackageOptions) -> Result<PathBuf> {
     let kind = match descriptor.kind {
         pi_plugin::native::NativePluginKind::Plugin => "plugin",
         pi_plugin::native::NativePluginKind::Provider => "provider",
+        pi_plugin::native::NativePluginKind::Channel => "channel",
     };
     let options_value = package
         .metadata

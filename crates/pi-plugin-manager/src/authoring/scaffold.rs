@@ -65,7 +65,11 @@ pub fn new_plugin(options: &NewOptions) -> Result<PathBuf> {
             Some(revision.as_str())
         }
     };
-    sdk.insert("features".into(), toml::Value::Array(vec!["native".into()]));
+    let features = match options.kind {
+        PluginKind::Plugin | PluginKind::Provider => vec!["native".into()],
+        PluginKind::Channel => vec!["native".into(), "channel".into()],
+    };
+    sdk.insert("features".into(), toml::Value::Array(features));
     let manifest = toml::Table::from_iter([
         (
             "package".into(),
@@ -97,18 +101,21 @@ pub fn new_plugin(options: &NewOptions) -> Result<PathBuf> {
     )?;
     let source_dir = staging.path().join("src");
     io(&source_dir, std::fs::create_dir(&source_dir))?;
-    let trait_name = match options.kind {
-        PluginKind::Plugin => "Plugin",
-        PluginKind::Provider => "ProviderPlugin",
-    };
-    write(
-        &source_dir.join("lib.rs"),
-        format!(
-            "use pi_plugin::prelude::*;\n\n#[derive(Default)]\npub struct MyPlugin;\n\n#[pi_plugin::native_{}]\nimpl {trait_name} for MyPlugin {{}}\n\n#[cfg(test)]\nmod tests {{\n    use super::*;\n\n    #[test]\n    fn exports_expected_identity() {{\n        assert_eq!(MyPlugin.id().as_str(), {:?});\n    }}\n}}\n",
-            options.kind.as_str(),
+    let lib_rs = match options.kind {
+        PluginKind::Plugin => format!(
+            "use pi_plugin::prelude::*;\n\n#[derive(Default)]\npub struct MyPlugin;\n\n#[pi_plugin::native_plugin]\nimpl Plugin for MyPlugin {{}}\n\n#[cfg(test)]\nmod tests {{\n    use super::*;\n\n    #[test]\n    fn exports_expected_identity() {{\n        assert_eq!(MyPlugin.id().as_str(), {:?});\n    }}\n}}\n",
             options.name,
         ),
-    )?;
+        PluginKind::Provider => format!(
+            "use pi_plugin::prelude::*;\n\n#[derive(Default)]\npub struct MyPlugin;\n\n#[pi_plugin::native_provider]\nimpl ProviderPlugin for MyPlugin {{}}\n\n#[cfg(test)]\nmod tests {{\n    use super::*;\n\n    #[test]\n    fn exports_expected_identity() {{\n        assert_eq!(MyPlugin.id().as_str(), {:?});\n    }}\n}}\n",
+            options.name,
+        ),
+        PluginKind::Channel => format!(
+            "use pi_plugin::channel::{{ChannelDeliveryError, ChannelPlugin, OutboundDelivery, OutboundReceipt}};\nuse pi_plugin::prelude::*;\n\n#[derive(Default)]\npub struct MyPlugin;\n\n#[pi_plugin::channel]\nimpl ChannelPlugin for MyPlugin {{\n    async fn deliver(\n        &self,\n        _item: OutboundDelivery,\n        _signal: AbortSignal,\n    ) -> std::result::Result<OutboundReceipt, ChannelDeliveryError> {{\n        Ok(OutboundReceipt::default())\n    }}\n}}\n\n#[cfg(test)]\nmod tests {{\n    use super::*;\n\n    #[test]\n    fn exports_expected_identity() {{\n        assert_eq!(MyPlugin.id().as_str(), {:?});\n        assert_eq!(MyPlugin.channel_id(), {:?});\n    }}\n}}\n",
+            options.name, options.name,
+        ),
+    };
+    write(&source_dir.join("lib.rs"), lib_rs)?;
     write(
         &staging.path().join("rust-toolchain.toml"),
         format!(
@@ -163,7 +170,11 @@ mod tests {
     #[test]
     fn creates_each_kind_without_overwriting_user_work() {
         let root = tempfile::tempdir().unwrap();
-        for kind in [PluginKind::Plugin, PluginKind::Provider] {
+        for kind in [
+            PluginKind::Plugin,
+            PluginKind::Provider,
+            PluginKind::Channel,
+        ] {
             let options = NewOptions {
                 destination: root.path().join(kind.as_str()),
                 name: format!("hello-{}", kind.as_str()),
