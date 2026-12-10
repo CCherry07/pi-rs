@@ -289,6 +289,9 @@ pub(crate) enum CliCommand {
         /// Optional rejection reason forwarded to the resumed session.
         #[arg(long)]
         reason: Option<String>,
+        /// Dismiss the approval as rejected without waking the sleeping session.
+        #[arg(long)]
+        silent: bool,
         /// Render the rejection resolution as machine-readable JSON.
         #[arg(long)]
         json: bool,

@@ -212,12 +212,106 @@ fn summarize_snippet(raw: &str, max_chars: usize) -> String {
     out
 }
 
-/// Fail-closed static classifier for single read-only diagnostic shell commands.
+/// Maximum number of `&&`-chained read-only commands permitted in a single shell invocation.
+const MAX_READONLY_CHAIN_SEGMENTS: usize = 8;
+
+/// Fail-closed static classifier for single or `&&`-chained read-only diagnostic shell commands.
 ///
-/// Rejects all shell chaining, pipes, redirections, subshells, process substitutions,
-/// variable expansions, leading environment assignments, path-qualified binaries, and
-/// flags capable of mutating files, spawning child commands, or blocking indefinitely.
+/// Allows `&&`-chained sequences only when every segment independently passes single-command
+/// read-only validation (bounded to 8 segments). Rejects single `&`, `&&&`, `;`, pipes, `||`,
+/// redirections, subshells, process substitutions, variable expansions, leading environment
+/// assignments, path-qualified binaries, and flags capable of mutating files, spawning child
+/// commands, or blocking indefinitely.
 pub fn is_safe_readonly_shell_command(cmd: &str) -> bool {
+    let Some(segments) = split_readonly_and_chain(cmd) else {
+        return false;
+    };
+    segments
+        .into_iter()
+        .all(is_safe_readonly_single_shell_command)
+}
+
+fn split_readonly_and_chain(cmd: &str) -> Option<Vec<&str>> {
+    let bytes = cmd.as_bytes();
+    let mut segments = Vec::new();
+    let mut seg_start = 0_usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut idx = 0_usize;
+
+    while idx < bytes.len() {
+        let ch = bytes[idx];
+        if in_single {
+            if ch == b'\'' {
+                in_single = false;
+            }
+            idx += 1;
+        } else if in_double {
+            match ch {
+                b'"' => {
+                    in_double = false;
+                    idx += 1;
+                }
+                b'\\' => {
+                    if idx + 1 >= bytes.len() {
+                        return None;
+                    }
+                    idx += 2;
+                }
+                _ => idx += 1,
+            }
+        } else {
+            match ch {
+                b'\'' => {
+                    in_single = true;
+                    idx += 1;
+                }
+                b'"' => {
+                    in_double = true;
+                    idx += 1;
+                }
+                b'\\' => {
+                    if idx + 1 >= bytes.len() {
+                        return None;
+                    }
+                    idx += 2;
+                }
+                b'&' => {
+                    if idx + 1 >= bytes.len() || bytes[idx + 1] != b'&' {
+                        return None;
+                    }
+                    if idx + 2 < bytes.len() && bytes[idx + 2] == b'&' {
+                        return None;
+                    }
+                    let segment = cmd[seg_start..idx].trim();
+                    if segment.is_empty() {
+                        return None;
+                    }
+                    segments.push(segment);
+                    if segments.len() >= MAX_READONLY_CHAIN_SEGMENTS {
+                        return None;
+                    }
+                    idx += 2;
+                    seg_start = idx;
+                }
+                _ => idx += 1,
+            }
+        }
+    }
+
+    if in_single || in_double {
+        return None;
+    }
+
+    let tail = cmd[seg_start..].trim();
+    if tail.is_empty() {
+        return None;
+    }
+    segments.push(tail);
+    Some(segments)
+}
+
+fn is_safe_readonly_single_shell_command(cmd: &str) -> bool {
     let Some(tokens) = tokenize_simple_shell_words(cmd) else {
         return false;
     };
@@ -654,5 +748,46 @@ mod tests {
                 .is_defer(),
             "foreground Owner schedule call with missing action must fail closed via deferral"
         );
+    }
+
+    #[test]
+    fn shell_classifier_allows_pure_readonly_and_chains_while_failing_closed_on_unsafe_chains() {
+        for safe_chain in [
+            "git status && git log -n 3",
+            "git status -sb && git log -n 3 --oneline",
+            "git -C /tmp/repo status && git -C /tmp/repo log -n 3 --oneline",
+            "pwd && git rev-parse HEAD && git branch --show-current",
+            "ls -la && wc -l Cargo.toml && head -n 5 Cargo.toml",
+            "pwd && pwd && pwd && pwd && pwd && pwd && pwd && pwd",
+        ] {
+            assert!(
+                is_safe_readonly_shell_command(safe_chain),
+                "expected pure read-only && chain to pass: {safe_chain:?}"
+            );
+        }
+
+        for unsafe_chain in [
+            "git status && git push",
+            "git status && rm -rf /tmp/x",
+            "git status && cd /etc && ls",
+            "git status & git log -n 3",
+            "git status &&& git log -n 3",
+            "git status && ",
+            "&& git status",
+            "git status && && git log -n 3",
+            "git status && (git log -n 3)",
+            "git status && git log -n 3 > /tmp/out",
+            "git status && $(whoami)",
+            "git status \\&& git log -n 3",
+            "git status ; git log -n 3",
+            "git status || git log -n 3",
+            "git status && 'unclosed",
+            "pwd && pwd && pwd && pwd && pwd && pwd && pwd && pwd && pwd",
+        ] {
+            assert!(
+                !is_safe_readonly_shell_command(unsafe_chain),
+                "expected unsafe/malformed && chain to fail closed: {unsafe_chain:?}"
+            );
+        }
     }
 }

@@ -94,10 +94,12 @@ async fn run_with_exit_code(
     if let Some(CliCommand::Reject {
         approval_id,
         reason,
+        silent,
         json,
     }) = &cli.command
     {
-        return commands::daemon::run_reject(&cli, approval_id, reason.as_deref(), *json).await;
+        return commands::daemon::run_reject(&cli, approval_id, reason.as_deref(), *silent, *json)
+            .await;
     }
     if let Some(CliCommand::Attach { target, takeover }) = cli.command.clone() {
         match modes::attach::run_attach(&cli, target.as_deref(), takeover).await? {

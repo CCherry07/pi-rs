@@ -665,6 +665,18 @@ impl Plugin for DaemonSessionPlugin {
 
         let mut sections = Vec::new();
 
+        // 0. For Owner daemon sessions, guide tool choice toward direct read-only tools so
+        //    routine inspection does not needlessly trip unattended `codemode` approvals.
+        if !self.state.is_guest_oncall {
+            sections.push(
+                "## Unattended Daemon Execution Guidance\n\
+                 - Prefer direct read-only tools (`read`, `grep`, `find`, `ls`, `workspace_enter`, and single or `&&`-chained read-only `bash` diagnostics such as `git status && git log -n 3`) for inspection and queries.\n\
+                 - Avoid using `codemode` for routine read-only checks; `codemode` requires explicit owner approval in unattended daemon mode.\n\
+                 - When inspecting or editing a repository before any workspace is entered, call `workspace_enter` with a configured preset (`read_only` for inspection, `isolated_worktree` for edits)."
+                    .to_owned(),
+            );
+        }
+
         // 1. If an Owner session has promoted into a repository via `workspace_enter`, inject
         //    the live entered working directory, branch, and repository instructions per run.
         if !self.state.is_guest_oncall

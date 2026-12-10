@@ -13,6 +13,10 @@ use crate::{ApprovalResolution, DaemonError, PendingApproval};
 /// Maximum single NDJSON IPC frame size accepted over `daemon.sock` (16 MiB).
 pub const MAX_IPC_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
+fn default_true() -> bool {
+    true
+}
+
 /// Counts of [`crate::DurableInbox`] events grouped by lifecycle status.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -440,6 +444,8 @@ pub enum IpcRequest {
         reason: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         actor_id: Option<String>,
+        #[serde(default = "default_true")]
+        wake: bool,
     },
     Revise {
         approval_id: String,
@@ -861,11 +867,35 @@ impl DaemonIpcClient {
         reason: Option<String>,
         actor_id: Option<String>,
     ) -> Result<(ApprovalResolution, Option<String>), DaemonError> {
+        self.reject_with_wake(approval_id, reason, actor_id, true)
+            .await
+    }
+
+    pub async fn dismiss_approval(
+        &self,
+        approval_id: impl Into<String>,
+        reason: Option<String>,
+        actor_id: Option<String>,
+    ) -> Result<ApprovalResolution, DaemonError> {
+        let (resolution, _wake) = self
+            .reject_with_wake(approval_id, reason, actor_id, false)
+            .await?;
+        Ok(resolution)
+    }
+
+    pub async fn reject_with_wake(
+        &self,
+        approval_id: impl Into<String>,
+        reason: Option<String>,
+        actor_id: Option<String>,
+        wake: bool,
+    ) -> Result<(ApprovalResolution, Option<String>), DaemonError> {
         match self
             .request(&IpcRequest::Reject {
                 approval_id: approval_id.into(),
                 reason,
                 actor_id,
+                wake,
             })
             .await?
         {
@@ -2085,5 +2115,88 @@ mod tests {
         let encoded_live = serde_json::to_vec(&live_frame).unwrap();
         let decoded_live: IpcResponse = serde_json::from_slice(&encoded_live).unwrap();
         assert_eq!(decoded_live, live_frame);
+    }
+
+    #[tokio::test]
+    async fn silent_reject_closes_approval_and_notifies_attach_without_waking_inbox() {
+        // Backward compatibility: older clients omitting `wake` default to `wake = true`.
+        let legacy_reject: IpcRequest =
+            serde_json::from_str(r#"{"type":"reject","approvalId":"appr-legacy"}"#).unwrap();
+        assert_eq!(
+            legacy_reject,
+            IpcRequest::Reject {
+                approval_id: "appr-legacy".to_owned(),
+                reason: None,
+                actor_id: None,
+                wake: true,
+            }
+        );
+
+        let temp = tempfile::tempdir().unwrap();
+        let agent_dir = temp.path().join("agent");
+        let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+        let store = DaemonStore::open(&daemon_dir).unwrap();
+
+        let pairing = PairingService::new(store.clone());
+        let outbox = crate::DurableOutbox::new(store.clone(), pairing);
+        let approvals = crate::ApprovalService::new(store.clone(), outbox);
+        let now_ms = pi_utils::time::unix_timestamp_ms();
+        let thread = ThreadKey::new("local-webhook", "chat-1");
+        let run_ctx = crate::RunOutboxContext::conversational(thread.clone()).with_now_ms(now_ms);
+        let args_val = serde_json::json!({ "code": "1 + 1" });
+        let (pending, _card) = approvals
+            .defer_and_enqueue(crate::approval_gate::DeferApprovalParams {
+                session_id: "sess-stale",
+                run_id: "run-stale",
+                tool_call_id: "tc-stale",
+                tool_name: "codemode",
+                canonical_args_json: crate::canonical_json_string(&args_val),
+                canonical_args_hash: crate::canonical_args_hash(&args_val),
+                summary: "stale codemode check".to_owned(),
+                run_ctx: Some(&run_ctx),
+                fallback_target: &crate::OutboxTarget::Thread { thread },
+                fallback_workspace: None,
+                now_ms,
+            })
+            .unwrap();
+
+        let driver = Arc::new(ChannelPluginDriver::empty());
+        let host = Arc::new(RecordingHost::default());
+        let bound = DaemonEngine::bind_with_dir(
+            daemon_dir,
+            store.clone(),
+            driver,
+            host,
+            None,
+            DaemonEngineOptions::default(),
+        )
+        .unwrap();
+        let running = bound.spawn();
+
+        let client = DaemonIpcClient::for_agent_dir(&agent_dir);
+        let (resolution, wake_receipt) = client
+            .reject_with_wake(
+                &pending.approval_id,
+                Some("stale approval dismissed".to_owned()),
+                Some("cli:owner".to_owned()),
+                false,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(resolution.approval.status, crate::ApprovalStatus::Rejected);
+        assert_eq!(
+            wake_receipt, None,
+            "silent reject must not enqueue an inbox wake receipt"
+        );
+
+        let status = client.status().await.unwrap();
+        assert_eq!(status.pending_approvals, 0);
+        assert_eq!(status.inbox.pending, 0);
+        assert_eq!(status.inbox.claimed, 0);
+        assert_eq!(status.inbox.completed, 0);
+
+        client.stop().await.unwrap();
+        running.stop_and_join().await.unwrap();
     }
 }

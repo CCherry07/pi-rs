@@ -61,6 +61,9 @@ pub(crate) enum AttachCommand {
         approval_id: String,
         reason: Option<String>,
     },
+    Dismiss {
+        approval_id: String,
+    },
     Revise {
         approval_id: String,
         instruction: String,
@@ -597,6 +600,9 @@ impl AttachApp {
                                     reason: None,
                                 });
                             }
+                            KeyCode::Char('x' | 'X') if !ctrl && !alt => {
+                                return Some(AttachCommand::Dismiss { approval_id });
+                            }
                             KeyCode::Char('r' | 'R') if !ctrl && !alt => {
                                 view.modal_mode = ApprovalModalMode::ReviseInput {
                                     draft: String::new(),
@@ -749,6 +755,19 @@ impl AttachApp {
                     view.remove_pending_approval(&approval_id);
                 }
                 self.set_status_notice(format!("Rejected {approval_id}"));
+                Ok(None)
+            }
+            AttachCommand::Dismiss { approval_id } => {
+                client
+                    .dismiss_approval(&approval_id, None, Some("attach:owner".to_owned()))
+                    .await
+                    .map_err(|err| format_ipc_error(sock, err))?;
+                if let AttachScreen::Session(view) = &mut self.screen {
+                    view.remove_pending_approval(&approval_id);
+                }
+                self.set_status_notice(format!(
+                    "Dismissed {approval_id} silently (session not woken)"
+                ));
                 Ok(None)
             }
             AttachCommand::Revise {
@@ -1058,7 +1077,7 @@ fn render_session_view(
 
     let composer_line = if has_modal {
         Line::from(Span::styled(
-            " Resolve pending approval above ([y]/[n]/[r]), or press Ctrl-T for local takeover",
+            " Resolve pending approval above ([y]/[n]/[x]/[r]), or press Ctrl-T for local takeover",
             theme.fg(FgToken::Dim),
         ))
     } else if view.composer.is_empty() {
@@ -1125,6 +1144,11 @@ fn render_approval_modal(
             Span::styled(
                 "[n] Reject",
                 theme.fg(FgToken::Error).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("   "),
+            Span::styled(
+                "[x] Dismiss (silent)",
+                theme.fg(FgToken::Warning).add_modifier(Modifier::BOLD),
             ),
             Span::raw("   "),
             Span::styled(
@@ -2244,6 +2268,12 @@ mod tests {
             Some(AttachCommand::Reject {
                 approval_id: "appr-99".to_owned(),
                 reason: None,
+            })
+        );
+        assert_eq!(
+            app.handle_key(key(KeyCode::Char('x'))),
+            Some(AttachCommand::Dismiss {
+                approval_id: "appr-99".to_owned(),
             })
         );
 

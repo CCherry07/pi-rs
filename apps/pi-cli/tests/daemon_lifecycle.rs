@@ -877,3 +877,128 @@ async fn daemon_start_fails_fast_and_surfaces_log_on_invalid_startup_config() {
         "daemon.log must contain the startup error reason, got: {log_contents:?}"
     );
 }
+
+#[tokio::test]
+async fn cli_reject_silent_dismisses_pending_approval_without_waking_llm() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo_dir = temp.path().join("repo");
+    let agent_dir = temp.path().join("agent");
+    fs::create_dir_all(&repo_dir).unwrap();
+    fs::create_dir_all(&agent_dir).unwrap();
+
+    // Scripted provider ONLY has 1 turn: the deferred tool call! If `pi reject --silent` woke
+    // the LLM, the server would panic on an unexpected 2nd request and fail the test.
+    let provider = MockOpenAiServer::start(vec![ScriptedTurn::ToolCalls(vec![(
+        "call_defer_silent",
+        "bash",
+        json!({ "command": "git push origin main" }),
+    )])])
+    .await;
+
+    let models_json = json!({
+        "providers": {
+            "mock-openai": {
+                "baseUrl": provider.base_url,
+                "api": "openai-completions",
+                "apiKey": "test-key",
+                "models": [{ "id": "test-model", "name": "Test Model" }]
+            }
+        }
+    });
+    fs::write(
+        agent_dir.join("models.json"),
+        serde_json::to_string_pretty(&models_json).unwrap(),
+    )
+    .unwrap();
+
+    let mut cleanup = DaemonCleanupGuard {
+        cwd: repo_dir.clone(),
+        agent_dir: agent_dir.clone(),
+        pid: None,
+    };
+
+    let start_out = run_pi_cli(
+        &repo_dir,
+        &agent_dir,
+        &[
+            "--offline",
+            "--no-extensions",
+            "--no-mcp",
+            "daemon",
+            "start",
+            "--webhook-addr",
+            "127.0.0.1:0",
+            "--webhook-secret",
+            "silent-secret",
+            "--json",
+        ],
+    );
+    assert!(
+        start_out.status.success(),
+        "daemon start failed: {}",
+        String::from_utf8_lossy(&start_out.stderr)
+    );
+    let start_json: Value = serde_json::from_slice(&start_out.stdout).unwrap();
+    cleanup.pid = start_json["pid"].as_u64().map(|p| p as u32);
+    let webhook_addr: SocketAddr = start_json["webhookListenAddr"]
+        .as_str()
+        .expect("webhookListenAddr")
+        .parse()
+        .unwrap();
+
+    let (status_code, resp_body) = post_webhook_json(
+        webhook_addr,
+        "/v1/inbox/chat",
+        "silent-secret",
+        &json!({
+            "conversationId": "dm-silent",
+            "threadId": "t-1",
+            "text": "Push to main"
+        }),
+    )
+    .await;
+    assert_eq!(status_code, 202, "body={resp_body}");
+
+    let client = DaemonIpcClient::for_agent_dir(&agent_dir);
+    let approval_id = {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let status = client.status().await.unwrap();
+            if let Some(id) = status.pending_approval_ids.first() {
+                break id.clone();
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for approval");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    };
+    assert_eq!(provider.captured_request_count(), 1);
+
+    let reject_out = run_pi_cli(
+        &repo_dir,
+        &agent_dir,
+        &["reject", &approval_id, "--silent", "--json"],
+    );
+    assert!(
+        reject_out.status.success(),
+        "pi reject --silent failed: {}",
+        String::from_utf8_lossy(&reject_out.stderr)
+    );
+    let reject_json: Value = serde_json::from_slice(&reject_out.stdout).unwrap();
+    assert_eq!(reject_json["silent"], json!(true));
+    assert_eq!(reject_json["wakeReceiptId"], Value::Null);
+    assert_eq!(reject_json["approval"]["status"], json!("rejected"));
+
+    // Give the daemon loop a beat to prove no wake occurs.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let post_status = client.status().await.unwrap();
+    assert_eq!(post_status.pending_approvals, 0);
+    assert_eq!(
+        provider.captured_request_count(),
+        1,
+        "silent reject must not wake the LLM for an extra turn"
+    );
+
+    let stop_out = run_pi_cli(&repo_dir, &agent_dir, &["daemon", "stop"]);
+    assert!(stop_out.status.success());
+    cleanup.pid = None;
+}

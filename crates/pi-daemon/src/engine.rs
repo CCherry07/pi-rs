@@ -885,13 +885,26 @@ async fn dispatch_ipc_request(
             approval_id,
             reason,
             actor_id,
-        } => resolve_and_wake_approval(
-            state,
-            &approval_id,
-            ApprovalAction::Reject { reason },
-            actor_id,
-            now_ms,
-        ),
+            wake,
+        } => {
+            if wake {
+                resolve_and_wake_approval(
+                    state,
+                    &approval_id,
+                    ApprovalAction::Reject { reason },
+                    actor_id,
+                    now_ms,
+                )
+            } else {
+                resolve_approval_silently(
+                    state,
+                    &approval_id,
+                    ApprovalAction::Reject { reason },
+                    actor_id,
+                    now_ms,
+                )
+            }
+        }
         IpcRequest::Revise {
             approval_id,
             instruction,
@@ -1018,5 +1031,34 @@ fn resolve_and_wake_approval(
     Ok(IpcResponse::ApprovalResolved {
         resolution: Box::new(resolution),
         wake_receipt_id,
+    })
+}
+
+fn resolve_approval_silently(
+    state: &Arc<EngineSharedState>,
+    approval_id: &str,
+    action: ApprovalAction,
+    actor_id: Option<String>,
+    now_ms: i64,
+) -> Result<IpcResponse, DaemonError> {
+    let actor = actor_id
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "cli:owner".to_owned());
+
+    let resolution = state
+        .approvals
+        .resolve_approval(approval_id, action, &actor, now_ms)?;
+
+    let _ = state
+        .live_events_tx
+        .send(DaemonLiveEvent::ApprovalResolved {
+            session_id: resolution.approval.session_id.clone(),
+            approval: Box::new(resolution.approval.clone()),
+        });
+
+    Ok(IpcResponse::ApprovalResolved {
+        resolution: Box::new(resolution),
+        wake_receipt_id: None,
     })
 }

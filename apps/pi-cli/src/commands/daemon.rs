@@ -137,15 +137,17 @@ pub(crate) async fn run_reject(
     cli: &Cli,
     approval_id: &str,
     reason: Option<&str>,
+    silent: bool,
     json_output: bool,
 ) -> Result<i32, String> {
     let agent_dir = resolve_agent_dir_only(cli)?;
     let client = DaemonIpcClient::for_agent_dir(&agent_dir);
     let (resolution, wake_receipt_id) = client
-        .reject(
+        .reject_with_wake(
             approval_id,
             reason.map(str::to_owned),
             Some("cli:owner".to_owned()),
+            !silent,
         )
         .await
         .map_err(|err| format_ipc_error(&agent_dir, err))?;
@@ -154,10 +156,18 @@ pub(crate) async fn run_reject(
         let payload = json!({
             "approval": resolution.approval,
             "wakeReceiptId": wake_receipt_id,
+            "silent": silent,
         });
         println!(
             "{}",
             serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
+        );
+    } else if silent {
+        println!(
+            "Dismissed {} for tool `{}` on session {} silently (session not woken).",
+            resolution.approval.approval_id,
+            resolution.approval.tool_name,
+            resolution.approval.session_id
         );
     } else {
         println!(

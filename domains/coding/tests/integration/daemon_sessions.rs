@@ -544,6 +544,19 @@ async fn owner_session_starts_in_personal_home_promotes_lazily_to_isolated_workt
         "pub fn status() -> &'static str { \"fixed\" }\n"
     );
 
+    // Owner unattended prompt includes direct read-only / codemode guidance.
+    let first_owner_req = provider
+        .captured_requests()
+        .first()
+        .cloned()
+        .expect("captured owner request")
+        .to_string();
+    assert!(
+        first_owner_req.contains("Unattended Daemon Execution Guidance")
+            && first_owner_req.contains("Avoid using `codemode` for routine read-only checks"),
+        "expected Owner unattended guidance in system prompt, got: {first_owner_req}"
+    );
+
     // 3. Create a second clean worktree; `prune_clean_idle(0)` must prune the clean one
     //    while preserving the dirty worktree!
     let clean_wt: pi_coding::ManagedWorktree = runner
@@ -885,6 +898,7 @@ async fn guest_oncall_session_strips_hermes_memory_bash_and_personal_mcp_servers
         "RESTARTED_PROD_CLUSTER",
         "OWNER_PRIVATE_MCP_OAUTH_8842",
         "OWNER_PRIVATE_AUTH_JSON_9931",
+        "Unattended Daemon Execution Guidance",
     ] {
         assert!(
             !serialized_req1.contains(secret) && !serialized_req2.contains(secret),
