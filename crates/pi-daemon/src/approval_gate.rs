@@ -524,6 +524,182 @@ impl ApprovalService {
         }
     }
 
+    /// Atomically resolves `approval_id`, enqueues a trusted [`InboundKind::ApprovalDecision`] wake
+    /// into `inbox_events`, and records its matching one-time `approval_wake_ticket:<approval_id>`
+    /// inside a single `IMMEDIATE` SQLite transaction so no concurrent scheduler tick can ever
+    /// claim the wake row before its wake ticket exists in `state.db`.
+    pub fn resolve_and_enqueue_ipc_wake<F>(
+        &self,
+        approval_id: &str,
+        action: ApprovalAction,
+        actor_id: &str,
+        wake_thread_resolver: F,
+        now_ms: i64,
+    ) -> Result<(ApprovalResolution, Option<String>), DaemonError>
+    where
+        F: FnOnce(&PendingApproval) -> ThreadKey,
+    {
+        use pi_plugin::channel::{ChannelPrincipal, InboundEnvelope, InboundKind};
+
+        let approval_id = require_non_empty(approval_id, "approval_id")?;
+        let actor_id = require_non_empty(actor_id, "actor_id")?;
+        if let ApprovalAction::Revise { ref instruction } = action {
+            require_non_empty(instruction, "revise.instruction")?;
+        }
+
+        enum TxWakeOutcome {
+            ResolvedAndQueued(Box<ApprovalResolution>, Option<String>),
+            Expired { expires_at_ms: i64 },
+        }
+
+        let outcome = self.store.with_immediate_tx(|tx| {
+            let existing = tx
+                .query_row(
+                    "SELECT approval_id, session_id, run_id, tool_call_id, tool_name,
+                            canonical_args_json, canonical_args_hash, summary, thread_json,
+                            workspace, status, created_at_ms, expires_at_ms,
+                            resolved_at_ms, resolved_by, resolution_note
+                     FROM pending_approvals
+                     WHERE approval_id = ?1",
+                    params![approval_id],
+                    |row| Ok(decode_pending_approval_row(row)),
+                )
+                .optional()
+                .map_err(classify_sqlite_error)?
+                .transpose()?
+                .ok_or_else(|| {
+                    DaemonError::InvalidInput(format!("unknown approval_id: {approval_id}"))
+                })?;
+
+            if existing.status != ApprovalStatus::Pending {
+                return Err(DaemonError::InvalidInput(format!(
+                    "approval {approval_id} is already {:?}",
+                    existing.status
+                )));
+            }
+
+            if existing.expires_at_ms <= now_ms {
+                tx.execute(
+                    "UPDATE pending_approvals
+                     SET status = 'expired',
+                         resolved_at_ms = ?1
+                     WHERE approval_id = ?2 AND status = 'pending'",
+                    params![now_ms, approval_id],
+                )
+                .map_err(classify_sqlite_error)?;
+                return Ok(TxWakeOutcome::Expired {
+                    expires_at_ms: existing.expires_at_ms,
+                });
+            }
+
+            let (new_status, resolution_note, minted_grant) = match action.clone() {
+                ApprovalAction::Approve => {
+                    let grant = ApprovalGrant {
+                        grant_id: Uuid::now_v7().to_string(),
+                        approval_id: existing.approval_id.clone(),
+                        session_id: existing.session_id.clone(),
+                        tool_name: existing.tool_name.clone(),
+                        canonical_args_hash: existing.canonical_args_hash.clone(),
+                        created_at_ms: now_ms,
+                        expires_at_ms: now_ms.saturating_add(self.grant_ttl_ms),
+                        consumed_at_ms: None,
+                    };
+                    tx.execute(
+                        "INSERT INTO approval_grants (
+                            grant_id, approval_id, session_id, tool_name,
+                            canonical_args_hash, created_at_ms, expires_at_ms, consumed_at_ms
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL)",
+                        params![
+                            grant.grant_id,
+                            grant.approval_id,
+                            grant.session_id,
+                            grant.tool_name,
+                            grant.canonical_args_hash,
+                            grant.created_at_ms,
+                            grant.expires_at_ms,
+                        ],
+                    )
+                    .map_err(classify_sqlite_error)?;
+                    (ApprovalStatus::Approved, None, Some(grant))
+                }
+                ApprovalAction::Reject { reason } => {
+                    (ApprovalStatus::Rejected, clean_opt_string(reason), None)
+                }
+                ApprovalAction::Revise { instruction } => (
+                    ApprovalStatus::Revised,
+                    Some(instruction.trim().to_owned()),
+                    None,
+                ),
+            };
+
+            tx.execute(
+                "UPDATE pending_approvals
+                 SET status = ?1,
+                     resolved_at_ms = ?2,
+                     resolved_by = ?3,
+                     resolution_note = ?4
+                 WHERE approval_id = ?5 AND status = 'pending'",
+                params![
+                    new_status.as_sql(),
+                    now_ms,
+                    actor_id,
+                    resolution_note,
+                    approval_id,
+                ],
+            )
+            .map_err(classify_sqlite_error)?;
+
+            let mut updated = existing;
+            updated.status = new_status;
+            updated.resolved_at_ms = Some(now_ms);
+            updated.resolved_by = Some(actor_id.to_owned());
+            updated.resolution_note = resolution_note;
+
+            let wake_thread = wake_thread_resolver(&updated);
+            let envelope = InboundEnvelope::new(
+                wake_thread,
+                ChannelPrincipal::new(actor_id).with_verified_owner(true),
+                InboundKind::ApprovalDecision {
+                    approval_id: updated.approval_id.clone(),
+                    decision: action,
+                    actor_id: actor_id.to_owned(),
+                },
+            );
+            let admit_outcome = crate::inbox::admit_trusted_in_tx(tx, envelope, now_ms)?;
+            let wake_receipt_id = admit_outcome.receipt_id().map(str::to_owned);
+
+            if let Some(ref event_id) = wake_receipt_id {
+                let meta_key = format!("approval_wake_ticket:{}", updated.approval_id);
+                let value_json = serde_json::to_string(event_id)
+                    .map_err(|err| DaemonError::FatalStorage(err.to_string()))?;
+                tx.execute(
+                    "INSERT INTO daemon_meta (key, value_json, updated_at_ms)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(key) DO UPDATE SET
+                         value_json = excluded.value_json,
+                         updated_at_ms = excluded.updated_at_ms",
+                    params![meta_key, value_json, now_ms],
+                )
+                .map_err(classify_sqlite_error)?;
+            }
+
+            Ok(TxWakeOutcome::ResolvedAndQueued(
+                Box::new(ApprovalResolution {
+                    approval: updated,
+                    grant: minted_grant,
+                }),
+                wake_receipt_id,
+            ))
+        })?;
+
+        match outcome {
+            TxWakeOutcome::ResolvedAndQueued(res, receipt) => Ok((*res, receipt)),
+            TxWakeOutcome::Expired { expires_at_ms } => Err(DaemonError::InvalidInput(format!(
+                "approval {approval_id} expired at {expires_at_ms}"
+            ))),
+        }
+    }
+
     /// Persists a one-time wake ticket binding `approval_id` to the exact `DurableInbox` `event_id`
     /// enqueued after an authenticated `daemon.sock` IPC approval resolution (`pi approve` / `pi reject`).
     pub fn record_ipc_wake_ticket(

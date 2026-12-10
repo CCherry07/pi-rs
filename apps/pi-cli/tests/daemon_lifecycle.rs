@@ -403,3 +403,175 @@ async fn cli_daemon_end_to_end_webhook_wake_defer_cli_approve_and_idle_eviction(
     );
     cleanup.pid = None;
 }
+
+#[test]
+fn cli_daemon_start_rejects_home_and_symlink_paths_without_creating_logs_and_hardens_daemon_log_0600()
+ {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let project_dir = root.join("project");
+    fs::create_dir_all(&project_dir).unwrap();
+
+    // 1. `--agent-dir "$HOME" daemon start` must fail before creating `$HOME/logs` or `$HOME/daemon`.
+    let fake_home = root.join("fake-home");
+    fs::create_dir_all(&fake_home).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake_home, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let home_out = Command::new(env!("CARGO_BIN_EXE_pi"))
+        .env("HOME", &fake_home)
+        .arg("--cwd")
+        .arg(&project_dir)
+        .arg("--agent-dir")
+        .arg(&fake_home)
+        .args([
+            "--offline",
+            "--no-extensions",
+            "--no-mcp",
+            "daemon",
+            "start",
+        ])
+        .output()
+        .expect("run pi daemon start against $HOME");
+    assert!(
+        !home_out.status.success(),
+        "expected pi daemon start on $HOME to be rejected"
+    );
+    assert!(
+        !fake_home.join("logs").exists(),
+        "pi daemon start must not create $HOME/logs before rejecting $HOME"
+    );
+    assert!(
+        !fake_home.join("daemon").exists(),
+        "pi daemon start must not create $HOME/daemon before rejecting $HOME"
+    );
+
+    // 2. Nonexistent `agent_dir` under a symlinked parent directory (and direct symlinked `agent_dir`)
+    // must be rejected without creating directories or log files through the symlink.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let real_parent = root.join("real-parent");
+        fs::create_dir_all(&real_parent).unwrap();
+        fs::set_permissions(&real_parent, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let symlink_parent = root.join("symlink-parent");
+        symlink(&real_parent, &symlink_parent).unwrap();
+
+        let nested_under_symlink = symlink_parent.join("nested-agent");
+        let symlink_parent_out = run_pi_cli(
+            &project_dir,
+            &nested_under_symlink,
+            &[
+                "--offline",
+                "--no-extensions",
+                "--no-mcp",
+                "daemon",
+                "start",
+            ],
+        );
+        assert!(
+            !symlink_parent_out.status.success(),
+            "expected agent_dir under symlinked parent to be rejected"
+        );
+        assert!(
+            !real_parent.join("nested-agent").exists(),
+            "pi daemon start must not create agent_dir through symlinked ancestor"
+        );
+        assert!(
+            !real_parent.join("logs").exists(),
+            "pi daemon start must not create logs dir through symlinked ancestor"
+        );
+
+        let direct_symlink_agent = root.join("direct-symlink-agent");
+        symlink(&real_parent, &direct_symlink_agent).unwrap();
+        let direct_symlink_out = run_pi_cli(
+            &project_dir,
+            &direct_symlink_agent,
+            &[
+                "--offline",
+                "--no-extensions",
+                "--no-mcp",
+                "daemon",
+                "start",
+            ],
+        );
+        assert!(
+            !direct_symlink_out.status.success(),
+            "expected symlinked agent_dir to be rejected"
+        );
+        assert!(
+            !real_parent.join("daemon").exists() && !real_parent.join("logs").exists(),
+            "pi daemon start must not create daemon/ or logs/ inside symlink target"
+        );
+
+        // 3. Pre-existing `0644` `<agent_dir>/daemon/daemon.log` must be hardened to `0600`
+        // (preserving existing contents in append mode) on `pi daemon start`.
+        let valid_agent = root.join("valid-agent");
+        let daemon_subdir = valid_agent.join("daemon");
+        fs::create_dir_all(&daemon_subdir).unwrap();
+        fs::set_permissions(&valid_agent, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&daemon_subdir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let pre_existing_log = daemon_subdir.join("daemon.log");
+        fs::write(&pre_existing_log, b"pre-existing log entry\n").unwrap();
+        fs::set_permissions(&pre_existing_log, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            fs::metadata(&pre_existing_log)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+
+        let mut cleanup = DaemonCleanupGuard {
+            cwd: project_dir.clone(),
+            agent_dir: valid_agent.clone(),
+            pid: None,
+        };
+        let start_out = run_pi_cli(
+            &project_dir,
+            &valid_agent,
+            &[
+                "--offline",
+                "--no-extensions",
+                "--no-mcp",
+                "daemon",
+                "start",
+                "--json",
+            ],
+        );
+        assert!(
+            start_out.status.success(),
+            "pi daemon start failed on valid_agent:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&start_out.stdout),
+            String::from_utf8_lossy(&start_out.stderr),
+        );
+        let start_json: Value =
+            serde_json::from_slice(&start_out.stdout).expect("parse start JSON");
+        cleanup.pid = start_json["pid"].as_u64().map(|p| p as u32);
+
+        let hardened_mode = fs::metadata(&pre_existing_log)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            hardened_mode, 0o600,
+            "expected pre-existing 0644 daemon.log to be hardened to 0600, got {hardened_mode:o}"
+        );
+        let log_contents = fs::read_to_string(&pre_existing_log).unwrap();
+        assert!(
+            log_contents.starts_with("pre-existing log entry\n"),
+            "daemon.log should open in append mode without truncating prior history"
+        );
+
+        let stop_out = run_pi_cli(&project_dir, &valid_agent, &["daemon", "stop"]);
+        assert!(stop_out.status.success());
+        cleanup.pid = None;
+    }
+}

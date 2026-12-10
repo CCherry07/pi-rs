@@ -576,7 +576,7 @@ pi-session           -> pi-core + pi-plugin + pi-runtime
 pi-daemon            -> pi-core + pi-plugin (channel) + pi-utils + rusqlite (bundled WAL) + fs2 + axum
 pi-settings          -> serde JSON + filesystem persistence only
 pi                   -> pi-session + pi-runtime + pi-core + pi-plugin + pi-provider + optional generic plugins
-pi-coding            -> pi + pi-session + pi-settings + pi-runtime + domains/coding/plugins/* + plugin loaders
+pi-coding            -> pi + pi-daemon + pi-session + pi-settings + pi-runtime + domains/coding/plugins/* + plugin loaders
 pi-rpc               -> pi-agent + pi-core + pi-session
 pi-plugin-mcp        -> pi-core + pi-plugin + Pi-owned MCP protocol/transports + rmcp OAuth + filesystem configuration persistence
 pi-acp               -> pi-agent + pi-core + pi-plugin + pi-plugin-mcp + pi-session + official ACP SDK
@@ -5052,7 +5052,7 @@ tokens and zero idle session RAM between discrete wakes:
   2. **Dual-mode timers (`GlobalTimerTicker` + `DueTimerSource`):** Unifies user cron/interval
      schedules (`pi-plugin-schedule` via `CodingTimerSource`, retaining per-job OS `flock` handles
      inside `TimerJobLease` until claim execution settles) with agent-scheduled bounded `follow_up`
-     alarms (`FOLLOW_UP_DEPTH_METADATA_KEY` on `Environment`, capped at `max_chain_depth = 5` and
+     alarms (`FOLLOW_UP_DEPTH_METADATA_KEY` on `Environment`, capped at `max_chain_depth = 8` and
      reset to `0` on any human `Prompt` or `ApprovalDecision`).
   3. **Lazy managed Git worktrees (`ManagedWorktreeService` + `workspace_enter`):** Lightweight Q&A
      wakes stay in `<agent_dir>/daemon/home` with zero Git overhead. Calling `workspace_enter`

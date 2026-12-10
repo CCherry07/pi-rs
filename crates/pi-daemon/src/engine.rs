@@ -24,6 +24,7 @@ use crate::ipc::{
 use crate::{
     ApprovalService, DaemonError, DaemonStore, DurableInbox, DurableOutbox, GlobalTimerTicker,
     InboxClaim, OutboxDispatcher, PAIRING_CODE_TTL_MS, PairingService, PrivateDaemonDir,
+    TimerRunOutcome,
 };
 
 /// Callback invoked whenever a running session emits a live transcript/tool/approval event.
@@ -194,6 +195,89 @@ impl EngineSharedState {
             wake_notify: Arc::clone(&self.wake_notify),
         });
         ChannelRuntimeContext::new(sink).with_env(self.options.prepare_context.env().clone())
+    }
+}
+
+struct ClaimSettlementGuard {
+    claim: InboxClaim,
+    state: Arc<EngineSharedState>,
+    settled: bool,
+}
+
+impl ClaimSettlementGuard {
+    fn new(claim: InboxClaim, state: Arc<EngineSharedState>) -> Self {
+        Self {
+            claim,
+            state,
+            settled: false,
+        }
+    }
+
+    fn settle_ok(&mut self, session_id: &str, now_ms: i64) -> Result<(), DaemonError> {
+        let complete_res = self
+            .state
+            .inbox
+            .complete_claim(&self.claim.claim_id, now_ms);
+        if let Some(ref ticker) = self.state.timer_ticker {
+            let _ = ticker.settle_claim(
+                &self.claim,
+                TimerRunOutcome::completed(now_ms, Some(session_id.to_owned()), String::new()),
+            );
+        }
+        self.settled = true;
+        complete_res
+    }
+
+    fn settle_err(&mut self, err: &DaemonError, now_ms: i64) -> Result<(), DaemonError> {
+        if let Some(ref ticker) = self.state.timer_ticker {
+            let _ = ticker.settle_claim(
+                &self.claim,
+                TimerRunOutcome::failed(now_ms, None, err.to_string()),
+            );
+        }
+        if err.is_fatal_storage() {
+            self.settled = true;
+            return Ok(());
+        }
+        let res = if self.state.stop_signal.is_aborted() {
+            self.state
+                .inbox
+                .release_claim_for_recovery(&self.claim.claim_id, now_ms)
+                .map(|_| ())
+        } else {
+            self.state
+                .inbox
+                .complete_claim(&self.claim.claim_id, now_ms)
+        };
+        self.settled = true;
+        res
+    }
+}
+
+impl Drop for ClaimSettlementGuard {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        let now_ms = pi_utils::time::unix_timestamp_ms();
+        if let Some(ref ticker) = self.state.timer_ticker {
+            let _ = ticker.settle_claim(
+                &self.claim,
+                TimerRunOutcome::failed(now_ms, None, "claim execution panicked or aborted"),
+            );
+        }
+        if self.state.stop_signal.is_aborted() {
+            let _ = self
+                .state
+                .inbox
+                .release_claim_for_recovery(&self.claim.claim_id, now_ms);
+        } else {
+            let _ = self
+                .state
+                .inbox
+                .complete_claim(&self.claim.claim_id, now_ms);
+        }
+        self.state.wake_notify.notify_one();
     }
 }
 
@@ -369,14 +453,31 @@ impl BoundDaemonEngine {
                     Ok(Some(claim)) => {
                         let run_state = Arc::clone(&state);
                         active_runs.spawn(async move {
+                            let mut settle_guard =
+                                ClaimSettlementGuard::new(claim.clone(), Arc::clone(&run_state));
                             let res = run_state.host.execute_claim(claim).await;
-                            let dispatch_now = pi_utils::time::unix_timestamp_ms();
+                            let finish_now = pi_utils::time::unix_timestamp_ms();
+                            let settle_res = match &res {
+                                Ok(outcome) => {
+                                    settle_guard.settle_ok(&outcome.session_id, finish_now)
+                                }
+                                Err(err) => settle_guard.settle_err(err, finish_now),
+                            };
                             let _ = run_state
                                 .outbox_dispatcher
-                                .dispatch_due(&run_state.channel_driver, dispatch_now)
+                                .dispatch_due(&run_state.channel_driver, finish_now)
                                 .await;
                             run_state.wake_notify.notify_one();
-                            res.map(|_| ())
+                            if let Err(settle_err) = settle_res
+                                && settle_err.is_fatal_storage()
+                            {
+                                return Err(settle_err);
+                            }
+                            match res {
+                                Ok(_) => Ok(()),
+                                Err(err) if err.is_fatal_storage() => Err(err),
+                                Err(_) => Ok(()),
+                            }
                         });
                     }
                     Ok(None) => break,
@@ -890,43 +991,28 @@ fn resolve_and_wake_approval(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "cli:owner".to_owned());
 
-    let resolution =
-        state
-            .approvals
-            .resolve_approval(approval_id, action.clone(), &actor, now_ms)?;
+    let (resolution, wake_receipt_id) = state.approvals.resolve_and_enqueue_ipc_wake(
+        approval_id,
+        action,
+        &actor,
+        |resolved_approval| {
+            state
+                .host
+                .thread_for_session(&resolved_approval.session_id)
+                .or_else(|| resolved_approval.thread.clone())
+                .unwrap_or_else(|| {
+                    ThreadKey::new("ipc", format!("session:{}", resolved_approval.session_id))
+                })
+        },
+        now_ms,
+    )?;
+
     let _ = state
         .live_events_tx
         .send(DaemonLiveEvent::ApprovalResolved {
             session_id: resolution.approval.session_id.clone(),
             approval: Box::new(resolution.approval.clone()),
         });
-
-    let wake_thread = state
-        .host
-        .thread_for_session(&resolution.approval.session_id)
-        .or_else(|| resolution.approval.thread.clone())
-        .unwrap_or_else(|| {
-            ThreadKey::new("ipc", format!("session:{}", resolution.approval.session_id))
-        });
-
-    let envelope = InboundEnvelope::new(
-        wake_thread,
-        ChannelPrincipal::new(&actor).with_verified_owner(true),
-        InboundKind::ApprovalDecision {
-            approval_id: resolution.approval.approval_id.clone(),
-            decision: action,
-            actor_id: actor,
-        },
-    );
-    let outcome = state.inbox.admit_trusted(envelope, now_ms)?;
-    let wake_receipt_id = outcome.receipt_id().map(str::to_owned);
-    if let Some(ref event_id) = wake_receipt_id {
-        state.approvals.record_ipc_wake_ticket(
-            &resolution.approval.approval_id,
-            event_id,
-            now_ms,
-        )?;
-    }
     state.wake_notify.notify_one();
 
     Ok(IpcResponse::ApprovalResolved {

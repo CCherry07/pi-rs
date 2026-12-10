@@ -1,4 +1,4 @@
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -225,78 +225,6 @@ pub(crate) fn parse_thread_key(raw: &str) -> Result<ThreadKey, String> {
     })
 }
 
-fn validate_or_create_private_dir_0700(path: &Path, label: &str) -> Result<(), String> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(format!("{label} {} must not be a symlink", path.display()));
-            }
-            if !meta.is_dir() {
-                return Err(format!("{label} {} is not a directory", path.display()));
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mode = meta.permissions().mode() & 0o777;
-                if (mode & 0o022) != 0 {
-                    return Err(format!(
-                        "{label} {} has group/world-writable permissions ({mode:04o})",
-                        path.display()
-                    ));
-                }
-            }
-            Ok(())
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-                let mut builder = fs::DirBuilder::new();
-                builder.recursive(true).mode(0o700);
-                builder
-                    .create(path)
-                    .map_err(|e| format!("failed creating {}: {e}", path.display()))?;
-                fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-                    .map_err(|e| format!("failed setting 0700 on {}: {e}", path.display()))?;
-            }
-            #[cfg(not(unix))]
-            {
-                fs::create_dir_all(path)
-                    .map_err(|e| format!("failed creating {}: {e}", path.display()))?;
-            }
-            Ok(())
-        }
-        Err(err) => Err(format!("failed inspecting {}: {err}", path.display())),
-    }
-}
-
-fn open_daemon_log_file(agent_dir: &Path) -> Result<(PathBuf, fs::File), String> {
-    validate_or_create_private_dir_0700(agent_dir, "agent directory")?;
-    let logs_dir = agent_dir.join("logs");
-    validate_or_create_private_dir_0700(&logs_dir, "daemon logs directory")?;
-    let log_path = logs_dir.join("daemon.log");
-    if let Ok(meta) = fs::symlink_metadata(&log_path)
-        && meta.file_type().is_symlink()
-    {
-        return Err(format!(
-            "daemon log file {} must not be a symlink",
-            log_path.display()
-        ));
-    }
-
-    let mut opts = OpenOptions::new();
-    opts.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let file = opts
-        .open(&log_path)
-        .map_err(|err| format!("failed opening daemon log {}: {err}", log_path.display()))?;
-    Ok((log_path, file))
-}
-
 fn resolve_spawn_executable() -> Result<(PathBuf, Vec<String>), String> {
     if let Ok(explicit_bin) = std::env::var("PI_RS_NATIVE_BIN") {
         let trimmed = explicit_bin.trim();
@@ -334,15 +262,30 @@ async fn run_start(
     let config = resolve_app_config(cli)?;
     let client = DaemonIpcClient::for_agent_dir(&config.agent_dir);
 
-    if let Ok(existing) = client.status().await {
-        return Err(format!(
-            "daemon is already running (pid {}, socket {})",
-            existing.pid,
-            existing.socket_path.display()
-        ));
-    }
-
-    let (log_path, log_file) = open_daemon_log_file(&config.agent_dir)?;
+    // Validate `<agent_dir>` (`/` / `$HOME` / `..` / ancestor symlinks / `0700` permissions),
+    // verify `daemon.lock` is unheld, and open/harden `<agent_dir>/daemon/daemon.log` (`0600`)
+    // before probing sockets, creating files, or spawning any subprocess.
+    let dir = match PrivateDaemonDir::open(&config.agent_dir) {
+        Ok(dir) => dir,
+        Err(DaemonError::AlreadyRunning { lock_path }) => {
+            if let Ok(existing) = client.status().await {
+                return Err(format!(
+                    "daemon is already running (pid {}, socket {})",
+                    existing.pid,
+                    existing.socket_path.display()
+                ));
+            }
+            return Err(format!(
+                "daemon is already running (lock held at {})",
+                lock_path.display()
+            ));
+        }
+        Err(other) => return Err(other.to_string()),
+    };
+    let log_path = dir.log_path();
+    let log_file = dir
+        .open_private_append_file(&log_path)
+        .map_err(|err| err.to_string())?;
     let log_file_err = log_file
         .try_clone()
         .map_err(|err| format!("failed cloning daemon log file handle: {err}"))?;
@@ -411,6 +354,10 @@ async fn run_start(
         cmd.process_group(0);
     }
 
+    // Release `daemon.lock` immediately before spawning the child supervisor while keeping
+    // the hardened `0600` `daemon.log` append file descriptors open for child stdout/stderr.
+    drop(dir);
+
     let mut child = cmd.spawn().map_err(|err| {
         format!(
             "failed spawning background daemon ({}): {err}",
@@ -422,25 +369,6 @@ async fn run_start(
     let deadline = Instant::now() + STARTUP_WAIT_TIMEOUT;
 
     loop {
-        if let Ok(status) = client.status().await
-            && (!expect_webhook || status.webhook_listen_addr.is_some())
-        {
-            if json_output {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&status).map_err(|e| e.to_string())?
-                );
-            } else {
-                println!(
-                    "Daemon started (pid {}, socket {}, channels: [{}])",
-                    status.pid,
-                    status.socket_path.display(),
-                    status.active_channels.join(", ")
-                );
-            }
-            return Ok(0);
-        }
-
         if let Some(exit_status) = child
             .try_wait()
             .map_err(|err| format!("failed checking background daemon status: {err}"))?
@@ -467,6 +395,25 @@ async fn run_start(
                 "background daemon exited prematurely with {exit_status} (log {}):\n{log_tail}",
                 log_path.display()
             ));
+        }
+
+        if let Ok(status) = client.status().await
+            && (!expect_webhook || status.webhook_listen_addr.is_some())
+        {
+            if json_output {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&status).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "Daemon started (pid {}, socket {}, channels: [{}])",
+                    status.pid,
+                    status.socket_path.display(),
+                    status.active_channels.join(", ")
+                );
+            }
+            return Ok(0);
         }
 
         if Instant::now() >= deadline {

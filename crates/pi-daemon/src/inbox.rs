@@ -243,40 +243,11 @@ impl DurableInbox {
     /// `daemon.sock` OS-user authenticated CLI commands). Never exposed through [`InboxSink`].
     pub fn admit_trusted(
         &self,
-        mut envelope: InboundEnvelope,
+        envelope: InboundEnvelope,
         now_ms: i64,
     ) -> Result<AdmitOutcome, DaemonError> {
-        let channel_id =
-            require_non_empty(&envelope.thread.channel_id, "thread.channel_id")?.to_owned();
-        let conversation_id =
-            require_non_empty(&envelope.thread.conversation_id, "thread.conversation_id")?
-                .to_owned();
-        let sender_id =
-            require_non_empty(&envelope.sender.external_user_id, "sender.external_user_id")?
-                .to_owned();
-
-        envelope.thread.channel_id = channel_id;
-        envelope.thread.conversation_id = conversation_id;
-        envelope.sender.external_user_id = sender_id;
-        envelope.sender.is_verified_owner = true;
-        envelope.received_at_ms.get_or_insert(now_ms);
-
-        let dedupe_key = envelope
-            .dedupe_key
-            .as_deref()
-            .map(str::trim)
-            .filter(|key| !key.is_empty())
-            .map(str::to_owned);
-
-        self.store.with_immediate_tx(|tx| {
-            persist_authorized_envelope_in_tx(
-                tx,
-                envelope,
-                AccessProfile::owner(),
-                dedupe_key.as_deref(),
-                now_ms,
-            )
-        })
+        self.store
+            .with_immediate_tx(|tx| admit_trusted_in_tx(tx, envelope, now_ms))
     }
 
     /// Claims the oldest ready pending Inbox batch whose `ThreadKey` has no active lease,
@@ -403,6 +374,8 @@ impl DurableInbox {
     }
 
     /// Marks an active lease completed, releasing the `ThreadKey` for subsequent queued runs.
+    ///
+    /// Idempotent when `claim_id` was already settled by the session host.
     pub fn complete_claim(&self, claim_id: &str, now_ms: i64) -> Result<(), DaemonError> {
         let claim_id = require_non_empty(claim_id, "claim_id")?;
         self.store.with_immediate_tx(|tx| {
@@ -416,6 +389,32 @@ impl DurableInbox {
             )
             .map_err(classify_sqlite_error)?;
             Ok(())
+        })
+    }
+
+    /// Releases an interrupted in-flight `'claimed'` lease back to `'pending'` recovery state
+    /// during graceful daemon shutdown so the work is preserved for the next daemon boot.
+    pub fn release_claim_for_recovery(
+        &self,
+        claim_id: &str,
+        now_ms: i64,
+    ) -> Result<bool, DaemonError> {
+        let claim_id = require_non_empty(claim_id, "claim_id")?;
+        self.store.with_immediate_tx(|tx| {
+            let updated = tx
+                .execute(
+                    "UPDATE inbox_events
+                     SET status = 'pending',
+                         claim_id = NULL,
+                         claimed_at_ms = NULL,
+                         recovered_from_crash = 1,
+                         ready_at_ms = MIN(ready_at_ms, ?1),
+                         updated_at_ms = ?1
+                     WHERE claim_id = ?2 AND status = 'claimed'",
+                    params![now_ms, claim_id],
+                )
+                .map_err(classify_sqlite_error)?;
+            Ok(updated > 0)
         })
     }
 
@@ -478,6 +477,40 @@ impl InboxSink for DurableInbox {
             Err(error) => Err(InboxAdmitError::Storage(error.to_string())),
         }
     }
+}
+
+pub(crate) fn admit_trusted_in_tx(
+    tx: &Transaction<'_>,
+    mut envelope: InboundEnvelope,
+    now_ms: i64,
+) -> Result<AdmitOutcome, DaemonError> {
+    let channel_id =
+        require_non_empty(&envelope.thread.channel_id, "thread.channel_id")?.to_owned();
+    let conversation_id =
+        require_non_empty(&envelope.thread.conversation_id, "thread.conversation_id")?.to_owned();
+    let sender_id =
+        require_non_empty(&envelope.sender.external_user_id, "sender.external_user_id")?.to_owned();
+
+    envelope.thread.channel_id = channel_id;
+    envelope.thread.conversation_id = conversation_id;
+    envelope.sender.external_user_id = sender_id;
+    envelope.sender.is_verified_owner = true;
+    envelope.received_at_ms.get_or_insert(now_ms);
+
+    let dedupe_key = envelope
+        .dedupe_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+        .map(str::to_owned);
+
+    persist_authorized_envelope_in_tx(
+        tx,
+        envelope,
+        AccessProfile::owner(),
+        dedupe_key.as_deref(),
+        now_ms,
+    )
 }
 
 fn canonical_thread_key(thread: &ThreadKey) -> Result<String, DaemonError> {

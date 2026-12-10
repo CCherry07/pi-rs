@@ -1210,4 +1210,552 @@ mod tests {
         client.stop().await.unwrap();
         running.stop_and_join().await.unwrap();
     }
+
+    #[derive(Clone)]
+    enum ScriptedClaimBehavior {
+        TransientErr(&'static str),
+        InvalidInputErr(&'static str),
+        Panic(&'static str),
+        Succeed,
+    }
+
+    struct FailingThenRecoveringHost {
+        behaviors: Mutex<std::collections::VecDeque<ScriptedClaimBehavior>>,
+        succeeded_dedupe_keys: Mutex<Vec<(ThreadKey, Option<String>)>>,
+    }
+
+    #[async_trait]
+    impl DaemonSessionHost for FailingThenRecoveringHost {
+        async fn execute_claim(&self, claim: InboxClaim) -> Result<HostClaimOutcome, DaemonError> {
+            let next = self
+                .behaviors
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(ScriptedClaimBehavior::Succeed);
+            match next {
+                ScriptedClaimBehavior::TransientErr(msg) => {
+                    Err(DaemonError::TransientStorage(msg.to_owned()))
+                }
+                ScriptedClaimBehavior::InvalidInputErr(msg) => {
+                    Err(DaemonError::InvalidInput(msg.to_owned()))
+                }
+                ScriptedClaimBehavior::Panic(msg) => panic!("{msg}"),
+                ScriptedClaimBehavior::Succeed => {
+                    let dedupe = claim
+                        .envelopes
+                        .first()
+                        .and_then(|env| env.dedupe_key.clone());
+                    self.succeeded_dedupe_keys
+                        .lock()
+                        .unwrap()
+                        .push((claim.thread.clone(), dedupe));
+                    Ok(HostClaimOutcome {
+                        claim_id: claim.claim_id,
+                        thread: claim.thread,
+                        session_id: "sess-after-failures".to_owned(),
+                        session_jsonl_path: None,
+                        active_cwd: PathBuf::from("/tmp"),
+                        active_workspace: None,
+                        deferred_for_approval: false,
+                        diagnostics: Vec::new(),
+                    })
+                }
+            }
+        }
+
+        async fn evict_idle_sessions(&self) -> usize {
+            0
+        }
+
+        fn active_in_memory_session_count(&self) -> usize {
+            0
+        }
+
+        fn thread_for_session(&self, _session_id: &str) -> Option<ThreadKey> {
+            None
+        }
+
+        async fn list_sessions(
+            &self,
+            _now_ms: i64,
+        ) -> Result<Vec<DaemonSessionSummary>, DaemonError> {
+            Ok(Vec::new())
+        }
+
+        async fn session_snapshot(
+            &self,
+            target: &str,
+            _now_ms: i64,
+        ) -> Result<DaemonSessionSnapshot, DaemonError> {
+            Err(DaemonError::InvalidInput(format!(
+                "unknown session: {target}"
+            )))
+        }
+
+        async fn steer_or_resolve_idle_session(
+            &self,
+            target: &str,
+            _text: &str,
+        ) -> Result<(String, ThreadKey, bool), DaemonError> {
+            Err(DaemonError::InvalidInput(format!(
+                "unknown session: {target}"
+            )))
+        }
+
+        async fn interrupt_session(&self, target: &str) -> Result<(String, bool), DaemonError> {
+            Err(DaemonError::InvalidInput(format!(
+                "unknown session: {target}"
+            )))
+        }
+
+        async fn release_session_lease(
+            &self,
+            target: &str,
+        ) -> Result<SessionLeaseRelease, DaemonError> {
+            Err(DaemonError::InvalidInput(format!(
+                "unknown session: {target}"
+            )))
+        }
+
+        async fn handoff_session(
+            &self,
+            thread: &ThreadKey,
+            session_id_or_path: &str,
+        ) -> Result<DaemonHandoffReport, DaemonError> {
+            Ok(DaemonHandoffReport {
+                session_id: session_id_or_path.to_owned(),
+                thread: thread.clone(),
+                session_jsonl_path: PathBuf::from("/tmp/handoff.jsonl"),
+            })
+        }
+
+        fn list_worktrees(&self) -> Result<Vec<DaemonWorktreeInfo>, DaemonError> {
+            Ok(Vec::new())
+        }
+
+        fn prune_worktrees(
+            &self,
+            _max_idle_ms: i64,
+        ) -> Result<Vec<DaemonWorktreeInfo>, DaemonError> {
+            Ok(Vec::new())
+        }
+
+        async fn shutdown(&self) -> Result<(), DaemonError> {
+            Ok(())
+        }
+    }
+
+    struct OneShotTimerSource {
+        job: Mutex<Option<crate::DueTimerJob>>,
+    }
+
+    impl crate::DueTimerSource for OneShotTimerSource {
+        fn claim_due(&self, _now_ms: i64) -> Result<Vec<crate::DueTimerJob>, DaemonError> {
+            Ok(self.job.lock().unwrap().take().into_iter().collect())
+        }
+    }
+
+    #[tokio::test]
+    async fn daemon_engine_settles_failed_and_panicking_claims_without_deadlocking_thread_or_pool()
+    {
+        let sandbox = tempfile::tempdir().expect("tempdir");
+        let agent_dir = sandbox.path().join("agent");
+
+        // Pre-seed 5 prompts (>= max_concurrent_runs = 4), including 3 consecutive failures on
+        // `same_thread` (TransientStorage, InvalidInput, and a task panic!) plus 2 failures on
+        // distinct threads, and a due one-shot timer lease so timer settlement on error is also verified.
+        let same_thread = ThreadKey::new("feishu", "dm-same-thread");
+        let inbox_handle = {
+            let dir = PrivateDaemonDir::open(&agent_dir).expect("open daemon dir");
+            let store = DaemonStore::open(&dir).expect("open store");
+            let pairing = PairingService::new(store.clone());
+            let inbox = DurableInbox::new(store, pairing);
+
+            for (idx, thread) in [
+                same_thread.clone(),
+                same_thread.clone(),
+                same_thread.clone(),
+                ThreadKey::new("feishu", "dm-other-1"),
+                ThreadKey::new("feishu", "dm-other-2"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let env = InboundEnvelope::new(
+                    thread,
+                    ChannelPrincipal::new("owner-1").with_verified_owner(true),
+                    InboundKind::Prompt {
+                        text: format!("failing prompt {idx}"),
+                        attachments: Vec::new(),
+                        workspace_hint: None,
+                        reply_policy: ReplyPolicy::Conversational,
+                    },
+                )
+                .with_dedupe_key(format!("dedupe-fail-{idx}"));
+                inbox.admit_trusted(env, 10 + idx as i64).unwrap();
+            }
+            inbox
+        };
+
+        let settled_timer_outcome: Arc<Mutex<Option<crate::TimerRunOutcome>>> =
+            Arc::new(Mutex::new(None));
+        let settled_timer_clone = Arc::clone(&settled_timer_outcome);
+        let timer_source: Arc<dyn crate::DueTimerSource> = Arc::new(OneShotTimerSource {
+            job: Mutex::new(Some(
+                crate::DueTimerJob::new("run-fail-1", "job-fail-1", "failing-job", "timer wake")
+                    .with_on_settle(move |outcome| {
+                        *settled_timer_clone.lock().unwrap() = Some(outcome);
+                        Ok(())
+                    }),
+            )),
+        });
+
+        let host = Arc::new(FailingThenRecoveringHost {
+            behaviors: Mutex::new(
+                vec![
+                    ScriptedClaimBehavior::TransientErr("simulated transient LLM failure 1"),
+                    ScriptedClaimBehavior::InvalidInputErr("simulated stale approval decision"),
+                    ScriptedClaimBehavior::Panic("simulated host task panic"),
+                    ScriptedClaimBehavior::TransientErr("simulated aborted run 4"),
+                    ScriptedClaimBehavior::TransientErr("simulated transient failure 5"),
+                    ScriptedClaimBehavior::TransientErr("simulated timer run failure 6"),
+                ]
+                .into(),
+            ),
+            succeeded_dedupe_keys: Mutex::new(Vec::new()),
+        });
+        let host_dyn: Arc<dyn DaemonSessionHost> = host.clone();
+
+        let options = DaemonEngineOptions {
+            max_concurrent_runs: 4,
+            idle_check_interval: Duration::from_millis(10),
+            timer_tick_interval: Duration::from_millis(10),
+            outbox_dispatch_interval: Duration::from_millis(15),
+            ..DaemonEngineOptions::default()
+        };
+        let driver = Arc::new(ChannelPluginDriver::new(Vec::new()).unwrap());
+
+        let bound = DaemonEngine::bind(&agent_dir, options, move |store| {
+            let pairing = PairingService::new(store.clone());
+            let inbox = DurableInbox::new(store.clone(), pairing);
+            let ticker = crate::GlobalTimerTicker::new(Arc::clone(&timer_source), inbox);
+            Ok((Arc::clone(&driver), Arc::clone(&host_dyn), Some(ticker)))
+        })
+        .expect("bind engine");
+        let running = bound.spawn();
+        let client = DaemonIpcClient::for_agent_dir(&agent_dir);
+
+        // Wait for all 6 failing claims (5 prompts + 1 timer) to run and settle cleanly.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let status = client.status().await.expect("status");
+            if status.inbox.pending == 0 && status.inbox.claimed == 0 && status.inbox.completed == 6
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for failed claims to settle; status={status:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        // Verify the failed timer's lease was also settled by `DaemonEngine` (no leaked timer lease).
+        let timer_outcome = settled_timer_outcome
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("failed timer lease must be settled");
+        assert!(
+            timer_outcome.error.is_some(),
+            "settled timer outcome must record failure: {timer_outcome:?}"
+        );
+
+        // Now enqueue a follow-up prompt on `same_thread` (which failed 3 times including a panic!)
+        // and verify it claims, executes, and completes cleanly with `status.inbox.claimed == 0`.
+        let recovery_env = InboundEnvelope::new(
+            same_thread.clone(),
+            ChannelPrincipal::new("owner-1").with_verified_owner(true),
+            InboundKind::Prompt {
+                text: "follow-up prompt after 6 failures".to_owned(),
+                attachments: Vec::new(),
+                workspace_hint: None,
+                reply_policy: ReplyPolicy::Conversational,
+            },
+        )
+        .with_dedupe_key("dedupe-after-failures-ok");
+        inbox_handle
+            .admit_trusted(recovery_env, 10_000)
+            .expect("admit follow-up prompt");
+
+        let ok_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let status = client.status().await.expect("status after recovery prompt");
+            if status.inbox.pending == 0 && status.inbox.claimed == 0 && status.inbox.completed == 7
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < ok_deadline,
+                "follow-up prompt on same ThreadKey deadlocked or did not complete; status={status:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        assert_eq!(
+            *host.succeeded_dedupe_keys.lock().unwrap(),
+            vec![(same_thread, Some("dedupe-after-failures-ok".to_owned()))]
+        );
+
+        client.stop().await.unwrap();
+        running.stop_and_join().await.unwrap();
+    }
+
+    struct ApprovalTicketCheckingHost {
+        approvals: crate::ApprovalService,
+        verified_grants: Mutex<Vec<String>>,
+        race_errors: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl DaemonSessionHost for ApprovalTicketCheckingHost {
+        async fn execute_claim(&self, claim: InboxClaim) -> Result<HostClaimOutcome, DaemonError> {
+            for env in &claim.envelopes {
+                if let InboundKind::ApprovalDecision {
+                    approval_id,
+                    decision,
+                    actor_id,
+                } = &env.kind
+                {
+                    match self.approvals.resolve_or_load_for_claim(
+                        approval_id,
+                        decision.clone(),
+                        actor_id,
+                        &claim.event_id,
+                        claim.recovered_from_crash,
+                        claim.claimed_at_ms,
+                    ) {
+                        Ok(res) => {
+                            if let Some(grant) = res.grant {
+                                self.verified_grants.lock().unwrap().push(grant.approval_id);
+                            }
+                        }
+                        Err(err) => {
+                            self.race_errors.lock().unwrap().push(err.to_string());
+                            return Err(err);
+                        }
+                    }
+                }
+            }
+            Ok(HostClaimOutcome {
+                claim_id: claim.claim_id,
+                thread: claim.thread,
+                session_id: "sess-approval-race".to_owned(),
+                session_jsonl_path: None,
+                active_cwd: PathBuf::from("/tmp"),
+                active_workspace: None,
+                deferred_for_approval: false,
+                diagnostics: Vec::new(),
+            })
+        }
+
+        async fn evict_idle_sessions(&self) -> usize {
+            0
+        }
+
+        fn active_in_memory_session_count(&self) -> usize {
+            0
+        }
+
+        fn thread_for_session(&self, _session_id: &str) -> Option<ThreadKey> {
+            None
+        }
+
+        async fn list_sessions(
+            &self,
+            _now_ms: i64,
+        ) -> Result<Vec<DaemonSessionSummary>, DaemonError> {
+            Ok(Vec::new())
+        }
+
+        async fn session_snapshot(
+            &self,
+            target: &str,
+            _now_ms: i64,
+        ) -> Result<DaemonSessionSnapshot, DaemonError> {
+            Err(DaemonError::InvalidInput(format!(
+                "unknown session: {target}"
+            )))
+        }
+
+        async fn steer_or_resolve_idle_session(
+            &self,
+            target: &str,
+            _text: &str,
+        ) -> Result<(String, ThreadKey, bool), DaemonError> {
+            Err(DaemonError::InvalidInput(format!(
+                "unknown session: {target}"
+            )))
+        }
+
+        async fn interrupt_session(&self, target: &str) -> Result<(String, bool), DaemonError> {
+            Err(DaemonError::InvalidInput(format!(
+                "unknown session: {target}"
+            )))
+        }
+
+        async fn release_session_lease(
+            &self,
+            target: &str,
+        ) -> Result<SessionLeaseRelease, DaemonError> {
+            Err(DaemonError::InvalidInput(format!(
+                "unknown session: {target}"
+            )))
+        }
+
+        async fn handoff_session(
+            &self,
+            thread: &ThreadKey,
+            session_id_or_path: &str,
+        ) -> Result<DaemonHandoffReport, DaemonError> {
+            Ok(DaemonHandoffReport {
+                session_id: session_id_or_path.to_owned(),
+                thread: thread.clone(),
+                session_jsonl_path: PathBuf::from("/tmp/handoff.jsonl"),
+            })
+        }
+
+        fn list_worktrees(&self) -> Result<Vec<DaemonWorktreeInfo>, DaemonError> {
+            Ok(Vec::new())
+        }
+
+        fn prune_worktrees(
+            &self,
+            _max_idle_ms: i64,
+        ) -> Result<Vec<DaemonWorktreeInfo>, DaemonError> {
+            Ok(Vec::new())
+        }
+
+        async fn shutdown(&self) -> Result<(), DaemonError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_and_wake_approval_commits_wake_ticket_atomically_with_inbox_row() {
+        let sandbox = tempfile::tempdir().expect("tempdir");
+        let agent_dir = sandbox.path().join("agent");
+
+        // Seed 12 pending approvals across distinct threads and race `client.approve(...)`
+        // against a 1ms scheduler poll interval so any split transaction between `inbox_events`
+        // insertion and `approval_wake_ticket:<id>` creation would fail `resolve_or_load_for_claim`.
+        let approval_ids = {
+            let dir = PrivateDaemonDir::open(&agent_dir).expect("open dir");
+            let store = DaemonStore::open(&dir).expect("open store");
+            let pairing = PairingService::new(store.clone());
+            let outbox = crate::DurableOutbox::new(store.clone(), pairing);
+            let approvals = crate::ApprovalService::new(store, outbox);
+
+            let now_ms = pi_utils::time::unix_timestamp_ms();
+            let mut ids = Vec::new();
+            for idx in 0..12 {
+                let thread = ThreadKey::new("feishu", format!("dm-race-{idx}"));
+                let run_ctx =
+                    crate::RunOutboxContext::conversational(thread.clone()).with_now_ms(now_ms);
+                let args_val = serde_json::json!({ "command": format!("sh deploy-{idx}.sh") });
+                let canonical_json = crate::canonical_json_string(&args_val);
+                let canonical_hash = crate::canonical_args_hash(&args_val);
+                let (pending, _card) = approvals
+                    .defer_and_enqueue(crate::approval_gate::DeferApprovalParams {
+                        session_id: &format!("sess-race-{idx}"),
+                        run_id: &format!("run-race-{idx}"),
+                        tool_call_id: &format!("tc-race-{idx}"),
+                        tool_name: "bash",
+                        canonical_args_json: canonical_json,
+                        canonical_args_hash: canonical_hash,
+                        summary: format!("execute sh deploy-{idx}.sh"),
+                        run_ctx: Some(&run_ctx),
+                        fallback_target: &crate::OutboxTarget::Thread { thread },
+                        fallback_workspace: None,
+                        now_ms,
+                    })
+                    .expect("seed pending approval");
+                ids.push(pending.approval_id);
+            }
+            ids
+        };
+
+        let options = DaemonEngineOptions {
+            max_concurrent_runs: 4,
+            idle_check_interval: Duration::from_millis(1),
+            timer_tick_interval: Duration::from_millis(10),
+            outbox_dispatch_interval: Duration::from_millis(10),
+            ..DaemonEngineOptions::default()
+        };
+        let driver = Arc::new(ChannelPluginDriver::new(Vec::new()).unwrap());
+        let host_slot: Arc<Mutex<Option<Arc<ApprovalTicketCheckingHost>>>> =
+            Arc::new(Mutex::new(None));
+        let host_slot_init = Arc::clone(&host_slot);
+
+        let bound = DaemonEngine::bind(&agent_dir, options, move |store| {
+            let pairing = PairingService::new(store.clone());
+            let outbox = crate::DurableOutbox::new(store.clone(), pairing);
+            let approvals = crate::ApprovalService::new(store.clone(), outbox);
+            let host = Arc::new(ApprovalTicketCheckingHost {
+                approvals,
+                verified_grants: Mutex::new(Vec::new()),
+                race_errors: Mutex::new(Vec::new()),
+            });
+            *host_slot_init.lock().unwrap() = Some(Arc::clone(&host));
+            let host_dyn: Arc<dyn DaemonSessionHost> = host;
+            Ok((Arc::clone(&driver), host_dyn, None))
+        })
+        .expect("bind engine");
+        let running = bound.spawn();
+        let client = DaemonIpcClient::for_agent_dir(&agent_dir);
+
+        for id in &approval_ids {
+            let (res, receipt) = client
+                .approve(id, Some("cli:owner".to_owned()))
+                .await
+                .expect("IPC approve must succeed");
+            assert!(res.grant.is_some());
+            assert!(receipt.is_some());
+
+            // Duplicate IPC approve on already-approved ID fails cleanly without poisoning state.
+            let dup = client.approve(id, Some("cli:owner".to_owned())).await;
+            assert!(dup.is_err());
+        }
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let status = client.status().await.unwrap();
+            if status.inbox.pending == 0
+                && status.inbox.claimed == 0
+                && status.inbox.completed == approval_ids.len()
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for all approval wakes; status={status:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let host = host_slot.lock().unwrap().clone().unwrap();
+        assert!(
+            host.race_errors.lock().unwrap().is_empty(),
+            "unexpected wake-ticket race errors: {:?}",
+            *host.race_errors.lock().unwrap()
+        );
+        assert_eq!(
+            host.verified_grants.lock().unwrap().len(),
+            approval_ids.len()
+        );
+
+        client.stop().await.unwrap();
+        running.stop_and_join().await.unwrap();
+    }
 }

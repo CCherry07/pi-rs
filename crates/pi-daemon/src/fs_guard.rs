@@ -37,7 +37,7 @@ impl PrivateDaemonDir {
         prepare_private_daemon_dir(&daemon_dir)?;
 
         let lock_path = daemon_dir.join("daemon.lock");
-        let lock_file = open_or_create_private_file(&lock_path)?;
+        let lock_file = open_or_create_private_file(&lock_path, false)?;
         match lock_file.try_lock_exclusive() {
             Ok(()) => {}
             Err(error) if is_lock_contention(&error) => {
@@ -73,6 +73,10 @@ impl PrivateDaemonDir {
         self.daemon_dir.join("daemon.sock")
     }
 
+    pub fn log_path(&self) -> PathBuf {
+        self.daemon_dir.join("daemon.log")
+    }
+
     pub fn worktrees_dir(&self) -> PathBuf {
         self.daemon_dir.join("worktrees")
     }
@@ -81,7 +85,15 @@ impl PrivateDaemonDir {
     /// `..` escapes, symlinks, and group/world-writable pre-existing files and enforcing `0600` on Unix.
     pub fn ensure_private_file(&self, path: &Path) -> Result<File, DaemonError> {
         let contained = self.resolve_contained_daemon_file(path)?;
-        open_or_create_private_file(&contained)
+        open_or_create_private_file(&contained, false)
+    }
+
+    /// Creates or opens a direct child regular file in append mode (such as `daemon.log`),
+    /// rejecting `..` escapes, symlinks, and group/world-writable pre-existing files while
+    /// hardening any looser read-only permissions (e.g. `0644`) to `0600` on Unix.
+    pub fn open_private_append_file(&self, path: &Path) -> Result<File, DaemonError> {
+        let contained = self.resolve_contained_daemon_file(path)?;
+        open_or_create_private_file(&contained, true)
     }
 
     /// Verifies an optional direct child companion file (such as `state.db-wal` or `state.db-shm`)
@@ -358,6 +370,7 @@ fn reject_root_or_home(path: &Path, home_dir: Option<&Path>) -> Result<(), Daemo
 }
 
 fn prepare_agent_parent_dir(agent_dir: &Path) -> Result<(), DaemonError> {
+    validate_nearest_existing_ancestor(agent_dir)?;
     match std::fs::symlink_metadata(agent_dir) {
         Ok(metadata) => {
             if metadata.file_type().is_symlink() {
@@ -386,39 +399,51 @@ fn prepare_agent_parent_dir(agent_dir: &Path) -> Result<(), DaemonError> {
             }
             Ok(())
         }
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            validate_nearest_existing_ancestor(agent_dir)?;
-            create_dir_0700_recursive(agent_dir)
-        }
+        Err(error) if error.kind() == ErrorKind::NotFound => create_dir_0700_recursive(agent_dir),
         Err(error) => Err(DaemonError::Io(error)),
     }
 }
 
 fn validate_nearest_existing_ancestor(target: &Path) -> Result<(), DaemonError> {
+    let mut checked_nearest_permissions = false;
     for ancestor in target.ancestors().skip(1) {
-        match std::fs::metadata(ancestor) {
+        match std::fs::symlink_metadata(ancestor) {
             Ok(metadata) => {
-                if !metadata.is_dir() {
-                    return Err(DaemonError::InsecurePath(format!(
-                        "ancestor path {} is not a directory",
-                        ancestor.display()
-                    )));
-                }
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let mode = metadata.permissions().mode() & 0o7777;
-                    let writable_by_others = (mode & 0o022) != 0;
-                    let sticky = (mode & 0o1000) != 0;
-                    if writable_by_others && !sticky {
+                let is_top_level_os_entry = ancestor
+                    .parent()
+                    .is_some_and(|parent| parent.parent().is_none());
+                if metadata.file_type().is_symlink() {
+                    if !is_top_level_os_entry {
                         return Err(DaemonError::InsecurePath(format!(
-                            "parent directory {} has group/world-writable permissions without sticky bit ({:04o})",
-                            ancestor.display(),
-                            mode & 0o777
+                            "parent directory {} must not be a symlink",
+                            ancestor.display()
                         )));
                     }
+                    continue;
                 }
-                return Ok(());
+                if !checked_nearest_permissions {
+                    if !metadata.is_dir() {
+                        return Err(DaemonError::InsecurePath(format!(
+                            "ancestor path {} is not a directory",
+                            ancestor.display()
+                        )));
+                    }
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let mode = metadata.permissions().mode() & 0o7777;
+                        let writable_by_others = (mode & 0o022) != 0;
+                        let sticky = (mode & 0o1000) != 0;
+                        if writable_by_others && !sticky {
+                            return Err(DaemonError::InsecurePath(format!(
+                                "parent directory {} has group/world-writable permissions without sticky bit ({:04o})",
+                                ancestor.display(),
+                                mode & 0o777
+                            )));
+                        }
+                    }
+                    checked_nearest_permissions = true;
+                }
             }
             Err(error) if error.kind() == ErrorKind::NotFound => continue,
             Err(error) => return Err(DaemonError::Io(error)),
@@ -495,7 +520,7 @@ fn create_dir_0700_single(path: &Path) -> Result<(), DaemonError> {
     Ok(())
 }
 
-fn open_or_create_private_file(path: &Path) -> Result<File, DaemonError> {
+fn open_or_create_private_file(path: &Path, append: bool) -> Result<File, DaemonError> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) => {
             if metadata.file_type().is_symlink() {
@@ -527,7 +552,12 @@ fn open_or_create_private_file(path: &Path) -> Result<File, DaemonError> {
     }
 
     let mut options = OpenOptions::new();
-    options.create(true).read(true).write(true).truncate(false);
+    options.create(true);
+    if append {
+        options.append(true);
+    } else {
+        options.read(true).write(true).truncate(false);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
