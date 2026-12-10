@@ -29,10 +29,11 @@ use pi_plugin::channel::{
     ChannelPluginDriver, ControlAction, InboundAttachment, InboundEnvelope, InboundKind, ThreadKey,
 };
 use pi_plugin::{
-    AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, CoreError, Plugin,
-    PluginError, PresentationMode, RegisterContext, RegistriesBuilder, SessionExecutionOrigin,
-    Tool, ToolCallBlock, ToolCallEvent, ToolCallPatch, ToolContext, ToolError, ToolLoadout,
-    ToolLoadoutChanges, ToolUpdateSink,
+    AgentEndEvent, AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, CoreError,
+    Plugin, PluginError, PresentationMode, RegisterContext, RegistriesBuilder,
+    SessionExecutionOrigin, SessionPluginContext, SessionStartEvent, Tool, ToolCallBlock,
+    ToolCallEvent, ToolCallPatch, ToolContext, ToolError, ToolLoadout, ToolLoadoutChanges,
+    ToolResultEvent, ToolResultPatch, ToolUpdateSink,
 };
 use pi_plugin_bash::{BashToolOptions, ConfiguredBashPlugin};
 use pi_plugin_edit::EditPlugin;
@@ -64,8 +65,8 @@ pub use workspace_tool::{WORKSPACE_ENTER_TOOL_NAME, WorkspaceEnterMode, Workspac
 pub use worktrees::{ManagedWorktree, ManagedWorktreeService};
 
 use workspace_tool::{
-    DaemonSessionState, DaemonWorkspaceState, merge_allowlisted_commands,
-    read_persisted_workspace_state,
+    DaemonSessionState, DaemonWorkspaceState, evaluate_repo_resource_trust,
+    merge_allowlisted_commands, read_persisted_workspace_state,
 };
 use worktrees::{ensure_private_dir, short_hex_hash};
 
@@ -284,11 +285,75 @@ struct PersistedThreadBinding {
     is_guest_oncall: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum PathArgMode {
     None,
     OptionalDefaultCwd,
-    Required,
+    ReadRequired,
+    MutatingRequired,
+}
+
+fn check_daemon_tool_confinement(
+    ws_state: &DaemonWorkspaceState,
+    tool_name: &str,
+    path_mode: PathArgMode,
+    raw_args: &str,
+) -> Result<(), ToolError> {
+    if path_mode == PathArgMode::None && !ws_state.confine_to_roots {
+        return Ok(());
+    }
+    let parsed: Value = serde_json::from_str(raw_args)
+        .map_err(|err| ToolError::InvalidArguments(err.to_string()))?;
+
+    if path_mode == PathArgMode::MutatingRequired {
+        match ws_state.mode {
+            Some(WorkspaceEnterMode::ReadOnly) => {
+                let ws_label = ws_state.workspace_name.as_deref().unwrap_or("current");
+                return Err(ToolError::Execution(format!(
+                    "Tool `{tool_name}` is blocked because workspace `{ws_label}` was entered in `read_only` mode; call `workspace_enter` with `mode: \"isolated_worktree\"` before modifying files."
+                )));
+            }
+            Some(WorkspaceEnterMode::IsolatedWorktree) => {
+                let worktree_root = ws_state
+                    .worktree
+                    .as_ref()
+                    .map(|wt| wt.worktree_path.as_path())
+                    .unwrap_or_else(|| ws_state.snapshot.cwd());
+                let wt_guard = WorkspacePathGuard::new(
+                    WorkspaceSpec::from_cwd(worktree_root).snapshot(),
+                    true,
+                );
+                if let Some(requested) = parsed.get("path").and_then(Value::as_str)
+                    && wt_guard.check_path(requested).is_err()
+                {
+                    return Err(ToolError::InvalidArguments(format!(
+                        "Tool `{tool_name}` path '{requested}' resolves outside the isolated Git worktree ({}); secondary workspace roots are read-only in `isolated_worktree` mode.",
+                        worktree_root.display()
+                    )));
+                }
+                return Ok(());
+            }
+            None => {}
+        }
+    }
+
+    if !ws_state.confine_to_roots {
+        return Ok(());
+    }
+    let guard = WorkspacePathGuard::new(ws_state.snapshot.clone(), true);
+    match path_mode {
+        PathArgMode::None => Ok(()),
+        PathArgMode::OptionalDefaultCwd => {
+            let requested = parsed.get("path").and_then(Value::as_str).unwrap_or(".");
+            guard.check_path(requested).map(|_| ())
+        }
+        PathArgMode::ReadRequired | PathArgMode::MutatingRequired => {
+            if let Some(requested) = parsed.get("path").and_then(Value::as_str) {
+                guard.check_path(requested)?;
+            }
+            Ok(())
+        }
+    }
 }
 
 /// Wraps a [`Tool`] so every invocation dynamically rebinds `ToolContext` to the live
@@ -296,14 +361,17 @@ enum PathArgMode {
 /// and `FOLLOW_UP_DEPTH_METADATA_KEY`) and enforces symlink-safe [`WorkspacePathGuard`] confinement.
 struct DaemonBoundTool {
     inner: Arc<dyn Tool>,
+    tool_name: String,
     state: Arc<DaemonSessionState>,
     path_mode: PathArgMode,
 }
 
 impl DaemonBoundTool {
     fn new(inner: Arc<dyn Tool>, state: Arc<DaemonSessionState>, path_mode: PathArgMode) -> Self {
+        let tool_name = inner.spec().name;
         Self {
             inner,
+            tool_name,
             state,
             path_mode,
         }
@@ -325,7 +393,7 @@ impl DaemonBoundTool {
             Some(self.state.host_context()),
         )
         .build();
-        if let Some(run_ctx) = self.state.current_run_context() {
+        if let Some(run_ctx) = self.state.effective_run_context() {
             env = env.with_extension(run_ctx);
         }
         let depth = self.state.current_chain_depth();
@@ -340,25 +408,7 @@ impl DaemonBoundTool {
         ws_state: &DaemonWorkspaceState,
         input: &RawValue,
     ) -> Result<(), ToolError> {
-        if !ws_state.confine_to_roots {
-            return Ok(());
-        }
-        let guard = WorkspacePathGuard::new(ws_state.snapshot.clone(), true);
-        let parsed: Value = serde_json::from_str(input.get())
-            .map_err(|err| ToolError::InvalidArguments(err.to_string()))?;
-        match self.path_mode {
-            PathArgMode::None => Ok(()),
-            PathArgMode::OptionalDefaultCwd => {
-                let requested = parsed.get("path").and_then(Value::as_str).unwrap_or(".");
-                guard.check_path(requested).map(|_| ())
-            }
-            PathArgMode::Required => {
-                if let Some(requested) = parsed.get("path").and_then(Value::as_str) {
-                    guard.check_path(requested)?;
-                }
-                Ok(())
-            }
-        }
+        check_daemon_tool_confinement(ws_state, &self.tool_name, self.path_mode, input.get())
     }
 }
 
@@ -424,8 +474,11 @@ struct DaemonDynamicScheduleTool {
 impl DaemonDynamicScheduleTool {
     fn new(state: Arc<DaemonSessionState>) -> Result<Self, CoreError> {
         let initial_cwd = state.active_cwd();
-        let prototype =
-            build_schedule_tool_for_cwd(&initial_cwd, &state.agent_dir, state.project_trusted)?;
+        let prototype = build_schedule_tool_for_cwd(
+            &initial_cwd,
+            &state.agent_dir,
+            state.is_project_trusted(),
+        )?;
         Ok(Self { prototype, state })
     }
 }
@@ -465,7 +518,7 @@ impl Tool for DaemonDynamicScheduleTool {
         let tool = build_schedule_tool_for_cwd(
             &live_cwd,
             &self.state.agent_dir,
-            self.state.project_trusted,
+            self.state.is_project_trusted(),
         )
         .map_err(|err| ToolError::Execution(err.to_string()))?;
         tool.execute(context, tool_call_id, input, updates).await
@@ -553,20 +606,20 @@ impl Plugin for DaemonSessionPlugin {
             RegistriesBuilder::new().register_plugins(builtin_plugins)?;
 
         let mut override_specs = vec![
-            ("read", PathArgMode::Required),
+            ("read", PathArgMode::ReadRequired),
             ("grep", PathArgMode::OptionalDefaultCwd),
             ("find", PathArgMode::OptionalDefaultCwd),
             ("ls", PathArgMode::OptionalDefaultCwd),
         ];
         if !self.state.is_guest_oncall {
             override_specs.extend([
-                ("write", PathArgMode::Required),
-                ("edit", PathArgMode::Required),
+                ("write", PathArgMode::MutatingRequired),
+                ("edit", PathArgMode::MutatingRequired),
                 ("bash", PathArgMode::None),
                 ("powershell", PathArgMode::None),
             ]);
             if self.has_hashline {
-                override_specs.push(("hashline_edit", PathArgMode::Required));
+                override_specs.push(("hashline_edit", PathArgMode::MutatingRequired));
             }
         }
 
@@ -691,35 +744,117 @@ impl Plugin for DaemonSessionPlugin {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        if !ws_state.confine_to_roots {
-            return Ok(ToolCallPatch::default());
-        }
         let path_mode = match event.tool_call.name.as_str() {
-            "read" | "write" | "edit" | "hashline_edit" => PathArgMode::Required,
+            "read" => PathArgMode::ReadRequired,
+            "write" | "edit" | "hashline_edit" => PathArgMode::MutatingRequired,
             "grep" | "find" | "ls" => PathArgMode::OptionalDefaultCwd,
             _ => return Ok(ToolCallPatch::default()),
         };
-        let parsed: Value = serde_json::from_str(event.validated_args.get()).unwrap_or(Value::Null);
-        let requested = match path_mode {
-            PathArgMode::Required => parsed.get("path").and_then(Value::as_str),
-            PathArgMode::OptionalDefaultCwd => {
-                Some(parsed.get("path").and_then(Value::as_str).unwrap_or("."))
-            }
-            PathArgMode::None => None,
-        };
-        if let Some(requested) = requested {
-            let guard = WorkspacePathGuard::new(ws_state.snapshot, true);
-            if let Err(err) = guard.check_path(requested) {
-                return Ok(ToolCallPatch {
-                    arguments: None,
-                    block: Some(ToolCallBlock {
-                        reason: err.to_string(),
-                        terminate: false,
-                    }),
-                });
-            }
+        if let Err(err) = check_daemon_tool_confinement(
+            &ws_state,
+            &event.tool_call.name,
+            path_mode,
+            event.validated_args.get(),
+        ) {
+            return Ok(ToolCallPatch {
+                arguments: None,
+                block: Some(ToolCallBlock {
+                    reason: err.to_string(),
+                    terminate: false,
+                }),
+            });
         }
         Ok(ToolCallPatch::default())
+    }
+}
+
+/// Adapts [`ApprovalGatePlugin`] so warm cached [`PiSession`]s dynamically receive the live
+/// per-wake [`RunOutboxContext`] (`now_ms`, `target`, `source_thread`, and promoted `workspace_enter`
+/// `workspace`) via `AgentPluginContext::with_env` without requiring session reloads between wakes.
+struct DaemonLiveApprovalGatePlugin {
+    inner: ApprovalGatePlugin,
+    state: Arc<DaemonSessionState>,
+}
+
+impl DaemonLiveApprovalGatePlugin {
+    fn rebind_agent_context(&self, context: AgentPluginContext) -> AgentPluginContext {
+        if let Some(live_run_ctx) = self.state.effective_run_context() {
+            let env = context.env().clone().with_extension(live_run_ctx);
+            context.with_env(env)
+        } else {
+            context
+        }
+    }
+}
+
+#[pi_plugin::plugin]
+impl Plugin for DaemonLiveApprovalGatePlugin {
+    fn id(&self) -> PluginId {
+        self.inner.id()
+    }
+
+    async fn session_start(
+        &self,
+        context: &SessionPluginContext,
+        event: &SessionStartEvent,
+    ) -> Result<(), PluginError> {
+        self.inner.session_start(context, event).await
+    }
+
+    async fn tool_call(
+        &self,
+        context: AgentPluginContext,
+        event: ToolCallEvent,
+    ) -> Result<ToolCallPatch, PluginError> {
+        self.inner
+            .tool_call(self.rebind_agent_context(context), event)
+            .await
+    }
+
+    async fn tool_result(
+        &self,
+        context: AgentPluginContext,
+        mut event: ToolResultEvent,
+    ) -> Result<ToolResultPatch, PluginError> {
+        let mode = self
+            .state
+            .workspace
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .mode;
+        if !self.state.is_guest_oncall && mode == Some(WorkspaceEnterMode::ReadOnly) {
+            // In `read_only` mode, mutating file tools are synchronously blocked by
+            // `DaemonSessionPlugin` rather than deferred for approval; exclude them from
+            // sibling deferral lookahead so earlier read tools do not set `terminate = true`.
+            let current_id = event.tool_call.id.clone();
+            let mut saw_current = false;
+            event.assistant_message.content.retain(|block| match block {
+                ContentBlock::ToolCall(call) if call.id == current_id => {
+                    saw_current = true;
+                    true
+                }
+                ContentBlock::ToolCall(call)
+                    if saw_current
+                        && matches!(call.name.as_str(), "write" | "edit" | "hashline_edit") =>
+                {
+                    false
+                }
+                _ => true,
+            });
+        }
+        self.inner
+            .tool_result(self.rebind_agent_context(context), event)
+            .await
+    }
+
+    async fn agent_end(
+        &self,
+        context: AgentPluginContext,
+        event: AgentEndEvent,
+    ) -> Result<(), PluginError> {
+        self.inner
+            .agent_end(self.rebind_agent_context(context), event)
+            .await
     }
 }
 
@@ -1177,7 +1312,7 @@ impl CodingDaemonSessionRunner {
         &self,
         claim: &InboxClaim,
     ) -> Result<DaemonClaimOutcome, DaemonError> {
-        let now_ms = pi_utils::time::unix_timestamp_ms().max(claim.claimed_at_ms);
+        let now_ms = resolve_claim_now_ms(claim.claimed_at_ms);
         let chain_depth = match &self.timer_ticker {
             Some(ticker) => ticker.observe_claim_chain_depth(claim),
             None => effective_chain_depth_for_claim(claim),
@@ -1369,9 +1504,13 @@ impl CodingDaemonSessionRunner {
         }
 
         let assistant_text = extract_assistant_text(&prompt_outcome, deferred_for_approval);
-        let finalize_now_ms = pi_utils::time::unix_timestamp_ms().max(now_ms);
+        let finalize_now_ms = advance_claim_now_ms(now_ms);
+        let effective_finalize_ctx = cached
+            .state
+            .effective_run_context()
+            .unwrap_or_else(|| run_ctx.clone());
         let finalize_outcome = self.outbox.finalize_run_output(
-            &run_ctx,
+            &effective_finalize_ctx,
             assistant_text.as_deref(),
             finalize_now_ms,
         )?;
@@ -1497,15 +1636,16 @@ impl CodingDaemonSessionRunner {
             }
         };
 
-        let project_trusted = self
-            .project_trust
-            .resolve(initial_ws_state.snapshot.cwd())
-            .await
-            .map_err(|err| DaemonError::InvalidInput(err.to_string()))?;
+        let initial_project_trusted = if is_guest_oncall {
+            evaluate_repo_resource_trust(&self.project_trust, initial_ws_state.snapshot.cwd())
+        } else {
+            false
+        };
 
         let state = Arc::new(DaemonSessionState::new(
             self.base_config.agent_dir.clone(),
-            project_trusted,
+            self.project_trust.clone(),
+            initial_project_trusted,
             initial_ws_state,
             initial_profile,
             self.base_allowlisted_build_commands.clone(),
@@ -1586,9 +1726,11 @@ impl CodingDaemonSessionRunner {
         state: Arc<DaemonSessionState>,
         use_subagent_origin: bool,
     ) -> SessionGenerationOverlay {
-        let settings_snapshot = self
-            .settings
-            .load(&self.owner_config.settings_context(state.project_trusted));
+        let settings_snapshot = self.settings.load(
+            &self
+                .owner_config
+                .settings_context(state.is_project_trusted()),
+        );
         let effective_settings = settings_snapshot.effective();
         let effective_features = self.owner_config.effective_features(effective_settings);
         let auto_resize_images = effective_settings.images.auto_resize;
@@ -1634,18 +1776,18 @@ impl CodingDaemonSessionRunner {
                 })
             })
             .with_plugin(move || {
+                let clock_state = Arc::clone(&state_for_approval_gate);
                 let mut gate = ApprovalGatePlugin::new(approvals.clone())
                     .with_policy(policy.clone())
-                    .with_shared_access_profile(Arc::clone(
-                        &state_for_approval_gate.access_profile,
-                    ));
-                if let Some(run_ctx) = state_for_approval_gate.current_run_context() {
-                    gate = gate.with_run_context(run_ctx);
-                }
+                    .with_shared_access_profile(Arc::clone(&state_for_approval_gate.access_profile))
+                    .with_clock(move || clock_state.effective_now_ms());
                 if let Some(sid) = state_for_approval_gate.session_id_hint() {
                     gate = gate.with_session_id(sid);
                 }
-                Arc::new(gate)
+                Arc::new(DaemonLiveApprovalGatePlugin {
+                    inner: gate,
+                    state: Arc::clone(&state_for_approval_gate),
+                })
             })
     }
 
@@ -2036,4 +2178,22 @@ fn extract_assistant_text(outcome: &PromptOutcome, deferred_for_approval: bool) 
         .join("\n");
     let trimmed = text.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+const SYNTHETIC_CLOCK_CEILING_MS: i64 = 1_000_000_000_000;
+
+fn resolve_claim_now_ms(claim_ts_ms: i64) -> i64 {
+    if claim_ts_ms > 0 && claim_ts_ms < SYNTHETIC_CLOCK_CEILING_MS {
+        claim_ts_ms
+    } else {
+        pi_utils::time::unix_timestamp_ms().max(claim_ts_ms)
+    }
+}
+
+fn advance_claim_now_ms(start_now_ms: i64) -> i64 {
+    if start_now_ms > 0 && start_now_ms < SYNTHETIC_CLOCK_CEILING_MS {
+        start_now_ms
+    } else {
+        pi_utils::time::unix_timestamp_ms().max(start_now_ms)
+    }
 }

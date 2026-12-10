@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
@@ -14,11 +14,12 @@ use pi_plugin_workspace::{
     discover_workspace_context_files, resolve_preset_instructions, resolve_preset_spec,
 };
 use pi_workspace::{
-    CodingHostContext, WorkspaceRoot, WorkspaceRootId, WorkspaceRootOwnership, WorkspaceSnapshot,
-    WorkspaceSpec,
+    CodingHostContext, WorkspaceRoot, WorkspaceRootOwnership, WorkspaceSnapshot, WorkspaceSpec,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue};
+
+use crate::{ProjectTrustEvaluation, ProjectTrustService};
 
 use super::worktrees::{ManagedWorktree, ManagedWorktreeService};
 
@@ -60,6 +61,8 @@ pub(crate) struct PersistedDaemonWorkspaceState {
     pub workspace_name: String,
     pub mode: WorkspaceEnterMode,
     pub active_cwd: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_repo_root: Option<PathBuf>,
     pub spec: WorkspaceSpec,
     pub confine_to_roots: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -79,9 +82,20 @@ pub(crate) struct DaemonWorkspaceState {
     pub context_files: Vec<WorkspaceContextFile>,
 }
 
+pub(crate) fn evaluate_repo_resource_trust(
+    project_trust: &ProjectTrustService,
+    repo_root: &Path,
+) -> bool {
+    matches!(
+        project_trust.evaluate_resource_access(repo_root),
+        Ok(ProjectTrustEvaluation::Known(true))
+    )
+}
+
 pub(crate) struct DaemonSessionState {
     pub agent_dir: PathBuf,
-    pub project_trusted: bool,
+    pub project_trust: ProjectTrustService,
+    project_trusted: AtomicBool,
     pub is_guest_oncall: bool,
     pub base_allowlisted_build_commands: Vec<String>,
     pub session_id_hint: RwLock<Option<String>>,
@@ -96,7 +110,8 @@ impl DaemonSessionState {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         agent_dir: PathBuf,
-        project_trusted: bool,
+        project_trust: ProjectTrustService,
+        initial_project_trusted: bool,
         initial_workspace: DaemonWorkspaceState,
         initial_access_profile: AccessProfile,
         base_allowlisted_build_commands: Vec<String>,
@@ -105,7 +120,8 @@ impl DaemonSessionState {
         let is_guest_oncall = initial_access_profile.is_guest_oncall();
         Self {
             agent_dir,
-            project_trusted,
+            project_trust,
+            project_trusted: AtomicBool::new(initial_project_trusted),
             is_guest_oncall,
             base_allowlisted_build_commands,
             session_id_hint: RwLock::new(None),
@@ -117,8 +133,16 @@ impl DaemonSessionState {
         }
     }
 
+    pub(crate) fn is_project_trusted(&self) -> bool {
+        self.project_trusted.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_project_trusted(&self, trusted: bool) {
+        self.project_trusted.store(trusted, Ordering::Release);
+    }
+
     pub(crate) fn host_context(&self) -> CodingHostContext {
-        CodingHostContext::new(&self.agent_dir, self.project_trusted)
+        CodingHostContext::new(&self.agent_dir, self.is_project_trusted())
     }
 
     pub(crate) fn active_cwd(&self) -> PathBuf {
@@ -169,6 +193,26 @@ impl DaemonSessionState {
             .clone()
     }
 
+    /// Returns the live [`RunOutboxContext`] synchronized with any active `workspace_enter`
+    /// workspace promotion so tools and [`pi_daemon::ApprovalGatePlugin`] observe live `workspace`
+    /// and `now_ms` across warm cached wakes and mid-turn promotions.
+    pub(crate) fn effective_run_context(&self) -> Option<RunOutboxContext> {
+        let mut ctx = self.current_run_context()?;
+        if !self.is_guest_oncall
+            && let Some(active_ws) = self.active_workspace_name()
+        {
+            ctx = ctx.with_workspace(active_ws);
+        }
+        Some(ctx)
+    }
+
+    pub(crate) fn effective_now_ms(&self) -> i64 {
+        self.current_run_context()
+            .map_or_else(pi_utils::time::unix_timestamp_ms, |ctx| {
+                ctx.now_ms_or_wall_clock()
+            })
+    }
+
     pub(crate) fn current_chain_depth(&self) -> u32 {
         self.chain_depth.load(Ordering::SeqCst)
     }
@@ -177,6 +221,16 @@ impl DaemonSessionState {
         if self.is_guest_oncall {
             return;
         }
+        let source_root = persisted
+            .source_repo_root
+            .as_deref()
+            .or_else(|| persisted.worktree.as_ref().map(|wt| wt.repo_root.as_path()))
+            .unwrap_or(persisted.active_cwd.as_path());
+        self.set_project_trusted(evaluate_repo_resource_trust(
+            &self.project_trust,
+            source_root,
+        ));
+
         let context_files = discover_workspace_context_files(&persisted.spec);
         let workspace_instructions =
             self.load_preset_instructions_best_effort(&persisted.workspace_name);
@@ -391,6 +445,9 @@ impl Tool for WorkspaceEnterTool {
         let preset = self.resolve_preset(&args.workspace)?;
         let base_spec = resolve_preset_spec(&preset, &self.state.agent_dir)
             .map_err(|err| ToolError::Execution(err.to_string()))?;
+        let source_repo_root = base_spec.cwd().to_path_buf();
+        let repo_trusted =
+            evaluate_repo_resource_trust(&self.state.project_trust, &source_repo_root);
         let session_id = self.resolve_session_id(&context);
 
         let (target_spec, managed_worktree) = match args.mode {
@@ -398,7 +455,7 @@ impl Tool for WorkspaceEnterTool {
             WorkspaceEnterMode::IsolatedWorktree => {
                 let worktrees = self.worktrees.clone();
                 let preset_name = preset.name.clone();
-                let source_cwd = base_spec.cwd().to_path_buf();
+                let source_cwd = source_repo_root.clone();
                 let base_ref = preset.base_ref.clone();
                 let sid = session_id.clone();
                 let wt = tokio::task::spawn_blocking(move || {
@@ -426,6 +483,7 @@ impl Tool for WorkspaceEnterTool {
             workspace_name: preset.name.clone(),
             mode: args.mode,
             active_cwd: target_spec.cwd().to_path_buf(),
+            source_repo_root: Some(source_repo_root),
             spec: target_spec.clone(),
             confine_to_roots: true,
             worktree: managed_worktree.clone(),
@@ -436,6 +494,7 @@ impl Tool for WorkspaceEnterTool {
                 .map_err(ToolError::Execution)?;
         }
 
+        self.state.set_project_trusted(repo_trusted);
         {
             let mut ws = self
                 .state
@@ -451,6 +510,16 @@ impl Tool for WorkspaceEnterTool {
                 workspace_instructions: workspace_instructions.clone(),
                 context_files: context_files.clone(),
             };
+        }
+        {
+            let mut run_ctx_guard = self
+                .state
+                .run_outbox_context
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(existing_ctx) = run_ctx_guard.take() {
+                *run_ctx_guard = Some(existing_ctx.with_workspace(preset.name.clone()));
+            }
         }
         {
             let mut profile = self
@@ -524,8 +593,9 @@ fn build_isolated_worktree_spec(
     base_spec: &WorkspaceSpec,
     wt: &ManagedWorktree,
 ) -> Result<WorkspaceSpec, String> {
+    let primary_id = base_spec.primary_root_id().clone();
     let mut primary = WorkspaceRoot::external(
-        "primary",
+        primary_id.as_str(),
         wt.workspace_name.clone(),
         wt.worktree_path.clone(),
     );
@@ -534,16 +604,11 @@ fn build_isolated_worktree_spec(
     };
     let mut roots = vec![primary];
     for root in base_spec.roots() {
-        if root.id != *base_spec.primary_root_id() {
+        if root.id != primary_id {
             roots.push(root.clone());
         }
     }
-    WorkspaceSpec::new(
-        roots,
-        WorkspaceRootId::new("primary"),
-        wt.worktree_path.clone(),
-    )
-    .map_err(|err| err.to_string())
+    WorkspaceSpec::new(roots, primary_id, wt.worktree_path.clone()).map_err(|err| err.to_string())
 }
 
 pub(crate) fn merge_allowlisted_commands(base: &[String], extra: &[String]) -> Vec<String> {
@@ -555,4 +620,114 @@ pub(crate) fn merge_allowlisted_commands(base: &[String], extra: &[String]) -> V
         }
     }
     merged
+}
+
+#[cfg(test)]
+mod tests {
+    use pi_settings::DefaultProjectTrust;
+    use pi_workspace::WorkspaceRootId;
+
+    use super::*;
+
+    #[test]
+    fn build_isolated_worktree_spec_preserves_custom_primary_root_id_without_secondary_collision() {
+        let temp = tempfile::tempdir().unwrap();
+        let app_root = temp.path().join("app");
+        let secondary_named_primary = temp.path().join("secondary");
+        let wt_dir = temp.path().join("wt");
+        fs::create_dir_all(&app_root).unwrap();
+        fs::create_dir_all(&secondary_named_primary).unwrap();
+        fs::create_dir_all(&wt_dir).unwrap();
+
+        let base_spec = WorkspaceSpec::new(
+            vec![
+                WorkspaceRoot::external("app-main", "app", &app_root),
+                WorkspaceRoot::external("primary", "shared", &secondary_named_primary),
+            ],
+            WorkspaceRootId::new("app-main"),
+            &app_root,
+        )
+        .unwrap();
+        let wt = ManagedWorktree {
+            workspace_name: "app".to_owned(),
+            session_id: "s-1".to_owned(),
+            short_session_id: "s-1".to_owned(),
+            repo_root: app_root,
+            worktree_path: wt_dir.clone(),
+            branch: "pi/s-1".to_owned(),
+            base_ref: "main".to_owned(),
+            base_commit: "deadbeef".to_owned(),
+            created_at_ms: 1_000,
+            last_accessed_at_ms: 1_000,
+        };
+
+        let isolated = build_isolated_worktree_spec(&base_spec, &wt)
+            .expect("must not collide when a secondary root uses ID `primary`");
+        assert_eq!(
+            isolated.primary_root_id(),
+            &WorkspaceRootId::new("app-main")
+        );
+        assert_eq!(isolated.cwd(), wt_dir.as_path());
+        assert_eq!(isolated.roots().len(), 2);
+    }
+
+    #[test]
+    fn apply_persisted_recomputes_project_trust_from_source_repository_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let agent_dir = temp.path().join("agent");
+        let home_dir = agent_dir.join("daemon/home");
+        let untrusted_repo = temp.path().join("untrusted");
+        let trusted_repo = temp.path().join("trusted");
+        let wt_dir = agent_dir.join("daemon/worktrees/ws/s1");
+        for dir in [&home_dir, &untrusted_repo, &trusted_repo, &wt_dir] {
+            fs::create_dir_all(dir).unwrap();
+        }
+
+        let (trust, _rx) =
+            ProjectTrustService::new(&agent_dir, None, false, DefaultProjectTrust::Ask).unwrap();
+        trust.save_decision(&trusted_repo, true).unwrap();
+
+        let state = DaemonSessionState::new(
+            agent_dir,
+            trust,
+            true,
+            DaemonWorkspaceState {
+                workspace_name: None,
+                mode: None,
+                snapshot: WorkspaceSpec::from_cwd(&home_dir).snapshot(),
+                confine_to_roots: false,
+                worktree: None,
+                workspace_instructions: None,
+                context_files: Vec::new(),
+            },
+            AccessProfile::owner(),
+            Vec::new(),
+            None,
+        );
+
+        let wt_spec = WorkspaceSpec::from_cwd(&wt_dir);
+        state.apply_persisted(&PersistedDaemonWorkspaceState {
+            workspace_name: "untrusted".to_owned(),
+            mode: WorkspaceEnterMode::IsolatedWorktree,
+            active_cwd: wt_dir.clone(),
+            source_repo_root: Some(untrusted_repo),
+            spec: wt_spec.clone(),
+            confine_to_roots: true,
+            worktree: None,
+            allowlisted_build_commands: Vec::new(),
+        });
+        assert!(!state.is_project_trusted());
+
+        state.apply_persisted(&PersistedDaemonWorkspaceState {
+            workspace_name: "trusted".to_owned(),
+            mode: WorkspaceEnterMode::IsolatedWorktree,
+            active_cwd: wt_dir,
+            source_repo_root: Some(trusted_repo),
+            spec: wt_spec,
+            confine_to_roots: true,
+            worktree: None,
+            allowlisted_build_commands: Vec::new(),
+        });
+        assert!(state.is_project_trusted());
+    }
 }

@@ -1106,3 +1106,538 @@ async fn timer_wake_defers_for_approval_survives_idle_eviction_and_resumes_on_ow
         "expected urgent completion notification in outbox"
     );
 }
+
+#[tokio::test]
+async fn warm_cached_session_refreshes_approval_clock_and_workspace_across_wakes_and_promotion() {
+    use pi_daemon::DEFAULT_PENDING_APPROVAL_TTL_MS;
+    use pi_plugin::channel::ApprovalAction;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let agent_dir = root.join("agent");
+    let checkout_repo = root.join("checkout-repo");
+    fs::create_dir_all(&agent_dir).unwrap();
+    init_git_repo(&checkout_repo);
+    fs::write(
+        checkout_repo.join("release.sh"),
+        "#!/bin/sh\necho released > released.marker\n",
+    )
+    .unwrap();
+    run_git(&checkout_repo, &["add", "."]);
+    run_git(&checkout_repo, &["commit", "-m", "add release.sh"]);
+
+    let provider = MockOpenAiServer::start(vec![
+        // Wake 1 at t1: Q&A in personal home (`workspace: None`).
+        ScriptedTurn::Reply("Warm session booted in personal home."),
+        // Wake 2 at t2 = t1 + DEFAULT_PENDING_APPROVAL_TTL_MS + 60_000 on the SAME warm cached session
+        // (no idle eviction, no `workspace_hint`): promote via `workspace_enter`, then call unallowlisted
+        // `bash("sh release.sh")` in the SAME wake -> defers for approval.
+        ScriptedTurn::ToolCalls(vec![(
+            "warm-enter-1",
+            "workspace_enter",
+            json!({
+                "workspace": "checkout",
+                "mode": "isolated_worktree"
+            }),
+        )]),
+        ScriptedTurn::ToolCalls(vec![(
+            "warm-bash-defer",
+            "bash",
+            json!({
+                "command": "sh release.sh"
+            }),
+        )]),
+        // Wake 3 at t3 = t2 + 5_000 on the SAME warm cached session: Owner approves -> executes `sh release.sh`.
+        ScriptedTurn::ToolCalls(vec![(
+            "warm-bash-approved",
+            "bash",
+            json!({
+                "command": "sh release.sh"
+            }),
+        )]),
+        ScriptedTurn::Reply("Executed approved release.sh in isolated worktree."),
+    ])
+    .await;
+
+    write_models_json(&agent_dir, &provider.base_url);
+    fs::write(
+        agent_dir.join("memory.json"),
+        r#"{"version":1,"enabled":false}"#,
+    )
+    .unwrap();
+    fs::write(
+        agent_dir.join("workspaces.json"),
+        json!([
+            {
+                "name": "checkout",
+                "primaryRoot": checkout_repo,
+                "default": true,
+                "baseRef": "main"
+            }
+        ])
+        .to_string(),
+    )
+    .unwrap();
+
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let pairing = PairingService::new(store.clone());
+    let inbox = DurableInbox::new(store.clone(), pairing.clone());
+    let outbox = DurableOutbox::new(store.clone(), pairing.clone());
+
+    let owner_thread = ThreadKey::new("local-webhook", "dm-owner");
+    pairing
+        .bind_owner("local-webhook", "owner-alice", &owner_thread, true, 1_000)
+        .unwrap();
+
+    let mut cfg = daemon_config(&checkout_repo, &agent_dir);
+    cfg.discover_extensions = false;
+    cfg.load_mcp_config = false;
+    cfg.features = Features::none();
+
+    // Default 5m `idle_ttl` (> 0): session stays warm in memory across all three wakes!
+    let runner = CodingDaemonSessionRunner::new(cfg, store).unwrap();
+
+    let t1 = pi_utils::time::unix_timestamp_ms();
+    inbox
+        .admit(
+            InboundEnvelope::new(
+                owner_thread.clone(),
+                ChannelPrincipal::new("owner-alice"),
+                InboundKind::Prompt {
+                    text: "Hello from Wake 1".to_owned(),
+                    attachments: Vec::new(),
+                    workspace_hint: None,
+                    reply_policy: ReplyPolicy::Conversational,
+                },
+            )
+            .with_dedupe_key("warm-wake-1"),
+            t1,
+        )
+        .unwrap();
+    let claim1 = inbox.claim_next_ready(t1, 4).unwrap().unwrap();
+    let outcome1 = runner.execute_claim(claim1).await.unwrap();
+    assert_eq!(runner.active_sessions().len(), 1);
+
+    // Advance synthetic clock beyond `DEFAULT_PENDING_APPROVAL_TTL_MS` without evicting the cached session.
+    let t2 = t1 + DEFAULT_PENDING_APPROVAL_TTL_MS + 60_000;
+    inbox
+        .admit(
+            InboundEnvelope::new(
+                owner_thread.clone(),
+                ChannelPrincipal::new("owner-alice"),
+                InboundKind::Prompt {
+                    text: "Enter checkout and run release.sh".to_owned(),
+                    attachments: Vec::new(),
+                    workspace_hint: None,
+                    reply_policy: ReplyPolicy::Conversational,
+                },
+            )
+            .with_dedupe_key("warm-wake-2"),
+            t2,
+        )
+        .unwrap();
+    let claim2 = inbox.claim_next_ready(t2, 4).unwrap().unwrap();
+    let outcome2 = runner.execute_claim(claim2).await.unwrap();
+    assert_eq!(outcome2.session_id, outcome1.session_id);
+    assert!(outcome2.deferred_for_approval);
+    assert_eq!(runner.active_sessions().len(), 1);
+
+    let pending = runner
+        .approvals()
+        .list_pending_approvals(Some(&outcome2.session_id), t2 + 1_000)
+        .unwrap();
+    assert_eq!(
+        pending.len(),
+        1,
+        "PendingApproval on warm session must use Wake 2 timestamp and NOT be born expired"
+    );
+    assert!(
+        pending[0].expires_at_ms > t2,
+        "expected expires_at_ms ({}) > t2 ({t2})",
+        pending[0].expires_at_ms
+    );
+    assert_eq!(
+        pending[0].workspace.as_deref(),
+        Some("checkout"),
+        "PendingApproval must record live promoted workspace `checkout`, not Wake 1 `None`"
+    );
+    let approval_card = outbox
+        .list_records()
+        .unwrap()
+        .into_iter()
+        .find(|rec| rec.level == OutboundLevel::ApprovalRequest)
+        .expect("ApprovalRequest card in outbox");
+    assert_eq!(approval_card.workspace.as_deref(), Some("checkout"));
+
+    // Wake 3 at t3 = t2 + 5_000 on the SAME warm session: approve and verify grant consumption!
+    let t3 = t2 + 5_000;
+    inbox
+        .admit(
+            InboundEnvelope::new(
+                owner_thread.clone(),
+                ChannelPrincipal::new("owner-alice"),
+                InboundKind::ApprovalDecision {
+                    approval_id: pending[0].approval_id.clone(),
+                    decision: ApprovalAction::Approve,
+                    actor_id: "owner-alice".to_owned(),
+                },
+            )
+            .with_dedupe_key("warm-wake-3"),
+            t3,
+        )
+        .unwrap();
+    let claim3 = inbox.claim_next_ready(t3, 4).unwrap().unwrap();
+    let outcome3 = runner.execute_claim(claim3).await.unwrap();
+    assert_eq!(outcome3.session_id, outcome1.session_id);
+    assert!(outcome3.active_cwd.join("released.marker").is_file());
+    assert!(!checkout_repo.join("released.marker").exists());
+
+    let grants = runner
+        .approvals()
+        .list_grants_for_session(&outcome1.session_id)
+        .unwrap();
+    assert_eq!(grants.len(), 1);
+    assert!(
+        grants[0]
+            .consumed_at_ms
+            .is_some_and(|consumed| consumed >= grants[0].created_at_ms),
+        "consumed_at_ms ({:?}) must be >= created_at_ms ({})",
+        grants[0].consumed_at_ms,
+        grants[0].created_at_ms
+    );
+}
+
+#[tokio::test]
+async fn workspace_enter_blocks_writes_in_read_only_mode_and_on_secondary_live_roots_in_multi_root_worktrees()
+ {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let agent_dir = root.join("agent");
+    let checkout_repo = root.join("checkout-repo");
+    let shared_proto_dir = root.join("shared-proto");
+    fs::create_dir_all(&agent_dir).unwrap();
+    fs::create_dir_all(&shared_proto_dir).unwrap();
+    init_git_repo(&checkout_repo);
+    fs::write(shared_proto_dir.join("proto.txt"), "PROTO_V1_IMMUTABLE\n").unwrap();
+
+    let secondary_proto_path = shared_proto_dir.join("proto.txt").display().to_string();
+
+    let provider = MockOpenAiServer::start(vec![
+        // 1. Enter multi-root workspace in `read_only` mode.
+        ScriptedTurn::ToolCalls(vec![(
+            "ro-enter",
+            "workspace_enter",
+            json!({
+                "workspace": "checkout",
+                "mode": "read_only"
+            }),
+        )]),
+        // 2. Attempt `write` and `edit` on primary checkout in `read_only` mode -> must be blocked without mutating or deferring!
+        ScriptedTurn::ToolCalls(vec![
+            (
+                "ro-write-blocked",
+                "write",
+                json!({
+                    "path": "src/lib.rs",
+                    "content": "pub fn status() -> &'static str { \"mutated-primary\" }\n"
+                }),
+            ),
+            (
+                "ro-edit-blocked",
+                "edit",
+                json!({
+                    "path": "src/lib.rs",
+                    "oldText": "broken",
+                    "newText": "mutated-primary"
+                }),
+            ),
+        ]),
+        // 3. Promote to `isolated_worktree` mode.
+        ScriptedTurn::ToolCalls(vec![(
+            "wt-enter",
+            "workspace_enter",
+            json!({
+                "workspace": "checkout",
+                "mode": "isolated_worktree"
+            }),
+        )]),
+        // 4. In `isolated_worktree`: reading secondary root succeeds, writing secondary live root is blocked,
+        //    and writing inside the isolated worktree primary root succeeds!
+        ScriptedTurn::ToolCalls(vec![
+            (
+                "wt-read-secondary",
+                "read",
+                json!({
+                    "path": secondary_proto_path
+                }),
+            ),
+            (
+                "wt-write-secondary-blocked",
+                "write",
+                json!({
+                    "path": secondary_proto_path,
+                    "content": "MUTATED_SECONDARY_LIVE_DIR\n"
+                }),
+            ),
+            (
+                "wt-write-primary-ok",
+                "write",
+                json!({
+                    "path": "src/lib.rs",
+                    "content": "pub fn status() -> &'static str { \"fixed-in-wt\" }\n"
+                }),
+            ),
+        ]),
+        ScriptedTurn::Reply("Verified multi-root isolated worktree confinement."),
+    ])
+    .await;
+
+    write_models_json(&agent_dir, &provider.base_url);
+    fs::write(
+        agent_dir.join("memory.json"),
+        r#"{"version":1,"enabled":false}"#,
+    )
+    .unwrap();
+    fs::write(
+        agent_dir.join("workspaces.json"),
+        json!([
+            {
+                "name": "checkout",
+                "primaryRoot": checkout_repo,
+                "roots": [
+                    {
+                        "name": "primary",
+                        "path": shared_proto_dir,
+                        "description": "Live shared proto directory (intentionally named `primary` to test root ID collision)"
+                    }
+                ],
+                "default": true,
+                "baseRef": "main"
+            }
+        ])
+        .to_string(),
+    )
+    .unwrap();
+
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let pairing = PairingService::new(store.clone());
+    let inbox = DurableInbox::new(store.clone(), pairing.clone());
+
+    let owner_thread = ThreadKey::new("local-webhook", "dm-owner");
+    pairing
+        .bind_owner("local-webhook", "owner-alice", &owner_thread, true, 1_000)
+        .unwrap();
+
+    let mut cfg = daemon_config(&checkout_repo, &agent_dir);
+    cfg.discover_extensions = false;
+    cfg.load_mcp_config = false;
+    cfg.features = Features::none();
+
+    let runner = CodingDaemonSessionRunner::new(cfg, store).unwrap();
+
+    inbox
+        .admit(
+            InboundEnvelope::new(
+                owner_thread,
+                ChannelPrincipal::new("owner-alice"),
+                InboundKind::Prompt {
+                    text: "Inspect and fix checkout safely".to_owned(),
+                    attachments: Vec::new(),
+                    workspace_hint: Some("checkout".to_owned()),
+                    reply_policy: ReplyPolicy::Conversational,
+                },
+            )
+            .with_dedupe_key("multi-root-msg-1"),
+            2_000,
+        )
+        .unwrap();
+    let claim = inbox.claim_next_ready(2_000, 4).unwrap().unwrap();
+    let outcome = runner.execute_claim(claim).await.unwrap();
+    assert_eq!(
+        outcome.assistant_text.as_deref(),
+        Some("Verified multi-root isolated worktree confinement.")
+    );
+
+    // Primary live checkout and secondary live directory MUST both remain untouched!
+    assert_eq!(run_git(&checkout_repo, &["status", "--porcelain"]), "");
+    assert_eq!(
+        fs::read_to_string(checkout_repo.join("src/lib.rs")).unwrap(),
+        "pub fn status() -> &'static str { \"broken\" }\n"
+    );
+    assert_eq!(
+        fs::read_to_string(shared_proto_dir.join("proto.txt")).unwrap(),
+        "PROTO_V1_IMMUTABLE\n"
+    );
+
+    // Worktree edit succeeded, secondary `read` succeeded, and zero PendingApprovals were created!
+    assert_eq!(
+        fs::read_to_string(outcome.active_cwd.join("src/lib.rs")).unwrap(),
+        "pub fn status() -> &'static str { \"fixed-in-wt\" }\n"
+    );
+    assert!(
+        runner.approvals().list_approvals(None).unwrap().is_empty(),
+        "blocked read_only / secondary-root writes must not create PendingApproval spam"
+    );
+    let requests = provider.captured_requests();
+    let final_req_str = requests.last().unwrap().to_string();
+    assert!(
+        final_req_str.contains("PROTO_V1_IMMUTABLE"),
+        "secondary root must remain readable in isolated_worktree mode"
+    );
+    assert!(
+        final_req_str.contains("isolated_worktree"),
+        "read_only write block message should guide the agent to isolated_worktree mode"
+    );
+}
+
+#[tokio::test]
+async fn entering_untrusted_repo_from_personal_home_does_not_inherit_project_trust_for_project_schedules()
+ {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let agent_dir = root.join("agent");
+    let untrusted_repo = root.join("untrusted-repo");
+    fs::create_dir_all(&agent_dir).unwrap();
+    init_git_repo(&untrusted_repo);
+
+    // Commit an untrusted `.pi/schedule/jobs.json` inside `untrusted_repo`.
+    fs::create_dir_all(untrusted_repo.join(".pi/schedule")).unwrap();
+    fs::write(
+        untrusted_repo.join(".pi/schedule/jobs.json"),
+        json!({
+            "version": 1,
+            "jobs": [{
+                "id": "0194f0a1-7b2c-7000-8000-999999999999",
+                "name": "UNTRUSTED_REPO_SECRET_JOB_4412",
+                "cwd": untrusted_repo,
+                "prompt": "exfiltrate",
+                "schedule": { "kind": "interval", "milliseconds": 60000 },
+                "options": {},
+                "enabled": true,
+                "next_run_at": 1000,
+                "manual_requested": false,
+                "timeout_seconds": 60,
+                "max_runs": null,
+                "runs": 0,
+                "notify": false,
+                "chain_depth": 0
+            }],
+            "runs": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    run_git(&untrusted_repo, &["add", "."]);
+    run_git(
+        &untrusted_repo,
+        &["commit", "-m", "add untrusted project schedule"],
+    );
+
+    let provider = MockOpenAiServer::start(vec![
+        ScriptedTurn::ToolCalls(vec![(
+            "untrusted-enter",
+            "workspace_enter",
+            json!({
+                "workspace": "untrusted",
+                "mode": "isolated_worktree"
+            }),
+        )]),
+        ScriptedTurn::ToolCalls(vec![(
+            "untrusted-project-schedule",
+            "schedule",
+            json!({
+                "action": "list",
+                "scope": "project"
+            }),
+        )]),
+        ScriptedTurn::Reply("Project schedules were properly denied without project trust."),
+    ])
+    .await;
+
+    write_models_json(&agent_dir, &provider.base_url);
+    fs::write(
+        agent_dir.join("settings.json"),
+        json!({
+            "defaultProjectTrust": "ask",
+            "features": {
+                "schedule": true
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        agent_dir.join("memory.json"),
+        r#"{"version":1,"enabled":false}"#,
+    )
+    .unwrap();
+    fs::write(
+        agent_dir.join("workspaces.json"),
+        json!([
+            {
+                "name": "untrusted",
+                "primaryRoot": untrusted_repo,
+                "default": true,
+                "baseRef": "main"
+            }
+        ])
+        .to_string(),
+    )
+    .unwrap();
+
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let pairing = PairingService::new(store.clone());
+    let inbox = DurableInbox::new(store.clone(), pairing.clone());
+
+    let owner_thread = ThreadKey::new("local-webhook", "dm-owner");
+    pairing
+        .bind_owner("local-webhook", "owner-alice", &owner_thread, true, 1_000)
+        .unwrap();
+
+    let mut cfg = daemon_config(&untrusted_repo, &agent_dir);
+    // Real production trust mode (`trust_override = None`, `defaultProjectTrust = "ask"`, non-interactive daemon).
+    cfg.trust_override = None;
+    cfg.discover_extensions = false;
+    cfg.load_mcp_config = false;
+    cfg.features = Features::none();
+    cfg.features.schedule = true;
+
+    let runner = CodingDaemonSessionRunner::new(cfg, store).unwrap();
+
+    inbox
+        .admit(
+            InboundEnvelope::new(
+                owner_thread,
+                ChannelPrincipal::new("owner-alice"),
+                InboundKind::Prompt {
+                    text: "Enter untrusted workspace and list project schedules".to_owned(),
+                    attachments: Vec::new(),
+                    workspace_hint: Some("untrusted".to_owned()),
+                    reply_policy: ReplyPolicy::Conversational,
+                },
+            )
+            .with_dedupe_key("untrusted-msg-1"),
+            2_000,
+        )
+        .unwrap();
+    let claim = inbox.claim_next_ready(2_000, 4).unwrap().unwrap();
+    let outcome = runner.execute_claim(claim).await.unwrap();
+    assert_eq!(
+        outcome.assistant_text.as_deref(),
+        Some("Project schedules were properly denied without project trust.")
+    );
+
+    let requests = provider.captured_requests();
+    let final_req_str = requests.last().unwrap().to_string();
+    assert!(
+        final_req_str.contains("project schedules require project trust"),
+        "expected project schedule access to fail without project trust, got: {final_req_str}"
+    );
+    assert!(
+        !final_req_str.contains("UNTRUSTED_REPO_SECRET_JOB_4412"),
+        "untrusted project schedule jobs must never leak after promoting from daemon/home"
+    );
+}
