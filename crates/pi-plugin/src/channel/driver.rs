@@ -362,7 +362,7 @@ impl ChannelPluginDriver {
     pub async fn shutdown(&self, drain_timeout: Duration) {
         let mut lifecycle = self.lifecycle.lock().await;
         Self::drain_tasks(&mut lifecycle, drain_timeout, &self.diagnostics).await;
-        lifecycle.started = false;
+        *lifecycle = GenerationTasks::new();
     }
 
     fn spawn_generation_tasks(
@@ -1069,5 +1069,89 @@ mod tests {
         let diagnostics = driver.diagnostics();
         assert_eq!(diagnostics.len(), 1);
         assert!(diagnostics[0].message.contains("did not finish draining"));
+    }
+
+    #[tokio::test]
+    async fn start_all_after_shutdown_starts_live_non_cancelled_tasks() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct RestartableChannel {
+            started: Arc<Notify>,
+            active_connections: Arc<AtomicUsize>,
+            saw_aborted_signal_on_start: Arc<AtomicBool>,
+        }
+
+        #[crate::channel_plugin]
+        impl ChannelPlugin for RestartableChannel {
+            fn channel_id(&self) -> &str {
+                "restartable"
+            }
+
+            async fn start(
+                &self,
+                _runtime: ChannelRuntimeContext,
+                cancel: AbortSignal,
+            ) -> std::result::Result<(), crate::PluginError> {
+                if cancel.is_aborted() {
+                    self.saw_aborted_signal_on_start
+                        .store(true, Ordering::SeqCst);
+                }
+                self.active_connections.fetch_add(1, Ordering::SeqCst);
+                self.started.notify_waiters();
+                cancel.wait().await;
+                self.active_connections.fetch_sub(1, Ordering::SeqCst);
+                Ok(())
+            }
+
+            async fn deliver(
+                &self,
+                _item: OutboundDelivery,
+                _signal: AbortSignal,
+            ) -> std::result::Result<OutboundReceipt, ChannelDeliveryError> {
+                Ok(OutboundReceipt::default())
+            }
+        }
+
+        let started = Arc::new(Notify::new());
+        let active_connections = Arc::new(AtomicUsize::new(0));
+        let saw_aborted_signal_on_start = Arc::new(AtomicBool::new(false));
+        let channel = Arc::new(RestartableChannel {
+            started: Arc::clone(&started),
+            active_connections: Arc::clone(&active_connections),
+            saw_aborted_signal_on_start: Arc::clone(&saw_aborted_signal_on_start),
+        });
+
+        let driver = ChannelPluginDriver::new(vec![channel]).expect("driver builds");
+        let inbox: Arc<dyn InboxSink> = Arc::new(CapturingInbox::default());
+        let runtime = ChannelRuntimeContext::new(inbox);
+
+        // First boot + shutdown.
+        let first_started = started.notified();
+        driver.start_all(runtime.clone()).await;
+        first_started.await;
+        assert_eq!(active_connections.load(Ordering::SeqCst), 1);
+        assert!(!saw_aborted_signal_on_start.load(Ordering::SeqCst));
+
+        driver.shutdown(Duration::from_secs(1)).await;
+        assert_eq!(active_connections.load(Ordering::SeqCst), 0);
+
+        // Second boot after shutdown must receive a fresh, non-aborted signal and remain live.
+        let second_started = started.notified();
+        driver.start_all(runtime).await;
+        second_started.await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        assert!(
+            !saw_aborted_signal_on_start.load(Ordering::SeqCst),
+            "restarted channel must not receive an already-aborted AbortSignal"
+        );
+        assert_eq!(
+            active_connections.load(Ordering::SeqCst),
+            1,
+            "restarted channel connection must remain live until next shutdown"
+        );
+
+        driver.shutdown(Duration::from_secs(1)).await;
+        assert_eq!(active_connections.load(Ordering::SeqCst), 0);
     }
 }
