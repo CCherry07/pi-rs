@@ -52,6 +52,7 @@ use controller::{
     handle_key, handle_mouse_event, paste_into_composer, set_tools_expanded,
     step_selection_auto_scroll, submit_editor,
 };
+pub(crate) use input::InputStream;
 use input::InputStream as EventStream;
 use message::AppMessage;
 use slash_commands::{EffectMode, spawn_effect};
@@ -59,10 +60,10 @@ use state::{
     App, AuthOperation, InputHistory, RegisteredPluginInventory, SessionRebindScope,
     app_for_session,
 };
-use terminal::{RgbColor, TerminalSession, TuiTerminal, UiPalette, background_from_colorfgbg};
+use terminal::{RgbColor, TuiTerminal, UiPalette, background_from_colorfgbg};
 pub(crate) use terminal::{
-    TerminalAppearance, install_terminal_panic_hook_once, mark_raw_terminal_active,
-    select_project_trust, take_active_terminal_fullscreen,
+    TerminalAppearance, TerminalSession, install_terminal_panic_hook_once,
+    mark_raw_terminal_active, select_project_trust, take_active_terminal_fullscreen,
 };
 use text_selection::ScreenTextSurface;
 use transcript::{EditPreviewDone, TranscriptItem, compute_tool_edit_preview};
@@ -76,6 +77,31 @@ const PAGE_SCROLL_OVERLAP: usize = 4;
 const MAX_DRAINED_INPUT_PACKETS: usize = 256;
 #[cfg(test)]
 const COMPOSER_TEXT_OFFSET: u16 = 0;
+
+pub(crate) fn render_standalone_tool_presentation(
+    doc: &pi_plugin::Presentation,
+    width: usize,
+    expand_hint: &str,
+    theme: &theme::Theme,
+) -> Vec<ratatui::text::Line<'static>> {
+    let preferences = pi_plugin::PresentationPreferences::default();
+    presentation::render_presentation(
+        doc,
+        &presentation::PresentationRenderCtx {
+            pad: 1,
+            width: width.max(1),
+            expand_hint,
+            code_indent: "  ",
+            hyperlinks: false,
+            mermaid_mode: pi_settings::MermaidModeSetting::Off,
+            show_images: false,
+            animation_frame: 0,
+            preferences,
+            theme,
+        },
+    )
+    .lines
+}
 
 pub(crate) async fn run(
     session_handle: PiSession,

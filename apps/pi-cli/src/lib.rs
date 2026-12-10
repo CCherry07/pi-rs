@@ -77,7 +77,7 @@ fn completed_with_exit_code(code: i32) -> Result<(), String> {
 }
 
 async fn run_with_exit_code(
-    cli: Cli,
+    mut cli: Cli,
     js_host: Option<Arc<dyn JsPluginHost>>,
     extension_flag_values: BTreeMap<String, serde_json::Value>,
 ) -> Result<i32, String> {
@@ -98,6 +98,19 @@ async fn run_with_exit_code(
     }) = &cli.command
     {
         return commands::daemon::run_reject(&cli, approval_id, reason.as_deref(), *json).await;
+    }
+    if let Some(CliCommand::Attach { target, takeover }) = cli.command.clone() {
+        match modes::attach::run_attach(&cli, target.as_deref(), takeover).await? {
+            modes::attach::AttachExit::Detached => return Ok(0),
+            modes::attach::AttachExit::Takeover(resume_target) => {
+                cli.command = None;
+                cli.prompt.clear();
+                cli.workspace = None;
+                cli.session_id = None;
+                cli.session = Some(resume_target.session_jsonl_path);
+                cli.cwd = Some(resume_target.worktree_cwd);
+            }
+        }
     }
     if let Some(CliCommand::Auth {
         command: command @ AuthCommand::Check { .. },

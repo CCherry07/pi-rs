@@ -575,3 +575,260 @@ fn cli_daemon_start_rejects_home_and_symlink_paths_without_creating_logs_and_har
         cleanup.pid = None;
     }
 }
+
+#[tokio::test]
+async fn cli_attach_takeover_releases_daemon_lease_and_resumes_in_isolated_worktree() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let agent_dir = root.join("agent");
+    let repo_dir = root.join("payments-repo");
+    fs::create_dir_all(&agent_dir).unwrap();
+    fs::create_dir_all(&repo_dir).unwrap();
+
+    // Initialize a real Git repository for `workspace_enter(mode: "isolated_worktree")`.
+    let git_ok = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(&repo_dir)
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git_ok(&["init", "-b", "main"]);
+    git_ok(&["config", "user.email", "pi-test@example.com"]);
+    git_ok(&["config", "user.name", "Pi Test"]);
+    fs::write(repo_dir.join("README.md"), "# Payments\n").unwrap();
+    git_ok(&["add", "README.md"]);
+    git_ok(&["commit", "-m", "initial"]);
+
+    let provider = MockOpenAiServer::start(vec![
+        // 1. Daemon turn enters `payments` isolated worktree (`pi/<short-id>`).
+        ScriptedTurn::ToolCalls(vec![(
+            "enter-wt-1",
+            "workspace_enter",
+            json!({
+                "workspace": "payments",
+                "mode": "isolated_worktree"
+            }),
+        )]),
+        ScriptedTurn::Reply("Entered isolated worktree in background daemon."),
+        // 2. In-process `pi attach --takeover` resumed turn runs `bash("pwd")` inside that worktree!
+        ScriptedTurn::ToolCalls(vec![(
+            "local-pwd-1",
+            "bash",
+            json!({
+                "command": "pwd"
+            }),
+        )]),
+        ScriptedTurn::Reply("Completed local takeover inside isolated worktree."),
+    ])
+    .await;
+
+    fs::write(
+        agent_dir.join("workspaces.json"),
+        serde_json::to_vec(&json!([
+            {
+                "name": "payments",
+                "primaryRoot": repo_dir,
+                "roots": []
+            }
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        agent_dir.join("models.json"),
+        json!({
+            "providers": {
+                "daemon-cli-fixture": {
+                    "baseUrl": provider.base_url,
+                    "api": "openai-completions",
+                    "apiKey": "fixture-key",
+                    "models": [{
+                        "id": "test-model",
+                        "contextWindow": 100000,
+                        "maxTokens": 1024
+                    }]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        agent_dir.join("settings.json"),
+        json!({
+            "defaultProvider": "daemon-cli-fixture",
+            "defaultModel": "test-model"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        agent_dir.join("memory.json"),
+        r#"{"version":1,"enabled":false}"#,
+    )
+    .unwrap();
+
+    let mut cleanup = DaemonCleanupGuard {
+        cwd: repo_dir.clone(),
+        agent_dir: agent_dir.clone(),
+        pid: None,
+    };
+
+    let start_out = run_pi_cli(
+        &repo_dir,
+        &agent_dir,
+        &[
+            "--offline",
+            "--no-extensions",
+            "--no-mcp",
+            "--approve",
+            "daemon",
+            "start",
+            "--webhook-addr",
+            "127.0.0.1:0",
+            "--webhook-secret",
+            "takeover-secret",
+            "--idle-ttl-ms",
+            "60000",
+            "--json",
+        ],
+    );
+    assert!(
+        start_out.status.success(),
+        "pi daemon start failed: {}",
+        String::from_utf8_lossy(&start_out.stderr)
+    );
+    let start_json: Value = serde_json::from_slice(&start_out.stdout).unwrap();
+    cleanup.pid = start_json["pid"].as_u64().map(|p| p as u32);
+    let webhook_addr: SocketAddr = start_json["webhookListenAddr"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    let (http_code, _) = post_webhook_json(
+        webhook_addr,
+        "/v1/inbox/takeover-thread",
+        "takeover-secret",
+        &json!({
+            "text": "Enter payments isolated worktree",
+            "dedupeKey": "takeover-1"
+        }),
+    )
+    .await;
+    assert_eq!(http_code, 202);
+
+    let ipc_client = DaemonIpcClient::for_agent_dir(&agent_dir);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let summary = loop {
+        let status = ipc_client.status().await.unwrap();
+        if status.inbox.completed == 1 && status.inbox.claimed == 0 && status.inbox.pending == 0 {
+            let sessions = ipc_client.list_sessions().await.unwrap();
+            assert_eq!(sessions.len(), 1);
+            break sessions.into_iter().next().unwrap();
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for turn 1");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+
+    let expected_worktree = fs::canonicalize(
+        summary
+            .worktree_path
+            .as_ref()
+            .expect("session should have isolated worktree"),
+    )
+    .unwrap();
+    assert!(
+        summary
+            .branch
+            .as_deref()
+            .is_some_and(|b| b.starts_with("pi/"))
+    );
+    assert_eq!(
+        ipc_client.status().await.unwrap().active_in_memory_sessions,
+        1
+    );
+
+    // Run `pi --print attach <session_id> --takeover` with a follow-up prompt on stdin!
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pi"))
+        .arg("--cwd")
+        .arg(&repo_dir)
+        .arg("--agent-dir")
+        .arg(&agent_dir)
+        .args([
+            "--offline",
+            "--no-extensions",
+            "--no-mcp",
+            "--approve",
+            "--print",
+            "attach",
+            &summary.session_id,
+            "--takeover",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn pi attach --takeover");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"Check pwd after local takeover\n")
+        .unwrap();
+    let takeover_out = tokio::task::spawn_blocking(move || child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        takeover_out.status.success(),
+        "pi attach --takeover failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&takeover_out.stdout),
+        String::from_utf8_lossy(&takeover_out.stderr),
+    );
+    assert!(
+        String::from_utf8_lossy(&takeover_out.stdout)
+            .contains("Completed local takeover inside isolated worktree."),
+        "unexpected stdout: {}",
+        String::from_utf8_lossy(&takeover_out.stdout)
+    );
+
+    // Daemon released its in-memory lease, and the local resumed turn ran `pwd` inside `expected_worktree`
+    // while retaining the background daemon's prior transcript!
+    assert_eq!(
+        ipc_client.status().await.unwrap().active_in_memory_sessions,
+        0
+    );
+    let final_req = provider
+        .state
+        .lock()
+        .unwrap()
+        .captured_requests
+        .last()
+        .cloned()
+        .expect("final LLM request");
+    let serialized_final_req = final_req.to_string();
+    assert!(
+        serialized_final_req.contains("Entered isolated worktree in background daemon."),
+        "resumed local session must carry prior daemon transcript: {serialized_final_req}"
+    );
+    assert!(
+        serialized_final_req.contains(&expected_worktree.to_string_lossy().to_string()),
+        "resumed local `pwd` tool execution must run inside isolated worktree {}: {serialized_final_req}",
+        expected_worktree.display()
+    );
+
+    let stop_out = run_pi_cli(&repo_dir, &agent_dir, &["daemon", "stop"]);
+    assert!(stop_out.status.success());
+    cleanup.pid = None;
+}

@@ -249,7 +249,7 @@ struct UnixInput {
 
 #[cfg(unix)]
 #[derive(Default)]
-pub(super) struct InputStream {
+pub(crate) struct InputStream {
     source: Option<UnixInput>,
     decoder: InputDecoder,
     escape_deadline: Option<tokio::time::Instant>,
@@ -257,7 +257,7 @@ pub(super) struct InputStream {
 
 #[cfg(unix)]
 impl InputStream {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::default()
     }
 
@@ -365,7 +365,7 @@ impl InputStream {
 }
 
 impl InputStream {
-    pub(super) async fn next_native(&mut self) -> Option<io::Result<Event>> {
+    pub(crate) async fn next_native(&mut self) -> Option<io::Result<Event>> {
         loop {
             match self.next().await {
                 Some(Ok(InputPacket {
@@ -395,11 +395,11 @@ fn escape_timeout_ms() -> u64 {
 }
 
 #[cfg(not(unix))]
-pub(super) struct InputStream(Option<crossterm::event::EventStream>);
+pub(crate) struct InputStream(Option<crossterm::event::EventStream>);
 
 #[cfg(not(unix))]
 impl InputStream {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self(Some(crossterm::event::EventStream::new()))
     }
     pub(super) fn pause(&mut self) {

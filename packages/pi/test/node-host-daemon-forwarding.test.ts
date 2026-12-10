@@ -98,3 +98,35 @@ test("falls back to NAPI runPi without initializing ExtensionHost when no standa
     else process.env.PI_CLI_SCRIPT_ENTRYPOINT = prevScript;
   }
 });
+
+test("keeps ExtensionHost available for in-process attach --takeover resume", async () => {
+  if (process.platform === "win32") return;
+
+  const dir = mkdtempSync(join(tmpdir(), "pi-node-attach-takeover-"));
+  const fakeBin = join(dir, "fake-pi");
+  writeFileSync(fakeBin, "#!/bin/sh\nexit 42\n", "utf8");
+  chmodSync(fakeBin, 0o755);
+
+  const prevBin = process.env.PI_RS_NATIVE_BIN;
+  process.env.PI_RS_NATIVE_BIN = fakeBin;
+  try {
+    let seenArgs: string[] = [];
+    const mockBinding: NativeBinding = {
+      runPi: async (args) => {
+        seenArgs = args;
+        return 0;
+      },
+    };
+    const host = new PiNodeHost({
+      arguments: ["attach", "sess-1", "--takeover"],
+      nativeBinding: mockBinding,
+    });
+    const code = await host.runWithExitCode();
+    assert.equal(code, 0);
+    assert.deepEqual(seenArgs, ["attach", "sess-1", "--takeover"]);
+  } finally {
+    if (prevBin === undefined) delete process.env.PI_RS_NATIVE_BIN;
+    else process.env.PI_RS_NATIVE_BIN = prevBin;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

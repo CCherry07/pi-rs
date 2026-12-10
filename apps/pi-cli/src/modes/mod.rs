@@ -1,6 +1,7 @@
 //! Execution frontends (`tui`, `print`, `json`, `rpc`, `acp`) over `MultiSessionManager` / `PiSession`.
 
 pub(crate) mod acp;
+pub(crate) mod attach;
 pub(crate) mod input;
 pub(crate) mod json;
 pub(crate) mod print;

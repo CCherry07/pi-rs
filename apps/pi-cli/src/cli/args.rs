@@ -293,6 +293,15 @@ pub(crate) enum CliCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Attach a lightweight console to a background daemon session or take over its worktree locally.
+    Attach {
+        /// Session ID, ID prefix, `latest`, or `<channel>:<conversation>[:<thread>]`. Omit to pick interactively.
+        #[arg(value_name = "SESSION_OR_THREAD")]
+        target: Option<String>,
+        /// Release the daemon session lease and resume the session locally in-process inside its worktree.
+        #[arg(long)]
+        takeover: bool,
+    },
 }
 
 #[derive(Debug, Clone, Subcommand)]

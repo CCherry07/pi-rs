@@ -248,6 +248,7 @@ inside codemode). `inlineBudget` bounds the estimated tokens used for nested too
 | Stdio RPC       | `pi --mode rpc`                  | Long-lived bidirectional Pi protocol integrations           |
 | ACP stable v1   | `pi --acp --no-extensions`       | Zed and other Agent Client Protocol clients                  |
 | Piped input     | `printf 'prompt' \| pi --print` | Unix pipelines and generated prompts                        |
+| Background daemon | `pi daemon start` / `pi attach` | Single-owner Always-On daemon, remote channels, and live attach/takeover |
 
 `--json` writes the Pi coding-agent v3 session header followed by delta-only Pi session events.
 `--mode rpc` accepts strict LF-delimited JSON commands and emits correlated responses plus the same

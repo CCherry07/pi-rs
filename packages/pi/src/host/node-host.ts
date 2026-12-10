@@ -79,7 +79,11 @@ export function detectNativeDaemonSubcommand(
     if (arg.startsWith("-")) {
       continue;
     }
-    return NATIVE_DAEMON_SUBCOMMANDS.has(arg) ? (arg as NativeDaemonSubcommand) : undefined;
+    if (!NATIVE_DAEMON_SUBCOMMANDS.has(arg)) return undefined;
+    if (arg === "attach" && arguments_.slice(i + 1).includes("--takeover")) {
+      return undefined;
+    }
+    return arg as NativeDaemonSubcommand;
   }
   return undefined;
 }
@@ -214,11 +218,16 @@ export class PiNodeHost {
         }
         try {
           const binding = this.nativeBinding ?? loadNativeBinding();
-          const code = await binding.runPi(this.arguments, async () => {
-            throw new Error(
-              `JavaScript ExtensionHost is disabled for native subcommand '${nativeSubcommand}'`,
-            );
-          });
+          const code = await binding.runPi(
+            this.arguments,
+            nativeSubcommand === "attach"
+              ? (operation, context) => this.extensionHost.dispatch(operation, context)
+              : async () => {
+                  throw new Error(
+                    `JavaScript ExtensionHost is disabled for native subcommand '${nativeSubcommand}'`,
+                  );
+                },
+          );
           return code ?? 0;
         } finally {
           if (previousEntrypoint === undefined) delete process.env.PI_CLI_SCRIPT_ENTRYPOINT;

@@ -26,7 +26,7 @@ use super::extensions;
 use super::input::InputStream as EventStream;
 use super::view::draw_project_trust_prompt;
 
-pub(in crate::tui) type TuiTerminal = Terminal<CrosstermBackend<io::BufWriter<Stdout>>>;
+pub(crate) type TuiTerminal = Terminal<CrosstermBackend<io::BufWriter<Stdout>>>;
 
 const TERMINAL_COLOR_QUERY_TIMEOUT: Duration = Duration::from_millis(100);
 pub(in crate::tui) const MOUSE_SCROLL_LINES_PER_TICK: usize = 3;
@@ -71,7 +71,7 @@ pub(in crate::tui) fn write_osc22_pointer_shape(
     }
 }
 
-pub(in crate::tui) struct TerminalSession {
+pub(crate) struct TerminalSession {
     terminal: TuiTerminal,
     pub(in crate::tui) fullscreen: bool,
     active: bool,
@@ -82,7 +82,7 @@ pub(in crate::tui) struct TerminalSession {
 }
 
 impl TerminalSession {
-    pub(in crate::tui) fn new(fullscreen: bool) -> io::Result<Self> {
+    pub(crate) fn new(fullscreen: bool) -> io::Result<Self> {
         Ok(Self {
             terminal: setup_terminal(fullscreen)?,
             fullscreen,
@@ -107,11 +107,11 @@ impl TerminalSession {
         backend.flush()
     }
 
-    pub(in crate::tui) fn terminal_mut(&mut self) -> &mut TuiTerminal {
+    pub(crate) fn terminal_mut(&mut self) -> &mut TuiTerminal {
         &mut self.terminal
     }
 
-    pub(in crate::tui) fn finish(mut self) -> io::Result<()> {
+    pub(crate) fn finish(mut self) -> io::Result<()> {
         self.restore()
     }
 

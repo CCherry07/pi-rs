@@ -175,7 +175,7 @@ pub struct DaemonSessionSnapshot {
 }
 
 /// Live NDJSON event frame streamed after [`DaemonSessionSnapshot`] on [`IpcRequest::SubscribeSession`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(
     tag = "event",
     rename_all = "camelCase",
@@ -224,6 +224,141 @@ pub enum DaemonLiveEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
+}
+
+impl<'de> Deserialize<'de> for DaemonLiveEvent {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Head {
+            event: String,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct MessageAddedPayload {
+            session_id: String,
+            message: Box<Message>,
+        }
+        #[derive(Deserialize)]
+        #[serde(
+            tag = "event",
+            rename_all = "camelCase",
+            rename_all_fields = "camelCase"
+        )]
+        enum NonMessageEvent {
+            TextDelta {
+                session_id: String,
+                delta: String,
+            },
+            ToolStart {
+                session_id: String,
+                tool_call_id: String,
+                tool_name: String,
+                args_json: String,
+            },
+            ToolEnd {
+                session_id: String,
+                tool_call_id: String,
+                tool_name: String,
+                output_preview: String,
+                is_error: bool,
+            },
+            ApprovalRequested {
+                session_id: String,
+                approval: Box<PendingApproval>,
+            },
+            ApprovalResolved {
+                session_id: String,
+                approval: Box<PendingApproval>,
+            },
+            RunStarted {
+                session_id: String,
+                #[serde(default)]
+                claim_id: Option<String>,
+            },
+            RunFinished {
+                session_id: String,
+                #[serde(default)]
+                claim_id: Option<String>,
+                deferred_for_approval: bool,
+                #[serde(default)]
+                error: Option<String>,
+            },
+        }
+
+        let raw = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
+        let Head { event } = serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)?;
+        if event == "messageAdded" {
+            let payload: MessageAddedPayload =
+                serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)?;
+            return Ok(Self::MessageAdded {
+                session_id: payload.session_id,
+                message: payload.message,
+            });
+        }
+        let other: NonMessageEvent =
+            serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)?;
+        Ok(match other {
+            NonMessageEvent::TextDelta { session_id, delta } => {
+                Self::TextDelta { session_id, delta }
+            }
+            NonMessageEvent::ToolStart {
+                session_id,
+                tool_call_id,
+                tool_name,
+                args_json,
+            } => Self::ToolStart {
+                session_id,
+                tool_call_id,
+                tool_name,
+                args_json,
+            },
+            NonMessageEvent::ToolEnd {
+                session_id,
+                tool_call_id,
+                tool_name,
+                output_preview,
+                is_error,
+            } => Self::ToolEnd {
+                session_id,
+                tool_call_id,
+                tool_name,
+                output_preview,
+                is_error,
+            },
+            NonMessageEvent::ApprovalRequested {
+                session_id,
+                approval,
+            } => Self::ApprovalRequested {
+                session_id,
+                approval,
+            },
+            NonMessageEvent::ApprovalResolved {
+                session_id,
+                approval,
+            } => Self::ApprovalResolved {
+                session_id,
+                approval,
+            },
+            NonMessageEvent::RunStarted {
+                session_id,
+                claim_id,
+            } => Self::RunStarted {
+                session_id,
+                claim_id,
+            },
+            NonMessageEvent::RunFinished {
+                session_id,
+                claim_id,
+                deferred_for_approval,
+                error,
+            } => Self::RunFinished {
+                session_id,
+                claim_id,
+                deferred_for_approval,
+                error,
+            },
+        })
+    }
 }
 
 impl DaemonLiveEvent {
@@ -337,7 +472,7 @@ pub enum IpcRequest {
 }
 
 /// NDJSON response or stream frame emitted over `<agent_dir>/daemon/daemon.sock`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(
     tag = "type",
     rename_all = "camelCase",
@@ -391,6 +526,127 @@ pub enum IpcResponse {
     LeaseReleased {
         release: SessionLeaseRelease,
     },
+}
+
+impl<'de> Deserialize<'de> for IpcResponse {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Head {
+            #[serde(rename = "type")]
+            kind: String,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct SnapshotPayload {
+            snapshot: Box<DaemonSessionSnapshot>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct LiveEventPayload {
+            event: Box<DaemonLiveEvent>,
+        }
+        #[derive(Deserialize)]
+        #[serde(
+            tag = "type",
+            rename_all = "camelCase",
+            rename_all_fields = "camelCase"
+        )]
+        enum NonStreamResponse {
+            Error {
+                code: String,
+                message: String,
+            },
+            Status {
+                status: Box<DaemonStatusReport>,
+            },
+            Reloaded {
+                report: DaemonReloadReport,
+            },
+            Stopping,
+            Paired {
+                report: Box<DaemonPairReport>,
+            },
+            ApprovalResolved {
+                resolution: Box<ApprovalResolution>,
+                #[serde(default)]
+                wake_receipt_id: Option<String>,
+            },
+            HandedOff {
+                report: DaemonHandoffReport,
+            },
+            Worktrees {
+                worktrees: Vec<DaemonWorktreeInfo>,
+            },
+            WorktreesPruned {
+                pruned: Vec<DaemonWorktreeInfo>,
+            },
+            Sessions {
+                sessions: Vec<DaemonSessionSummary>,
+            },
+            SessionSteered {
+                report: DaemonSteerReport,
+            },
+            SessionInterrupted {
+                session_id: String,
+                was_running: bool,
+            },
+            LeaseReleased {
+                release: SessionLeaseRelease,
+            },
+        }
+
+        let raw = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
+        let Head { kind } = serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)?;
+        match kind.as_str() {
+            "snapshot" => {
+                let payload: SnapshotPayload =
+                    serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)?;
+                Ok(Self::Snapshot {
+                    snapshot: payload.snapshot,
+                })
+            }
+            "liveEvent" => {
+                let payload: LiveEventPayload =
+                    serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)?;
+                Ok(Self::LiveEvent {
+                    event: payload.event,
+                })
+            }
+            _ => {
+                let other: NonStreamResponse =
+                    serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)?;
+                Ok(match other {
+                    NonStreamResponse::Error { code, message } => Self::Error { code, message },
+                    NonStreamResponse::Status { status } => Self::Status { status },
+                    NonStreamResponse::Reloaded { report } => Self::Reloaded { report },
+                    NonStreamResponse::Stopping => Self::Stopping,
+                    NonStreamResponse::Paired { report } => Self::Paired { report },
+                    NonStreamResponse::ApprovalResolved {
+                        resolution,
+                        wake_receipt_id,
+                    } => Self::ApprovalResolved {
+                        resolution,
+                        wake_receipt_id,
+                    },
+                    NonStreamResponse::HandedOff { report } => Self::HandedOff { report },
+                    NonStreamResponse::Worktrees { worktrees } => Self::Worktrees { worktrees },
+                    NonStreamResponse::WorktreesPruned { pruned } => {
+                        Self::WorktreesPruned { pruned }
+                    }
+                    NonStreamResponse::Sessions { sessions } => Self::Sessions { sessions },
+                    NonStreamResponse::SessionSteered { report } => Self::SessionSteered { report },
+                    NonStreamResponse::SessionInterrupted {
+                        session_id,
+                        was_running,
+                    } => Self::SessionInterrupted {
+                        session_id,
+                        was_running,
+                    },
+                    NonStreamResponse::LeaseReleased { release } => Self::LeaseReleased { release },
+                })
+            }
+        }
+    }
 }
 
 pub(crate) async fn write_ndjson_frame<W, T>(writer: &mut W, frame: &T) -> Result<(), DaemonError>
@@ -1757,5 +2013,77 @@ mod tests {
 
         client.stop().await.unwrap();
         running.stop_and_join().await.unwrap();
+    }
+
+    #[test]
+    fn snapshot_and_message_added_roundtrip_messages_with_tool_calls_over_ndjson() {
+        use pi_core::{
+            AssistantMessage, ContentBlock, ModelId, ProviderId, StopReason, TextContent, ToolCall,
+            ToolCallId, Usage, UserMessage,
+        };
+        use serde_json::value::RawValue;
+
+        let assistant = Message::assistant(AssistantMessage {
+            duration_ms: Some(42),
+            thinking_level: None,
+            provider_thinking_level: None,
+            content: vec![
+                ContentBlock::Text(TextContent::new("running git status")),
+                ContentBlock::ToolCall(ToolCall {
+                    id: ToolCallId::from("call-1"),
+                    name: "bash".to_owned(),
+                    arguments: Arc::from(
+                        RawValue::from_string(r#"{"command":"git status"}"#.to_owned()).unwrap(),
+                    ),
+                    thought_signature: None,
+                    namespace: None,
+                }),
+            ],
+            api: "openai-completions".to_owned(),
+            provider: ProviderId::from("openai"),
+            model: ModelId::from("gpt-4o"),
+            response_model: None,
+            response_id: None,
+            diagnostics: None,
+            usage: Usage::default(),
+            stop_reason: StopReason::ToolUse,
+            error_message: None,
+            deferred: None,
+            raw_stop_reason: None,
+            end_turn: None,
+            timestamp_ms: 100,
+        });
+
+        let snap_frame = IpcResponse::Snapshot {
+            snapshot: Box::new(DaemonSessionSnapshot {
+                session_id: "sess-1".to_owned(),
+                thread: ThreadKey::new("feishu", "oc_1"),
+                workspace: Some("ws".to_owned()),
+                cwd: PathBuf::from("/tmp/wt"),
+                worktree_path: Some(PathBuf::from("/tmp/wt")),
+                branch: Some("pi/123".to_owned()),
+                session_jsonl_path: PathBuf::from("/tmp/sess-1.jsonl"),
+                is_running: true,
+                in_memory: true,
+                messages: vec![
+                    Message::User(UserMessage::text("check status", 90)),
+                    assistant.clone(),
+                ],
+                pending_approvals: Vec::new(),
+            }),
+        };
+        let encoded_snap = serde_json::to_vec(&snap_frame).unwrap();
+        let decoded_snap: IpcResponse = serde_json::from_slice(&encoded_snap).unwrap();
+        assert_eq!(decoded_snap, snap_frame);
+
+        let live_frame = IpcResponse::LiveEvent {
+            event: Box::new(DaemonLiveEvent::MessageAdded {
+                session_id: "sess-1".to_owned(),
+                message: Box::new(assistant),
+            }),
+        };
+        let encoded_live = serde_json::to_vec(&live_frame).unwrap();
+        let decoded_live: IpcResponse = serde_json::from_slice(&encoded_live).unwrap();
+        assert_eq!(decoded_live, live_frame);
     }
 }
