@@ -439,6 +439,34 @@ impl DurableInbox {
             Ok(recovered)
         })
     }
+
+    /// Alias for [`Self::recover_orphaned_claims`].
+    pub fn recover_running_claims(&self, now_ms: i64) -> Result<usize, DaemonError> {
+        self.recover_orphaned_claims(now_ms)
+    }
+
+    /// Snapshots `pending`, `claimed`, and `completed` row counts in `inbox_events`.
+    pub fn queue_counts(&self) -> Result<crate::InboxQueueCounts, DaemonError> {
+        self.store.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT status, COUNT(*) FROM inbox_events GROUP BY status")
+                .map_err(classify_sqlite_error)?;
+            let mut rows = stmt.query([]).map_err(classify_sqlite_error)?;
+            let mut counts = crate::InboxQueueCounts::default();
+            while let Some(row) = rows.next().map_err(classify_sqlite_error)? {
+                let status: String = row.get(0).map_err(classify_sqlite_error)?;
+                let count_i64: i64 = row.get(1).map_err(classify_sqlite_error)?;
+                let count = usize::try_from(count_i64).unwrap_or(0);
+                match status.as_str() {
+                    "pending" => counts.pending = count,
+                    "claimed" => counts.claimed = count,
+                    "completed" => counts.completed = count,
+                    _ => {}
+                }
+            }
+            Ok(counts)
+        })
+    }
 }
 
 #[async_trait]

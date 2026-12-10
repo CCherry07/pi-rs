@@ -128,6 +128,59 @@ impl PrivateDaemonDir {
         Ok(())
     }
 
+    /// Reclaims a stale `daemon.sock` file or Unix domain socket left behind by an abnormal exit
+    /// while holding the exclusive `daemon.lock`. Rejects symlinks and directories.
+    pub fn reclaim_stale_socket(&self) -> Result<PathBuf, DaemonError> {
+        let sock_path = self.resolve_contained_daemon_file(&self.socket_path())?;
+        match std::fs::symlink_metadata(&sock_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(DaemonError::InsecurePath(format!(
+                        "daemon socket {} must not be a symlink",
+                        sock_path.display()
+                    )));
+                }
+                if meta.is_dir() {
+                    return Err(DaemonError::InsecurePath(format!(
+                        "daemon socket {} must not be a directory",
+                        sock_path.display()
+                    )));
+                }
+                std::fs::remove_file(&sock_path)?;
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(DaemonError::Io(error)),
+        }
+        Ok(sock_path)
+    }
+
+    /// Verifies `daemon.sock` is a contained non-symlink Unix domain socket and enforces `0600` permissions.
+    pub fn enforce_socket_permissions(&self) -> Result<(), DaemonError> {
+        let sock_path = self.resolve_contained_daemon_file(&self.socket_path())?;
+        let metadata = std::fs::symlink_metadata(&sock_path)?;
+        if metadata.file_type().is_symlink() {
+            return Err(DaemonError::InsecurePath(format!(
+                "daemon socket {} must not be a symlink",
+                sock_path.display()
+            )));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+            if !metadata.file_type().is_socket() {
+                return Err(DaemonError::InsecurePath(format!(
+                    "daemon socket path {} is not a Unix domain socket",
+                    sock_path.display()
+                )));
+            }
+            let mode = metadata.permissions().mode() & 0o777;
+            if mode != 0o600 {
+                std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))?;
+            }
+        }
+        Ok(())
+    }
+
     fn resolve_contained_daemon_file(&self, path: &Path) -> Result<PathBuf, DaemonError> {
         let raw = path.as_os_str().to_string_lossy();
         if raw.ends_with('/') || (cfg!(windows) && raw.ends_with('\\')) {

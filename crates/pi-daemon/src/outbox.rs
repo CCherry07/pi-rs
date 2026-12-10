@@ -905,6 +905,30 @@ impl DurableOutbox {
         })
     }
 
+    pub fn status_counts(&self) -> Result<crate::OutboxStatusCounts, DaemonError> {
+        self.store.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT status, COUNT(*) FROM outbox_items GROUP BY status")
+                .map_err(classify_sqlite_error)?;
+            let mut rows = stmt.query([]).map_err(classify_sqlite_error)?;
+            let mut counts = crate::OutboxStatusCounts::default();
+            while let Some(row) = rows.next().map_err(classify_sqlite_error)? {
+                let raw_status: String = row.get(0).map_err(classify_sqlite_error)?;
+                let count_i64: i64 = row.get(1).map_err(classify_sqlite_error)?;
+                let count = usize::try_from(count_i64).unwrap_or(0);
+                match OutboxStatus::from_sql(&raw_status)? {
+                    OutboxStatus::Pending => counts.pending = count,
+                    OutboxStatus::HeldForQuietHours => counts.held_for_quiet_hours = count,
+                    OutboxStatus::Delivered => counts.delivered = count,
+                    OutboxStatus::Merged => counts.merged = count,
+                    OutboxStatus::LocalRetained => counts.local_retained = count,
+                    OutboxStatus::DeadLetter => counts.dead_letter = count,
+                }
+            }
+            Ok(counts)
+        })
+    }
+
     pub fn save_task_checkpoint(&self, checkpoint: &TaskCheckpoint) -> Result<(), DaemonError> {
         let scope_key = require_non_empty(&checkpoint.scope_key, "checkpoint.scope_key")?;
         let summary = require_non_empty(&checkpoint.summary, "checkpoint.summary")?;

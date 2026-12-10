@@ -1,0 +1,405 @@
+//! End-to-end CLI daemon lifecycle tests across real `pi` subprocesses, loopback HTTP webhook
+//! ingress, `daemon.sock` NDJSON IPC, 0-token deferred permissions, `pi approve`, and `idle_ttl` eviction.
+
+use std::collections::VecDeque;
+use std::fs;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::response::IntoResponse;
+use pi_daemon::DaemonIpcClient;
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+#[derive(Debug, Clone)]
+enum ScriptedTurn {
+    ToolCalls(Vec<(&'static str, &'static str, Value)>),
+    Reply(&'static str),
+}
+
+struct MockOpenAiState {
+    turns: VecDeque<ScriptedTurn>,
+    captured_requests: Vec<Value>,
+}
+
+struct MockOpenAiServer {
+    base_url: String,
+    state: Arc<Mutex<MockOpenAiState>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl MockOpenAiServer {
+    async fn start(turns: Vec<ScriptedTurn>) -> Self {
+        let state = Arc::new(Mutex::new(MockOpenAiState {
+            turns: turns.into(),
+            captured_requests: Vec::new(),
+        }));
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post({
+                let state = Arc::clone(&state);
+                move |axum::Json(request): axum::Json<Value>| {
+                    let state = Arc::clone(&state);
+                    async move {
+                        let turn = {
+                            let mut guard = state.lock().unwrap();
+                            guard.captured_requests.push(request);
+                            guard
+                                .turns
+                                .pop_front()
+                                .expect("unexpected extra LLM request in scripted daemon CLI test")
+                        };
+                        sse_response(turn)
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        Self {
+            base_url,
+            state,
+            task,
+        }
+    }
+
+    fn captured_request_count(&self) -> usize {
+        self.state.lock().unwrap().captured_requests.len()
+    }
+}
+
+impl Drop for MockOpenAiServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn sse_response(turn: ScriptedTurn) -> impl IntoResponse {
+    let (delta, finish_reason) = match turn {
+        ScriptedTurn::ToolCalls(calls) => {
+            let tool_calls: Vec<Value> = calls
+                .into_iter()
+                .enumerate()
+                .map(|(index, (call_id, name, args))| {
+                    json!({
+                        "index": index,
+                        "id": call_id,
+                        "type": "function",
+                        "function": {
+                            "name": name,
+                            "arguments": args.to_string(),
+                        }
+                    })
+                })
+                .collect();
+            (
+                json!({
+                    "role": "assistant",
+                    "tool_calls": tool_calls,
+                }),
+                "tool_calls",
+            )
+        }
+        ScriptedTurn::Reply(content) => (
+            json!({
+                "role": "assistant",
+                "content": content,
+            }),
+            "stop",
+        ),
+    };
+    let chunk = json!({
+        "id": "cli-daemon-test",
+        "object": "chat.completion.chunk",
+        "model": "test-model",
+        "choices": [{ "index": 0, "delta": delta, "finish_reason": null }]
+    });
+    let end = json!({
+        "id": "cli-daemon-test",
+        "object": "chat.completion.chunk",
+        "model": "test-model",
+        "choices": [{ "index": 0, "delta": {}, "finish_reason": finish_reason }]
+    });
+    (
+        [("content-type", "text/event-stream")],
+        format!("data: {chunk}\n\ndata: {end}\n\ndata: [DONE]\n\n"),
+    )
+}
+
+fn run_pi_cli(cwd: &Path, agent_dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_pi"))
+        .arg("--cwd")
+        .arg(cwd)
+        .arg("--agent-dir")
+        .arg(agent_dir)
+        .args(args)
+        .output()
+        .expect("run pi binary")
+}
+
+struct DaemonCleanupGuard {
+    cwd: PathBuf,
+    agent_dir: PathBuf,
+    pid: Option<u32>,
+}
+
+impl Drop for DaemonCleanupGuard {
+    fn drop(&mut self) {
+        let _ = run_pi_cli(&self.cwd, &self.agent_dir, &["daemon", "stop"]);
+        #[cfg(unix)]
+        if let Some(pid) = self.pid {
+            let _ = Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .output();
+        }
+    }
+}
+
+async fn post_webhook_json(
+    addr: SocketAddr,
+    path: &str,
+    bearer: &str,
+    body: &Value,
+) -> (u16, String) {
+    let payload = serde_json::to_vec(body).unwrap();
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nAuthorization: Bearer {bearer}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        payload.len()
+    );
+    let mut stream = TcpStream::connect(addr).await.expect("connect webhook");
+    stream.write_all(req.as_bytes()).await.unwrap();
+    stream.write_all(&payload).await.unwrap();
+    stream.flush().await.unwrap();
+
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+    let text = String::from_utf8_lossy(&raw);
+    let (head, resp_body) = text.split_once("\r\n\r\n").expect("HTTP response split");
+    let code: u16 = head
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    (code, resp_body.to_owned())
+}
+
+#[tokio::test]
+async fn cli_daemon_end_to_end_webhook_wake_defer_cli_approve_and_idle_eviction() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let agent_dir = root.join("agent");
+    let project_dir = root.join("project");
+    fs::create_dir_all(&agent_dir).unwrap();
+    fs::create_dir_all(&project_dir).unwrap();
+
+    let provider = MockOpenAiServer::start(vec![
+        // 1. Webhook triggers run -> attempts unallowlisted `bash("sh deploy.sh")` -> deferred at 0 extra LLM turns!
+        ScriptedTurn::ToolCalls(vec![(
+            "cli-bash-defer",
+            "bash",
+            json!({
+                "command": "sh deploy.sh"
+            }),
+        )]),
+        // 2. `pi approve <id>` wakes the session -> consumes one-time ApprovalGrant and executes `sh deploy.sh`.
+        ScriptedTurn::ToolCalls(vec![(
+            "cli-bash-approved",
+            "bash",
+            json!({
+                "command": "sh deploy.sh"
+            }),
+        )]),
+        ScriptedTurn::Reply("Deployment finished cleanly after CLI approval."),
+    ])
+    .await;
+
+    fs::write(
+        agent_dir.join("models.json"),
+        json!({
+            "providers": {
+                "daemon-cli-fixture": {
+                    "baseUrl": provider.base_url,
+                    "api": "openai-completions",
+                    "apiKey": "fixture-key",
+                    "models": [{
+                        "id": "test-model",
+                        "contextWindow": 100000,
+                        "maxTokens": 1024
+                    }]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        agent_dir.join("settings.json"),
+        json!({
+            "defaultProvider": "daemon-cli-fixture",
+            "defaultModel": "test-model"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        agent_dir.join("memory.json"),
+        r#"{"version":1,"enabled":false}"#,
+    )
+    .unwrap();
+
+    let mut cleanup = DaemonCleanupGuard {
+        cwd: project_dir.clone(),
+        agent_dir: agent_dir.clone(),
+        pid: None,
+    };
+
+    // 1. Start detached background daemon with `idle_ttl = 100ms` and built-in loopback webhook channel.
+    let start_out = run_pi_cli(
+        &project_dir,
+        &agent_dir,
+        &[
+            "--offline",
+            "--no-extensions",
+            "--no-mcp",
+            "daemon",
+            "start",
+            "--webhook-addr",
+            "127.0.0.1:0",
+            "--webhook-secret",
+            "e2e-webhook-secret",
+            "--idle-ttl-ms",
+            "100",
+            "--json",
+        ],
+    );
+    assert!(
+        start_out.status.success(),
+        "pi daemon start failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&start_out.stdout),
+        String::from_utf8_lossy(&start_out.stderr),
+    );
+    let start_json: Value = serde_json::from_slice(&start_out.stdout).expect("parse start JSON");
+    cleanup.pid = start_json["pid"].as_u64().map(|p| p as u32);
+    let webhook_addr: SocketAddr = start_json["webhookListenAddr"]
+        .as_str()
+        .expect("webhookListenAddr in status JSON")
+        .parse()
+        .expect("parse webhook SocketAddr");
+
+    let daemon_home = agent_dir.join("daemon").join("home");
+    fs::create_dir_all(&daemon_home).unwrap();
+    let marker_path = daemon_home.join("deployed.marker");
+    fs::write(
+        daemon_home.join("deploy.sh"),
+        "#!/bin/sh\necho ok > deployed.marker\n",
+    )
+    .unwrap();
+
+    // 2. POST webhook prompt -> hits deferred `bash` -> stops immediately at 1 LLM request (0 extra tokens!).
+    let (http_code, http_body) = post_webhook_json(
+        webhook_addr,
+        "/v1/inbox/ops-channel",
+        "e2e-webhook-secret",
+        &json!({
+            "text": "Run deploy.sh now",
+            "dedupeKey": "e2e-deploy-1"
+        }),
+    )
+    .await;
+    assert_eq!(http_code, 202, "unexpected webhook response: {http_body}");
+
+    let ipc_client = DaemonIpcClient::for_agent_dir(&agent_dir);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let approval_id = loop {
+        let status = ipc_client.status().await.expect("poll daemon status");
+        if status.pending_approvals == 1 && status.inbox.claimed == 0 && status.inbox.pending == 0 {
+            break status.pending_approval_ids[0].clone();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for deferred approval; latest status: {status:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+
+    assert_eq!(
+        provider.captured_request_count(),
+        1,
+        "deferred bash tool call must stop immediately at 0 extra LLM turns"
+    );
+    assert!(
+        !marker_path.exists(),
+        "deploy.sh must NOT execute before owner approval"
+    );
+
+    // 3. Run `pi approve <approval-id>` over CLI -> wakes sleeping/evicted session, consumes 1-time grant, completes!
+    let approve_out = run_pi_cli(
+        &project_dir,
+        &agent_dir,
+        &["approve", &approval_id, "--json"],
+    );
+    assert!(
+        approve_out.status.success(),
+        "pi approve failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&approve_out.stdout),
+        String::from_utf8_lossy(&approve_out.stderr),
+    );
+
+    let resume_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let status = ipc_client
+            .status()
+            .await
+            .expect("poll daemon status after approve");
+        if marker_path.is_file()
+            && status.pending_approvals == 0
+            && status.inbox.claimed == 0
+            && status.inbox.pending == 0
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < resume_deadline,
+            "timed out waiting for approved session completion; latest status: {status:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(provider.captured_request_count(), 3);
+
+    // 4. Wait 150ms (> `idle_ttl = 100ms`) and verify `active_in_memory_sessions == 0`!
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let eviction_deadline = Instant::now() + Duration::from_millis(500);
+    loop {
+        let status_out = run_pi_cli(&project_dir, &agent_dir, &["daemon", "status", "--json"]);
+        assert!(status_out.status.success());
+        let status_json: Value = serde_json::from_slice(&status_out.stdout).unwrap();
+        if status_json["activeInMemorySessions"].as_u64() == Some(0) {
+            break;
+        }
+        assert!(
+            Instant::now() < eviction_deadline,
+            "expected active_in_memory_sessions == 0 after 150ms idle_ttl eviction, got: {status_json}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // 5. Clean shutdown via `pi daemon stop`.
+    let stop_out = run_pi_cli(&project_dir, &agent_dir, &["daemon", "stop"]);
+    assert!(
+        stop_out.status.success(),
+        "pi daemon stop failed: {}",
+        String::from_utf8_lossy(&stop_out.stderr)
+    );
+    cleanup.pid = None;
+}

@@ -82,6 +82,7 @@ test("release builds discover every crate inheriting the workspace version", () 
       "pi-cli",
       "pi-coding",
       "pi-coding-eval",
+      "pi-daemon",
       "pi-eval",
       "pi-eval-cli",
       "pi-js-package-manager",

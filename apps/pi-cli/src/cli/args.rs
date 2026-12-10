@@ -269,6 +269,142 @@ pub(crate) enum CliCommand {
         #[arg(long)]
         force: bool,
     },
+    /// Manage the single-owner Always-On background daemon (`daemon.sock`).
+    Daemon {
+        #[command(subcommand)]
+        command: DaemonCommand,
+    },
+    /// Approve a deferred unattended daemon tool call and resume its sleeping session.
+    Approve {
+        /// Identifier of the pending approval (`PendingApproval.approval_id`).
+        approval_id: String,
+        /// Render the approval resolution as machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Reject a deferred unattended daemon tool call and resume its sleeping session.
+    Reject {
+        /// Identifier of the pending approval (`PendingApproval.approval_id`).
+        approval_id: String,
+        /// Optional rejection reason forwarded to the resumed session.
+        #[arg(long)]
+        reason: Option<String>,
+        /// Render the rejection resolution as machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub(crate) enum DaemonCommand {
+    /// Spawn a detached background `pi daemon run` supervisor and wait for `daemon.sock` readiness.
+    Start {
+        /// Optional loopback bind address for the built-in `local-webhook` channel (e.g. `127.0.0.1:0`).
+        #[arg(long, env = "PI_DAEMON_WEBHOOK_ADDR")]
+        webhook_addr: Option<std::net::SocketAddr>,
+        /// Optional Bearer token enabling the built-in `local-webhook` channel.
+        #[arg(long, env = "PI_DAEMON_WEBHOOK_SECRET", hide_env_values = true)]
+        webhook_secret: Option<String>,
+        /// Override in-memory session idle eviction TTL in milliseconds (default: 300000 = 5m).
+        #[arg(long, env = "PI_DAEMON_IDLE_TTL_MS")]
+        idle_ttl_ms: Option<u64>,
+        /// Render startup status as machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run the daemon supervisor and `daemon.sock` IPC loop in the foreground.
+    Run {
+        /// Disable crash-restart supervision and run a single worker attempt directly.
+        #[arg(long)]
+        no_supervisor: bool,
+        /// Optional loopback bind address for the built-in `local-webhook` channel (e.g. `127.0.0.1:0`).
+        #[arg(long, env = "PI_DAEMON_WEBHOOK_ADDR")]
+        webhook_addr: Option<std::net::SocketAddr>,
+        /// Optional Bearer token enabling the built-in `local-webhook` channel.
+        #[arg(long, env = "PI_DAEMON_WEBHOOK_SECRET", hide_env_values = true)]
+        webhook_secret: Option<String>,
+        /// Override in-memory session idle eviction TTL in milliseconds (default: 300000 = 5m).
+        #[arg(long, env = "PI_DAEMON_IDLE_TTL_MS")]
+        idle_ttl_ms: Option<u64>,
+    },
+    /// Query health, queue depths, active channels, pending approvals, and cached sessions over `daemon.sock`.
+    Status {
+        /// Render status as machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Gracefully drain and stop the running daemon over `daemon.sock`.
+    Stop {
+        /// Render stop confirmation as machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Atomically reload `ChannelPlugin` generations over `daemon.sock` without dropping active sessions.
+    Reload {
+        /// Render reload report as machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Issue a 6-digit owner pairing code, list pairings, or allowlist a shared Oncall group.
+    Pair {
+        /// Channel identifier (e.g. `feishu`, `local-webhook`). Omit with `--list` to inspect pairings.
+        channel_id: Option<String>,
+        /// List existing owner pairings and allowlisted Oncall groups without issuing a code.
+        #[arg(long)]
+        list: bool,
+        /// Allowlist a group conversation ID for shared read-only Guest Oncall access.
+        #[arg(long, value_name = "CONVERSATION_ID", requires = "workspace")]
+        oncall_group: Option<String>,
+        /// Workspace preset name bound to `--oncall-group`.
+        #[arg(long, value_name = "WORKSPACE")]
+        workspace: Option<String>,
+        /// Render pairing output as machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Adopt an existing local Pi v4 session onto an external touchpoint thread.
+    Handoff {
+        /// Session ID or `.jsonl` file path to adopt.
+        session: String,
+        /// Target thread (`<channel>:<conversation>[:<thread>]`).
+        #[arg(long = "to", alias = "thread", value_name = "THREAD")]
+        to: Option<String>,
+        /// Positional target thread (`<channel>:<conversation>[:<thread>]`) when `--to` is omitted.
+        target_thread: Option<String>,
+        /// Render handoff report as machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List or prune daemon-managed isolated Git worktrees.
+    Worktree {
+        #[command(subcommand)]
+        command: Option<DaemonWorktreeCommand>,
+        /// Render worktree list as machine-readable JSON when no subcommand is given.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub(crate) enum DaemonWorktreeCommand {
+    /// List active daemon-managed Git worktrees.
+    List {
+        /// Render worktrees as machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove clean idle daemon-managed Git worktrees while preserving dirty or unmerged branches.
+    Prune {
+        /// Minimum idle age in hours before pruning clean worktrees (default: 24).
+        #[arg(long, default_value_t = 24)]
+        max_idle_hours: u64,
+        /// Exact minimum idle age in milliseconds (overrides `--max-idle-hours` when set).
+        #[arg(long)]
+        max_idle_ms: Option<i64>,
+        /// Render pruned worktrees as machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Clone, Subcommand)]
@@ -568,12 +704,14 @@ pub(crate) fn split_extension_flags(
         if argument.starts_with('-') {
             return None;
         }
-        // MCP and doctor carry their own `--json` flag that belongs to the subcommand parser,
-        // not top-level prompt output mode.
-        let json_bearing_subcommand = matches!(argument.as_str(), "mcp" | "doctor")
-            && !arguments[..index]
-                .iter()
-                .any(|arg| matches!(arg.as_str(), "-p" | "--print" | "--json"));
+        // MCP, doctor, and daemon control commands carry their own `--json` flag that belongs to
+        // the subcommand parser, not top-level prompt output mode.
+        let json_bearing_subcommand = matches!(
+            argument.as_str(),
+            "mcp" | "doctor" | "daemon" | "approve" | "reject"
+        ) && !arguments[..index]
+            .iter()
+            .any(|arg| matches!(arg.as_str(), "-p" | "--print" | "--json"));
         Some(json_bearing_subcommand || (!forces_prompt && schema.subcommands.contains(argument)))
     });
     if subcommand == Some(true) {

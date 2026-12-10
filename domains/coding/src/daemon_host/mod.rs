@@ -1,3 +1,4 @@
+mod host_impl;
 mod workspace_tool;
 mod worktrees;
 
@@ -899,6 +900,7 @@ pub struct CodingDaemonSessionRunner {
     cache: Mutex<HashMap<ThreadKey, CachedDaemonSession>>,
     session_id_to_thread: Mutex<HashMap<String, ThreadKey>>,
     adopted_locators: Mutex<HashMap<ThreadKey, PathBuf>>,
+    live_event_sink: std::sync::RwLock<Option<pi_daemon::LiveEventSink>>,
 }
 
 impl std::fmt::Debug for CodingDaemonSessionRunner {
@@ -996,6 +998,7 @@ impl CodingDaemonSessionRunner {
             cache: Mutex::new(HashMap::new()),
             session_id_to_thread: Mutex::new(persisted_index),
             adopted_locators: Mutex::new(HashMap::new()),
+            live_event_sink: std::sync::RwLock::new(None),
         })
     }
 
@@ -1391,10 +1394,12 @@ impl CodingDaemonSessionRunner {
                     decision,
                     actor_id,
                 } => {
-                    let resolution = self.approvals.resolve_approval(
+                    let resolution = self.approvals.resolve_or_load_for_claim(
                         approval_id,
                         decision.clone(),
                         actor_id,
+                        &claim.event_id,
+                        claim.recovered_from_crash,
                         now_ms,
                     )?;
                     if let Some(bound_thread) = self
@@ -1465,16 +1470,61 @@ impl CodingDaemonSessionRunner {
         cached.state.set_session_id_hint(session_id.clone());
 
         let approvals_before = self.approvals.list_approvals(Some(&session_id))?.len();
+        let active_live_sink = self
+            .live_event_sink
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
 
-        let prompt_outcome = cached
-            .session
-            .current()
-            .prompt(prompt_text)
-            .await
-            .map_err(|err| DaemonError::TransientStorage(format!("session run failed: {err}")))?;
+        let observer_guard = active_live_sink.as_ref().map(|sink| {
+            sink(pi_daemon::DaemonLiveEvent::RunStarted {
+                session_id: session_id.clone(),
+                claim_id: Some(claim.claim_id.clone()),
+            });
+            host_impl::spawn_live_event_forwarder(
+                cached.session.observe(),
+                session_id.clone(),
+                Arc::clone(sink),
+            )
+        });
+
+        let prompt_result = cached.session.current().prompt(prompt_text).await;
+        if let Some(guard) = observer_guard {
+            guard.finish().await;
+        }
+
+        let prompt_outcome = match prompt_result {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                let err_msg = format!("session run failed: {err}");
+                if let Some(ref sink) = active_live_sink {
+                    sink(pi_daemon::DaemonLiveEvent::RunFinished {
+                        session_id: session_id.clone(),
+                        claim_id: Some(claim.claim_id.clone()),
+                        deferred_for_approval: false,
+                        error: Some(err_msg.clone()),
+                    });
+                }
+                return Err(DaemonError::TransientStorage(err_msg));
+            }
+        };
 
         let all_approvals_after = self.approvals.list_approvals(Some(&session_id))?;
         let deferred_for_approval = all_approvals_after.len() > approvals_before;
+        if let Some(ref sink) = active_live_sink {
+            for approval in all_approvals_after.iter().skip(approvals_before) {
+                sink(pi_daemon::DaemonLiveEvent::ApprovalRequested {
+                    session_id: session_id.clone(),
+                    approval: Box::new(approval.clone()),
+                });
+            }
+            sink(pi_daemon::DaemonLiveEvent::RunFinished {
+                session_id: session_id.clone(),
+                claim_id: Some(claim.claim_id.clone()),
+                deferred_for_approval,
+                error: None,
+            });
+        }
         if deferred_for_approval {
             // Ensure `finalize_run_output` sees the `ApprovalRequest` Outbox card even when
             // `ApprovalGatePlugin` used an earlier generation's `default_run_context`.

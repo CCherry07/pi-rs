@@ -5,8 +5,8 @@ mod bootstrap;
 mod trust;
 
 pub(crate) use args::{
-    AuthCommand, Cli, CliCommand, OutputMode, PluginCommand, PluginPublishCommand,
-    split_extension_flags,
+    AuthCommand, Cli, CliCommand, DaemonCommand, DaemonWorktreeCommand, OutputMode, PluginCommand,
+    PluginPublishCommand, split_extension_flags,
 };
 pub(crate) use bootstrap::{
     AppConfig, ensure_javascript_host_available, javascript_host_required, prepare_session_launch,

@@ -1,0 +1,1213 @@
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+
+use pi_core::Message;
+use pi_plugin::channel::{ChannelDiagnostic, ThreadKey};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+
+use crate::{ApprovalResolution, DaemonError, PendingApproval};
+
+/// Maximum single NDJSON IPC frame size accepted over `daemon.sock` (16 MiB).
+pub const MAX_IPC_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+/// Counts of [`crate::DurableInbox`] events grouped by lifecycle status.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InboxQueueCounts {
+    pub pending: usize,
+    pub claimed: usize,
+    pub completed: usize,
+}
+
+/// Counts of [`crate::DurableOutbox`] items grouped by [`crate::OutboxStatus`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutboxStatusCounts {
+    pub pending: usize,
+    pub held_for_quiet_hours: usize,
+    pub delivered: usize,
+    pub merged: usize,
+    pub local_retained: usize,
+    pub dead_letter: usize,
+}
+
+/// Persisted owner binding entry reported by [`DaemonPairReport`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OwnerPairingEntry {
+    pub channel_id: String,
+    pub owner_user_id: String,
+    pub paired_thread: ThreadKey,
+    pub paired_at_ms: i64,
+}
+
+/// Allowlisted shared Oncall group entry reported by [`DaemonPairReport`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OncallGroupEntry {
+    pub channel_id: String,
+    pub conversation_id: String,
+    pub workspace: String,
+    pub updated_at_ms: i64,
+}
+
+/// Specification for allowlisting a shared Oncall group via [`IpcRequest::Pair`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OncallGroupSpec {
+    pub channel_id: String,
+    pub conversation_id: String,
+    pub workspace: String,
+}
+
+/// Point-in-time health and queue summary returned by [`IpcRequest::Status`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonStatusReport {
+    pub pid: u32,
+    pub started_at_ms: i64,
+    pub uptime_ms: u64,
+    pub socket_path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_listen_addr: Option<SocketAddr>,
+    pub channel_generation: u64,
+    pub active_channels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub channel_diagnostics: Vec<ChannelDiagnostic>,
+    pub inbox: InboxQueueCounts,
+    pub pending_approvals: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_approval_ids: Vec<String>,
+    pub active_in_memory_sessions: usize,
+    pub outbox: OutboxStatusCounts,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_owner_route: Option<ThreadKey>,
+}
+
+/// Generation swap summary returned by [`IpcRequest::Reload`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonReloadReport {
+    pub channel_generation: u64,
+    pub active_channels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<String>,
+}
+
+/// Pairing code / registry report returned by [`IpcRequest::Pair`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonPairReport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issued_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_owner_route: Option<ThreadKey>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owner_pairings: Vec<OwnerPairingEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub oncall_groups: Vec<OncallGroupEntry>,
+}
+
+/// Domain-neutral managed Git worktree descriptor returned over `daemon.sock`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonWorktreeInfo {
+    pub workspace_name: String,
+    pub session_id: String,
+    pub short_session_id: String,
+    pub repo_root: PathBuf,
+    pub worktree_path: PathBuf,
+    pub branch: String,
+    pub base_ref: String,
+    pub base_commit: String,
+    pub created_at_ms: i64,
+    pub last_accessed_at_ms: i64,
+}
+
+/// Known daemon session entry returned by [`IpcRequest::ListSessions`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonSessionSummary {
+    pub session_id: String,
+    pub thread: ThreadKey,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    pub cwd: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    pub session_jsonl_path: PathBuf,
+    pub is_guest_oncall: bool,
+    pub is_running: bool,
+    pub in_memory: bool,
+    pub pending_approvals: usize,
+    pub updated_at_ms: i64,
+}
+
+/// Initial state frame streamed upon [`IpcRequest::SubscribeSession`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonSessionSnapshot {
+    pub session_id: String,
+    pub thread: ThreadKey,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    pub cwd: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    pub session_jsonl_path: PathBuf,
+    pub is_running: bool,
+    pub in_memory: bool,
+    #[serde(default)]
+    pub messages: Vec<Message>,
+    #[serde(default)]
+    pub pending_approvals: Vec<PendingApproval>,
+}
+
+/// Live NDJSON event frame streamed after [`DaemonSessionSnapshot`] on [`IpcRequest::SubscribeSession`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "event",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum DaemonLiveEvent {
+    TextDelta {
+        session_id: String,
+        delta: String,
+    },
+    MessageAdded {
+        session_id: String,
+        message: Box<Message>,
+    },
+    ToolStart {
+        session_id: String,
+        tool_call_id: String,
+        tool_name: String,
+        args_json: String,
+    },
+    ToolEnd {
+        session_id: String,
+        tool_call_id: String,
+        tool_name: String,
+        output_preview: String,
+        is_error: bool,
+    },
+    ApprovalRequested {
+        session_id: String,
+        approval: Box<PendingApproval>,
+    },
+    ApprovalResolved {
+        session_id: String,
+        approval: Box<PendingApproval>,
+    },
+    RunStarted {
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        claim_id: Option<String>,
+    },
+    RunFinished {
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        claim_id: Option<String>,
+        deferred_for_approval: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+}
+
+impl DaemonLiveEvent {
+    pub fn session_id(&self) -> &str {
+        match self {
+            Self::TextDelta { session_id, .. }
+            | Self::MessageAdded { session_id, .. }
+            | Self::ToolStart { session_id, .. }
+            | Self::ToolEnd { session_id, .. }
+            | Self::ApprovalRequested { session_id, .. }
+            | Self::ApprovalResolved { session_id, .. }
+            | Self::RunStarted { session_id, .. }
+            | Self::RunFinished { session_id, .. } => session_id,
+        }
+    }
+}
+
+/// Takeover lease handoff payload returned by [`IpcRequest::ReleaseSessionLease`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionLeaseRelease {
+    pub session_id: String,
+    pub thread: ThreadKey,
+    pub session_jsonl_path: PathBuf,
+    pub cwd: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+}
+
+/// Session adoption confirmation returned by [`IpcRequest::Handoff`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonHandoffReport {
+    pub session_id: String,
+    pub thread: ThreadKey,
+    pub session_jsonl_path: PathBuf,
+}
+
+/// Steering/prompt confirmation returned by [`IpcRequest::SteerSession`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonSteerReport {
+    pub session_id: String,
+    pub thread: ThreadKey,
+    pub steered_live_run: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_inbox_receipt_id: Option<String>,
+}
+
+/// NDJSON request sent by local CLI/TUI clients over `<agent_dir>/daemon/daemon.sock`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum IpcRequest {
+    Status,
+    Reload,
+    Stop,
+    Pair {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channel_id: Option<String>,
+        #[serde(default)]
+        list: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        oncall_group: Option<OncallGroupSpec>,
+    },
+    Approve {
+        approval_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor_id: Option<String>,
+    },
+    Reject {
+        approval_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor_id: Option<String>,
+    },
+    Revise {
+        approval_id: String,
+        instruction: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor_id: Option<String>,
+    },
+    Handoff {
+        session_id_or_path: String,
+        thread: ThreadKey,
+    },
+    WorktreeList,
+    WorktreePrune {
+        max_idle_ms: i64,
+    },
+    ListSessions,
+    SubscribeSession {
+        target: String,
+    },
+    SteerSession {
+        target: String,
+        text: String,
+    },
+    InterruptSession {
+        target: String,
+    },
+    ReleaseSessionLease {
+        target: String,
+    },
+}
+
+/// NDJSON response or stream frame emitted over `<agent_dir>/daemon/daemon.sock`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum IpcResponse {
+    Error {
+        code: String,
+        message: String,
+    },
+    Status {
+        status: Box<DaemonStatusReport>,
+    },
+    Reloaded {
+        report: DaemonReloadReport,
+    },
+    Stopping,
+    Paired {
+        report: Box<DaemonPairReport>,
+    },
+    ApprovalResolved {
+        resolution: Box<ApprovalResolution>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wake_receipt_id: Option<String>,
+    },
+    HandedOff {
+        report: DaemonHandoffReport,
+    },
+    Worktrees {
+        worktrees: Vec<DaemonWorktreeInfo>,
+    },
+    WorktreesPruned {
+        pruned: Vec<DaemonWorktreeInfo>,
+    },
+    Sessions {
+        sessions: Vec<DaemonSessionSummary>,
+    },
+    Snapshot {
+        snapshot: Box<DaemonSessionSnapshot>,
+    },
+    LiveEvent {
+        event: Box<DaemonLiveEvent>,
+    },
+    SessionSteered {
+        report: DaemonSteerReport,
+    },
+    SessionInterrupted {
+        session_id: String,
+        was_running: bool,
+    },
+    LeaseReleased {
+        release: SessionLeaseRelease,
+    },
+}
+
+pub(crate) async fn write_ndjson_frame<W, T>(writer: &mut W, frame: &T) -> Result<(), DaemonError>
+where
+    W: AsyncWrite + Unpin,
+    T: Serialize,
+{
+    let mut bytes = serde_json::to_vec(frame)
+        .map_err(|err| DaemonError::InvalidInput(format!("failed encoding IPC JSON: {err}")))?;
+    bytes.push(b'\n');
+    writer.write_all(&bytes).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+pub(crate) async fn read_ndjson_frame<R, T>(reader: &mut R) -> Result<Option<T>, DaemonError>
+where
+    R: AsyncBufRead + Unpin,
+    T: DeserializeOwned,
+{
+    let mut buf = Vec::new();
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(newline_pos) = available.iter().position(|&b| b == b'\n') {
+            let take_len = newline_pos + 1;
+            if buf.len().saturating_add(take_len) > MAX_IPC_FRAME_BYTES {
+                return Err(DaemonError::InvalidInput(format!(
+                    "IPC frame exceeds maximum size ({MAX_IPC_FRAME_BYTES} bytes)"
+                )));
+            }
+            buf.extend_from_slice(&available[..newline_pos]);
+            reader.consume(take_len);
+            break;
+        }
+        let chunk_len = available.len();
+        if buf.len().saturating_add(chunk_len) > MAX_IPC_FRAME_BYTES {
+            return Err(DaemonError::InvalidInput(format!(
+                "IPC frame exceeds maximum size ({MAX_IPC_FRAME_BYTES} bytes)"
+            )));
+        }
+        buf.extend_from_slice(available);
+        reader.consume(chunk_len);
+    }
+
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    let decoded = serde_json::from_slice::<T>(&buf)
+        .map_err(|err| DaemonError::InvalidInput(format!("malformed IPC JSON frame: {err}")))?;
+    Ok(Some(decoded))
+}
+
+fn map_ipc_error(code: &str, message: String) -> DaemonError {
+    match code {
+        "fatal_storage" => DaemonError::FatalStorage(message),
+        "transient_storage" => DaemonError::TransientStorage(message),
+        "insecure_path" => DaemonError::InsecurePath(message),
+        _ => DaemonError::InvalidInput(message),
+    }
+}
+
+/// Live NDJSON subscription stream returned by [`DaemonIpcClient::subscribe_session`].
+///
+/// Dropping this handle closes the underlying Unix socket cleanly without interrupting
+/// the daemon session.
+pub struct DaemonSessionEventStream {
+    pub(crate) reader: BufReader<UnixStream>,
+}
+
+impl std::fmt::Debug for DaemonSessionEventStream {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DaemonSessionEventStream")
+            .finish_non_exhaustive()
+    }
+}
+
+impl DaemonSessionEventStream {
+    pub async fn next_event(&mut self) -> Result<Option<DaemonLiveEvent>, DaemonError> {
+        match read_ndjson_frame::<_, IpcResponse>(&mut self.reader).await? {
+            None => Ok(None),
+            Some(IpcResponse::LiveEvent { event }) => Ok(Some(*event)),
+            Some(IpcResponse::Error { code, message }) => Err(map_ipc_error(&code, message)),
+            Some(other) => Err(DaemonError::InvalidInput(format!(
+                "unexpected IPC frame on SubscribeSession stream: {other:?}"
+            ))),
+        }
+    }
+}
+
+/// Client for `<agent_dir>/daemon/daemon.sock` NDJSON control and streaming IPC.
+#[derive(Debug, Clone)]
+pub struct DaemonIpcClient {
+    socket_path: PathBuf,
+}
+
+impl DaemonIpcClient {
+    pub fn new(socket_path: impl Into<PathBuf>) -> Self {
+        Self {
+            socket_path: socket_path.into(),
+        }
+    }
+
+    pub fn for_agent_dir(agent_dir: &Path) -> Self {
+        Self::new(agent_dir.join("daemon").join("daemon.sock"))
+    }
+
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    pub async fn raw_request(&self, req: &IpcRequest) -> Result<IpcResponse, DaemonError> {
+        let mut stream = UnixStream::connect(&self.socket_path).await?;
+        write_ndjson_frame(&mut stream, req).await?;
+        let mut reader = BufReader::new(stream);
+        read_ndjson_frame::<_, IpcResponse>(&mut reader)
+            .await?
+            .ok_or_else(|| {
+                DaemonError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "daemon closed IPC socket before responding",
+                ))
+            })
+    }
+
+    pub async fn request(&self, req: &IpcRequest) -> Result<IpcResponse, DaemonError> {
+        match self.raw_request(req).await? {
+            IpcResponse::Error { code, message } => Err(map_ipc_error(&code, message)),
+            ok => Ok(ok),
+        }
+    }
+
+    pub async fn status(&self) -> Result<DaemonStatusReport, DaemonError> {
+        match self.request(&IpcRequest::Status).await? {
+            IpcResponse::Status { status } => Ok(*status),
+            other => Err(DaemonError::InvalidInput(format!(
+                "unexpected IPC response for Status: {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn reload(&self) -> Result<DaemonReloadReport, DaemonError> {
+        match self.request(&IpcRequest::Reload).await? {
+            IpcResponse::Reloaded { report } => Ok(report),
+            other => Err(DaemonError::InvalidInput(format!(
+                "unexpected IPC response for Reload: {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn stop(&self) -> Result<(), DaemonError> {
+        match self.request(&IpcRequest::Stop).await? {
+            IpcResponse::Stopping => Ok(()),
+            other => Err(DaemonError::InvalidInput(format!(
+                "unexpected IPC response for Stop: {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn pair(
+        &self,
+        channel_id: Option<String>,
+        list: bool,
+        oncall_group: Option<OncallGroupSpec>,
+    ) -> Result<DaemonPairReport, DaemonError> {
+        match self
+            .request(&IpcRequest::Pair {
+                channel_id,
+                list,
+                oncall_group,
+            })
+            .await?
+        {
+            IpcResponse::Paired { report } => Ok(*report),
+            other => Err(DaemonError::InvalidInput(format!(
+                "unexpected IPC response for Pair: {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn approve(
+        &self,
+        approval_id: impl Into<String>,
+        actor_id: Option<String>,
+    ) -> Result<(ApprovalResolution, Option<String>), DaemonError> {
+        match self
+            .request(&IpcRequest::Approve {
+                approval_id: approval_id.into(),
+                actor_id,
+            })
+            .await?
+        {
+            IpcResponse::ApprovalResolved {
+                resolution,
+                wake_receipt_id,
+            } => Ok((*resolution, wake_receipt_id)),
+            other => Err(DaemonError::InvalidInput(format!(
+                "unexpected IPC response for Approve: {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn reject(
+        &self,
+        approval_id: impl Into<String>,
+        reason: Option<String>,
+        actor_id: Option<String>,
+    ) -> Result<(ApprovalResolution, Option<String>), DaemonError> {
+        match self
+            .request(&IpcRequest::Reject {
+                approval_id: approval_id.into(),
+                reason,
+                actor_id,
+            })
+            .await?
+        {
+            IpcResponse::ApprovalResolved {
+                resolution,
+                wake_receipt_id,
+            } => Ok((*resolution, wake_receipt_id)),
+            other => Err(DaemonError::InvalidInput(format!(
+                "unexpected IPC response for Reject: {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn revise(
+        &self,
+        approval_id: impl Into<String>,
+        instruction: impl Into<String>,
+        actor_id: Option<String>,
+    ) -> Result<(ApprovalResolution, Option<String>), DaemonError> {
+        match self
+            .request(&IpcRequest::Revise {
+                approval_id: approval_id.into(),
+                instruction: instruction.into(),
+                actor_id,
+            })
+            .await?
+        {
+            IpcResponse::ApprovalResolved {
+                resolution,
+                wake_receipt_id,
+            } => Ok((*resolution, wake_receipt_id)),
+            other => Err(DaemonError::InvalidInput(format!(
+                "unexpected IPC response for Revise: {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn handoff(
+        &self,
+        session_id_or_path: impl Into<String>,
+        thread: ThreadKey,
+    ) -> Result<DaemonHandoffReport, DaemonError> {
+        match self
+            .request(&IpcRequest::Handoff {
+                session_id_or_path: session_id_or_path.into(),
+                thread,
+            })
+            .await?
+        {
+            IpcResponse::HandedOff { report } => Ok(report),
+            other => Err(DaemonError::InvalidInput(format!(
+                "unexpected IPC response for Handoff: {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn worktree_list(&self) -> Result<Vec<DaemonWorktreeInfo>, DaemonError> {
+        match self.request(&IpcRequest::WorktreeList).await? {
+            IpcResponse::Worktrees { worktrees } => Ok(worktrees),
+            other => Err(DaemonError::InvalidInput(format!(
+                "unexpected IPC response for WorktreeList: {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn worktree_prune(
+        &self,
+        max_idle_ms: i64,
+    ) -> Result<Vec<DaemonWorktreeInfo>, DaemonError> {
+        match self
+            .request(&IpcRequest::WorktreePrune { max_idle_ms })
+            .await?
+        {
+            IpcResponse::WorktreesPruned { pruned } => Ok(pruned),
+            other => Err(DaemonError::InvalidInput(format!(
+                "unexpected IPC response for WorktreePrune: {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn list_sessions(&self) -> Result<Vec<DaemonSessionSummary>, DaemonError> {
+        match self.request(&IpcRequest::ListSessions).await? {
+            IpcResponse::Sessions { sessions } => Ok(sessions),
+            other => Err(DaemonError::InvalidInput(format!(
+                "unexpected IPC response for ListSessions: {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn subscribe_session(
+        &self,
+        target: impl Into<String>,
+    ) -> Result<(DaemonSessionSnapshot, DaemonSessionEventStream), DaemonError> {
+        let mut stream = UnixStream::connect(&self.socket_path).await?;
+        write_ndjson_frame(
+            &mut stream,
+            &IpcRequest::SubscribeSession {
+                target: target.into(),
+            },
+        )
+        .await?;
+        let mut reader = BufReader::new(stream);
+        let first = read_ndjson_frame::<_, IpcResponse>(&mut reader)
+            .await?
+            .ok_or_else(|| {
+                DaemonError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "daemon closed SubscribeSession socket before initial Snapshot",
+                ))
+            })?;
+        match first {
+            IpcResponse::Snapshot { snapshot } => {
+                Ok((*snapshot, DaemonSessionEventStream { reader }))
+            }
+            IpcResponse::Error { code, message } => Err(map_ipc_error(&code, message)),
+            other => Err(DaemonError::InvalidInput(format!(
+                "unexpected initial frame for SubscribeSession: {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn steer_session(
+        &self,
+        target: impl Into<String>,
+        text: impl Into<String>,
+    ) -> Result<DaemonSteerReport, DaemonError> {
+        match self
+            .request(&IpcRequest::SteerSession {
+                target: target.into(),
+                text: text.into(),
+            })
+            .await?
+        {
+            IpcResponse::SessionSteered { report } => Ok(report),
+            other => Err(DaemonError::InvalidInput(format!(
+                "unexpected IPC response for SteerSession: {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn interrupt_session(
+        &self,
+        target: impl Into<String>,
+    ) -> Result<(String, bool), DaemonError> {
+        match self
+            .request(&IpcRequest::InterruptSession {
+                target: target.into(),
+            })
+            .await?
+        {
+            IpcResponse::SessionInterrupted {
+                session_id,
+                was_running,
+            } => Ok((session_id, was_running)),
+            other => Err(DaemonError::InvalidInput(format!(
+                "unexpected IPC response for InterruptSession: {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn release_session_lease(
+        &self,
+        target: impl Into<String>,
+    ) -> Result<SessionLeaseRelease, DaemonError> {
+        match self
+            .request(&IpcRequest::ReleaseSessionLease {
+                target: target.into(),
+            })
+            .await?
+        {
+            IpcResponse::LeaseReleased { release } => Ok(release),
+            other => Err(DaemonError::InvalidInput(format!(
+                "unexpected IPC response for ReleaseSessionLease: {other:?}"
+            ))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use pi_plugin::PrepareError;
+    use pi_plugin::channel::{
+        ChannelPluginDriver, ChannelPluginFactory, ChannelPrincipal, InboundEnvelope, InboundKind,
+        ReplyPolicy, ThreadKey,
+    };
+
+    use super::*;
+    use crate::{
+        DaemonEngine, DaemonEngineOptions, DaemonSessionHost, DaemonStore, DurableInbox,
+        HostClaimOutcome, InboxClaim, LiveEventSink, LocalWebhookChannelPlugin,
+        LocalWebhookOptions, PairingService, PrivateDaemonDir,
+    };
+
+    #[derive(Default)]
+    struct RecordingHost {
+        recovered_flags: Mutex<Vec<(String, bool)>>,
+        live_sink: Mutex<Option<LiveEventSink>>,
+    }
+
+    impl RecordingHost {
+        fn emit(&self, ev: DaemonLiveEvent) {
+            if let Some(ref sink) = *self.live_sink.lock().unwrap() {
+                sink(ev);
+            }
+        }
+    }
+
+    #[async_trait]
+    impl DaemonSessionHost for RecordingHost {
+        fn set_live_event_sink(&self, sink: Option<LiveEventSink>) {
+            *self.live_sink.lock().unwrap() = sink;
+        }
+
+        async fn execute_claim(&self, claim: InboxClaim) -> Result<HostClaimOutcome, DaemonError> {
+            self.recovered_flags
+                .lock()
+                .unwrap()
+                .push((claim.event_id.clone(), claim.recovered_from_crash));
+            Ok(HostClaimOutcome {
+                claim_id: claim.claim_id,
+                thread: claim.thread,
+                session_id: "sess-recovered-1".to_owned(),
+                session_jsonl_path: Some(PathBuf::from("/tmp/sess-recovered-1.jsonl")),
+                active_cwd: PathBuf::from("/tmp"),
+                active_workspace: Some("checkout".to_owned()),
+                deferred_for_approval: false,
+                diagnostics: Vec::new(),
+            })
+        }
+
+        async fn evict_idle_sessions(&self) -> usize {
+            0
+        }
+
+        fn active_in_memory_session_count(&self) -> usize {
+            1
+        }
+
+        fn thread_for_session(&self, session_id: &str) -> Option<ThreadKey> {
+            (session_id == "sess-recovered-1").then(|| ThreadKey::new("feishu", "dm-owner"))
+        }
+
+        async fn list_sessions(
+            &self,
+            now_ms: i64,
+        ) -> Result<Vec<DaemonSessionSummary>, DaemonError> {
+            Ok(vec![DaemonSessionSummary {
+                session_id: "sess-recovered-1".to_owned(),
+                thread: ThreadKey::new("feishu", "dm-owner"),
+                workspace: Some("checkout".to_owned()),
+                cwd: PathBuf::from("/tmp/wt"),
+                worktree_path: Some(PathBuf::from("/tmp/wt")),
+                branch: Some("pi/sess-rec".to_owned()),
+                session_jsonl_path: PathBuf::from("/tmp/sess-recovered-1.jsonl"),
+                is_guest_oncall: false,
+                is_running: false,
+                in_memory: true,
+                pending_approvals: 0,
+                updated_at_ms: now_ms,
+            }])
+        }
+
+        async fn session_snapshot(
+            &self,
+            target: &str,
+            _now_ms: i64,
+        ) -> Result<DaemonSessionSnapshot, DaemonError> {
+            if target != "sess-recovered-1" && target != "latest" {
+                return Err(DaemonError::InvalidInput(format!(
+                    "unknown session: {target}"
+                )));
+            }
+            Ok(DaemonSessionSnapshot {
+                session_id: "sess-recovered-1".to_owned(),
+                thread: ThreadKey::new("feishu", "dm-owner"),
+                workspace: Some("checkout".to_owned()),
+                cwd: PathBuf::from("/tmp/wt"),
+                worktree_path: Some(PathBuf::from("/tmp/wt")),
+                branch: Some("pi/sess-rec".to_owned()),
+                session_jsonl_path: PathBuf::from("/tmp/sess-recovered-1.jsonl"),
+                is_running: true,
+                in_memory: true,
+                messages: Vec::new(),
+                pending_approvals: Vec::new(),
+            })
+        }
+
+        async fn steer_or_resolve_idle_session(
+            &self,
+            target: &str,
+            _text: &str,
+        ) -> Result<(String, ThreadKey, bool), DaemonError> {
+            if target != "sess-recovered-1" {
+                return Err(DaemonError::InvalidInput(format!(
+                    "unknown session: {target}"
+                )));
+            }
+            Ok((
+                "sess-recovered-1".to_owned(),
+                ThreadKey::new("feishu", "dm-owner"),
+                true,
+            ))
+        }
+
+        async fn interrupt_session(&self, target: &str) -> Result<(String, bool), DaemonError> {
+            if target != "sess-recovered-1" {
+                return Err(DaemonError::InvalidInput(format!(
+                    "unknown session: {target}"
+                )));
+            }
+            Ok(("sess-recovered-1".to_owned(), true))
+        }
+
+        async fn release_session_lease(
+            &self,
+            target: &str,
+        ) -> Result<SessionLeaseRelease, DaemonError> {
+            if target != "sess-recovered-1" {
+                return Err(DaemonError::InvalidInput(format!(
+                    "unknown session: {target}"
+                )));
+            }
+            Ok(SessionLeaseRelease {
+                session_id: "sess-recovered-1".to_owned(),
+                thread: ThreadKey::new("feishu", "dm-owner"),
+                session_jsonl_path: PathBuf::from("/tmp/sess-recovered-1.jsonl"),
+                cwd: PathBuf::from("/tmp/wt"),
+                worktree_path: Some(PathBuf::from("/tmp/wt")),
+                branch: Some("pi/sess-rec".to_owned()),
+            })
+        }
+
+        async fn handoff_session(
+            &self,
+            thread: &ThreadKey,
+            session_id_or_path: &str,
+        ) -> Result<DaemonHandoffReport, DaemonError> {
+            Ok(DaemonHandoffReport {
+                session_id: session_id_or_path.to_owned(),
+                thread: thread.clone(),
+                session_jsonl_path: PathBuf::from("/tmp/adopted.jsonl"),
+            })
+        }
+
+        fn list_worktrees(&self) -> Result<Vec<DaemonWorktreeInfo>, DaemonError> {
+            Ok(Vec::new())
+        }
+
+        fn prune_worktrees(
+            &self,
+            _max_idle_ms: i64,
+        ) -> Result<Vec<DaemonWorktreeInfo>, DaemonError> {
+            Ok(Vec::new())
+        }
+
+        async fn shutdown(&self) -> Result<(), DaemonError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn daemon_reclaims_stale_socket_file_when_lock_is_unheld_and_refuses_second_live_daemon()
+    {
+        let sandbox = tempfile::tempdir().expect("create tempdir");
+        let agent_dir = sandbox.path().join("agent");
+
+        // 1. Seed a prior crashed daemon state: an orphaned `'claimed'` Inbox lease + a stale `daemon.sock`
+        //    file left behind after `SIGKILL` (with `daemon.lock` now unheld!).
+        let orphaned_event_id = {
+            let dir = PrivateDaemonDir::open(&agent_dir).expect("open initial daemon dir");
+            let store = DaemonStore::open(&dir).expect("open initial store");
+            let pairing = PairingService::new(store.clone());
+            let inbox = DurableInbox::new(store, pairing.clone());
+            let thread = ThreadKey::new("feishu", "dm-owner");
+            pairing
+                .bind_owner("feishu", "owner-alice", &thread, true, 1_000)
+                .expect("bind owner");
+            inbox
+                .admit(
+                    InboundEnvelope::new(
+                        thread,
+                        ChannelPrincipal::new("owner-alice"),
+                        InboundKind::Prompt {
+                            text: "Interrupted before crash".to_owned(),
+                            attachments: Vec::new(),
+                            workspace_hint: None,
+                            reply_policy: ReplyPolicy::Conversational,
+                        },
+                    )
+                    .with_dedupe_key("crash-msg-1"),
+                    1_500,
+                )
+                .expect("admit pre-crash prompt");
+            let claimed = inbox
+                .claim_next_ready(1_500, 4)
+                .expect("claim pre-crash prompt")
+                .expect("claim exists");
+            assert!(!claimed.recovered_from_crash);
+
+            // Leave behind a dummy `daemon.sock` file simulating an unclean SIGKILL exit.
+            std::fs::write(dir.socket_path(), b"stale-socket-placeholder")
+                .expect("write dummy stale daemon.sock");
+            claimed.event_id
+        };
+
+        let sock_path = agent_dir.join("daemon").join("daemon.sock");
+        assert!(sock_path.exists(), "stale daemon.sock must exist pre-bind");
+
+        // 2. First `DaemonEngine::bind` acquires `daemon.lock` FIRST, reclaims stale `daemon.sock`,
+        //    binds `UnixListener` with `0600` permissions, and recovers the orphaned `Running` claim!
+        let host = Arc::new(RecordingHost::default());
+        let host_for_first: Arc<dyn DaemonSessionHost> = host.clone();
+        let bound = DaemonEngine::bind(&agent_dir, DaemonEngineOptions::default(), move |_store| {
+            Ok((
+                Arc::new(ChannelPluginDriver::empty()),
+                Arc::clone(&host_for_first),
+                None,
+            ))
+        })
+        .expect("first DaemonEngine::bind must reclaim stale socket and succeed");
+        assert_eq!(bound.recovered_claims(), 1);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+            let meta =
+                std::fs::symlink_metadata(bound.socket_path()).expect("stat live daemon.sock");
+            assert!(
+                meta.file_type().is_socket(),
+                "reclaimed daemon.sock must be a bound Unix domain socket"
+            );
+            assert_eq!(
+                meta.permissions().mode() & 0o777,
+                0o600,
+                "daemon.sock must enforce 0600 permissions"
+            );
+        }
+
+        // 3. While the first daemon is live, a second `DaemonEngine::bind` MUST fail with `AlreadyRunning`
+        //    BEFORE unlinking or disturbing the first daemon's active `daemon.sock`!
+        let second_attempt =
+            DaemonEngine::bind(&agent_dir, DaemonEngineOptions::default(), |_store| {
+                Ok((
+                    Arc::new(ChannelPluginDriver::empty()),
+                    Arc::new(RecordingHost::default()),
+                    None,
+                ))
+            });
+        assert!(
+            matches!(second_attempt, Err(DaemonError::AlreadyRunning { .. })),
+            "second live DaemonEngine::bind must return AlreadyRunning, got: {second_attempt:?}"
+        );
+
+        // 4. Spawn the bound engine and verify `Status` works over `daemon.sock` (proving the second
+        //    failed bind did NOT unlink the live socket!) and the recovered claim executes with `recovered_from_crash == true`.
+        let client = DaemonIpcClient::for_agent_dir(&agent_dir);
+        let running = bound.spawn();
+        let status = client
+            .status()
+            .await
+            .expect("query Status over reclaimed daemon.sock");
+        assert_eq!(status.pid, std::process::id());
+
+        for _ in 0..50 {
+            if !host.recovered_flags.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            host.recovered_flags.lock().unwrap().as_slice(),
+            &[(orphaned_event_id, true)]
+        );
+
+        client.stop().await.expect("send Stop over IPC");
+        running.stop_and_join().await.expect("clean daemon stop");
+        assert!(
+            !sock_path.exists(),
+            "clean shutdown must unlink daemon.sock while holding daemon.lock"
+        );
+    }
+
+    #[tokio::test]
+    async fn ipc_supports_atomic_reload_rollback_live_session_subscription_and_takeover_release() {
+        let sandbox = tempfile::tempdir().expect("create tempdir");
+        let agent_dir = sandbox.path().join("agent");
+        let host = Arc::new(RecordingHost::default());
+        let host_dyn: Arc<dyn DaemonSessionHost> = host.clone();
+
+        let reload_should_fail = Arc::new(Mutex::new(true));
+        let reload_flag = Arc::clone(&reload_should_fail);
+        let options = DaemonEngineOptions {
+            channel_reload_fn: Some(Arc::new(move |_ctx| {
+                if *reload_flag.lock().unwrap() {
+                    Ok(vec![ChannelPluginFactory::new(|_ctx| {
+                        Err(PrepareError::InvalidOptions(
+                            "bad candidate config".to_owned(),
+                        ))
+                    })])
+                } else {
+                    let plugin = LocalWebhookChannelPlugin::new(LocalWebhookOptions::loopback(
+                        "reloaded-secret",
+                    ))
+                    .map_err(|e| e.to_string())?;
+                    Ok(vec![ChannelPluginFactory::pinned(Arc::new(plugin))])
+                }
+            })),
+            ..DaemonEngineOptions::default()
+        };
+
+        let initial_webhook = Arc::new(
+            LocalWebhookChannelPlugin::new(LocalWebhookOptions::loopback("initial-secret"))
+                .unwrap(),
+        );
+        let initial_driver = Arc::new(ChannelPluginDriver::new(vec![initial_webhook]).unwrap());
+
+        let bound = DaemonEngine::bind(&agent_dir, options, move |_store| {
+            Ok((Arc::clone(&initial_driver), Arc::clone(&host_dyn), None))
+        })
+        .expect("bind engine");
+        let running = bound.spawn();
+        let client = DaemonIpcClient::for_agent_dir(&agent_dir);
+
+        // 1. Failed reload preserves active generation 1 and channel `local-webhook`.
+        let failed_reload = client.reload().await;
+        assert!(failed_reload.is_err(), "invalid candidate reload must fail");
+        let status_after_fail = client.status().await.unwrap();
+        assert_eq!(status_after_fail.channel_generation, 1);
+        assert_eq!(status_after_fail.active_channels, vec!["local-webhook"]);
+
+        // 2. Valid reload swaps atomically to generation 2.
+        *reload_should_fail.lock().unwrap() = false;
+        let reloaded = client.reload().await.expect("valid reload succeeds");
+        assert_eq!(reloaded.channel_generation, 2);
+        assert_eq!(reloaded.active_channels, vec!["local-webhook"]);
+
+        // 3. Pair, ListSessions, SubscribeSession (Snapshot + LiveEvent + clean detach), Steer, Interrupt, ReleaseSessionLease.
+        let paired = client
+            .pair(Some("feishu".to_owned()), false, None)
+            .await
+            .unwrap();
+        assert_eq!(paired.issued_code.as_deref().map(str::len), Some(6));
+
+        let sessions = client.list_sessions().await.unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].session_id, "sess-recovered-1");
+
+        let (snapshot, mut stream) = client.subscribe_session("sess-recovered-1").await.unwrap();
+        assert_eq!(snapshot.session_id, "sess-recovered-1");
+        assert_eq!(snapshot.branch.as_deref(), Some("pi/sess-rec"));
+
+        host.emit(DaemonLiveEvent::TextDelta {
+            session_id: "other-session".to_owned(),
+            delta: "filtered-out".to_owned(),
+        });
+        host.emit(DaemonLiveEvent::TextDelta {
+            session_id: "sess-recovered-1".to_owned(),
+            delta: "hello-attached-tui".to_owned(),
+        });
+
+        let ev = tokio::time::timeout(Duration::from_secs(2), stream.next_event())
+            .await
+            .expect("live event timeout")
+            .expect("next_event ok")
+            .expect("event present");
+        assert_eq!(
+            ev,
+            DaemonLiveEvent::TextDelta {
+                session_id: "sess-recovered-1".to_owned(),
+                delta: "hello-attached-tui".to_owned(),
+            }
+        );
+        drop(stream); // Clean detach leaves daemon alive!
+
+        let steered = client
+            .steer_session("sess-recovered-1", "focus on root cause")
+            .await
+            .unwrap();
+        assert!(steered.steered_live_run);
+
+        let (interrupted_id, was_running) =
+            client.interrupt_session("sess-recovered-1").await.unwrap();
+        assert_eq!(interrupted_id, "sess-recovered-1");
+        assert!(was_running);
+
+        let release = client
+            .release_session_lease("sess-recovered-1")
+            .await
+            .unwrap();
+        assert_eq!(release.session_id, "sess-recovered-1");
+        assert_eq!(release.branch.as_deref(), Some("pi/sess-rec"));
+
+        client.stop().await.unwrap();
+        running.stop_and_join().await.unwrap();
+    }
+}

@@ -272,15 +272,18 @@ The same pattern applies to `#[pi_plugin::native_plugin(factory)] impl Plugin`.
 The `factory` option requires an explicit `prepare`; without it, the macro supplies unit options
 and prepares through `Default`. Adding `ratatui` (`#[pi_plugin::native_plugin(ratatui)]` or
 `#[pi_plugin::native_plugin(factory, ratatui)]`) requires `pi-plugin = { ..., features = ["native", "ratatui"] }`
-and a companion `impl TuiPlugin for MyPlugin`; the macro emits both `pi_plugin_create_v44` (for
-headless hosts) and `pi_plugin_create_tui_v44` (returning `(Arc<dyn Plugin>, Arc<dyn TuiPlugin>)`
+and a companion `impl TuiPlugin for MyPlugin`; the macro emits both `pi_plugin_create_v45` (for
+headless hosts) and `pi_plugin_create_tui_v45` (returning `(Arc<dyn Plugin>, Arc<dyn TuiPlugin>)`
 from the same `Arc<Self>` instance) and populates `ratatui_abi_version` + `ratatui_fingerprint` on
 `NativePluginDescriptorV1`. Both native constructors call the owning trait's `prepare`.
 This replaces the separate `PluginFactory` author interface. Rebuild native plugins against the
-updated SDK: ABI 44 uses `PluginCreateV44`, `PluginCreateTuiV44`, and `ProviderPluginCreateV44`
-(`pi_plugin_create_v44`, `pi_plugin_create_tui_v44`, `pi_provider_plugin_create_v44`) and keeps
-`NativePluginDescriptorV1` layout-invariant across `--features native` and `--features native,ratatui`.
-See `crates/pi-plugin/examples/native-ratatui.rs` for a complete Ratatui `cdylib` example.
+updated SDK: ABI 45 uses `PluginCreateV45`, `PluginCreateTuiV45`, `ProviderPluginCreateV45`, and
+`ChannelPluginCreateV45` (`pi_plugin_create_v45`, `pi_plugin_create_tui_v45`,
+`pi_provider_plugin_create_v45`, `pi_channel_plugin_create_v45`) and keeps
+`NativePluginDescriptorV1` layout-invariant across `--features native`, `--features native,ratatui`,
+and `--features native,channel`.
+See `crates/pi-plugin/examples/native-ratatui.rs` for a complete Ratatui `cdylib` example and
+`crates/pi-plugin/examples/native-channel.rs` for a complete Channel `cdylib` example.
 
 `PrepareContext` exposes the immutable domain-neutral `Environment` through `env()`. Native and
 statically linked plugins receive the same host environment (JSON metadata works across `cdylib`
@@ -330,7 +333,80 @@ artifact = "libhello.dylib"
 ```
 
 The manifest identity must match the binary descriptor. Artifacts must remain inside their package
-directory. Duplicate IDs fail within each plugin kind.
+directory. Duplicate IDs fail within each plugin kind (`plugin`, `provider`, or `channel`).
+
+## Touchpoint Channel plugins / 触点通道插件
+
+Daemon-level external touchpoints (Feishu/Lark, Slack, Telegram, webhook bridges) implement
+`pi_plugin::channel::ChannelPlugin` behind `features = ["native", "channel"]` and export a single
+`NativePluginKind::Channel = 3` library (`kind = "channel"` in `pi-plugin.toml`, scaffolded via
+`pi plugin new my-channel --kind channel`). Statically linked host channels use
+`#[pi_plugin::channel_plugin]`, while external `cdylib` crates use `#[pi_plugin::channel]` or
+`#[pi_plugin::channel(factory, id = "my-channel")]`:
+
+```rust
+use pi_plugin::channel::{
+    ChannelCapabilities, ChannelDeliveryError, ChannelPlugin, ChannelRuntimeContext,
+    OutboundDelivery, OutboundReceipt,
+};
+use pi_plugin::prelude::*;
+
+#[derive(Default)]
+pub struct MyChannel;
+
+#[pi_plugin::channel]
+impl ChannelPlugin for MyChannel {
+    fn channel_id(&self) -> &str {
+        "my-channel"
+    }
+
+    fn capabilities(&self) -> ChannelCapabilities {
+        ChannelCapabilities {
+            live_progress: true,
+            interactive_buttons: true,
+            thread_context: true,
+            attachments: false,
+        }
+    }
+
+    async fn start(
+        &self,
+        runtime: ChannelRuntimeContext,
+        cancel: AbortSignal,
+    ) -> std::result::Result<(), PluginError> {
+        // Admit inbound envelopes via `runtime.admit(envelope).await` until `cancel.wait().await`.
+        let _ = runtime;
+        cancel.wait().await;
+        Ok(())
+    }
+
+    async fn deliver(
+        &self,
+        _item: OutboundDelivery,
+        _signal: AbortSignal,
+    ) -> std::result::Result<OutboundReceipt, ChannelDeliveryError> {
+        Ok(OutboundReceipt::default())
+    }
+}
+```
+
+- **ABI & descriptor layout:** `#[pi_plugin::channel]` emits `pi_plugin_descriptor_v1` with
+  `abi_version = NATIVE_PLUGIN_ABI_VERSION` (`45`), `kind = NativePluginKind::Channel as u32` (`3`),
+  and `channel_abi_version = CHANNEL_PLUGIN_ABI_VERSION` (`1`), alongside `pi_channel_plugin_create_v45`
+  (`ChannelPluginCreateV45`) and `pi_plugin_options_schema_v1`. `NativePluginLoader` verifies both
+  the exact-build `build_fingerprint` and `channel_abi_version == CHANNEL_PLUGIN_ABI_VERSION` before
+  resolving `pi_channel_plugin_create_v45` (returning `NativePluginError::ChannelAbiMismatch` on
+  mismatch).
+- **Daemon singleton lifecycle & reload (`ChannelPluginDriver`):** Unlike per-session `Plugin`
+  instances, a `ChannelPlugin` spans `0..N` sleeping/waking daemon sessions. `LoadedNativePlugins`
+  exposes `channel_factories()` exclusively to daemon hosts while `apply_runtime` skips `Channel`
+  libraries completely so standalone `pi-cli` sessions incur zero channel construction or network
+  I/O. Inside `pi-daemon`, `ChannelPluginDriver` snapshots the active immutable channel generation
+  `Arc` without holding locks across `.await` for `deliver`, `update_live_progress`, and
+  `read_thread_context`. On `pi daemon reload` (`ChannelPluginDriver::swap_generation`), candidate
+  factories are prepared and validated for unique `channel_id` and `PluginId` values *before*
+  cancelling and draining retiring connections; any preparation or duplicate-ID error leaves the
+  running channel generation and its active connections untouched.
 
 ## Compatibility and reload / 兼容与重载
 
@@ -346,11 +422,16 @@ unchanged content reuses one pinned handle, while a rebuilt artifact gets a new 
 The SDK also pins the `serde_json::Value` map representation used by constructor options, so feature
 unification in a host workspace cannot silently change that Rust-ABI type's layout.
 
-The current contract is native **ABI 44** (with Ratatui companion **ABI 2**). ABI 44 exposes
+The current contract is native **ABI 45** (with Ratatui companion **ABI 2** and Channel **ABI 1**).
+ABI 45 adds daemon-level `ChannelPlugin` support (`NativePluginKind::Channel = 3`,
+`CHANNEL_PLUGIN_ABI_VERSION = 1`, layout-invariant `NativePluginDescriptorV1::channel_abi_version`,
+`ChannelPluginCreateV45` / `pi_channel_plugin_create_v45`, and `#[pi_plugin::channel]` /
+`#[pi_plugin::channel_plugin]`), and uses `PluginCreateV45` (`pi_plugin_create_v45`),
+`PluginCreateTuiV45` (`pi_plugin_create_tui_v45`), `ProviderPluginCreateV45`
+(`pi_provider_plugin_create_v45`), and `ChannelPluginCreateV45` (`pi_channel_plugin_create_v45`).
+Previously, ABI 44 exposed
 `SessionContext::context_budget()` and `SessionContext::pending_messages()` on the domain-neutral
-session capability surface, and uses `PluginCreateV44` (`pi_plugin_create_v44`),
-`PluginCreateTuiV44` (`pi_plugin_create_tui_v44`), and `ProviderPluginCreateV44`
-(`pi_provider_plugin_create_v44`). `TuiHost::transform_attachments` and
+session capability surface. `TuiHost::transform_attachments` and
 `TuiHost::merge_attachments` (with `AttachmentTransform`) add default-implemented coordinate
 translation and merging for opaque host-owned media attachments (OSC 8 hyperlinks, inline images)
 across framing/railing wrappers, covered by the exact-build `ratatui_fingerprint` without bumping
@@ -374,11 +455,13 @@ exposed `send_message`, `append_entry_with_receipt`, `path`, and `restore_isolat
 `SessionEntryView`, while ABI 37 switched open JSON values to `Arc<serde_json::value::RawValue>`.
 The stable descriptor entry point remains `pi_plugin_descriptor_v1` / `PluginDescriptorFnV1`.
 
-The loader reads `abi_version` at offset 0 first, verifies ABI 44 before dereferencing the full
+The loader reads `abi_version` at offset 0 first, verifies ABI 45 before dereferencing the full
 `NativePluginDescriptorV1`, and checks the exact-build fingerprint (plus `ratatui_abi_version` and
-`ratatui_fingerprint` in TUI hosts when `ratatui_abi_version != 0`) before resolving any Rust
-constructor symbol. Plain native `cdylib` plugins without `ratatui` load cleanly in TUI hosts, and
-Ratatui native `cdylib` plugins load cleanly in headless hosts via `pi_plugin_create_v44`.
+`ratatui_fingerprint` in TUI hosts when `ratatui_abi_version != 0`, and `channel_abi_version` when
+`kind == NativePluginKind::Channel as u32`) before resolving any Rust
+constructor symbol. Plain native `cdylib` plugins without `ratatui` load cleanly in TUI hosts,
+Ratatui native `cdylib` plugins load cleanly in headless hosts via `pi_plugin_create_v45`, and
+Channel native `cdylib` plugins are skipped cleanly by non-daemon session runtimes.
 Rebuild native plugins against this SDK after any public contract or fingerprint input changes. The
 RawValue migration changes Rust layouts throughout both native plugin traits and their event values,
 and the exact-build fingerprint rejects artifacts compiled against the former JSON contracts.

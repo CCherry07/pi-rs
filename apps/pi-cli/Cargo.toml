@@ -17,7 +17,7 @@ name = "tui_perf"
 harness = false
 
 [dependencies]
-pi-plugin = { workspace = true, features = ["native", "ratatui"] }
+pi-plugin = { workspace = true, features = ["native", "ratatui", "channel"] }
 arboard = { version = "3.6.1", default-features = false, features = ["wayland-data-control", "image-data"] }
 async-trait.workspace = true
 base64 = "0.22"
@@ -31,13 +31,14 @@ fs2 = "0.4.3"
 rpassword = "7.4"
 pi-agent.workspace = true
 pi-acp.workspace = true
+pi-daemon.workspace = true
 pi-rpc.workspace = true
 pi-core.workspace = true
 pi-media.workspace = true
 pi-tool-support.workspace = true
 pi-plugin-edit.workspace = true
 pi-plugin-hashline-edit.workspace = true
-pi-plugin-manager = { workspace = true, features = ["authoring"] }
+pi-plugin-manager = { workspace = true, features = ["authoring", "channel"] }
 pi-plugin-mcp.workspace = true
 pi-js-package-manager.workspace = true
 pi-js-plugin.workspace = true

@@ -524,6 +524,85 @@ impl ApprovalService {
         }
     }
 
+    /// Persists a one-time wake ticket binding `approval_id` to the exact `DurableInbox` `event_id`
+    /// enqueued after an authenticated `daemon.sock` IPC approval resolution (`pi approve` / `pi reject`).
+    pub fn record_ipc_wake_ticket(
+        &self,
+        approval_id: &str,
+        inbox_event_id: &str,
+        now_ms: i64,
+    ) -> Result<(), DaemonError> {
+        let approval_id = require_non_empty(approval_id, "approval_id")?;
+        let inbox_event_id = require_non_empty(inbox_event_id, "inbox_event_id")?;
+        let meta_key = format!("approval_wake_ticket:{approval_id}");
+        let value_json = serde_json::to_string(inbox_event_id)
+            .map_err(|err| DaemonError::FatalStorage(err.to_string()))?;
+        self.store.with_immediate_tx(|tx| {
+            tx.execute(
+                "INSERT INTO daemon_meta (key, value_json, updated_at_ms)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key) DO UPDATE SET
+                     value_json = excluded.value_json,
+                     updated_at_ms = excluded.updated_at_ms",
+                params![meta_key, value_json, now_ms],
+            )
+            .map_err(classify_sqlite_error)?;
+            Ok(())
+        })
+    }
+
+    /// Resolves a `Pending` approval for an [`crate::InboxClaim`], or loads its pre-resolved
+    /// [`ApprovalResolution`] if and only if the claim matches a persisted IPC wake ticket
+    /// (`claim_event_id`) or is re-executing after crash recovery (`recovered_from_crash`).
+    pub fn resolve_or_load_for_claim(
+        &self,
+        approval_id: &str,
+        action: ApprovalAction,
+        actor_id: &str,
+        claim_event_id: &str,
+        recovered_from_crash: bool,
+        now_ms: i64,
+    ) -> Result<ApprovalResolution, DaemonError> {
+        let approval_id_trimmed = require_non_empty(approval_id, "approval_id")?;
+        if let Some(existing) = self.get_approval(approval_id_trimmed)?
+            && existing.status != ApprovalStatus::Pending
+        {
+            let meta_key = format!("approval_wake_ticket:{approval_id_trimmed}");
+            let matched_ticket = self.store.with_immediate_tx(|tx| {
+                let raw: Option<String> = tx
+                    .query_row(
+                        "SELECT value_json FROM daemon_meta WHERE key = ?1",
+                        params![meta_key],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(classify_sqlite_error)?;
+                let ticket_event_id = raw
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<String>(s).ok());
+                if ticket_event_id.as_deref() == Some(claim_event_id.trim()) {
+                    tx.execute("DELETE FROM daemon_meta WHERE key = ?1", params![meta_key])
+                        .map_err(classify_sqlite_error)?;
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            })?;
+
+            if matched_ticket || recovered_from_crash {
+                let grant = self
+                    .list_grants_for_session(&existing.session_id)?
+                    .into_iter()
+                    .find(|g| g.approval_id == existing.approval_id);
+                return Ok(ApprovalResolution {
+                    approval: existing,
+                    grant,
+                });
+            }
+        }
+        self.resolve_approval(approval_id, action, actor_id, now_ms)
+    }
+
     pub fn count_available_grants(
         &self,
         session_id: &str,

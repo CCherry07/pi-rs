@@ -8,12 +8,15 @@
 //! built-in loopback `local-webhook` reference channel.
 
 pub mod approval_gate;
+pub mod engine;
 pub mod fs_guard;
 pub mod inbox;
+pub mod ipc;
 pub mod outbox;
 pub mod pairing;
 pub mod permissions;
 pub mod store;
+pub mod supervisor;
 pub mod timers;
 pub mod tools;
 pub mod webhook_channel;
@@ -26,9 +29,19 @@ pub use approval_gate::{
     DEFAULT_PENDING_APPROVAL_TTL_MS, InlineApprovalDecision, InlineApprovalRequest, InlineApprover,
     InlineApproverGuard, PendingApproval, resume_prompt_for_approval_resolution,
 };
+pub use engine::{
+    BoundDaemonEngine, ChannelFactoryReloadFn, DaemonEngine, DaemonEngineOptions,
+    DaemonSessionHost, HostClaimOutcome, LiveEventSink, SpawnedDaemonEngine, WebhookAddrProbe,
+};
 pub use fs_guard::PrivateDaemonDir;
 pub use inbox::{
     AdmitOutcome, DEDUPE_TTL_MS, DEFAULT_ALERT_COALESCE_WINDOW_MS, DurableInbox, InboxClaim,
+};
+pub use ipc::{
+    DaemonHandoffReport, DaemonIpcClient, DaemonLiveEvent, DaemonPairReport, DaemonReloadReport,
+    DaemonSessionEventStream, DaemonSessionSnapshot, DaemonSessionSummary, DaemonStatusReport,
+    DaemonSteerReport, DaemonWorktreeInfo, InboxQueueCounts, IpcRequest, IpcResponse,
+    OncallGroupEntry, OncallGroupSpec, OutboxStatusCounts, OwnerPairingEntry, SessionLeaseRelease,
 };
 pub use outbox::{
     DispatchReport, DurableOutbox, FinalizeRunOutcome, MAX_RECENT_NOTIFICATIONS_PROMPT_BYTES,
@@ -42,6 +55,11 @@ pub use permissions::{
     is_safe_readonly_shell_command,
 };
 pub use store::{DaemonStore, SCHEMA_VERSION};
+pub use supervisor::{
+    DEFAULT_HEALTHY_RESET_WINDOW, EXIT_ALREADY_RUNNING, EXIT_FATAL_STORAGE, EXIT_INSECURE_PATH,
+    SupervisorOptions, WorkerExit, exit_code_for_daemon_error, run_supervisor,
+    run_supervisor_with_options,
+};
 pub use timers::{
     DueTimerJob, DueTimerSource, FOLLOW_UP_DEPTH_METADATA_KEY, GlobalTimerTicker, TIMER_CHANNEL_ID,
     TIMER_PRINCIPAL_ID, TimerJobLease, TimerRunOutcome, TimerTickReport,

@@ -1,0 +1,936 @@
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use pi_plugin::channel::{
+    ApprovalAction, ChannelPluginDriver, ChannelPluginFactory, ChannelPrincipal,
+    ChannelRuntimeContext, InboundEnvelope, InboundKind, InboxAdmitError, InboxReceipt, InboxSink,
+    ReplyPolicy, ThreadKey,
+};
+use pi_plugin::{AbortHandle, AbortSignal, PrepareContext};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{Notify, broadcast};
+use tokio::task::JoinSet;
+
+use crate::ipc::{
+    DaemonHandoffReport, DaemonLiveEvent, DaemonPairReport, DaemonReloadReport,
+    DaemonSessionSnapshot, DaemonSessionSummary, DaemonStatusReport, DaemonSteerReport,
+    DaemonWorktreeInfo, IpcRequest, IpcResponse, SessionLeaseRelease, read_ndjson_frame,
+    write_ndjson_frame,
+};
+use crate::{
+    ApprovalService, DaemonError, DaemonStore, DurableInbox, DurableOutbox, GlobalTimerTicker,
+    InboxClaim, OutboxDispatcher, PAIRING_CODE_TTL_MS, PairingService, PrivateDaemonDir,
+};
+
+/// Callback invoked whenever a running session emits a live transcript/tool/approval event.
+pub type LiveEventSink = Arc<dyn Fn(DaemonLiveEvent) + Send + Sync>;
+
+/// Factory closure invoked on [`IpcRequest::Reload`] to prepare candidate channel factories.
+pub type ChannelFactoryReloadFn =
+    Arc<dyn Fn(&PrepareContext) -> Result<Vec<ChannelPluginFactory>, String> + Send + Sync>;
+
+/// Dynamic query closure returning the bound `local-webhook` loopback address, when active.
+pub type WebhookAddrProbe = Arc<dyn Fn() -> Option<SocketAddr> + Send + Sync>;
+
+/// Execution summary returned by [`DaemonSessionHost::execute_claim`].
+#[derive(Debug, Clone)]
+pub struct HostClaimOutcome {
+    pub claim_id: String,
+    pub thread: ThreadKey,
+    pub session_id: String,
+    pub session_jsonl_path: Option<PathBuf>,
+    pub active_cwd: PathBuf,
+    pub active_workspace: Option<String>,
+    pub deferred_for_approval: bool,
+    pub diagnostics: Vec<String>,
+}
+
+/// Domain-neutral host port connecting [`DaemonEngine`] to domain session execution
+/// (such as `pi_coding::CodingDaemonSessionRunner`) without violating the inward dependency DAG.
+#[async_trait]
+pub trait DaemonSessionHost: Send + Sync {
+    fn set_live_event_sink(&self, _sink: Option<LiveEventSink>) {}
+
+    async fn execute_claim(&self, claim: InboxClaim) -> Result<HostClaimOutcome, DaemonError>;
+
+    async fn evict_idle_sessions(&self) -> usize;
+
+    fn active_in_memory_session_count(&self) -> usize;
+
+    fn thread_for_session(&self, session_id: &str) -> Option<ThreadKey>;
+
+    async fn list_sessions(&self, now_ms: i64) -> Result<Vec<DaemonSessionSummary>, DaemonError>;
+
+    async fn session_snapshot(
+        &self,
+        target: &str,
+        now_ms: i64,
+    ) -> Result<DaemonSessionSnapshot, DaemonError>;
+
+    async fn steer_or_resolve_idle_session(
+        &self,
+        target: &str,
+        text: &str,
+    ) -> Result<(String, ThreadKey, bool), DaemonError>;
+
+    async fn interrupt_session(&self, target: &str) -> Result<(String, bool), DaemonError>;
+
+    async fn release_session_lease(&self, target: &str)
+    -> Result<SessionLeaseRelease, DaemonError>;
+
+    async fn handoff_session(
+        &self,
+        thread: &ThreadKey,
+        session_id_or_path: &str,
+    ) -> Result<DaemonHandoffReport, DaemonError>;
+
+    fn list_worktrees(&self) -> Result<Vec<DaemonWorktreeInfo>, DaemonError>;
+
+    fn prune_worktrees(&self, max_idle_ms: i64) -> Result<Vec<DaemonWorktreeInfo>, DaemonError>;
+
+    async fn reload_host(&self) -> Result<Vec<String>, DaemonError> {
+        Ok(Vec::new())
+    }
+
+    async fn shutdown(&self) -> Result<(), DaemonError>;
+}
+
+/// Runtime options for [`DaemonEngine`].
+#[derive(Clone)]
+pub struct DaemonEngineOptions {
+    pub max_concurrent_runs: usize,
+    pub idle_check_interval: Duration,
+    pub timer_tick_interval: Duration,
+    pub outbox_dispatch_interval: Duration,
+    pub channel_drain_timeout: Duration,
+    pub prepare_context: PrepareContext,
+    pub channel_reload_fn: Option<ChannelFactoryReloadFn>,
+    pub webhook_addr_probe: Option<WebhookAddrProbe>,
+}
+
+impl std::fmt::Debug for DaemonEngineOptions {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DaemonEngineOptions")
+            .field("max_concurrent_runs", &self.max_concurrent_runs)
+            .field("idle_check_interval", &self.idle_check_interval)
+            .field("timer_tick_interval", &self.timer_tick_interval)
+            .field("outbox_dispatch_interval", &self.outbox_dispatch_interval)
+            .field("channel_drain_timeout", &self.channel_drain_timeout)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for DaemonEngineOptions {
+    fn default() -> Self {
+        Self {
+            max_concurrent_runs: 4,
+            idle_check_interval: Duration::from_millis(50),
+            timer_tick_interval: Duration::from_secs(1),
+            outbox_dispatch_interval: Duration::from_millis(250),
+            channel_drain_timeout: Duration::from_secs(5),
+            prepare_context: PrepareContext::default(),
+            channel_reload_fn: None,
+            webhook_addr_probe: None,
+        }
+    }
+}
+
+struct NotifyingInboxSink {
+    inbox: DurableInbox,
+    wake_notify: Arc<Notify>,
+}
+
+#[async_trait]
+impl InboxSink for NotifyingInboxSink {
+    async fn admit(&self, envelope: InboundEnvelope) -> Result<InboxReceipt, InboxAdmitError> {
+        let receipt = InboxSink::admit(&self.inbox, envelope).await?;
+        if !receipt.ignored && !receipt.deduplicated {
+            self.wake_notify.notify_one();
+        }
+        Ok(receipt)
+    }
+}
+
+/// Unlinks `daemon.sock` while [`PrivateDaemonDir`] still holds `daemon.lock` (guaranteed by
+/// struct field declaration order).
+#[derive(Debug)]
+struct SocketFileCleanupGuard {
+    socket_path: PathBuf,
+}
+
+impl Drop for SocketFileCleanupGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.socket_path);
+    }
+}
+
+struct EngineSharedState {
+    started_at_ms: i64,
+    socket_path: PathBuf,
+    pairing: PairingService,
+    inbox: DurableInbox,
+    outbox: DurableOutbox,
+    outbox_dispatcher: OutboxDispatcher,
+    approvals: ApprovalService,
+    channel_driver: Arc<ChannelPluginDriver>,
+    host: Arc<dyn DaemonSessionHost>,
+    timer_ticker: Option<GlobalTimerTicker>,
+    options: DaemonEngineOptions,
+    wake_notify: Arc<Notify>,
+    live_events_tx: broadcast::Sender<DaemonLiveEvent>,
+    stop_handle: AbortHandle,
+    stop_signal: AbortSignal,
+}
+
+impl EngineSharedState {
+    fn channel_runtime_context(&self) -> ChannelRuntimeContext {
+        let sink: Arc<dyn InboxSink> = Arc::new(NotifyingInboxSink {
+            inbox: self.inbox.clone(),
+            wake_notify: Arc::clone(&self.wake_notify),
+        });
+        ChannelRuntimeContext::new(sink).with_env(self.options.prepare_context.env().clone())
+    }
+}
+
+/// Handle to a spawned background [`DaemonEngine`] task.
+pub struct SpawnedDaemonEngine {
+    stop_handle: AbortHandle,
+    join_handle: tokio::task::JoinHandle<Result<(), DaemonError>>,
+}
+
+impl SpawnedDaemonEngine {
+    pub fn request_stop(&self) {
+        self.stop_handle.abort();
+    }
+
+    pub async fn stop_and_join(self) -> Result<(), DaemonError> {
+        self.stop_handle.abort();
+        self.join_handle
+            .await
+            .map_err(|err| DaemonError::TransientStorage(format!("daemon task panicked: {err}")))?
+    }
+}
+
+/// Exclusive lock-holding, `daemon.sock`-bound [`DaemonEngine`] ready to serve.
+pub struct BoundDaemonEngine {
+    listener: UnixListener,
+    recovered_claims: usize,
+    state: Arc<EngineSharedState>,
+    // Field drop order is significant: `socket_cleanup` unlinks `daemon.sock` BEFORE `daemon_dir`
+    // releases the exclusive OS `fs2` lock on `daemon.lock`.
+    socket_cleanup: SocketFileCleanupGuard,
+    daemon_dir: PrivateDaemonDir,
+}
+
+impl std::fmt::Debug for BoundDaemonEngine {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("BoundDaemonEngine")
+            .field("socket_path", &self.state.socket_path)
+            .field("recovered_claims", &self.recovered_claims)
+            .field("agent_dir", &self.daemon_dir.agent_dir())
+            .finish_non_exhaustive()
+    }
+}
+
+impl BoundDaemonEngine {
+    pub fn socket_path(&self) -> &Path {
+        &self.state.socket_path
+    }
+
+    pub fn recovered_claims(&self) -> usize {
+        self.recovered_claims
+    }
+
+    pub fn stop_handle(&self) -> AbortHandle {
+        self.state.stop_handle.clone()
+    }
+
+    pub fn spawn(self) -> SpawnedDaemonEngine {
+        let stop_handle = self.state.stop_handle.clone();
+        SpawnedDaemonEngine {
+            stop_handle,
+            join_handle: tokio::spawn(async move { self.run().await }),
+        }
+    }
+
+    pub async fn run(self) -> Result<(), DaemonError> {
+        let Self {
+            listener,
+            recovered_claims,
+            state,
+            socket_cleanup,
+            daemon_dir,
+        } = self;
+
+        // Wire live session events from the host into our broadcast hub for `SubscribeSession`.
+        let tx_for_host = state.live_events_tx.clone();
+        state.host.set_live_event_sink(Some(Arc::new(move |event| {
+            let _ = tx_for_host.send(event);
+        })));
+
+        // Start inbound `ChannelPlugin` listeners (`local-webhook`, native `cdylib` channels, etc.).
+        state
+            .channel_driver
+            .start_all(state.channel_runtime_context())
+            .await;
+
+        if recovered_claims > 0 {
+            state.wake_notify.notify_one();
+        }
+
+        // Spawn concurrent NDJSON IPC accept loop over `daemon.sock`.
+        let ipc_state = Arc::clone(&state);
+        let ipc_accept_task = tokio::spawn(async move {
+            let mut client_tasks = JoinSet::new();
+            loop {
+                tokio::select! {
+                    () = ipc_state.stop_signal.wait() => {
+                        break;
+                    }
+                    accepted = listener.accept() => {
+                        match accepted {
+                            Ok((stream, _addr)) => {
+                                let conn_state = Arc::clone(&ipc_state);
+                                client_tasks.spawn(async move {
+                                    let _ = handle_ipc_connection(stream, conn_state).await;
+                                });
+                            }
+                            Err(_) if ipc_state.stop_signal.is_aborted() => break,
+                            Err(_) => {
+                                tokio::time::sleep(Duration::from_millis(20)).await;
+                            }
+                        }
+                    }
+                    Some(_) = client_tasks.join_next(), if !client_tasks.is_empty() => {}
+                }
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                while client_tasks.join_next().await.is_some() {}
+            })
+            .await;
+        });
+
+        // Main Sleep-Run scheduler loop: bounded concurrency (`max_concurrent_runs`),
+        // `GlobalTimerTicker`, reactive + periodic `OutboxDispatcher`, and `idle_ttl` eviction.
+        let max_concurrent = state.options.max_concurrent_runs.max(1);
+        let mut active_runs: JoinSet<Result<(), DaemonError>> = JoinSet::new();
+        let mut idle_interval = tokio::time::interval(
+            state
+                .options
+                .idle_check_interval
+                .max(Duration::from_millis(10)),
+        );
+        idle_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        let mut timer_interval = tokio::time::interval(
+            state
+                .options
+                .timer_tick_interval
+                .max(Duration::from_millis(25)),
+        );
+        timer_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        let mut outbox_interval = tokio::time::interval(
+            state
+                .options
+                .outbox_dispatch_interval
+                .max(Duration::from_millis(25)),
+        );
+        outbox_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        let mut loop_error: Option<DaemonError> = None;
+
+        loop {
+            if state.stop_signal.is_aborted() {
+                break;
+            }
+
+            let now_ms = pi_utils::time::unix_timestamp_ms();
+            if let Some(ref ticker) = state.timer_ticker {
+                match ticker.tick_once(now_ms) {
+                    Ok(_) => {}
+                    Err(err) if err.is_fatal_storage() => {
+                        loop_error = Some(err);
+                        break;
+                    }
+                    Err(_) => {}
+                }
+            }
+
+            while active_runs.len() < max_concurrent && !state.stop_signal.is_aborted() {
+                let claim_now = pi_utils::time::unix_timestamp_ms();
+                match state.inbox.claim_next_ready(claim_now, max_concurrent) {
+                    Ok(Some(claim)) => {
+                        let run_state = Arc::clone(&state);
+                        active_runs.spawn(async move {
+                            let res = run_state.host.execute_claim(claim).await;
+                            let dispatch_now = pi_utils::time::unix_timestamp_ms();
+                            let _ = run_state
+                                .outbox_dispatcher
+                                .dispatch_due(&run_state.channel_driver, dispatch_now)
+                                .await;
+                            run_state.wake_notify.notify_one();
+                            res.map(|_| ())
+                        });
+                    }
+                    Ok(None) => break,
+                    Err(err) if err.is_fatal_storage() => {
+                        loop_error = Some(err);
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+            if loop_error.is_some() {
+                break;
+            }
+
+            let dispatch_now = pi_utils::time::unix_timestamp_ms();
+            if let Err(err) = state
+                .outbox_dispatcher
+                .dispatch_due(&state.channel_driver, dispatch_now)
+                .await
+                && err.is_fatal_storage()
+            {
+                loop_error = Some(err);
+                break;
+            }
+
+            let _ = state.host.evict_idle_sessions().await;
+
+            tokio::select! {
+                () = state.stop_signal.wait() => break,
+                () = state.wake_notify.notified() => {}
+                Some(joined) = active_runs.join_next(), if !active_runs.is_empty() => {
+                    if let Ok(Err(err)) = joined
+                        && err.is_fatal_storage()
+                    {
+                        loop_error = Some(err);
+                        break;
+                    }
+                }
+                _ = idle_interval.tick() => {}
+                _ = timer_interval.tick() => {}
+                _ = outbox_interval.tick() => {}
+            }
+        }
+
+        // Graceful shutdown sequence:
+        // 1. Signal stop and drain inbound channel connections.
+        state.stop_handle.abort();
+        state
+            .channel_driver
+            .shutdown(state.options.channel_drain_timeout)
+            .await;
+
+        // 2. Drain in-flight runs up to `channel_drain_timeout` and perform a final Outbox flush.
+        let _ = tokio::time::timeout(state.options.channel_drain_timeout, async {
+            while active_runs.join_next().await.is_some() {}
+        })
+        .await;
+        active_runs.abort_all();
+
+        let _ = state
+            .outbox_dispatcher
+            .dispatch_due(&state.channel_driver, pi_utils::time::unix_timestamp_ms())
+            .await;
+
+        // 3. Tear down live host sessions and wait for IPC accept loop to finish.
+        state.host.set_live_event_sink(None);
+        let host_shutdown_res = state.host.shutdown().await;
+        let _ = ipc_accept_task.await;
+
+        // 4. Unlink `daemon.sock` BEFORE releasing `daemon.lock`.
+        drop(socket_cleanup);
+        drop(daemon_dir);
+
+        if let Some(err) = loop_error {
+            return Err(err);
+        }
+        host_shutdown_res
+    }
+}
+
+/// Single-owner Always-On daemon coordinator (`daemon.lock`, `state.db`, `daemon.sock`,
+/// `ChannelPluginDriver`, `DurableInbox`, `GlobalTimerTicker`, `OutboxDispatcher`, and `DaemonSessionHost`).
+pub struct DaemonEngine;
+
+impl DaemonEngine {
+    /// Acquires `<agent_dir>/daemon/daemon.lock` FIRST via [`PrivateDaemonDir::open`], opens
+    /// `state.db`, reclaims any stale `daemon.sock` file left behind by an abnormal `SIGKILL`,
+    /// binds `daemon.sock` with `0600` permissions, and recovers orphaned `Running` Inbox claims.
+    pub fn bind<B>(
+        agent_dir: &Path,
+        options: DaemonEngineOptions,
+        build: B,
+    ) -> Result<BoundDaemonEngine, DaemonError>
+    where
+        B: FnOnce(
+            &DaemonStore,
+        ) -> Result<
+            (
+                Arc<ChannelPluginDriver>,
+                Arc<dyn DaemonSessionHost>,
+                Option<GlobalTimerTicker>,
+            ),
+            DaemonError,
+        >,
+    {
+        let daemon_dir = PrivateDaemonDir::open(agent_dir)?;
+        let store = DaemonStore::open(&daemon_dir)?;
+        let (channel_driver, host, timer_ticker) = build(&store)?;
+        Self::bind_with_dir(
+            daemon_dir,
+            store,
+            channel_driver,
+            host,
+            timer_ticker,
+            options,
+        )
+    }
+
+    /// Binds `daemon.sock` and recovers orphaned claims using an already-locked [`PrivateDaemonDir`].
+    pub fn bind_with_dir(
+        daemon_dir: PrivateDaemonDir,
+        store: DaemonStore,
+        channel_driver: Arc<ChannelPluginDriver>,
+        host: Arc<dyn DaemonSessionHost>,
+        timer_ticker: Option<GlobalTimerTicker>,
+        options: DaemonEngineOptions,
+    ) -> Result<BoundDaemonEngine, DaemonError> {
+        let sock_path = daemon_dir.reclaim_stale_socket()?;
+        let listener = UnixListener::bind(&sock_path)?;
+        let socket_cleanup = SocketFileCleanupGuard {
+            socket_path: sock_path.clone(),
+        };
+        daemon_dir.enforce_socket_permissions()?;
+
+        let now_ms = pi_utils::time::unix_timestamp_ms();
+        let pairing = PairingService::new(store.clone());
+        let inbox = DurableInbox::new(store.clone(), pairing.clone());
+        let outbox = DurableOutbox::new(store.clone(), pairing.clone());
+        let outbox_dispatcher = OutboxDispatcher::new(outbox.clone());
+        let approvals = ApprovalService::new(store, outbox.clone());
+
+        let recovered_claims = inbox.recover_orphaned_claims(now_ms)?;
+
+        let (stop_handle, stop_signal) = AbortHandle::new();
+        let (live_events_tx, _) = broadcast::channel(512);
+        let state = Arc::new(EngineSharedState {
+            started_at_ms: now_ms,
+            socket_path: sock_path,
+            pairing,
+            inbox,
+            outbox,
+            outbox_dispatcher,
+            approvals,
+            channel_driver,
+            host,
+            timer_ticker,
+            options,
+            wake_notify: Arc::new(Notify::new()),
+            live_events_tx,
+            stop_handle,
+            stop_signal,
+        });
+
+        Ok(BoundDaemonEngine {
+            listener,
+            recovered_claims,
+            state,
+            socket_cleanup,
+            daemon_dir,
+        })
+    }
+}
+
+fn daemon_error_to_ipc(err: DaemonError) -> IpcResponse {
+    let code = match &err {
+        DaemonError::AlreadyRunning { .. } => "already_running",
+        DaemonError::InsecurePath(_) => "insecure_path",
+        DaemonError::FatalStorage(_) => "fatal_storage",
+        DaemonError::TransientStorage(_) => "transient_storage",
+        DaemonError::InvalidInput(_) => "invalid_input",
+        DaemonError::Io(_) => "io_error",
+    };
+    IpcResponse::Error {
+        code: code.to_owned(),
+        message: err.to_string(),
+    }
+}
+
+async fn handle_ipc_connection(
+    stream: UnixStream,
+    state: Arc<EngineSharedState>,
+) -> Result<(), DaemonError> {
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+
+    loop {
+        let maybe_request = tokio::select! {
+            () = state.stop_signal.wait() => return Ok(()),
+            read_res = read_ndjson_frame::<_, IpcRequest>(&mut reader) => read_res?,
+        };
+        let Some(request) = maybe_request else {
+            break;
+        };
+        if let IpcRequest::SubscribeSession { target } = request {
+            let mut live_rx = state.live_events_tx.subscribe();
+            let now_ms = pi_utils::time::unix_timestamp_ms();
+            match state.host.session_snapshot(&target, now_ms).await {
+                Ok(snapshot) => {
+                    let subscribed_id = snapshot.session_id.clone();
+                    write_ndjson_frame(
+                        &mut write_half,
+                        &IpcResponse::Snapshot {
+                            snapshot: Box::new(snapshot),
+                        },
+                    )
+                    .await?;
+
+                    loop {
+                        tokio::select! {
+                            () = state.stop_signal.wait() => break,
+                            buf = reader.fill_buf() => {
+                                match buf {
+                                    Ok([]) | Err(_) => break,
+                                    Ok(bytes) => {
+                                        let len = bytes.len();
+                                        reader.consume(len);
+                                    }
+                                }
+                            }
+                            recv = live_rx.recv() => {
+                                match recv {
+                                    Ok(event) if event.session_id() == subscribed_id => {
+                                        if write_ndjson_frame(
+                                            &mut write_half,
+                                            &IpcResponse::LiveEvent {
+                                                event: Box::new(event),
+                                            },
+                                        )
+                                        .await
+                                        .is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                                    Err(broadcast::error::RecvError::Closed) => break,
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    write_ndjson_frame(&mut write_half, &daemon_error_to_ipc(err)).await?;
+                }
+            }
+            return Ok(());
+        }
+
+        let is_stop = matches!(request, IpcRequest::Stop);
+        let response = match dispatch_ipc_request(request, &state).await {
+            Ok(resp) => resp,
+            Err(err) => daemon_error_to_ipc(err),
+        };
+        write_ndjson_frame(&mut write_half, &response).await?;
+        if is_stop {
+            state.stop_handle.abort();
+            state.wake_notify.notify_waiters();
+            return Ok(());
+        }
+    }
+
+    Ok(())
+}
+
+async fn dispatch_ipc_request(
+    request: IpcRequest,
+    state: &Arc<EngineSharedState>,
+) -> Result<IpcResponse, DaemonError> {
+    let now_ms = pi_utils::time::unix_timestamp_ms();
+
+    match request {
+        IpcRequest::Status => {
+            let _ = state.host.evict_idle_sessions().await;
+            let uptime_ms = u64::try_from(now_ms.saturating_sub(state.started_at_ms)).unwrap_or(0);
+            let pending_list = state.approvals.list_pending_approvals(None, now_ms)?;
+            let pending_approval_ids: Vec<String> = pending_list
+                .iter()
+                .map(|item| item.approval_id.clone())
+                .collect();
+            let webhook_listen_addr = state
+                .options
+                .webhook_addr_probe
+                .as_ref()
+                .and_then(|probe| probe());
+
+            let status = DaemonStatusReport {
+                pid: std::process::id(),
+                started_at_ms: state.started_at_ms,
+                uptime_ms,
+                socket_path: state.socket_path.clone(),
+                webhook_listen_addr,
+                channel_generation: state.channel_driver.generation(),
+                active_channels: state.channel_driver.channel_ids(),
+                channel_diagnostics: state.channel_driver.diagnostics(),
+                inbox: state.inbox.queue_counts()?,
+                pending_approvals: pending_list.len(),
+                pending_approval_ids,
+                active_in_memory_sessions: state.host.active_in_memory_session_count(),
+                outbox: state.outbox.status_counts()?,
+                default_owner_route: state.pairing.default_owner_route()?,
+            };
+            Ok(IpcResponse::Status {
+                status: Box::new(status),
+            })
+        }
+        IpcRequest::Reload => {
+            let mut diagnostics = Vec::new();
+            let channel_generation = if let Some(ref reload_fn) = state.options.channel_reload_fn {
+                let factories =
+                    reload_fn(&state.options.prepare_context).map_err(DaemonError::InvalidInput)?;
+                state
+                    .channel_driver
+                    .swap_generation(
+                        &state.options.prepare_context,
+                        factories,
+                        state.channel_runtime_context(),
+                        state.options.channel_drain_timeout,
+                    )
+                    .await
+                    .map_err(|err| DaemonError::InvalidInput(err.to_string()))?
+            } else {
+                state.channel_driver.generation()
+            };
+            diagnostics.extend(state.host.reload_host().await?);
+            diagnostics.extend(
+                state
+                    .channel_driver
+                    .diagnostics()
+                    .into_iter()
+                    .filter(|d| d.generation == channel_generation)
+                    .map(|d| format!("[{}] {}", d.channel_id, d.message)),
+            );
+            Ok(IpcResponse::Reloaded {
+                report: DaemonReloadReport {
+                    channel_generation,
+                    active_channels: state.channel_driver.channel_ids(),
+                    diagnostics,
+                },
+            })
+        }
+        IpcRequest::Stop => Ok(IpcResponse::Stopping),
+        IpcRequest::Pair {
+            channel_id,
+            list,
+            oncall_group,
+        } => {
+            let mut issued_code = None;
+            let mut expires_at_ms = None;
+            let mut target_channel = channel_id
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+
+            if let Some(spec) = oncall_group {
+                state.pairing.allow_oncall_group(
+                    &spec.channel_id,
+                    &spec.conversation_id,
+                    &spec.workspace,
+                )?;
+                target_channel = Some(spec.channel_id);
+            } else if !list {
+                let ch = target_channel.as_deref().ok_or_else(|| {
+                    DaemonError::InvalidInput(
+                        "channel_id is required to issue a 6-digit pairing code (or pass --list)"
+                            .to_owned(),
+                    )
+                })?;
+                let code = state.pairing.issue_code(ch, now_ms)?;
+                issued_code = Some(code);
+                expires_at_ms = Some(now_ms.saturating_add(PAIRING_CODE_TTL_MS));
+            }
+
+            let report = DaemonPairReport {
+                channel_id: target_channel,
+                issued_code,
+                expires_at_ms,
+                default_owner_route: state.pairing.default_owner_route()?,
+                owner_pairings: state.pairing.list_owner_pairings()?,
+                oncall_groups: state.pairing.list_oncall_groups()?,
+            };
+            Ok(IpcResponse::Paired {
+                report: Box::new(report),
+            })
+        }
+        IpcRequest::Approve {
+            approval_id,
+            actor_id,
+        } => resolve_and_wake_approval(
+            state,
+            &approval_id,
+            ApprovalAction::Approve,
+            actor_id,
+            now_ms,
+        ),
+        IpcRequest::Reject {
+            approval_id,
+            reason,
+            actor_id,
+        } => resolve_and_wake_approval(
+            state,
+            &approval_id,
+            ApprovalAction::Reject { reason },
+            actor_id,
+            now_ms,
+        ),
+        IpcRequest::Revise {
+            approval_id,
+            instruction,
+            actor_id,
+        } => resolve_and_wake_approval(
+            state,
+            &approval_id,
+            ApprovalAction::Revise { instruction },
+            actor_id,
+            now_ms,
+        ),
+        IpcRequest::Handoff {
+            session_id_or_path,
+            thread,
+        } => {
+            let report = state
+                .host
+                .handoff_session(&thread, &session_id_or_path)
+                .await?;
+            Ok(IpcResponse::HandedOff { report })
+        }
+        IpcRequest::WorktreeList => {
+            let worktrees = state.host.list_worktrees()?;
+            Ok(IpcResponse::Worktrees { worktrees })
+        }
+        IpcRequest::WorktreePrune { max_idle_ms } => {
+            let pruned = state.host.prune_worktrees(max_idle_ms)?;
+            Ok(IpcResponse::WorktreesPruned { pruned })
+        }
+        IpcRequest::ListSessions => {
+            let sessions = state.host.list_sessions(now_ms).await?;
+            Ok(IpcResponse::Sessions { sessions })
+        }
+        IpcRequest::SubscribeSession { .. } => Err(DaemonError::InvalidInput(
+            "SubscribeSession is handled by the streaming connection loop".to_owned(),
+        )),
+        IpcRequest::SteerSession { target, text } => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return Err(DaemonError::InvalidInput(
+                    "steer text must not be empty".to_owned(),
+                ));
+            }
+            let (session_id, thread, steered_live) = state
+                .host
+                .steer_or_resolve_idle_session(&target, trimmed)
+                .await?;
+            let queued_inbox_receipt_id = if steered_live {
+                None
+            } else {
+                let envelope = InboundEnvelope::new(
+                    thread.clone(),
+                    ChannelPrincipal::new("cli:owner").with_verified_owner(true),
+                    InboundKind::Prompt {
+                        text: trimmed.to_owned(),
+                        attachments: Vec::new(),
+                        workspace_hint: None,
+                        reply_policy: ReplyPolicy::Conversational,
+                    },
+                );
+                let outcome = state.inbox.admit_trusted(envelope, now_ms)?;
+                state.wake_notify.notify_one();
+                outcome.receipt_id().map(str::to_owned)
+            };
+            Ok(IpcResponse::SessionSteered {
+                report: DaemonSteerReport {
+                    session_id,
+                    thread,
+                    steered_live_run: steered_live,
+                    queued_inbox_receipt_id,
+                },
+            })
+        }
+        IpcRequest::InterruptSession { target } => {
+            let (session_id, was_running) = state.host.interrupt_session(&target).await?;
+            Ok(IpcResponse::SessionInterrupted {
+                session_id,
+                was_running,
+            })
+        }
+        IpcRequest::ReleaseSessionLease { target } => {
+            let release = state.host.release_session_lease(&target).await?;
+            Ok(IpcResponse::LeaseReleased { release })
+        }
+    }
+}
+
+fn resolve_and_wake_approval(
+    state: &Arc<EngineSharedState>,
+    approval_id: &str,
+    action: ApprovalAction,
+    actor_id: Option<String>,
+    now_ms: i64,
+) -> Result<IpcResponse, DaemonError> {
+    let actor = actor_id
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "cli:owner".to_owned());
+
+    let resolution =
+        state
+            .approvals
+            .resolve_approval(approval_id, action.clone(), &actor, now_ms)?;
+    let _ = state
+        .live_events_tx
+        .send(DaemonLiveEvent::ApprovalResolved {
+            session_id: resolution.approval.session_id.clone(),
+            approval: Box::new(resolution.approval.clone()),
+        });
+
+    let wake_thread = state
+        .host
+        .thread_for_session(&resolution.approval.session_id)
+        .or_else(|| resolution.approval.thread.clone())
+        .unwrap_or_else(|| {
+            ThreadKey::new("ipc", format!("session:{}", resolution.approval.session_id))
+        });
+
+    let envelope = InboundEnvelope::new(
+        wake_thread,
+        ChannelPrincipal::new(&actor).with_verified_owner(true),
+        InboundKind::ApprovalDecision {
+            approval_id: resolution.approval.approval_id.clone(),
+            decision: action,
+            actor_id: actor,
+        },
+    );
+    let outcome = state.inbox.admit_trusted(envelope, now_ms)?;
+    let wake_receipt_id = outcome.receipt_id().map(str::to_owned);
+    if let Some(ref event_id) = wake_receipt_id {
+        state.approvals.record_ipc_wake_ticket(
+            &resolution.approval.approval_id,
+            event_id,
+            now_ms,
+        )?;
+    }
+    state.wake_notify.notify_one();
+
+    Ok(IpcResponse::ApprovalResolved {
+        resolution: Box::new(resolution),
+        wake_receipt_id,
+    })
+}

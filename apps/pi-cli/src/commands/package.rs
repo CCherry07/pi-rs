@@ -106,7 +106,10 @@ fn operation(command: &CliCommand) -> Result<ManageOperation, String> {
         | CliCommand::Doctor { .. }
         | CliCommand::Plugin { .. }
         | CliCommand::Curator { .. }
-        | CliCommand::Mcp { .. } => Err("not a JavaScript package command".to_string()),
+        | CliCommand::Mcp { .. }
+        | CliCommand::Daemon { .. }
+        | CliCommand::Approve { .. }
+        | CliCommand::Reject { .. } => Err("not a JavaScript package command".to_string()),
     }
 }
 

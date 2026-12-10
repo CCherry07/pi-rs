@@ -317,8 +317,8 @@ concepts. Instead:
 - `PrepareContext`, execution contexts (`ToolContext`, `CommandContext`, `AgentPluginContext`,
   `InputContext`, `SessionPluginContext`, `ProviderPluginContext`, `ProviderCallContext`),
   `SessionCatalog`, `PromptContext`, and `SystemPromptFactory::prepare` propagate `&Environment`
-  (`env()`). Native plugins use **ABI 43** (`PluginCreateV43`, `PluginCreateTuiV43`, and
-  `ProviderPluginCreateV43`).
+  (`env()`). Native plugins use **ABI 45** (`PluginCreateV45`, `PluginCreateTuiV45`,
+  `ProviderPluginCreateV45`, and `ChannelPluginCreateV45`).
 - `SessionHeader` keeps durable Pi v4 compatibility through an open `extra: BTreeMap<String, Arc<RawValue>>`
   top-level wire-field map (preserving unknown wire fields losslessly while emitting no `"cwd"` for
   pure non-Coding SDK sessions). `SessionGenerationFactory::allocate_new_session` externalizes
@@ -503,8 +503,10 @@ v3 headers without this metadata extension; the Pi-compatible v3 RPC projection 
 
 ```text
 crates/pi-core                  messages, models, tool data and shared Pi v4 wire values
-crates/pi-plugin                Plugin/ProviderPlugin contracts, prepare factories, capabilities,
-                                registries, drivers and ModelRuntime
+crates/pi-plugin                Plugin/ProviderPlugin/ChannelPlugin contracts, prepare factories,
+                                capabilities, registries, drivers and ModelRuntime
+crates/pi-daemon                domain-neutral Always-On daemon kernel (`PrivateDaemonDir`, SQLite WAL
+                                `state.db`, Inbox/Outbox/Approvals/Timers, `daemon.sock` IPC, supervisor)
 crates/pi-agent                 Agent façade, AgentLoop, StreamAssembler, ToolScheduler
 crates/pi-runtime               plugin registration and Agent construction
 crates/pi-provider              vendor-neutral HTTP transport, SSE framing, and programmable credential stores
@@ -571,6 +573,7 @@ pi-provider          -> pi-core + pi-plugin
 pi-media             -> pi-core + image codecs
 pi-utils             -> standard library; serde + YAML decoding behind its `frontmatter` feature
 pi-session           -> pi-core + pi-plugin + pi-runtime
+pi-daemon            -> pi-core + pi-plugin (channel) + pi-utils + rusqlite (bundled WAL) + fs2 + axum
 pi-settings          -> serde JSON + filesystem persistence only
 pi                   -> pi-session + pi-runtime + pi-core + pi-plugin + pi-provider + optional generic plugins
 pi-coding            -> pi + pi-session + pi-settings + pi-runtime + domains/coding/plugins/* + plugin loaders
@@ -5004,3 +5007,101 @@ from first-class Rust Ratatui TUI plugins:
   hyperlinks, and local 10fps `StatusIcon::Spinner` animation—with zero blocking IPC in TUI draw
   frames. This is a deliberate Rust architecture improvement over legacy Pi's direct
   string-returning tool renderers.
+
+## Always-On daemon and Channel plugins
+
+`crates/pi-daemon` (`pi-daemon`) implements a domain-neutral, single-owner Always-On Sleep-Run
+kernel so external touchpoints (IM bots, loopback webhooks, cron/alarm triggers, and attached local
+TUIs) share durable queuing, unattended guardrails, and notification policy while consuming zero LLM
+tokens and zero idle session RAM between discrete wakes:
+
+- **Inward dependency boundary & Sleep-Run composition:** `crates/pi-daemon` depends only on
+  `pi-core`, `pi-plugin` (`features = ["channel"]`), `pi-utils`, bundled `rusqlite` WAL, `fs2`, and
+  `axum`—never on `pi-coding` (enforced by `crates/pi/tests/dependency_graph.rs`). `pi-daemon`
+  defines the domain-neutral `DaemonSessionHost` port and NDJSON IPC DTOs (`pi_daemon::ipc`);
+  `domains/coding::daemon_host::CodingDaemonSessionRunner` implements `DaemonSessionHost`, starting
+  Owner sessions in `<agent_dir>/daemon/home`, running strictly native-Rust-only (skipping
+  configured JavaScript extensions with a one-time diagnostic warning rather than failing background
+  wakes), and evicting idle `PiSession`s from memory after a 5-minute `idle_ttl`
+  (`DEFAULT_DAEMON_SESSION_IDLE_TTL`) while preserving their Pi v4 `.jsonl` journals and
+  `.thread.json` / `.workspace.json` sidecars on disk for seamless rehydration. `apps/pi-cli`
+  composes `DaemonEngine`, `CodingDaemonSessionRunner`, `GlobalTimerTicker` (`CodingTimerSource`),
+  and `ChannelPluginDriver` behind `pi daemon <start|run|status|stop|reload|pair|handoff|worktree>`,
+  `pi approve`, and `pi reject`. `@pi-rs/cli` (`packages/pi`) forwards `daemon`, `attach`,
+  `approve`, and `reject` directly to the native `pi` binary (or NAPI `runPi` with a disabled
+  callback) without booting the Node `ExtensionHost`.
+- **Private directory guard, exclusive locking & crash supervisor:** `PrivateDaemonDir::open`
+  enforces single-OS-user isolation on `<agent_dir>/daemon/` (`0700` directories, `0600` files),
+  rejecting `/`, `$HOME`, `..` traversal, symlinks, and group/world-writable directories, and
+  acquires a non-blocking exclusive `fs2` lock on `daemon.lock` *before* touching `daemon.sock` or
+  `state.db`. Only after holding `daemon.lock` does `DaemonEngine::bind` unlink any stale
+  `daemon.sock` left behind by an abnormal `SIGKILL`, bind a fresh `UnixListener` (`0600`), and
+  call `DurableInbox::recover_orphaned_claims` so interrupted `claimed` wakes transition back to
+  `pending` with `recovered_from_crash = true`. On clean shutdown, `daemon.sock` is unlinked before
+  `daemon.lock` is released. `run_supervisor` supervises the daemon worker with `1s, 2s, 4s, 8s,
+  16s, 30s` exponential backoff (resetting after a `60s` healthy uptime window) and halts
+  immediately without restarting on clean shutdown, `DaemonError::AlreadyRunning`,
+  `DaemonError::InsecurePath`, or `DaemonError::FatalStorage` (`EXIT_FATAL_STORAGE = 78`).
+- **Five Always-On primitives (`<agent_dir>/daemon/state.db`, SQLite WAL):**
+  1. **`DurableInbox` & `PairingService`:** Intercepts one-time 6-digit owner pairing codes (`10m`
+     TTL, `5`-guess lockout), recomputes `sender.is_verified_owner` exclusively from authoritative
+     `owner_pairings` in `state.db` (dropping unallowlisted non-owner messages before any session
+     boots), enforces 24-hour `(channel_id, dedupe_key)` idempotency and 15-second `coalesce_key`
+     burst alert batching, and guarantees at most one active `InboxClaim` per `ThreadKey` within
+     `DaemonEngine`'s bounded `max_concurrent_runs` pool (default `4`).
+  2. **Dual-mode timers (`GlobalTimerTicker` + `DueTimerSource`):** Unifies user cron/interval
+     schedules (`pi-plugin-schedule` via `CodingTimerSource`, retaining per-job OS `flock` handles
+     inside `TimerJobLease` until claim execution settles) with agent-scheduled bounded `follow_up`
+     alarms (`FOLLOW_UP_DEPTH_METADATA_KEY` on `Environment`, capped at `max_chain_depth = 5` and
+     reset to `0` on any human `Prompt` or `ApprovalDecision`).
+  3. **Lazy managed Git worktrees (`ManagedWorktreeService` + `workspace_enter`):** Lightweight Q&A
+     wakes stay in `<agent_dir>/daemon/home` with zero Git overhead. Calling `workspace_enter`
+     promotes an Owner session into `read_only` or `isolated_worktree` mode
+     (`<agent_dir>/daemon/worktrees/<workspace>/<short-id>` on branch `pi/<short-id>`), dynamically
+     rebinding `ToolContext` and blocking writes in `read_only` mode or on secondary live roots in
+     multi-root workspaces. `prune_clean_idle` removes clean idle worktrees while strictly
+     preserving any worktree with uncommitted/untracked changes or unmerged commits ahead of its
+     base commit.
+  4. **0-token deferred permissions & one-time `ApprovalGrant`s (`UnattendedPolicy`,
+     `ApprovalService`, `ApprovalGatePlugin`):** Auto-allows read-only tools, file edits confined to
+     an isolated worktree, and fail-closed read-only or preset-allowlisted shell commands. When an
+     unattended run attempts an unapproved side effect (and no live `InlineApprover` is attached),
+     `ApprovalGatePlugin` blocks tool execution, persists a valid `ToolResult` (`is_error = false`),
+     sets `terminate = true` on `ToolResultPatch` so the agent loop stops at **0 extra LLM turns**,
+     records a `TaskCheckpoint` and `PendingApproval`, and enqueues an `ApprovalRequest` Outbox
+     card. Resolving the approval (via IM button or `pi approve <id>` / `pi reject <id>`) mints a
+     short-lived (`15m`), single-use `ApprovalGrant` bound to `(session_id, tool_name,
+     canonical_args_hash)` and immediately enqueues a trusted `ApprovalDecision` wake to resume the
+     session across `idle_ttl` evictions.
+  5. **`DurableOutbox` & 48h anti-nag ledger (`OutboxDispatcher`, `RunOutboxContext`):** Enforces
+     Silent Runs (`ReplyPolicy::SilentUnlessActionable` emits nothing unless `outbox_send` was
+     called), personal `QuietHoursConfig` holding and digest-merging `Digest`/`Progress` deliveries
+     while letting `DirectReply`, `Urgent`, and `ApprovalRequest` bypass immediately,
+     `LocalRetained` settlement when no owner route is paired, lease-protected retry backoff, and a
+     `<3,500`-byte 48-hour rolling notification + `TaskCheckpoint` prompt summary injected via
+     `before_agent_start` (evicting dead-lettered items so failed alerts are never suppressed).
+- **Guest Oncall restricted generation profile:** Messages from non-owner teammates in allowlisted
+  `oncall_groups` execute under `AccessProfile::GuestOncall { workspace }`. `ProductSessionFactory`
+  and `DaemonSessionPlugin` construct a stripped generation omitting `bash`, `powershell`, `write`,
+  `edit`, `hashline_edit`, `workspace_enter`, `schedule`, `spawn_agent`, Hermes personal
+  `MEMORY.md`/`USER.md` memory files and tools, and any MCP server without `"sharedOncall": true`,
+  locking `channel_thread_context` to the originating group thread, enforcing symlink-safe
+  `WorkspacePathGuard` read confinement, and denying disallowed calls synchronously without creating
+  `PendingApproval` spam for the Owner.
+- **`ChannelPlugin` & `ChannelPluginDriver` (ABI 45):** Touchpoint adapters (`LocalWebhookChannelPlugin`
+  serving Bearer-authenticated loopback `POST /v1/inbox/{source}`, plus external native `cdylib`
+  plugins such as Feishu/Slack/Telegram) implement `pi_plugin::channel::ChannelPlugin`
+  (`NativePluginKind::Channel = 3`, `CHANNEL_PLUGIN_ABI_VERSION = 1`, `pi_channel_plugin_create_v45`,
+  `#[pi_plugin::channel]` / `#[pi_plugin::channel_plugin]`). `ChannelPluginDriver` snapshots the
+  active immutable generation `Arc` lock-free across `.await` for `deliver`, `update_live_progress`,
+  and `read_thread_context`, while `swap_generation` (`pi daemon reload`) validates the complete
+  replacement generation before draining retiring connections. Standalone `pi-cli` session runtimes
+  skip `Channel` plugins completely at zero cost.
+- **`daemon.sock` NDJSON streaming & takeover seam:** Beyond management requests (`Status`,
+  `Reload`, `Stop`, `Pair`, `Approve`, `Reject`, `Revise`, `Handoff`, `WorktreeList`,
+  `WorktreePrune`), `daemon.sock` serves `ListSessions`, `SubscribeSession` (streaming an initial
+  `DaemonSessionSnapshot` followed by live `TextDelta`, `MessageAdded`, `ToolStart`, `ToolEnd`,
+  `ApprovalRequested`, `ApprovalResolved`, `RunStarted`, and `RunFinished` frames until client
+  detach), `SteerSession`, `InterruptSession`, and `ReleaseSessionLease` (aborting/awaiting any
+  in-flight turn and closing the daemon's live session lease to hand back `{ session_id,
+  session_jsonl_path, cwd, worktree_path, branch }` for race-free local `--resume` takeover).

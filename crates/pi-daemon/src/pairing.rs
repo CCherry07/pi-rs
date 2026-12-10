@@ -247,6 +247,62 @@ impl PairingService {
         self.store
             .with_conn(|conn| oncall_workspace_in_conn(conn, channel_id, conversation_id))
     }
+
+    pub fn list_owner_pairings(&self) -> Result<Vec<crate::OwnerPairingEntry>, DaemonError> {
+        self.store.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT channel_id, owner_user_id, paired_thread_json, paired_at_ms
+                     FROM owner_pairings
+                     ORDER BY channel_id ASC",
+                )
+                .map_err(classify_sqlite_error)?;
+            let mut rows = stmt.query([]).map_err(classify_sqlite_error)?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next().map_err(classify_sqlite_error)? {
+                let channel_id: String = row.get(0).map_err(classify_sqlite_error)?;
+                let owner_user_id: String = row.get(1).map_err(classify_sqlite_error)?;
+                let thread_json: String = row.get(2).map_err(classify_sqlite_error)?;
+                let paired_at_ms: i64 = row.get(3).map_err(classify_sqlite_error)?;
+                let paired_thread: ThreadKey =
+                    serde_json::from_str(&thread_json).map_err(|error| {
+                        DaemonError::FatalStorage(format!(
+                            "corrupt owner_pairings.paired_thread_json for {channel_id}: {error}"
+                        ))
+                    })?;
+                out.push(crate::OwnerPairingEntry {
+                    channel_id,
+                    owner_user_id,
+                    paired_thread,
+                    paired_at_ms,
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn list_oncall_groups(&self) -> Result<Vec<crate::OncallGroupEntry>, DaemonError> {
+        self.store.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT channel_id, conversation_id, workspace, updated_at_ms
+                     FROM oncall_groups
+                     ORDER BY channel_id ASC, conversation_id ASC",
+                )
+                .map_err(classify_sqlite_error)?;
+            let mut rows = stmt.query([]).map_err(classify_sqlite_error)?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next().map_err(classify_sqlite_error)? {
+                out.push(crate::OncallGroupEntry {
+                    channel_id: row.get(0).map_err(classify_sqlite_error)?,
+                    conversation_id: row.get(1).map_err(classify_sqlite_error)?,
+                    workspace: row.get(2).map_err(classify_sqlite_error)?,
+                    updated_at_ms: row.get(3).map_err(classify_sqlite_error)?,
+                });
+            }
+            Ok(out)
+        })
+    }
 }
 
 pub(crate) fn is_six_digit_code(candidate: &str) -> bool {
