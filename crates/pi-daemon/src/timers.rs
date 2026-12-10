@@ -292,19 +292,43 @@ impl GlobalTimerTicker {
     }
 
     /// Updates per-thread tracked chain depth for `claim` (resetting to `0` on human
-    /// `Prompt` or `ApprovalDecision`) and returns the effective chain depth for this run.
+    /// `Prompt` or `ApprovalDecision`, updating on `TimerWake`, and preserving existing
+    /// thread depth on non-human `Alert` / `Control` claims) and returns the effective
+    /// chain depth for this run.
     pub fn observe_claim_chain_depth(&self, claim: &InboxClaim) -> u32 {
-        let depth = effective_chain_depth_for_claim(claim);
+        let has_human_reset = claim.envelopes.iter().any(|envelope| {
+            matches!(
+                envelope.kind,
+                InboundKind::Prompt { .. } | InboundKind::ApprovalDecision { .. }
+            )
+        });
+        let max_timer_depth = claim
+            .envelopes
+            .iter()
+            .filter_map(|envelope| match envelope.kind {
+                InboundKind::TimerWake { chain_depth, .. } => Some(chain_depth),
+                _ => None,
+            })
+            .max();
+
         let mut depths = self
             .thread_chain_depths
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if depth == 0 {
+
+        if has_human_reset {
             depths.remove(&claim.thread);
+            0
+        } else if let Some(depth) = max_timer_depth {
+            if depth == 0 {
+                depths.remove(&claim.thread);
+            } else {
+                depths.insert(claim.thread.clone(), depth);
+            }
+            depth
         } else {
-            depths.insert(claim.thread.clone(), depth);
+            depths.get(&claim.thread).copied().unwrap_or(0)
         }
-        depth
     }
 
     /// Claims all due jobs at `now_ms` and admits them into [`DurableInbox`].
@@ -315,16 +339,21 @@ impl GlobalTimerTicker {
             enqueued: 0,
             deduplicated: 0,
         };
+        let mut first_error: Option<DaemonError> = None;
 
         for mut job in due_jobs {
-            let job_id = job.job_id.trim();
-            let run_id = job.run_id.trim();
+            let lease = job.lease.take();
+            let job_id = job.job_id.trim().to_owned();
+            let run_id = job.run_id.trim().to_owned();
             if job_id.is_empty() || run_id.is_empty() {
-                return Err(DaemonError::InvalidInput(
-                    "due timer job requires non-empty `job_id` and `run_id`".to_owned(),
-                ));
+                let message = "due timer job requires non-empty `job_id` and `run_id`".to_owned();
+                if first_error.is_none() {
+                    first_error = Some(DaemonError::InvalidInput(message.clone()));
+                }
+                settle_rejected_lease(lease, now_ms, message, &mut first_error);
+                continue;
             }
-            let dedupe_key = timer_dedupe_key(job_id, run_id);
+            let dedupe_key = timer_dedupe_key(&job_id, &run_id);
             let thread = job
                 .thread
                 .take()
@@ -333,7 +362,7 @@ impl GlobalTimerTicker {
                 .with_display_name("Scheduled Timer")
                 .with_verified_owner(true);
             let kind = InboundKind::TimerWake {
-                job_id: job_id.to_owned(),
+                job_id,
                 job_name: job.job_name.clone(),
                 prompt: job.prompt.clone(),
                 workspace_hint: job.workspace_hint.clone(),
@@ -341,14 +370,15 @@ impl GlobalTimerTicker {
             };
             let envelope = InboundEnvelope::new(thread, sender, kind)
                 .with_dedupe_key(dedupe_key.clone())
-                .with_external_message_id(run_id.to_owned())
+                .with_external_message_id(run_id)
                 .with_received_at_ms(now_ms);
-            let lease = job.lease.take();
 
-            match self.inbox.admit_trusted(envelope, now_ms)? {
-                crate::AdmitOutcome::Queued { .. }
-                | crate::AdmitOutcome::Coalesced { .. }
-                | crate::AdmitOutcome::Paired { .. } => {
+            match self.inbox.admit_trusted(envelope, now_ms) {
+                Ok(
+                    crate::AdmitOutcome::Queued { .. }
+                    | crate::AdmitOutcome::Coalesced { .. }
+                    | crate::AdmitOutcome::Paired { .. },
+                ) => {
                     report.enqueued += 1;
                     if let Some(lease) = lease {
                         self.active_leases
@@ -357,20 +387,26 @@ impl GlobalTimerTicker {
                             .insert(dedupe_key, lease);
                     }
                 }
-                crate::AdmitOutcome::Deduplicated { .. } => {
+                Ok(crate::AdmitOutcome::Deduplicated { .. }) => {
                     report.deduplicated += 1;
-                    if let Some(lease) = lease {
-                        let mut guard = self
-                            .active_leases
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        guard.entry(dedupe_key).or_insert(lease);
-                    }
+                    drop(lease);
                 }
-                crate::AdmitOutcome::Dropped { .. } => {}
+                Ok(crate::AdmitOutcome::Dropped { reason }) => {
+                    settle_rejected_lease(lease, now_ms, reason, &mut first_error);
+                }
+                Err(err) => {
+                    let reason = err.to_string();
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                    settle_rejected_lease(lease, now_ms, reason, &mut first_error);
+                }
             }
         }
 
+        if let Some(err) = first_error {
+            return Err(err);
+        }
         Ok(report)
     }
 
@@ -441,11 +477,25 @@ impl GlobalTimerTicker {
     }
 }
 
+fn settle_rejected_lease(
+    lease: Option<Box<dyn TimerJobLease>>,
+    now_ms: i64,
+    reason: String,
+    first_error: &mut Option<DaemonError>,
+) {
+    if let Some(lease) = lease
+        && let Err(settle_err) = lease.settle(TimerRunOutcome::failed(now_ms, None, reason))
+        && first_error.is_none()
+    {
+        *first_error = Some(settle_err);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
 
-    use pi_plugin::channel::{ApprovalAction, ReplyPolicy};
+    use pi_plugin::channel::{ApprovalAction, ControlAction, ReplyPolicy};
 
     use super::*;
     use crate::{DaemonStore, PairingService, PrivateDaemonDir};
@@ -861,5 +911,266 @@ mod tests {
             .expect("claim from inbox")
             .expect("timer wake present");
         assert_eq!(effective_chain_depth_for_claim(&claimed), 1);
+    }
+
+    #[test]
+    fn tick_once_settles_failed_jobs_continues_valid_siblings_and_never_leaks_post_settle_dedupe_leases()
+     {
+        struct BatchSource {
+            batches: Mutex<Vec<Vec<DueTimerJob>>>,
+        }
+
+        impl DueTimerSource for BatchSource {
+            fn claim_due(&self, _now_ms: i64) -> Result<Vec<DueTimerJob>, DaemonError> {
+                let mut guard = self.batches.lock().unwrap();
+                if guard.is_empty() {
+                    Ok(Vec::new())
+                } else {
+                    Ok(guard.remove(0))
+                }
+            }
+        }
+
+        let sandbox = tempfile::tempdir().expect("create tempdir");
+        let dir = PrivateDaemonDir::open(&sandbox.path().join("agent")).expect("open daemon dir");
+        let store = DaemonStore::open(&dir).expect("open store");
+        let pairing = PairingService::new(store.clone());
+        let inbox = DurableInbox::new(store, pairing);
+
+        let settled_outcomes: Arc<Mutex<Vec<(String, TimerRunOutcome)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let record_settle = |tag: &str| {
+            let log = Arc::clone(&settled_outcomes);
+            let tag = tag.to_owned();
+            move |outcome: TimerRunOutcome| {
+                log.lock().unwrap().push((tag, outcome));
+                Ok(())
+            }
+        };
+
+        // Batch 1 contains:
+        //   [0] valid one-shot job-a,
+        //   [1] invalid job with empty run_id (fails ID validation),
+        //   [2] job with blank thread.channel_id (fails inbox.admit_trusted),
+        //   [3] valid one-shot job-b AFTER the failures (must still be admitted!).
+        let batch1 = vec![
+            DueTimerJob::new("run-a-1", "job-a", "valid-a", "check a")
+                .with_chain_depth(1)
+                .with_on_settle(record_settle("job-a")),
+            DueTimerJob::new("   ", "job-bad-id", "bad-id", "never runs")
+                .with_on_settle(record_settle("job-bad-id")),
+            DueTimerJob::new(
+                "run-bad-thread",
+                "job-bad-thread",
+                "bad-thread",
+                "never runs",
+            )
+            .with_thread(Some(ThreadKey::new("   ", "conv-1")))
+            .with_on_settle(record_settle("job-bad-thread")),
+            DueTimerJob::new("run-b-1", "job-b", "valid-b", "check b")
+                .with_chain_depth(2)
+                .with_on_settle(record_settle("job-b")),
+        ];
+
+        // Batch 2 replays already-settled `(job-a, run-a-1)` with a fresh lease attached
+        // inside the 24h dedupe TTL window: must NOT re-insert/leak the lease into `active_leases`.
+        let leaked_guard = Arc::new(());
+        let guard_for_dup = Arc::clone(&leaked_guard);
+        let batch2 = vec![
+            DueTimerJob::new("run-a-1", "job-a", "dup-after-settle", "check a").with_on_settle(
+                move |_outcome| {
+                    let _keep = &guard_for_dup;
+                    Ok(())
+                },
+            ),
+        ];
+
+        let source = Arc::new(BatchSource {
+            batches: Mutex::new(vec![batch1, batch2]),
+        });
+        let ticker = GlobalTimerTicker::new(source, inbox.clone());
+
+        // 1. Batch 1 returns the captured validation error, settles both failed leases immediately,
+        //    and STILL admits both valid siblings (`job-a` and `job-b`) into `DurableInbox`.
+        let err = ticker
+            .tick_once(1_000)
+            .expect_err("batch with invalid job must surface error");
+        assert!(matches!(err, DaemonError::InvalidInput(_)));
+        assert_eq!(ticker.active_lease_count(), 2);
+
+        {
+            let log = settled_outcomes.lock().unwrap();
+            assert_eq!(
+                log.len(),
+                2,
+                "both failed jobs must have their leases settled"
+            );
+            assert_eq!(log[0].0, "job-bad-id");
+            assert!(log[0].1.error.is_some());
+            assert_eq!(log[1].0, "job-bad-thread");
+            assert!(log[1].1.error.is_some());
+        }
+
+        // Claim and settle both valid siblings (`job-a` and `job-b`).
+        let claim_a = inbox
+            .claim_next_ready(1_000, 4)
+            .expect("claim a")
+            .expect("job-a must be queued despite sibling failure");
+        let claim_b = inbox
+            .claim_next_ready(1_000, 4)
+            .expect("claim b")
+            .expect("job-b after failed jobs must still be queued");
+        assert_eq!(claim_a.thread, ThreadKey::new("schedule", "job:job-a"));
+        assert_eq!(claim_b.thread, ThreadKey::new("schedule", "job:job-b"));
+
+        inbox
+            .complete_claim(&claim_a.claim_id, 1_100)
+            .expect("complete a");
+        ticker
+            .settle_claim(
+                &claim_a,
+                TimerRunOutcome::completed(1_100, Some("s-a".to_owned()), "done a"),
+            )
+            .expect("settle a");
+        inbox
+            .complete_claim(&claim_b.claim_id, 1_200)
+            .expect("complete b");
+        ticker
+            .settle_claim(
+                &claim_b,
+                TimerRunOutcome::completed(1_200, Some("s-b".to_owned()), "done b"),
+            )
+            .expect("settle b");
+        assert_eq!(ticker.active_lease_count(), 0);
+        assert_eq!(settled_outcomes.lock().unwrap().len(), 4);
+
+        // 2. Post-settlement duplicate replay carrying a lease must NOT leak into `active_leases`.
+        let report2 = ticker
+            .tick_once(1_500)
+            .expect("post-settlement duplicate tick");
+        assert_eq!(report2.deduplicated, 1);
+        assert_eq!(report2.enqueued, 0);
+        assert_eq!(
+            ticker.active_lease_count(),
+            0,
+            "deduplicated post-settlement replay must not leak lease in active_leases"
+        );
+        assert_eq!(
+            Arc::strong_count(&leaked_guard),
+            1,
+            "duplicate lease closure and its resources must be dropped immediately"
+        );
+    }
+
+    #[test]
+    fn non_human_alert_and_control_claims_preserve_thread_chain_depth_until_human_reset() {
+        let sandbox = tempfile::tempdir().expect("create tempdir");
+        let dir = PrivateDaemonDir::open(&sandbox.path().join("agent")).expect("open daemon dir");
+        let store = DaemonStore::open(&dir).expect("open store");
+        let pairing = PairingService::new(store.clone());
+        let inbox = DurableInbox::new(store, pairing);
+        let ticker = GlobalTimerTicker::new(Arc::new(MockTimerSource::default()), inbox.clone());
+
+        let thread = ThreadKey::new("feishu", "dm-owner");
+
+        // 1. TimerWake establishes chain_depth = 5 on `thread`.
+        inbox
+            .admit_trusted(
+                InboundEnvelope::new(
+                    thread.clone(),
+                    ChannelPrincipal::new(TIMER_PRINCIPAL_ID),
+                    InboundKind::TimerWake {
+                        job_id: "j-depth-5".to_owned(),
+                        job_name: "watch".to_owned(),
+                        prompt: "check pod".to_owned(),
+                        workspace_hint: None,
+                        chain_depth: 5,
+                    },
+                )
+                .with_dedupe_key("timer:j-depth-5:r-1"),
+                1_000,
+            )
+            .expect("admit timer");
+        let timer_claim = inbox
+            .claim_next_ready(1_000, 4)
+            .expect("claim timer")
+            .expect("timer claim");
+        assert_eq!(ticker.observe_claim_chain_depth(&timer_claim), 5);
+        assert_eq!(ticker.thread_chain_depth(&thread), 5);
+        inbox
+            .complete_claim(&timer_claim.claim_id, 1_100)
+            .expect("complete timer");
+
+        // 2. Automated Alert on `thread` must preserve tracked depth 5 (not reset to 0).
+        inbox
+            .admit_trusted(
+                InboundEnvelope::new(
+                    thread.clone(),
+                    ChannelPrincipal::new("webhook:alertmanager"),
+                    InboundKind::Alert {
+                        title: "High error rate".to_owned(),
+                        body: "5xx > 2%".to_owned(),
+                        coalesce_key: None,
+                        workspace_hint: None,
+                    },
+                ),
+                1_200,
+            )
+            .expect("admit alert");
+        let alert_claim = inbox
+            .claim_next_ready(1_200, 4)
+            .expect("claim alert")
+            .expect("alert claim");
+        assert_eq!(ticker.observe_claim_chain_depth(&alert_claim), 5);
+        assert_eq!(ticker.thread_chain_depth(&thread), 5);
+        inbox
+            .complete_claim(&alert_claim.claim_id, 1_300)
+            .expect("complete alert");
+
+        // 3. Control directive on `thread` must also preserve tracked depth 5.
+        inbox
+            .admit_trusted(
+                InboundEnvelope::new(
+                    thread.clone(),
+                    ChannelPrincipal::new("system:control"),
+                    InboundKind::Control {
+                        action: ControlAction::Interrupt,
+                    },
+                ),
+                1_400,
+            )
+            .expect("admit control");
+        let control_claim = inbox
+            .claim_next_ready(1_400, 4)
+            .expect("claim control")
+            .expect("control claim");
+        assert_eq!(ticker.observe_claim_chain_depth(&control_claim), 5);
+        assert_eq!(ticker.thread_chain_depth(&thread), 5);
+        inbox
+            .complete_claim(&control_claim.claim_id, 1_500)
+            .expect("complete control");
+
+        // 4. Human Prompt resets `thread` chain_depth back to 0.
+        inbox
+            .admit_trusted(
+                InboundEnvelope::new(
+                    thread.clone(),
+                    ChannelPrincipal::new("owner-alice"),
+                    InboundKind::Prompt {
+                        text: "I took a look, pause retries.".to_owned(),
+                        attachments: Vec::new(),
+                        workspace_hint: None,
+                        reply_policy: ReplyPolicy::Conversational,
+                    },
+                ),
+                1_600,
+            )
+            .expect("admit human prompt");
+        let prompt_claim = inbox
+            .claim_next_ready(1_600, 4)
+            .expect("claim prompt")
+            .expect("prompt claim");
+        assert_eq!(ticker.observe_claim_chain_depth(&prompt_claim), 0);
+        assert_eq!(ticker.thread_chain_depth(&thread), 0);
     }
 }
