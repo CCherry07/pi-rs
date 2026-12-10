@@ -3343,6 +3343,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "pi-daemon"
+version = "2.0.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "fs2",
+ "pi-core",
+ "pi-plugin",
+ "pi-utils",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "pi-eval"
 version = "2.0.0"
 dependencies = [

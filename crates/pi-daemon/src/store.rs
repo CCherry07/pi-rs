@@ -1,0 +1,293 @@
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use rusqlite::{Connection, ErrorCode, Transaction, TransactionBehavior};
+
+use crate::{DaemonError, PrivateDaemonDir};
+
+/// Current `PRAGMA user_version` for `state.db`.
+pub const SCHEMA_VERSION: i32 = 1;
+
+const SCHEMA_V1_DDL: &str = "
+CREATE TABLE IF NOT EXISTS daemon_meta (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS pairing_codes (
+    channel_id TEXT NOT NULL,
+    code TEXT NOT NULL,
+    issued_at_ms INTEGER NOT NULL,
+    expires_at_ms INTEGER NOT NULL,
+    failed_attempts INTEGER NOT NULL DEFAULT 0,
+    redeemed_at_ms INTEGER,
+    redeemed_by TEXT,
+    PRIMARY KEY (channel_id, code)
+);
+
+CREATE TABLE IF NOT EXISTS owner_pairings (
+    channel_id TEXT PRIMARY KEY,
+    owner_user_id TEXT NOT NULL,
+    paired_thread_json TEXT NOT NULL,
+    paired_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS oncall_groups (
+    channel_id TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,
+    workspace TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (channel_id, conversation_id)
+);
+
+CREATE TABLE IF NOT EXISTS inbox_dedupe (
+    channel_id TEXT NOT NULL,
+    dedupe_key TEXT NOT NULL,
+    receipt_id TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    expires_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (channel_id, dedupe_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_inbox_dedupe_expires
+    ON inbox_dedupe(expires_at_ms);
+
+CREATE TABLE IF NOT EXISTS inbox_events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id TEXT NOT NULL UNIQUE,
+    claim_id TEXT UNIQUE,
+    thread_key TEXT NOT NULL,
+    thread_json TEXT NOT NULL,
+    access_profile_json TEXT NOT NULL,
+    coalesce_key TEXT,
+    envelopes_json TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('pending', 'claimed', 'completed')),
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    ready_at_ms INTEGER NOT NULL,
+    claimed_at_ms INTEGER,
+    completed_at_ms INTEGER,
+    attempt_count INTEGER NOT NULL DEFAULT 0,
+    recovered_from_crash INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_inbox_one_active_claim_per_thread
+    ON inbox_events(thread_key)
+    WHERE status = 'claimed';
+
+CREATE INDEX IF NOT EXISTS idx_inbox_ready_queue
+    ON inbox_events(status, ready_at_ms, seq);
+
+CREATE INDEX IF NOT EXISTS idx_inbox_coalesce_lookup
+    ON inbox_events(thread_key, coalesce_key, status);
+";
+
+#[derive(Debug)]
+struct DaemonStoreInner {
+    db_path: PathBuf,
+    conn: Mutex<Connection>,
+}
+
+/// Thread-safe bundled SQLite WAL state store (`<agent_dir>/daemon/state.db`).
+#[derive(Debug, Clone)]
+pub struct DaemonStore {
+    inner: Arc<DaemonStoreInner>,
+}
+
+impl DaemonStore {
+    pub fn open(dir: &PrivateDaemonDir) -> Result<Self, DaemonError> {
+        let db_path = dir.state_db_path();
+        let wal_path = companion_path(&db_path, "-wal");
+        let shm_path = companion_path(&db_path, "-shm");
+
+        // Pre-create or validate `state.db` with `0600` permissions before SQLite opens it,
+        // so SQLite inherits `0600` when creating `-wal` and `-shm` files.
+        let precreated = dir.ensure_private_file(&db_path)?;
+        drop(precreated);
+        dir.enforce_companion_file_permissions(&wal_path, true)?;
+        dir.enforce_companion_file_permissions(&shm_path, true)?;
+
+        let mut conn = Connection::open(&db_path).map_err(classify_sqlite_error)?;
+        conn.busy_timeout(Duration::from_millis(5_000))
+            .map_err(classify_sqlite_error)?;
+
+        let journal_mode: String = conn
+            .query_row("PRAGMA journal_mode = WAL;", [], |row| row.get(0))
+            .map_err(classify_sqlite_error)?;
+        if !journal_mode.eq_ignore_ascii_case("wal") {
+            return Err(DaemonError::FatalStorage(format!(
+                "SQLite WAL mode could not be enabled for {} (got {journal_mode})",
+                db_path.display()
+            )));
+        }
+
+        conn.execute_batch(
+            "PRAGMA synchronous = NORMAL;
+             PRAGMA wal_autocheckpoint = 1000;
+             PRAGMA journal_size_limit = 5242880;
+             PRAGMA foreign_keys = ON;",
+        )
+        .map_err(classify_sqlite_error)?;
+
+        let quick_check: String = conn
+            .query_row("PRAGMA quick_check;", [], |row| row.get(0))
+            .map_err(classify_sqlite_error)?;
+        if !quick_check.eq_ignore_ascii_case("ok") {
+            return Err(DaemonError::FatalStorage(format!(
+                "SQLite quick_check failed for {}: {quick_check}",
+                db_path.display()
+            )));
+        }
+
+        initialize_or_migrate(&mut conn)?;
+
+        dir.enforce_companion_file_permissions(&db_path, false)?;
+        dir.enforce_companion_file_permissions(&wal_path, false)?;
+        dir.enforce_companion_file_permissions(&shm_path, false)?;
+
+        Ok(Self {
+            inner: Arc::new(DaemonStoreInner {
+                db_path,
+                conn: Mutex::new(conn),
+            }),
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.inner.db_path
+    }
+
+    pub fn schema_version(&self) -> Result<i32, DaemonError> {
+        self.with_conn(|conn| {
+            conn.query_row("PRAGMA user_version;", [], |row| row.get(0))
+                .map_err(classify_sqlite_error)
+        })
+    }
+
+    pub(crate) fn with_conn<T>(
+        &self,
+        f: impl FnOnce(&mut Connection) -> Result<T, DaemonError>,
+    ) -> Result<T, DaemonError> {
+        let mut guard = self
+            .inner
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        f(&mut guard)
+    }
+
+    pub(crate) fn with_immediate_tx<T>(
+        &self,
+        f: impl FnOnce(&Transaction<'_>) -> Result<T, DaemonError>,
+    ) -> Result<T, DaemonError> {
+        self.with_conn(|conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(classify_sqlite_error)?;
+            let outcome = f(&tx)?;
+            tx.commit().map_err(classify_sqlite_error)?;
+            Ok(outcome)
+        })
+    }
+}
+
+fn initialize_or_migrate(conn: &mut Connection) -> Result<(), DaemonError> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(classify_sqlite_error)?;
+    let user_version: i32 = tx
+        .query_row("PRAGMA user_version;", [], |row| row.get(0))
+        .map_err(classify_sqlite_error)?;
+
+    if !(0..=SCHEMA_VERSION).contains(&user_version) {
+        return Err(DaemonError::FatalStorage(format!(
+            "unsupported daemon state.db schema version {user_version} (supported: 0..={SCHEMA_VERSION})"
+        )));
+    }
+
+    tx.execute_batch(SCHEMA_V1_DDL)
+        .map_err(classify_sqlite_error)?;
+    if user_version < SCHEMA_VERSION {
+        tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
+            .map_err(classify_sqlite_error)?;
+    }
+    tx.commit().map_err(classify_sqlite_error)?;
+    Ok(())
+}
+
+fn companion_path(db_path: &Path, suffix: &str) -> PathBuf {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+pub(crate) fn classify_sqlite_error(error: rusqlite::Error) -> DaemonError {
+    if let rusqlite::Error::SqliteFailure(ffi_error, _) = &error {
+        match ffi_error.code {
+            ErrorCode::DatabaseBusy
+            | ErrorCode::DatabaseLocked
+            | ErrorCode::OperationInterrupted
+            | ErrorCode::SystemIoFailure
+            | ErrorCode::OutOfMemory
+            | ErrorCode::DiskFull => {
+                return DaemonError::TransientStorage(error.to_string());
+            }
+            ErrorCode::DatabaseCorrupt
+            | ErrorCode::NotADatabase
+            | ErrorCode::ReadOnly
+            | ErrorCode::CannotOpen
+            | ErrorCode::PermissionDenied => {
+                return DaemonError::FatalStorage(error.to_string());
+            }
+            _ => {}
+        }
+    }
+
+    let lowered = error.to_string().to_ascii_lowercase();
+    if lowered.contains("database is locked") || lowered.contains("database table is locked") {
+        return DaemonError::TransientStorage(error.to_string());
+    }
+    DaemonError::FatalStorage(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_future_schema_version_as_fatal_storage() {
+        let sandbox = tempfile::tempdir().expect("create tempdir");
+        let dir = PrivateDaemonDir::open(&sandbox.path().join("agent")).expect("open daemon dir");
+        let store = DaemonStore::open(&dir).expect("open v1 store");
+        store
+            .with_conn(|conn| {
+                conn.execute_batch("PRAGMA user_version = 999;")
+                    .map_err(classify_sqlite_error)
+            })
+            .expect("bump user_version to unsupported future version");
+        drop(store);
+
+        let err = DaemonStore::open(&dir).expect_err("future schema version must fail");
+        assert!(
+            err.is_fatal_storage(),
+            "future schema version must be FatalStorage, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn classifies_busy_and_locked_sqlite_errors_as_transient() {
+        let busy = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            Some("database is locked".to_owned()),
+        );
+        let corrupt = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+            Some("database disk image is malformed".to_owned()),
+        );
+
+        assert!(classify_sqlite_error(busy).is_transient_storage());
+        assert!(classify_sqlite_error(corrupt).is_fatal_storage());
+    }
+}

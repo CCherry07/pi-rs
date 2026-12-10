@@ -31,6 +31,7 @@ members = [
     "crates/pi-telemetry",
     "crates/pi-rpc",
     "crates/pi-acp",
+    "crates/pi-daemon",
     "plugins/features/pi-plugin-mcp",
     "plugins/features/pi-plugin-mcp-session",
     "plugins/features/pi-plugin-tool-images",
@@ -130,6 +131,7 @@ pi-eval = { path = "crates/pi-eval" }
 pi-telemetry = { path = "crates/pi-telemetry" }
 pi-rpc = { path = "crates/pi-rpc" }
 pi-acp = { path = "crates/pi-acp" }
+pi-daemon = { path = "crates/pi-daemon" }
 pi-plugin-mcp = { path = "plugins/features/pi-plugin-mcp" }
 pi-plugin-mcp-session = { path = "plugins/features/pi-plugin-mcp-session" }
 pi-plugin-tool-images = { path = "plugins/features/pi-plugin-tool-images" }
