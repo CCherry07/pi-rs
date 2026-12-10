@@ -19,6 +19,12 @@ pub const EXIT_ALREADY_RUNNING: i32 = 75;
 /// Process exit code indicating `<agent_dir>` or `<agent_dir>/daemon` failed `0700`/`0600` security checks.
 pub const EXIT_INSECURE_PATH: i32 = 77;
 
+/// Process exit code indicating deterministic invalid daemon configuration, plugin ABI mismatch,
+/// or startup input error (`EX_USAGE` = 64).
+///
+/// [`run_supervisor`] halts immediately without retrying on [`WorkerExit::InvalidInput`].
+pub const EXIT_INVALID_INPUT: i32 = 64;
+
 /// Default healthy uptime threshold (`60s`) after which consecutive crash backoff resets to `1s`.
 pub const DEFAULT_HEALTHY_RESET_WINDOW: Duration = Duration::from_secs(60);
 
@@ -112,6 +118,9 @@ pub enum WorkerExit {
     InsecurePath {
         reason: String,
     },
+    InvalidInput {
+        reason: String,
+    },
 }
 
 impl WorkerExit {
@@ -121,6 +130,7 @@ impl WorkerExit {
             Err(DaemonError::FatalStorage(reason)) => Self::FatalStorage { reason },
             Err(DaemonError::AlreadyRunning { lock_path }) => Self::AlreadyRunning { lock_path },
             Err(DaemonError::InsecurePath(reason)) => Self::InsecurePath { reason },
+            Err(DaemonError::InvalidInput(reason)) => Self::InvalidInput { reason },
             Err(other) => Self::TransientFailure {
                 reason: other.to_string(),
                 exit_code: None,
@@ -144,6 +154,11 @@ impl WorkerExit {
                     format!("worker exited with insecure path code {EXIT_INSECURE_PATH}")
                 }),
             },
+            EXIT_INVALID_INPUT => Self::InvalidInput {
+                reason: detail.unwrap_or_else(|| {
+                    format!("worker exited with invalid input code {EXIT_INVALID_INPUT}")
+                }),
+            },
             other => Self::TransientFailure {
                 reason: detail.unwrap_or_else(|| format!("worker exited with code {other}")),
                 exit_code: Some(other),
@@ -158,7 +173,8 @@ pub fn exit_code_for_daemon_error(error: &DaemonError) -> i32 {
         DaemonError::FatalStorage(_) => EXIT_FATAL_STORAGE,
         DaemonError::AlreadyRunning { .. } => EXIT_ALREADY_RUNNING,
         DaemonError::InsecurePath(_) => EXIT_INSECURE_PATH,
-        DaemonError::TransientStorage(_) | DaemonError::InvalidInput(_) | DaemonError::Io(_) => 1,
+        DaemonError::InvalidInput(_) => EXIT_INVALID_INPUT,
+        DaemonError::TransientStorage(_) | DaemonError::Io(_) => 1,
     }
 }
 
@@ -203,6 +219,9 @@ where
             }
             WorkerExit::InsecurePath { reason } => {
                 return Err(DaemonError::InsecurePath(reason));
+            }
+            WorkerExit::InvalidInput { reason } => {
+                return Err(DaemonError::InvalidInput(reason));
             }
             WorkerExit::TransientFailure { reason, .. } => {
                 if started_at.elapsed() >= options.healthy_reset_window {
@@ -347,5 +366,50 @@ mod tests {
         .await
         .expect_err("AlreadyRunning must stop immediately without restarting");
         assert!(already_err.is_already_running());
+    }
+
+    #[tokio::test]
+    async fn supervisor_stops_immediately_without_retrying_on_invalid_input() {
+        let attempts = Arc::new(Mutex::new(Vec::new()));
+        let observed_backoffs = Arc::new(Mutex::new(Vec::new()));
+        let opts = SupervisorOptions::default()
+            .with_backoff(Duration::from_millis(1), Duration::from_millis(30))
+            .with_max_restarts(5)
+            .with_backoff_observer({
+                let sink = Arc::clone(&observed_backoffs);
+                move |consecutive, delay| {
+                    sink.lock().unwrap().push((consecutive, delay));
+                }
+            });
+
+        let (_abort, signal) = AbortHandle::new();
+        let err = run_supervisor_with_options(opts, signal, {
+            let attempts = Arc::clone(&attempts);
+            move |attempt| {
+                let attempts = Arc::clone(&attempts);
+                async move {
+                    attempts.lock().unwrap().push(attempt);
+                    WorkerExit::from_result(Err(DaemonError::InvalidInput(
+                        "native plugin uses ABI 44; host requires ABI 45".to_owned(),
+                    )))
+                }
+            }
+        })
+        .await
+        .expect_err("InvalidInput must terminate supervisor immediately");
+
+        assert!(
+            matches!(err, DaemonError::InvalidInput(ref msg) if msg.contains("ABI 45")),
+            "expected InvalidInput error, got: {err:?}"
+        );
+        assert_eq!(
+            *attempts.lock().unwrap(),
+            vec![1],
+            "InvalidInput must fail fast on attempt 1 without retry loop"
+        );
+        assert!(
+            observed_backoffs.lock().unwrap().is_empty(),
+            "InvalidInput must never schedule backoff retries"
+        );
     }
 }

@@ -418,8 +418,24 @@ async fn run_start(
 
         if Instant::now() >= deadline {
             let _ = child.kill();
+            let log_tail = fs::read_to_string(&log_path)
+                .unwrap_or_default()
+                .lines()
+                .rev()
+                .take(15)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>()
+                .join("\n");
+            if log_tail.trim().is_empty() {
+                return Err(format!(
+                    "timed out waiting for daemon.sock readiness (check {})",
+                    log_path.display()
+                ));
+            }
             return Err(format!(
-                "timed out waiting for daemon.sock readiness (check {})",
+                "timed out waiting for daemon.sock readiness (log {}):\n{log_tail}",
                 log_path.display()
             ));
         }
@@ -526,13 +542,13 @@ async fn run_foreground(
         let config = config.clone();
         let eng_stop = Arc::clone(&active_engine_stop);
         let sup_sig = supervisor_signal.clone();
-        move |_attempt: usize| {
+        move |attempt: usize| {
             let config = config.clone();
             let webhook_secret_owned = webhook_secret_owned.clone();
             let eng_stop = Arc::clone(&eng_stop);
             let sup_sig = sup_sig.clone();
             async move {
-                WorkerExit::from_result(
+                let exit = WorkerExit::from_result(
                     run_single_daemon_worker(
                         config,
                         webhook_addr,
@@ -542,7 +558,11 @@ async fn run_foreground(
                         sup_sig,
                     )
                     .await,
-                )
+                );
+                if let WorkerExit::TransientFailure { ref reason, .. } = exit {
+                    eprintln!("pi: daemon worker attempt {attempt} failed: {reason}");
+                }
+                exit
             }
         }
     };
@@ -555,6 +575,7 @@ async fn run_foreground(
                 Err(DaemonError::AlreadyRunning { lock_path })
             }
             WorkerExit::InsecurePath { reason } => Err(DaemonError::InsecurePath(reason)),
+            WorkerExit::InvalidInput { reason } => Err(DaemonError::InvalidInput(reason)),
             WorkerExit::TransientFailure { reason, .. } => {
                 Err(DaemonError::TransientStorage(reason))
             }

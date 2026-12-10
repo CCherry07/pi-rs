@@ -57,7 +57,7 @@ pub use permissions::{
 pub use store::{DaemonStore, SCHEMA_VERSION};
 pub use supervisor::{
     DEFAULT_HEALTHY_RESET_WINDOW, EXIT_ALREADY_RUNNING, EXIT_FATAL_STORAGE, EXIT_INSECURE_PATH,
-    SupervisorOptions, WorkerExit, exit_code_for_daemon_error, run_supervisor,
+    EXIT_INVALID_INPUT, SupervisorOptions, WorkerExit, exit_code_for_daemon_error, run_supervisor,
     run_supervisor_with_options,
 };
 pub use timers::{

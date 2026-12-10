@@ -832,3 +832,48 @@ async fn cli_attach_takeover_releases_daemon_lease_and_resumes_in_isolated_workt
     assert!(stop_out.status.success());
     cleanup.pid = None;
 }
+
+#[tokio::test]
+async fn daemon_start_fails_fast_and_surfaces_log_on_invalid_startup_config() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo_dir = temp.path().join("repo");
+    let agent_dir = temp.path().join("agent");
+    fs::create_dir_all(&repo_dir).unwrap();
+    fs::create_dir_all(&agent_dir).unwrap();
+
+    let started = Instant::now();
+    let out = run_pi_cli(
+        &repo_dir,
+        &agent_dir,
+        &[
+            "daemon",
+            "start",
+            "--webhook-addr",
+            "0.0.0.0:8787",
+            "--webhook-secret",
+            "dev-secret",
+        ],
+    );
+    let elapsed = started.elapsed();
+
+    assert!(
+        !out.status.success(),
+        "non-loopback webhook bind must fail daemon start"
+    );
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "deterministic startup InvalidInput must fail fast instead of hitting 10s readiness timeout (took {:?})",
+        elapsed
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("must be a loopback IP"),
+        "stderr must surface the concrete startup error rather than a generic timeout: {stderr}"
+    );
+    let log_contents = fs::read_to_string(agent_dir.join("daemon").join("daemon.log"))
+        .expect("daemon.log must exist");
+    assert!(
+        log_contents.contains("must be a loopback IP"),
+        "daemon.log must contain the startup error reason, got: {log_contents:?}"
+    );
+}
