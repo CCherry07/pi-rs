@@ -82,6 +82,73 @@ CREATE INDEX IF NOT EXISTS idx_inbox_ready_queue
 
 CREATE INDEX IF NOT EXISTS idx_inbox_coalesce_lookup
     ON inbox_events(thread_key, coalesce_key, status);
+
+CREATE TABLE IF NOT EXISTS outbox_items (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    delivery_id TEXT NOT NULL UNIQUE,
+    target_thread_key TEXT,
+    target_json TEXT,
+    level TEXT NOT NULL,
+    title TEXT,
+    body TEXT NOT NULL,
+    reply_to_message_id TEXT,
+    approval_id TEXT,
+    actions_json TEXT NOT NULL,
+    topic_key TEXT,
+    workspace TEXT,
+    status TEXT NOT NULL CHECK (
+        status IN (
+            'pending',
+            'held_for_quiet_hours',
+            'delivered',
+            'merged',
+            'local_retained',
+            'dead_letter'
+        )
+    ),
+    attempt_count INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at_ms INTEGER NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    delivered_at_ms INTEGER,
+    external_message_id TEXT,
+    last_error TEXT,
+    merged_into_delivery_id TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_outbox_dispatch_due
+    ON outbox_items(status, next_attempt_at_ms, seq);
+
+CREATE INDEX IF NOT EXISTS idx_outbox_quiet_merge
+    ON outbox_items(status, target_thread_key, workspace, seq);
+
+CREATE TABLE IF NOT EXISTS notification_log (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    delivery_id TEXT NOT NULL UNIQUE,
+    workspace TEXT,
+    topic_key TEXT,
+    level TEXT NOT NULL,
+    title TEXT,
+    summary TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_notification_log_workspace_time
+    ON notification_log(workspace, created_at_ms DESC, seq DESC);
+
+CREATE INDEX IF NOT EXISTS idx_notification_log_time
+    ON notification_log(created_at_ms DESC, seq DESC);
+
+CREATE TABLE IF NOT EXISTS task_checkpoints (
+    scope_key TEXT PRIMARY KEY,
+    workspace TEXT,
+    summary TEXT NOT NULL,
+    waiting_for TEXT,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_task_checkpoints_workspace
+    ON task_checkpoints(workspace, updated_at_ms DESC);
 ";
 
 #[derive(Debug)]

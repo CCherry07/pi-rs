@@ -3,12 +3,17 @@
 //! Domain-neutral single-owner Always-On daemon kernel (`pi-daemon`).
 //!
 //! Owns the `0700`/`0600` private state directory guard, bundled SQLite WAL state store,
-//! 6-digit owner pairing & oncall group registry, and durable event inbox.
+//! 6-digit owner pairing & oncall group registry, durable event inbox, durable outbox
+//! (Silent Runs, Quiet Hours, 48h anti-nag ledger), host outbox/thread tools, and the
+//! built-in loopback `local-webhook` reference channel.
 
 pub mod fs_guard;
 pub mod inbox;
+pub mod outbox;
 pub mod pairing;
 pub mod store;
+pub mod tools;
+pub mod webhook_channel;
 
 use std::path::PathBuf;
 
@@ -16,8 +21,21 @@ pub use fs_guard::PrivateDaemonDir;
 pub use inbox::{
     AdmitOutcome, DEDUPE_TTL_MS, DEFAULT_ALERT_COALESCE_WINDOW_MS, DurableInbox, InboxClaim,
 };
+pub use outbox::{
+    DispatchReport, DurableOutbox, FinalizeRunOutcome, MAX_RECENT_NOTIFICATIONS_PROMPT_BYTES,
+    NOTIFICATION_LEDGER_WINDOW_MS, OutboxDispatcher, OutboxEnqueueRequest, OutboxRecord,
+    OutboxRetryPolicy, OutboxStatus, OutboxTarget, QuietHoursConfig, RunOutboxContext,
+    TaskCheckpoint,
+};
 pub use pairing::{AccessProfile, MAX_PAIRING_CODE_ATTEMPTS, PAIRING_CODE_TTL_MS, PairingService};
 pub use store::{DaemonStore, SCHEMA_VERSION};
+pub use tools::{
+    CHANNEL_THREAD_CONTEXT_TOOL_NAME, ChannelThreadContextTool, OUTBOX_SEND_TOOL_NAME,
+    OutboxAttachmentRef, OutboxSendTool, channel_thread_context_tool, outbox_send_tool,
+};
+pub use webhook_channel::{
+    LOCAL_WEBHOOK_CHANNEL_ID, LocalWebhookChannelPlugin, LocalWebhookOptions, WebhookInboundRequest,
+};
 
 /// Errors produced by `pi-daemon` filesystem guards, SQLite persistence, pairing, and queues.
 #[derive(Debug, thiserror::Error)]
