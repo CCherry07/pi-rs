@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use pi::provider::process_env_lookup;
+use pi::provider::{CredentialRepository, CredentialStore, process_env_lookup};
 use pi::providers::catalog::{BuiltinProviderSet, ProviderCatalogConfig};
 use pi::runtime::{DiagnosticKind, ResourceDiagnostic};
 use pi::session::{
@@ -15,7 +15,7 @@ use pi::session::{
 use pi_plugin_mcp::{McpClientAuth, McpOAuthCredentialStore};
 use pi_plugin_mcp_session::{
     McpSessionCache, McpToolSelectionBinding, PreparedMcpSessionGeneration, build_mcp_client_auth,
-    filtered_restored_mcp_selection, supervise_mcp_library,
+    filtered_restored_mcp_selection, programmatic_mcp_client_auth, supervise_mcp_library,
 };
 use pi_plugin_openai::CodexCredentials;
 use pi_plugin_workspace::{
@@ -162,6 +162,17 @@ pub(crate) async fn prepare_coding_mcp(
     let (selected, candidates) =
         filtered_restored_mcp_selection(input.restored_configuration, input.generation_overlay);
 
+    let credentials: Arc<dyn CredentialRepository> = if input.shared_oncall_only {
+        CredentialStore::new().into_repository()
+    } else {
+        FileCredentialRepository::new(&input.config.agent_dir)
+    };
+    let effective_client_auth = if input.shared_oncall_only {
+        programmatic_mcp_client_auth(Arc::clone(&credentials))
+    } else {
+        input.client_auth.clone()
+    };
+
     let mut library = pi_plugin_mcp::McpLibrary::new(
         &input.config.agent_dir,
         Some(&input.config.cwd),
@@ -172,20 +183,22 @@ pub(crate) async fn prepare_coding_mcp(
     .with_configured_servers(input.config.load_mcp_config)
     .with_shared_oncall_only(input.shared_oncall_only)
     .with_management_registration(register_mcp_management)
-    .with_client_auth(input.client_auth.clone())
+    .with_client_auth(effective_client_auth)
     .with_preserved_tool_selection(selected)
     .with_tool_selection_candidates(candidates)
     .with_tool_selection_reader(selection_binding.reader())
     .with_extension_servers(input.extension_servers)
     .map_err(SessionError::Runtime)?;
 
-    if let Some(host) = input.oauth_host {
+    if !input.shared_oncall_only
+        && let Some(host) = input.oauth_host
+    {
         library = library.with_oauth_host(host.clone());
     }
 
     supervise_mcp_library(
         library,
-        FileCredentialRepository::new(&input.config.agent_dir),
+        credentials,
         input.runtime_scope,
         selection_binding,
         input.session_cache,

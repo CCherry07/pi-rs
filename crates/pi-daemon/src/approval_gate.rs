@@ -1370,16 +1370,35 @@ impl ApprovalGatePlugin {
             return plugin_profile;
         }
 
-        if let Some(profile) = env_profile {
-            return profile.clone();
-        }
-        if self.has_shared_access_profile {
-            return plugin_profile;
-        }
-        if let Some(ctx) = run_ctx {
-            return ctx.access_profile().clone();
-        }
-        plugin_profile
+        let any_background_wake = run_ctx
+            .is_some_and(|ctx| ctx.access_profile().is_background_wake())
+            || env_profile.is_some_and(AccessProfile::is_background_wake)
+            || plugin_profile.is_background_wake();
+
+        let resolved = if let Some(profile) = env_profile {
+            profile.clone()
+        } else if self.has_shared_access_profile {
+            plugin_profile
+        } else if let Some(ctx) = run_ctx {
+            ctx.access_profile().clone()
+        } else {
+            plugin_profile
+        };
+        resolved.with_background_wake(any_background_wake)
+    }
+
+    fn effective_policy(&self, context: &AgentPluginContext) -> UnattendedPolicy {
+        let Ok(infos) = context.session.tool_infos() else {
+            return self.policy.clone();
+        };
+        let discovered_readonly_mcp = infos.into_iter().filter_map(|info| {
+            (info.discovery.origin == pi_plugin::ToolOrigin::Mcp
+                && info.spec.execution_mode == pi_core::ToolExecutionMode::Parallel)
+                .then_some(info.spec.name)
+        });
+        self.policy
+            .clone()
+            .with_readonly_tools(discovered_readonly_mcp)
     }
 
     fn resolve_now_ms(&self, run_ctx: Option<&RunOutboxContext>) -> i64 {
@@ -1482,10 +1501,8 @@ impl Plugin for ApprovalGatePlugin {
             }
         };
 
-        match self
-            .policy
-            .evaluate(&profile, &event.tool_call.name, &parsed_args)
-        {
+        let policy = self.effective_policy(&context);
+        match policy.evaluate(&profile, &event.tool_call.name, &parsed_args) {
             PolicyDecision::Allow => Ok(ToolCallPatch::default()),
             PolicyDecision::Deny { reason } => {
                 let terminate = self.is_run_deferred(context.run_id());
@@ -1646,13 +1663,14 @@ impl Plugin for ApprovalGatePlugin {
             .or(self.default_workspace.as_deref())
             .map(str::to_owned);
 
+        let policy = self.effective_policy(&context);
         let mut needed_grants: HashMap<(String, String), usize> = HashMap::new();
         for sibling in remaining_siblings {
             let Ok(sibling_args) = serde_json::from_str::<Value>(sibling.arguments.get()) else {
                 continue;
             };
             let PolicyDecision::DeferForApproval { summary } =
-                self.policy.evaluate(&profile, &sibling.name, &sibling_args)
+                policy.evaluate(&profile, &sibling.name, &sibling_args)
             else {
                 continue;
             };
@@ -2593,10 +2611,12 @@ mod tests {
         let owner_home = AccessProfile::Owner {
             in_isolated_worktree: false,
             allowlisted_build_commands: vec!["cargo test -p pi-daemon".to_owned()],
+            is_background_wake: false,
         };
         let owner_worktree = AccessProfile::Owner {
             in_isolated_worktree: true,
             allowlisted_build_commands: vec!["cargo test -p pi-daemon".to_owned()],
+            is_background_wake: false,
         };
 
         assert_eq!(
@@ -2652,14 +2672,23 @@ mod tests {
             ),
             PolicyDecision::Allow
         );
+        assert_eq!(
+            policy.evaluate(
+                &owner_home,
+                "schedule",
+                &json!({ "action": "create", "cron": "*/5 * * * *" })
+            ),
+            PolicyDecision::Allow
+        );
+        let owner_bg = owner_home.clone().with_background_wake(true);
         assert!(
             policy
                 .evaluate(
-                    &owner_home,
+                    &owner_bg,
                     "schedule",
                     &json!({ "action": "create", "cron": "*/5 * * * *" })
                 )
-                .is_defer()
+                .is_deny()
         );
 
         // 4. Evaluate GuestOncall: read-only allowed, everything mutating/shell/personal hard-denied
@@ -2954,6 +2983,7 @@ mod tests {
         let shared_profile = Arc::new(RwLock::new(AccessProfile::Owner {
             in_isolated_worktree: false,
             allowlisted_build_commands: Vec::new(),
+            is_background_wake: false,
         }));
 
         let provider = Arc::new(ScriptedProvider::new(
@@ -3140,6 +3170,7 @@ mod tests {
         *shared_profile.write().unwrap() = AccessProfile::Owner {
             in_isolated_worktree: true,
             allowlisted_build_commands: Vec::new(),
+            is_background_wake: false,
         };
         clock_ms.store(12_000, Ordering::SeqCst);
         session_a
@@ -3191,6 +3222,7 @@ mod tests {
                 .with_extension(AccessProfile::Owner {
                     in_isolated_worktree: true,
                     allowlisted_build_commands: Vec::new(),
+                    is_background_wake: false,
                 }),
         ));
         let manager_1 = MultiSessionManager::new(TestSessionFactory {
@@ -3271,6 +3303,7 @@ mod tests {
         let shared_owner = Arc::new(RwLock::new(AccessProfile::Owner {
             in_isolated_worktree: false,
             allowlisted_build_commands: Vec::new(),
+            is_background_wake: false,
         }));
         let gate_shared_plus_ctx = ApprovalGatePlugin::new(approvals.clone())
             .with_shared_access_profile(Arc::clone(&shared_owner))
@@ -3280,6 +3313,7 @@ mod tests {
         *shared_owner.write().unwrap() = AccessProfile::Owner {
             in_isolated_worktree: true,
             allowlisted_build_commands: Vec::new(),
+            is_background_wake: false,
         };
         let provider_3 = Arc::new(ScriptedProvider::new(
             ProviderId::new("scripted"),

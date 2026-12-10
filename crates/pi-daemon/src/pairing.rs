@@ -27,6 +27,8 @@ pub enum AccessProfile {
         in_isolated_worktree: bool,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         allowlisted_build_commands: Vec<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        is_background_wake: bool,
     },
     GuestOncall {
         workspace: String,
@@ -38,6 +40,15 @@ impl AccessProfile {
         Self::Owner {
             in_isolated_worktree: false,
             allowlisted_build_commands: Vec::new(),
+            is_background_wake: false,
+        }
+    }
+
+    pub fn owner_background() -> Self {
+        Self::Owner {
+            in_isolated_worktree: false,
+            allowlisted_build_commands: Vec::new(),
+            is_background_wake: true,
         }
     }
 
@@ -53,6 +64,30 @@ impl AccessProfile {
 
     pub fn is_guest_oncall(&self) -> bool {
         matches!(self, Self::GuestOncall { .. })
+    }
+
+    pub fn is_background_wake(&self) -> bool {
+        match self {
+            Self::Owner {
+                is_background_wake, ..
+            } => *is_background_wake,
+            Self::GuestOncall { .. } => false,
+        }
+    }
+
+    pub fn with_background_wake(self, is_background_wake: bool) -> Self {
+        match self {
+            Self::Owner {
+                in_isolated_worktree,
+                allowlisted_build_commands,
+                ..
+            } => Self::Owner {
+                in_isolated_worktree,
+                allowlisted_build_commands,
+                is_background_wake,
+            },
+            guest @ Self::GuestOncall { .. } => guest,
+        }
     }
 }
 

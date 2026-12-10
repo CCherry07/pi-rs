@@ -87,6 +87,7 @@ impl UnattendedPolicy {
             AccessProfile::Owner {
                 in_isolated_worktree,
                 allowlisted_build_commands,
+                is_background_wake,
             } => {
                 if is_owner_always_allowed_builtin(tool) || self.extra_readonly_tools.contains(tool)
                 {
@@ -96,6 +97,19 @@ impl UnattendedPolicy {
                 match tool {
                     "schedule" => match canonical_args.get("action").and_then(Value::as_str) {
                         Some("follow_up" | "list" | "history") => PolicyDecision::Allow,
+                        Some(action) if *is_background_wake => PolicyDecision::Deny {
+                            reason: format!(
+                                "Schedule action `{action}` is denied during background wakes (only `follow_up`, `list`, and `history` are permitted without direct human prompt)."
+                            ),
+                        },
+                        None if *is_background_wake => PolicyDecision::Deny {
+                            reason:
+                                "Schedule invocation without a read-only or `follow_up` action is denied during background wakes."
+                                    .to_owned(),
+                        },
+                        Some("create" | "pause" | "resume" | "remove" | "run_now") => {
+                            PolicyDecision::Allow
+                        }
                         Some(action) => PolicyDecision::DeferForApproval {
                             summary: format!(
                                 "Schedule action `{action}` modifies standing schedules and requires owner approval."
@@ -573,6 +587,7 @@ mod tests {
         let owner_worktree = AccessProfile::Owner {
             in_isolated_worktree: true,
             allowlisted_build_commands: vec!["cargo test".to_owned()],
+            is_background_wake: false,
         };
         assert!(
             policy
@@ -583,6 +598,61 @@ mod tests {
                 )
                 .is_defer(),
             "allowlisted build command evaluation must reject unquoted brace expansion"
+        );
+    }
+
+    #[test]
+    fn background_wake_denies_standing_schedule_mutation_while_direct_owner_allows_it() {
+        let policy = UnattendedPolicy::new();
+        let foreground_owner = AccessProfile::owner();
+        let background_owner = AccessProfile::owner_background();
+
+        for always_allowed in [
+            json!({ "action": "follow_up", "schedule": "in 5m", "prompt": "recheck CI" }),
+            json!({ "action": "list" }),
+            json!({ "action": "history" }),
+        ] {
+            assert_eq!(
+                policy.evaluate(&foreground_owner, "schedule", &always_allowed),
+                PolicyDecision::Allow
+            );
+            assert_eq!(
+                policy.evaluate(&background_owner, "schedule", &always_allowed),
+                PolicyDecision::Allow
+            );
+        }
+
+        for standing_mutation in [
+            json!({ "action": "create", "name": "cron", "schedule": "every 5m", "prompt": "check" }),
+            json!({ "action": "pause", "job_id": "job-1" }),
+            json!({ "action": "resume", "job_id": "job-1" }),
+            json!({ "action": "remove", "job_id": "job-1" }),
+            json!({ "action": "run_now", "job_id": "job-1" }),
+        ] {
+            assert_eq!(
+                policy.evaluate(&foreground_owner, "schedule", &standing_mutation),
+                PolicyDecision::Allow,
+                "direct human Owner prompt should allow schedule action: {standing_mutation}"
+            );
+            assert!(
+                policy
+                    .evaluate(&background_owner, "schedule", &standing_mutation)
+                    .is_deny(),
+                "background wake MUST hard-deny standing schedule mutation without deferral: {standing_mutation}"
+            );
+        }
+
+        assert!(
+            policy
+                .evaluate(&background_owner, "schedule", &json!({}))
+                .is_deny(),
+            "background wake schedule call with missing action must hard-deny"
+        );
+        assert!(
+            policy
+                .evaluate(&foreground_owner, "schedule", &json!({}))
+                .is_defer(),
+            "foreground Owner schedule call with missing action must fail closed via deferral"
         );
     }
 }

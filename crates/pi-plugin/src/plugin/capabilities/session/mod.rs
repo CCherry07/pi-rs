@@ -147,6 +147,10 @@ macro_rules! impl_session_context {
                 self.handle.access()?.all_tools()
             }
 
+            pub fn tool_infos(&self) -> PluginContextResult<Vec<crate::ToolInfo>> {
+                self.handle.access()?.all_tool_infos()
+            }
+
             pub fn commands(&self) -> PluginContextResult<Vec<CommandSpec>> {
                 self.handle.access()?.commands()
             }

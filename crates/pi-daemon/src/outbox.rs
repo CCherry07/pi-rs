@@ -484,12 +484,16 @@ impl RunOutboxContext {
             | InboundKind::TimerWake { .. }
             | InboundKind::Control { .. } => OutboxTarget::DefaultOwner,
         };
+        let is_background_wake = matches!(
+            envelope.kind,
+            InboundKind::Alert { .. } | InboundKind::TimerWake { .. }
+        );
         Self {
             run_id: Uuid::now_v7().to_string(),
             reply_policy,
             target,
             source_thread: Some(envelope.thread.clone()),
-            access_profile: AccessProfile::owner(),
+            access_profile: AccessProfile::owner().with_background_wake(is_background_wake),
             workspace: envelope.kind.workspace_hint().map(str::to_owned),
             reply_to_message_id: envelope.external_message_id.clone(),
             now_ms_override: None,
@@ -522,6 +526,14 @@ impl RunOutboxContext {
             .rev()
             .find_map(|env| env.external_message_id.clone());
 
+        let is_background_wake = !claim.envelopes.is_empty()
+            && claim.envelopes.iter().all(|env| {
+                matches!(
+                    env.kind,
+                    InboundKind::TimerWake { .. } | InboundKind::Alert { .. }
+                )
+            });
+
         Self {
             run_id: claim.claim_id.clone(),
             reply_policy: if conversational {
@@ -535,7 +547,10 @@ impl RunOutboxContext {
                 OutboxTarget::DefaultOwner
             },
             source_thread: Some(claim.thread.clone()),
-            access_profile: claim.access_profile.clone(),
+            access_profile: claim
+                .access_profile
+                .clone()
+                .with_background_wake(is_background_wake),
             workspace,
             reply_to_message_id,
             now_ms_override: None,

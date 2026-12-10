@@ -866,6 +866,7 @@ struct CachedDaemonSession {
     state: Arc<DaemonSessionState>,
     jsonl_path: PathBuf,
     is_guest_oncall: bool,
+    use_subagent_origin: bool,
     last_target: OutboxTarget,
     last_active_at: Instant,
     diagnostics_reported: Arc<AtomicBool>,
@@ -1453,6 +1454,7 @@ impl CodingDaemonSessionRunner {
             )
             .await?;
 
+        cached.state.set_background_wake(use_subagent_origin);
         cached
             .state
             .set_run_context(Some(run_ctx.clone()), chain_depth);
@@ -1621,15 +1623,31 @@ impl CodingDaemonSessionRunner {
         chain_depth: u32,
         use_subagent_origin: bool,
     ) -> Result<CachedDaemonSession, DaemonError> {
-        if let Some(mut existing) = self
-            .cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(thread)
-            .cloned()
-        {
-            existing.last_active_at = Instant::now();
-            return Ok(existing);
+        let stale_origin_entry = {
+            let mut guard = self
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(existing) = guard.get_mut(thread) {
+                if existing.use_subagent_origin == use_subagent_origin {
+                    existing.last_active_at = Instant::now();
+                    return Ok(existing.clone());
+                }
+                guard.remove(thread)
+            } else {
+                None
+            }
+        };
+        let inherited_diagnostics_reported = stale_origin_entry
+            .as_ref()
+            .map(|entry| Arc::clone(&entry.diagnostics_reported));
+        if let Some(evicted) = stale_origin_entry {
+            let manager = if evicted.is_guest_oncall {
+                &self.guest_manager
+            } else {
+                &self.owner_manager
+            };
+            let _ = manager.close_session(&evicted.session).await;
         }
 
         let is_guest_oncall = access_profile.is_guest_oncall();
@@ -1661,6 +1679,7 @@ impl CodingDaemonSessionRunner {
             AccessProfile::Owner {
                 in_isolated_worktree,
                 allowlisted_build_commands,
+                ..
             } => {
                 let merged_allowlist = merge_allowlisted_commands(
                     &self.base_allowlisted_build_commands,
@@ -1680,6 +1699,7 @@ impl CodingDaemonSessionRunner {
                     AccessProfile::Owner {
                         in_isolated_worktree: *in_isolated_worktree,
                         allowlisted_build_commands: merged_allowlist,
+                        is_background_wake: use_subagent_origin,
                     },
                     None,
                 )
@@ -1756,9 +1776,11 @@ impl CodingDaemonSessionRunner {
             state,
             jsonl_path,
             is_guest_oncall,
+            use_subagent_origin,
             last_target: run_ctx.target().clone(),
             last_active_at: Instant::now(),
-            diagnostics_reported: Arc::new(AtomicBool::new(false)),
+            diagnostics_reported: inherited_diagnostics_reported
+                .unwrap_or_else(|| Arc::new(AtomicBool::new(false))),
         };
         let mut guard = self
             .cache
@@ -2056,7 +2078,7 @@ fn build_manager(
     if let Some(host) = js_plugin_host {
         factory = factory.with_js_plugin_host(host);
     }
-    if let Some(oauth) = mcp_oauth_host {
+    if !guest_oncall_sandbox && let Some(oauth) = mcp_oauth_host {
         factory = factory.with_mcp_oauth_host(oauth);
     }
     MultiSessionManager::new(factory)

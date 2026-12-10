@@ -8,7 +8,7 @@ import { PiNodeHost } from "../src/index.js";
 import type { NativeBinding } from "../src/host/native-binding.js";
 import { ExtensionHost } from "../src/runtime/extension-host.js";
 
-test("forwards daemon, attach, approve, and reject directly to native binary without booting ExtensionHost", async () => {
+test("forwards daemon, approve, and reject directly to native binary without booting ExtensionHost", async () => {
   if (process.platform === "win32") return;
 
   const dir = mkdtempSync(join(tmpdir(), "pi-node-daemon-forward-"));
@@ -26,7 +26,6 @@ test("forwards daemon, attach, approve, and reject directly to native binary wit
   try {
     for (const args of [
       ["daemon", "status", "--json"],
-      ["--agent-dir", "/tmp/pi-agent", "attach", "sess-1"],
       ["approve", "appr-123"],
       ["reject", "appr-456", "--reason", "not now"],
     ]) {
@@ -99,7 +98,7 @@ test("falls back to NAPI runPi without initializing ExtensionHost when no standa
   }
 });
 
-test("keeps ExtensionHost available for in-process attach --takeover resume", async () => {
+test("runs bare and --takeover attach via NAPI runPi with lazy ExtensionHost ready for Ctrl-T takeover", async () => {
   if (process.platform === "win32") return;
 
   const dir = mkdtempSync(join(tmpdir(), "pi-node-attach-takeover-"));
@@ -110,20 +109,45 @@ test("keeps ExtensionHost available for in-process attach --takeover resume", as
   const prevBin = process.env.PI_RS_NATIVE_BIN;
   process.env.PI_RS_NATIVE_BIN = fakeBin;
   try {
-    let seenArgs: string[] = [];
-    const mockBinding: NativeBinding = {
-      runPi: async (args) => {
-        seenArgs = args;
-        return 0;
-      },
-    };
-    const host = new PiNodeHost({
-      arguments: ["attach", "sess-1", "--takeover"],
-      nativeBinding: mockBinding,
-    });
-    const code = await host.runWithExitCode();
-    assert.equal(code, 0);
-    assert.deepEqual(seenArgs, ["attach", "sess-1", "--takeover"]);
+    for (const args of [
+      ["--agent-dir", "/tmp/pi-agent", "attach", "sess-1"],
+      ["attach", "sess-1", "--takeover"],
+    ]) {
+      let seenArgs: string[] = [];
+      let capturedCallback: Parameters<NativeBinding["runPi"]>[1] | undefined;
+      let lazyHostBeforeTakeover: unknown;
+      const mockBinding: NativeBinding = {
+        runPi: async (runArgs, callback) => {
+          seenArgs = runArgs;
+          capturedCallback = callback;
+          lazyHostBeforeTakeover = (
+            host as unknown as { _extensionHost?: ExtensionHost }
+          )._extensionHost;
+          return 0;
+        },
+      };
+      const host = new PiNodeHost({
+        arguments: args,
+        nativeBinding: mockBinding,
+      });
+      const code = await host.runWithExitCode();
+      assert.equal(code, 0);
+      assert.deepEqual(seenArgs, args);
+      assert.equal(
+        lazyHostBeforeTakeover,
+        undefined,
+        `ExtensionHost must remain uninitialized during attach until takeover dispatches (${args.join(" ")})`,
+      );
+      assert.equal(typeof capturedCallback, "function");
+
+      // Simulate Ctrl-T / --takeover invoking the JS callback and verify lazy ExtensionHost boots on demand.
+      await assert.rejects(() => capturedCallback!("__unknown_op_probe__"));
+      assert.ok(
+        (host as unknown as { _extensionHost?: ExtensionHost })._extensionHost instanceof
+          ExtensionHost,
+        "ExtensionHost should lazily instantiate when Ctrl-T local takeover dispatches an operation",
+      );
+    }
   } finally {
     if (prevBin === undefined) delete process.env.PI_RS_NATIVE_BIN;
     else process.env.PI_RS_NATIVE_BIN = prevBin;

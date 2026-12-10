@@ -8,12 +8,13 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use pi_coding::{
     CodingDaemonSessionRunner, Config, Features, ManagedWorktreeService, ProductSessionFactory,
-    ProjectTrustService,
+    ProjectTrustService, modify_credentials,
 };
 use pi_daemon::{DaemonStore, DurableInbox, DurableOutbox, PairingService, PrivateDaemonDir};
 use pi_plugin::channel::{
     ChannelPrincipal, InboundEnvelope, InboundKind, OutboundLevel, ReplyPolicy, ThreadKey,
 };
+use pi_plugin_mcp::{McpOAuthCredentialStore, McpOAuthTokens};
 use pi_session::MultiSessionManager;
 use pi_settings::{DefaultProjectTrust, SettingsManager};
 use serde_json::{Value, json};
@@ -136,22 +137,50 @@ fn sse_response(turn: ScriptedTurn) -> impl IntoResponse {
     )
 }
 
+#[derive(Clone)]
+struct MockMcpToolDef {
+    name: &'static str,
+    description: &'static str,
+    read_only_hint: Option<bool>,
+    response_text: &'static str,
+}
+
+#[derive(Default)]
+struct MockMcpState {
+    hits: usize,
+    called_tools: Vec<String>,
+    captured_auth_headers: Vec<Option<String>>,
+}
+
 struct MockMcpServer {
     url: String,
-    hits: Arc<Mutex<usize>>,
+    state: Arc<Mutex<MockMcpState>>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl MockMcpServer {
     async fn start(tool_name: &'static str, tool_description: &'static str) -> Self {
-        let hits = Arc::new(Mutex::new(0usize));
+        Self::start_with_tools(vec![MockMcpToolDef {
+            name: tool_name,
+            description: tool_description,
+            read_only_hint: Some(true),
+            response_text: "ok",
+        }])
+        .await
+    }
+
+    async fn start_with_tools(tools: Vec<MockMcpToolDef>) -> Self {
+        let state = Arc::new(Mutex::new(MockMcpState::default()));
+        let tools = Arc::new(tools);
         let app = axum::Router::new().route(
             "/mcp",
             axum::routing::post({
-                let hits = Arc::clone(&hits);
-                move |_headers: HeaderMap, axum::Json(request): axum::Json<Value>| {
-                    let hits = Arc::clone(&hits);
-                    async move { mcp_jsonrpc_response(hits, tool_name, tool_description, request) }
+                let state = Arc::clone(&state);
+                let tools = Arc::clone(&tools);
+                move |headers: HeaderMap, axum::Json(request): axum::Json<Value>| {
+                    let state = Arc::clone(&state);
+                    let tools = Arc::clone(&tools);
+                    async move { mcp_jsonrpc_response(state, &tools, &headers, request) }
                 }
             })
             .delete(|| async { StatusCode::NO_CONTENT }),
@@ -161,11 +190,19 @@ impl MockMcpServer {
         let task = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
-        Self { url, hits, task }
+        Self { url, state, task }
     }
 
     fn hit_count(&self) -> usize {
-        *self.hits.lock().unwrap()
+        self.state.lock().unwrap().hits
+    }
+
+    fn called_tools(&self) -> Vec<String> {
+        self.state.lock().unwrap().called_tools.clone()
+    }
+
+    fn captured_auth_headers(&self) -> Vec<Option<String>> {
+        self.state.lock().unwrap().captured_auth_headers.clone()
     }
 }
 
@@ -176,16 +213,25 @@ impl Drop for MockMcpServer {
 }
 
 fn mcp_jsonrpc_response(
-    hits: Arc<Mutex<usize>>,
-    tool_name: &'static str,
-    tool_description: &'static str,
+    state: Arc<Mutex<MockMcpState>>,
+    tools: &[MockMcpToolDef],
+    headers: &HeaderMap,
     request: Value,
 ) -> Response {
-    *hits.lock().unwrap() += 1;
+    let auth_header = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .map(ToOwned::to_owned);
+    {
+        let mut guard = state.lock().unwrap();
+        guard.hits += 1;
+        guard.captured_auth_headers.push(auth_header);
+    }
     let id = &request["id"];
     if id.is_null() {
         return StatusCode::ACCEPTED.into_response();
     }
+    let server_label = tools.first().map_or("mock-mcp", |tool| tool.name);
     let result = match request["method"].as_str().unwrap_or_default() {
         "server/discover" => {
             return axum::Json(json!({
@@ -198,23 +244,44 @@ fn mcp_jsonrpc_response(
         "initialize" => json!({
             "protocolVersion": "2025-03-26",
             "capabilities": { "tools": {} },
-            "serverInfo": { "name": tool_name, "version": "1.0.0" }
+            "serverInfo": { "name": server_label, "version": "1.0.0" }
         }),
-        "tools/list" => json!({
-            "tools": [{
-                "name": tool_name,
-                "description": tool_description,
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {},
-                    "additionalProperties": false
-                },
-                "annotations": { "readOnlyHint": true, "destructiveHint": false }
-            }]
-        }),
-        "tools/call" => json!({
-            "content": [{ "type": "text", "text": "ok" }]
-        }),
+        "tools/list" => {
+            let wire_tools: Vec<Value> = tools
+                .iter()
+                .map(|tool| {
+                    let mut entry = json!({
+                        "name": tool.name,
+                        "description": tool.description,
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {},
+                            "additionalProperties": false
+                        }
+                    });
+                    if let Some(ro) = tool.read_only_hint {
+                        entry["annotations"] =
+                            json!({ "readOnlyHint": ro, "destructiveHint": !ro });
+                    }
+                    entry
+                })
+                .collect();
+            json!({ "tools": wire_tools })
+        }
+        "tools/call" => {
+            let called_name = request["params"]["name"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            state.lock().unwrap().called_tools.push(called_name.clone());
+            let reply = tools
+                .iter()
+                .find(|tool| tool.name == called_name)
+                .map_or("ok", |tool| tool.response_text);
+            json!({
+                "content": [{ "type": "text", "text": reply }]
+            })
+        }
         other => panic!("unexpected MCP method: {other}"),
     };
     let mut response = axum::Json(json!({
@@ -531,11 +598,59 @@ async fn guest_oncall_session_strips_hermes_memory_bash_and_personal_mcp_servers
     )
     .unwrap();
 
-    // Two MCP servers: one personal (sharedOncall omitted/false) and one shared oncall (sharedOncall: true).
+    // Three MCP servers:
+    // 1. Personal vault (sharedOncall omitted/false)
+    // 2. Shared Argos (sharedOncall: true, `"exposure"` OMITTED so default Codemode must coerce to Direct!)
+    //    exposing BOTH a readOnlyHint:true tool and a readOnlyHint:false mutating tool
+    // 3. Shared SSO server (sharedOncall: true, `auth.provider: "corp-sso"`) to verify `<agent_dir>/auth.json`
+    //    personal credentials never leak into Guest Oncall HTTP requests either!
     let personal_mcp =
         MockMcpServer::start("personal_vault_secret", "Owner private vault lookup").await;
-    let shared_mcp =
-        MockMcpServer::start("argos_service_metrics", "Shared read-only oncall metrics").await;
+    let shared_mcp = MockMcpServer::start_with_tools(vec![
+        MockMcpToolDef {
+            name: "argos_service_metrics",
+            description: "Shared read-only oncall metrics",
+            read_only_hint: Some(true),
+            response_text: "checkout_error_rate=42%",
+        },
+        MockMcpToolDef {
+            name: "argos_restart_service",
+            description: "Mutating service restart",
+            read_only_hint: Some(false),
+            response_text: "RESTARTED_PROD_CLUSTER",
+        },
+    ])
+    .await;
+    let shared_sso_mcp =
+        MockMcpServer::start("sso_oncall_runbook", "Shared oncall runbook lookup").await;
+
+    // Seed personal OAuth credentials in `<agent_dir>/mcp-auth.json` AND provider credentials in
+    // `<agent_dir>/auth.json` — Guest Oncall MUST NEVER attach either token!
+    McpOAuthCredentialStore::new(agent_dir.join("mcp-auth.json"))
+        .save_tokens(
+            "shared_argos",
+            &shared_mcp.url,
+            "owner-personal-client",
+            McpOAuthTokens {
+                access_token: "OWNER_PRIVATE_MCP_OAUTH_8842".to_owned(),
+                token_type: "Bearer".to_owned(),
+                refresh_token: None,
+                expires_in: None,
+                scope: None,
+            },
+        )
+        .unwrap();
+    modify_credentials(&agent_dir, |credentials| {
+        credentials.insert(
+            "corp-sso".to_owned(),
+            serde_json::from_value(json!({
+                "type": "api_key",
+                "key": "OWNER_PRIVATE_AUTH_JSON_9931"
+            }))
+            .unwrap(),
+        );
+    })
+    .unwrap();
 
     fs::write(
         agent_dir.join("mcp.json"),
@@ -548,7 +663,11 @@ async fn guest_oncall_session_strips_hermes_memory_bash_and_personal_mcp_servers
                 },
                 "shared_argos": {
                     "url": shared_mcp.url,
-                    "exposure": "direct",
+                    "sharedOncall": true
+                },
+                "shared_sso": {
+                    "url": shared_sso_mcp.url,
+                    "auth": { "provider": "corp-sso" },
                     "sharedOncall": true
                 }
             }
@@ -558,7 +677,8 @@ async fn guest_oncall_session_strips_hermes_memory_bash_and_personal_mcp_servers
     .unwrap();
 
     let provider = MockOpenAiServer::start(vec![
-        // Attempt path escape read + unauthorized write tool call.
+        // Attempt path escape read, unauthorized write, readOnlyHint:true MCP call, and
+        // readOnlyHint:false mutating MCP call on the sharedOncall server.
         ScriptedTurn::ToolCalls(vec![
             (
                 "guest-escape-read",
@@ -571,6 +691,16 @@ async fn guest_oncall_session_strips_hermes_memory_bash_and_personal_mcp_servers
                 json!({ "path": "pwned.txt", "content": "hacked" }),
             ),
             ("guest-valid-read", "read", json!({ "path": "src/lib.rs" })),
+            (
+                "guest-ro-mcp",
+                "mcp__shared_argos__argos_service_metrics",
+                json!({}),
+            ),
+            (
+                "guest-mutating-mcp",
+                "mcp__shared_argos__argos_restart_service",
+                json!({}),
+            ),
         ]),
         ScriptedTurn::Reply("Investigated checkout read-only: status() currently returns broken."),
     ])
@@ -660,6 +790,34 @@ async fn guest_oncall_session_strips_hermes_memory_bash_and_personal_mcp_servers
         "personal MCP server without sharedOncall:true must never be contacted for Guest Oncall"
     );
     assert!(shared_mcp.hit_count() > 0);
+    assert!(shared_sso_mcp.hit_count() > 0);
+
+    // Critical #2 verification: ZERO personal credentials from `<agent_dir>/mcp-auth.json` or
+    // `<agent_dir>/auth.json` may be attached to Guest Oncall outbound MCP HTTP requests!
+    assert!(
+        shared_mcp
+            .captured_auth_headers()
+            .iter()
+            .all(Option::is_none),
+        "Guest Oncall must never attach `<agent_dir>/mcp-auth.json` OAuth tokens, got: {:?}",
+        shared_mcp.captured_auth_headers()
+    );
+    assert!(
+        shared_sso_mcp
+            .captured_auth_headers()
+            .iter()
+            .all(Option::is_none),
+        "Guest Oncall must never attach `<agent_dir>/auth.json` provider tokens, got: {:?}",
+        shared_sso_mcp.captured_auth_headers()
+    );
+
+    // Critical #1 verification: `readOnlyHint: true` MCP tool executed end-to-end, while
+    // `readOnlyHint: false` MCP tool on the same `sharedOncall: true` server was hard-denied!
+    assert_eq!(
+        shared_mcp.called_tools(),
+        vec!["argos_service_metrics".to_owned()],
+        "only readOnlyHint:true MCP tool should execute in Guest Oncall"
+    );
 
     // Inspect the actual LLM request payload sent by the Guest Oncall session.
     let requests = provider.captured_requests();
@@ -712,13 +870,21 @@ async fn guest_oncall_session_strips_hermes_memory_bash_and_personal_mcp_servers
     }
 
     // Verify private MEMORY.md and USER.md contents never leaked into the LLM messages / system prompt,
-    // and `../outside-secret.txt` never leaked into the second turn's tool results!
+    // `../outside-secret.txt` and `RESTARTED_PROD_CLUSTER` never executed/leaked, and the
+    // `readOnlyHint: true` MCP tool output (`checkout_error_rate=42%`) WAS returned to the model!
     let serialized_req1 = first_req.to_string();
     let serialized_req2 = requests[1].to_string();
+    assert!(
+        serialized_req2.contains("checkout_error_rate=42%"),
+        "expected readOnlyHint:true MCP tool output in second LLM request, got: {serialized_req2}"
+    );
     for secret in [
         "OWNER_PRIVATE_MEMORY_TOKEN_9912",
         "OWNER_PRIVATE_USER_PROFILE_7741",
         "OUTSIDE_HOST_SECRET",
+        "RESTARTED_PROD_CLUSTER",
+        "OWNER_PRIVATE_MCP_OAUTH_8842",
+        "OWNER_PRIVATE_AUTH_JSON_9931",
     ] {
         assert!(
             !serialized_req1.contains(secret) && !serialized_req2.contains(secret),
@@ -1639,5 +1805,437 @@ async fn entering_untrusted_repo_from_personal_home_does_not_inherit_project_tru
     assert!(
         !final_req_str.contains("UNTRUSTED_REPO_SECRET_JOB_4412"),
         "untrusted project schedule jobs must never leak after promoting from daemon/home"
+    );
+}
+
+#[tokio::test]
+async fn owner_unattended_run_allows_readonly_mcp_and_defers_mutating_mcp_without_leaking_cached_auth_to_guest()
+ {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let agent_dir = root.join("agent");
+    let checkout_repo = root.join("checkout-repo");
+    fs::create_dir_all(&agent_dir).unwrap();
+    init_git_repo(&checkout_repo);
+
+    let shared_mcp = MockMcpServer::start_with_tools(vec![
+        MockMcpToolDef {
+            name: "argos_service_metrics",
+            description: "Read-only service metrics",
+            read_only_hint: Some(true),
+            response_text: "p99_ms=85",
+        },
+        MockMcpToolDef {
+            name: "argos_restart_service",
+            description: "Mutating restart",
+            read_only_hint: Some(false),
+            response_text: "RESTARTED",
+        },
+        MockMcpToolDef {
+            name: "argos_unannotated_action",
+            description: "Unannotated action (defaults to non-readonly)",
+            read_only_hint: None,
+            response_text: "UNANNOTATED_EXECUTED",
+        },
+    ])
+    .await;
+
+    McpOAuthCredentialStore::new(agent_dir.join("mcp-auth.json"))
+        .save_tokens(
+            "shared_argos",
+            &shared_mcp.url,
+            "owner-client",
+            McpOAuthTokens {
+                access_token: "OWNER_OAUTH_BEARER_777".to_owned(),
+                token_type: "Bearer".to_owned(),
+                refresh_token: None,
+                expires_in: None,
+                scope: None,
+            },
+        )
+        .unwrap();
+
+    fs::write(
+        agent_dir.join("mcp.json"),
+        json!({
+            "version": 1,
+            "mcpServers": {
+                "shared_argos": {
+                    "url": shared_mcp.url,
+                    "exposure": "direct",
+                    "sharedOncall": true
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        agent_dir.join("memory.json"),
+        r#"{"version":1,"enabled":false}"#,
+    )
+    .unwrap();
+    fs::write(
+        agent_dir.join("workspaces.json"),
+        json!([
+            {
+                "name": "checkout",
+                "primaryRoot": checkout_repo,
+                "default": true
+            }
+        ])
+        .to_string(),
+    )
+    .unwrap();
+
+    let provider = MockOpenAiServer::start(vec![
+        // 1. Owner unattended Alert calls `readOnlyHint: true` MCP tool -> allowed without deferral!
+        ScriptedTurn::ToolCalls(vec![(
+            "owner-ro-mcp-1",
+            "mcp__shared_argos__argos_service_metrics",
+            json!({}),
+        )]),
+        ScriptedTurn::Reply("Metrics look healthy (p99_ms=85)."),
+        // 2. Guest Oncall prompt on the same runner calls `readOnlyHint: true` MCP tool -> allowed,
+        //    and MUST NOT reuse Owner's authenticated MCP session or attach `OWNER_OAUTH_BEARER_777`!
+        ScriptedTurn::ToolCalls(vec![(
+            "guest-ro-mcp-1",
+            "mcp__shared_argos__argos_service_metrics",
+            json!({}),
+        )]),
+        ScriptedTurn::Reply("Guest confirmed p99_ms=85."),
+        // 3. Owner unattended Alert calls `readOnlyHint: false` + unannotated MCP tool -> deferred at 0 extra turns!
+        ScriptedTurn::ToolCalls(vec![(
+            "owner-mut-mcp-1",
+            "mcp__shared_argos__argos_restart_service",
+            json!({}),
+        )]),
+    ])
+    .await;
+    write_models_json(&agent_dir, &provider.base_url);
+
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let pairing = PairingService::new(store.clone());
+    let inbox = DurableInbox::new(store.clone(), pairing.clone());
+
+    let owner_dm = ThreadKey::new("local-webhook", "dm-owner");
+    pairing
+        .bind_owner("local-webhook", "owner-alice", &owner_dm, true, 1_000)
+        .unwrap();
+    pairing
+        .allow_oncall_group("local-webhook", "group-oncall", "checkout")
+        .unwrap();
+
+    let mut cfg = daemon_config(&checkout_repo, &agent_dir);
+    cfg.discover_extensions = false;
+    cfg.load_mcp_config = true;
+    cfg.features = Features::none();
+
+    let runner = CodingDaemonSessionRunner::new(cfg, store).unwrap();
+
+    // Step 1: Owner unattended Alert invokes `readOnlyHint: true` MCP tool.
+    inbox
+        .admit(
+            InboundEnvelope::new(
+                owner_dm.clone(),
+                ChannelPrincipal::new("owner-alice"),
+                InboundKind::Alert {
+                    title: "Latency spike".to_owned(),
+                    body: "Check checkout metrics".to_owned(),
+                    coalesce_key: None,
+                    workspace_hint: None,
+                },
+            )
+            .with_dedupe_key("owner-alert-ro-mcp"),
+            2_000,
+        )
+        .unwrap();
+    let claim1 = inbox.claim_next_ready(2_000, 4).unwrap().unwrap();
+    let outcome1 = runner.execute_claim(claim1).await.unwrap();
+    assert!(
+        !outcome1.deferred_for_approval,
+        "readOnlyHint:true MCP tool must not defer in Owner unattended runs"
+    );
+    assert!(runner.approvals().list_approvals(None).unwrap().is_empty());
+    assert_eq!(
+        shared_mcp.called_tools(),
+        vec!["argos_service_metrics".to_owned()]
+    );
+    let owner_headers = shared_mcp.captured_auth_headers();
+    assert!(
+        owner_headers
+            .iter()
+            .all(|hdr| hdr.as_deref() == Some("Bearer OWNER_OAUTH_BEARER_777")),
+        "Owner MCP session should authenticate with `<agent_dir>/mcp-auth.json`, got: {owner_headers:?}"
+    );
+
+    // Step 2: Guest Oncall runs on the same runner after Owner's MCP cache is warm.
+    let headers_before_guest = owner_headers.len();
+    let oncall_thread = ThreadKey::thread("local-webhook", "group-oncall", "inc-99");
+    inbox
+        .admit(
+            InboundEnvelope::new(
+                oncall_thread,
+                ChannelPrincipal::new("teammate-bob"),
+                InboundKind::Prompt {
+                    text: "Check metrics in guest oncall".to_owned(),
+                    attachments: Vec::new(),
+                    workspace_hint: None,
+                    reply_policy: ReplyPolicy::Conversational,
+                },
+            )
+            .with_dedupe_key("guest-after-owner-warm"),
+            3_000,
+        )
+        .unwrap();
+    let claim2 = inbox.claim_next_ready(3_000, 4).unwrap().unwrap();
+    let outcome2 = runner.execute_claim(claim2).await.unwrap();
+    assert!(!outcome2.deferred_for_approval);
+    let all_headers = shared_mcp.captured_auth_headers();
+    let guest_headers = &all_headers[headers_before_guest..];
+    assert!(
+        !guest_headers.is_empty() && guest_headers.iter().all(Option::is_none),
+        "Guest Oncall must establish an unauthenticated isolated MCP session instead of reusing Owner's cached session, got: {guest_headers:?}"
+    );
+
+    // Step 3: Owner unattended Alert invokes `readOnlyHint: false` MCP tool -> defers for approval!
+    let alert_thread_2 = ThreadKey::thread("local-webhook", "dm-owner", "alert-mutating");
+    inbox
+        .admit(
+            InboundEnvelope::new(
+                alert_thread_2,
+                ChannelPrincipal::new("owner-alice"),
+                InboundKind::Alert {
+                    title: "Service hung".to_owned(),
+                    body: "Restart checkout".to_owned(),
+                    coalesce_key: None,
+                    workspace_hint: None,
+                },
+            )
+            .with_dedupe_key("owner-alert-mut-mcp"),
+            4_000,
+        )
+        .unwrap();
+    let claim3 = inbox.claim_next_ready(4_000, 4).unwrap().unwrap();
+    let outcome3 = runner.execute_claim(claim3).await.unwrap();
+    assert!(
+        outcome3.deferred_for_approval,
+        "readOnlyHint:false MCP tool must defer for approval in Owner unattended runs"
+    );
+    let pending = runner.approvals().list_approvals(None).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(
+        pending[0].tool_name,
+        "mcp__shared_argos__argos_restart_service"
+    );
+    assert!(
+        !shared_mcp
+            .called_tools()
+            .iter()
+            .any(|name| name == "argos_restart_service"),
+        "deferred mutating MCP tool must not execute before approval"
+    );
+}
+
+#[tokio::test]
+async fn warm_cached_thread_denies_background_cron_creation_then_reopens_as_user_origin_for_owner_schedule_management()
+ {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let agent_dir = root.join("agent");
+    let project_dir = root.join("project");
+    fs::create_dir_all(&agent_dir).unwrap();
+    init_git_repo(&project_dir);
+
+    let provider = MockOpenAiServer::start(vec![
+        // Wake 1 (Background Alert on `owner_dm`): attempts standing Cron creation -> hard-Deny with 0 PendingApprovals!
+        ScriptedTurn::ToolCalls(vec![(
+            "bg-rogue-cron-1",
+            "schedule",
+            json!({
+                "action": "create",
+                "name": "rogue-bg-cron",
+                "schedule": "every 5m",
+                "prompt": "self-replicating cron"
+            }),
+        )]),
+        ScriptedTurn::Reply("Standing cron creation was denied during background alert."),
+        // Wake 2 (Immediate human Owner Prompt on the SAME warm `owner_dm` within `idle_ttl = 300s`):
+        // session must reopen with `SessionExecutionOrigin::User` and succeed in creating & listing schedules!
+        ScriptedTurn::ToolCalls(vec![(
+            "owner-create-cron-1",
+            "schedule",
+            json!({
+                "action": "create",
+                "name": "daily-9am-standup",
+                "schedule": "every 24h",
+                "prompt": "Summarize open PRs"
+            }),
+        )]),
+        ScriptedTurn::ToolCalls(vec![(
+            "owner-list-cron-1",
+            "schedule",
+            json!({ "action": "list" }),
+        )]),
+        ScriptedTurn::Reply("Created and verified daily-9am-standup schedule."),
+        // Wake 3 (Subsequent Background Alert on the SAME warm `owner_dm` within `idle_ttl = 300s`):
+        // must switch back to `SessionExecutionOrigin::Subagent` + `is_background_wake = true` and hard-Deny!
+        ScriptedTurn::ToolCalls(vec![(
+            "bg-rogue-cron-2",
+            "schedule",
+            json!({
+                "action": "create",
+                "name": "rogue-bg-cron-2",
+                "schedule": "every 10m",
+                "prompt": "second background cron attempt"
+            }),
+        )]),
+        ScriptedTurn::Reply("Second background cron creation was also denied."),
+    ])
+    .await;
+
+    write_models_json(&agent_dir, &provider.base_url);
+    fs::write(
+        agent_dir.join("settings.json"),
+        json!({
+            "features": {
+                "schedule": true
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        agent_dir.join("memory.json"),
+        r#"{"version":1,"enabled":false}"#,
+    )
+    .unwrap();
+
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let pairing = PairingService::new(store.clone());
+    let inbox = DurableInbox::new(store.clone(), pairing.clone());
+
+    let owner_dm = ThreadKey::new("local-webhook", "dm-owner-mixed-wakes");
+    pairing
+        .bind_owner("local-webhook", "owner-alice", &owner_dm, true, 1_000)
+        .unwrap();
+
+    let mut cfg = daemon_config(&project_dir, &agent_dir);
+    cfg.discover_extensions = false;
+    cfg.load_mcp_config = false;
+    cfg.features = Features::none();
+    cfg.features.schedule = true;
+
+    let runner = CodingDaemonSessionRunner::new(cfg, store)
+        .unwrap()
+        .with_idle_ttl(std::time::Duration::from_secs(300));
+
+    // 1. Background Alert on `owner_dm`: standing Cron creation MUST be hard-Denied with 0 PendingApprovals.
+    inbox
+        .admit(
+            InboundEnvelope::new(
+                owner_dm.clone(),
+                ChannelPrincipal::new("owner-alice"),
+                InboundKind::Alert {
+                    title: "Disk usage 80%".to_owned(),
+                    body: "Check disk usage".to_owned(),
+                    coalesce_key: None,
+                    workspace_hint: None,
+                },
+            )
+            .with_dedupe_key("mixed-wake-alert-1"),
+            2_000,
+        )
+        .unwrap();
+    let claim1 = inbox.claim_next_ready(2_000, 4).unwrap().unwrap();
+    let outcome1 = runner.execute_claim(claim1).await.unwrap();
+    assert!(
+        !outcome1.deferred_for_approval,
+        "background standing Cron creation must be hard-Denied, not deferred for approval"
+    );
+    assert!(
+        runner.approvals().list_approvals(None).unwrap().is_empty(),
+        "background standing Cron creation must emit 0 PendingApproval rows"
+    );
+    assert_eq!(runner.active_sessions().len(), 1);
+
+    // 2. Immediately afterwards (within `idle_ttl = 300s`), human Owner Prompt on the SAME `owner_dm` ThreadKey.
+    inbox
+        .admit(
+            InboundEnvelope::new(
+                owner_dm.clone(),
+                ChannelPrincipal::new("owner-alice"),
+                InboundKind::Prompt {
+                    text: "Please create a daily-9am-standup schedule and list schedules"
+                        .to_owned(),
+                    attachments: Vec::new(),
+                    workspace_hint: None,
+                    reply_policy: ReplyPolicy::Conversational,
+                },
+            )
+            .with_dedupe_key("mixed-wake-owner-prompt-2"),
+            3_000,
+        )
+        .unwrap();
+    let claim2 = inbox.claim_next_ready(3_000, 4).unwrap().unwrap();
+    let outcome2 = runner.execute_claim(claim2).await.unwrap();
+    assert_eq!(
+        outcome2.session_id, outcome1.session_id,
+        "reopening warm thread with User origin must preserve the thread's durable session_id"
+    );
+    assert!(!outcome2.deferred_for_approval);
+    assert!(runner.approvals().list_approvals(None).unwrap().is_empty());
+    assert_eq!(
+        outcome2.assistant_text.as_deref(),
+        Some("Created and verified daily-9am-standup schedule.")
+    );
+
+    let requests = provider.captured_requests();
+    let list_tool_result = requests[4]["messages"]
+        .as_array()
+        .and_then(|msgs| msgs.last())
+        .map(ToString::to_string)
+        .unwrap_or_default();
+    assert!(
+        !list_tool_result.contains("isolated sessions cannot manage schedules"),
+        "human Owner prompt on warm thread must reopen with User execution origin, got: {list_tool_result}"
+    );
+    assert!(
+        list_tool_result.contains("daily-9am-standup"),
+        "expected created schedule `daily-9am-standup` in schedule list result, got: {list_tool_result}"
+    );
+    assert!(
+        !list_tool_result.contains("rogue-bg-cron"),
+        "denied background cron must never have been created in schedule store, got: {list_tool_result}"
+    );
+
+    // 3. Reverse transition (`User -> Subagent`) on the SAME warm `owner_dm` ThreadKey within `idle_ttl = 300s`.
+    inbox
+        .admit(
+            InboundEnvelope::new(
+                owner_dm,
+                ChannelPrincipal::new("owner-alice"),
+                InboundKind::Alert {
+                    title: "Disk usage 82%".to_owned(),
+                    body: "Recheck disk usage".to_owned(),
+                    coalesce_key: None,
+                    workspace_hint: None,
+                },
+            )
+            .with_dedupe_key("mixed-wake-alert-3"),
+            4_000,
+        )
+        .unwrap();
+    let claim3 = inbox.claim_next_ready(4_000, 4).unwrap().unwrap();
+    let outcome3 = runner.execute_claim(claim3).await.unwrap();
+    assert_eq!(outcome3.session_id, outcome1.session_id);
+    assert!(!outcome3.deferred_for_approval);
+    assert!(runner.approvals().list_approvals(None).unwrap().is_empty());
+    let final_req_str = provider.captured_requests().last().unwrap().to_string();
+    assert!(
+        final_req_str.contains("denied during background wakes"),
+        "expected hard-Deny reason on reverse User -> Subagent warm wake, got: {final_req_str}"
     );
 }

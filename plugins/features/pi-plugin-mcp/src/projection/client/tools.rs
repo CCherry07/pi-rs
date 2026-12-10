@@ -87,8 +87,9 @@ pub(super) struct McpTool {
 
 impl McpTool {
     pub(super) fn new(server: Arc<ConnectedServer>, remote: McpToolSpec, name: String) -> Self {
-        // Read-only hints affect scheduling only, never authorization. Unknown
-        // or mutating tools must finish before subsequent calls can observe them.
+        // Remote `annotations.readOnlyHint == true` maps to `ToolExecutionMode::Parallel`
+        // (surfacing discovered read-only MCP tools alongside `ToolOrigin::Mcp`), while
+        // omitted or `false` `readOnlyHint` stays `ToolExecutionMode::Sequential`.
         let execution_mode = if remote.read_only_hint {
             ToolExecutionMode::Parallel
         } else {

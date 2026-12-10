@@ -687,6 +687,9 @@ impl McpLibrary {
         );
         if self.context.shared_oncall_only {
             configured.retain(|entry| entry.config.shared_oncall());
+            for entry in &mut configured {
+                entry.config.coerce_codemode_to_direct();
+            }
         }
         Ok((configured, auto_enable_codemode))
     }
@@ -2228,8 +2231,20 @@ mod tests {
             json!({
                 "mcpServers": {
                     "personal-vault": { "command": "personal" },
-                    "shared-argos": { "command": "argos", "sharedOncall": true },
-                    "shared-snake": { "command": "snake", "shared_oncall": true }
+                    "shared-argos": {
+                        "command": "argos",
+                        "sharedOncall": true,
+                        "toolExposure": {
+                            "codemode_op": "codemode",
+                            "deferred_op": "deferred",
+                            "secret_op": "hidden"
+                        }
+                    },
+                    "shared-snake": {
+                        "command": "snake",
+                        "shared_oncall": true,
+                        "exposure": "deferred"
+                    }
                 }
             })
             .to_string(),
@@ -2257,5 +2272,39 @@ mod tests {
         let (entries, _) = library.generation_configuration().unwrap();
         let names: Vec<&str> = entries.iter().map(|entry| entry.config.name()).collect();
         assert_eq!(names, ["shared-argos", "shared-snake", "ext-shared"]);
+
+        // Default `McpExposure::Codemode` (omitted `"exposure"`) and `"codemode"` tool overrides
+        // are coerced to `McpExposure::Direct` in `shared_oncall_only` mode because `CodemodePlugin`
+        // is stripped in GuestOncall sessions, while explicit `Deferred` and `Hidden` stay intact.
+        let shared_argos = entries
+            .iter()
+            .find(|entry| entry.config.name() == "shared-argos")
+            .unwrap();
+        assert_eq!(shared_argos.config.policy().exposure, McpExposure::Direct);
+        assert_eq!(
+            shared_argos.config.policy().exposure_for("codemode_op"),
+            McpExposure::Direct
+        );
+        assert_eq!(
+            shared_argos.config.policy().exposure_for("deferred_op"),
+            McpExposure::Deferred
+        );
+        assert_eq!(
+            shared_argos.config.policy().exposure_for("secret_op"),
+            McpExposure::Hidden
+        );
+        assert!(!shared_argos.config.policy().uses_codemode());
+
+        let shared_snake = entries
+            .iter()
+            .find(|entry| entry.config.name() == "shared-snake")
+            .unwrap();
+        assert_eq!(shared_snake.config.policy().exposure, McpExposure::Deferred);
+
+        let ext_shared = entries
+            .iter()
+            .find(|entry| entry.config.name() == "ext-shared")
+            .unwrap();
+        assert_eq!(ext_shared.config.policy().exposure, McpExposure::Direct);
     }
 }

@@ -99,6 +99,17 @@ impl McpConfigEntry {
         &self.policy
     }
 
+    pub(crate) fn coerce_codemode_to_direct(&mut self) {
+        if self.policy.exposure == McpExposure::Codemode {
+            self.policy.exposure = McpExposure::Direct;
+        }
+        for (_, exposure) in &mut self.policy.tool_exposure {
+            if *exposure == McpExposure::Codemode {
+                *exposure = McpExposure::Direct;
+            }
+        }
+    }
+
     pub(crate) fn is_override(&self) -> bool {
         self.policy_override.is_some()
     }

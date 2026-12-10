@@ -201,7 +201,7 @@ export class PiNodeHost {
   async runWithExitCode(): Promise<number> {
     return withNodeHostEnvironment(this.arguments, async () => {
       const nativeSubcommand = detectNativeDaemonSubcommand(this.arguments);
-      if (nativeSubcommand !== undefined) {
+      if (nativeSubcommand !== undefined && nativeSubcommand !== "attach") {
         const binary = resolveNativePiBinary(this.nativeBinding !== undefined);
         if (binary !== undefined) {
           const spawned = spawnSync(binary, this.arguments, {
@@ -218,16 +218,11 @@ export class PiNodeHost {
         }
         try {
           const binding = this.nativeBinding ?? loadNativeBinding();
-          const code = await binding.runPi(
-            this.arguments,
-            nativeSubcommand === "attach"
-              ? (operation, context) => this.extensionHost.dispatch(operation, context)
-              : async () => {
-                  throw new Error(
-                    `JavaScript ExtensionHost is disabled for native subcommand '${nativeSubcommand}'`,
-                  );
-                },
-          );
+          const code = await binding.runPi(this.arguments, async () => {
+            throw new Error(
+              `JavaScript ExtensionHost is disabled for native subcommand '${nativeSubcommand}'`,
+            );
+          });
           return code ?? 0;
         } finally {
           if (previousEntrypoint === undefined) delete process.env.PI_CLI_SCRIPT_ENTRYPOINT;

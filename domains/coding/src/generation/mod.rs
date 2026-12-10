@@ -67,6 +67,8 @@ pub struct ProductSessionFactory {
     mcp_oauth_host: Option<Arc<dyn pi_plugin_mcp::McpOAuthHost>>,
     mcp_auth: pi_plugin_mcp::McpClientAuth,
     mcp_sessions: McpSessionCache,
+    guest_mcp_auth: pi_plugin_mcp::McpClientAuth,
+    guest_mcp_sessions: McpSessionCache,
     session_bindings: Vec<SessionBinding>,
     presentation_mode: PresentationMode,
     dynamic_providers: DynamicProviderOverlay,
@@ -97,6 +99,8 @@ impl ProductSessionFactory {
             mcp_oauth_host: None,
             mcp_auth,
             mcp_sessions: McpSessionCache::default(),
+            guest_mcp_auth: pi_plugin_mcp::McpClientAuth::default(),
+            guest_mcp_sessions: McpSessionCache::default(),
             session_bindings: Vec::new(),
             presentation_mode: PresentationMode::Print,
             dynamic_providers: DynamicProviderOverlay::default(),
@@ -121,11 +125,18 @@ impl ProductSessionFactory {
 
     pub(crate) fn with_daemon_guest_oncall_sandbox(mut self, enabled: bool) -> Self {
         self.guest_oncall_sandbox = enabled;
+        if enabled {
+            self.mcp_auth = pi_plugin_mcp::McpClientAuth::default();
+            self.mcp_sessions = McpSessionCache::default();
+            self.mcp_oauth_host = None;
+        }
         self
     }
 
     pub fn with_mcp_oauth_host(mut self, host: Arc<dyn pi_plugin_mcp::McpOAuthHost>) -> Self {
-        self.mcp_oauth_host = Some(host);
+        if !self.guest_oncall_sandbox {
+            self.mcp_oauth_host = Some(host);
+        }
         self
     }
 
@@ -380,6 +391,16 @@ impl SessionGenerationFactory for ProductSessionFactory {
             )
             .await?;
 
+        let (client_auth, oauth_host, session_cache) = if self.guest_oncall_sandbox {
+            (&self.guest_mcp_auth, None, &self.guest_mcp_sessions)
+        } else {
+            (
+                &self.mcp_auth,
+                self.mcp_oauth_host.as_ref(),
+                &self.mcp_sessions,
+            )
+        };
+
         let mcp_phase = prepare_coding_mcp(CodingMcpInput {
             config: &config,
             project_trusted,
@@ -389,9 +410,9 @@ impl SessionGenerationFactory for ProductSessionFactory {
             generation_overlay: &generation_overlay,
             restored_configuration: restored_configuration.as_ref(),
             extension_servers: js_phase.extension_mcp_servers,
-            client_auth: &self.mcp_auth,
-            oauth_host: self.mcp_oauth_host.as_ref(),
-            session_cache: &self.mcp_sessions,
+            client_auth,
+            oauth_host,
+            session_cache,
         })
         .await?;
 

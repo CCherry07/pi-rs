@@ -186,6 +186,18 @@ impl DaemonSessionState {
         self.chain_depth.store(chain_depth, Ordering::SeqCst);
     }
 
+    pub(crate) fn set_background_wake(&self, is_background_wake: bool) {
+        if self.is_guest_oncall {
+            return;
+        }
+        let mut profile = self
+            .access_profile
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let updated = profile.clone().with_background_wake(is_background_wake);
+        *profile = updated;
+    }
+
     pub(crate) fn current_run_context(&self) -> Option<RunOutboxContext> {
         self.run_outbox_context
             .read()
@@ -253,12 +265,15 @@ impl DaemonSessionState {
             &self.base_allowlisted_build_commands,
             &persisted.allowlisted_build_commands,
         );
-        *self
+        let mut profile = self
             .access_profile
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = AccessProfile::Owner {
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let is_background_wake = profile.is_background_wake();
+        *profile = AccessProfile::Owner {
             in_isolated_worktree: persisted.mode == WorkspaceEnterMode::IsolatedWorktree,
             allowlisted_build_commands: merged_allowlist,
+            is_background_wake,
         };
     }
 
@@ -527,9 +542,11 @@ impl Tool for WorkspaceEnterTool {
                 .access_profile
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let is_background_wake = profile.is_background_wake();
             *profile = AccessProfile::Owner {
                 in_isolated_worktree: args.mode == WorkspaceEnterMode::IsolatedWorktree,
                 allowlisted_build_commands: merged_allowlist.clone(),
+                is_background_wake,
             };
         }
 
