@@ -151,6 +151,49 @@ CREATE TABLE IF NOT EXISTS task_checkpoints (
 
 CREATE INDEX IF NOT EXISTS idx_task_checkpoints_workspace
     ON task_checkpoints(workspace, updated_at_ms DESC);
+
+CREATE TABLE IF NOT EXISTS pending_approvals (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    approval_id TEXT NOT NULL UNIQUE,
+    session_id TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    tool_call_id TEXT NOT NULL,
+    tool_name TEXT NOT NULL,
+    canonical_args_json TEXT NOT NULL,
+    canonical_args_hash TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    thread_json TEXT,
+    workspace TEXT,
+    status TEXT NOT NULL CHECK (
+        status IN ('pending', 'approved', 'rejected', 'revised', 'expired')
+    ),
+    created_at_ms INTEGER NOT NULL,
+    expires_at_ms INTEGER NOT NULL,
+    resolved_at_ms INTEGER,
+    resolved_by TEXT,
+    resolution_note TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_pending_approvals_status_created
+    ON pending_approvals(status, created_at_ms, seq);
+
+CREATE INDEX IF NOT EXISTS idx_pending_approvals_session_status
+    ON pending_approvals(session_id, status, seq);
+
+CREATE TABLE IF NOT EXISTS approval_grants (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    grant_id TEXT NOT NULL UNIQUE,
+    approval_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    tool_name TEXT NOT NULL,
+    canonical_args_hash TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    expires_at_ms INTEGER NOT NULL,
+    consumed_at_ms INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_approval_grants_lookup
+    ON approval_grants(session_id, tool_name, canonical_args_hash, consumed_at_ms, expires_at_ms, seq);
 ";
 
 #[derive(Debug)]

@@ -7,10 +7,12 @@
 //! (Silent Runs, Quiet Hours, 48h anti-nag ledger), host outbox/thread tools, and the
 //! built-in loopback `local-webhook` reference channel.
 
+pub mod approval_gate;
 pub mod fs_guard;
 pub mod inbox;
 pub mod outbox;
 pub mod pairing;
+pub mod permissions;
 pub mod store;
 pub mod timers;
 pub mod tools;
@@ -18,6 +20,12 @@ pub mod webhook_channel;
 
 use std::path::PathBuf;
 
+pub use approval_gate::{
+    APPROVAL_GATE_PLUGIN_ID, ApprovalGatePlugin, ApprovalGrant, ApprovalResolution,
+    ApprovalService, ApprovalStatus, ApprovalStore, DEFAULT_APPROVAL_GRANT_TTL_MS,
+    DEFAULT_PENDING_APPROVAL_TTL_MS, InlineApprovalDecision, InlineApprovalRequest, InlineApprover,
+    InlineApproverGuard, PendingApproval, resume_prompt_for_approval_resolution,
+};
 pub use fs_guard::PrivateDaemonDir;
 pub use inbox::{
     AdmitOutcome, DEDUPE_TTL_MS, DEFAULT_ALERT_COALESCE_WINDOW_MS, DurableInbox, InboxClaim,
@@ -29,6 +37,10 @@ pub use outbox::{
     TaskCheckpoint,
 };
 pub use pairing::{AccessProfile, MAX_PAIRING_CODE_ATTEMPTS, PAIRING_CODE_TTL_MS, PairingService};
+pub use permissions::{
+    PolicyDecision, UnattendedPolicy, canonical_args_hash, canonical_json_string,
+    is_safe_readonly_shell_command,
+};
 pub use store::{DaemonStore, SCHEMA_VERSION};
 pub use timers::{
     DueTimerJob, DueTimerSource, FOLLOW_UP_DEPTH_METADATA_KEY, GlobalTimerTicker, TIMER_CHANNEL_ID,

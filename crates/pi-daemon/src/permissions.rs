@@ -1,0 +1,506 @@
+use std::collections::BTreeSet;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+use crate::AccessProfile;
+
+/// Outcome of [`UnattendedPolicy::evaluate`] for a candidate tool invocation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum PolicyDecision {
+    /// Pre-authorized read-only or isolated-worktree action; execute without prompting.
+    Allow,
+    /// Requires owner approval; pause at 0 extra LLM turns when unattended.
+    DeferForApproval { summary: String },
+    /// Hard-denied (such as Guest Oncall attempting write/shell access); never escalates to Outbox.
+    Deny { reason: String },
+}
+
+impl PolicyDecision {
+    pub fn is_allow(&self) -> bool {
+        matches!(self, Self::Allow)
+    }
+
+    pub fn is_defer(&self) -> bool {
+        matches!(self, Self::DeferForApproval { .. })
+    }
+
+    pub fn is_deny(&self) -> bool {
+        matches!(self, Self::Deny { .. })
+    }
+}
+
+/// Three-tier unattended risk classifier (`Allow` | `DeferForApproval` | `Deny`).
+#[derive(Debug, Clone, Default)]
+pub struct UnattendedPolicy {
+    extra_readonly_tools: BTreeSet<String>,
+}
+
+impl UnattendedPolicy {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers additional host-verified read-only tools (such as read-only MCP tools).
+    pub fn with_readonly_tools(
+        mut self,
+        tools: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        for tool in tools {
+            let trimmed = tool.into().trim().to_owned();
+            if !trimmed.is_empty() {
+                self.extra_readonly_tools.insert(trimmed);
+            }
+        }
+        self
+    }
+
+    pub fn is_extra_readonly_tool(&self, tool_name: &str) -> bool {
+        self.extra_readonly_tools.contains(tool_name)
+    }
+
+    pub fn evaluate(
+        &self,
+        profile: &AccessProfile,
+        tool_name: &str,
+        canonical_args: &Value,
+    ) -> PolicyDecision {
+        let tool = tool_name.trim();
+        match profile {
+            AccessProfile::GuestOncall { workspace } => {
+                if is_guest_readonly_builtin(tool) || self.extra_readonly_tools.contains(tool) {
+                    PolicyDecision::Allow
+                } else {
+                    PolicyDecision::Deny {
+                        reason: format!(
+                            "Tool `{tool}` is denied for GuestOncall sessions (workspace {workspace:?} allows read-only inspection only)."
+                        ),
+                    }
+                }
+            }
+            AccessProfile::Owner {
+                in_isolated_worktree,
+                allowlisted_build_commands,
+            } => {
+                if is_owner_always_allowed_builtin(tool) || self.extra_readonly_tools.contains(tool)
+                {
+                    return PolicyDecision::Allow;
+                }
+
+                match tool {
+                    "schedule" => match canonical_args.get("action").and_then(Value::as_str) {
+                        Some("follow_up" | "list" | "history") => PolicyDecision::Allow,
+                        Some(action) => PolicyDecision::DeferForApproval {
+                            summary: format!(
+                                "Schedule action `{action}` modifies standing schedules and requires owner approval."
+                            ),
+                        },
+                        None => PolicyDecision::DeferForApproval {
+                            summary:
+                                "Schedule invocation without a read-only or `follow_up` action requires owner approval."
+                                    .to_owned(),
+                        },
+                    },
+                    "write" | "edit" | "hashline_edit" | "apply_patch" => {
+                        if *in_isolated_worktree {
+                            PolicyDecision::Allow
+                        } else {
+                            let target_hint = canonical_args
+                                .get("path")
+                                .and_then(Value::as_str)
+                                .map(|path| format!(" on `{}`", summarize_snippet(path, 80)))
+                                .unwrap_or_default();
+                            PolicyDecision::DeferForApproval {
+                                summary: format!(
+                                    "File modification via `{tool}`{target_hint} outside an isolated worktree requires `workspace_enter` or owner approval."
+                                ),
+                            }
+                        }
+                    }
+                    "bash" => match canonical_args.get("command").and_then(Value::as_str) {
+                        Some(cmd) => {
+                            if is_safe_readonly_shell_command(cmd)
+                                || (*in_isolated_worktree
+                                    && matches_allowlisted_build_command(
+                                        cmd,
+                                        allowlisted_build_commands,
+                                    ))
+                            {
+                                PolicyDecision::Allow
+                            } else {
+                                PolicyDecision::DeferForApproval {
+                                    summary: format!(
+                                        "Shell command `{}` requires owner approval.",
+                                        summarize_snippet(cmd, 120)
+                                    ),
+                                }
+                            }
+                        }
+                        None => PolicyDecision::DeferForApproval {
+                            summary:
+                                "Shell invocation without a string `command` argument requires owner approval."
+                                    .to_owned(),
+                        },
+                    },
+                    _ => PolicyDecision::DeferForApproval {
+                        summary: format!(
+                            "Tool `{tool}` is not pre-authorized for unattended execution and requires owner approval."
+                        ),
+                    },
+                }
+            }
+        }
+    }
+}
+
+fn is_guest_readonly_builtin(tool: &str) -> bool {
+    matches!(
+        tool,
+        "read"
+            | "grep"
+            | "find"
+            | "ls"
+            | "tool_search"
+            | "outbox_send"
+            | "channel_thread_context"
+            | "mcp_resources"
+    )
+}
+
+fn is_owner_always_allowed_builtin(tool: &str) -> bool {
+    is_guest_readonly_builtin(tool)
+        || matches!(
+            tool,
+            "workspace_enter" | "session_search" | "memory_search" | "memory"
+        )
+}
+
+fn summarize_snippet(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    let mut out = String::new();
+    for (idx, ch) in trimmed.chars().enumerate() {
+        if idx >= max_chars {
+            out.push_str("...");
+            break;
+        }
+        if ch.is_control() {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Fail-closed static classifier for single read-only diagnostic shell commands.
+///
+/// Rejects all shell chaining, pipes, redirections, subshells, process substitutions,
+/// variable expansions, leading environment assignments, path-qualified binaries, and
+/// flags capable of mutating files, spawning child commands, or blocking indefinitely.
+pub fn is_safe_readonly_shell_command(cmd: &str) -> bool {
+    let Some(tokens) = tokenize_simple_shell_words(cmd) else {
+        return false;
+    };
+    let Some((program, args)) = tokens.split_first() else {
+        return false;
+    };
+    if program.is_empty()
+        || program.contains('=')
+        || program.contains('/')
+        || program.contains('\\')
+    {
+        return false;
+    }
+
+    match program.as_str() {
+        "pwd" => args.iter().all(|arg| matches!(arg.as_str(), "-L" | "-P")),
+        "whoami" => args.is_empty(),
+        "uname" => args.iter().all(|arg| {
+            arg == "--all"
+                || (arg.starts_with('-')
+                    && arg.len() > 1
+                    && arg[1..].chars().all(|ch| {
+                        matches!(ch, 'a' | 's' | 'r' | 'm' | 'n' | 'v' | 'p' | 'i' | 'o')
+                    }))
+        }),
+        "date" => !args
+            .iter()
+            .any(|arg| arg == "-s" || arg.starts_with("-s") || arg.starts_with("--set")),
+        "ls" | "cat" | "head" | "wc" => true,
+        "tail" => !args.iter().any(|arg| is_tail_follow_flag(arg)),
+        "rg" => !args.iter().any(|arg| {
+            arg == "--pre"
+                || arg.starts_with("--pre=")
+                || arg == "--pre-glob"
+                || arg.starts_with("--pre-glob=")
+                || arg == "--search-zip"
+                || (arg.starts_with('-')
+                    && !arg.starts_with("--")
+                    && arg[1..].chars().any(|ch| ch == 'z'))
+        }),
+        "grep" => true,
+        "find" => !args.iter().any(|arg| is_dangerous_find_arg(arg)),
+        "git" => is_safe_readonly_git_invocation(args),
+        _ => false,
+    }
+}
+
+fn matches_allowlisted_build_command(cmd: &str, allowlist: &[String]) -> bool {
+    let Some(cmd_tokens) = tokenize_simple_shell_words(cmd) else {
+        return false;
+    };
+    if cmd_tokens.is_empty() || cmd_tokens[0].contains('=') {
+        return false;
+    }
+
+    allowlist.iter().any(|allowed| {
+        tokenize_simple_shell_words(allowed).is_some_and(|allowed_tokens| {
+            !allowed_tokens.is_empty()
+                && !allowed_tokens[0].contains('=')
+                && allowed_tokens == cmd_tokens
+        })
+    })
+}
+
+fn is_tail_follow_flag(arg: &str) -> bool {
+    if arg == "--follow" || arg.starts_with("--follow=") {
+        return true;
+    }
+    if arg.starts_with('-') && !arg.starts_with("--") {
+        return arg[1..].chars().any(|ch| ch == 'f' || ch == 'F');
+    }
+    false
+}
+
+fn is_dangerous_find_arg(arg: &str) -> bool {
+    matches!(
+        arg,
+        "-exec"
+            | "-execdir"
+            | "-ok"
+            | "-okdir"
+            | "-delete"
+            | "-fls"
+            | "-fprint"
+            | "-fprint0"
+            | "-fprintf"
+    ) || arg.starts_with("-exec")
+        || arg.starts_with("-ok")
+        || arg.starts_with("-delete")
+        || arg.starts_with("-fprint")
+        || arg.starts_with("-fls")
+}
+
+fn is_safe_readonly_git_invocation(args: &[String]) -> bool {
+    let mut idx = 0;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--no-pager" | "--no-optional-locks" => {
+                idx += 1;
+            }
+            "-C" => {
+                let Some(dir) = args.get(idx + 1) else {
+                    return false;
+                };
+                if dir.trim().is_empty() {
+                    return false;
+                }
+                idx += 2;
+            }
+            flag if flag.starts_with('-') => {
+                // Reject `-c key=val`, `--config-env`, `--exec-path`, `--git-dir`, etc.
+                return false;
+            }
+            _ => break,
+        }
+    }
+
+    let Some(subcommand) = args.get(idx).map(String::as_str) else {
+        return false;
+    };
+    let rest = &args[idx + 1..];
+
+    match subcommand {
+        "status" | "rev-parse" => true,
+        "diff" | "log" | "show" => !rest.iter().any(|arg| {
+            arg == "-o"
+                || (arg.starts_with("-o") && !arg.starts_with("--"))
+                || arg == "--output"
+                || arg.starts_with("--output=")
+                || arg == "--ext-diff"
+                || arg == "--no-index"
+        }),
+        "branch" => rest.iter().all(|arg| {
+            matches!(
+                arg.as_str(),
+                "--show-current"
+                    | "-a"
+                    | "--all"
+                    | "-r"
+                    | "--remotes"
+                    | "-v"
+                    | "-vv"
+                    | "--verbose"
+                    | "--list"
+            )
+        }),
+        _ => false,
+    }
+}
+
+/// Tokenizes a single simple shell command while rejecting all shell metacharacters,
+/// redirections, pipes, chaining operators, subshells, expansions, comments, and unclosed quotes.
+fn tokenize_simple_shell_words(cmd: &str) -> Option<Vec<String>> {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    for ch in trimmed.chars() {
+        if ch == '\n'
+            || ch == '\r'
+            || ch == '\0'
+            || (ch.is_control() && ch != '\t')
+            || matches!(ch, ';' | '|' | '&' | '>' | '<' | '`' | '$' | '(' | ')')
+        {
+            return None;
+        }
+    }
+
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut has_token = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = trimmed.chars();
+
+    while let Some(ch) = chars.next() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                current.push(ch);
+            }
+        } else if in_double {
+            match ch {
+                '"' => in_double = false,
+                '\\' => {
+                    let escaped = chars.next()?;
+                    current.push(escaped);
+                }
+                other => current.push(other),
+            }
+        } else {
+            match ch {
+                ' ' | '\t' => {
+                    if has_token {
+                        tokens.push(std::mem::take(&mut current));
+                        has_token = false;
+                    }
+                }
+                '#' if !has_token => {
+                    return None;
+                }
+                '\'' => {
+                    in_single = true;
+                    has_token = true;
+                }
+                '"' => {
+                    in_double = true;
+                    has_token = true;
+                }
+                '\\' => {
+                    let escaped = chars.next()?;
+                    current.push(escaped);
+                    has_token = true;
+                }
+                other => {
+                    current.push(other);
+                    has_token = true;
+                }
+            }
+        }
+    }
+
+    if in_single || in_double {
+        return None;
+    }
+    if has_token {
+        tokens.push(current);
+    }
+    (!tokens.is_empty()).then_some(tokens)
+}
+
+/// Formats `value` into deterministic RFC-8785 / sorted-key canonical JSON without
+/// insignificant whitespace (independent of `serde_json`'s `preserve_order` feature).
+pub fn canonical_json_string(value: &Value) -> String {
+    let mut out = String::new();
+    write_canonical_json(value, &mut out);
+    out
+}
+
+fn write_canonical_json(value: &Value, out: &mut String) {
+    match value {
+        Value::Null => out.push_str("null"),
+        Value::Bool(true) => out.push_str("true"),
+        Value::Bool(false) => out.push_str("false"),
+        Value::Number(number) => {
+            if number.as_i64().is_none()
+                && number.as_u64().is_none()
+                && number.as_f64() == Some(0.0)
+            {
+                out.push('0');
+            } else {
+                out.push_str(&serde_json::to_string(number).expect("serialize JSON number"));
+            }
+        }
+        Value::String(text) => {
+            out.push_str(&serde_json::to_string(text).expect("serialize JSON string"));
+        }
+        Value::Array(items) => {
+            out.push('[');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                write_canonical_json(item, out);
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_by(|(left, _), (right, _)| left.encode_utf16().cmp(right.encode_utf16()));
+            out.push('{');
+            for (index, (key, item)) in entries.into_iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::to_string(key).expect("serialize JSON key"));
+                out.push(':');
+                write_canonical_json(item, out);
+            }
+            out.push('}');
+        }
+    }
+}
+
+/// Computes the lowercase hex SHA-256 digest over [`canonical_json_string`].
+pub fn canonical_args_hash(value: &Value) -> String {
+    canonical_args_hash_str(&canonical_json_string(value))
+}
+
+pub(crate) fn canonical_args_hash_str(canonical_json: &str) -> String {
+    let digest = Sha256::digest(canonical_json.as_bytes());
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
