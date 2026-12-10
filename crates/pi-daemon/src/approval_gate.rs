@@ -999,7 +999,24 @@ impl ApprovalGatePlugin {
     }
 
     pub fn with_run_context(mut self, run_context: RunOutboxContext) -> Self {
-        self.access_profile = Arc::new(RwLock::new(run_context.access_profile().clone()));
+        if self.has_shared_access_profile {
+            if run_context.access_profile().is_guest_oncall() {
+                *self
+                    .access_profile
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    run_context.access_profile().clone();
+            }
+        } else {
+            let currently_guest = self
+                .access_profile
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_guest_oncall();
+            if !currently_guest || run_context.access_profile().is_guest_oncall() {
+                self.access_profile = Arc::new(RwLock::new(run_context.access_profile().clone()));
+            }
+        }
         self.default_target = run_context.target().clone();
         if self.default_workspace.is_none() {
             self.default_workspace = run_context.workspace().map(str::to_owned);
@@ -1075,30 +1092,39 @@ impl ApprovalGatePlugin {
         context: &AgentPluginContext,
         run_ctx: Option<&RunOutboxContext>,
     ) -> AccessProfile {
-        // Hard security clamp: if the run context is GuestOncall, never allow any override
-        // or shared cell to escalate it to Owner.
+        let env_profile = context.env().get::<AccessProfile>();
+        let plugin_profile = self
+            .access_profile
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+
+        // Least-privilege security clamp: if ANY configured or per-run source designates
+        // this session/run as GuestOncall, GuestOncall wins unconditionally.
         if let Some(ctx) = run_ctx
             && ctx.access_profile().is_guest_oncall()
         {
             return ctx.access_profile().clone();
         }
-        if let Some(profile) = context.env().get::<AccessProfile>() {
+        if let Some(profile) = env_profile
+            && profile.is_guest_oncall()
+        {
+            return profile.clone();
+        }
+        if plugin_profile.is_guest_oncall() {
+            return plugin_profile;
+        }
+
+        if let Some(profile) = env_profile {
             return profile.clone();
         }
         if self.has_shared_access_profile {
-            return self
-                .access_profile
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
+            return plugin_profile;
         }
         if let Some(ctx) = run_ctx {
             return ctx.access_profile().clone();
         }
-        self.access_profile
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        plugin_profile
     }
 
     fn resolve_now_ms(&self, run_ctx: Option<&RunOutboxContext>) -> i64 {
@@ -2871,6 +2897,172 @@ mod tests {
         assert_eq!(provider.requests().len(), 5);
 
         manager.shutdown().await.expect("shutdown manager");
+    }
+
+    #[tokio::test]
+    async fn guest_oncall_profile_cannot_be_escalated_by_env_owner_and_with_run_context_preserves_shared_profile()
+     {
+        let (_sandbox, agent_dir, _store, _pairing, outbox, approvals) = setup_daemon_harness();
+        let thread = ThreadKey::new("feishu", "group-oncall");
+
+        // 1. Plugin configured via `with_access_profile(GuestOncall)` must NOT escalate to Owner
+        //    when Environment carries `RunOutboxContext::conversational(thread)` (which defaults to Owner)
+        //    or `AccessProfile::owner()`.
+        let executed = Arc::new(Mutex::new(Vec::new()));
+        let write_tool: Arc<dyn Tool> = Arc::new(RecordingMockTool {
+            name: "write",
+            mode: ToolExecutionMode::Parallel,
+            executions: Arc::clone(&executed),
+            output: "OVERWROTE FILE",
+        });
+        let provider_1 = Arc::new(ScriptedProvider::new(
+            ProviderId::new("scripted"),
+            ModelId::new("test"),
+            [
+                ScriptedTurn::ToolCalls(vec![make_tool_call(
+                    "tc-esc-1",
+                    "write",
+                    json!({ "path": "secret.txt", "content": "x" }),
+                )]),
+                ScriptedTurn::Text("Denied as expected.".to_owned()),
+            ],
+        ));
+        let gate_static_guest = ApprovalGatePlugin::new(approvals.clone())
+            .with_access_profile(AccessProfile::guest_oncall("svc-checkout"))
+            .with_run_context(RunOutboxContext::conversational(thread.clone()));
+        let env_with_owner = Arc::new(RwLock::new(
+            Environment::empty()
+                .with_extension(RunOutboxContext::conversational(thread.clone()))
+                .with_extension(AccessProfile::Owner {
+                    in_isolated_worktree: true,
+                    allowlisted_build_commands: Vec::new(),
+                }),
+        ));
+        let manager_1 = MultiSessionManager::new(TestSessionFactory {
+            gate: gate_static_guest,
+            tools: vec![Arc::clone(&write_tool)],
+            provider: Arc::clone(&provider_1),
+            env: Arc::clone(&env_with_owner),
+        });
+        let session_1 = manager_1
+            .create_session(CreateSessionOptions::backend_spec(
+                JsonlJournalBackend::deferred_spec(
+                    agent_dir.join("sessions").join("guest-clamp-1.jsonl"),
+                ),
+            ))
+            .await
+            .expect("create session_1");
+        session_1
+            .current()
+            .prompt("Try writing secret.txt")
+            .await
+            .expect("guest clamp prompt 1");
+        assert!(
+            executed.lock().unwrap().is_empty(),
+            "plugin-configured GuestOncall must never escalate to Owner via Environment"
+        );
+        assert!(
+            approvals.list_approvals(None).unwrap().is_empty(),
+            "GuestOncall clamp must hard-deny without creating PendingApproval"
+        );
+        assert!(outbox.list_records().unwrap().is_empty());
+        manager_1.shutdown().await.expect("shutdown manager_1");
+
+        // 2. Plugin configured via `with_shared_access_profile(GuestOncall)` must ALSO clamp
+        //    against `Environment` `AccessProfile::Owner`.
+        let shared_guest = Arc::new(RwLock::new(AccessProfile::guest_oncall("svc-checkout")));
+        let provider_2 = Arc::new(ScriptedProvider::new(
+            ProviderId::new("scripted"),
+            ModelId::new("test"),
+            [
+                ScriptedTurn::ToolCalls(vec![make_tool_call(
+                    "tc-esc-2",
+                    "write",
+                    json!({ "path": "secret2.txt", "content": "x" }),
+                )]),
+                ScriptedTurn::Text("Denied as expected.".to_owned()),
+            ],
+        ));
+        let gate_shared_guest = ApprovalGatePlugin::new(approvals.clone())
+            .with_shared_access_profile(Arc::clone(&shared_guest));
+        let manager_2 = MultiSessionManager::new(TestSessionFactory {
+            gate: gate_shared_guest,
+            tools: vec![Arc::clone(&write_tool)],
+            provider: Arc::clone(&provider_2),
+            env: env_with_owner,
+        });
+        let session_2 = manager_2
+            .create_session(CreateSessionOptions::backend_spec(
+                JsonlJournalBackend::deferred_spec(
+                    agent_dir.join("sessions").join("guest-clamp-2.jsonl"),
+                ),
+            ))
+            .await
+            .expect("create session_2");
+        session_2
+            .current()
+            .prompt("Try writing secret2.txt")
+            .await
+            .expect("guest clamp prompt 2");
+        assert!(
+            executed.lock().unwrap().is_empty(),
+            "shared GuestOncall profile must never escalate to Owner via Environment"
+        );
+        assert!(approvals.list_approvals(None).unwrap().is_empty());
+        manager_2.shutdown().await.expect("shutdown manager_2");
+
+        // 3. Calling `.with_shared_access_profile(shared).with_run_context(...)` must NOT detach
+        //    `shared`: mutating `shared` to `in_isolated_worktree = true` later must immediately take effect!
+        let shared_owner = Arc::new(RwLock::new(AccessProfile::Owner {
+            in_isolated_worktree: false,
+            allowlisted_build_commands: Vec::new(),
+        }));
+        let gate_shared_plus_ctx = ApprovalGatePlugin::new(approvals.clone())
+            .with_shared_access_profile(Arc::clone(&shared_owner))
+            .with_run_context(RunOutboxContext::conversational(ThreadKey::new(
+                "feishu", "dm-owner",
+            )));
+        *shared_owner.write().unwrap() = AccessProfile::Owner {
+            in_isolated_worktree: true,
+            allowlisted_build_commands: Vec::new(),
+        };
+        let provider_3 = Arc::new(ScriptedProvider::new(
+            ProviderId::new("scripted"),
+            ModelId::new("test"),
+            [
+                ScriptedTurn::ToolCalls(vec![make_tool_call(
+                    "tc-shared-kept",
+                    "write",
+                    json!({ "path": "worktree.rs", "content": "fn ok() {}" }),
+                )]),
+                ScriptedTurn::Text("Wrote in isolated worktree.".to_owned()),
+            ],
+        ));
+        let manager_3 = MultiSessionManager::new(TestSessionFactory {
+            gate: gate_shared_plus_ctx,
+            tools: vec![write_tool],
+            provider: Arc::clone(&provider_3),
+            env: Arc::new(RwLock::new(Environment::empty())),
+        });
+        let session_3 = manager_3
+            .create_session(CreateSessionOptions::backend_spec(
+                JsonlJournalBackend::deferred_spec(
+                    agent_dir.join("sessions").join("shared-kept.jsonl"),
+                ),
+            ))
+            .await
+            .expect("create session_3");
+        session_3
+            .current()
+            .prompt("Write worktree.rs")
+            .await
+            .expect("shared owner worktree write succeeds");
+        assert_eq!(
+            executed.lock().unwrap().len(),
+            1,
+            "with_run_context must not detach a previously bound with_shared_access_profile handle"
+        );
+        manager_3.shutdown().await.expect("shutdown manager_3");
     }
 
     impl PolicyDecision {

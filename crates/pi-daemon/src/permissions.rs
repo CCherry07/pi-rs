@@ -239,6 +239,8 @@ pub fn is_safe_readonly_shell_command(cmd: &str) -> bool {
                 || arg.starts_with("--pre=")
                 || arg == "--pre-glob"
                 || arg.starts_with("--pre-glob=")
+                || arg == "--hostname-bin"
+                || arg.starts_with("--hostname-bin=")
                 || arg == "--search-zip"
                 || (arg.starts_with('-')
                     && !arg.starts_with("--")
@@ -329,8 +331,7 @@ fn is_safe_readonly_git_invocation(args: &[String]) -> bool {
     match subcommand {
         "status" | "rev-parse" => true,
         "diff" | "log" | "show" => !rest.iter().any(|arg| {
-            arg == "-o"
-                || (arg.starts_with("-o") && !arg.starts_with("--"))
+            (arg.starts_with('-') && !arg.starts_with("--") && arg[1..].chars().any(|ch| ch == 'o'))
                 || arg == "--output"
                 || arg.starts_with("--output=")
                 || arg == "--ext-diff"
@@ -392,7 +393,12 @@ fn tokenize_simple_shell_words(cmd: &str) -> Option<Vec<String>> {
                 '"' => in_double = false,
                 '\\' => {
                     let escaped = chars.next()?;
-                    current.push(escaped);
+                    if matches!(escaped, '"' | '\\') {
+                        current.push(escaped);
+                    } else {
+                        current.push('\\');
+                        current.push(escaped);
+                    }
                 }
                 other => current.push(other),
             }
@@ -405,6 +411,9 @@ fn tokenize_simple_shell_words(cmd: &str) -> Option<Vec<String>> {
                     }
                 }
                 '#' if !has_token => {
+                    return None;
+                }
+                '{' | '}' | '*' | '?' | '[' | ']' => {
                     return None;
                 }
                 '\'' => {
@@ -503,4 +512,77 @@ pub(crate) fn canonical_args_hash_str(canonical_json: &str) -> String {
         let _ = write!(&mut hex, "{byte:02x}");
     }
     hex
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn shell_classifier_rejects_unquoted_brace_and_glob_expansion_hostname_bin_and_bundled_git_o() {
+        for smuggled in [
+            "find . {-print,-delete}",
+            "rg {foo,--pre=sh} Cargo.toml",
+            "git diff {HEAD,--output=/tmp/pwn}",
+            "find . -*",
+            "rg --* pattern",
+            "ls src/*.rs",
+            "ls src/?.rs",
+            "ls src/[a-z].rs",
+            "rg --hyperlink-format '{host}' --hostname-bin ./script.sh pattern",
+            "rg --hyperlink-format '{host}' --hostname-bin=./script.sh pattern",
+            "git show -so/tmp/out",
+            "git log -1o/tmp/out",
+            "git diff -po/tmp/out",
+        ] {
+            assert!(
+                !is_safe_readonly_shell_command(smuggled),
+                "expected shell classifier to fail closed on {smuggled:?}"
+            );
+        }
+
+        // Quoted globs/braces are literal argv characters in bash (zero brace/glob expansion),
+        // and git double-dash `--oneline` must remain allowed.
+        for quoted_safe in [
+            "find . -name '*.rs'",
+            "rg \"foo*\" Cargo.toml",
+            "rg 'a[0-9]+' Cargo.toml",
+            "git log -n 5 --oneline",
+        ] {
+            assert!(
+                is_safe_readonly_shell_command(quoted_safe),
+                "expected quoted literal pattern or --oneline to stay allowed: {quoted_safe:?}"
+            );
+        }
+
+        // Double-quote backslash escaping must match POSIX/bash: `\` only escapes `"` and `\`
+        // inside double quotes, preserving `\` before ordinary characters.
+        assert_eq!(
+            tokenize_simple_shell_words(r#"rg "a\"b\\c\d" Cargo.toml"#),
+            Some(vec![
+                "rg".to_owned(),
+                r#"a"b\c\d"#.to_owned(),
+                "Cargo.toml".to_owned(),
+            ])
+        );
+
+        // Allowlisted build commands must also reject unquoted brace/glob flag smuggling.
+        let policy = UnattendedPolicy::new();
+        let owner_worktree = AccessProfile::Owner {
+            in_isolated_worktree: true,
+            allowlisted_build_commands: vec!["cargo test".to_owned()],
+        };
+        assert!(
+            policy
+                .evaluate(
+                    &owner_worktree,
+                    "bash",
+                    &json!({ "command": "cargo {test,publish}" })
+                )
+                .is_defer(),
+            "allowlisted build command evaluation must reject unquoted brace expansion"
+        );
+    }
 }
