@@ -113,7 +113,9 @@ CREATE TABLE IF NOT EXISTS outbox_items (
     delivered_at_ms INTEGER,
     external_message_id TEXT,
     last_error TEXT,
-    merged_into_delivery_id TEXT
+    merged_into_delivery_id TEXT,
+    claim_token TEXT,
+    lease_until_ms INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS idx_outbox_dispatch_due

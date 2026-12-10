@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 
@@ -22,6 +22,10 @@ use tokio::sync::Notify;
 use crate::DaemonError;
 
 pub const LOCAL_WEBHOOK_CHANNEL_ID: &str = "local-webhook";
+pub const MAX_WEBHOOK_CAPTURED_DELIVERIES: usize = 1_024;
+pub const MAX_WEBHOOK_CAPTURED_PROGRESS: usize = 1_024;
+pub const MAX_WEBHOOK_THREAD_HISTORY: usize = 256;
+pub const MAX_WEBHOOK_TRACKED_THREADS: usize = 256;
 
 type DeliveryObserver = Arc<dyn Fn(&OutboundDelivery) + Send + Sync>;
 
@@ -150,9 +154,9 @@ pub struct LocalWebhookChannelPlugin {
     options: LocalWebhookOptions,
     bound_addr: Arc<Mutex<Option<SocketAddr>>>,
     listening_notify: Arc<Notify>,
-    deliveries: Arc<Mutex<Vec<OutboundDelivery>>>,
-    progress_updates: Arc<Mutex<Vec<(LiveProgressTarget, RunProgressView)>>>,
-    thread_history: Arc<Mutex<BTreeMap<ThreadKey, Vec<ThreadContextMessage>>>>,
+    deliveries: Arc<Mutex<VecDeque<OutboundDelivery>>>,
+    progress_updates: Arc<Mutex<VecDeque<(LiveProgressTarget, RunProgressView)>>>,
+    thread_history: Arc<Mutex<BTreeMap<ThreadKey, VecDeque<ThreadContextMessage>>>>,
     observer: Option<DeliveryObserver>,
 }
 
@@ -165,8 +169,8 @@ impl LocalWebhookChannelPlugin {
             options,
             bound_addr: Arc::new(Mutex::new(None)),
             listening_notify: Arc::new(Notify::new()),
-            deliveries: Arc::new(Mutex::new(Vec::new())),
-            progress_updates: Arc::new(Mutex::new(Vec::new())),
+            deliveries: Arc::new(Mutex::new(VecDeque::new())),
+            progress_updates: Arc::new(Mutex::new(VecDeque::new())),
             thread_history: Arc::new(Mutex::new(BTreeMap::new())),
             observer: None,
         })
@@ -190,6 +194,8 @@ impl LocalWebhookChannelPlugin {
     pub async fn wait_until_listening(&self) -> SocketAddr {
         loop {
             let notified = self.listening_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if let Some(addr) = self.local_addr() {
                 return addr;
             }
@@ -201,7 +207,9 @@ impl LocalWebhookChannelPlugin {
         self.deliveries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+            .iter()
+            .cloned()
+            .collect()
     }
 
     pub fn clear_deliveries(&self) {
@@ -215,14 +223,20 @@ impl LocalWebhookChannelPlugin {
         self.progress_updates
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+            .iter()
+            .cloned()
+            .collect()
     }
 
     pub fn seed_thread_context(&self, thread: ThreadKey, messages: Vec<ThreadContextMessage>) {
-        self.thread_history
+        let mut history = self
+            .thread_history
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(thread, messages);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        history.remove(&thread);
+        for msg in messages {
+            push_thread_history_message(&mut history, thread.clone(), msg);
+        }
     }
 }
 
@@ -245,7 +259,7 @@ struct WebhookServerState {
     bearer_secret: String,
     owner_principal_id: String,
     runtime: ChannelRuntimeContext,
-    thread_history: Arc<Mutex<BTreeMap<ThreadKey, Vec<ThreadContextMessage>>>>,
+    thread_history: Arc<Mutex<BTreeMap<ThreadKey, VecDeque<ThreadContextMessage>>>>,
 }
 
 #[pi_plugin::channel_plugin]
@@ -339,7 +353,7 @@ impl ChannelPlugin for LocalWebhookChannelPlugin {
                 .deliveries
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.push(item.clone());
+            push_bounded(&mut guard, item.clone(), MAX_WEBHOOK_CAPTURED_DELIVERIES);
             guard.len()
         };
 
@@ -351,15 +365,16 @@ impl ChannelPlugin for LocalWebhookChannelPlugin {
                 .thread_history
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            history
-                .entry(item.target.clone())
-                .or_default()
-                .push(ThreadContextMessage {
+            push_thread_history_message(
+                &mut history,
+                item.target.clone(),
+                ThreadContextMessage {
                     external_message_id: external_message_id.clone(),
                     sender: ChannelPrincipal::new("pi-daemon").with_display_name("Pi"),
                     text: item.body.clone(),
                     timestamp_ms: Some(now_ms),
-                });
+                },
+            );
         }
 
         if let Some(ref observer) = self.observer {
@@ -381,10 +396,15 @@ impl ChannelPlugin for LocalWebhookChannelPlugin {
         if signal.is_aborted() {
             return Err(ChannelDeliveryError::Aborted);
         }
-        self.progress_updates
+        let mut guard = self
+            .progress_updates
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push((target.clone(), snapshot.clone()));
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        push_bounded(
+            &mut guard,
+            (target.clone(), snapshot.clone()),
+            MAX_WEBHOOK_CAPTURED_PROGRESS,
+        );
         Ok(())
     }
 
@@ -408,7 +428,7 @@ impl ChannelPlugin for LocalWebhookChannelPlugin {
             return Ok(Vec::new());
         };
         let start = entries.len().saturating_sub(limit);
-        Ok(entries[start..].to_vec())
+        Ok(entries.iter().skip(start).cloned().collect())
     }
 }
 
@@ -509,30 +529,42 @@ async fn handle_inbox_post(
         envelope = envelope.with_received_at_ms(received_at_ms);
     }
 
-    if let InboundKind::Prompt { ref text, .. } = envelope.kind {
-        let msg_id = envelope
-            .external_message_id
-            .clone()
-            .unwrap_or_else(|| format!("in-{}", pi_utils::time::unix_timestamp_ms()));
-        let ts = envelope
-            .received_at_ms
-            .unwrap_or_else(pi_utils::time::unix_timestamp_ms);
-        state
-            .thread_history
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entry(thread)
-            .or_default()
-            .push(ThreadContextMessage {
-                external_message_id: msg_id,
-                sender,
-                text: text.clone(),
-                timestamp_ms: Some(ts),
-            });
-    }
+    let pending_prompt_record = match envelope.kind {
+        InboundKind::Prompt { ref text, .. } => {
+            let msg_id = envelope
+                .external_message_id
+                .clone()
+                .unwrap_or_else(|| format!("in-{}", pi_utils::time::unix_timestamp_ms()));
+            let ts = envelope
+                .received_at_ms
+                .unwrap_or_else(pi_utils::time::unix_timestamp_ms);
+            Some((
+                thread,
+                ThreadContextMessage {
+                    external_message_id: msg_id,
+                    sender,
+                    text: text.clone(),
+                    timestamp_ms: Some(ts),
+                },
+            ))
+        }
+        _ => None,
+    };
 
     match state.runtime.admit(envelope).await {
-        Ok(receipt) => (StatusCode::ACCEPTED, Json(receipt)).into_response(),
+        Ok(receipt) => {
+            if !receipt.ignored
+                && !receipt.deduplicated
+                && let Some((thread_key, message)) = pending_prompt_record
+            {
+                let mut history = state
+                    .thread_history
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                push_thread_history_message(&mut history, thread_key, message);
+            }
+            (StatusCode::ACCEPTED, Json(receipt)).into_response()
+        }
         Err(InboxAdmitError::Rejected(message)) => {
             (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response()
         }
@@ -542,6 +574,31 @@ async fn handle_inbox_post(
         )
             .into_response(),
     }
+}
+
+fn push_bounded<T>(buf: &mut VecDeque<T>, item: T, capacity: usize) {
+    if capacity == 0 {
+        return;
+    }
+    if buf.len() >= capacity {
+        buf.pop_front();
+    }
+    buf.push_back(item);
+}
+
+fn push_thread_history_message(
+    history: &mut BTreeMap<ThreadKey, VecDeque<ThreadContextMessage>>,
+    thread: ThreadKey,
+    message: ThreadContextMessage,
+) {
+    if !history.contains_key(&thread)
+        && history.len() >= MAX_WEBHOOK_TRACKED_THREADS
+        && let Some(oldest_key) = history.keys().next().cloned()
+    {
+        history.remove(&oldest_key);
+    }
+    let queue = history.entry(thread).or_default();
+    push_bounded(queue, message, MAX_WEBHOOK_THREAD_HISTORY);
 }
 
 fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
@@ -785,5 +842,109 @@ mod tests {
             None,
             "bound_addr must reset after graceful shutdown"
         );
+    }
+
+    #[tokio::test]
+    async fn webhook_excludes_dropped_and_deduplicated_prompts_from_thread_history_and_bounds_buffers()
+     {
+        let sandbox = tempfile::tempdir().expect("create tempdir");
+        let dir = PrivateDaemonDir::open(&sandbox.path().join("agent")).expect("open daemon dir");
+        let store = DaemonStore::open(&dir).expect("open store");
+        let pairing = PairingService::new(store.clone());
+        let inbox = DurableInbox::new(store, pairing.clone());
+
+        let webhook_thread = ThreadKey::new(LOCAL_WEBHOOK_CHANNEL_ID, "ci-pipeline");
+        pairing
+            .bind_owner(
+                LOCAL_WEBHOOK_CHANNEL_ID,
+                "local-owner",
+                &webhook_thread,
+                true,
+                pi_utils::time::unix_timestamp_ms(),
+            )
+            .expect("bind owner");
+
+        let plugin = Arc::new(
+            LocalWebhookChannelPlugin::new(LocalWebhookOptions::loopback("secret-xyz"))
+                .expect("construct plugin"),
+        );
+        let driver = ChannelPluginDriver::new(vec![plugin.clone()]).expect("build driver");
+        driver
+            .start_all(ChannelRuntimeContext::new(Arc::new(inbox)))
+            .await;
+        let addr = tokio::time::timeout(Duration::from_secs(2), plugin.wait_until_listening())
+            .await
+            .expect("listening");
+
+        // 1. Unallowlisted non-owner prompt is dropped by `DurableInbox` (`ignored: true`)
+        //    and MUST NOT pollute `thread_history`.
+        let (drop_status, drop_body) = send_http_post(
+            addr,
+            "/v1/inbox/ci-pipeline",
+            Some("secret-xyz"),
+            &json!({
+                "senderId": "unpaired-mallory",
+                "text": "spoofed non-owner message"
+            }),
+        )
+        .await;
+        assert_eq!(drop_status, 202);
+        let drop_receipt: InboxReceipt = serde_json::from_str(&drop_body).unwrap();
+        assert!(drop_receipt.ignored);
+
+        let (_abort, signal) = pi_plugin::AbortHandle::new();
+        let history_after_drop = driver
+            .read_thread_context(&webhook_thread, 50, signal.clone())
+            .await
+            .expect("read thread history after dropped prompt");
+        assert!(
+            history_after_drop.is_empty(),
+            "dropped prompts must not be recorded in thread_history, got: {history_after_drop:?}"
+        );
+
+        // 2. Duplicate prompt with same `dedupeKey` (`deduplicated: true`) MUST NOT be recorded twice.
+        for _ in 0..2 {
+            let (status, _) = send_http_post(
+                addr,
+                "/v1/inbox/ci-pipeline",
+                Some("secret-xyz"),
+                &json!({
+                    "text": "once-only prompt",
+                    "dedupeKey": "dedupe-key-1"
+                }),
+            )
+            .await;
+            assert_eq!(status, 202);
+        }
+        let history_after_dup = driver
+            .read_thread_context(&webhook_thread, 50, signal)
+            .await
+            .expect("read thread history after duplicate prompt");
+        assert_eq!(
+            history_after_dup.len(),
+            1,
+            "deduplicated prompt replay must not duplicate thread_history entries"
+        );
+
+        // 3. Thread history ring buffer caps at `MAX_WEBHOOK_THREAD_HISTORY`, evicting oldest first.
+        let mut overflow = Vec::with_capacity(MAX_WEBHOOK_THREAD_HISTORY + 10);
+        for idx in 0..(MAX_WEBHOOK_THREAD_HISTORY + 10) {
+            overflow.push(ThreadContextMessage {
+                external_message_id: format!("seed-{idx}"),
+                sender: ChannelPrincipal::new("local-owner"),
+                text: format!("msg-{idx}"),
+                timestamp_ms: Some(idx as i64),
+            });
+        }
+        plugin.seed_thread_context(webhook_thread.clone(), overflow);
+        let (_abort2, signal2) = pi_plugin::AbortHandle::new();
+        let bounded = driver
+            .read_thread_context(&webhook_thread, MAX_WEBHOOK_THREAD_HISTORY + 50, signal2)
+            .await
+            .expect("read bounded thread context");
+        assert_eq!(bounded.len(), MAX_WEBHOOK_THREAD_HISTORY);
+        assert_eq!(bounded[0].external_message_id, "seed-10");
+
+        driver.shutdown(Duration::from_secs(2)).await;
     }
 }

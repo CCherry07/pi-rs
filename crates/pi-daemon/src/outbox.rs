@@ -25,6 +25,7 @@ pub const MAX_RECENT_NOTIFICATIONS_PROMPT_BYTES: usize = 3_500;
 const QUIET_HOURS_META_KEY: &str = "quiet_hours_config";
 const DEFAULT_OWNER_ROUTE_META_KEY: &str = "default_owner_route";
 const NOTIFICATION_LOG_PRUNE_AGE_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
+const DEFAULT_OUTBOX_LEASE_TTL_MS: i64 = 60_000;
 
 /// Destination specification for an Outbox item before pairing resolution.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -558,6 +559,11 @@ impl RunOutboxContext {
     }
 
     pub fn with_access_profile(mut self, access_profile: AccessProfile) -> Self {
+        if let AccessProfile::GuestOncall { ref workspace } = access_profile
+            && self.workspace.is_none()
+        {
+            self.workspace = Some(workspace.clone());
+        }
         self.access_profile = access_profile;
         self
     }
@@ -811,17 +817,7 @@ impl DurableOutbox {
         mut request: OutboxEnqueueRequest,
         now_ms: i64,
     ) -> Result<OutboxRecord, DaemonError> {
-        if matches!(request.target, OutboxTarget::DefaultOwner)
-            && !matches!(run_ctx.target(), OutboxTarget::DefaultOwner)
-        {
-            request.target = run_ctx.target().clone();
-        }
-        if request.workspace.is_none() {
-            request.workspace = run_ctx.workspace().map(str::to_owned);
-        }
-        if request.reply_to_message_id.is_none() {
-            request.reply_to_message_id = run_ctx.reply_to_message_id().map(str::to_owned);
-        }
+        enforce_and_populate_run_context(run_ctx, &mut request)?;
         let record = self.enqueue(request, now_ms)?;
         run_ctx.record_explicit_send();
         Ok(record)
@@ -849,12 +845,7 @@ impl DurableOutbox {
                     OutboundLevel::DirectReply,
                     body,
                 );
-                if let Some(ws) = run_ctx.workspace() {
-                    req = req.with_workspace(ws);
-                }
-                if let Some(reply_to) = run_ctx.reply_to_message_id() {
-                    req = req.with_reply_to_message_id(reply_to);
-                }
+                enforce_and_populate_run_context(run_ctx, &mut req)?;
                 let record = self.enqueue(req, now_ms)?;
                 Ok(FinalizeRunOutcome::AutoReplied {
                     record: Box::new(record),
@@ -1045,6 +1036,7 @@ impl DurableOutbox {
 pub struct OutboxDispatcher {
     outbox: DurableOutbox,
     retry_policy: OutboxRetryPolicy,
+    lease_ttl_ms: i64,
 }
 
 impl OutboxDispatcher {
@@ -1052,11 +1044,17 @@ impl OutboxDispatcher {
         Self {
             outbox,
             retry_policy: OutboxRetryPolicy::default(),
+            lease_ttl_ms: DEFAULT_OUTBOX_LEASE_TTL_MS,
         }
     }
 
     pub fn with_retry_policy(mut self, retry_policy: OutboxRetryPolicy) -> Self {
         self.retry_policy = retry_policy;
+        self
+    }
+
+    pub fn with_lease_ttl_ms(mut self, lease_ttl_ms: i64) -> Self {
+        self.lease_ttl_ms = lease_ttl_ms.max(1);
         self
     }
 
@@ -1084,14 +1082,15 @@ impl OutboxDispatcher {
         signal: AbortSignal,
     ) -> Result<DispatchReport, DaemonError> {
         let mut report = self.release_and_merge_quiet_hours_due(now_ms)?;
-        let due_pending = self.load_due_pending(now_ms)?;
+        let (claim_token, due_pending) = self.claim_due_pending(now_ms)?;
 
-        for record in due_pending {
+        for (idx, record) in due_pending.iter().enumerate() {
             if signal.is_aborted() {
+                self.restore_aborted_claims(&claim_token, &due_pending[idx..], now_ms)?;
                 break;
             }
             let Some(delivery) = record.to_outbound_delivery() else {
-                self.mark_local_retained(&record.delivery_id, None, now_ms)?;
+                self.mark_local_retained(&record.delivery_id, &claim_token, None, now_ms)?;
                 report.local_retained += 1;
                 continue;
             };
@@ -1101,6 +1100,7 @@ impl OutboxDispatcher {
                     let delivered_at = receipt.delivered_at_ms.unwrap_or(now_ms);
                     self.mark_delivered(
                         &record.delivery_id,
+                        &claim_token,
                         record.attempt_count.saturating_add(1),
                         delivered_at,
                         receipt.external_message_id.as_deref(),
@@ -1111,17 +1111,20 @@ impl OutboxDispatcher {
                 Err(ChannelDeliveryError::UnknownChannel { channel_id }) => {
                     self.mark_local_retained(
                         &record.delivery_id,
+                        &claim_token,
                         Some(&format!("no active channel registered for {channel_id}")),
                         now_ms,
                     )?;
                     report.local_retained += 1;
                 }
                 Err(ChannelDeliveryError::Aborted) => {
+                    self.restore_aborted_claims(&claim_token, &due_pending[idx..], now_ms)?;
                     break;
                 }
                 Err(ChannelDeliveryError::Permanent { message }) => {
                     self.mark_dead_letter(
                         &record.delivery_id,
+                        &claim_token,
                         record.attempt_count.saturating_add(1),
                         &message,
                         now_ms,
@@ -1137,6 +1140,7 @@ impl OutboxDispatcher {
                     if next_attempts >= max_attempts {
                         self.mark_dead_letter(
                             &record.delivery_id,
+                            &claim_token,
                             next_attempts,
                             &message,
                             now_ms,
@@ -1150,6 +1154,7 @@ impl OutboxDispatcher {
                             now_ms.saturating_add(i64::try_from(delay_ms).unwrap_or(i64::MAX));
                         self.schedule_retry(
                             &record.delivery_id,
+                            &claim_token,
                             next_attempts,
                             next_attempt_at_ms,
                             &message,
@@ -1292,29 +1297,79 @@ impl OutboxDispatcher {
         })
     }
 
-    fn load_due_pending(&self, now_ms: i64) -> Result<Vec<OutboxRecord>, DaemonError> {
-        self.outbox.store.with_conn(|conn| {
-            let mut stmt = conn
-                .prepare(&format!(
-                    "SELECT {OUTBOX_SELECT_COLUMNS}
-                     FROM outbox_items
-                     WHERE status = 'pending'
-                       AND next_attempt_at_ms <= ?1
-                     ORDER BY next_attempt_at_ms ASC, seq ASC"
-                ))
+    fn claim_due_pending(&self, now_ms: i64) -> Result<(String, Vec<OutboxRecord>), DaemonError> {
+        let claim_token = Uuid::now_v7().to_string();
+        let lease_until_ms = now_ms.saturating_add(self.lease_ttl_ms);
+
+        self.outbox.store.with_immediate_tx(|tx| {
+            let items = {
+                let mut stmt = tx
+                    .prepare(&format!(
+                        "SELECT {OUTBOX_SELECT_COLUMNS}
+                         FROM outbox_items
+                         WHERE status = 'pending'
+                           AND next_attempt_at_ms <= ?1
+                           AND (claim_token IS NULL OR lease_until_ms IS NULL OR lease_until_ms <= ?1)
+                         ORDER BY next_attempt_at_ms ASC, seq ASC"
+                    ))
+                    .map_err(classify_sqlite_error)?;
+                let mut rows = stmt.query(params![now_ms]).map_err(classify_sqlite_error)?;
+                let mut claimed = Vec::new();
+                while let Some(row) = rows.next().map_err(classify_sqlite_error)? {
+                    claimed.push(decode_outbox_row(row)?);
+                }
+                claimed
+            };
+
+            for item in &items {
+                tx.execute(
+                    "UPDATE outbox_items
+                     SET claim_token = ?1,
+                         lease_until_ms = ?2,
+                         updated_at_ms = ?3
+                     WHERE delivery_id = ?4
+                       AND status = 'pending'",
+                    params![claim_token, lease_until_ms, now_ms, item.delivery_id],
+                )
                 .map_err(classify_sqlite_error)?;
-            let mut rows = stmt.query(params![now_ms]).map_err(classify_sqlite_error)?;
-            let mut items = Vec::new();
-            while let Some(row) = rows.next().map_err(classify_sqlite_error)? {
-                items.push(decode_outbox_row(row)?);
             }
-            Ok(items)
+
+            Ok((claim_token, items))
+        })
+    }
+
+    fn restore_aborted_claims(
+        &self,
+        claim_token: &str,
+        remaining: &[OutboxRecord],
+        now_ms: i64,
+    ) -> Result<(), DaemonError> {
+        if remaining.is_empty() {
+            return Ok(());
+        }
+        self.outbox.store.with_immediate_tx(|tx| {
+            for item in remaining {
+                tx.execute(
+                    "UPDATE outbox_items
+                     SET status = 'pending',
+                         next_attempt_at_ms = ?1,
+                         claim_token = NULL,
+                         lease_until_ms = NULL,
+                         updated_at_ms = ?1
+                     WHERE delivery_id = ?2
+                       AND claim_token = ?3",
+                    params![now_ms, item.delivery_id, claim_token],
+                )
+                .map_err(classify_sqlite_error)?;
+            }
+            Ok(())
         })
     }
 
     fn mark_delivered(
         &self,
         delivery_id: &str,
+        claim_token: &str,
         attempt_count: u32,
         delivered_at_ms: i64,
         external_message_id: Option<&str>,
@@ -1328,14 +1383,18 @@ impl OutboxDispatcher {
                      delivered_at_ms = ?2,
                      external_message_id = ?3,
                      last_error = NULL,
+                     claim_token = NULL,
+                     lease_until_ms = NULL,
                      updated_at_ms = ?4
-                 WHERE delivery_id = ?5",
+                 WHERE delivery_id = ?5
+                   AND claim_token = ?6",
                 params![
                     i64::from(attempt_count),
                     delivered_at_ms,
                     external_message_id,
                     now_ms,
-                    delivery_id
+                    delivery_id,
+                    claim_token
                 ],
             )
             .map_err(classify_sqlite_error)?;
@@ -1346,6 +1405,7 @@ impl OutboxDispatcher {
     fn schedule_retry(
         &self,
         delivery_id: &str,
+        claim_token: &str,
         attempt_count: u32,
         next_attempt_at_ms: i64,
         error_message: &str,
@@ -1358,14 +1418,18 @@ impl OutboxDispatcher {
                      attempt_count = ?1,
                      next_attempt_at_ms = ?2,
                      last_error = ?3,
+                     claim_token = NULL,
+                     lease_until_ms = NULL,
                      updated_at_ms = ?4
-                 WHERE delivery_id = ?5",
+                 WHERE delivery_id = ?5
+                   AND claim_token = ?6",
                 params![
                     i64::from(attempt_count),
                     next_attempt_at_ms,
                     error_message,
                     now_ms,
-                    delivery_id
+                    delivery_id,
+                    claim_token
                 ],
             )
             .map_err(classify_sqlite_error)?;
@@ -1376,6 +1440,7 @@ impl OutboxDispatcher {
     fn mark_local_retained(
         &self,
         delivery_id: &str,
+        claim_token: &str,
         reason: Option<&str>,
         now_ms: i64,
     ) -> Result<(), DaemonError> {
@@ -1384,9 +1449,12 @@ impl OutboxDispatcher {
                 "UPDATE outbox_items
                  SET status = 'local_retained',
                      last_error = COALESCE(?1, last_error),
+                     claim_token = NULL,
+                     lease_until_ms = NULL,
                      updated_at_ms = ?2
-                 WHERE delivery_id = ?3",
-                params![reason, now_ms, delivery_id],
+                 WHERE delivery_id = ?3
+                   AND claim_token = ?4",
+                params![reason, now_ms, delivery_id, claim_token],
             )
             .map_err(classify_sqlite_error)?;
             Ok(())
@@ -1396,6 +1464,7 @@ impl OutboxDispatcher {
     fn mark_dead_letter(
         &self,
         delivery_id: &str,
+        claim_token: &str,
         attempt_count: u32,
         error_message: &str,
         now_ms: i64,
@@ -1406,9 +1475,29 @@ impl OutboxDispatcher {
                  SET status = 'dead_letter',
                      attempt_count = ?1,
                      last_error = ?2,
+                     claim_token = NULL,
+                     lease_until_ms = NULL,
                      updated_at_ms = ?3
-                 WHERE delivery_id = ?4",
-                params![i64::from(attempt_count), error_message, now_ms, delivery_id],
+                 WHERE delivery_id = ?4
+                   AND claim_token = ?5",
+                params![
+                    i64::from(attempt_count),
+                    error_message,
+                    now_ms,
+                    delivery_id,
+                    claim_token
+                ],
+            )
+            .map_err(classify_sqlite_error)?;
+            tx.execute(
+                "DELETE FROM notification_log
+                 WHERE delivery_id = ?1
+                    OR delivery_id IN (
+                        SELECT delivery_id
+                        FROM outbox_items
+                        WHERE merged_into_delivery_id = ?1
+                    )",
+                params![delivery_id],
             )
             .map_err(classify_sqlite_error)?;
             Ok(())
@@ -1434,6 +1523,80 @@ struct NotificationLedgerEntry {
 
 fn clean_opt_string(input: Option<String>) -> Option<String> {
     input.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+}
+
+fn enforce_and_populate_run_context(
+    run_ctx: &RunOutboxContext,
+    request: &mut OutboxEnqueueRequest,
+) -> Result<(), DaemonError> {
+    match run_ctx.access_profile() {
+        AccessProfile::GuestOncall {
+            workspace: allowed_workspace,
+        } => {
+            let Some(guest_thread) = run_ctx.source_thread() else {
+                return Err(DaemonError::InvalidInput(
+                    "guest oncall session requires a bound source thread for outbox delivery"
+                        .to_owned(),
+                ));
+            };
+            match run_ctx.target() {
+                OutboxTarget::DefaultOwner => {
+                    return Err(DaemonError::InvalidInput(
+                        "guest oncall session cannot route outbox messages to default_owner_route"
+                            .to_owned(),
+                    ));
+                }
+                OutboxTarget::Thread { thread } if thread != guest_thread => {
+                    return Err(DaemonError::InvalidInput(
+                        "guest oncall session target thread does not match bound source thread"
+                            .to_owned(),
+                    ));
+                }
+                OutboxTarget::Thread { .. } => {}
+            }
+
+            match &request.target {
+                OutboxTarget::DefaultOwner => {
+                    return Err(DaemonError::InvalidInput(
+                        "guest oncall session cannot target default_owner_route".to_owned(),
+                    ));
+                }
+                OutboxTarget::Thread { thread } if thread != guest_thread => {
+                    return Err(DaemonError::InvalidInput(
+                        "guest oncall session cannot route outbox messages outside its bound thread"
+                            .to_owned(),
+                    ));
+                }
+                OutboxTarget::Thread { .. } => {
+                    request.target = OutboxTarget::thread(guest_thread.clone());
+                }
+            }
+
+            if let Some(requested_ws) = clean_opt_string(request.workspace.take())
+                && requested_ws != *allowed_workspace
+            {
+                return Err(DaemonError::InvalidInput(format!(
+                    "guest oncall session is restricted to workspace {allowed_workspace:?} (got {requested_ws:?})"
+                )));
+            }
+            request.workspace = Some(allowed_workspace.clone());
+        }
+        AccessProfile::Owner { .. } => {
+            if matches!(request.target, OutboxTarget::DefaultOwner)
+                && !matches!(run_ctx.target(), OutboxTarget::DefaultOwner)
+            {
+                request.target = run_ctx.target().clone();
+            }
+            if request.workspace.is_none() {
+                request.workspace = run_ctx.workspace().map(str::to_owned);
+            }
+        }
+    }
+
+    if request.reply_to_message_id.is_none() {
+        request.reply_to_message_id = run_ctx.reply_to_message_id().map(str::to_owned);
+    }
+    Ok(())
 }
 
 fn canonical_thread_key(thread: &ThreadKey) -> Result<String, DaemonError> {
@@ -2438,6 +2601,222 @@ mod tests {
         assert!(
             !prompt.contains("topic-entry-00"),
             "oldest notification must be truncated first when over 3,500-byte cap: {prompt}"
+        );
+    }
+
+    struct SlowBarrierChannel {
+        channel_id: &'static str,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        invocations: AtomicUsize,
+        abort_first: std::sync::atomic::AtomicBool,
+    }
+
+    impl SlowBarrierChannel {
+        fn new(channel_id: &'static str, abort_first: bool) -> Self {
+            Self {
+                channel_id,
+                entered: Arc::new(tokio::sync::Notify::new()),
+                release: Arc::new(tokio::sync::Notify::new()),
+                invocations: AtomicUsize::new(0),
+                abort_first: std::sync::atomic::AtomicBool::new(abort_first),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl ChannelPlugin for SlowBarrierChannel {
+        type Options = ();
+
+        fn channel_id(&self) -> &str {
+            self.channel_id
+        }
+
+        async fn deliver(
+            &self,
+            _item: OutboundDelivery,
+            _signal: AbortSignal,
+        ) -> Result<OutboundReceipt, ChannelDeliveryError> {
+            let call_num = self.invocations.fetch_add(1, Ordering::SeqCst) + 1;
+            if self.abort_first.swap(false, Ordering::SeqCst) {
+                return Err(ChannelDeliveryError::Aborted);
+            }
+            let release_wait = self.release.notified();
+            tokio::pin!(release_wait);
+            release_wait.as_mut().enable();
+            self.entered.notify_waiters();
+            release_wait.await;
+            Ok(OutboundReceipt::with_message_id(format!(
+                "{}:slow-{call_num}",
+                self.channel_id
+            )))
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_dispatch_due_never_double_delivers_slow_pending_item_and_restores_aborted()
+    {
+        let sandbox = tempfile::tempdir().expect("create tempdir");
+        let dir = PrivateDaemonDir::open(&sandbox.path().join("agent")).expect("open daemon dir");
+        let store = DaemonStore::open(&dir).expect("open store");
+        let pairing = PairingService::new(store.clone());
+        let outbox = DurableOutbox::new(store, pairing.clone());
+
+        let owner_dm = ThreadKey::new("feishu", "dm-owner");
+        pairing
+            .bind_owner("feishu", "owner", &owner_dm, true, 1_000)
+            .expect("bind owner");
+
+        let slow_channel = Arc::new(SlowBarrierChannel::new("feishu", true));
+        let driver = Arc::new(
+            ChannelPluginDriver::new(vec![slow_channel.clone()]).expect("build slow driver"),
+        );
+
+        let item = outbox
+            .enqueue(
+                OutboxEnqueueRequest::to_default_owner(
+                    OutboundLevel::Urgent,
+                    "Single delivery only",
+                ),
+                10_000,
+            )
+            .expect("enqueue item");
+
+        // 1. `ChannelDeliveryError::Aborted` restores item to `Pending` at `now_ms` with `attempt_count == 0`.
+        let aborted_report = outbox
+            .dispatch_due(&driver, 10_500)
+            .await
+            .expect("aborted dispatch");
+        assert_eq!(aborted_report.delivered, 0);
+        let after_abort = outbox.get_record(&item.delivery_id).unwrap().unwrap();
+        assert_eq!(after_abort.status, OutboxStatus::Pending);
+        assert_eq!(after_abort.attempt_count, 0);
+        assert_eq!(after_abort.next_attempt_at_ms, 10_500);
+
+        // 2. Two concurrent `dispatch_due` calls while `deliver` is suspended across `.await`
+        //    must claim and deliver the item strictly ONCE.
+        let entered_wait = slow_channel.entered.notified();
+        tokio::pin!(entered_wait);
+        entered_wait.as_mut().enable();
+
+        let dispatcher_a = OutboxDispatcher::new(outbox.clone());
+        let driver_a = Arc::clone(&driver);
+        let handle_a =
+            tokio::spawn(async move { dispatcher_a.dispatch_due(&driver_a, 11_000).await });
+
+        entered_wait.await;
+
+        let dispatcher_b = OutboxDispatcher::new(outbox.clone());
+        let report_b = dispatcher_b
+            .dispatch_due(&driver, 11_000)
+            .await
+            .expect("concurrent second dispatch_due");
+        assert_eq!(
+            report_b.delivered, 0,
+            "concurrent dispatch_due must not double-deliver leased in-flight item"
+        );
+
+        slow_channel.release.notify_waiters();
+        let report_a = handle_a
+            .await
+            .expect("join first dispatch_due")
+            .expect("first dispatch_due result");
+        assert_eq!(report_a.delivered, 1);
+
+        // Total invocations: 1 aborted + 1 delivered = 2 (never 3).
+        assert_eq!(slow_channel.invocations.load(Ordering::SeqCst), 2);
+        let settled = outbox.get_record(&item.delivery_id).unwrap().unwrap();
+        assert_eq!(settled.status, OutboxStatus::Delivered);
+        assert_eq!(settled.attempt_count, 1);
+    }
+
+    #[tokio::test]
+    async fn dead_lettered_items_are_evicted_from_notification_log_so_re_alerts_are_not_suppressed()
+    {
+        let sandbox = tempfile::tempdir().expect("create tempdir");
+        let dir = PrivateDaemonDir::open(&sandbox.path().join("agent")).expect("open daemon dir");
+        let store = DaemonStore::open(&dir).expect("open store");
+        let pairing = PairingService::new(store.clone());
+        let outbox = DurableOutbox::new(store, pairing.clone());
+        let dispatcher =
+            OutboxDispatcher::new(outbox.clone()).with_retry_policy(OutboxRetryPolicy {
+                max_attempts: 2,
+                base_backoff_ms: 1_000,
+                max_backoff_ms: 10_000,
+            });
+
+        let owner_dm = ThreadKey::new("feishu", "dm-owner");
+        pairing
+            .bind_owner("feishu", "owner", &owner_dm, true, 1_000)
+            .expect("bind owner");
+
+        let channel = Arc::new(ScriptedChannel::new("feishu"));
+        let driver = ChannelPluginDriver::new(vec![channel.clone()]).expect("build driver");
+
+        let perm_item = outbox
+            .enqueue(
+                OutboxEnqueueRequest::to_default_owner(OutboundLevel::Urgent, "Primary DB down")
+                    .with_workspace("svc-order")
+                    .with_topic_key("db:primary-down"),
+                5_000,
+            )
+            .expect("enqueue permanent-fail item");
+        let retry_item = outbox
+            .enqueue(
+                OutboxEnqueueRequest::to_default_owner(OutboundLevel::Urgent, "Redis cluster down")
+                    .with_workspace("svc-order")
+                    .with_topic_key("redis:cluster-down"),
+                5_100,
+            )
+            .expect("enqueue retry-exhaust item");
+
+        // While queued/pending, anti-nag ledger sees both topics.
+        let initial_prompt = outbox
+            .recent_notifications_prompt(Some("svc-order"), 0)
+            .expect("queued items initially visible");
+        assert!(initial_prompt.contains("db:primary-down"));
+        assert!(initial_prompt.contains("redis:cluster-down"));
+
+        // Item 1 fails permanently; Item 2 fails retryably twice and hits `max_attempts = 2` -> DeadLetter.
+        channel.push_outcome(Err(ChannelDeliveryError::permanent("bot kicked from chat")));
+        channel.push_outcome(Err(ChannelDeliveryError::retryable(
+            "503 gateway",
+            Some(500),
+        )));
+        channel.push_outcome(Err(ChannelDeliveryError::retryable(
+            "503 gateway",
+            Some(500),
+        )));
+
+        let r1 = dispatcher.dispatch_due(&driver, 5_100).await.unwrap();
+        assert_eq!(r1.dead_lettered, 1);
+        assert_eq!(r1.retried, 1);
+
+        let r2 = dispatcher.dispatch_due(&driver, 5_600).await.unwrap();
+        assert_eq!(r2.dead_lettered, 1);
+
+        assert_eq!(
+            outbox
+                .get_record(&perm_item.delivery_id)
+                .unwrap()
+                .unwrap()
+                .status,
+            OutboxStatus::DeadLetter
+        );
+        assert_eq!(
+            outbox
+                .get_record(&retry_item.delivery_id)
+                .unwrap()
+                .unwrap()
+                .status,
+            OutboxStatus::DeadLetter
+        );
+
+        // Once dead-lettered (never delivered to owner), neither topic may remain in the 48h anti-nag prompt.
+        assert_eq!(
+            outbox.recent_notifications_prompt(Some("svc-order"), 0),
+            None,
+            "dead-lettered notifications must be evicted from notification_log"
         );
     }
 }
