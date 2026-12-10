@@ -62,6 +62,17 @@ impl Scheduler {
         if context.session.execution_origin()? != SessionExecutionOrigin::User {
             return Ok(());
         }
+        if self
+            .worker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+        {
+            return Ok(());
+        }
+        if is_live_daemon_socket(self.options.daemon_socket_probe.as_deref()).await {
+            return Ok(());
+        }
         let mut worker = self
             .worker
             .lock()
@@ -96,6 +107,28 @@ impl Scheduler {
             })?;
         }
         Ok(())
+    }
+}
+
+async fn is_live_daemon_socket(probe_path: Option<&std::path::Path>) -> bool {
+    let Some(path) = probe_path else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        matches!(
+            tokio::time::timeout(
+                Duration::from_millis(500),
+                tokio::net::UnixStream::connect(path),
+            )
+            .await,
+            Ok(Ok(_))
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
     }
 }
 

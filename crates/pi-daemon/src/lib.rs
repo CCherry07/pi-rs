@@ -12,6 +12,7 @@ pub mod inbox;
 pub mod outbox;
 pub mod pairing;
 pub mod store;
+pub mod timers;
 pub mod tools;
 pub mod webhook_channel;
 
@@ -29,6 +30,11 @@ pub use outbox::{
 };
 pub use pairing::{AccessProfile, MAX_PAIRING_CODE_ATTEMPTS, PAIRING_CODE_TTL_MS, PairingService};
 pub use store::{DaemonStore, SCHEMA_VERSION};
+pub use timers::{
+    DueTimerJob, DueTimerSource, FOLLOW_UP_DEPTH_METADATA_KEY, GlobalTimerTicker, TIMER_CHANNEL_ID,
+    TIMER_PRINCIPAL_ID, TimerJobLease, TimerRunOutcome, TimerTickReport,
+    apply_chain_depth_to_environment, effective_chain_depth_for_claim, timer_dedupe_key,
+};
 pub use tools::{
     CHANNEL_THREAD_CONTEXT_TOOL_NAME, ChannelThreadContextTool, OUTBOX_SEND_TOOL_NAME,
     OutboxAttachmentRef, OutboxSendTool, channel_thread_context_tool, outbox_send_tool,

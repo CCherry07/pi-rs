@@ -6,9 +6,9 @@ use serde::{Deserialize, Serialize};
 use crate::{Error, Result};
 
 /// Persist absolute one-shots so reopening never restarts their relative delay.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub(crate) enum Schedule {
+pub enum Schedule {
     Once {
         at: i64,
     },

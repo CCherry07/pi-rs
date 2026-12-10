@@ -7,6 +7,25 @@ mod schedule;
 mod store;
 
 pub use presentation::SchedulePresenter;
+pub use schedule::Schedule;
+pub use store::{Claim, Job, Run, Status, claim_due_jobs};
+
+pub const FOLLOW_UP_DEPTH_METADATA_KEY: &str = "pi-rs.followup-depth";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FollowUpLimits {
+    pub min_delay_seconds: u64,
+    pub max_chain_depth: u32,
+}
+
+impl Default for FollowUpLimits {
+    fn default() -> Self {
+        Self {
+            min_delay_seconds: 30,
+            max_chain_depth: 8,
+        }
+    }
+}
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -29,15 +48,17 @@ pub enum Error {
     Context(#[from] pi_plugin::PluginContextError),
 }
 
-type Result<T> = std::result::Result<T, Error>;
+pub type Result<T> = std::result::Result<T, Error>;
 
 /// Construction is side-effect free. Project schedules are visible only when
 /// the host's existing project-trust decision allows project resources.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct ScheduleOptions {
     cwd: PathBuf,
     global: PathBuf,
     project: Option<PathBuf>,
+    follow_up_limits: FollowUpLimits,
+    daemon_socket_probe: Option<PathBuf>,
 }
 
 impl ScheduleOptions {
@@ -46,7 +67,35 @@ impl ScheduleOptions {
             cwd: cwd.to_path_buf(),
             global: agent_dir.join("schedule"),
             project: project_trusted.then(|| cwd.join(".pi/schedule")),
+            follow_up_limits: FollowUpLimits::default(),
+            daemon_socket_probe: None,
         }
+    }
+
+    pub fn with_daemon_socket_probe(mut self, path: PathBuf) -> Self {
+        self.daemon_socket_probe = Some(path);
+        self
+    }
+
+    pub fn with_follow_up_limits(mut self, limits: FollowUpLimits) -> Self {
+        self.follow_up_limits = limits;
+        self
+    }
+
+    pub fn follow_up_limits(&self) -> FollowUpLimits {
+        self.follow_up_limits
+    }
+
+    pub fn daemon_socket_probe(&self) -> Option<&Path> {
+        self.daemon_socket_probe.as_deref()
+    }
+
+    pub fn global_store_root(&self) -> &Path {
+        &self.global
+    }
+
+    pub fn project_store_root(&self) -> Option<&Path> {
+        self.project.as_deref()
     }
 
     fn store(&self, scope: interface::Scope) -> Result<store::Store> {

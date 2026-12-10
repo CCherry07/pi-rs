@@ -15,7 +15,7 @@ const MAX_HISTORY: usize = 500;
 const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct Job {
+pub struct Job {
     pub id: String,
     pub name: String,
     pub cwd: PathBuf,
@@ -31,11 +31,13 @@ pub(crate) struct Job {
     pub max_runs: Option<u64>,
     pub runs: u64,
     pub notify: bool,
+    #[serde(default)]
+    pub chain_depth: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum Status {
+pub enum Status {
     Running,
     Completed,
     Failed,
@@ -45,7 +47,7 @@ pub(crate) enum Status {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct Run {
+pub struct Run {
     pub id: String,
     pub job_id: String,
     pub cwd: PathBuf,
@@ -83,10 +85,44 @@ pub(crate) struct Store {
 /// The OS lock is held for the *whole* attempt, independently of metadata
 /// transactions. A crashed owner releases it automatically. Lock files are
 /// never unlinked: another process may still have the original inode open.
-pub(crate) struct Claim {
+pub struct Claim {
     pub job: Job,
     pub run: Run,
+    store: Store,
     _lock: File,
+}
+
+impl Claim {
+    pub fn store_root(&self) -> &Path {
+        &self.store.root
+    }
+
+    pub fn finish_run(self, run: Run) -> Result<()> {
+        self.store.finish(run)
+    }
+
+    pub fn finish(
+        self,
+        status: Status,
+        finished_at: i64,
+        session_id: Option<String>,
+        output: String,
+        error: Option<String>,
+    ) -> Result<()> {
+        let mut run = self.run.clone();
+        run.status = status;
+        run.finished_at = Some(finished_at);
+        run.session_id = session_id;
+        run.output = output;
+        run.error = error;
+        self.finish_run(run)
+    }
+}
+
+/// Claims all currently due (or manually requested) jobs in `store_root` across
+/// workspaces, returning each claimed attempt together with its live per-job OS lock.
+pub fn claim_due_jobs(store_root: &Path, now_ms: i64) -> Result<Vec<Claim>> {
+    Store::new(store_root.to_path_buf()).claim_all_due(now_ms)
 }
 
 impl Store {
@@ -174,6 +210,85 @@ impl Store {
     #[cfg(test)]
     pub fn claim(&self, cwd: &Path, now: i64) -> Result<Option<Claim>> {
         self.claim_workspace(&pi_workspace::WorkspaceSpec::from_cwd(cwd), now)
+    }
+
+    pub fn claim_all_due(&self, now: i64) -> Result<Vec<Claim>> {
+        if !self.root.join("jobs.json").exists() {
+            return Ok(Vec::new());
+        }
+        self.transaction(|db| {
+            for run in db
+                .runs
+                .iter_mut()
+                .filter(|run| run.status == Status::Running)
+            {
+                if self.run_lock(&run.job_id)?.is_some() {
+                    run.status = Status::Unknown;
+                    run.finished_at = Some(now);
+                    run.error = Some(
+                        "execution owner stopped without a terminal record; not replayed".into(),
+                    );
+                }
+            }
+            let mut candidates: Vec<usize> = (0..db.jobs.len()).collect();
+            candidates.sort_by_key(|index| {
+                let job = &db.jobs[*index];
+                (
+                    if job.manual_requested {
+                        i64::MIN
+                    } else {
+                        job.next_run_at.unwrap_or(i64::MAX)
+                    },
+                    job.runs,
+                )
+            });
+            let mut claims = Vec::new();
+            for index in candidates {
+                let job = &mut db.jobs[index];
+                let due = job.enabled && job.next_run_at.is_some_and(|at| at <= now);
+                if !due && !job.manual_requested {
+                    continue;
+                }
+                let Some(lock) = self.run_lock(&job.id)? else {
+                    continue;
+                };
+                let run = Run {
+                    id: Uuid::now_v7().to_string(),
+                    job_id: job.id.clone(),
+                    cwd: job.cwd.clone(),
+                    scheduled_at: if job.manual_requested {
+                        None
+                    } else {
+                        job.next_run_at
+                    },
+                    started_at: now,
+                    finished_at: None,
+                    status: Status::Running,
+                    session_id: None,
+                    output: String::new(),
+                    error: None,
+                };
+                job.manual_requested = false;
+                job.runs = job
+                    .runs
+                    .checked_add(1)
+                    .ok_or_else(|| Error::Invalid("run counter overflow".into()))?;
+                if !job.schedule.recurring() || job.max_runs.is_some_and(|max| job.runs >= max) {
+                    job.enabled = false;
+                    job.next_run_at = None;
+                } else if due {
+                    job.next_run_at = Some(job.schedule.next(now)?);
+                }
+                db.runs.push(run.clone());
+                claims.push(Claim {
+                    job: job.clone(),
+                    run,
+                    store: self.clone(),
+                    _lock: lock,
+                });
+            }
+            Ok(claims)
+        })
     }
 
     pub fn claim_workspace(
@@ -266,6 +381,7 @@ impl Store {
                 return Ok(Some(Claim {
                     job: job.clone(),
                     run,
+                    store: self.clone(),
                     _lock: lock,
                 }));
             }
@@ -412,6 +528,7 @@ mod tests {
             max_runs: None,
             runs: 0,
             notify: true,
+            chain_depth: 0,
         }
     }
 
@@ -530,5 +647,57 @@ mod tests {
             .change(directory.path(), &job.id, "resume", 4000)
             .unwrap();
         assert_eq!(resumed.next_run_at, Some(5000));
+    }
+
+    #[test]
+    fn claim_due_jobs_spans_workspaces_and_recovers_unheld_crashed_runs() {
+        let directory = tempfile::tempdir().unwrap();
+        let store_root = directory.path().join("schedule");
+        let store = Store::new(store_root.clone());
+
+        let cwd_a = directory.path().join("repo-a");
+        let cwd_b = directory.path().join("repo-b");
+        let mut job_a = job(&cwd_a);
+        job_a.schedule = Schedule::Once { at: 1_000 };
+        job_a.chain_depth = 2;
+        let id_a = job_a.id.clone();
+        store.create(job_a).unwrap();
+
+        let mut job_b = job(&cwd_b);
+        job_b.next_run_at = Some(1_000);
+        let id_b = job_b.id.clone();
+        store.create(job_b).unwrap();
+
+        let mut claims = claim_due_jobs(&store_root, 1_000).unwrap();
+        assert_eq!(claims.len(), 2);
+        assert!(claim_due_jobs(&store_root, 1_500).unwrap().is_empty());
+
+        // Simulate a crash on `job_a` (drop claim without `finish`) and clean completion on `job_b`.
+        let pos_b = claims.iter().position(|c| c.job.id == id_b).unwrap();
+        let claim_b = claims.swap_remove(pos_b);
+        assert_eq!(claim_b.store_root(), store_root.as_path());
+        claim_b
+            .finish(
+                Status::Completed,
+                1_500,
+                Some("s-b".into()),
+                "ok".into(),
+                None,
+            )
+            .unwrap();
+        let crashed_a = claims.pop().unwrap();
+        assert_eq!(crashed_a.job.id, id_a);
+        assert_eq!(crashed_a.job.chain_depth, 2);
+        drop(crashed_a);
+
+        // Next global scan marks `job_a`'s orphaned run Unknown without replaying the one-shot,
+        // while claiming `job_b`'s next recurring window.
+        let next_claims = claim_due_jobs(&store_root, 2_500).unwrap();
+        assert_eq!(next_claims.len(), 1);
+        assert_eq!(next_claims[0].job.id, id_b);
+        assert_eq!(
+            store.history(&cwd_a, Some(&id_a)).unwrap()[0].status,
+            Status::Unknown
+        );
     }
 }

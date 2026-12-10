@@ -111,7 +111,7 @@ impl ToolPresenter for SchedulePresenter {
 
         let details = ctx.details();
         match action {
-            "create" => {
+            "create" | "follow_up" => {
                 let mut entries = Vec::new();
                 if let Some(expr) = arg_schedule {
                     entries.push(("schedule".to_string(), expr.to_string()));
@@ -140,6 +140,13 @@ impl ToolPresenter for SchedulePresenter {
                             "status".to_string(),
                             if enabled { "enabled" } else { "paused" }.to_string(),
                         ));
+                    }
+                    if let Some(depth) = job
+                        .get("chain_depth")
+                        .and_then(Value::as_u64)
+                        .filter(|d| *d > 0)
+                    {
+                        entries.push(("chain_depth".to_string(), depth.to_string()));
                     }
                 }
                 if !entries.is_empty() {

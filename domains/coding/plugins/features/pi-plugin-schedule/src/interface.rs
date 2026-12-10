@@ -10,7 +10,9 @@ use pi_workspace::CodingContextExt;
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 
-use crate::{Error, Result, ScheduleOptions, now_ms, schedule::Schedule, store::Job};
+use crate::{
+    Error, FollowUpLimits, Result, ScheduleOptions, now_ms, schedule::Schedule, store::Job,
+};
 
 #[derive(Clone, Copy, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -38,6 +40,16 @@ enum Action {
         #[serde(default)]
         paused: bool,
         #[serde(default = "yes")]
+        notify: bool,
+    },
+    FollowUp {
+        name: String,
+        prompt: String,
+        /// One-shot delay ('in 60s', 'in 5m', 'in 1h') or future RFC3339 timestamp.
+        schedule: String,
+        #[serde(default = "default_timeout")]
+        timeout_seconds: u64,
+        #[serde(default)]
         notify: bool,
     },
     List {},
@@ -77,34 +89,78 @@ fn yes() -> bool {
     true
 }
 
+fn validate_name_and_prompt(name: &str, prompt: &str) -> Result<()> {
+    if name.trim().is_empty()
+        || name.len() > 200
+        || prompt.trim().is_empty()
+        || prompt.len() > 64 * 1024
+    {
+        return Err(Error::Invalid(
+            "name must be 1–200 bytes and prompt 1–65536 bytes".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn parse_follow_up_schedule(schedule: &str, limits: FollowUpLimits, now: i64) -> Result<Schedule> {
+    let parsed = Schedule::parse(schedule, "UTC", now)?;
+    let Schedule::Once { at } = parsed else {
+        return Err(Error::Invalid(
+            "follow_up only accepts one-shot schedules ('in Ns/Nm/Nh/Nd' or a future RFC3339 timestamp); recurring 'every' and cron schedules require user creation"
+                .into(),
+        ));
+    };
+    let min_delay_ms = i64::try_from(limits.min_delay_seconds)
+        .unwrap_or(i64::MAX)
+        .saturating_mul(1_000);
+    if at.saturating_sub(now) < min_delay_ms {
+        return Err(Error::Invalid(format!(
+            "follow_up schedule must be at least {}s in the future",
+            limits.min_delay_seconds
+        )));
+    }
+    Ok(parsed)
+}
+
 impl Request {
     fn parse(value: Value) -> Result<Self> {
+        Self::parse_with_limits(value, FollowUpLimits::default(), now_ms())
+    }
+
+    fn parse_with_limits(value: Value, limits: FollowUpLimits, now: i64) -> Result<Self> {
         let request: Self = serde_json::from_value(value)?;
-        if let Action::Create {
-            name,
-            prompt,
-            schedule,
-            timezone,
-            timeout_seconds,
-            max_runs,
-            ..
-        } = &request.action
-        {
-            if name.trim().is_empty()
-                || name.len() > 200
-                || prompt.trim().is_empty()
-                || prompt.len() > 64 * 1024
-            {
-                return Err(Error::Invalid(
-                    "name must be 1–200 bytes and prompt 1–65536 bytes".into(),
-                ));
+        match &request.action {
+            Action::Create {
+                name,
+                prompt,
+                schedule,
+                timezone,
+                timeout_seconds,
+                max_runs,
+                ..
+            } => {
+                validate_name_and_prompt(name, prompt)?;
+                if !(1..=86_400).contains(timeout_seconds) || *max_runs == Some(0) {
+                    return Err(Error::Invalid(
+                        "timeout_seconds must be 1–86400; max_runs must be positive".into(),
+                    ));
+                }
+                Schedule::parse(schedule, timezone, now)?;
             }
-            if !(1..=86_400).contains(timeout_seconds) || *max_runs == Some(0) {
-                return Err(Error::Invalid(
-                    "timeout_seconds must be 1–86400; max_runs must be positive".into(),
-                ));
+            Action::FollowUp {
+                name,
+                prompt,
+                schedule,
+                timeout_seconds,
+                ..
+            } => {
+                validate_name_and_prompt(name, prompt)?;
+                if !(1..=86_400).contains(timeout_seconds) {
+                    return Err(Error::Invalid("timeout_seconds must be 1–86400".into()));
+                }
+                parse_follow_up_schedule(schedule, limits, now)?;
             }
-            Schedule::parse(schedule, timezone, now_ms())?;
+            _ => {}
         }
         Ok(request)
     }
@@ -179,6 +235,20 @@ fn tool_parameters() -> Arc<RawValue> {
                     "scope": {"type": "string", "enum": ["global", "project"]},
                     "job_id": {"type": "string", "minLength": 1}
                 }
+            },
+            {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["action", "name", "prompt", "schedule"],
+                "properties": {
+                    "action": {"type": "string", "enum": ["follow_up"]},
+                    "scope": {"type": "string", "enum": ["global", "project"]},
+                    "name": {"type": "string"},
+                    "prompt": {"type": "string"},
+                    "schedule": {"type": "string", "description": "One-shot delay (e.g. in 60s, in 5m, in 1h) or future RFC3339 timestamp"},
+                    "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 86400},
+                    "notify": {"type": "boolean"}
+                }
             }
         ]
         }))
@@ -194,7 +264,7 @@ impl Tool for ScheduleTool {
             output_schema: None,
             constrained_sampling: None,
             name: "schedule".into(), label: "Scheduled tasks".into(),
-            description: "Manage persistent scheduled prompts. Jobs run in fresh isolated sessions while a primary Pi session with the same workspace roots and execution directory is open and idle. Actions: create, list, pause, resume, remove, run_now, history. run_now queues an asynchronous run. Scope defaults to global; project requires trust. Creating a job snapshots the current workspace, model, thinking and active tools.".into(),
+            description: "Manage persistent scheduled prompts. Jobs run in fresh isolated sessions while a primary Pi session with the same workspace roots and execution directory is open and idle, or through the background daemon. Actions: create, follow_up, list, pause, resume, remove, run_now, history. Use follow_up for bounded one-shot delayed re-checks in background runs. run_now queues an asynchronous run. Scope defaults to global; project requires trust. Creating a job snapshots the current workspace, model, thinking and active tools.".into(),
             parameters: tool_parameters(),
             execution_mode: ToolExecutionMode::Sequential,
             prompt_snippet: Some("Schedule future or recurring work with the schedule tool.".into()),
@@ -205,7 +275,7 @@ impl Tool for ScheduleTool {
     fn validate_arguments(&self, input: &Arc<RawValue>) -> std::result::Result<(), ToolError> {
         let input = serde_json::from_str(input.get())
             .map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
-        Request::parse(input)
+        Request::parse_with_limits(input, self.options.follow_up_limits, now_ms())
             .map(|_| ())
             .map_err(|error| ToolError::InvalidArguments(error.to_string()))
     }
@@ -218,13 +288,38 @@ impl Tool for ScheduleTool {
         _: ToolUpdateSink,
     ) -> std::result::Result<ToolResult, ToolError> {
         context.signal().check().map_err(|_| ToolError::Aborted)?;
-        ensure_primary(context.session.execution_origin()?)
-            .map_err(|error| ToolError::Execution(error.to_string()))?;
+        let origin = context.session.execution_origin()?;
         let input = serde_json::from_str(input.get())
             .map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
-        let request = Request::parse(input)
+        let now = now_ms();
+        let request = Request::parse_with_limits(input, self.options.follow_up_limits, now)
             .map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
-        let selections = if matches!(request.action, Action::Create { .. }) {
+        let next_chain_depth = if matches!(request.action, Action::FollowUp { .. }) {
+            let current_depth = context
+                .env()
+                .metadata::<u32>(crate::FOLLOW_UP_DEPTH_METADATA_KEY)
+                .map_err(|error| {
+                    ToolError::Execution(format!(
+                        "invalid {} environment metadata: {error}",
+                        crate::FOLLOW_UP_DEPTH_METADATA_KEY
+                    ))
+                })?
+                .unwrap_or(0);
+            let max_depth = self.options.follow_up_limits.max_chain_depth;
+            if current_depth >= max_depth {
+                return Err(ToolError::Execution(format!(
+                    "follow_up chain depth limit reached ({current_depth}/{max_depth}); escalate to the user or wait for human input instead of scheduling another follow_up"
+                )));
+            }
+            current_depth.saturating_add(1)
+        } else {
+            ensure_primary(origin).map_err(|error| ToolError::Execution(error.to_string()))?;
+            0
+        };
+        let selections = if matches!(
+            request.action,
+            Action::Create { .. } | Action::FollowUp { .. }
+        ) {
             IsolatedSessionOptions {
                 model: context.models.selection()?,
                 thinking_level: context.models.thinking_level()?,
@@ -239,9 +334,16 @@ impl Tool for ScheduleTool {
             .map_err(|error| ToolError::Execution(error.to_string()))?
             .spec()
             .clone();
-        let result = manage(self.options.clone(), request, selections, workspace)
-            .await
-            .map_err(|error| ToolError::Execution(error.to_string()))?;
+        let result = manage(
+            self.options.clone(),
+            request,
+            selections,
+            workspace,
+            next_chain_depth,
+            now,
+        )
+        .await
+        .map_err(|error| ToolError::Execution(error.to_string()))?;
         let mut output =
             ToolResult::text(serde_json::to_string_pretty(&result).unwrap_or_default());
         output.details = Some(
@@ -304,9 +406,16 @@ impl Command for ScheduleCommand {
             .map_err(|error| CommandError::Execution(error.to_string()))?
             .spec()
             .clone();
-        let result = manage(self.options.clone(), request, selections, workspace)
-            .await
-            .map_err(|error| CommandError::Execution(error.to_string()))?;
+        let result = manage(
+            self.options.clone(),
+            request,
+            selections,
+            workspace,
+            0,
+            now_ms(),
+        )
+        .await
+        .map_err(|error| CommandError::Execution(error.to_string()))?;
         context.ui.notify(
             NoticeLevel::Info,
             serde_json::to_string_pretty(&result).unwrap_or_default(),
@@ -361,10 +470,11 @@ async fn manage(
     request: Request,
     selections: IsolatedSessionOptions,
     workspace: pi_workspace::WorkspaceSpec,
+    next_chain_depth: u32,
+    now: i64,
 ) -> Result<Value> {
     tokio::task::spawn_blocking(move || {
         let store = options.store(request.scope)?;
-        let now = now_ms();
         match request.action {
             Action::Create {
                 name,
@@ -393,6 +503,35 @@ async fn manage(
                     max_runs,
                     runs: 0,
                     notify,
+                    chain_depth: 0,
+                };
+                Ok(serde_json::to_value(store.create(job)?)?)
+            }
+            Action::FollowUp {
+                name,
+                prompt,
+                schedule,
+                timeout_seconds,
+                notify,
+            } => {
+                let schedule = parse_follow_up_schedule(&schedule, options.follow_up_limits, now)?;
+                let next_run_at = Some(schedule.next(now)?);
+                let job = Job {
+                    id: uuid::Uuid::now_v7().to_string(),
+                    name,
+                    cwd: options.cwd,
+                    workspace: Some(workspace),
+                    prompt,
+                    schedule,
+                    options: selections,
+                    enabled: true,
+                    next_run_at,
+                    manual_requested: false,
+                    timeout_seconds,
+                    max_runs: Some(1),
+                    runs: 0,
+                    notify,
+                    chain_depth: next_chain_depth,
                 };
                 Ok(serde_json::to_value(store.create(job)?)?)
             }
@@ -459,6 +598,12 @@ mod tests {
             json!(["pause", "resume", "remove", "run_now"])
         );
         assert_eq!(existing_job["required"], json!(["action", "job_id"]));
+        let follow_up = &variants[4];
+        assert_eq!(
+            follow_up["properties"]["action"]["enum"],
+            json!(["follow_up"])
+        );
+        assert!(follow_up["properties"].get("job_id").is_none());
         assert!(
             Request::parse(json!({
                 "action": "create",
@@ -466,6 +611,24 @@ mod tests {
                 "name": "hello 提醒",
                 "prompt": "只向用户发送：hello",
                 "schedule": "in 10s"
+            }))
+            .is_err()
+        );
+        assert!(
+            Request::parse(json!({
+                "action": "follow_up",
+                "name": "recheck",
+                "prompt": "check pod",
+                "schedule": "in 30s"
+            }))
+            .is_ok()
+        );
+        assert!(
+            Request::parse(json!({
+                "action": "follow_up",
+                "name": "recheck",
+                "prompt": "check pod",
+                "schedule": "in 29s"
             }))
             .is_err()
         );
