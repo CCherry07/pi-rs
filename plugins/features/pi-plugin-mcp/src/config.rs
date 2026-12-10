@@ -46,6 +46,7 @@ pub struct McpConfigEntry {
     transport: Option<McpTransport>,
     ordered_http_headers: Option<OrderedHttpHeaders>,
     enabled: bool,
+    shared_oncall: bool,
     policy: McpServerPolicy,
     oauth: Option<McpOAuthConfig>,
     auth: Option<McpProviderAuth>,
@@ -84,6 +85,10 @@ impl McpConfigEntry {
 
     pub fn enabled(&self) -> bool {
         self.enabled
+    }
+
+    pub fn shared_oncall(&self) -> bool {
+        self.shared_oncall
     }
 
     pub fn transport(&self) -> Option<&McpTransport> {
@@ -559,6 +564,21 @@ fn parse_entry(
         && config
             .keys()
             .any(|key| !matches!(key.as_str(), "enabled" | "exposure" | "toolExposure"));
+    let shared_oncall = match (
+        config.remove("sharedOncall"),
+        config.remove("shared_oncall"),
+    ) {
+        (Some(_), Some(_)) => {
+            return Err(format!(
+                "MCP server {name}: specify only one of sharedOncall or shared_oncall"
+            ));
+        }
+        (Some(Value::Bool(value)), None) | (None, Some(Value::Bool(value))) => value,
+        (Some(_), None) | (None, Some(_)) => {
+            return Err(format!("MCP server {name}: sharedOncall must be boolean"));
+        }
+        (None, None) => false,
+    };
     let enabled = match config.remove("enabled") {
         None => None,
         Some(Value::Bool(value)) => Some(value),
@@ -723,6 +743,7 @@ fn parse_entry(
         transport,
         ordered_http_headers,
         enabled: enabled.unwrap_or(true),
+        shared_oncall,
         policy,
         oauth,
         auth,

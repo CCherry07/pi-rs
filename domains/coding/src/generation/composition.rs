@@ -53,6 +53,7 @@ use crate::{Config, Features, expand_tilde_path};
 const CODING_IMAGE_NORMALIZER_ID: &str = "coding-tool-result-image-normalizer";
 
 const DEFAULT_BASE_TOOLS: [&str; 4] = ["read", "bash", "edit", "write"];
+const GUEST_ONCALL_BASE_TOOLS: [&str; 4] = ["read", "grep", "find", "ls"];
 
 const OPTIONAL_BASE_TOOLS: [&str; 6] = [
     "powershell",
@@ -134,6 +135,7 @@ pub(super) struct RuntimeBuildInput<'a> {
     pub builtin_providers: BuiltinProviderSet,
     pub telemetry: pi_telemetry::TelemetryContext,
     pub base_tool_lease: Option<ScopedBaseToolLease>,
+    pub guest_oncall_sandbox: bool,
     #[cfg(feature = "ratatui")]
     pub tui_overlay_launcher: pi_plugin::ratatui::TuiOverlayLauncher,
 }
@@ -184,12 +186,20 @@ impl GenerationComponents<'_> {
             builtin_providers,
             telemetry,
             base_tool_lease,
+            guest_oncall_sandbox,
             #[cfg(feature = "ratatui")]
             tui_overlay_launcher,
         } = input;
 
-        let features = config.effective_features(&settings.values);
-        let memory_enabled = self.memory.is_some();
+        let mut features = config.effective_features(&settings.values);
+        if guest_oncall_sandbox {
+            features.hashline = false;
+            features.memory = false;
+            features.subagents = false;
+            features.schedule = false;
+            features.session_transfer = false;
+        }
+        let memory_enabled = !guest_oncall_sandbox && self.memory.is_some();
         let mut skill_activity_observer = None;
         let models_snapshot = builtin_providers.models_snapshot();
         let transport = builtin_providers.transport();
@@ -227,9 +237,10 @@ impl GenerationComponents<'_> {
             ProviderId::new(config.provider.clone()),
             ModelId::new(config.model.as_deref().unwrap_or(&config.fallback_model)),
         );
-        let builder = GenerationBuilder::new(initial_selection)
-            .plugin_factory(|| ToolSearchPlugin)
-            .plugin_factory({
+        let mut builder =
+            GenerationBuilder::new(initial_selection).plugin_factory(|| ToolSearchPlugin);
+        if !guest_oncall_sandbox {
+            builder = builder.plugin_factory({
                 let options = CodemodeOptions {
                     mode: match settings.values.codemode.mode {
                         pi_settings::CodemodeModeSetting::On => CodemodeMode::On,
@@ -240,7 +251,9 @@ impl GenerationComponents<'_> {
                     models: true,
                 };
                 move || ConfiguredCodemodePlugin::new(options.clone())
-            })
+            });
+        }
+        let builder = builder
             .plugin(self.features.clone())
             .supplemental_diagnostics(settings.diagnostics.clone())
             .completion_retry_policy(CompletionRetryPolicy {
@@ -413,11 +426,12 @@ impl GenerationComponents<'_> {
         }
         if features.schedule {
             builder = builder.plugin_factory({
-                let options = ScheduleOptions::new(&config.cwd, &config.agent_dir, project_trusted);
+                let options = ScheduleOptions::new(&config.cwd, &config.agent_dir, project_trusted)
+                    .with_daemon_socket_probe(config.agent_dir.join("daemon").join("daemon.sock"));
                 move || SchedulePlugin::new(options.clone())
             });
         }
-        let builder = builder
+        let mut builder = builder
             .plugin_factory({
                 let auto_resize_images = settings.values.images.auto_resize;
                 move || {
@@ -426,12 +440,15 @@ impl GenerationComponents<'_> {
             })
             .plugin_factory(move || ConfiguredGrepPlugin::new(features.hashline))
             .plugin_factory(|| FindPlugin)
-            .plugin_factory(|| LsPlugin)
-            .plugin_factory(|| WritePlugin)
-            .plugin_factory(|| EditPlugin)
-            .plugin_factory(move || ConfiguredBashPlugin::new(bash_options.clone()))
-            .plugin_factory(|| PowerShellPlugin);
-        let builder = if features.hashline {
+            .plugin_factory(|| LsPlugin);
+        if !guest_oncall_sandbox {
+            builder = builder
+                .plugin_factory(|| WritePlugin)
+                .plugin_factory(|| EditPlugin)
+                .plugin_factory(move || ConfiguredBashPlugin::new(bash_options.clone()))
+                .plugin_factory(|| PowerShellPlugin);
+        }
+        let builder = if features.hashline && !guest_oncall_sandbox {
             builder.plugin_factory(|| HashlineEditPlugin)
         } else {
             builder
@@ -488,7 +505,13 @@ impl GenerationComponents<'_> {
         resources.project_trusted = project_trusted;
         resources.include_hermes_context = memory_enabled;
 
-        let active_tools = initial_configured_tools(config, settings, features, memory_enabled);
+        let active_tools = initial_configured_tools(
+            config,
+            settings,
+            features,
+            memory_enabled,
+            guest_oncall_sandbox,
+        );
 
         let runtime = builder
             .thinking_level(settings_thinking_level(
@@ -512,8 +535,14 @@ impl GenerationComponents<'_> {
             )
             .build()?;
 
-        let resolved_base_tools =
-            resolve_active_tools(&runtime, config, settings, features, memory_enabled)?;
+        let resolved_base_tools = resolve_active_tools(
+            &runtime,
+            config,
+            settings,
+            features,
+            memory_enabled,
+            guest_oncall_sandbox,
+        )?;
 
         let selection = initial_model_request(
             config.requested_provider.as_deref(),
@@ -565,23 +594,33 @@ impl GenerationComponents<'_> {
     }
 }
 
+fn is_guest_oncall_allowed_builtin(name: &str) -> bool {
+    matches!(name, "read" | "grep" | "find" | "ls" | "tool_search")
+}
+
 fn resolve_base_tool_selection(
     settings: &GenerationSettings,
     registered_tools: Option<&HashSet<String>>,
+    guest_oncall_sandbox: bool,
 ) -> Vec<String> {
     let mut seen = HashSet::new();
-    let candidates: Box<dyn Iterator<Item = &str>> = match &settings.values.default_tools {
-        Some(configured) => Box::new(
-            configured
-                .iter()
-                .map(String::as_str)
-                .filter(|name| !is_feature_tool_name(name)),
-        ),
-        None => Box::new(DEFAULT_BASE_TOOLS.into_iter()),
+    let candidates: Box<dyn Iterator<Item = &str>> = if guest_oncall_sandbox {
+        Box::new(GUEST_ONCALL_BASE_TOOLS.into_iter())
+    } else {
+        match &settings.values.default_tools {
+            Some(configured) => Box::new(
+                configured
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|name| !is_feature_tool_name(name)),
+            ),
+            None => Box::new(DEFAULT_BASE_TOOLS.into_iter()),
+        }
     };
     candidates
         .filter(|name| {
-            registered_tools.is_none_or(|registered| registered.contains(*name))
+            (!guest_oncall_sandbox || is_guest_oncall_allowed_builtin(name))
+                && registered_tools.is_none_or(|registered| registered.contains(*name))
                 && seen.insert((*name).to_string())
         })
         .map(str::to_string)
@@ -621,6 +660,7 @@ fn initial_configured_tools(
     settings: &GenerationSettings,
     features: Features,
     memory_enabled: bool,
+    guest_oncall_sandbox: bool,
 ) -> Vec<String> {
     if config.disable_tools {
         return Vec::new();
@@ -630,18 +670,21 @@ fn initial_configured_tools(
         return selected
             .iter()
             .filter(|name| {
-                is_known_registered_first_party_tool(name, features, memory_enabled)
+                (!guest_oncall_sandbox || is_guest_oncall_allowed_builtin(name))
+                    && is_known_registered_first_party_tool(name, features, memory_enabled)
                     && seen.insert((*name).clone())
             })
             .cloned()
             .collect();
     }
-    let mut active_tools = resolve_base_tool_selection(settings, None)
+    let mut active_tools = resolve_base_tool_selection(settings, None, guest_oncall_sandbox)
         .into_iter()
         .filter(|name| is_ordinary_builtin_tool(name))
         .collect::<Vec<_>>();
     let mut seen = active_tools.iter().cloned().collect::<HashSet<_>>();
-    append_enabled_feature_tools(&mut active_tools, &mut seen, features, memory_enabled, None);
+    if !guest_oncall_sandbox {
+        append_enabled_feature_tools(&mut active_tools, &mut seen, features, memory_enabled, None);
+    }
     active_tools
 }
 
@@ -651,6 +694,7 @@ fn resolve_active_tools(
     settings: &GenerationSettings,
     features: Features,
     memory_enabled: bool,
+    guest_oncall_sandbox: bool,
 ) -> Result<Option<Vec<String>>, RuntimeError> {
     let registered_tools = runtime
         .tool_specs()
@@ -668,16 +712,19 @@ fn resolve_active_tools(
             .collect();
         (explicit, None)
     } else {
-        let base_tools = resolve_base_tool_selection(settings, Some(&registered_tools));
+        let base_tools =
+            resolve_base_tool_selection(settings, Some(&registered_tools), guest_oncall_sandbox);
         let mut active_tools = base_tools.clone();
         let mut seen = active_tools.iter().cloned().collect::<HashSet<_>>();
-        append_enabled_feature_tools(
-            &mut active_tools,
-            &mut seen,
-            features,
-            memory_enabled,
-            Some(&registered_tools),
-        );
+        if !guest_oncall_sandbox {
+            append_enabled_feature_tools(
+                &mut active_tools,
+                &mut seen,
+                features,
+                memory_enabled,
+                Some(&registered_tools),
+            );
+        }
         for spec in runtime.default_tool_specs() {
             if !is_first_party_builtin_tool(&spec.name) && seen.insert(spec.name.clone()) {
                 active_tools.push(spec.name);

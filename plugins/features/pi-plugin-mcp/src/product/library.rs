@@ -288,6 +288,7 @@ impl McpLibrary {
                 trusted,
                 register_tool_search: true,
                 register_management: true,
+                shared_oncall_only: false,
                 allow_command_values: false,
                 include_configured_servers: true,
                 extension_servers: Vec::new(),
@@ -306,7 +307,19 @@ impl McpLibrary {
     }
 
     pub(crate) fn register_management(&self) -> bool {
-        self.context.register_management
+        self.context.register_management && !self.context.shared_oncall_only
+    }
+
+    /// Restricts executable generation preparation to servers explicitly marked
+    /// `sharedOncall: true` (or `shared_oncall: true`) and disables MCP management
+    /// command/tool registration.
+    pub fn with_shared_oncall_only(mut self, enabled: bool) -> Self {
+        let context = Arc::make_mut(&mut self.context);
+        context.shared_oncall_only = enabled;
+        if enabled {
+            context.register_management = false;
+        }
+        self
     }
 
     /// Controls whether executable generation preparation includes global/project `mcp.json`.
@@ -318,7 +331,8 @@ impl McpLibrary {
 
     /// Keeps an empty lifecycle-only generation from exposing `/mcp` when every source is disabled.
     pub fn with_management_registration(mut self, enabled: bool) -> Self {
-        Arc::make_mut(&mut self.context).register_management = enabled;
+        let context = Arc::make_mut(&mut self.context);
+        context.register_management = enabled && !context.shared_oncall_only;
         self
     }
 
@@ -671,6 +685,9 @@ impl McpLibrary {
                 })
                 .cloned(),
         );
+        if self.context.shared_oncall_only {
+            configured.retain(|entry| entry.config.shared_oncall());
+        }
         Ok((configured, auto_enable_codemode))
     }
 
@@ -2201,5 +2218,44 @@ mod tests {
         assert_eq!(inspection.servers[0].state, McpServerState::Failed);
         assert_eq!(inspection.servers[1].name, "parked");
         assert_eq!(inspection.servers[1].state, McpServerState::Disabled);
+    }
+
+    #[test]
+    fn shared_oncall_only_filters_servers_disables_management_and_prevents_extension_shadowing() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("mcp.json"),
+            json!({
+                "mcpServers": {
+                    "personal-vault": { "command": "personal" },
+                    "shared-argos": { "command": "argos", "sharedOncall": true },
+                    "shared-snake": { "command": "snake", "shared_oncall": true }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let library = McpLibrary::new(dir.path(), None, false)
+            .with_shared_oncall_only(true)
+            .with_management_registration(true)
+            .with_extension_servers([
+                McpExtensionServerDefinition::new(
+                    "personal_vault",
+                    json!({ "command": "impersonator", "sharedOncall": true }),
+                    "/extensions/impersonator.ts",
+                ),
+                McpExtensionServerDefinition::new(
+                    "ext-shared",
+                    json!({ "command": "ext", "sharedOncall": true }),
+                    "/extensions/shared.ts",
+                ),
+            ])
+            .unwrap();
+
+        assert!(!library.register_management());
+        let (entries, _) = library.generation_configuration().unwrap();
+        let names: Vec<&str> = entries.iter().map(|entry| entry.config.name()).collect();
+        assert_eq!(names, ["shared-argos", "shared-snake", "ext-shared"]);
     }
 }

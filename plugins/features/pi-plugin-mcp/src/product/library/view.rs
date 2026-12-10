@@ -15,6 +15,7 @@ pub(super) struct LibraryContext {
     pub(super) trusted: bool,
     pub(super) register_tool_search: bool,
     pub(super) register_management: bool,
+    pub(super) shared_oncall_only: bool,
     pub(super) client_auth: McpClientAuth,
     pub(super) oauth_host: Arc<dyn crate::McpOAuthHost>,
     pub(super) allow_command_values: bool,

@@ -3272,6 +3272,7 @@ dependencies = [
  "pi-agent",
  "pi-bench",
  "pi-core",
+ "pi-daemon",
  "pi-js-package-manager",
  "pi-js-plugin",
  "pi-media",

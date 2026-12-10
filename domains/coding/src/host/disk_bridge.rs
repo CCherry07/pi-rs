@@ -133,6 +133,7 @@ pub(crate) struct CodingMcpInput<'a> {
     pub config: &'a Config,
     pub project_trusted: bool,
     pub has_js_host: bool,
+    pub shared_oncall_only: bool,
     pub runtime_scope: LiveRuntimeScopeId,
     pub generation_overlay: &'a SessionGenerationOverlay,
     pub restored_configuration: Option<&'a RestoredSessionConfiguration>,
@@ -146,8 +147,8 @@ pub(crate) async fn prepare_coding_mcp(
     input: CodingMcpInput<'_>,
 ) -> Result<PreparedMcpSessionGeneration, SessionError> {
     let selection_binding = McpToolSelectionBinding::default();
-    let register_mcp_management =
-        input.config.load_mcp_config || !input.extension_servers.is_empty();
+    let register_mcp_management = !input.shared_oncall_only
+        && (input.config.load_mcp_config || !input.extension_servers.is_empty());
 
     if !input.config.load_mcp_config && !input.has_js_host {
         return Ok(PreparedMcpSessionGeneration {
@@ -169,6 +170,7 @@ pub(crate) async fn prepare_coding_mcp(
     .with_tool_search_registration(false)
     .with_command_values(true)
     .with_configured_servers(input.config.load_mcp_config)
+    .with_shared_oncall_only(input.shared_oncall_only)
     .with_management_registration(register_mcp_management)
     .with_client_auth(input.client_auth.clone())
     .with_preserved_tool_selection(selected)

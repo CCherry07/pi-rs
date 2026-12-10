@@ -18,6 +18,7 @@ fn optional_json_value(raw: Option<&Arc<RawValue>>) -> Option<Value> {
 
 mod codemode;
 mod codemode_models;
+mod daemon_sessions;
 mod features;
 mod mcp_auth;
 mod mcp_configuration;

@@ -4,6 +4,7 @@
 //! Coding product composition for the shared Pi runtime and session framework.
 
 mod auth;
+mod daemon_host;
 mod generation;
 mod host;
 pub mod plugins;
@@ -16,6 +17,11 @@ pub mod skills;
 mod test_support;
 
 pub use auth::{check_auth, modify_credentials, read_credentials, read_stored_credential};
+pub use daemon_host::{
+    ActiveDaemonSessionInfo, CodingDaemonSessionRunner, CodingTimerSource,
+    DEFAULT_DAEMON_SESSION_IDLE_TTL, DaemonClaimOutcome, ManagedWorktree, ManagedWorktreeService,
+    WORKSPACE_ENTER_TOOL_NAME, WorkspaceEnterMode, WorkspaceEnterTool,
+};
 pub use generation::ProductSessionFactory;
 pub(crate) use host::expand_tilde_path;
 pub use host::{

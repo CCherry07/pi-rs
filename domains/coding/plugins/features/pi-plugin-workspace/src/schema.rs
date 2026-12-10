@@ -91,6 +91,20 @@ pub fn workspaces_json_schema() -> Value {
                         "minLength": 1,
                         "description": "Optional path to a markdown file with workspace-wide instructions (absolute, ~-prefixed, or relative to <agent_dir>)."
                     },
+                    "baseRef": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Optional Git base branch or ref used when creating isolated daemon worktrees for this workspace."
+                    },
+                    "allowlistedBuildCommands": {
+                        "type": "array",
+                        "default": [],
+                        "description": "Optional simple build/test commands pre-authorized inside isolated daemon worktrees for this workspace.",
+                        "items": {
+                            "type": "string",
+                            "minLength": 1
+                        }
+                    },
                     "settings": {
                         "$ref": "./settings.schema.json",
                         "description": "Workspace-scoped settings merged over global settings.json (project .pi/settings.json is skipped when a workspace preset is active)."

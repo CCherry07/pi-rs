@@ -135,6 +135,10 @@ pub struct NamedWorkspacePreset {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions_file: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowlisted_build_commands: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings: Option<Map<String, Value>>,
 }
 
@@ -236,6 +240,18 @@ impl WorkspacesDocument {
                 .instructions_file
                 .take()
                 .filter(|path| !path.as_os_str().is_empty());
+            entry.base_ref = entry
+                .base_ref
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned);
+            entry.allowlisted_build_commands = entry
+                .allowlisted_build_commands
+                .drain(..)
+                .map(|cmd| cmd.trim().to_owned())
+                .filter(|cmd| !cmd.is_empty())
+                .collect();
         }
         if default_count > 1 {
             return Err(WorkspaceConfigError::InvalidWorkspacesJson(

@@ -10,6 +10,7 @@ mod tests;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use pi::SubagentRuntime;
@@ -72,6 +73,9 @@ pub struct ProductSessionFactory {
     dynamic_mcp: DynamicMcpRegistry,
     base_tool_scopes: BaseToolSelectionScopes,
     subagents: SubagentRuntime,
+    daemon_native_only: bool,
+    guest_oncall_sandbox: bool,
+    js_fallback_warned: Arc<AtomicBool>,
     #[cfg(feature = "ratatui")]
     tui_overlay_launcher: pi_plugin::ratatui::TuiOverlayLauncher,
 }
@@ -99,9 +103,25 @@ impl ProductSessionFactory {
             dynamic_mcp: DynamicMcpRegistry::default(),
             base_tool_scopes: BaseToolSelectionScopes::default(),
             subagents: SubagentRuntime::default(),
+            daemon_native_only: false,
+            guest_oncall_sandbox: false,
+            js_fallback_warned: Arc::new(AtomicBool::new(false)),
             #[cfg(feature = "ratatui")]
             tui_overlay_launcher: pi_plugin::ratatui::TuiOverlayLauncher::unavailable(),
         }
+    }
+
+    /// Configures this factory for native-only daemon hosting: when JavaScript extensions
+    /// are configured without an embedded [`JsPluginHost`], skips JavaScript extension
+    /// execution with a one-time startup diagnostic warning instead of failing session creation.
+    pub fn with_daemon_native_only(mut self, enabled: bool) -> Self {
+        self.daemon_native_only = enabled;
+        self
+    }
+
+    pub(crate) fn with_daemon_guest_oncall_sandbox(mut self, enabled: bool) -> Self {
+        self.guest_oncall_sandbox = enabled;
+        self
     }
 
     pub fn with_mcp_oauth_host(mut self, host: Arc<dyn pi_plugin_mcp::McpOAuthHost>) -> Self {
@@ -326,12 +346,16 @@ impl SessionGenerationFactory for ProductSessionFactory {
             let _ = crate::host::sync_agent_schemas(&config.agent_dir);
         }
         let strict_workspace_preset = reason == SessionStartReason::Startup && !has_metadata_preset;
-        let resolved_workspace = load_coding_workspace_for_generation(
+        let mut resolved_workspace = load_coding_workspace_for_generation(
             &config,
             strict_workspace_preset,
-            metadata_confine,
+            metadata_confine || self.guest_oncall_sandbox,
         )
         .map_err(SessionError::Runtime)?;
+        if self.guest_oncall_sandbox {
+            resolved_workspace.confine_to_roots = true;
+            resolved_workspace.preset_confine_to_roots = true;
+        }
         let resolved_cwd = resolved_workspace.spec.cwd().to_path_buf();
         config.cwd = resolved_cwd.clone();
         config.workspace = Some(resolved_workspace.spec.clone().into());
@@ -360,6 +384,7 @@ impl SessionGenerationFactory for ProductSessionFactory {
             config: &config,
             project_trusted,
             has_js_host: self.js_plugin_host.is_some(),
+            shared_oncall_only: self.guest_oncall_sandbox,
             runtime_scope,
             generation_overlay: &generation_overlay,
             restored_configuration: restored_configuration.as_ref(),
@@ -370,8 +395,11 @@ impl SessionGenerationFactory for ProductSessionFactory {
         })
         .await?;
 
-        let memory =
-            prepare_memory(&config, &settings, project_trusted).map_err(SessionError::Runtime)?;
+        let memory = if self.guest_oncall_sandbox {
+            None
+        } else {
+            prepare_memory(&config, &settings, project_trusted).map_err(SessionError::Runtime)?
+        };
         let package_reconciliations = if config.offline {
             Vec::new()
         } else {
@@ -429,6 +457,7 @@ impl SessionGenerationFactory for ProductSessionFactory {
                 builtin_providers,
                 telemetry: telemetry_context,
                 base_tool_lease: Some(base_tool_lease),
+                guest_oncall_sandbox: self.guest_oncall_sandbox,
                 #[cfg(feature = "ratatui")]
                 tui_overlay_launcher: self.tui_overlay_launcher.clone(),
             })
@@ -552,6 +581,34 @@ impl ProductSessionFactory {
         // Native-only frontends must not silently omit extensions or install
         // packages before discovering that they cannot execute their code.
         if self.js_plugin_host.is_none() && js_packages.requires_javascript_host() {
+            if self.daemon_native_only {
+                if !self.js_fallback_warned.swap(true, Ordering::AcqRel) {
+                    settings.diagnostics.push(ResourceDiagnostic::for_source(
+                        DiagnosticKind::Warning,
+                        "daemon-native-only",
+                        "JavaScript extensions are configured, but the native daemon does not embed a JavaScript host; skipping JavaScript extensions",
+                    ));
+                }
+                let mut explicit_api_keys = BTreeMap::new();
+                if let Some(key) = config
+                    .api_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|key| !key.is_empty())
+                {
+                    explicit_api_keys
+                        .insert(pi_core::ProviderId::new(&config.provider), key.to_string());
+                }
+                return Ok(PreparedJavaScriptPhase {
+                    generation: None,
+                    extension_labels: Vec::new(),
+                    extension_mcp_servers: Vec::new(),
+                    dynamic_mcp_candidate: None,
+                    dynamic_provider_candidate: None,
+                    oauth_sources: BTreeMap::new(),
+                    explicit_api_keys,
+                });
+            }
             return Err(SessionError::Runtime(
                 "JavaScript extensions require a JavaScript host; this frontend is native-only"
                     .to_string(),

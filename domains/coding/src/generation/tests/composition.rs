@@ -85,6 +85,7 @@ fn build_runtime_with_codex_credentials(
         )?,
         telemetry: pi_telemetry::TelemetryContext::noop(),
         base_tool_lease: None,
+        guest_oncall_sandbox: false,
         #[cfg(feature = "ratatui")]
         tui_overlay_launcher: pi_plugin::ratatui::TuiOverlayLauncher::unavailable(),
     })
@@ -127,6 +128,7 @@ async fn build_runtime_with_first_party_memory(
         )?,
         telemetry: pi_telemetry::TelemetryContext::noop(),
         base_tool_lease: None,
+        guest_oncall_sandbox: false,
         #[cfg(feature = "ratatui")]
         tui_overlay_launcher: pi_plugin::ratatui::TuiOverlayLauncher::unavailable(),
     })
@@ -180,6 +182,7 @@ async fn prepared_memory_is_retained_by_both_runtime_and_session_registrations()
                     .unwrap(),
                     telemetry: pi_telemetry::TelemetryContext::noop(),
                     base_tool_lease: None,
+                    guest_oncall_sandbox: false,
                     #[cfg(feature = "ratatui")]
                     tui_overlay_launcher: pi_plugin::ratatui::TuiOverlayLauncher::unavailable(),
                 })
@@ -1264,6 +1267,7 @@ fn cli_tool_flags_bound_active_tools_even_when_features_and_plugin_tools_are_ena
             .unwrap(),
             telemetry: pi_telemetry::TelemetryContext::noop(),
             base_tool_lease: None,
+            guest_oncall_sandbox: false,
             #[cfg(feature = "ratatui")]
             tui_overlay_launcher: pi_plugin::ratatui::TuiOverlayLauncher::unavailable(),
         })
