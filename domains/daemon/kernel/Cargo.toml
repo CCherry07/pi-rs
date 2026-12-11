@@ -1,0 +1,32 @@
+[package]
+name = "pi-daemon-kernel"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+async-trait.workspace = true
+axum = "0.8"
+chrono = "0.4.45"
+chrono-tz = "0.10.4"
+fs2 = "0.4.3"
+pi-core.workspace = true
+pi-plugin = { workspace = true, features = ["channel"] }
+pi-utils.workspace = true
+rusqlite = { version = "0.40.2", features = ["backup", "bundled"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10.9"
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "net"] }
+uuid = { version = "1.18.1", features = ["v4", "v7"] }
+
+[dev-dependencies]
+pi-agent.workspace = true
+pi-runtime.workspace = true
+pi-session.workspace = true
+pi-session-jsonl.workspace = true
+pi-test-support.workspace = true
+tempfile = "3.21.0"

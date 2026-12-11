@@ -20,6 +20,7 @@ members = [
     "domains/coding/tool-support",
     "domains/coding",
     "domains/coding/eval",
+    "domains/daemon/kernel",
     "examples/order-agent",
     "crates/pi-plugin-macros",
     "crates/pi-plugin-manager",
@@ -134,6 +135,7 @@ pi-telemetry = { path = "crates/pi-telemetry" }
 pi-rpc = { path = "crates/pi-rpc" }
 pi-acp = { path = "crates/pi-acp" }
 pi-daemon = { path = "crates/pi-daemon" }
+pi-daemon-kernel = { path = "domains/daemon/kernel" }
 pi-plugin-feishu = { path = "plugins/channels/pi-plugin-feishu" }
 pi-plugin-budget = { path = "plugins/features/pi-plugin-budget" }
 pi-plugin-mcp = { path = "plugins/features/pi-plugin-mcp" }
