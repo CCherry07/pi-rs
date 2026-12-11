@@ -236,6 +236,293 @@ fn validate_rule(
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConfigLoadState {
+    Inactive,
+    Active {
+        config: BudgetConfig,
+        stale_warning: Option<String>,
+    },
+    FailedStartup(String),
+}
+
+pub trait BudgetConfigStore: Send + Sync {
+    fn load(&self) -> ConfigLoadState;
+    fn update(
+        &self,
+        mutate: &mut dyn FnMut(&mut BudgetConfig) -> Result<(), String>,
+    ) -> Result<BudgetConfig, String>;
+}
+
+#[derive(Debug, Default)]
+pub struct InMemoryBudgetConfigStore {
+    state: std::sync::RwLock<Option<BudgetConfig>>,
+}
+
+impl InMemoryBudgetConfigStore {
+    pub fn new(initial: Option<BudgetConfig>) -> Self {
+        Self {
+            state: std::sync::RwLock::new(initial),
+        }
+    }
+}
+
+impl BudgetConfigStore for InMemoryBudgetConfigStore {
+    fn load(&self) -> ConfigLoadState {
+        let guard = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match guard.as_ref() {
+            Some(cfg) if cfg.enabled && cfg.has_rules() => ConfigLoadState::Active {
+                config: cfg.clone(),
+                stale_warning: None,
+            },
+            _ => ConfigLoadState::Inactive,
+        }
+    }
+
+    fn update(
+        &self,
+        mutate: &mut dyn FnMut(&mut BudgetConfig) -> Result<(), String>,
+    ) -> Result<BudgetConfig, String> {
+        let mut guard = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut next = guard.clone().unwrap_or_default();
+        mutate(&mut next)?;
+        next.validate()?;
+        *guard = Some(next.clone());
+        Ok(next)
+    }
+}
+
+#[cfg(feature = "sqlite")]
+struct CachedFileConfig {
+    initialized: bool,
+    last_fingerprint: Option<u64>,
+    last_valid: Option<BudgetConfig>,
+    current_state: ConfigLoadState,
+}
+
+#[cfg(feature = "sqlite")]
+pub struct FileBudgetConfigStore {
+    path: std::path::PathBuf,
+    cache: std::sync::Mutex<CachedFileConfig>,
+}
+
+#[cfg(feature = "sqlite")]
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash ^ (bytes.len() as u64)
+}
+
+#[cfg(feature = "sqlite")]
+impl FileBudgetConfigStore {
+    pub fn new(path: impl Into<std::path::PathBuf>) -> Self {
+        let store = Self {
+            path: path.into(),
+            cache: std::sync::Mutex::new(CachedFileConfig {
+                initialized: false,
+                last_fingerprint: None,
+                last_valid: None,
+                current_state: ConfigLoadState::Inactive,
+            }),
+        };
+        let _ = store.load();
+        store
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    fn refresh_locked(&self, cache: &mut CachedFileConfig) -> ConfigLoadState {
+        match std::fs::read(&self.path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                cache.initialized = true;
+                cache.last_fingerprint = None;
+                cache.last_valid = None;
+                cache.current_state = ConfigLoadState::Inactive;
+                ConfigLoadState::Inactive
+            }
+            Err(err) => {
+                cache.initialized = true;
+                cache.last_fingerprint = None;
+                let next = match &cache.last_valid {
+                    Some(valid) if valid.enabled && valid.has_rules() => ConfigLoadState::Active {
+                        config: valid.clone(),
+                        stale_warning: Some(format!(
+                            "failed to read {}: {err}; retaining last valid budget config",
+                            self.path.display()
+                        )),
+                    },
+                    _ => ConfigLoadState::FailedStartup(format!(
+                        "failed to read {}: {err}",
+                        self.path.display()
+                    )),
+                };
+                cache.current_state = next.clone();
+                next
+            }
+            Ok(bytes) => {
+                let fp = fnv1a_64(&bytes);
+                if cache.initialized && cache.last_fingerprint == Some(fp) {
+                    return cache.current_state.clone();
+                }
+                let parsed = std::str::from_utf8(&bytes)
+                    .map_err(|err| format!("invalid UTF-8: {err}"))
+                    .and_then(BudgetConfig::from_json_str);
+                let next = match parsed {
+                    Ok(cfg) => {
+                        cache.last_valid = Some(cfg.clone());
+                        if cfg.enabled && cfg.has_rules() {
+                            ConfigLoadState::Active {
+                                config: cfg,
+                                stale_warning: None,
+                            }
+                        } else {
+                            ConfigLoadState::Inactive
+                        }
+                    }
+                    Err(err) => match &cache.last_valid {
+                        Some(valid) if valid.enabled && valid.has_rules() => {
+                            ConfigLoadState::Active {
+                                config: valid.clone(),
+                                stale_warning: Some(format!(
+                                    "invalid {}: {err}; retaining last valid budget config",
+                                    self.path.display()
+                                )),
+                            }
+                        }
+                        _ => ConfigLoadState::FailedStartup(format!(
+                            "invalid {}: {err}",
+                            self.path.display()
+                        )),
+                    },
+                };
+                cache.initialized = true;
+                cache.last_fingerprint = Some(fp);
+                cache.current_state = next.clone();
+                next
+            }
+        }
+    }
+}
+
+#[cfg(feature = "sqlite")]
+static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[cfg(feature = "sqlite")]
+impl BudgetConfigStore for FileBudgetConfigStore {
+    fn load(&self) -> ConfigLoadState {
+        let mut guard = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.refresh_locked(&mut guard)
+    }
+
+    fn update(
+        &self,
+        mutate: &mut dyn FnMut(&mut BudgetConfig) -> Result<(), String>,
+    ) -> Result<BudgetConfig, String> {
+        use std::io::Write;
+
+        let mut guard = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = self.refresh_locked(&mut guard);
+        let mut next = guard.last_valid.clone().unwrap_or_default();
+        mutate(&mut next)?;
+        next.validate()?;
+
+        let mut serialized = serde_json::to_string_pretty(&next)
+            .map_err(|err| format!("failed to serialize budget config: {err}"))?;
+        serialized.push('\n');
+        let bytes = serialized.as_bytes();
+
+        if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|err| {
+                format!(
+                    "failed to create budget directory {}: {err}",
+                    parent.display()
+                )
+            })?;
+        }
+        let seq = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp_path = self
+            .path
+            .with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
+
+        let write_result = (|| -> Result<(), String> {
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options.open(&tmp_path).map_err(|err| {
+                format!(
+                    "failed to create temp budget file {}: {err}",
+                    tmp_path.display()
+                )
+            })?;
+            file.write_all(bytes).map_err(|err| {
+                format!(
+                    "failed to write temp budget file {}: {err}",
+                    tmp_path.display()
+                )
+            })?;
+            file.sync_all().map_err(|err| {
+                format!(
+                    "failed to sync temp budget file {}: {err}",
+                    tmp_path.display()
+                )
+            })?;
+            drop(file);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))
+                    .map_err(|err| format!("failed to chmod {}: {err}", tmp_path.display()))?;
+            }
+            std::fs::rename(&tmp_path, &self.path).map_err(|err| {
+                format!(
+                    "failed to replace budget config {}: {err}",
+                    self.path.display()
+                )
+            })?;
+            Ok(())
+        })();
+
+        if let Err(err) = write_result {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+
+        guard.initialized = true;
+        guard.last_fingerprint = Some(fnv1a_64(bytes));
+        guard.last_valid = Some(next.clone());
+        guard.current_state = if next.enabled && next.has_rules() {
+            ConfigLoadState::Active {
+                config: next.clone(),
+                stale_warning: None,
+            }
+        } else {
+            ConfigLoadState::Inactive
+        };
+        Ok(next)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -312,5 +599,62 @@ mod tests {
 
         let empty = BudgetConfig::from_json_str("{}").unwrap();
         assert!(!empty.enabled);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn file_config_store_startup_malformed_fails_closed_while_midsession_corruption_retains_last_valid() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("budget.json");
+
+        // 1. Absent file -> Inactive.
+        let absent_store = FileBudgetConfigStore::new(&path);
+        assert_eq!(absent_store.load(), ConfigLoadState::Inactive);
+
+        // 2. Malformed at startup -> FailedStartup.
+        std::fs::write(&path, "{oops").unwrap();
+        let startup_bad = FileBudgetConfigStore::new(&path);
+        assert!(matches!(
+            startup_bad.load(),
+            ConfigLoadState::FailedStartup(ref msg) if msg.contains("budget.json")
+        ));
+
+        // 3. Valid startup, then corrupted mid-session -> retains last valid Active config + stale_warning.
+        std::fs::write(
+            &path,
+            r#"{"enabled":true,"global":{"start":"2026-12-01","end":"2026-12-31","limitUsd":200.0}}"#,
+        )
+        .unwrap();
+        let live_store = FileBudgetConfigStore::new(&path);
+        assert!(matches!(
+            live_store.load(),
+            ConfigLoadState::Active { ref config, stale_warning: None }
+                if config.global.as_ref().unwrap().limit_usd == 200.0
+        ));
+
+        std::fs::write(&path, "{broken json during edit!!").unwrap();
+        match live_store.load() {
+            ConfigLoadState::Active {
+                config,
+                stale_warning: Some(warn),
+            } => {
+                assert_eq!(config.global.as_ref().unwrap().limit_usd, 200.0);
+                assert!(warn.contains("retaining last valid"));
+            }
+            other => panic!("expected retained active config with warning, got {other:?}"),
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            live_store
+                .update(&mut |cfg| {
+                    cfg.global.as_mut().unwrap().limit_usd = 250.0;
+                    Ok(())
+                })
+                .unwrap();
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
     }
 }
