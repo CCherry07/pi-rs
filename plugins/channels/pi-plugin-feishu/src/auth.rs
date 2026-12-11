@@ -1,14 +1,13 @@
-#![allow(dead_code)]
-
 use std::fmt;
 use std::future::Future;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use pi_plugin::AbortSignal;
 use pi_plugin::channel::ChannelDeliveryError;
-use reqwest::StatusCode;
 use reqwest::header::{HeaderMap, RETRY_AFTER};
+use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, RwLock};
 use url::Url;
@@ -384,6 +383,63 @@ impl FeishuAuthClient {
                 op(refreshed).await
             }
             Err(error) => Err(error),
+        }
+    }
+
+    /// Executes an authenticated JSON REST call with single-shot token refresh retry and optional cancellation.
+    pub(crate) async fn request_json(
+        &self,
+        method: Method,
+        url: Url,
+        body: Option<&Value>,
+        cancel: Option<&AbortSignal>,
+    ) -> Result<Value, FeishuApiError> {
+        if cancel.is_some_and(AbortSignal::is_aborted) {
+            return Err(FeishuApiError::Aborted);
+        }
+        let body_bytes = match body {
+            Some(value) => Some(Arc::new(serde_json::to_vec(value).map_err(|err| {
+                FeishuApiError::Decode(format!("failed to serialize Feishu request JSON: {err}"))
+            })?)),
+            None => None,
+        };
+        let fut = self.with_bearer_retry(|token| {
+            let client = self.clone();
+            let method = method.clone();
+            let url = url.clone();
+            let body_bytes = body_bytes.clone();
+            async move {
+                let mut req = client.http().request(method, url).bearer_auth(&token);
+                if let Some(bytes) = body_bytes {
+                    req = req
+                        .header(
+                            reqwest::header::CONTENT_TYPE,
+                            "application/json; charset=utf-8",
+                        )
+                        .body((*bytes).clone());
+                }
+
+                let response = req
+                    .send()
+                    .await
+                    .map_err(|err| client.map_reqwest_error(err, Some(&token)))?;
+
+                let status = response.status();
+                let retry_after_ms = parse_retry_after_ms(response.headers());
+                let bytes = response
+                    .bytes()
+                    .await
+                    .map_err(|err| client.map_reqwest_error(err, Some(&token)))?;
+                client.parse_feishu_json_response(status, retry_after_ms, &bytes, Some(&token))
+            }
+        });
+
+        match cancel {
+            Some(sig) => tokio::select! {
+                _ = sig.wait() => Err(FeishuApiError::Aborted),
+                res = fut => res,
+            },
+            None => fut.await,
         }
     }
 

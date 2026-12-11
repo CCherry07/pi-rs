@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use std::collections::hash_map::RandomState;
 use std::future::Future;
 use std::hash::{BuildHasher, Hasher};

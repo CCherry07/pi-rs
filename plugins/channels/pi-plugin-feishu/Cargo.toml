@@ -9,6 +9,12 @@ publish = false
 [lib]
 crate-type = ["rlib"]
 
+[[example]]
+name = "feishu-cdylib"
+path = "examples/feishu_cdylib.rs"
+crate-type = ["cdylib"]
+required-features = ["native"]
+
 [features]
 default = []
 native = ["pi-plugin/native"]

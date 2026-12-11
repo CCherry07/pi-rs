@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -19,6 +17,7 @@ use crate::attachments::{
     MAX_ATTACHMENTS_PER_MESSAGE,
 };
 use crate::auth::FeishuAuthClient;
+use crate::cards::build_locked_approval_card_json;
 use crate::ws_client::WsDataDispatchOutcome;
 use crate::ws_proto::{MESSAGE_TYPE_CARD, MESSAGE_TYPE_EVENT};
 
@@ -650,79 +649,6 @@ impl FeishuInboundRouter {
     }
 }
 
-const MAX_CARD_FIELD_CHARS: usize = 2_000;
-
-/// Builds a terminal Schema 2.0 Feishu approval card with zero interactive buttons/forms so
-/// synchronous `card.action.trigger` callbacks immediately lock resolved approval cards.
-///
-/// Task 5 will consolidate all Schema 2.0 card builders into `cards.rs`.
-pub(crate) fn build_locked_approval_card_json(
-    approval_id: &str,
-    action: &ApprovalAction,
-    actor_id: &str,
-    summary: Option<&str>,
-) -> Value {
-    let (template, header_title, status_line, extra_detail) = match action {
-        ApprovalAction::Approve => ("green", "✅ 审批已批准", "已批准执行", None),
-        ApprovalAction::Reject { reason } => (
-            "red",
-            "❌ 审批已拒绝",
-            "已拒绝执行",
-            reason
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|r| format!("**拒绝原因：** {}", truncate_chars(r, MAX_CARD_FIELD_CHARS))),
-        ),
-        ApprovalAction::Revise { instruction } => (
-            "blue",
-            "✏️ 已提交修改意见",
-            "已要求按修改意见重新规划",
-            Some(format!(
-                "**修改意见：** {}",
-                truncate_chars(instruction.trim(), MAX_CARD_FIELD_CHARS)
-            )),
-        ),
-    };
-
-    let mut lines = Vec::new();
-    lines.push(format!("**状态：** {status_line}"));
-    lines.push(format!("**审批单号：** `{approval_id}`"));
-    lines.push(format!("**操作人：** `{actor_id}`"));
-    if let Some(summary) = summary.map(str::trim).filter(|s| !s.is_empty()) {
-        lines.push(format!(
-            "**摘要：** {}",
-            truncate_chars(summary, MAX_CARD_FIELD_CHARS)
-        ));
-    }
-    if let Some(detail) = extra_detail {
-        lines.push(detail);
-    }
-
-    json!({
-        "schema": "2.0",
-        "config": {
-            "wide_screen_mode": true,
-            "update_multi": true
-        },
-        "header": {
-            "template": template,
-            "title": {
-                "tag": "plain_text",
-                "content": header_title
-            }
-        },
-        "body": {
-            "elements": [
-                {
-                    "tag": "markdown",
-                    "content": lines.join("\n")
-                }
-            ]
-        }
-    })
-}
-
 async fn finalize_admission(
     shared: &RouterShared,
     runtime: &ChannelRuntimeContext,
@@ -960,13 +886,13 @@ fn parse_control_shortcut(trimmed: &str) -> Option<ControlAction> {
     None
 }
 
-struct ParsedMessageContent {
-    text: String,
-    resources: Vec<InboundResourceSpec>,
-    notes: Vec<String>,
+pub(crate) struct ParsedMessageContent {
+    pub(crate) text: String,
+    pub(crate) resources: Vec<InboundResourceSpec>,
+    pub(crate) notes: Vec<String>,
 }
 
-fn parse_message_content(
+pub(crate) fn parse_message_content(
     message_type: &str,
     raw_content: &str,
     mentions: &[FeishuMention],
@@ -1376,26 +1302,16 @@ fn toast_payload(toast_type: &str, content: &str) -> Value {
     })
 }
 
-fn non_empty_trimmed(raw: Option<&str>) -> Option<&str> {
+pub(crate) fn non_empty_trimmed(raw: Option<&str>) -> Option<&str> {
     raw.map(str::trim).filter(|value| !value.is_empty())
 }
 
-fn parse_timestamp_ms(raw: Option<&str>) -> Option<i64> {
+pub(crate) fn parse_timestamp_ms(raw: Option<&str>) -> Option<i64> {
     non_empty_trimmed(raw)?.parse::<i64>().ok()
 }
 
 fn is_six_digit_code(value: &str) -> bool {
     value.len() == 6 && value.bytes().all(|b| b.is_ascii_digit())
-}
-
-fn truncate_chars(raw: &str, max_chars: usize) -> String {
-    let mut chars = raw.chars();
-    let prefix: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{prefix}…")
-    } else {
-        prefix
-    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1428,9 +1344,9 @@ struct FeishuSender {
 }
 
 #[derive(Debug, Deserialize)]
-struct FeishuUserIds {
+pub(crate) struct FeishuUserIds {
     #[serde(default)]
-    open_id: Option<String>,
+    pub(crate) open_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1450,13 +1366,13 @@ struct FeishuMessage {
 }
 
 #[derive(Debug, Deserialize)]
-struct FeishuMention {
+pub(crate) struct FeishuMention {
     #[serde(default)]
-    key: Option<String>,
+    pub(crate) key: Option<String>,
     #[serde(default)]
-    id: Option<FeishuUserIds>,
+    pub(crate) id: Option<FeishuUserIds>,
     #[serde(default)]
-    name: Option<String>,
+    pub(crate) name: Option<String>,
 }
 
 #[cfg(test)]

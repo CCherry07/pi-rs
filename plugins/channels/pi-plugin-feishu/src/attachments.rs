@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use std::collections::HashSet;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::Write;
@@ -122,6 +120,7 @@ impl FeishuAttachmentStore {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn root_dir(&self) -> &Path {
         &self.root_dir
     }
