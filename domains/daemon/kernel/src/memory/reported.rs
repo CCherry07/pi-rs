@@ -137,7 +137,11 @@ pub fn recent_notifications_prompt(
     let ws = workspace.map(str::trim).filter(|s| !s.is_empty());
     let (checkpoint, entries) = store
         .with_conn(|conn| {
-            let cp = load_task_checkpoint_in_conn(conn, ws)?;
+            let cp = match load_task_checkpoint_in_conn(conn, ws)? {
+                Some(found) => Some(found),
+                None if ws.is_some() => load_task_checkpoint_in_conn(conn, None)?,
+                None => None,
+            };
             let logs = query_recent_notification_logs(conn, ws, since_ms)?;
             Ok((cp, logs))
         })

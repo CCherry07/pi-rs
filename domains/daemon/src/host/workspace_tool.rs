@@ -8,7 +8,7 @@ use std::sync::{Arc, RwLock};
 use async_trait::async_trait;
 use pi_coding::{ProjectTrustEvaluation, ProjectTrustService};
 use pi_core::{ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
-use pi_daemon_kernel::{AccessProfile, RunOutboxContext};
+use pi_daemon_kernel::{AccessProfile, DaemonHomeMemory, RunOutboxContext};
 use pi_plugin::{Tool, ToolContext, ToolError, ToolUpdateSink};
 use pi_plugin_workspace::{
     NamedWorkspacePreset, WORKSPACES_FILE_NAME, WorkspaceContextFile, WorkspacesDocument,
@@ -93,6 +93,7 @@ pub(super) fn evaluate_repo_resource_trust(
 
 pub(super) struct DaemonSessionState {
     pub agent_dir: PathBuf,
+    pub home_memory: DaemonHomeMemory,
     pub project_trust: ProjectTrustService,
     project_trusted: AtomicBool,
     pub base_allowlisted_build_commands: Vec<String>,
@@ -108,6 +109,7 @@ impl DaemonSessionState {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         agent_dir: PathBuf,
+        home_memory: DaemonHomeMemory,
         project_trust: ProjectTrustService,
         initial_project_trusted: bool,
         initial_workspace: DaemonWorkspaceState,
@@ -117,6 +119,7 @@ impl DaemonSessionState {
     ) -> Self {
         Self {
             agent_dir,
+            home_memory,
             project_trust,
             project_trusted: AtomicBool::new(initial_project_trusted),
             base_allowlisted_build_commands,
@@ -191,6 +194,13 @@ impl DaemonSessionState {
         *profile = updated;
     }
 
+    pub(super) fn is_background_wake(&self) -> bool {
+        self.access_profile
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_background_wake()
+    }
+
     pub(super) fn current_run_context(&self) -> Option<RunOutboxContext> {
         self.run_outbox_context
             .read()
@@ -236,7 +246,8 @@ impl DaemonSessionState {
         }
         ctx = ctx
             .with_allowed_attachment_roots(self.allowed_attachment_roots())
-            .with_agent_dir(self.agent_dir.clone());
+            .with_agent_dir(self.agent_dir.clone())
+            .with_active_cwd(self.active_cwd());
         Some(ctx)
     }
 

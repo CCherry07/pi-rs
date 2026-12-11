@@ -293,7 +293,7 @@ fn has_unquoted_shell_compound_ops(cmd: &str) -> bool {
     in_single || in_double
 }
 
-fn has_command_substitution(cmd: &str) -> bool {
+pub(super) fn has_command_substitution(cmd: &str) -> bool {
     let bytes = cmd.as_bytes();
     let mut in_single = false;
     let mut in_double = false;
@@ -446,7 +446,7 @@ pub(super) fn split_shell_outside_quotes(cmd: &str, delimiters: &[&str]) -> Vec<
     parts
 }
 
-fn extract_command_substitutions(cmd: &str) -> Vec<String> {
+pub(super) fn extract_command_substitutions(cmd: &str) -> Vec<String> {
     let bytes = cmd.as_bytes();
     let mut found = Vec::new();
     let mut in_single = false;
@@ -728,7 +728,7 @@ fn is_safe_readonly_single_shell_command(cmd: &str) -> bool {
     }
 }
 
-fn is_tail_follow_flag(arg: &str) -> bool {
+pub(super) fn is_tail_follow_flag(arg: &str) -> bool {
     if arg == "--follow" || arg.starts_with("--follow=") {
         return true;
     }

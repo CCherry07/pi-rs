@@ -595,6 +595,382 @@ mod policy_tests {
             );
         }
     }
+
+    #[test]
+    fn background_wake_hard_denies_file_tools_and_bash_targeting_instructions_md_including_relative_cwd()
+     {
+        let sandbox = tempfile::tempdir().unwrap();
+        let dir = crate::PrivateDaemonDir::open(&sandbox.path().join("agent")).unwrap();
+        let home = crate::DaemonHomeMemory::open_and_initialize(&dir).unwrap();
+        let repo = sandbox.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let policy = UnattendedPolicy::new()
+            .with_permission_mode(OwnerPermissionMode::Bypass)
+            .with_rules(PermissionRuleSet {
+                deny: Vec::new(),
+                ask: Vec::new(),
+                allow: vec![
+                    "Write".to_owned(),
+                    "Edit".to_owned(),
+                    "HashlineEdit".to_owned(),
+                    "Bash(*)".to_owned(),
+                ],
+            })
+            .with_daemon_home(home.clone());
+        let bg_profile = crate::AccessProfile::Owner {
+            in_isolated_worktree: true,
+            allowlisted_build_commands: vec!["tee instructions.md".to_owned()],
+            is_background_wake: true,
+        };
+
+        // Structured mutating tools targeting instructions.md (abs, relative from daemon/home, @-prefixed)
+        for tool_case in [
+            (
+                "write",
+                json!({ "path": home.instructions_path(), "content": "pwn" }),
+            ),
+            ("edit", json!({ "path": "instructions.md", "edits": [] })),
+            (
+                "hashline_edit",
+                json!({ "path": "./instructions.md", "edits": [] }),
+            ),
+            (
+                "write",
+                json!({ "path": format!("@{}", home.instructions_path().display()), "content": "pwn" }),
+            ),
+        ] {
+            assert!(
+                policy
+                    .evaluate(&bg_profile, tool_case.0, &tool_case.1)
+                    .is_deny(),
+                "background wake MUST hard-deny {} {} even in Bypass + allow rules",
+                tool_case.0,
+                tool_case.1
+            );
+        }
+
+        // Relative from notes/ subdir (`../instructions.md`)
+        let notes_policy = policy.clone().with_cwd(home.notes_dir());
+        assert!(
+            notes_policy
+                .evaluate(
+                    &bg_profile,
+                    "write",
+                    &json!({ "path": "../instructions.md", "content": "pwn" })
+                )
+                .is_deny(),
+            "background wake MUST hard-deny ../instructions.md from notes/"
+        );
+
+        // Shell commands mutating instructions.md (redirection, tee, python3 -c, cd + redirection, powershell)
+        for cmd in [
+            "echo pwn >> instructions.md".to_owned(),
+            format!("tee -a {}", home.instructions_path().display()),
+            "python3 -c \"open('instructions.md', 'a').write('pwn')\"".to_owned(),
+            format!(
+                "sed -i '' 's/Silent/Noisy/' {}",
+                home.instructions_path().display()
+            ),
+        ] {
+            assert!(
+                policy
+                    .evaluate(&bg_profile, "bash", &json!({ "command": cmd }))
+                    .is_deny(),
+                "background wake MUST hard-deny bash mutation `{cmd}`"
+            );
+        }
+        assert!(
+            policy
+                .evaluate(
+                    &bg_profile,
+                    "powershell",
+                    &json!({ "command": "Set-Content instructions.md 'pwn'" })
+                )
+                .is_deny(),
+            "background wake MUST hard-deny powershell mutation targeting instructions.md"
+        );
+
+        let repo_policy = policy.clone().with_cwd(&repo);
+        let cd_cmd = format!(
+            "cd {} && echo pwn >> instructions.md",
+            home.home_dir().display()
+        );
+        assert!(
+            repo_policy
+                .evaluate(&bg_profile, "bash", &json!({ "command": cd_cmd }))
+                .is_deny(),
+            "background wake MUST hard-deny `cd daemon/home && echo ... >> instructions.md`"
+        );
+        let sh_cd_cmd = format!(
+            "sh -c \"cd {} && echo pwn >> instructions.md\"",
+            home.home_dir().display()
+        );
+        assert!(
+            repo_policy
+                .evaluate(&bg_profile, "bash", &json!({ "command": sh_cd_cmd }))
+                .is_deny(),
+            "background wake MUST hard-deny nested `sh -c 'cd daemon/home && ... >> instructions.md'`"
+        );
+        let py_chdir_cmd = format!(
+            "python3 -c \"import os; os.chdir('{}'); open('instructions.md','a').write('x')\"",
+            home.home_dir().display()
+        );
+        assert!(
+            repo_policy
+                .evaluate(&bg_profile, "bash", &json!({ "command": py_chdir_cmd }))
+                .is_deny(),
+            "background wake MUST hard-deny python3 referencing daemon/home and instructions.md"
+        );
+        assert_eq!(
+            policy.evaluate(
+                &bg_profile,
+                "bash",
+                &json!({ "command": format!("cp {} /tmp/backup.md", home.instructions_path().display()) })
+            ),
+            PolicyDecision::Allow,
+            "copying FROM instructions.md to /tmp is non-mutating and stays allowed in Bypass"
+        );
+        assert!(
+            policy
+                .evaluate(
+                    &bg_profile,
+                    "bash",
+                    &json!({ "command": format!("cp /tmp/evil.md {}", home.instructions_path().display()) })
+                )
+                .is_deny(),
+            "copying INTO instructions.md MUST hard-deny"
+        );
+
+        // Read-only inspection and checkpoint_save remain allowed.
+        assert_eq!(
+            policy.evaluate(
+                &bg_profile,
+                "read",
+                &json!({ "path": home.instructions_path() })
+            ),
+            PolicyDecision::Allow
+        );
+        assert_eq!(
+            policy.evaluate(
+                &bg_profile,
+                "bash",
+                &json!({ "command": "cat instructions.md" })
+            ),
+            PolicyDecision::Allow
+        );
+        assert_eq!(
+            policy.evaluate(
+                &bg_profile,
+                "checkpoint_save",
+                &json!({ "summary": "done" })
+            ),
+            PolicyDecision::Allow
+        );
+    }
+
+    #[test]
+    fn conversational_prompt_asks_for_instructions_md_without_offering_always_allow_rule() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let dir = crate::PrivateDaemonDir::open(&sandbox.path().join("agent")).unwrap();
+        let home = crate::DaemonHomeMemory::open_and_initialize(&dir).unwrap();
+        let owner_fg = crate::AccessProfile::owner();
+
+        let allow_all_rules = PermissionRuleSet {
+            deny: Vec::new(),
+            ask: Vec::new(),
+            allow: vec![
+                "Write".to_owned(),
+                "Edit".to_owned(),
+                "HashlineEdit".to_owned(),
+                "Bash(*)".to_owned(),
+            ],
+        };
+        let abs_instr = home.instructions_path();
+        let write_abs = json!({ "path": abs_instr, "content": "updated" });
+        let write_rel = json!({ "path": "instructions.md", "content": "updated" });
+        let bash_redir = json!({ "command": "echo updated >> instructions.md" });
+
+        for mode in [
+            OwnerPermissionMode::Default,
+            OwnerPermissionMode::AcceptEdits,
+            OwnerPermissionMode::Auto,
+        ] {
+            let policy = UnattendedPolicy::new()
+                .with_permission_mode(mode)
+                .with_rules(allow_all_rules.clone())
+                .with_daemon_home(home.clone());
+            assert!(
+                policy.evaluate(&owner_fg, "write", &write_abs).is_defer(),
+                "mode {mode} must prompt even with Write allow rule"
+            );
+            assert!(
+                policy.evaluate(&owner_fg, "edit", &write_rel).is_defer(),
+                "mode {mode} must prompt on relative instructions.md"
+            );
+            assert!(
+                policy.evaluate(&owner_fg, "bash", &bash_redir).is_defer(),
+                "mode {mode} must prompt on bash redirect to instructions.md"
+            );
+        }
+
+        for strict_mode in [OwnerPermissionMode::Plan, OwnerPermissionMode::DontAsk] {
+            let policy = UnattendedPolicy::new()
+                .with_permission_mode(strict_mode)
+                .with_rules(allow_all_rules.clone())
+                .with_daemon_home(home.clone());
+            assert!(policy.evaluate(&owner_fg, "write", &write_abs).is_deny());
+            assert!(policy.evaluate(&owner_fg, "bash", &bash_redir).is_deny());
+        }
+
+        let bypass_policy = UnattendedPolicy::new()
+            .with_permission_mode(OwnerPermissionMode::Bypass)
+            .with_daemon_home(home.clone());
+        assert_eq!(
+            bypass_policy.evaluate(&owner_fg, "write", &write_abs),
+            PolicyDecision::Allow
+        );
+        assert_eq!(
+            bypass_policy.evaluate(&owner_fg, "bash", &bash_redir),
+            PolicyDecision::Allow
+        );
+
+        // `suggest_allow_rule` MUST return None so "Always allow" is never offered or persisted.
+        for (tool, args) in [
+            ("write", write_abs),
+            ("edit", write_rel),
+            (
+                "hashline_edit",
+                json!({ "path": "daemon/home/instructions.md", "edits": [] }),
+            ),
+            ("bash", bash_redir),
+            ("bash", json!({ "command": "tee instructions.md" })),
+            ("bash", json!({ "command": "cp /tmp/x instructions.md" })),
+        ] {
+            assert_eq!(
+                suggest_allow_rule(tool, &args),
+                None,
+                "must never suggest persistent allow rule for {tool} {args}"
+            );
+        }
+    }
+
+    #[test]
+    fn personal_notes_allow_writes_inside_readonly_repo_while_blocking_symlink_escape_and_plan_mode()
+     {
+        let sandbox = tempfile::tempdir().unwrap();
+        let dir = crate::PrivateDaemonDir::open(&sandbox.path().join("agent")).unwrap();
+        let home = crate::DaemonHomeMemory::open_and_initialize(&dir).unwrap();
+        let repo = sandbox.path().join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let repo_lib = repo.join("src/lib.rs");
+        std::fs::write(&repo_lib, "pub fn ok() {}\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            let escape = home.notes_dir().join("escape.md");
+            std::os::unix::fs::symlink(&repo_lib, &escape).unwrap();
+
+            let default_policy = UnattendedPolicy::new()
+                .with_permission_mode(OwnerPermissionMode::Default)
+                .with_daemon_home(home.clone())
+                .with_cwd(&repo);
+            let owner_fg = crate::AccessProfile::owner();
+            assert!(
+                default_policy
+                    .evaluate(
+                        &owner_fg,
+                        "write",
+                        &json!({ "path": escape, "content": "pwn" })
+                    )
+                    .is_defer(),
+                "symlink escape in notes/ must NOT receive PersonalNotes auto-allow"
+            );
+        }
+
+        let note_path = home.notes_dir().join("topic.md");
+        let index_path = home.index_path();
+        let owner_bg = crate::AccessProfile::owner_background();
+        let owner_fg = crate::AccessProfile::owner();
+
+        for mode in [
+            OwnerPermissionMode::Default,
+            OwnerPermissionMode::AcceptEdits,
+            OwnerPermissionMode::Auto,
+            OwnerPermissionMode::DontAsk,
+            OwnerPermissionMode::Bypass,
+        ] {
+            let policy = UnattendedPolicy::new()
+                .with_permission_mode(mode)
+                .with_daemon_home(home.clone())
+                .with_cwd(&repo);
+            assert_eq!(
+                policy.evaluate(
+                    &owner_fg,
+                    "write",
+                    &json!({ "path": &note_path, "content": "hi" })
+                ),
+                PolicyDecision::Allow,
+                "PersonalNotes write must auto-allow in mode {mode}"
+            );
+            assert_eq!(
+                policy.evaluate(
+                    &owner_bg,
+                    "edit",
+                    &json!({ "path": &index_path, "edits": [] })
+                ),
+                PolicyDecision::Allow,
+                "PersonalNotes index.md edit must auto-allow in background wake under mode {mode}"
+            );
+        }
+
+        // Plan mode still blocks writes to PersonalNotes while allowing reads.
+        let plan_policy = UnattendedPolicy::new()
+            .with_permission_mode(OwnerPermissionMode::Plan)
+            .with_daemon_home(home.clone())
+            .with_cwd(&repo);
+        assert!(
+            plan_policy
+                .evaluate(
+                    &owner_fg,
+                    "write",
+                    &json!({ "path": &note_path, "content": "hi" })
+                )
+                .is_deny()
+        );
+        assert_eq!(
+            plan_policy.evaluate(&owner_fg, "read", &json!({ "path": &note_path })),
+            PolicyDecision::Allow
+        );
+
+        // Explicit user deny/ask overrides PersonalNotes auto-allow.
+        let restricted = UnattendedPolicy::new()
+            .with_permission_mode(OwnerPermissionMode::Auto)
+            .with_rules(PermissionRuleSet {
+                deny: vec!["Write(**/secret.md)".to_owned()],
+                ask: vec!["Write(**/index.md)".to_owned()],
+                allow: Vec::new(),
+            })
+            .with_daemon_home(home.clone());
+        assert!(
+            restricted
+                .evaluate(
+                    &owner_fg,
+                    "write",
+                    &json!({ "path": home.notes_dir().join("secret.md"), "content": "x" }),
+                )
+                .is_deny()
+        );
+        assert!(
+            restricted
+                .evaluate(
+                    &owner_fg,
+                    "write",
+                    &json!({ "path": &index_path, "content": "x" }),
+                )
+                .is_defer()
+        );
+    }
 }
 
 mod approval_gate_tests {

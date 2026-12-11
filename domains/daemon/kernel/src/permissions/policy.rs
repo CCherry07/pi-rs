@@ -1,10 +1,15 @@
 use std::collections::BTreeSet;
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::home_guard::{
+    is_mutating_file_tool, is_personal_notes_file_call, tool_mutates_daemon_instructions,
+    tool_targets_instructions_md_stateless,
+};
 use super::rules::{
     OwnerPermissionMode, PermissionConfig, PermissionRuleSet, canonicalize_rule_tool_name,
     extract_file_paths, normalize_path_for_match,
@@ -14,7 +19,7 @@ use super::shell_classifier::{
     loose_shell_words, matches_allowlisted_build_command, split_shell_outside_quotes,
     suggest_safe_bash_allow_rule, unwrap_command_program,
 };
-use crate::AccessProfile;
+use crate::{AccessProfile, DaemonHomeMemory};
 
 /// Optional pluggable risk classifier invoked in [`OwnerPermissionMode::Auto`] for direct Owner
 /// turns after explicit `deny`/`ask`/`allow` rules and built-in deterministic high-risk guardrails.
@@ -70,6 +75,8 @@ pub struct UnattendedPolicy {
     config: PermissionConfig,
     extra_readonly_tools: BTreeSet<String>,
     risk_classifier: Option<Arc<dyn RiskClassifier>>,
+    daemon_home: Option<DaemonHomeMemory>,
+    cwd: Option<PathBuf>,
 }
 
 impl fmt::Debug for UnattendedPolicy {
@@ -78,6 +85,8 @@ impl fmt::Debug for UnattendedPolicy {
             .field("config", &self.config)
             .field("extra_readonly_tools", &self.extra_readonly_tools)
             .field("has_risk_classifier", &self.risk_classifier.is_some())
+            .field("daemon_home", &self.daemon_home)
+            .field("cwd", &self.cwd)
             .finish()
     }
 }
@@ -139,6 +148,23 @@ impl UnattendedPolicy {
         self.extra_readonly_tools.contains(tool_name)
     }
 
+    /// Attaches [`DaemonHomeMemory`] so `instructions.md` constitutional protections and
+    /// `PersonalNotes` (`index.md`, `notes/**`) write exemptions are enforced at policy evaluation time.
+    pub fn with_daemon_home(mut self, home: DaemonHomeMemory) -> Self {
+        self.daemon_home = Some(home);
+        self
+    }
+
+    pub fn daemon_home(&self) -> Option<&DaemonHomeMemory> {
+        self.daemon_home.as_ref()
+    }
+
+    /// Sets the live working directory used to resolve relative paths against [`Self::daemon_home`].
+    pub fn with_cwd(mut self, cwd: impl Into<PathBuf>) -> Self {
+        self.cwd = Some(cwd.into());
+        self
+    }
+
     pub fn evaluate(
         &self,
         profile: &AccessProfile,
@@ -178,6 +204,49 @@ impl UnattendedPolicy {
                         self.config.mode
                     };
 
+                // Step 2: Top-tier constitutional guard protecting `<daemon_dir>/home/instructions.md`
+                // above user `allow` rules and (on background wakes) above `Bypass`.
+                if let Some(ref home) = self.daemon_home {
+                    let base_cwd = self.cwd.as_deref().unwrap_or_else(|| home.home_dir());
+                    if tool_mutates_daemon_instructions(home, base_cwd, tool, canonical_args) {
+                        if *is_background_wake {
+                            return PolicyDecision::Deny {
+                                reason: format!(
+                                    "Modifying protected daemon instructions `{}` is denied during background wakes.",
+                                    home.instructions_path().display()
+                                ),
+                            };
+                        }
+                        if let Some(rule) = self.config.rules.match_deny(tool, canonical_args) {
+                            return PolicyDecision::Deny {
+                                reason: format!(
+                                    "Tool `{tool}` is denied by `permissions.deny` rule `{rule}`."
+                                ),
+                            };
+                        }
+                        if effective_mode != OwnerPermissionMode::Bypass
+                            && let Some(rule) = self.config.rules.match_ask(tool, canonical_args)
+                        {
+                            return finalize_ask(
+                                effective_mode,
+                                format!(
+                                    "Tool `{tool}` matched `permissions.ask` rule `{rule}` and requires owner approval."
+                                ),
+                            );
+                        }
+                        if effective_mode == OwnerPermissionMode::Bypass {
+                            return PolicyDecision::Allow;
+                        }
+                        return finalize_ask(
+                            effective_mode,
+                            format!(
+                                "Modifying protected daemon instructions `{}` requires explicit owner approval.",
+                                home.instructions_path().display()
+                            ),
+                        );
+                    }
+                }
+
                 // Step 3: Explicit user `deny` rules override EVERYTHING (including Bypass and allow).
                 if let Some(rule) = self.config.rules.match_deny(tool, canonical_args) {
                     return PolicyDecision::Deny {
@@ -198,6 +267,24 @@ impl UnattendedPolicy {
                             "Tool `{tool}` matched `permissions.ask` rule `{rule}` and requires owner approval."
                         ),
                     );
+                }
+
+                // Step 4b: Personal-note exemption (`index.md`, `notes/**`) after user deny/ask
+                // rules and respecting `OwnerPermissionMode::Plan` read-only enforcement.
+                if let Some(ref home) = self.daemon_home {
+                    let base_cwd = self.cwd.as_deref().unwrap_or_else(|| home.home_dir());
+                    if is_personal_notes_file_call(home, base_cwd, tool, canonical_args) {
+                        if effective_mode == OwnerPermissionMode::Plan
+                            && is_mutating_file_tool(tool)
+                        {
+                            return PolicyDecision::Deny {
+                                reason: format!(
+                                    "Tool `{tool}` is denied in `plan` mode (read-only inspection only)."
+                                ),
+                            };
+                        }
+                        return PolicyDecision::Allow;
+                    }
                 }
 
                 // Step 5: Explicit user `allow` rules (Plan mode remains strictly read-only).
@@ -429,7 +516,10 @@ fn finalize_ask(mode: OwnerPermissionMode, summary: String) -> PolicyDecision {
 /// so dangerous actions remain one-time approval only.
 pub fn suggest_allow_rule(tool_name: &str, canonical_args: &Value) -> Option<String> {
     let tool = tool_name.trim();
-    if tool.is_empty() || detect_builtin_high_risk(tool, canonical_args).is_some() {
+    if tool.is_empty()
+        || detect_builtin_high_risk(tool, canonical_args).is_some()
+        || tool_targets_instructions_md_stateless(tool, canonical_args)
+    {
         return None;
     }
 
@@ -867,7 +957,7 @@ fn is_owner_always_allowed_builtin(tool: &str) -> bool {
     is_core_readonly_builtin(tool)
         || matches!(
             tool,
-            "workspace_enter" | "session_search" | "memory_search" | "memory"
+            "workspace_enter" | "checkpoint_save" | "session_search" | "memory_search" | "memory"
         )
 }
 

@@ -33,10 +33,12 @@ pi-session-jsonl.workspace = true
 pi-settings.workspace = true
 pi-utils.workspace = true
 pi-workspace = { workspace = true, features = ["plugin", "session"] }
+regex = "1.13.1"
 serde.workspace = true
 serde_json.workspace = true
 tempfile = "3.21.0"
 tokio = { workspace = true, features = ["rt", "sync"] }
+unicode-normalization = "0.1.25"
 
 [dev-dependencies]
 axum = "0.8"

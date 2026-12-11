@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use pi_core::{ContentBlock, ImageContent, PluginId};
 use pi_daemon_kernel::{
-    ApprovalGatePlugin, ChannelThreadContextTool, DurableOutbox, InboxClaim,
+    ApprovalGatePlugin, ChannelThreadContextTool, CheckpointSaveTool, DurableOutbox, InboxClaim,
     NOTIFICATION_LEDGER_WINDOW_MS, OutboxSendTool, RunOutboxContext,
 };
 use pi_media::image::{ImagePolicy, detect_mime_type, process_image};
@@ -30,6 +30,7 @@ use pi_plugin_write::WritePlugin;
 
 use super::tool_fence::{
     DaemonBoundTool, DaemonDynamicScheduleTool, PathArgMode, check_daemon_tool_confinement,
+    is_personal_notes_args,
 };
 use super::workspace_tool::{DaemonSessionState, WorkspaceEnterMode, WorkspaceEnterTool};
 use super::worktrees::ManagedWorktreeService;
@@ -44,6 +45,7 @@ pub(super) struct DaemonSessionPlugin {
     pub(super) channel_driver: Option<Arc<ChannelPluginDriver>>,
     pub(super) bound_thread: ThreadKey,
     pub(super) extra_presets: Arc<BTreeMap<String, NamedWorkspacePreset>>,
+    pub(super) frozen_prefix: Arc<[String]>,
     pub(super) auto_resize_images: bool,
     pub(super) has_hashline: bool,
     pub(super) has_schedule: bool,
@@ -57,13 +59,20 @@ impl Plugin for DaemonSessionPlugin {
     }
 
     fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
-        // 1. Register `outbox_send` bound to the live `RunOutboxContext`.
+        // 1. Register `outbox_send` and `checkpoint_save` bound to the live `RunOutboxContext`.
         let outbox_tool: Arc<dyn Tool> = Arc::new(DaemonBoundTool::new(
             Arc::new(OutboxSendTool::new(self.outbox.clone())),
             Arc::clone(&self.state),
             PathArgMode::None,
         ));
         context.register_tool(outbox_tool)?;
+
+        let checkpoint_tool: Arc<dyn Tool> = Arc::new(DaemonBoundTool::new(
+            Arc::new(CheckpointSaveTool::new(self.outbox.clone())),
+            Arc::clone(&self.state),
+            PathArgMode::None,
+        ));
+        context.register_tool(checkpoint_tool)?;
 
         // 2. Register `channel_thread_context` when a `ChannelPluginDriver` is attached.
         if let Some(ref driver) = self.channel_driver {
@@ -208,7 +217,15 @@ impl Plugin for DaemonSessionPlugin {
             sections.push(lines.join("\n"));
         }
 
-        // 2. Inject 48h rolling Outbox anti-nag notification ledger + `TaskCheckpoint`.
+        // 2. Inject bounded `<agent_dir>/daemon/home/index.md` summary + `notes/` path guidance.
+        let index_section = self
+            .state
+            .home_memory
+            .render_wakeup_index_section()
+            .map_err(|err| PluginError::Failure(err.to_string()))?;
+        sections.push(index_section);
+
+        // 3. Inject 48h rolling Outbox anti-nag notification ledger + `TaskCheckpoint`.
         let effective_workspace = ws_state.workspace_name.clone().or_else(|| {
             run_ctx
                 .as_ref()
@@ -222,16 +239,17 @@ impl Plugin for DaemonSessionPlugin {
             sections.push(outbox_prompt);
         }
 
-        if sections.is_empty() {
+        if self.frozen_prefix.is_empty() && sections.is_empty() {
             return Ok(BeforeAgentStartPatch::default());
         }
 
-        let suffix = sections.join("\n\n");
-        let system_prompt = if event.system_prompt.is_empty() {
-            suffix
-        } else {
-            format!("{}\n\n{suffix}", event.system_prompt)
-        };
+        let mut parts = Vec::with_capacity(1 + self.frozen_prefix.len() + sections.len());
+        if !event.system_prompt.is_empty() {
+            parts.push(event.system_prompt);
+        }
+        parts.extend(self.frozen_prefix.iter().cloned());
+        parts.extend(sections);
+        let system_prompt = parts.join("\n\n");
         Ok(BeforeAgentStartPatch {
             system_prompt: Some(system_prompt),
             ..BeforeAgentStartPatch::default()
@@ -257,6 +275,8 @@ impl Plugin for DaemonSessionPlugin {
         };
         if let Err(err) = check_daemon_tool_confinement(
             &ws_state,
+            &self.state.home_memory,
+            self.state.is_background_wake(),
             &event.tool_call.name,
             path_mode,
             event.validated_args.get(),
@@ -322,15 +342,15 @@ impl Plugin for DaemonLiveApprovalGatePlugin {
         context: AgentPluginContext,
         mut event: ToolResultEvent,
     ) -> Result<ToolResultPatch, PluginError> {
-        let mode = self
+        let ws_snapshot = self
             .state
             .workspace
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .mode;
-        if mode == Some(WorkspaceEnterMode::ReadOnly) {
-            // In `read_only` mode, mutating file tools are synchronously blocked by
-            // `DaemonSessionPlugin` rather than deferred for approval; exclude them from
+            .clone();
+        if ws_snapshot.mode == Some(WorkspaceEnterMode::ReadOnly) {
+            // In `read_only` mode, mutating file tools targeting repository paths are synchronously
+            // blocked by `DaemonSessionPlugin` rather than deferred for approval; exclude them from
             // sibling deferral lookahead so earlier read tools do not set `terminate = true`.
             let current_id = event.tool_call.id.clone();
             let mut saw_current = false;
@@ -341,7 +361,12 @@ impl Plugin for DaemonLiveApprovalGatePlugin {
                 }
                 ContentBlock::ToolCall(call)
                     if saw_current
-                        && matches!(call.name.as_str(), "write" | "edit" | "hashline_edit") =>
+                        && matches!(call.name.as_str(), "write" | "edit" | "hashline_edit")
+                        && !is_personal_notes_args(
+                            &self.state.home_memory,
+                            ws_snapshot.snapshot.cwd(),
+                            call.arguments.get(),
+                        ) =>
                 {
                     false
                 }

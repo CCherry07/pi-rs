@@ -279,6 +279,7 @@ pub struct RunOutboxContext {
     reply_to_message_id: Option<String>,
     allowed_attachment_roots: Vec<PathBuf>,
     agent_dir: Option<PathBuf>,
+    active_cwd: Option<PathBuf>,
     now_ms_override: Option<i64>,
     explicit_sends: Arc<AtomicUsize>,
 }
@@ -295,6 +296,7 @@ impl RunOutboxContext {
             reply_to_message_id: None,
             allowed_attachment_roots: Vec::new(),
             agent_dir: None,
+            active_cwd: None,
             now_ms_override: None,
             explicit_sends: Arc::new(AtomicUsize::new(0)),
         }
@@ -311,6 +313,7 @@ impl RunOutboxContext {
             reply_to_message_id: None,
             allowed_attachment_roots: Vec::new(),
             agent_dir: None,
+            active_cwd: None,
             now_ms_override: None,
             explicit_sends: Arc::new(AtomicUsize::new(0)),
         }
@@ -340,6 +343,7 @@ impl RunOutboxContext {
             reply_to_message_id: envelope.external_message_id.clone(),
             allowed_attachment_roots: Vec::new(),
             agent_dir: None,
+            active_cwd: None,
             now_ms_override: None,
             explicit_sends: Arc::new(AtomicUsize::new(0)),
         }
@@ -396,6 +400,7 @@ impl RunOutboxContext {
             reply_to_message_id,
             allowed_attachment_roots: Vec::new(),
             agent_dir: None,
+            active_cwd: None,
             now_ms_override: None,
             explicit_sends: Arc::new(AtomicUsize::new(0)),
         }
@@ -438,6 +443,11 @@ impl RunOutboxContext {
 
     pub fn with_agent_dir(mut self, agent_dir: impl Into<PathBuf>) -> Self {
         self.agent_dir = Some(agent_dir.into());
+        self
+    }
+
+    pub fn with_active_cwd(mut self, cwd: impl Into<PathBuf>) -> Self {
+        self.active_cwd = Some(cwd.into());
         self
     }
 
@@ -485,6 +495,10 @@ impl RunOutboxContext {
 
     pub fn agent_dir(&self) -> Option<&Path> {
         self.agent_dir.as_deref()
+    }
+
+    pub fn active_cwd(&self) -> Option<&Path> {
+        self.active_cwd.as_deref()
     }
 
     pub fn record_explicit_send(&self) {

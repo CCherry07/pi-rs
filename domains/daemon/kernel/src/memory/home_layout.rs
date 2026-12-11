@@ -59,7 +59,15 @@ impl DaemonHomeMemory {
     /// `instructions.md` and `index.md` (`0600` on Unix) exist, rejecting symlinks and never
     /// overwriting pre-existing user-edited files.
     pub fn open_and_initialize(daemon_dir: &PrivateDaemonDir) -> Result<Self, DaemonError> {
-        let home_dir = daemon_dir.path().join(HOME_DIRNAME);
+        Self::open_and_initialize_dir(daemon_dir.path())
+    }
+
+    /// Ensures `<daemon_dir>`, `<daemon_dir>/home/`, and `<daemon_dir>/home/notes/` (`0700` on Unix)
+    /// and default `instructions.md` and `index.md` (`0600` on Unix) exist without acquiring
+    /// `daemon.lock` (for callers running inside a process that already holds [`PrivateDaemonDir`]).
+    pub fn open_and_initialize_dir(daemon_dir: &Path) -> Result<Self, DaemonError> {
+        ensure_private_dir_0700(daemon_dir, "daemon")?;
+        let home_dir = daemon_dir.join(HOME_DIRNAME);
         ensure_private_dir_0700(&home_dir, "daemon home")?;
 
         let notes_dir = home_dir.join(NOTES_DIRNAME);
@@ -162,6 +170,25 @@ impl DaemonHomeMemory {
     /// and symlink/ancestor canonicalization) relative to this `DaemonHomeMemory`.
     pub fn classify_candidate_path(&self, base_cwd: &Path, raw_path: &str) -> DaemonHomePathKind {
         self.classify_candidate_path_with_home(base_cwd, raw_path, user_home_dir().as_deref())
+    }
+
+    /// Classifies a tool or shell path candidate, normalizing `@` prefixes, `file://` URIs,
+    /// `$HOME`/`${HOME}` expansions, and Unicode space separators before [`Self::classify_candidate_path`].
+    pub fn classify_tool_path(&self, base_cwd: &Path, raw_path: &str) -> DaemonHomePathKind {
+        let home = user_home_dir();
+        let cleaned = normalize_tool_or_shell_path(raw_path, home.as_deref());
+        let Some(cleaned) = cleaned else {
+            return DaemonHomePathKind::Outside;
+        };
+        self.classify_candidate_path_with_home(base_cwd, &cleaned, home.as_deref())
+    }
+
+    /// Resolves `raw_path` to its normalized/physical target path using the same rules as
+    /// [`Self::classify_tool_path`] (used e.g. for enforcing `0600` after a permitted write).
+    pub fn resolve_tool_physical_path(&self, base_cwd: &Path, raw_path: &str) -> Option<PathBuf> {
+        let home = user_home_dir();
+        let cleaned = normalize_tool_or_shell_path(raw_path, home.as_deref())?;
+        resolve_physical_path(base_cwd, &cleaned, home.as_deref())
     }
 
     pub(crate) fn classify_candidate_path_with_home(
@@ -385,4 +412,45 @@ fn resolve_physical_path(
     }
 
     Some(resolved)
+}
+
+fn normalize_tool_or_shell_path(raw: &str, home_dir: Option<&Path>) -> Option<String> {
+    let normalized_spaces: String = raw
+        .trim()
+        .trim_matches(['\'', '"'])
+        .chars()
+        .map(|ch| {
+            if matches!(
+                ch,
+                '\u{00a0}' | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
+            ) {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let mut s = normalized_spaces.trim();
+    if let Some(rest) = s.strip_prefix('@') {
+        s = rest.trim();
+    }
+    if let Some(rest) = s
+        .strip_prefix("file://localhost")
+        .or_else(|| s.strip_prefix("file://"))
+    {
+        s = rest;
+    }
+    if s.is_empty() || s.contains('\0') {
+        return None;
+    }
+    if s == "$HOME" || s == "${HOME}" {
+        return Some(home_dir?.to_string_lossy().into_owned());
+    }
+    if let Some(rest) = s
+        .strip_prefix("$HOME/")
+        .or_else(|| s.strip_prefix("${HOME}/"))
+    {
+        return Some(home_dir?.join(rest).to_string_lossy().into_owned());
+    }
+    Some(s.to_owned())
 }

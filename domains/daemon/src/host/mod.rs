@@ -1,4 +1,5 @@
 mod host_impl;
+mod persona;
 mod timer_source;
 mod tool_fence;
 mod wakeup_prompt;
@@ -25,10 +26,10 @@ use pi_coding::{
     Config, ProductSessionFactory, ProjectTrustService, expand_tilde_path, jsonl_session_options,
 };
 use pi_daemon_kernel::{
-    AccessProfile, ApprovalGatePlugin, ApprovalService, DaemonError, DaemonStore, DurableInbox,
-    DurableOutbox, FinalizeRunOutcome, GlobalTimerTicker, LiveEventSink, OutboxEnqueueRequest,
-    OutboxTarget, OwnerPermissionMode, PairingService, PermissionConfig, PermissionRuleSet,
-    RulePersister, RunOutboxContext, UnattendedPolicy,
+    AccessProfile, ApprovalGatePlugin, ApprovalService, DaemonError, DaemonHomeMemory, DaemonStore,
+    DurableInbox, DurableOutbox, FinalizeRunOutcome, GlobalTimerTicker, LiveEventSink,
+    OutboxEnqueueRequest, OutboxTarget, OwnerPermissionMode, PairingService, PermissionConfig,
+    PermissionRuleSet, RulePersister, RunOutboxContext, UnattendedPolicy,
 };
 use pi_js_plugin::JsPluginHost;
 use pi_plugin::PresentationMode;
@@ -114,6 +115,8 @@ pub type CodingDaemonSessionRunner = DaemonSessionRunner;
 pub struct DaemonSessionRunner {
     base_config: Config,
     owner_config: Config,
+    home_memory: DaemonHomeMemory,
+    frozen_prefix: Arc<[String]>,
     home_dir: PathBuf,
     sessions_dir: PathBuf,
     settings: SettingsManager,
@@ -159,13 +162,19 @@ impl std::fmt::Debug for DaemonSessionRunner {
 }
 
 impl DaemonSessionRunner {
-    pub fn new(config: Config, store: DaemonStore) -> Result<Self, DaemonError> {
+    pub fn new(mut config: Config, store: DaemonStore) -> Result<Self, DaemonError> {
+        // Disable `pi-plugin-memory-hermes` unconditionally for Daemon sessions;
+        // `DaemonHomeMemory` + `persona::load_frozen_daemon_prefix` own Daemon memory.
+        config.features.memory = false;
+        fs::create_dir_all(&config.agent_dir)?;
+
         let daemon_root = config.agent_dir.join("daemon");
-        let home_dir = daemon_root.join("home");
+        let home_memory = DaemonHomeMemory::open_and_initialize_dir(&daemon_root)?;
+        let home_dir = home_memory.home_dir().to_path_buf();
         let sessions_dir = daemon_root.join("sessions");
-        ensure_private_dir(&daemon_root).map_err(DaemonError::InsecurePath)?;
-        ensure_private_dir(&home_dir).map_err(DaemonError::InsecurePath)?;
         ensure_private_dir(&sessions_dir).map_err(DaemonError::InsecurePath)?;
+        let frozen_prefix: Arc<[String]> =
+            persona::load_frozen_daemon_prefix(&config.agent_dir, &home_memory).into();
 
         let settings = SettingsManager::new(&config.agent_dir);
         let initial_settings = settings.load(&config.settings_context(false));
@@ -225,6 +234,8 @@ impl DaemonSessionRunner {
         Ok(Self {
             base_config: config,
             owner_config,
+            home_memory,
+            frozen_prefix,
             home_dir,
             sessions_dir,
             settings,
@@ -363,6 +374,10 @@ impl DaemonSessionRunner {
 
     pub fn home_dir(&self) -> &Path {
         &self.home_dir
+    }
+
+    pub fn home_memory(&self) -> &DaemonHomeMemory {
+        &self.home_memory
     }
 
     pub fn sessions_dir(&self) -> &Path {
@@ -610,6 +625,7 @@ impl DaemonSessionRunner {
 
         let state = Arc::new(DaemonSessionState::new(
             self.base_config.agent_dir.clone(),
+            self.home_memory.clone(),
             self.project_trust.clone(),
             false,
             initial_ws_state,
@@ -719,8 +735,11 @@ impl DaemonSessionRunner {
         let policy = UnattendedPolicy::new()
             .with_permission_config(self.permission_config())
             .with_rules(scoped_rules)
-            .with_readonly_tools(self.extra_readonly_tools.iter().cloned());
+            .with_readonly_tools(self.extra_readonly_tools.iter().cloned())
+            .with_daemon_home(self.home_memory.clone())
+            .with_cwd(state.active_cwd());
         let state_for_approval_gate = Arc::clone(&state);
+        let frozen_prefix = Arc::clone(&self.frozen_prefix);
 
         let mut overlay = SessionGenerationOverlay::new();
         if use_subagent_origin {
@@ -736,6 +755,7 @@ impl DaemonSessionRunner {
                     channel_driver: channel_driver.clone(),
                     bound_thread: bound_thread.clone(),
                     extra_presets: Arc::clone(&extra_presets),
+                    frozen_prefix: Arc::clone(&frozen_prefix),
                     auto_resize_images,
                     has_hashline,
                     has_schedule,

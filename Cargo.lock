@@ -3392,10 +3392,12 @@ dependencies = [
  "pi-test-support",
  "pi-utils",
  "pi-workspace",
+ "regex",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "unicode-normalization",
 ]
 
 [[package]]

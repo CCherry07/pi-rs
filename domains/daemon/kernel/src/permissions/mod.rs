@@ -2,6 +2,7 @@
 
 pub mod approval_types;
 pub mod gate_plugin;
+mod home_guard;
 pub mod policy;
 pub mod rules;
 pub mod service;

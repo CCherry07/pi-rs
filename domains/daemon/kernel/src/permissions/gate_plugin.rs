@@ -344,6 +344,12 @@ impl ApprovalGatePlugin {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             policy = policy.with_permission_mode(mode);
         }
+        if let Some(active_cwd) = self
+            .resolve_run_context(context)
+            .and_then(RunOutboxContext::active_cwd)
+        {
+            policy = policy.with_cwd(active_cwd);
+        }
         let Ok(infos) = context.session.tool_infos() else {
             return policy;
         };

@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use pi_core::{ToolCallId, ToolResult, ToolSpec};
-use pi_daemon_kernel::apply_chain_depth_to_environment;
+use pi_daemon_kernel::{DaemonHomeMemory, DaemonHomePathKind, apply_chain_depth_to_environment};
 use pi_plugin::{
     CoreError, RegistriesBuilder, Tool, ToolContext, ToolError, ToolLoadout, ToolLoadoutChanges,
     ToolUpdateSink,
@@ -23,8 +23,31 @@ pub(super) enum PathArgMode {
     MutatingRequired,
 }
 
+fn extract_requested_path(parsed: &Value) -> Option<&str> {
+    parsed
+        .get("path")
+        .or_else(|| parsed.get("file_path"))
+        .and_then(Value::as_str)
+}
+
+pub(super) fn is_personal_notes_args(
+    home_memory: &DaemonHomeMemory,
+    cwd: &Path,
+    raw_args: &str,
+) -> bool {
+    let Ok(parsed) = serde_json::from_str::<Value>(raw_args) else {
+        return false;
+    };
+    let Some(requested) = extract_requested_path(&parsed) else {
+        return false;
+    };
+    home_memory.classify_tool_path(cwd, requested) == DaemonHomePathKind::PersonalNotes
+}
+
 pub(super) fn check_daemon_tool_confinement(
     ws_state: &DaemonWorkspaceState,
+    home_memory: &DaemonHomeMemory,
+    is_background_wake: bool,
     tool_name: &str,
     path_mode: PathArgMode,
     raw_args: &str,
@@ -34,6 +57,29 @@ pub(super) fn check_daemon_tool_confinement(
     }
     let parsed: Value = serde_json::from_str(raw_args)
         .map_err(|err| ToolError::InvalidArguments(err.to_string()))?;
+
+    let requested_for_home = match path_mode {
+        PathArgMode::None => None,
+        PathArgMode::OptionalDefaultCwd => Some(extract_requested_path(&parsed).unwrap_or(".")),
+        PathArgMode::ReadRequired | PathArgMode::MutatingRequired => {
+            extract_requested_path(&parsed)
+        }
+    };
+    if let Some(requested) = requested_for_home {
+        let kind = home_memory.classify_tool_path(ws_state.snapshot.cwd(), requested);
+        if kind == DaemonHomePathKind::Instructions
+            && path_mode == PathArgMode::MutatingRequired
+            && is_background_wake
+        {
+            return Err(ToolError::Execution(format!(
+                "Tool `{tool_name}` cannot modify protected daemon instructions `{}` during a background wake.",
+                home_memory.instructions_path().display()
+            )));
+        }
+        if kind == DaemonHomePathKind::PersonalNotes {
+            return Ok(());
+        }
+    }
 
     if path_mode == PathArgMode::MutatingRequired {
         match ws_state.mode {
@@ -53,7 +99,7 @@ pub(super) fn check_daemon_tool_confinement(
                     WorkspaceSpec::from_cwd(worktree_root).snapshot(),
                     true,
                 );
-                if let Some(requested) = parsed.get("path").and_then(Value::as_str)
+                if let Some(requested) = extract_requested_path(&parsed)
                     && wt_guard.check_path(requested).is_err()
                 {
                     return Err(ToolError::InvalidArguments(format!(
@@ -74,11 +120,11 @@ pub(super) fn check_daemon_tool_confinement(
     match path_mode {
         PathArgMode::None => Ok(()),
         PathArgMode::OptionalDefaultCwd => {
-            let requested = parsed.get("path").and_then(Value::as_str).unwrap_or(".");
+            let requested = extract_requested_path(&parsed).unwrap_or(".");
             guard.check_path(requested).map(|_| ())
         }
         PathArgMode::ReadRequired | PathArgMode::MutatingRequired => {
-            if let Some(requested) = parsed.get("path").and_then(Value::as_str) {
+            if let Some(requested) = extract_requested_path(&parsed) {
                 guard.check_path(requested)?;
             }
             Ok(())
@@ -142,7 +188,87 @@ impl DaemonBoundTool {
         ws_state: &DaemonWorkspaceState,
         input: &RawValue,
     ) -> Result<(), ToolError> {
-        check_daemon_tool_confinement(ws_state, &self.tool_name, self.path_mode, input.get())
+        check_daemon_tool_confinement(
+            ws_state,
+            &self.state.home_memory,
+            self.state.is_background_wake(),
+            &self.tool_name,
+            self.path_mode,
+            input.get(),
+        )
+    }
+
+    fn enforce_daemon_home_file_permissions(
+        &self,
+        ws_state: &DaemonWorkspaceState,
+        raw_args: &str,
+    ) -> Result<(), ToolError> {
+        if self.path_mode != PathArgMode::MutatingRequired {
+            return Ok(());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let Ok(parsed) = serde_json::from_str::<Value>(raw_args) else {
+                return Ok(());
+            };
+            let Some(requested) = extract_requested_path(&parsed) else {
+                return Ok(());
+            };
+            let cwd = ws_state.snapshot.cwd();
+            let kind = self.state.home_memory.classify_tool_path(cwd, requested);
+            if !matches!(
+                kind,
+                DaemonHomePathKind::PersonalNotes | DaemonHomePathKind::Instructions
+            ) {
+                return Ok(());
+            }
+            let Some(target_path) = self
+                .state
+                .home_memory
+                .resolve_tool_physical_path(cwd, requested)
+            else {
+                return Ok(());
+            };
+            if let Ok(meta) = std::fs::symlink_metadata(&target_path)
+                && !meta.file_type().is_symlink()
+                && meta.is_file()
+            {
+                let mode = meta.permissions().mode() & 0o777;
+                if mode != 0o600 {
+                    std::fs::set_permissions(&target_path, std::fs::Permissions::from_mode(0o600))
+                        .map_err(|err| {
+                            ToolError::Execution(format!(
+                                "failed enforcing 0600 permissions on {}: {err}",
+                                target_path.display()
+                            ))
+                        })?;
+                }
+            }
+            if kind == DaemonHomePathKind::PersonalNotes {
+                let notes_canon = std::fs::canonicalize(self.state.home_memory.notes_dir())
+                    .unwrap_or_else(|_| self.state.home_memory.notes_dir());
+                let mut cursor = target_path.parent();
+                while let Some(dir) = cursor {
+                    if dir == notes_canon || !dir.starts_with(&notes_canon) {
+                        break;
+                    }
+                    if let Ok(dir_meta) = std::fs::symlink_metadata(dir)
+                        && !dir_meta.file_type().is_symlink()
+                        && dir_meta.is_dir()
+                        && (dir_meta.permissions().mode() & 0o777) != 0o700
+                    {
+                        let _ =
+                            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+                    }
+                    cursor = dir.parent();
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = (ws_state, raw_args);
+        Ok(())
     }
 }
 
@@ -192,9 +318,12 @@ impl Tool for DaemonBoundTool {
     ) -> Result<ToolResult, ToolError> {
         let (rebound, ws_state) = self.rebind_context(context)?;
         self.enforce_confinement(&ws_state, &input)?;
-        self.inner
-            .execute(rebound, tool_call_id, input, updates)
-            .await
+        let result = self
+            .inner
+            .execute(rebound, tool_call_id, Arc::clone(&input), updates)
+            .await?;
+        self.enforce_daemon_home_file_permissions(&ws_state, input.get())?;
+        Ok(result)
     }
 }
 
