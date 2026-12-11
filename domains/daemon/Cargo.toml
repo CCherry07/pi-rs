@@ -1,0 +1,46 @@
+[package]
+name = "pi-daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+async-trait.workspace = true
+fs2 = "0.4.3"
+pi.workspace = true
+pi-coding.workspace = true
+pi-core.workspace = true
+pi-daemon-kernel.workspace = true
+pi-js-plugin.workspace = true
+pi-media.workspace = true
+pi-plugin = { workspace = true, features = ["channel"] }
+pi-plugin-bash.workspace = true
+pi-plugin-budget = { workspace = true, features = ["sqlite"] }
+pi-plugin-edit.workspace = true
+pi-plugin-find.workspace = true
+pi-plugin-grep.workspace = true
+pi-plugin-hashline-edit.workspace = true
+pi-plugin-ls.workspace = true
+pi-plugin-mcp.workspace = true
+pi-plugin-powershell.workspace = true
+pi-plugin-read.workspace = true
+pi-plugin-schedule.workspace = true
+pi-plugin-workspace.workspace = true
+pi-plugin-write.workspace = true
+pi-session-jsonl.workspace = true
+pi-settings.workspace = true
+pi-utils.workspace = true
+pi-workspace = { workspace = true, features = ["plugin", "session"] }
+serde.workspace = true
+serde_json.workspace = true
+tempfile = "3.21.0"
+tokio = { workspace = true, features = ["rt", "sync"] }
+
+[dev-dependencies]
+axum = "0.8"
+base64 = "0.22"
+pi-session.workspace = true
+pi-test-support.workspace = true
+tokio = { workspace = true, features = ["net"] }

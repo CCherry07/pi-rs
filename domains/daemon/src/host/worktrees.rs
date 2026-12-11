@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use fs2::FileExt;
-use pi_daemon::canonical_args_hash;
+use pi_daemon_kernel::canonical_args_hash;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -314,7 +314,7 @@ impl ManagedWorktreeService {
     }
 }
 
-pub(crate) fn ensure_private_dir(path: &Path) -> Result<(), String> {
+pub(super) fn ensure_private_dir(path: &Path) -> Result<(), String> {
     fs::create_dir_all(path)
         .map_err(|err| format!("failed to create directory {}: {err}", path.display()))?;
     #[cfg(unix)]
@@ -452,7 +452,7 @@ fn derive_short_session_id(raw: &str) -> Result<String, String> {
     Ok(format!("{prefix}-{digest}"))
 }
 
-pub(crate) fn short_hex_hash(input: &str) -> String {
+pub(super) fn short_hex_hash(input: &str) -> String {
     let full = canonical_args_hash(&Value::String(input.to_owned()));
     full[..8].to_owned()
 }
@@ -583,92 +583,4 @@ fn git_stdout(cwd: &Path, args: &[&str]) -> Result<String, String> {
         ));
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn run_git_test(dir: &Path, args: &[&str]) -> String {
-        let out = Command::new("git")
-            .current_dir(dir)
-            .args(args)
-            .env("GIT_AUTHOR_NAME", "Pi Test")
-            .env("GIT_AUTHOR_EMAIL", "pi@example.com")
-            .env("GIT_COMMITTER_NAME", "Pi Test")
-            .env("GIT_COMMITTER_EMAIL", "pi@example.com")
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).trim().to_owned()
-    }
-
-    #[test]
-    fn sanitizes_traversal_and_preserves_dirty_or_unmerged_worktrees_on_prune() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = fs::canonicalize(temp.path()).unwrap();
-        let agent_dir = root.join("agent");
-        let repo = root.join("repo");
-        fs::create_dir_all(&repo).unwrap();
-        run_git_test(&repo, &["init", "-b", "master"]);
-        fs::write(repo.join("README.md"), "v1\n").unwrap();
-        run_git_test(&repo, &["add", "."]);
-        run_git_test(&repo, &["commit", "-m", "init"]);
-
-        let svc = ManagedWorktreeService::new(&agent_dir);
-
-        // Path traversal must be rejected.
-        assert!(svc.ensure_worktree("../escape", &repo, None, "s1").is_err());
-        assert!(svc.ensure_worktree("a/b", &repo, None, "s1").is_err());
-        assert!(svc.ensure_worktree("ok", &repo, None, "../s1").is_err());
-        assert!(
-            svc.ensure_worktree("ok", &repo, Some("nonexistent-branch"), "s1")
-                .is_err()
-        );
-
-        // Fallback chain resolves `refs/heads/master` when no `origin/HEAD` or `main` exists.
-        let clean = svc
-            .ensure_worktree("svc", &repo, None, "0194f0a1-7b2c-7000-8000-112233445566")
-            .unwrap();
-        assert_eq!(clean.base_ref, "refs/heads/master");
-        assert!(clean.branch.starts_with("pi/0194f0a1-"));
-
-        // Idempotent reuse returns exact same worktree path and branch.
-        let reused = svc
-            .ensure_worktree("svc", &repo, None, "0194f0a1-7b2c-7000-8000-112233445566")
-            .unwrap();
-        assert_eq!(clean.worktree_path, reused.worktree_path);
-        assert_eq!(clean.branch, reused.branch);
-
-        // Worktree with an unmerged commit (clean `git status`, but ahead of base_commit) MUST survive prune!
-        let ahead = svc
-            .ensure_worktree("svc", &repo, None, "ahead-committed")
-            .unwrap();
-        fs::write(ahead.worktree_path.join("README.md"), "v2\n").unwrap();
-        run_git_test(&ahead.worktree_path, &["add", "."]);
-        run_git_test(&ahead.worktree_path, &["commit", "-m", "agent fix"]);
-        assert_eq!(
-            run_git_test(&ahead.worktree_path, &["status", "--porcelain"]),
-            ""
-        );
-
-        // Worktree with an untracked file MUST also survive prune!
-        let untracked = svc
-            .ensure_worktree("svc", &repo, None, "dirty-untracked")
-            .unwrap();
-        fs::write(untracked.worktree_path.join("notes.txt"), "wip\n").unwrap();
-
-        let pruned = svc.prune_clean_idle(0).unwrap();
-        assert_eq!(pruned.len(), 1);
-        assert_eq!(pruned[0].session_id, "0194f0a1-7b2c-7000-8000-112233445566");
-        assert!(!clean.worktree_path.exists());
-        assert!(ahead.worktree_path.is_dir());
-        assert!(untracked.worktree_path.is_dir());
-        assert_eq!(svc.list().unwrap().len(), 2);
-    }
 }

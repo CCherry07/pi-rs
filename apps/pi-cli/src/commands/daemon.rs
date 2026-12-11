@@ -6,13 +6,11 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
-use pi_coding::{
-    CodingDaemonSessionRunner, CodingHostContext, WorkspaceSpec, attach_coding_environment,
-};
+use pi_coding::{CodingHostContext, WorkspaceSpec, attach_coding_environment};
 use pi_core::Environment;
 use pi_daemon::{
     DaemonEngine, DaemonEngineOptions, DaemonError, DaemonIpcClient, DaemonSessionHost,
-    DaemonStore, EXIT_FATAL_STORAGE, EXIT_INVALID_INPUT, GlobalTimerTicker,
+    DaemonSessionRunner, DaemonStore, EXIT_FATAL_STORAGE, EXIT_INVALID_INPUT, GlobalTimerTicker,
     LOCAL_WEBHOOK_CHANNEL_ID, LocalWebhookChannelPlugin, LocalWebhookOptions, OwnerPermissionMode,
     PairingService, PermissionConfig, PermissionRuleSet, PrivateDaemonDir, SupervisorOptions,
     WorkerExit, exit_code_for_daemon_error, run_supervisor_with_options,
@@ -1076,7 +1074,7 @@ async fn run_single_daemon_worker(
             .map_err(|err| DaemonError::InvalidInput(err.to_string()))?,
     );
 
-    let mut runner = CodingDaemonSessionRunner::new(config, store.clone())?
+    let mut runner = DaemonSessionRunner::new(config, store.clone())?
         .with_channel_driver(Arc::clone(&channel_driver))
         .with_shared_permission_config(Arc::clone(&shared_permission_config));
     let rule_persister = runner.rule_persister();

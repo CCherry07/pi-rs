@@ -6,8 +6,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
+use pi_coding::{ProjectTrustEvaluation, ProjectTrustService};
 use pi_core::{ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
-use pi_daemon::{AccessProfile, RunOutboxContext};
+use pi_daemon_kernel::{AccessProfile, RunOutboxContext};
 use pi_plugin::{Tool, ToolContext, ToolError, ToolUpdateSink};
 use pi_plugin_workspace::{
     NamedWorkspacePreset, WORKSPACES_FILE_NAME, WorkspaceContextFile, WorkspacesDocument,
@@ -18,8 +19,6 @@ use pi_workspace::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue};
-
-use crate::{ProjectTrustEvaluation, ProjectTrustService};
 
 use super::worktrees::{ManagedWorktree, ManagedWorktreeService};
 
@@ -57,7 +56,7 @@ impl WorkspaceEnterArgs {
 /// Persisted sidecar recording a daemon session's active workspace promotion across `idle_ttl` evictions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct PersistedDaemonWorkspaceState {
+pub(super) struct PersistedDaemonWorkspaceState {
     pub workspace_name: String,
     pub mode: WorkspaceEnterMode,
     pub active_cwd: PathBuf,
@@ -72,7 +71,7 @@ pub(crate) struct PersistedDaemonWorkspaceState {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct DaemonWorkspaceState {
+pub(super) struct DaemonWorkspaceState {
     pub workspace_name: Option<String>,
     pub mode: Option<WorkspaceEnterMode>,
     pub snapshot: WorkspaceSnapshot,
@@ -82,7 +81,7 @@ pub(crate) struct DaemonWorkspaceState {
     pub context_files: Vec<WorkspaceContextFile>,
 }
 
-pub(crate) fn evaluate_repo_resource_trust(
+pub(super) fn evaluate_repo_resource_trust(
     project_trust: &ProjectTrustService,
     repo_root: &Path,
 ) -> bool {
@@ -92,7 +91,7 @@ pub(crate) fn evaluate_repo_resource_trust(
     )
 }
 
-pub(crate) struct DaemonSessionState {
+pub(super) struct DaemonSessionState {
     pub agent_dir: PathBuf,
     pub project_trust: ProjectTrustService,
     project_trusted: AtomicBool,
@@ -107,7 +106,7 @@ pub(crate) struct DaemonSessionState {
 
 impl DaemonSessionState {
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
+    pub(super) fn new(
         agent_dir: PathBuf,
         project_trust: ProjectTrustService,
         initial_project_trusted: bool,
@@ -130,19 +129,19 @@ impl DaemonSessionState {
         }
     }
 
-    pub(crate) fn is_project_trusted(&self) -> bool {
+    pub(super) fn is_project_trusted(&self) -> bool {
         self.project_trusted.load(Ordering::Acquire)
     }
 
-    pub(crate) fn set_project_trusted(&self, trusted: bool) {
+    pub(super) fn set_project_trusted(&self, trusted: bool) {
         self.project_trusted.store(trusted, Ordering::Release);
     }
 
-    pub(crate) fn host_context(&self) -> CodingHostContext {
+    pub(super) fn host_context(&self) -> CodingHostContext {
         CodingHostContext::new(&self.agent_dir, self.is_project_trusted())
     }
 
-    pub(crate) fn active_cwd(&self) -> PathBuf {
+    pub(super) fn active_cwd(&self) -> PathBuf {
         self.workspace
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -151,7 +150,7 @@ impl DaemonSessionState {
             .to_path_buf()
     }
 
-    pub(crate) fn active_workspace_name(&self) -> Option<String> {
+    pub(super) fn active_workspace_name(&self) -> Option<String> {
         self.workspace
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -159,7 +158,7 @@ impl DaemonSessionState {
             .clone()
     }
 
-    pub(crate) fn set_session_id_hint(&self, session_id: String) {
+    pub(super) fn set_session_id_hint(&self, session_id: String) {
         if !session_id.trim().is_empty() {
             *self
                 .session_id_hint
@@ -168,14 +167,14 @@ impl DaemonSessionState {
         }
     }
 
-    pub(crate) fn session_id_hint(&self) -> Option<String> {
+    pub(super) fn session_id_hint(&self) -> Option<String> {
         self.session_id_hint
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
 
-    pub(crate) fn set_run_context(&self, run_ctx: Option<RunOutboxContext>, chain_depth: u32) {
+    pub(super) fn set_run_context(&self, run_ctx: Option<RunOutboxContext>, chain_depth: u32) {
         *self
             .run_outbox_context
             .write()
@@ -183,7 +182,7 @@ impl DaemonSessionState {
         self.chain_depth.store(chain_depth, Ordering::SeqCst);
     }
 
-    pub(crate) fn set_background_wake(&self, is_background_wake: bool) {
+    pub(super) fn set_background_wake(&self, is_background_wake: bool) {
         let mut profile = self
             .access_profile
             .write()
@@ -192,7 +191,7 @@ impl DaemonSessionState {
         *profile = updated;
     }
 
-    pub(crate) fn current_run_context(&self) -> Option<RunOutboxContext> {
+    pub(super) fn current_run_context(&self) -> Option<RunOutboxContext> {
         self.run_outbox_context
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -201,7 +200,7 @@ impl DaemonSessionState {
 
     /// Returns canonicalizable attachment root allowlist for Owner sessions
     /// (`[active_workspace_roots..., <agent_dir>/daemon/attachments, std::env::temp_dir()]`).
-    pub(crate) fn allowed_attachment_roots(&self) -> Vec<PathBuf> {
+    pub(super) fn allowed_attachment_roots(&self) -> Vec<PathBuf> {
         let ws_state = self
             .workspace
             .read()
@@ -227,9 +226,10 @@ impl DaemonSessionState {
 
     /// Returns the live [`RunOutboxContext`] synchronized with any active `workspace_enter`
     /// workspace promotion and attachment root allowlist so tools and
-    /// [`pi_daemon::ApprovalGatePlugin`] observe live `workspace`, `allowed_attachment_roots`,
-    /// `agent_dir`, and `now_ms` across warm cached wakes and mid-turn promotions.
-    pub(crate) fn effective_run_context(&self) -> Option<RunOutboxContext> {
+    /// [`pi_daemon_kernel::ApprovalGatePlugin`] observe live `workspace`,
+    /// `allowed_attachment_roots`, `agent_dir`, and `now_ms` across warm cached wakes and
+    /// mid-turn promotions.
+    pub(super) fn effective_run_context(&self) -> Option<RunOutboxContext> {
         let mut ctx = self.current_run_context()?;
         if let Some(active_ws) = self.active_workspace_name() {
             ctx = ctx.with_workspace(active_ws);
@@ -240,18 +240,18 @@ impl DaemonSessionState {
         Some(ctx)
     }
 
-    pub(crate) fn effective_now_ms(&self) -> i64 {
+    pub(super) fn effective_now_ms(&self) -> i64 {
         self.current_run_context()
             .map_or_else(pi_utils::time::unix_timestamp_ms, |ctx| {
                 ctx.now_ms_or_wall_clock()
             })
     }
 
-    pub(crate) fn current_chain_depth(&self) -> u32 {
+    pub(super) fn current_chain_depth(&self) -> u32 {
         self.chain_depth.load(Ordering::SeqCst)
     }
 
-    pub(crate) fn apply_persisted(&self, persisted: &PersistedDaemonWorkspaceState) {
+    pub(super) fn apply_persisted(&self, persisted: &PersistedDaemonWorkspaceState) {
         let source_root = persisted
             .source_repo_root
             .as_deref()
@@ -307,7 +307,7 @@ impl DaemonSessionState {
     }
 }
 
-pub(crate) fn read_persisted_workspace_state(
+pub(super) fn read_persisted_workspace_state(
     path: &Path,
 ) -> Result<Option<PersistedDaemonWorkspaceState>, String> {
     match fs::read_to_string(path) {
@@ -358,7 +358,7 @@ pub struct WorkspaceEnterTool {
 }
 
 impl WorkspaceEnterTool {
-    pub(crate) fn new(
+    pub(super) fn new(
         state: Arc<DaemonSessionState>,
         worktrees: ManagedWorktreeService,
         extra_presets: Arc<BTreeMap<String, NamedWorkspacePreset>>,
@@ -619,7 +619,7 @@ impl Tool for WorkspaceEnterTool {
     }
 }
 
-fn build_isolated_worktree_spec(
+pub(super) fn build_isolated_worktree_spec(
     base_spec: &WorkspaceSpec,
     wt: &ManagedWorktree,
 ) -> Result<WorkspaceSpec, String> {
@@ -641,7 +641,7 @@ fn build_isolated_worktree_spec(
     WorkspaceSpec::new(roots, primary_id, wt.worktree_path.clone()).map_err(|err| err.to_string())
 }
 
-pub(crate) fn merge_allowlisted_commands(base: &[String], extra: &[String]) -> Vec<String> {
+pub(super) fn merge_allowlisted_commands(base: &[String], extra: &[String]) -> Vec<String> {
     let mut merged = Vec::new();
     for item in base.iter().chain(extra.iter()) {
         let trimmed = item.trim();
@@ -650,199 +650,4 @@ pub(crate) fn merge_allowlisted_commands(base: &[String], extra: &[String]) -> V
         }
     }
     merged
-}
-
-#[cfg(test)]
-mod tests {
-    use pi_settings::DefaultProjectTrust;
-    use pi_workspace::WorkspaceRootId;
-
-    use super::*;
-
-    #[test]
-    fn build_isolated_worktree_spec_preserves_custom_primary_root_id_without_secondary_collision() {
-        let temp = tempfile::tempdir().unwrap();
-        let app_root = temp.path().join("app");
-        let secondary_named_primary = temp.path().join("secondary");
-        let wt_dir = temp.path().join("wt");
-        fs::create_dir_all(&app_root).unwrap();
-        fs::create_dir_all(&secondary_named_primary).unwrap();
-        fs::create_dir_all(&wt_dir).unwrap();
-
-        let base_spec = WorkspaceSpec::new(
-            vec![
-                WorkspaceRoot::external("app-main", "app", &app_root),
-                WorkspaceRoot::external("primary", "shared", &secondary_named_primary),
-            ],
-            WorkspaceRootId::new("app-main"),
-            &app_root,
-        )
-        .unwrap();
-        let wt = ManagedWorktree {
-            workspace_name: "app".to_owned(),
-            session_id: "s-1".to_owned(),
-            short_session_id: "s-1".to_owned(),
-            repo_root: app_root,
-            worktree_path: wt_dir.clone(),
-            branch: "pi/s-1".to_owned(),
-            base_ref: "main".to_owned(),
-            base_commit: "deadbeef".to_owned(),
-            created_at_ms: 1_000,
-            last_accessed_at_ms: 1_000,
-        };
-
-        let isolated = build_isolated_worktree_spec(&base_spec, &wt)
-            .expect("must not collide when a secondary root uses ID `primary`");
-        assert_eq!(
-            isolated.primary_root_id(),
-            &WorkspaceRootId::new("app-main")
-        );
-        assert_eq!(isolated.cwd(), wt_dir.as_path());
-        assert_eq!(isolated.roots().len(), 2);
-    }
-
-    #[test]
-    fn apply_persisted_recomputes_project_trust_from_source_repository_root() {
-        let temp = tempfile::tempdir().unwrap();
-        let agent_dir = temp.path().join("agent");
-        let home_dir = agent_dir.join("daemon/home");
-        let untrusted_repo = temp.path().join("untrusted");
-        let trusted_repo = temp.path().join("trusted");
-        let wt_dir = agent_dir.join("daemon/worktrees/ws/s1");
-        for dir in [&home_dir, &untrusted_repo, &trusted_repo, &wt_dir] {
-            fs::create_dir_all(dir).unwrap();
-        }
-
-        let (trust, _rx) =
-            ProjectTrustService::new(&agent_dir, None, false, DefaultProjectTrust::Ask).unwrap();
-        trust.save_decision(&trusted_repo, true).unwrap();
-
-        let state = DaemonSessionState::new(
-            agent_dir,
-            trust,
-            true,
-            DaemonWorkspaceState {
-                workspace_name: None,
-                mode: None,
-                snapshot: WorkspaceSpec::from_cwd(&home_dir).snapshot(),
-                confine_to_roots: false,
-                worktree: None,
-                workspace_instructions: None,
-                context_files: Vec::new(),
-            },
-            AccessProfile::owner(),
-            Vec::new(),
-            None,
-        );
-
-        let wt_spec = WorkspaceSpec::from_cwd(&wt_dir);
-        state.apply_persisted(&PersistedDaemonWorkspaceState {
-            workspace_name: "untrusted".to_owned(),
-            mode: WorkspaceEnterMode::IsolatedWorktree,
-            active_cwd: wt_dir.clone(),
-            source_repo_root: Some(untrusted_repo),
-            spec: wt_spec.clone(),
-            confine_to_roots: true,
-            worktree: None,
-            allowlisted_build_commands: Vec::new(),
-        });
-        assert!(!state.is_project_trusted());
-
-        state.apply_persisted(&PersistedDaemonWorkspaceState {
-            workspace_name: "trusted".to_owned(),
-            mode: WorkspaceEnterMode::IsolatedWorktree,
-            active_cwd: wt_dir,
-            source_repo_root: Some(trusted_repo),
-            spec: wt_spec,
-            confine_to_roots: true,
-            worktree: None,
-            allowlisted_build_commands: Vec::new(),
-        });
-        assert!(state.is_project_trusted());
-    }
-
-    #[test]
-    fn effective_run_context_updates_allowed_attachment_roots_for_owner() {
-        let temp = tempfile::tempdir().unwrap();
-        let agent_dir = temp.path().join("agent");
-        let home_dir = agent_dir.join("daemon/home");
-        let wt_dir = agent_dir.join("daemon/worktrees/ws/s1");
-        let secondary_dir = temp.path().join("secondary");
-        for dir in [&home_dir, &wt_dir, &secondary_dir] {
-            fs::create_dir_all(dir).unwrap();
-        }
-
-        let (trust, _rx) =
-            ProjectTrustService::new(&agent_dir, None, false, DefaultProjectTrust::Ask).unwrap();
-
-        let owner_state = DaemonSessionState::new(
-            agent_dir.clone(),
-            trust.clone(),
-            false,
-            DaemonWorkspaceState {
-                workspace_name: None,
-                mode: None,
-                snapshot: WorkspaceSpec::from_cwd(&home_dir).snapshot(),
-                confine_to_roots: false,
-                worktree: None,
-                workspace_instructions: None,
-                context_files: Vec::new(),
-            },
-            AccessProfile::owner(),
-            Vec::new(),
-            None,
-        );
-        let thread = pi_plugin::channel::ThreadKey::new("local-webhook", "dm-owner");
-        owner_state.set_run_context(Some(RunOutboxContext::conversational(thread.clone())), 0);
-
-        let before = owner_state.effective_run_context().unwrap();
-        assert_eq!(before.agent_dir(), Some(agent_dir.as_path()));
-        assert!(before.allowed_attachment_roots().contains(&home_dir));
-        assert!(
-            before
-                .allowed_attachment_roots()
-                .contains(&agent_dir.join("daemon").join("attachments"))
-        );
-        assert!(
-            before
-                .allowed_attachment_roots()
-                .contains(&std::env::temp_dir())
-        );
-        assert!(!before.allowed_attachment_roots().contains(&wt_dir));
-
-        let wt_spec = WorkspaceSpec::new(
-            vec![
-                WorkspaceRoot::external("primary", "ws", &wt_dir),
-                WorkspaceRoot::external("secondary", "shared", &secondary_dir),
-            ],
-            WorkspaceRootId::new("primary"),
-            &wt_dir,
-        )
-        .unwrap();
-        owner_state.apply_persisted(&PersistedDaemonWorkspaceState {
-            workspace_name: "ws".to_owned(),
-            mode: WorkspaceEnterMode::IsolatedWorktree,
-            active_cwd: wt_dir.clone(),
-            source_repo_root: None,
-            spec: wt_spec,
-            confine_to_roots: true,
-            worktree: None,
-            allowlisted_build_commands: Vec::new(),
-        });
-
-        let after = owner_state.effective_run_context().unwrap();
-        assert_eq!(after.workspace(), Some("ws"));
-        assert!(after.allowed_attachment_roots().contains(&wt_dir));
-        assert!(after.allowed_attachment_roots().contains(&secondary_dir));
-        assert!(
-            after
-                .allowed_attachment_roots()
-                .contains(&agent_dir.join("daemon").join("attachments"))
-        );
-        assert!(
-            after
-                .allowed_attachment_roots()
-                .contains(&std::env::temp_dir())
-        );
-    }
 }

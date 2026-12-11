@@ -6,11 +6,11 @@ use std::sync::{Arc, Mutex};
 
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use pi_coding::{
-    CodingDaemonSessionRunner, Config, Features, ManagedWorktreeService, ProductSessionFactory,
-    ProjectTrustService,
+use pi_coding::{Config, Features, ProductSessionFactory, ProjectTrustService};
+use pi_daemon::{
+    DaemonSessionRunner, DaemonStore, DurableInbox, DurableOutbox, ManagedWorktreeService,
+    PairingService, PrivateDaemonDir,
 };
-use pi_daemon::{DaemonStore, DurableInbox, DurableOutbox, PairingService, PrivateDaemonDir};
 use pi_plugin::channel::{
     ChannelPrincipal, InboundEnvelope, InboundKind, OutboundLevel, ReplyPolicy, ThreadKey,
 };
@@ -438,7 +438,7 @@ async fn owner_session_starts_in_personal_home_promotes_lazily_to_isolated_workt
     cfg.load_mcp_config = false;
     cfg.features = Features::none();
 
-    let runner = CodingDaemonSessionRunner::new(cfg, store).unwrap();
+    let runner = DaemonSessionRunner::new(cfg, store).unwrap();
     let expected_home = agent_dir.join("daemon").join("home");
     assert_eq!(runner.home_dir(), expected_home.as_path());
     assert!(expected_home.is_dir());
@@ -543,7 +543,7 @@ async fn owner_session_starts_in_personal_home_promotes_lazily_to_isolated_workt
 
     // 3. Create a second clean worktree; `prune_clean_idle(0)` must prune the clean one
     //    while preserving the dirty worktree!
-    let clean_wt: pi_coding::ManagedWorktree = runner
+    let clean_wt: pi_daemon::ManagedWorktree = runner
         .worktrees()
         .ensure_worktree("checkout", &checkout_repo, Some("main"), "clean-idle-sess")
         .unwrap();
@@ -656,7 +656,7 @@ async fn daemon_session_skips_configured_js_extensions_with_warning_instead_of_f
         .bind_owner("local-webhook", "owner-alice", &owner_thread, true, 1_000)
         .unwrap();
 
-    let runner = CodingDaemonSessionRunner::new(cfg, store).unwrap();
+    let runner = DaemonSessionRunner::new(cfg, store).unwrap();
 
     inbox
         .admit(
@@ -825,7 +825,7 @@ async fn timer_wake_defers_for_approval_survives_idle_eviction_and_resumes_on_ow
     cfg.features = Features::none();
     cfg.features.schedule = true;
 
-    let base_runner = CodingDaemonSessionRunner::new(cfg, store)
+    let base_runner = DaemonSessionRunner::new(cfg, store)
         .unwrap()
         .with_idle_ttl(Duration::ZERO);
     let ticker = GlobalTimerTicker::new(Arc::new(base_runner.timer_source()), inbox.clone());
@@ -1026,7 +1026,7 @@ async fn warm_cached_session_refreshes_approval_clock_and_workspace_across_wakes
 
     // Default 5m `idle_ttl` (> 0): session stays warm in memory across all three wakes!
     // Use `Default` mode so unallowlisted `sh release.sh` defers for approval on Wake 2.
-    let runner = CodingDaemonSessionRunner::new(cfg, store)
+    let runner = DaemonSessionRunner::new(cfg, store)
         .unwrap()
         .with_permission_mode(pi_daemon::OwnerPermissionMode::Default);
 
@@ -1267,7 +1267,7 @@ async fn workspace_enter_blocks_writes_in_read_only_mode_and_on_secondary_live_r
     cfg.load_mcp_config = false;
     cfg.features = Features::none();
 
-    let runner = CodingDaemonSessionRunner::new(cfg, store).unwrap();
+    let runner = DaemonSessionRunner::new(cfg, store).unwrap();
 
     inbox
         .admit(
@@ -1437,7 +1437,7 @@ async fn entering_untrusted_repo_from_personal_home_does_not_inherit_project_tru
     cfg.features = Features::none();
     cfg.features.schedule = true;
 
-    let runner = CodingDaemonSessionRunner::new(cfg, store).unwrap();
+    let runner = DaemonSessionRunner::new(cfg, store).unwrap();
 
     inbox
         .admit(
@@ -1585,7 +1585,7 @@ async fn owner_unattended_run_allows_readonly_mcp_and_defers_mutating_mcp() {
     cfg.load_mcp_config = true;
     cfg.features = Features::none();
 
-    let runner = CodingDaemonSessionRunner::new(cfg, store).unwrap();
+    let runner = DaemonSessionRunner::new(cfg, store).unwrap();
 
     // Step 1: Owner unattended Alert invokes `readOnlyHint: true` MCP tool.
     inbox
@@ -1752,7 +1752,7 @@ async fn warm_cached_thread_denies_background_cron_creation_then_reopens_as_user
     cfg.features = Features::none();
     cfg.features.schedule = true;
 
-    let runner = CodingDaemonSessionRunner::new(cfg, store)
+    let runner = DaemonSessionRunner::new(cfg, store)
         .unwrap()
         .with_idle_ttl(std::time::Duration::from_secs(300));
 
@@ -1952,7 +1952,7 @@ async fn inbound_image_attachments_reach_multimodal_provider_and_retain_owner_fi
     let live_events: Arc<Mutex<Vec<pi_daemon::DaemonLiveEvent>>> = Arc::new(Mutex::new(Vec::new()));
     let live_events_sink = Arc::clone(&live_events);
 
-    let runner = CodingDaemonSessionRunner::new(cfg, store.clone()).unwrap();
+    let runner = DaemonSessionRunner::new(cfg, store.clone()).unwrap();
     pi_daemon::DaemonSessionHost::set_live_event_sink(
         &runner,
         Some(Arc::new(move |event| {
@@ -2221,7 +2221,7 @@ async fn owner_outbox_attachments_include_active_workspace_after_workspace_enter
     cfg.load_mcp_config = false;
     cfg.features = Features::none();
 
-    let runner = CodingDaemonSessionRunner::new(cfg, store).unwrap();
+    let runner = DaemonSessionRunner::new(cfg, store).unwrap();
 
     // Owner enters workspace mid-turn and attaches a workspace file via `outbox_send`.
     inbox
@@ -2364,7 +2364,7 @@ async fn settings_permissions_rules_and_remember_rule_button_persist_to_settings
     cfg.load_mcp_config = false;
     cfg.features = Features::none();
 
-    let runner = CodingDaemonSessionRunner::new(cfg, store).unwrap();
+    let runner = DaemonSessionRunner::new(cfg, store).unwrap();
     assert_eq!(
         runner.permission_mode(),
         pi_daemon::OwnerPermissionMode::Default

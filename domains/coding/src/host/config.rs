@@ -107,7 +107,7 @@ impl Config {
     }
 
     /// Intersects the host ceiling with one generation's resolved feature settings.
-    pub(crate) fn effective_features(&self, settings: &pi_settings::SettingsValues) -> Features {
+    pub fn effective_features(&self, settings: &pi_settings::SettingsValues) -> Features {
         let requested = settings.features;
         Features {
             hashline: self.features.hashline && requested.hashline,
@@ -189,7 +189,7 @@ pub fn default_agent_dir() -> Option<PathBuf> {
         })
 }
 
-pub(crate) fn expand_tilde_path(path: &str) -> PathBuf {
+pub fn expand_tilde_path(path: &str) -> PathBuf {
     if let Some(home) = std::env::var_os("HOME") {
         if path == "~" {
             return PathBuf::from(home);

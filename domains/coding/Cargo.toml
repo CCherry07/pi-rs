@@ -19,7 +19,6 @@ async-trait.workspace = true
 fs2 = "0.4.3"
 pi.workspace = true
 pi-core.workspace = true
-pi-daemon.workspace = true
 pi-js-package-manager.workspace = true
 pi-js-plugin.workspace = true
 pi-media.workspace = true

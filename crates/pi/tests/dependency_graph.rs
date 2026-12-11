@@ -1,5 +1,5 @@
 //! Keep product implementations out of the shared core/eval production dependency graph.
-//! Every crates/ package also excludes Coding products from its own test dependencies.
+//! Every crates/ package also excludes domain products from its own test dependencies.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -20,7 +20,14 @@ const GENERIC_PACKAGES: &[&str] = &[
 const FORBIDDEN_SESSION_STORE_DISK_DEPS: &[&str] = &["same-file", "tempfile", "pi-session-jsonl"];
 const FORBIDDEN_SESSION_RUNTIME_DISK_DEPS: &[&str] = &["same-file", "pi-session-jsonl"];
 const SDK_FACADE_PACKAGES: &[&str] = &["pi", "pi-macros"];
-const CODING_PRODUCTS: &[&str] = &["pi-coding", "pi-coding-eval"];
+const DOMAIN_PRODUCTS: &[&str] = &[
+    "pi-coding",
+    "pi-coding-eval",
+    "pi-daemon",
+    "pi-daemon-kernel",
+];
+const DAEMON_KERNEL_FORBIDDEN_CODING_DEPS: &[&str] = &["pi-coding", "pi-workspace"];
+const CODING_FORBIDDEN_DAEMON_DEPS: &[&str] = &["pi-daemon", "pi-daemon-kernel"];
 const PRODUCT_DIRECTORIES: &[&str] = &["domains", "apps", "plugins", "bindings", "packages"];
 const NON_PLUGIN_PRODUCT_DIRECTORIES: &[&str] = &["domains", "apps", "bindings", "packages"];
 
@@ -156,8 +163,8 @@ fn sdk_facade_violations(metadata: &Metadata) -> Result<Vec<String>, String> {
     })
 }
 
-fn coding_dependency_violations(metadata: &Metadata) -> Result<Vec<String>, String> {
-    let products = named_workspace_packages(metadata, CODING_PRODUCTS)?;
+fn domain_dependency_violations(metadata: &Metadata) -> Result<Vec<String>, String> {
+    let products = named_workspace_packages(metadata, DOMAIN_PRODUCTS)?;
     let product_ids = products
         .iter()
         .map(|package| package.id.as_str())
@@ -179,6 +186,32 @@ fn coding_dependency_violations(metadata: &Metadata) -> Result<Vec<String>, Stri
     trace_dependency_violations(metadata, &roots, true, |package| {
         product_ids.contains(package.id.as_str())
     })
+}
+
+fn daemon_kernel_coding_decoupling_violations(metadata: &Metadata) -> Result<Vec<String>, String> {
+    let daemon_kernel = named_workspace_packages(metadata, &["pi-daemon-kernel"])?;
+    let forbidden_for_kernel =
+        named_workspace_packages(metadata, DAEMON_KERNEL_FORBIDDEN_CODING_DEPS)?
+            .into_iter()
+            .map(|package| package.id.as_str())
+            .collect::<HashSet<_>>();
+    let mut violations = trace_dependency_violations(metadata, &daemon_kernel, false, |package| {
+        forbidden_for_kernel.contains(package.id.as_str())
+    })?;
+
+    let coding = named_workspace_packages(metadata, &["pi-coding"])?;
+    let forbidden_for_coding = named_workspace_packages(metadata, CODING_FORBIDDEN_DAEMON_DEPS)?
+        .into_iter()
+        .map(|package| package.id.as_str())
+        .collect::<HashSet<_>>();
+    violations.extend(trace_dependency_violations(
+        metadata,
+        &coding,
+        true,
+        |package| forbidden_for_coding.contains(package.id.as_str()),
+    )?);
+
+    Ok(violations)
 }
 
 fn trace_dependency_violations(
@@ -257,12 +290,15 @@ fn trace_dependency_violations(
     Ok(violations)
 }
 
-#[test]
-fn workspace_respects_domain_dependency_boundaries() {
-    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+fn workspace_root() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(Path::parent)
-        .expect("pi must live under crates/");
+        .expect("pi must live under crates/")
+}
+
+fn load_workspace_metadata() -> Metadata {
+    let workspace = workspace_root();
     let output = Command::new(env!("CARGO"))
         .current_dir(workspace)
         // Include optional dependencies and every target. A platform filter would hide leaks.
@@ -279,15 +315,21 @@ fn workspace_respects_domain_dependency_boundaries() {
         "cargo metadata failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let metadata: Metadata = serde_json::from_slice(&output.stdout)
-        .expect("decode cargo metadata with resolved dependency kinds");
+    serde_json::from_slice(&output.stdout)
+        .expect("decode cargo metadata with resolved dependency kinds")
+}
+
+#[test]
+fn workspace_respects_domain_dependency_boundaries() {
+    let workspace = workspace_root();
+    let metadata = load_workspace_metadata();
     let mut violations = dependency_violations(&metadata, GENERIC_PACKAGES)
         .expect("validate a complete dependency graph for every generic package");
     violations
         .extend(sdk_facade_violations(&metadata).expect("validate SDK facade boundaries for pi"));
     violations.extend(
-        coding_dependency_violations(&metadata)
-            .expect("validate Coding product boundaries for every crates/ workspace package"),
+        domain_dependency_violations(&metadata)
+            .expect("validate domain product boundaries for every crates/ workspace package"),
     );
     let session_store_roots = named_workspace_packages(&metadata, &["pi-session-store"])
         .expect("locate pi-session-store");
@@ -378,7 +420,19 @@ fn workspace_respects_domain_dependency_boundaries() {
 
     assert!(
         violations.is_empty(),
-        "shared core/eval production dependencies must point inward and crates/ tests must not depend on Coding products; forbidden dependency paths:\n{}",
+        "shared core/eval production dependencies must point inward and crates/ tests must not depend on domain products; forbidden dependency paths:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn daemon_kernel_and_coding_remain_decoupled() {
+    let metadata = load_workspace_metadata();
+    let violations = daemon_kernel_coding_decoupling_violations(&metadata)
+        .expect("validate mutual decoupling between pi-daemon-kernel and pi-coding");
+    assert!(
+        violations.is_empty(),
+        "pi-daemon-kernel and pi-coding must remain mutually decoupled; forbidden dependency paths:\n{}",
         violations.join("\n")
     );
 }
@@ -390,18 +444,32 @@ fn dependency(alias: &str, package: &str, kind: Value, target: Value) -> Value {
 fn synthetic_graph(root_dependencies: Vec<Value>, adapter_dependencies: Vec<Value>) -> Metadata {
     serde_json::from_value(json!({
         "workspace_root": "/repo",
-        "workspace_members": ["root-id", "adapter-id", "product-id", "product-eval-id"],
+        "workspace_members": [
+            "root-id",
+            "adapter-id",
+            "product-id",
+            "product-eval-id",
+            "daemon-id",
+            "daemon-kernel-id",
+            "workspace-id"
+        ],
         "packages": [
             { "id": "root-id", "name": "pi", "manifest_path": "/repo/crates/pi/Cargo.toml" },
             { "id": "adapter-id", "name": "adapter", "manifest_path": "/repo/crates/adapter/Cargo.toml" },
             { "id": "product-id", "name": "pi-coding", "manifest_path": "/repo/domains/coding/Cargo.toml" },
-            { "id": "product-eval-id", "name": "pi-coding-eval", "manifest_path": "/repo/domains/coding/eval/Cargo.toml" }
+            { "id": "product-eval-id", "name": "pi-coding-eval", "manifest_path": "/repo/domains/coding/eval/Cargo.toml" },
+            { "id": "daemon-id", "name": "pi-daemon", "manifest_path": "/repo/domains/daemon/Cargo.toml" },
+            { "id": "daemon-kernel-id", "name": "pi-daemon-kernel", "manifest_path": "/repo/domains/daemon/kernel/Cargo.toml" },
+            { "id": "workspace-id", "name": "pi-workspace", "manifest_path": "/repo/domains/coding/workspace/Cargo.toml" }
         ],
         "resolve": { "nodes": [
             { "id": "root-id", "deps": root_dependencies },
             { "id": "adapter-id", "deps": adapter_dependencies },
             { "id": "product-id", "deps": [] },
-            { "id": "product-eval-id", "deps": [] }
+            { "id": "product-eval-id", "deps": [] },
+            { "id": "daemon-id", "deps": [] },
+            { "id": "daemon-kernel-id", "deps": [] },
+            { "id": "workspace-id", "deps": [] }
         ] }
     }))
     .unwrap()
@@ -500,13 +568,13 @@ fn discovers_future_crate_roots_without_a_manual_allowlist() {
     // This new crate is unrelated to the manually listed core roots.
     assert!(dependency_violations(&graph, &["pi"]).unwrap().is_empty());
     assert_eq!(
-        coding_dependency_violations(&graph).unwrap(),
+        domain_dependency_violations(&graph).unwrap(),
         ["future-library --[coding; normal]--> pi-coding (domains/coding/Cargo.toml)"]
     );
 }
 
 #[test]
-fn rejects_both_coding_products_in_root_dev_dependencies() {
+fn rejects_all_domain_products_in_root_dev_dependencies() {
     for (id, name, manifest) in [
         ("product-id", "pi-coding", "domains/coding/Cargo.toml"),
         (
@@ -514,13 +582,19 @@ fn rejects_both_coding_products_in_root_dev_dependencies() {
             "pi-coding-eval",
             "domains/coding/eval/Cargo.toml",
         ),
+        ("daemon-id", "pi-daemon", "domains/daemon/Cargo.toml"),
+        (
+            "daemon-kernel-id",
+            "pi-daemon-kernel",
+            "domains/daemon/kernel/Cargo.toml",
+        ),
     ] {
         let graph = synthetic_graph(
             vec![dependency("fixture", id, json!("dev"), Value::Null)],
             Vec::new(),
         );
         assert_eq!(
-            coding_dependency_violations(&graph).unwrap(),
+            domain_dependency_violations(&graph).unwrap(),
             [format!("pi --[fixture; dev]--> {name} ({manifest})")]
         );
     }
@@ -542,7 +616,7 @@ fn follows_root_dev_dependencies_through_target_specific_build_helpers() {
             json!("cfg(target_os = \"windows\")"),
         )],
     );
-    let violations = coding_dependency_violations(&graph).unwrap();
+    let violations = domain_dependency_violations(&graph).unwrap();
     assert!(violations.iter().any(|path| path == "pi --[fixture; dev]--> adapter --[renamed_eval; build @ cfg(target_os = \"windows\")]--> pi-coding-eval (domains/coding/eval/Cargo.toml)"));
 }
 
@@ -564,16 +638,16 @@ fn does_not_propagate_downstream_dev_dependencies() {
     );
     // The adapter's own tests violate the boundary; pi does not consume those tests.
     assert_eq!(
-        coding_dependency_violations(&graph).unwrap(),
+        domain_dependency_violations(&graph).unwrap(),
         ["adapter --[coding; dev]--> pi-coding (domains/coding/Cargo.toml)"]
     );
     graph.workspace_members.retain(|id| id != "adapter-id");
-    assert!(coding_dependency_violations(&graph).unwrap().is_empty());
+    assert!(domain_dependency_violations(&graph).unwrap().is_empty());
 }
 
 #[test]
 fn distinguishes_workspace_products_from_external_packages_with_the_same_name() {
-    for name in CODING_PRODUCTS {
+    for name in DOMAIN_PRODUCTS {
         let mut graph = synthetic_graph(
             vec![dependency(
                 "external",
@@ -592,7 +666,7 @@ fn distinguishes_workspace_products_from_external_packages_with_the_same_name() 
             id: "external-id".into(),
             deps: Vec::new(),
         });
-        assert!(coding_dependency_violations(&graph).unwrap().is_empty());
+        assert!(domain_dependency_violations(&graph).unwrap().is_empty());
     }
 }
 
@@ -607,10 +681,51 @@ fn incomplete_metadata_cannot_silently_pass() {
 }
 
 #[test]
-fn coding_boundary_requires_workspace_product_identities_and_crate_roots() {
+fn domain_boundary_requires_workspace_product_identities_and_crate_roots() {
     let mut graph = synthetic_graph(Vec::new(), Vec::new());
     graph.workspace_members.retain(|id| id != "product-eval-id");
-    assert!(coding_dependency_violations(&graph).is_err());
+    assert!(domain_dependency_violations(&graph).is_err());
     graph.workspace_members = vec!["product-id".into(), "product-eval-id".into()];
-    assert!(coding_dependency_violations(&graph).is_err());
+    assert!(domain_dependency_violations(&graph).is_err());
+}
+
+#[test]
+fn synthetic_mutual_decoupling_detects_kernel_and_coding_leaks() {
+    let mut graph = synthetic_graph(Vec::new(), Vec::new());
+    assert!(
+        daemon_kernel_coding_decoupling_violations(&graph)
+            .unwrap()
+            .is_empty()
+    );
+
+    let resolve = graph.resolve.as_mut().unwrap();
+    resolve
+        .nodes
+        .iter_mut()
+        .find(|n| n.id == "daemon-kernel-id")
+        .unwrap()
+        .deps
+        .push(
+            serde_json::from_value(dependency("ws", "workspace-id", Value::Null, Value::Null))
+                .unwrap(),
+        );
+    resolve
+        .nodes
+        .iter_mut()
+        .find(|n| n.id == "product-id")
+        .unwrap()
+        .deps
+        .push(
+            serde_json::from_value(dependency("daemon", "daemon-id", json!("dev"), Value::Null))
+                .unwrap(),
+        );
+
+    let violations = daemon_kernel_coding_decoupling_violations(&graph).unwrap();
+    assert_eq!(
+        violations,
+        [
+            "pi-daemon-kernel --[ws; normal]--> pi-workspace (domains/coding/workspace/Cargo.toml)",
+            "pi-coding --[daemon; dev]--> pi-daemon (domains/daemon/Cargo.toml)"
+        ]
+    );
 }

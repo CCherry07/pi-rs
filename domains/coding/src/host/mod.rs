@@ -8,7 +8,7 @@ mod pi;
 pub(crate) mod settings;
 pub(crate) mod trust;
 
-pub(crate) use config::expand_tilde_path;
+pub use config::expand_tilde_path;
 pub use config::{Config, default_agent_dir};
 pub use disk_bridge::{
     AGENT_SCHEMAS_DIR_NAME, ResolvedCodingWorkspace, load_coding_workspace, mcp_client_auth,

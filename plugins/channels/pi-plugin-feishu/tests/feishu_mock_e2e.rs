@@ -1,6 +1,6 @@
 //! Offline end-to-end acceptance suite for `pi-plugin-feishu` against a local deterministic
 //! Mock Feishu Open Platform Server (`axum` HTTP + WebSocket `pbbp2`) wired to real
-//! `DaemonEngine`, `CodingDaemonSessionRunner`, `ChannelPluginDriver`, and `FeishuChannelPlugin`.
+//! `DaemonEngine`, `DaemonSessionRunner`, `ChannelPluginDriver`, and `FeishuChannelPlugin`.
 //!
 //! Covers all 9 Acceptance Criteria from `docs/superpowers/specs/2026-12-11-pi-plugin-feishu-design.md` §8:
 //! - AC #1: WS endpoint handshake, ping/pong keepalive, fragmented `pbbp2` reassembly, `2 * PingInterval`
@@ -36,10 +36,10 @@ use axum::routing::{get, patch, post, put};
 use axum::{Json, Router};
 use base64::Engine as _;
 use futures::stream;
-use pi_coding::{CodingDaemonSessionRunner, Config, Features};
+use pi_coding::{Config, Features};
 use pi_daemon::{
-    DaemonEngine, DaemonEngineOptions, DaemonIpcClient, DaemonSessionHost, DaemonStore,
-    PairingService, PrivateDaemonDir, SpawnedDaemonEngine,
+    DaemonEngine, DaemonEngineOptions, DaemonIpcClient, DaemonSessionHost, DaemonSessionRunner,
+    DaemonStore, PairingService, PrivateDaemonDir, SpawnedDaemonEngine,
 };
 use pi_plugin::PrepareContext;
 use pi_plugin::channel::{ChannelPlugin, ChannelPluginDriver, ChannelPluginFactory};
@@ -1543,7 +1543,7 @@ fn spawn_feishu_daemon(
     );
 
     let cfg = build_coding_config(cwd, agent_dir);
-    let runner = CodingDaemonSessionRunner::new(cfg, store.clone())
+    let runner = DaemonSessionRunner::new(cfg, store.clone())
         .unwrap()
         .with_channel_driver(Arc::clone(&channel_driver));
     let host: Arc<dyn DaemonSessionHost> = Arc::new(runner);
